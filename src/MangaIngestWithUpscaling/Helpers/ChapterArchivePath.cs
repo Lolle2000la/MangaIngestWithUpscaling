@@ -64,6 +64,16 @@ public static class ChapterArchivePath
     }
 
     /// <summary>
+    /// Relative path of an archive whose file name must stay exactly as written — a merged archive
+    /// the merger already created under that name. Escaping the name here would record a path to a
+    /// file that was never written; only the series directory is derived.
+    /// </summary>
+    public static string RelativeKeepingFileName(string seriesTitle, string fileName)
+    {
+        return Path.Combine(SeriesDirectoryName(seriesTitle), fileName);
+    }
+
+    /// <summary>
     /// A title becomes a directory segment, so it gets the directory escape rather than the file
     /// name escape: a title of "." or ".." would otherwise name the library root or its parent.
     /// </summary>

@@ -571,10 +571,14 @@ public partial class ChapterPartMerger(
                         cancellationToken
                     );
 
-                    // Fix the RelativePath to be relative to library root instead of series directory
+                    // Fix the RelativePath to be relative to library root instead of series directory.
+                    // The merged file keeps the name the merger wrote, so only the directory moves.
                     var correctedMergedChapter = new FoundChapter(
                         mergedChapter.FileName,
-                        ChapterArchivePath.Relative(seriesTitle, mergedChapter.FileName),
+                        ChapterArchivePath.RelativeKeepingFileName(
+                            seriesTitle,
+                            mergedChapter.FileName
+                        ),
                         mergedChapter.StorageType,
                         mergedChapter.Metadata
                     );
@@ -649,7 +653,7 @@ public partial class ChapterPartMerger(
                     );
                     var dummyMergedChapter = new FoundChapter(
                         mergedFileName,
-                        ChapterArchivePath.Relative(seriesTitle, mergedFileName),
+                        ChapterArchivePath.RelativeKeepingFileName(seriesTitle, mergedFileName),
                         ChapterStorageType.Cbz,
                         targetMetadata
                     );

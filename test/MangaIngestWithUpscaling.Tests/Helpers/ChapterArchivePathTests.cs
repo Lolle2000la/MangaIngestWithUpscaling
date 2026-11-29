@@ -55,6 +55,24 @@ public class ChapterArchivePathTests
 
     [Fact]
     [Trait("Category", "Unit")]
+    public void RelativeKeepingFileName_WhenFileNameNeedsEscaping_KeepsItAsWritten()
+    {
+        const string fileName = "Chapter 1/2.cbz";
+        Assert.NotEqual(fileName, PathEscaper.EscapeFileName(fileName));
+
+        Assert.Equal(
+            Path.Combine("Series", "Chapter 1%2F2.cbz"),
+            ChapterArchivePath.Relative("Series", fileName)
+        );
+        // A name another component already wrote must not be re-spelled, or the row names no file.
+        Assert.Equal(
+            Path.Combine("Series", fileName),
+            ChapterArchivePath.RelativeKeepingFileName("Series", fileName)
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public void In_WhenStoredPathDisagreesWithTitle_ResolvesTheStoredPath()
     {
         // The state the raw-title bug leaves behind: the row points somewhere the title does not.

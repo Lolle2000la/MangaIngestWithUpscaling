@@ -758,7 +758,8 @@ public partial class IngestProcessor(
                     {
                         // Create chapter entity for the merged chapter
                         FoundChapter mergedChapter = mergeInfo.MergedChapter;
-                        string correctedRelativePath = ChapterArchivePath.Relative(
+                        // The merger wrote this name to disk unchanged, so record it unchanged.
+                        string correctedRelativePath = ChapterArchivePath.RelativeKeepingFileName(
                             series,
                             mergedChapter.FileName
                         );

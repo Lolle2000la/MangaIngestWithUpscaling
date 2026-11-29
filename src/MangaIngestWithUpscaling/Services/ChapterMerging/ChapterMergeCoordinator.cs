@@ -226,9 +226,9 @@ public class ChapterMergeCoordinator(
         }
 
         Library library = primaryChapter.Manga.Library;
-        // The merge wrote its output into the series directory, so record that same spelling here:
-        // deriving it a second time is how a row ends up pointing at a file that is not there.
-        primaryChapter.RelativePath = ChapterArchivePath.Relative(
+        // The merge wrote its output into the series directory under the name the merger chose, so
+        // record exactly that: deriving either part again is how a row ends up pointing at nothing.
+        primaryChapter.RelativePath = ChapterArchivePath.RelativeKeepingFileName(
             primaryChapter.Manga.PrimaryTitle!,
             mergeInfo.MergedChapter.FileName
         );
@@ -423,7 +423,10 @@ public class ChapterMergeCoordinator(
                 // Create MergeInfo with corrected relative path
                 var correctedMergedChapter = new FoundChapter(
                     mergedChapter.FileName,
-                    ChapterArchivePath.Relative(manga.PrimaryTitle!, mergedChapter.FileName),
+                    ChapterArchivePath.RelativeKeepingFileName(
+                        manga.PrimaryTitle!,
+                        mergedChapter.FileName
+                    ),
                     mergedChapter.StorageType,
                     mergedChapter.Metadata
                 );
