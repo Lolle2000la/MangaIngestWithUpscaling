@@ -4,6 +4,7 @@ using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.Analysis;
 using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.Analysis;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
@@ -1552,14 +1553,14 @@ public partial class LibraryIntegrityChecker(
 
         try
         {
-            // Determine the correct target path in the library structure
-            string sourcePath = Path.Combine(
+            // Where the file is now, from the scan that found it rather than from the title.
+            string sourcePath = ChapterArchivePath.In(
                 library.NotUpscaledLibraryPath,
                 group.OriginalChapter.RelativePath
             );
 
-            // Create target path: SeriesName/ChapterFile.ext
-            string targetRelativePath = Path.Combine(
+            // Target path: SeriesName/ChapterFile.ext, spelled as every other creator spells it.
+            string targetRelativePath = ChapterArchivePath.Relative(
                 manga.PrimaryTitle,
                 group.OriginalChapter.FileName
             );
@@ -1611,7 +1612,10 @@ public partial class LibraryIntegrityChecker(
                 "Failed to move orphaned original file '{FileName}' to correct location",
                 group.OriginalChapter.FileName
             );
-            return Path.Combine(library.NotUpscaledLibraryPath, group.OriginalChapter.RelativePath);
+            return ChapterArchivePath.In(
+                library.NotUpscaledLibraryPath,
+                group.OriginalChapter.RelativePath
+            );
         }
     }
 

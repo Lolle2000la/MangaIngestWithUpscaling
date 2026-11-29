@@ -297,9 +297,9 @@ public partial class IngestProcessor(
                         );
 
                 // Calculate the series directory path for merged chapter output
-                string seriesDirectoryPath = Path.Combine(
+                string seriesDirectoryPath = ChapterArchivePath.SeriesDirectory(
                     library.NotUpscaledLibraryPath,
-                    PathEscaper.EscapeFileName(seriesEntity.PrimaryTitle!)
+                    seriesEntity.PrimaryTitle!
                 );
 
                 // Ensure the series directory exists
@@ -534,11 +534,11 @@ public partial class IngestProcessor(
                     continue;
                 }
 
-                var targetPath = Path.Combine(
-                    library.NotUpscaledLibraryPath,
-                    PathEscaper.EscapeFileName(seriesEntity.PrimaryTitle!),
-                    PathEscaper.EscapeFileName(renamedChapter.FileName)
+                var relativeDbPath = ChapterArchivePath.Relative(
+                    seriesEntity.PrimaryTitle!,
+                    renamedChapter.FileName
                 );
+                var targetPath = Path.Combine(library.NotUpscaledLibraryPath, relativeDbPath);
 
                 // A folder stays in the ingest tree after conversion, so converting before checking
                 // the target would drop a fresh archive into the ingest folder on every sweep.
@@ -643,10 +643,6 @@ public partial class IngestProcessor(
 
                 fileSystem.CreateDirectory(Path.GetDirectoryName(targetPath)!);
 
-                var relativeDbPath = Path.GetRelativePath(
-                    library.NotUpscaledLibraryPath,
-                    targetPath
-                );
                 if (
                     await dbContext.Chapters.AnyAsync(
                         c => c.RelativePath == relativeDbPath && c.Manga.Id == seriesEntity.Id,
@@ -786,9 +782,9 @@ public partial class IngestProcessor(
                     {
                         // Create chapter entity for the merged chapter
                         FoundChapter mergedChapter = mergeInfo.MergedChapter;
-                        string seriesDirectoryName = PathEscaper.EscapeFileName(series);
-                        string correctedRelativePath = Path.Combine(
-                            seriesDirectoryName,
+                        // The merger wrote this name to disk unchanged, so record it unchanged.
+                        string correctedRelativePath = ChapterArchivePath.RelativeKeepingFileName(
+                            series,
                             mergedChapter.FileName
                         );
                         string mergedTargetPath = Path.Combine(
@@ -1308,9 +1304,9 @@ public partial class IngestProcessor(
             return null;
         }
 
-        var upscaleTargetFolder = Path.Combine(
+        var upscaleTargetFolder = ChapterArchivePath.SeriesDirectory(
             library.UpscaledLibraryPath!,
-            PathEscaper.EscapeFileName(seriesEntity.PrimaryTitle!)
+            seriesEntity.PrimaryTitle!
         );
 
         if (!Directory.Exists(upscaleTargetFolder))

@@ -464,9 +464,9 @@ public partial class ChapterPartMerger(
             }
 
             // Calculate the series directory path within the library
-            string seriesDirectoryPath = Path.Combine(
+            string seriesDirectoryPath = ChapterArchivePath.SeriesDirectory(
                 libraryPath,
-                PathEscaper.EscapeFileName(seriesTitle)
+                seriesTitle
             );
 
             // Convert existing chapters to FoundChapter format for processing
@@ -571,11 +571,12 @@ public partial class ChapterPartMerger(
                         cancellationToken
                     );
 
-                    // Fix the RelativePath to be relative to library root instead of series directory
+                    // Fix the RelativePath to be relative to library root instead of series directory.
+                    // The merged file keeps the name the merger wrote, so only the directory moves.
                     var correctedMergedChapter = new FoundChapter(
                         mergedChapter.FileName,
-                        Path.Combine(
-                            PathEscaper.EscapeFileName(seriesTitle),
+                        ChapterArchivePath.RelativeKeepingFileName(
+                            seriesTitle,
                             mergedChapter.FileName
                         ),
                         mergedChapter.StorageType,
@@ -652,7 +653,7 @@ public partial class ChapterPartMerger(
                     );
                     var dummyMergedChapter = new FoundChapter(
                         mergedFileName,
-                        Path.Combine(PathEscaper.EscapeFileName(seriesTitle), mergedFileName),
+                        ChapterArchivePath.RelativeKeepingFileName(seriesTitle, mergedFileName),
                         ChapterStorageType.Cbz,
                         targetMetadata
                     );
