@@ -177,10 +177,14 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
             sp.GetRequiredService<PageStreamSpool>()
         );
         builder.Services.AddSingleton<PageContextCache>();
+        var fileSystem = new GenericFileSystem();
         builder.Services.AddSingleton<IUpscalerJsonHandlingService>(
-            new UpscalerJsonHandlingService(Substitute.For<ILogger<UpscalerJsonHandlingService>>())
+            new UpscalerJsonHandlingService(
+                Substitute.For<ILogger<UpscalerJsonHandlingService>>(),
+                fileSystem
+            )
         );
-        builder.Services.AddSingleton<IFileSystem>(new GenericFileSystem());
+        builder.Services.AddSingleton<IFileSystem>(fileSystem);
         _metadata = Substitute.For<IMetadataHandlingService>();
         builder.Services.AddSingleton(_metadata);
         builder.Services.AddSingleton(Substitute.For<IImageResizeService>());
