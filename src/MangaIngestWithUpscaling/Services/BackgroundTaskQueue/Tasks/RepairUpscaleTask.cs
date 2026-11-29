@@ -70,8 +70,7 @@ public class RepairUpscaleTask : BaseTask, IChapterTask
                     .ThenInclude(l => l.UpscalerProfile)
             .Include(c => c.UpscalerProfile)
             .FirstOrDefaultAsync(c => c.Id == ChapterId, cancellationToken);
-        UpscalerProfile? upscalerProfile =
-            chapter?.UpscalerProfile
+        UpscalerProfile? upscalerProfile = chapter?.UpscalerProfile
             ?? await dbContext.UpscalerProfiles.FirstOrDefaultAsync(
                 c => c.Id == UpscalerProfileId,
                 cancellationToken

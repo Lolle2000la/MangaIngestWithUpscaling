@@ -415,16 +415,14 @@ public class MangaJaNaiWorkerClient(
         // (an IOException inside an AggregateException, a memory failure inside the provider's own
         // exception). Inspecting only the wrapper classified a wrapped IO failure as a page error
         // instead of requeueing the task with the spool intact.
-        ExceptionChain.Contains(
-            ex,
-            current =>
-                current
-                    is IOException
-                        or UnauthorizedAccessException
-                        or NonFiniteModelOutputException
-                        or ObjectDisposedException
-                        or TimeoutException
-                || OnnxTiler.IsMemoryException(current)
+        ExceptionChain.Contains(ex, current =>
+            current
+                is IOException
+                    or UnauthorizedAccessException
+                    or NonFiniteModelOutputException
+                    or ObjectDisposedException
+                    or TimeoutException
+            || OnnxTiler.IsMemoryException(current)
         );
 
     public static string ToExtension(CompressionFormat format) =>

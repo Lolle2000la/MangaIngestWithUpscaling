@@ -27,9 +27,8 @@ public class ServiceRegistrationTests
         var serviceTypes = services.Select(s => s.ServiceType).ToList();
 
         // Should include various shared services
-        Assert.Contains(
-            serviceTypes,
-            t => t.Namespace?.StartsWith("MangaIngestWithUpscaling.Shared") == true
+        Assert.Contains(serviceTypes, t =>
+            t.Namespace?.StartsWith("MangaIngestWithUpscaling.Shared") == true
         );
     }
 

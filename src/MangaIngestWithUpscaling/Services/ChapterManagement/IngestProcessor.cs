@@ -233,8 +233,8 @@ public partial class IngestProcessor(
             processedSeriesEntities.Add(seriesEntity); // Track this series
 
             // Check if chapter merging is enabled for this library/series
-            bool shouldMergeChapterParts =
-                seriesEntity.MergeChapterParts ?? library.MergeChapterParts;
+            bool shouldMergeChapterParts = seriesEntity.MergeChapterParts
+                ?? library.MergeChapterParts;
 
             List<ProcessedChapterInfo> finalProcessedItems = processedItems;
             ChapterMergeResult? mergeResult = null;

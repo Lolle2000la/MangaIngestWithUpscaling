@@ -14,10 +14,8 @@ public sealed class DesignTimeApplicationDbContextFactory
     public ApplicationDbContext CreateDbContext(string[] args)
     {
         var optionsBuilder = new DbContextOptionsBuilder<ApplicationDbContext>();
-        optionsBuilder.UseSqlite(
-            "Data Source=design-time.db",
-            sqlite =>
-                sqlite.MigrationsAssembly(typeof(SqliteMigrationsAssemblyMarker).Assembly.FullName)
+        optionsBuilder.UseSqlite("Data Source=design-time.db", sqlite =>
+            sqlite.MigrationsAssembly(typeof(SqliteMigrationsAssemblyMarker).Assembly.FullName)
         );
 
         return new ApplicationDbContext(optionsBuilder.Options);

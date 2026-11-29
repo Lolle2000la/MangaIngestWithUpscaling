@@ -127,73 +127,49 @@ internal static class TinyOnnxModel
         Buffer.BlockCopy(BitConverter.GetBytes((float)scale), 0, scaleBytes, 8, 4);
         Buffer.BlockCopy(BitConverter.GetBytes((float)scale), 0, scaleBytes, 12, 4);
 
-        return Write(
-            directory,
-            fileName,
-            ms =>
+        return Write(directory, fileName, ms =>
+        {
+            WriteVarintField(ms, IrVersion, 8);
+            WriteMessage(ms, OpsetImport, opset =>
             {
-                WriteVarintField(ms, IrVersion, 8);
-                WriteMessage(
-                    ms,
-                    OpsetImport,
-                    opset =>
-                    {
-                        // domain is written even though it is empty: opset_import[0] is the default
-                        // domain, and an unset field would leave it undetermined rather than
-                        // defaulted to "".
-                        WriteString(opset, Domain, string.Empty);
-                        WriteVarintField(opset, OpSetVersion, (ulong)OpsetVersion);
-                    }
-                );
-                WriteMessage(
-                    ms,
-                    Graph,
-                    graph =>
-                    {
-                        WriteMessage(
-                            graph,
-                            Node,
-                            node =>
-                            {
-                                // Resize takes (X, roi, scales, sizes) and accepts exactly one of
-                                // scales/sizes. An optional input is omitted by an empty entry
-                                // rather than by shortening the list, so roi and sizes are empty
-                                // strings and not missing.
-                                WriteString(node, NodeInput, InputName);
-                                WriteString(node, NodeInput, string.Empty);
-                                WriteString(node, NodeInput, ScaleInputName);
-                                WriteString(node, NodeInput, string.Empty);
-                                WriteString(node, NodeOutput, OutputName);
-                                WriteString(node, NodeOpType, "Resize");
+                // domain is written even though it is empty: opset_import[0] is the default
+                // domain, and an unset field would leave it undetermined rather than
+                // defaulted to "".
+                WriteString(opset, Domain, string.Empty);
+                WriteVarintField(opset, OpSetVersion, (ulong)OpsetVersion);
+            });
+            WriteMessage(ms, Graph, graph =>
+            {
+                WriteMessage(graph, Node, node =>
+                {
+                    // Resize takes (X, roi, scales, sizes) and accepts exactly one of
+                    // scales/sizes. An optional input is omitted by an empty entry
+                    // rather than by shortening the list, so roi and sizes are empty
+                    // strings and not missing.
+                    WriteString(node, NodeInput, InputName);
+                    WriteString(node, NodeInput, string.Empty);
+                    WriteString(node, NodeInput, ScaleInputName);
+                    WriteString(node, NodeInput, string.Empty);
+                    WriteString(node, NodeOutput, OutputName);
+                    WriteString(node, NodeOpType, "Resize");
 
-                                WriteAttribute(node, "mode", "nearest");
-                                WriteAttribute(
-                                    node,
-                                    "coordinate_transformation_mode",
-                                    "asymmetric"
-                                );
-                                WriteAttribute(node, "nearest_mode", "floor");
-                            }
-                        );
+                    WriteAttribute(node, "mode", "nearest");
+                    WriteAttribute(node, "coordinate_transformation_mode", "asymmetric");
+                    WriteAttribute(node, "nearest_mode", "floor");
+                });
 
-                        WriteMessage(
-                            graph,
-                            Initializer,
-                            tensor =>
-                            {
-                                WriteString(tensor, TensorName, ScaleInputName);
-                                WriteVarintField(tensor, TensorDataType, ElementTypeFp32);
-                                WriteVarintField(tensor, TensorDims, 4);
-                                WriteBytes(tensor, TensorRawData, scaleBytes);
-                            }
-                        );
+                WriteMessage(graph, Initializer, tensor =>
+                {
+                    WriteString(tensor, TensorName, ScaleInputName);
+                    WriteVarintField(tensor, TensorDataType, ElementTypeFp32);
+                    WriteVarintField(tensor, TensorDims, 4);
+                    WriteBytes(tensor, TensorRawData, scaleBytes);
+                });
 
-                        WriteValueInfo(graph, GraphInput, InputName, fp16);
-                        WriteValueInfo(graph, GraphOutput, OutputName, fp16);
-                    }
-                );
-            }
-        );
+                WriteValueInfo(graph, GraphInput, InputName, fp16);
+                WriteValueInfo(graph, GraphOutput, OutputName, fp16);
+            });
+        });
     }
 
     /// <summary>
@@ -201,42 +177,26 @@ internal static class TinyOnnxModel
     /// matters and no shape arithmetic does — provider selection, session caching and disposal.
     /// </summary>
     public static string WriteIdentity(string directory, bool fp16 = true) =>
-        Write(
-            directory,
-            "tiny-identity.onnx",
-            ms =>
+        Write(directory, "tiny-identity.onnx", ms =>
+        {
+            WriteVarintField(ms, IrVersion, 8);
+            WriteMessage(ms, OpsetImport, opset =>
             {
-                WriteVarintField(ms, IrVersion, 8);
-                WriteMessage(
-                    ms,
-                    OpsetImport,
-                    opset =>
-                    {
-                        WriteString(opset, Domain, string.Empty);
-                        WriteVarintField(opset, OpSetVersion, (ulong)OpsetVersion);
-                    }
-                );
-                WriteMessage(
-                    ms,
-                    Graph,
-                    graph =>
-                    {
-                        WriteMessage(
-                            graph,
-                            Node,
-                            node =>
-                            {
-                                WriteString(node, NodeInput, InputName);
-                                WriteString(node, NodeOutput, OutputName);
-                                WriteString(node, NodeOpType, "Identity");
-                            }
-                        );
-                        WriteValueInfo(graph, GraphInput, InputName, fp16);
-                        WriteValueInfo(graph, GraphOutput, OutputName, fp16);
-                    }
-                );
-            }
-        );
+                WriteString(opset, Domain, string.Empty);
+                WriteVarintField(opset, OpSetVersion, (ulong)OpsetVersion);
+            });
+            WriteMessage(ms, Graph, graph =>
+            {
+                WriteMessage(graph, Node, node =>
+                {
+                    WriteString(node, NodeInput, InputName);
+                    WriteString(node, NodeOutput, OutputName);
+                    WriteString(node, NodeOpType, "Identity");
+                });
+                WriteValueInfo(graph, GraphInput, InputName, fp16);
+                WriteValueInfo(graph, GraphOutput, OutputName, fp16);
+            });
+        });
 
     /// <summary>
     /// Writes a model whose output is not finite: <c>Div</c> by a zero initializer. Everything the
@@ -260,54 +220,38 @@ internal static class TinyOnnxModel
             ms =>
             {
                 WriteVarintField(ms, IrVersion, 8);
-                WriteMessage(
-                    ms,
-                    OpsetImport,
-                    opset =>
+                WriteMessage(ms, OpsetImport, opset =>
+                {
+                    WriteString(opset, Domain, string.Empty);
+                    WriteVarintField(opset, OpSetVersion, (ulong)OpsetVersion);
+                });
+                WriteMessage(ms, Graph, graph =>
+                {
+                    WriteMessage(graph, Node, node =>
                     {
-                        WriteString(opset, Domain, string.Empty);
-                        WriteVarintField(opset, OpSetVersion, (ulong)OpsetVersion);
-                    }
-                );
-                WriteMessage(
-                    ms,
-                    Graph,
-                    graph =>
+                        // 0/0 is NaN, x/0 is infinity: both are non-finite, and a consumer
+                        // cannot tell them apart, so both have to be rejected.
+                        WriteString(node, NodeInput, nan ? ZeroInputName : InputName);
+                        WriteString(node, NodeInput, ZeroInputName);
+                        WriteString(node, NodeOutput, OutputName);
+                        WriteString(node, NodeOpType, "Div");
+                    });
+
+                    WriteMessage(graph, Initializer, tensor =>
                     {
-                        WriteMessage(
-                            graph,
-                            Node,
-                            node =>
-                            {
-                                // 0/0 is NaN, x/0 is infinity: both are non-finite, and a consumer
-                                // cannot tell them apart, so both have to be rejected.
-                                WriteString(node, NodeInput, nan ? ZeroInputName : InputName);
-                                WriteString(node, NodeInput, ZeroInputName);
-                                WriteString(node, NodeOutput, OutputName);
-                                WriteString(node, NodeOpType, "Div");
-                            }
+                        WriteString(tensor, TensorName, ZeroInputName);
+                        WriteVarintField(
+                            tensor,
+                            TensorDataType,
+                            (ulong)(fp16 ? ElementTypeFp16 : ElementTypeFp32)
                         );
+                        WriteVarintField(tensor, TensorDims, 1);
+                        WriteBytes(tensor, TensorRawData, zero);
+                    });
 
-                        WriteMessage(
-                            graph,
-                            Initializer,
-                            tensor =>
-                            {
-                                WriteString(tensor, TensorName, ZeroInputName);
-                                WriteVarintField(
-                                    tensor,
-                                    TensorDataType,
-                                    (ulong)(fp16 ? ElementTypeFp16 : ElementTypeFp32)
-                                );
-                                WriteVarintField(tensor, TensorDims, 1);
-                                WriteBytes(tensor, TensorRawData, zero);
-                            }
-                        );
-
-                        WriteValueInfo(graph, GraphInput, InputName, fp16);
-                        WriteValueInfo(graph, GraphOutput, OutputName, fp16);
-                    }
-                );
+                    WriteValueInfo(graph, GraphInput, InputName, fp16);
+                    WriteValueInfo(graph, GraphOutput, OutputName, fp16);
+                });
             }
         );
     }
@@ -330,67 +274,50 @@ internal static class TinyOnnxModel
         int elementType,
         int[] dims,
         byte[] payload
-    ) =>
-        WriteMessage(
-            graph,
-            Initializer,
-            tensor =>
+    ) => WriteMessage(graph, Initializer, tensor =>
+        {
+            WriteString(tensor, TensorName, name);
+            WriteVarintField(tensor, TensorDataType, (ulong)elementType);
+            foreach (int dim in dims)
             {
-                WriteString(tensor, TensorName, name);
-                WriteVarintField(tensor, TensorDataType, (ulong)elementType);
-                foreach (int dim in dims)
-                {
-                    WriteVarintField(tensor, TensorDims, (ulong)dim);
-                }
-
-                WriteBytes(tensor, TensorRawData, payload);
+                WriteVarintField(tensor, TensorDims, (ulong)dim);
             }
-        );
+
+            WriteBytes(tensor, TensorRawData, payload);
+        });
 
     private static void WriteInt64Attribute(MemoryStream node, string name, long value) =>
-        WriteMessage(
-            node,
-            Attribute,
-            attr =>
-            {
-                WriteString(attr, AttributeName, name);
-                WriteVarintField(attr, AttributeInt64, (ulong)value);
-                // The ONNX checker requires the declared type of every attribute, not just its value.
-                WriteVarintField(attr, AttributeType, AttributeTypeInt);
-            }
-        );
+        WriteMessage(node, Attribute, attr =>
+        {
+            WriteString(attr, AttributeName, name);
+            WriteVarintField(attr, AttributeInt64, (ulong)value);
+            // The ONNX checker requires the declared type of every attribute, not just its value.
+            WriteVarintField(attr, AttributeType, AttributeTypeInt);
+        });
 
     /// <summary>
     /// A repeated int64 attribute, which is how opset 13's ReduceMean takes its axes. Each value is
     /// its own field entry rather than one packed blob.
     /// </summary>
     private static void WriteInt64ListAttribute(MemoryStream node, string name, int[] values) =>
-        WriteMessage(
-            node,
-            Attribute,
-            attr =>
+        WriteMessage(node, Attribute, attr =>
+        {
+            WriteString(attr, AttributeName, name);
+            foreach (int value in values)
             {
-                WriteString(attr, AttributeName, name);
-                foreach (int value in values)
-                {
-                    WriteVarintField(attr, AttributeInt64List, (ulong)value);
-                }
-
-                WriteVarintField(attr, AttributeType, AttributeTypeInts);
+                WriteVarintField(attr, AttributeInt64List, (ulong)value);
             }
-        );
+
+            WriteVarintField(attr, AttributeType, AttributeTypeInts);
+        });
 
     private static void WriteAttribute(MemoryStream node, string name, string value) =>
-        WriteMessage(
-            node,
-            Attribute,
-            attr =>
-            {
-                WriteString(attr, AttributeName, name);
-                WriteString(attr, AttributeString, value);
-                WriteVarintField(attr, AttributeType, AttributeTypeString);
-            }
-        );
+        WriteMessage(node, Attribute, attr =>
+        {
+            WriteString(attr, AttributeName, name);
+            WriteString(attr, AttributeString, value);
+            WriteVarintField(attr, AttributeType, AttributeTypeString);
+        });
 
     /// <summary>The peak-mask output name, which is the name the detector looks its result up by.</summary>
     public const string PeakMaskName = "peak_mask";
@@ -441,170 +368,126 @@ internal static class TinyOnnxModel
         bool nonFiniteProbabilities = false,
         int contextRadius = 0,
         int[]? inputDims = null
-    ) =>
-        Write(
-            directory,
-            fileName,
-            ms =>
+    ) => Write(directory, fileName, ms =>
+        {
+            WriteVarintField(ms, IrVersion, 8);
+            WriteMessage(ms, OpsetImport, opset =>
             {
-                WriteVarintField(ms, IrVersion, 8);
-                WriteMessage(
-                    ms,
-                    OpsetImport,
-                    opset =>
+                WriteString(opset, Domain, string.Empty);
+                WriteVarintField(opset, OpSetVersion, (ulong)OpsetVersion);
+            });
+            WriteMessage(ms, Graph, graph =>
+            {
+                // rowMean = mean over width, then mean over channels: [1, 3, H, W] -> [1, 1, H, 1].
+                // Width is axis 3 in NCHW, not 2 — indexing height there reduces over rows and
+                // silently produces one number per column instead of one per row.
+                WriteMessage(graph, Node, node =>
+                {
+                    WriteString(node, NodeInput, InputName);
+                    WriteString(node, NodeOutput, "mean_over_width");
+                    WriteString(node, NodeOpType, "ReduceMean");
+                    WriteInt64ListAttribute(node, "axes", [WidthAxis]);
+                    WriteInt64Attribute(node, "keepdims", 1);
+                });
+                WriteMessage(graph, Node, node =>
+                {
+                    WriteString(node, NodeInput, "mean_over_width");
+                    WriteString(node, NodeOutput, "row_mean");
+                    WriteString(node, NodeOpType, "ReduceMean");
+                    WriteInt64ListAttribute(node, "axes", [ChannelsAxis]);
+                    WriteInt64Attribute(node, "keepdims", 1);
+                });
+
+                if (contextRadius > 0)
+                {
+                    // A 1-C-in/1-C-out vertical box convolution of 2r+1 rows with pads r on
+                    // each side keeps the shape [1, 1, H, 1] and makes each row's score the
+                    // sum of the row means within r rows of it. The kernel is unnormalized so a
+                    // single 1.0 row still crosses the 0.5 threshold anywhere in its field,
+                    // which keeps the expected mask a simple band instead of a weighted ramp.
+                    int kernel = (2 * contextRadius) + 1;
+                    WriteMessage(graph, Node, node =>
                     {
-                        WriteString(opset, Domain, string.Empty);
-                        WriteVarintField(opset, OpSetVersion, (ulong)OpsetVersion);
-                    }
-                );
-                WriteMessage(
-                    ms,
-                    Graph,
-                    graph =>
+                        WriteString(node, NodeInput, "row_mean");
+                        WriteString(node, NodeInput, ConvWeightName);
+                        WriteString(node, NodeOutput, ContextRowMeanName);
+                        WriteString(node, NodeOpType, "Conv");
+                        WriteInt64ListAttribute(node, "kernel_shape", [kernel, 1]);
+                        WriteInt64ListAttribute(node, "pads", [contextRadius, 0, contextRadius, 0]);
+                    });
+                    WriteInitializer(
+                        graph,
+                        ConvWeightName,
+                        ElementTypeFp32,
+                        [1, 1, kernel, 1],
+                        Enumerable.Repeat(1f, kernel).SelectMany(BitConverter.GetBytes).ToArray()
+                    );
+                }
+
+                // Reshape drops the singleton dimensions so the row mean is [1, H].
+                WriteMessage(graph, Node, node =>
+                {
+                    WriteString(
+                        node,
+                        NodeInput,
+                        contextRadius > 0 ? ContextRowMeanName : "row_mean"
+                    );
+                    WriteString(node, NodeInput, ReshapeShapeName);
+                    WriteString(
+                        node,
+                        NodeOutput,
+                        nonFiniteProbabilities ? RowMeanFlatName : ProbabilitiesName
+                    );
+                    WriteString(node, NodeOpType, "Reshape");
+                });
+                if (nonFiniteProbabilities)
+                {
+                    // x / 0 is an infinity and 0 / 0 is a NaN; either is non-finite, and a
+                    // consumer cannot tell them apart, so both have to be rejected.
+                    WriteMessage(graph, Node, node =>
                     {
-                        // rowMean = mean over width, then mean over channels: [1, 3, H, W] -> [1, 1, H, 1].
-                        // Width is axis 3 in NCHW, not 2 — indexing height there reduces over rows and
-                        // silently produces one number per column instead of one per row.
-                        WriteMessage(
-                            graph,
-                            Node,
-                            node =>
-                            {
-                                WriteString(node, NodeInput, InputName);
-                                WriteString(node, NodeOutput, "mean_over_width");
-                                WriteString(node, NodeOpType, "ReduceMean");
-                                WriteInt64ListAttribute(node, "axes", [WidthAxis]);
-                                WriteInt64Attribute(node, "keepdims", 1);
-                            }
-                        );
-                        WriteMessage(
-                            graph,
-                            Node,
-                            node =>
-                            {
-                                WriteString(node, NodeInput, "mean_over_width");
-                                WriteString(node, NodeOutput, "row_mean");
-                                WriteString(node, NodeOpType, "ReduceMean");
-                                WriteInt64ListAttribute(node, "axes", [ChannelsAxis]);
-                                WriteInt64Attribute(node, "keepdims", 1);
-                            }
-                        );
+                        WriteString(node, NodeInput, RowMeanFlatName);
+                        WriteString(node, NodeInput, ZeroInputName);
+                        WriteString(node, NodeOutput, ProbabilitiesName);
+                        WriteString(node, NodeOpType, "Div");
+                    });
+                    WriteInitializer(
+                        graph,
+                        ZeroInputName,
+                        ElementTypeFp32,
+                        [1],
+                        BitConverter.GetBytes(0f)
+                    );
+                }
 
-                        if (contextRadius > 0)
-                        {
-                            // A 1-C-in/1-C-out vertical box convolution of 2r+1 rows with pads r on
-                            // each side keeps the shape [1, 1, H, 1] and makes each row's score the
-                            // sum of the row means within r rows of it. The kernel is unnormalized so a
-                            // single 1.0 row still crosses the 0.5 threshold anywhere in its field,
-                            // which keeps the expected mask a simple band instead of a weighted ramp.
-                            int kernel = (2 * contextRadius) + 1;
-                            WriteMessage(
-                                graph,
-                                Node,
-                                node =>
-                                {
-                                    WriteString(node, NodeInput, "row_mean");
-                                    WriteString(node, NodeInput, ConvWeightName);
-                                    WriteString(node, NodeOutput, ContextRowMeanName);
-                                    WriteString(node, NodeOpType, "Conv");
-                                    WriteInt64ListAttribute(node, "kernel_shape", [kernel, 1]);
-                                    WriteInt64ListAttribute(
-                                        node,
-                                        "pads",
-                                        [contextRadius, 0, contextRadius, 0]
-                                    );
-                                }
-                            );
-                            WriteInitializer(
-                                graph,
-                                ConvWeightName,
-                                ElementTypeFp32,
-                                [1, 1, kernel, 1],
-                                Enumerable
-                                    .Repeat(1f, kernel)
-                                    .SelectMany(BitConverter.GetBytes)
-                                    .ToArray()
-                            );
-                        }
+                WriteMessage(graph, Node, node =>
+                {
+                    WriteString(node, NodeInput, ProbabilitiesName);
+                    WriteString(node, NodeInput, ThresholdName);
+                    WriteString(node, NodeOutput, PeakMaskName);
+                    WriteString(node, NodeOpType, "Greater");
+                });
 
-                        // Reshape drops the singleton dimensions so the row mean is [1, H].
-                        WriteMessage(
-                            graph,
-                            Node,
-                            node =>
-                            {
-                                WriteString(
-                                    node,
-                                    NodeInput,
-                                    contextRadius > 0 ? ContextRowMeanName : "row_mean"
-                                );
-                                WriteString(node, NodeInput, ReshapeShapeName);
-                                WriteString(
-                                    node,
-                                    NodeOutput,
-                                    nonFiniteProbabilities ? RowMeanFlatName : ProbabilitiesName
-                                );
-                                WriteString(node, NodeOpType, "Reshape");
-                            }
-                        );
-                        if (nonFiniteProbabilities)
-                        {
-                            // x / 0 is an infinity and 0 / 0 is a NaN; either is non-finite, and a
-                            // consumer cannot tell them apart, so both have to be rejected.
-                            WriteMessage(
-                                graph,
-                                Node,
-                                node =>
-                                {
-                                    WriteString(node, NodeInput, RowMeanFlatName);
-                                    WriteString(node, NodeInput, ZeroInputName);
-                                    WriteString(node, NodeOutput, ProbabilitiesName);
-                                    WriteString(node, NodeOpType, "Div");
-                                }
-                            );
-                            WriteInitializer(
-                                graph,
-                                ZeroInputName,
-                                ElementTypeFp32,
-                                [1],
-                                BitConverter.GetBytes(0f)
-                            );
-                        }
-
-                        WriteMessage(
-                            graph,
-                            Node,
-                            node =>
-                            {
-                                WriteString(node, NodeInput, ProbabilitiesName);
-                                WriteString(node, NodeInput, ThresholdName);
-                                WriteString(node, NodeOutput, PeakMaskName);
-                                WriteString(node, NodeOpType, "Greater");
-                            }
-                        );
-
-                        WriteInitializer(
-                            graph,
-                            ReshapeShapeName,
-                            ElementTypeInt64,
-                            [2],
-                            BitConverter.GetBytes(1L).Concat(BitConverter.GetBytes(-1L)).ToArray()
-                        );
-                        WriteInitializer(
-                            graph,
-                            ThresholdName,
-                            ElementTypeFp32,
-                            [1],
-                            BitConverter.GetBytes(0.5f)
-                        );
-
-                        WriteValueInfo(graph, GraphInput, InputName, fp16: false, dims: inputDims);
-                        WriteValueInfo(graph, GraphOutput, PeakMaskName, fp16: false, asBool: true);
-                        WriteValueInfo(graph, GraphOutput, ProbabilitiesName, fp16: false);
-                    }
+                WriteInitializer(
+                    graph,
+                    ReshapeShapeName,
+                    ElementTypeInt64,
+                    [2],
+                    BitConverter.GetBytes(1L).Concat(BitConverter.GetBytes(-1L)).ToArray()
                 );
-            }
-        );
+                WriteInitializer(
+                    graph,
+                    ThresholdName,
+                    ElementTypeFp32,
+                    [1],
+                    BitConverter.GetBytes(0.5f)
+                );
+
+                WriteValueInfo(graph, GraphInput, InputName, fp16: false, dims: inputDims);
+                WriteValueInfo(graph, GraphOutput, PeakMaskName, fp16: false, asBool: true);
+                WriteValueInfo(graph, GraphOutput, ProbabilitiesName, fp16: false);
+            });
+        });
 
     private static void WriteValueInfo(
         MemoryStream graph,
@@ -613,76 +496,51 @@ internal static class TinyOnnxModel
         bool fp16,
         bool asBool = false,
         int[]? dims = null
-    ) =>
-        WriteMessage(
-            graph,
-            field,
-            valueInfo =>
+    ) => WriteMessage(graph, field, valueInfo =>
+        {
+            WriteString(valueInfo, ValueInfoName, name);
+            WriteMessage(valueInfo, ValueInfoType, type =>
             {
-                WriteString(valueInfo, ValueInfoName, name);
-                WriteMessage(
-                    valueInfo,
-                    ValueInfoType,
-                    type =>
-                    {
-                        WriteMessage(
-                            type,
-                            TensorType,
-                            tensor =>
-                            {
-                                // A comparison op emits bool, and the declared type has to agree or
-                                // the graph does not load.
-                                int elementType =
-                                    asBool ? ElementTypeBool
-                                    : fp16 ? ElementTypeFp16
-                                    : ElementTypeFp32;
-                                WriteVarintField(tensor, TensorElemType, (ulong)elementType);
+                WriteMessage(type, TensorType, tensor =>
+                {
+                    // A comparison op emits bool, and the declared type has to agree or
+                    // the graph does not load.
+                    int elementType =
+                        asBool ? ElementTypeBool
+                        : fp16 ? ElementTypeFp16
+                        : ElementTypeFp32;
+                    WriteVarintField(tensor, TensorElemType, (ulong)elementType);
 
-                                if (dims is not null)
+                    if (dims is not null)
+                    {
+                        WriteMessage(tensor, TypeProtoTensorShape, shape =>
+                        {
+                            foreach (int dim in dims)
+                            {
+                                WriteMessage(shape, TensorShapeDim, dimension =>
                                 {
-                                    WriteMessage(
-                                        tensor,
-                                        TypeProtoTensorShape,
-                                        shape =>
-                                        {
-                                            foreach (int dim in dims)
-                                            {
-                                                WriteMessage(
-                                                    shape,
-                                                    TensorShapeDim,
-                                                    dimension =>
-                                                    {
-                                                        if (dim > 0)
-                                                        {
-                                                            WriteVarintField(
-                                                                dimension,
-                                                                TensorShapeDimensionDimValue,
-                                                                (ulong)dim
-                                                            );
-                                                        }
-                                                        else
-                                                        {
-                                                            // A non-positive dimension is dynamic;
-                                                            // ONNX Runtime reports it as -1 in
-                                                            // NodeMetadata.Dimensions.
-                                                            WriteString(
-                                                                dimension,
-                                                                TensorShapeDimensionDimParam,
-                                                                "dyn"
-                                                            );
-                                                        }
-                                                    }
-                                                );
-                                            }
-                                        }
-                                    );
-                                }
+                                    if (dim > 0)
+                                    {
+                                        WriteVarintField(
+                                            dimension,
+                                            TensorShapeDimensionDimValue,
+                                            (ulong)dim
+                                        );
+                                    }
+                                    else
+                                    {
+                                        // A non-positive dimension is dynamic;
+                                        // ONNX Runtime reports it as -1 in
+                                        // NodeMetadata.Dimensions.
+                                        WriteString(dimension, TensorShapeDimensionDimParam, "dyn");
+                                    }
+                                });
                             }
-                        );
+                        });
                     }
-                );
-            }
-        );
+                });
+            });
+        });
 
     private static string Write(string directory, string fileName, Action<MemoryStream> writeModel)
     {

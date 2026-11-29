@@ -126,15 +126,15 @@ public sealed class DeviceMemoryCalibrator(
     /// caller which only needs the profile reader — the tests, a host that measures in process — keeps
     /// working unchanged.
     /// </summary>
-    private readonly IDeviceMemoryBenchmarkProcessRunner runner =
-        benchmarkRunner ?? NoDeviceMemoryBenchmarkProcessRunner.Instance;
+    private readonly IDeviceMemoryBenchmarkProcessRunner runner = benchmarkRunner
+        ?? NoDeviceMemoryBenchmarkProcessRunner.Instance;
 
     /// <summary>
     /// Where the usage figures the benchmark differences come from, or the real sampler. Optional for
     /// the same reason as the runner: a caller that only reads profiles never samples anything.
     /// </summary>
-    private readonly IDeviceMemorySampler sampler =
-        deviceMemorySampler ?? DeviceMemorySampler.Instance;
+    private readonly IDeviceMemorySampler sampler = deviceMemorySampler
+        ?? DeviceMemorySampler.Instance;
 
     /// <summary>
     /// Bumped whenever the built-in coefficients or the measurement method change, so a profile
@@ -707,8 +707,8 @@ public sealed class DeviceMemoryCalibrator(
             }
 
             return JsonSerializer.Deserialize<Dictionary<string, Dictionary<string, bool>>>(
-                    File.ReadAllText(path)
-                ) ?? new Dictionary<string, Dictionary<string, bool>>(StringComparer.Ordinal);
+                File.ReadAllText(path)
+            ) ?? new Dictionary<string, Dictionary<string, bool>>(StringComparer.Ordinal);
         }
         catch (Exception)
         {
@@ -751,10 +751,9 @@ public sealed class DeviceMemoryCalibrator(
             // A fingerprint with unknown device details still works, it just matches less often
         }
 
-        string runtimeVersion =
-            typeof(Microsoft.ML.OnnxRuntime.InferenceSession)
-                .Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()
-                ?.InformationalVersion
+        string runtimeVersion = typeof(Microsoft.ML.OnnxRuntime.InferenceSession)
+            .Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()
+            ?.InformationalVersion
             ?? "0";
         // Trim the source-hash suffix MSBuild appends to informational versions
         int plus = runtimeVersion.IndexOf('+', StringComparison.Ordinal);
@@ -1008,10 +1007,8 @@ public sealed class DeviceMemoryCalibrator(
     {
         byte[] input = new byte[n * n * 3];
         Random.Shared.NextBytes(input);
-        return sampler.Measure(
-            deviceId,
-            () =>
-                OnnxTiler.UpscaleTile(input, n, n, scale, session, default, targetW: n, targetH: n)
+        return sampler.Measure(deviceId, () =>
+            OnnxTiler.UpscaleTile(input, n, n, scale, session, default, targetW: n, targetH: n)
         );
     }
 
@@ -1066,13 +1063,12 @@ public sealed class DeviceMemoryCalibrator(
             return null;
         }
 
-        string? model =
-            candidates.FirstOrDefault(f =>
-            {
-                string name = Path.GetFileName(f);
-                return name.Contains("ESRGAN", StringComparison.OrdinalIgnoreCase)
-                    && name.Contains("MangaJaNai", StringComparison.OrdinalIgnoreCase);
-            }) ?? candidates[0];
+        string? model = candidates.FirstOrDefault(f =>
+        {
+            string name = Path.GetFileName(f);
+            return name.Contains("ESRGAN", StringComparison.OrdinalIgnoreCase)
+                && name.Contains("MangaJaNai", StringComparison.OrdinalIgnoreCase);
+        }) ?? candidates[0];
 
         // A calibration model that does not even fit the largest benchmark tile tells us nothing.
         long fileBytes = new FileInfo(model).Length;

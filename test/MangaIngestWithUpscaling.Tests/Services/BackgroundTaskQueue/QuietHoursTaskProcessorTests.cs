@@ -144,16 +144,13 @@ public class UpscaleTaskProcessorQuietHoursTests : QuietHoursProcessorTestsBase
 
             return Task.CompletedTask;
         };
-        return (
-            first,
-            () =>
+        return (first, () =>
+        {
+            lock (ids)
             {
-                lock (ids)
-                {
-                    return [.. ids];
-                }
+                return [.. ids];
             }
-        );
+        });
     }
 
     /// <summary>

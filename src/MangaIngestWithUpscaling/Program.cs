@@ -54,14 +54,11 @@ if (!builder.Environment.IsDevelopment())
         });
 
         options.ListenAnyIP(8080);
-        options.ListenAnyIP(
-            8081,
-            listenOptions =>
-            {
-                // fallback to allow HTTP/2 only, necessary for gRPC
-                listenOptions.Protocols = HttpProtocols.Http2;
-            }
-        );
+        options.ListenAnyIP(8081, listenOptions =>
+        {
+            // fallback to allow HTTP/2 only, necessary for gRPC
+            listenOptions.Protocols = HttpProtocols.Http2;
+        });
     });
 }
 
@@ -175,117 +172,111 @@ authBuilder.AddIdentityCookies();
 // Conditionally add OIDC authentication
 if (builder.Configuration.GetValue<bool>("OIDC:Enabled"))
 {
-    authBuilder.AddOpenIdConnect(
-        OpenIdConnectDefaults.AuthenticationScheme,
-        options => // Use the constant for scheme name, "OIDC"
-        {
-            builder.Configuration.GetSection("OIDC").Bind(options);
-            options.ResponseType = OpenIdConnectResponseType.Code;
-            options.SaveTokens = true;
-            options.GetClaimsFromUserInfoEndpoint = true;
-            options.UseTokenLifetime = false;
-            options.Scope.Add("openid");
-            options.Scope.Add("profile");
-            options.Scope.Add("email");
+    authBuilder.AddOpenIdConnect(OpenIdConnectDefaults.AuthenticationScheme, options => // Use the constant for scheme name, "OIDC"
+    {
+        builder.Configuration.GetSection("OIDC").Bind(options);
+        options.ResponseType = OpenIdConnectResponseType.Code;
+        options.SaveTokens = true;
+        options.GetClaimsFromUserInfoEndpoint = true;
+        options.UseTokenLifetime = false;
+        options.Scope.Add("openid");
+        options.Scope.Add("profile");
+        options.Scope.Add("email");
 
-            options.Events = new OpenIdConnectEvents
+        options.Events = new OpenIdConnectEvents
+        {
+            OnRedirectToIdentityProvider = ctx =>
             {
-                OnRedirectToIdentityProvider = ctx =>
+                // Ensure redirect URIs use HTTPS when behind a reverse proxy
+                if (
+                    ctx.Request.Headers.ContainsKey("X-Forwarded-Proto")
+                    && ctx.Request.Headers["X-Forwarded-Proto"].ToString().Contains("https")
+                )
                 {
-                    // Ensure redirect URIs use HTTPS when behind a reverse proxy
+                    ctx.ProtocolMessage.RedirectUri = ctx.ProtocolMessage.RedirectUri?.Replace(
+                        "http://",
+                        "https://"
+                    );
+                }
+
+                return Task.CompletedTask;
+            },
+            OnTokenValidated = async ctx =>
+            {
+                var signInManager = ctx.HttpContext.RequestServices.GetRequiredService<
+                    SignInManager<ApplicationUser>
+                >();
+                var userManager = ctx.HttpContext.RequestServices.GetRequiredService<
+                    UserManager<ApplicationUser>
+                >();
+
+                if (ctx.Principal == null)
+                {
+                    ctx.Fail("Principal is null.");
+                    return;
+                }
+
+                string? emailClaim = ctx.Principal.FindFirstValue(ClaimTypes.Email)
+                    ?? ctx.Principal.FindFirstValue("email");
+                string? nameIdentifier = ctx.Principal.FindFirstValue(ClaimTypes.NameIdentifier);
+
+                if (emailClaim != null && nameIdentifier != null)
+                {
+                    ApplicationUser? user = await userManager.FindByEmailAsync(emailClaim);
+                    if (user == null)
+                    {
+                        user = new ApplicationUser
+                        {
+                            UserName = emailClaim,
+                            Email = emailClaim,
+                            EmailConfirmed = true,
+                        };
+                        IdentityResult createUserResult = await userManager.CreateAsync(user);
+                        if (!createUserResult.Succeeded)
+                        {
+                            ctx.Fail(
+                                $"Failed to create user: {string.Join(", ", createUserResult.Errors.Select(e => e.Description))}"
+                            );
+                            return;
+                        }
+                    }
+
+                    var externalLoginInfo = new UserLoginInfo(
+                        ctx.Scheme.Name,
+                        nameIdentifier,
+                        ctx.Scheme.Name
+                    );
+                    IList<UserLoginInfo> logins = await userManager.GetLoginsAsync(user);
                     if (
-                        ctx.Request.Headers.ContainsKey("X-Forwarded-Proto")
-                        && ctx.Request.Headers["X-Forwarded-Proto"].ToString().Contains("https")
+                        !logins.Any(l =>
+                            l.LoginProvider == externalLoginInfo.LoginProvider
+                            && l.ProviderKey == externalLoginInfo.ProviderKey
+                        )
                     )
                     {
-                        ctx.ProtocolMessage.RedirectUri = ctx.ProtocolMessage.RedirectUri?.Replace(
-                            "http://",
-                            "https://"
+                        IdentityResult addLoginResult = await userManager.AddLoginAsync(
+                            user,
+                            externalLoginInfo
                         );
-                    }
-
-                    return Task.CompletedTask;
-                },
-                OnTokenValidated = async ctx =>
-                {
-                    var signInManager = ctx.HttpContext.RequestServices.GetRequiredService<
-                        SignInManager<ApplicationUser>
-                    >();
-                    var userManager = ctx.HttpContext.RequestServices.GetRequiredService<
-                        UserManager<ApplicationUser>
-                    >();
-
-                    if (ctx.Principal == null)
-                    {
-                        ctx.Fail("Principal is null.");
-                        return;
-                    }
-
-                    string? emailClaim =
-                        ctx.Principal.FindFirstValue(ClaimTypes.Email)
-                        ?? ctx.Principal.FindFirstValue("email");
-                    string? nameIdentifier = ctx.Principal.FindFirstValue(
-                        ClaimTypes.NameIdentifier
-                    );
-
-                    if (emailClaim != null && nameIdentifier != null)
-                    {
-                        ApplicationUser? user = await userManager.FindByEmailAsync(emailClaim);
-                        if (user == null)
+                        if (!addLoginResult.Succeeded)
                         {
-                            user = new ApplicationUser
-                            {
-                                UserName = emailClaim,
-                                Email = emailClaim,
-                                EmailConfirmed = true,
-                            };
-                            IdentityResult createUserResult = await userManager.CreateAsync(user);
-                            if (!createUserResult.Succeeded)
-                            {
-                                ctx.Fail(
-                                    $"Failed to create user: {string.Join(", ", createUserResult.Errors.Select(e => e.Description))}"
-                                );
-                                return;
-                            }
-                        }
-
-                        var externalLoginInfo = new UserLoginInfo(
-                            ctx.Scheme.Name,
-                            nameIdentifier,
-                            ctx.Scheme.Name
-                        );
-                        IList<UserLoginInfo> logins = await userManager.GetLoginsAsync(user);
-                        if (
-                            !logins.Any(l =>
-                                l.LoginProvider == externalLoginInfo.LoginProvider
-                                && l.ProviderKey == externalLoginInfo.ProviderKey
-                            )
-                        )
-                        {
-                            IdentityResult addLoginResult = await userManager.AddLoginAsync(
-                                user,
-                                externalLoginInfo
+                            ctx.Fail(
+                                $"Failed to add OIDC login to user: {string.Join(", ", addLoginResult.Errors.Select(e => e.Description))}"
                             );
-                            if (!addLoginResult.Succeeded)
-                            {
-                                ctx.Fail(
-                                    $"Failed to add OIDC login to user: {string.Join(", ", addLoginResult.Errors.Select(e => e.Description))}"
-                                );
-                                return;
-                            }
+                            return;
                         }
+                    }
 
-                        await signInManager.SignInAsync(user, false);
-                    }
-                    else
-                    {
-                        ctx.Fail("Email or NameIdentifier claim not found.");
-                        return;
-                    }
-                },
-            };
-        }
-    );
+                    await signInManager.SignInAsync(user, false);
+                }
+                else
+                {
+                    ctx.Fail("Email or NameIdentifier claim not found.");
+                    return;
+                }
+            },
+        };
+    });
 }
 
 // Register a factory to create short-lived DbContext instances for parallel/background operations

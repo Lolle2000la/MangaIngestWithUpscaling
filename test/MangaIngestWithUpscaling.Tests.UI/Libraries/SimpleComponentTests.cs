@@ -185,13 +185,10 @@ public class SimpleComponentTests : BunitContext
 
         bool isValid = false;
         var libraryChanged = EventCallback.Factory.Create<Library>(this, (lib) => { });
-        var isValidChanged = EventCallback.Factory.Create<bool>(
-            this,
-            (valid) =>
-            {
-                isValid = valid;
-            }
-        );
+        var isValidChanged = EventCallback.Factory.Create<bool>(this, (valid) =>
+        {
+            isValid = valid;
+        });
 
         // Act
         var component = Render<EditLibraryForm>(parameters =>

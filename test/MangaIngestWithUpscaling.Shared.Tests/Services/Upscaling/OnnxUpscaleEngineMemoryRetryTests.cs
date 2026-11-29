@@ -158,20 +158,17 @@ public class OnnxUpscaleEngineMemoryRetryTests : IDisposable
             .ToList();
 
         Assert.NotEmpty(attemptedSides);
-        Assert.All(
-            attemptedSides,
-            side =>
-                Assert.True(
-                    side >= OnnxTiler.EmergencyTileFloor,
-                    $"the descent attempted a {side} px tile, below the {OnnxTiler.EmergencyTileFloor} px floor: {string.Join(", ", attemptedSides)}"
-                )
+        Assert.All(attemptedSides, side =>
+            Assert.True(
+                side >= OnnxTiler.EmergencyTileFloor,
+                $"the descent attempted a {side} px tile, below the {OnnxTiler.EmergencyTileFloor} px floor: {string.Join(", ", attemptedSides)}"
+            )
         );
 
         // The floor that stopped the descent names itself in the log, which is what makes the outcome
         // diagnosable rather than only "memory pressure".
-        Assert.Contains(
-            logger.Warnings,
-            w => w.Contains($"{OnnxTiler.EmergencyTileFloor}px floor", StringComparison.Ordinal)
+        Assert.Contains(logger.Warnings, w =>
+            w.Contains($"{OnnxTiler.EmergencyTileFloor}px floor", StringComparison.Ordinal)
         );
     }
 

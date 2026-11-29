@@ -231,8 +231,7 @@ public class DeviceMemoryBenchmarkChildTests
                 .Returns(_ =>
                 {
                     // What the child does: measure and write to the store both processes share.
-                    DeviceMemoryProfile written =
-                        store.Load(dir, fingerprint)?.Clone()
+                    DeviceMemoryProfile written = store.Load(dir, fingerprint)?.Clone()
                         ?? new DeviceMemoryProfile { Fingerprint = fingerprint };
                     written.Models[DeviceMemoryProfile.ModelKey(model, size)] =
                         new ModelMemoryProfile

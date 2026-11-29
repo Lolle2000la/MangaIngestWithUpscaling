@@ -214,16 +214,13 @@ public class ChapterMergeCoordinatorPublishTests : IDisposable
     )
     {
         chapter ??= CreateChapterEntity(_mergedPath, "Test Manga");
-        List<OriginalChapterPart> parts =
-            newParts?.ToList()
+        List<OriginalChapterPart> parts = newParts?.ToList()
             ?? [new OriginalChapterPart { FileName = Path.GetFileName(_newPartPath) }];
 
-        MethodInfo method =
-            typeof(ChapterMergeCoordinator).GetMethod(
-                "AddPartsToExistingMergedChapterAsync",
-                BindingFlags.NonPublic | BindingFlags.Instance
-            )
-            ?? throw new InvalidOperationException("AddPartsToExistingMergedChapterAsync is gone");
+        MethodInfo method = typeof(ChapterMergeCoordinator).GetMethod(
+            "AddPartsToExistingMergedChapterAsync",
+            BindingFlags.NonPublic | BindingFlags.Instance
+        ) ?? throw new InvalidOperationException("AddPartsToExistingMergedChapterAsync is gone");
 
         var task = (Task)
             method.Invoke(
@@ -273,9 +270,8 @@ public class ChapterMergeCoordinatorPublishTests : IDisposable
 
     private void AssertNoTempSibling()
     {
-        Assert.DoesNotContain(
-            Directory.GetFiles(_seriesDir),
-            path => path.EndsWith(".tmp", StringComparison.Ordinal)
+        Assert.DoesNotContain(Directory.GetFiles(_seriesDir), path =>
+            path.EndsWith(".tmp", StringComparison.Ordinal)
         );
     }
 }

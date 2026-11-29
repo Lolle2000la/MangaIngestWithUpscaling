@@ -24,41 +24,32 @@ public static class CbzCleanupHelpers
             if (!File.Exists(cbzPath))
                 return false;
 
-            return await RewriteThroughSiblingCopyAsync(
-                cbzPath,
-                fileSystem,
-                logger,
-                archive =>
+            return await RewriteThroughSiblingCopyAsync(cbzPath, fileSystem, logger, archive =>
+            {
+                var entry = archive.GetEntry(imageName);
+                if (entry == null)
                 {
-                    var entry = archive.GetEntry(imageName);
-                    if (entry == null)
-                    {
-                        // Try to find by name without path
-                        var nameOnly = Path.GetFileName(imageName);
-                        entry = archive.Entries.FirstOrDefault(e =>
-                            Path.GetFileName(e.FullName) == nameOnly
-                        );
-                    }
-
-                    if (entry == null)
-                    {
-                        logger?.LogWarning(
-                            "Image {ImageName} not found in {Cbz}",
-                            imageName,
-                            cbzPath
-                        );
-                        return false;
-                    }
-
-                    logger?.LogInformation(
-                        "Removing matching image from {Cbz}: {EntryFullName}",
-                        cbzPath,
-                        entry.FullName
+                    // Try to find by name without path
+                    var nameOnly = Path.GetFileName(imageName);
+                    entry = archive.Entries.FirstOrDefault(e =>
+                        Path.GetFileName(e.FullName) == nameOnly
                     );
-                    entry.Delete();
-                    return true;
                 }
-            );
+
+                if (entry == null)
+                {
+                    logger?.LogWarning("Image {ImageName} not found in {Cbz}", imageName, cbzPath);
+                    return false;
+                }
+
+                logger?.LogInformation(
+                    "Removing matching image from {Cbz}: {EntryFullName}",
+                    cbzPath,
+                    entry.FullName
+                );
+                entry.Delete();
+                return true;
+            });
         }
         catch (Exception ex)
         {
@@ -89,79 +80,72 @@ public static class CbzCleanupHelpers
             if (!File.Exists(cbzPath))
                 return false;
 
-            return await RewriteThroughSiblingCopyAsync(
-                cbzPath,
-                fileSystem,
-                logger,
-                archive =>
-                {
-                    // Get the base name without extension from the original image
-                    var baseNameWithoutExt = Path.GetFileNameWithoutExtension(imageName);
-                    var directoryName = Path.GetDirectoryName(imageName);
+            return await RewriteThroughSiblingCopyAsync(cbzPath, fileSystem, logger, archive =>
+            {
+                // Get the base name without extension from the original image
+                var baseNameWithoutExt = Path.GetFileNameWithoutExtension(imageName);
+                var directoryName = Path.GetDirectoryName(imageName);
 
-                    // Find an image entry that matches the base name but potentially has a different extension
-                    var entry = archive
-                        .Entries.Where(e => !string.IsNullOrEmpty(e.Name)) // skip directories
+                // Find an image entry that matches the base name but potentially has a different extension
+                var entry = archive
+                    .Entries.Where(e => !string.IsNullOrEmpty(e.Name)) // skip directories
+                    .Where(e =>
+                        ImageConstants.IsSupportedImageExtension(Path.GetExtension(e.FullName))
+                    )
+                    .FirstOrDefault(e =>
+                    {
+                        var entryBaseName = Path.GetFileNameWithoutExtension(e.FullName);
+                        var entryDirectory = Path.GetDirectoryName(e.FullName);
+
+                        // Match both the base name and directory path
+                        return string.Equals(
+                                entryBaseName,
+                                baseNameWithoutExt,
+                                StringComparison.OrdinalIgnoreCase
+                            )
+                            && string.Equals(
+                                entryDirectory,
+                                directoryName,
+                                StringComparison.OrdinalIgnoreCase
+                            );
+                    });
+
+                if (entry == null)
+                {
+                    // Fallback: try to find by base name only (ignore directory structure)
+                    entry = archive
+                        .Entries.Where(e => !string.IsNullOrEmpty(e.Name))
                         .Where(e =>
                             ImageConstants.IsSupportedImageExtension(Path.GetExtension(e.FullName))
                         )
                         .FirstOrDefault(e =>
-                        {
-                            var entryBaseName = Path.GetFileNameWithoutExtension(e.FullName);
-                            var entryDirectory = Path.GetDirectoryName(e.FullName);
-
-                            // Match both the base name and directory path
-                            return string.Equals(
-                                    entryBaseName,
-                                    baseNameWithoutExt,
-                                    StringComparison.OrdinalIgnoreCase
-                                )
-                                && string.Equals(
-                                    entryDirectory,
-                                    directoryName,
-                                    StringComparison.OrdinalIgnoreCase
-                                );
-                        });
-
-                    if (entry == null)
-                    {
-                        // Fallback: try to find by base name only (ignore directory structure)
-                        entry = archive
-                            .Entries.Where(e => !string.IsNullOrEmpty(e.Name))
-                            .Where(e =>
-                                ImageConstants.IsSupportedImageExtension(
-                                    Path.GetExtension(e.FullName)
-                                )
+                            string.Equals(
+                                Path.GetFileNameWithoutExtension(e.FullName),
+                                baseNameWithoutExt,
+                                StringComparison.OrdinalIgnoreCase
                             )
-                            .FirstOrDefault(e =>
-                                string.Equals(
-                                    Path.GetFileNameWithoutExtension(e.FullName),
-                                    baseNameWithoutExt,
-                                    StringComparison.OrdinalIgnoreCase
-                                )
-                            );
-                    }
-
-                    if (entry == null)
-                    {
-                        logger?.LogWarning(
-                            "Image with base name {BaseImageName} not found in {Cbz}",
-                            baseNameWithoutExt,
-                            cbzPath
                         );
-                        return false;
-                    }
-
-                    logger?.LogInformation(
-                        "Removing matching image by base name from {Cbz}: {EntryFullName} (original: {OriginalName})",
-                        cbzPath,
-                        entry.FullName,
-                        imageName
-                    );
-                    entry.Delete();
-                    return true;
                 }
-            );
+
+                if (entry == null)
+                {
+                    logger?.LogWarning(
+                        "Image with base name {BaseImageName} not found in {Cbz}",
+                        baseNameWithoutExt,
+                        cbzPath
+                    );
+                    return false;
+                }
+
+                logger?.LogInformation(
+                    "Removing matching image by base name from {Cbz}: {EntryFullName} (original: {OriginalName})",
+                    cbzPath,
+                    entry.FullName,
+                    imageName
+                );
+                entry.Delete();
+                return true;
+            });
         }
         catch (Exception ex)
         {

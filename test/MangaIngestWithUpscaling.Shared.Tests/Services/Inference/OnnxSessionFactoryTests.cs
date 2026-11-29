@@ -408,11 +408,10 @@ public class OnnxSessionFactoryTests : IDisposable
 
     private static bool IsDisposed(InferenceSession session)
     {
-        FieldInfo handle =
-            typeof(InferenceSession).GetField(
-                "_nativeHandle",
-                BindingFlags.Instance | BindingFlags.NonPublic
-            )
+        FieldInfo handle = typeof(InferenceSession).GetField(
+            "_nativeHandle",
+            BindingFlags.Instance | BindingFlags.NonPublic
+        )
             ?? throw new InvalidOperationException(
                 "InferenceSession._nativeHandle was not found; the disposal probe needs updating."
             );

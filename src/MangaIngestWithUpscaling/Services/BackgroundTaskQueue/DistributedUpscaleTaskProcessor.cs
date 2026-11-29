@@ -1442,8 +1442,7 @@ public class DistributedUpscaleTaskProcessor(
                 .Include(c => c.UpscalerProfile)
                 .FirstOrDefaultAsync(c => c.Id == repairTask.ChapterId, cancellationToken);
 
-            UpscalerProfile? upscalerProfile =
-                chapter?.UpscalerProfile
+            UpscalerProfile? upscalerProfile = chapter?.UpscalerProfile
                 ?? await dbContext.UpscalerProfiles.FirstOrDefaultAsync(
                     c => c.Id == repairTask.UpscalerProfileId,
                     cancellationToken

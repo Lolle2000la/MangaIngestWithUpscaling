@@ -356,8 +356,10 @@ public class TaskQueue : ITaskQueue, IHostedService
         using IServiceScope scope = _scopeFactory.CreateScope();
         var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
 
-        int minOrder =
-            await dbContext.PersistedTasks.MinAsync(t => (int?)t.Order, cancellationToken) ?? 0;
+        int minOrder = await dbContext.PersistedTasks.MinAsync(
+            t => (int?)t.Order,
+            cancellationToken
+        ) ?? 0;
         int newOrder = minOrder - 1;
         await ReorderTaskAsync(task, newOrder);
     }

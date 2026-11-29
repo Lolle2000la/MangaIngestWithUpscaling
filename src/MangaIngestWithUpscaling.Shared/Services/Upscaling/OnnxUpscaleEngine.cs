@@ -953,8 +953,8 @@ public class OnnxUpscaleEngine(
         // which copies exist).
         bool preferFp32 = !useFp16;
 
-        IReadOnlyList<ModelArchitecture> preferredArchs =
-            architecturePreference ?? ModelArchitecturePreference.Default;
+        IReadOnlyList<ModelArchitecture> preferredArchs = architecturePreference
+            ?? ModelArchitecturePreference.Default;
 
         if (isGrayscale)
         {

@@ -372,10 +372,9 @@ public static class EngineIdentity
     private static IEnumerable<string> NativeRuntimeLibraryCandidates()
     {
         string assemblyLocation = typeof(InferenceSession).Assembly.Location;
-        string baseDir =
-            Path.GetDirectoryName(
-                string.IsNullOrEmpty(assemblyLocation) ? AppContext.BaseDirectory : assemblyLocation
-            ) ?? AppContext.BaseDirectory;
+        string baseDir = Path.GetDirectoryName(
+            string.IsNullOrEmpty(assemblyLocation) ? AppContext.BaseDirectory : assemblyLocation
+        ) ?? AppContext.BaseDirectory;
         string rid = RuntimeInformation.RuntimeIdentifier;
 
         string os =

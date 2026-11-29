@@ -42,8 +42,8 @@ public sealed class EngineIdentityProvider(
                 // Resolve the actual accelerator backend rather than the Auto preference:
                 // two default deployments on different hardware (e.g. CUDA vs WebGPU) must not
                 // share an identity or blend pages into a single chapter.
-                GpuBackend effectiveBackend =
-                    sessionFactory?.GetEffectiveBackend() ?? config.Value.PreferredGpuBackend;
+                GpuBackend effectiveBackend = sessionFactory?.GetEffectiveBackend()
+                    ?? config.Value.PreferredGpuBackend;
 
                 // Recomputed when the backend changes. GetEffectiveBackend is deliberately not
                 // final: a CPU resolution produced by a transient probe failure is retried, so once
@@ -76,8 +76,8 @@ public sealed class EngineIdentityProvider(
                 // but a different execution provider must not share one. Recomputed when the
                 // backend changes, exactly like Upscaler — a resolution produced by a transient
                 // probe failure is deliberately retried.
-                GpuBackend effectiveBackend =
-                    sessionFactory?.GetEffectiveBackend() ?? config.Value.PreferredGpuBackend;
+                GpuBackend effectiveBackend = sessionFactory?.GetEffectiveBackend()
+                    ?? config.Value.PreferredGpuBackend;
 
                 if (_detector is not null && _detectorBackend == effectiveBackend)
                 {

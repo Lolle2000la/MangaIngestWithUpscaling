@@ -49,9 +49,8 @@ public class PeriodicIngestWatcherTests
         // observed exception and the retry message — not merely "some log call happened".
         await watcher.RunOnceAsync(CancellationToken.None);
 
-        var logCall = Assert.Single(
-            logger.ReceivedCalls(),
-            call => call.GetMethodInfo().Name == "Log"
+        var logCall = Assert.Single(logger.ReceivedCalls(), call =>
+            call.GetMethodInfo().Name == "Log"
         );
         object?[] arguments = logCall.GetArguments();
         Assert.Equal(LogLevel.Error, arguments[0]);

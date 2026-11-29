@@ -80,82 +80,78 @@ public class ApplyImageFiltersTask : BaseTask
         // above, and the path properties dereference Manga.Library.
         var chapters = await chaptersQuery.ToListAsync(cancellationToken);
 
-        await Parallel.ForEachAsync(
-            chapters,
-            cancellationToken,
-            async (chapter, token) =>
+        await Parallel.ForEachAsync(chapters, cancellationToken, async (chapter, token) =>
+        {
+            try
             {
-                try
+                // Build paths for original and upscaled chapters
+                string originalPath = chapter.NotUpscaledFullPath;
+                string? upscaledPath = null;
+
+                if (chapter.IsUpscaled && !string.IsNullOrEmpty(library.UpscaledLibraryPath))
                 {
-                    // Build paths for original and upscaled chapters
-                    string originalPath = chapter.NotUpscaledFullPath;
-                    string? upscaledPath = null;
-
-                    if (chapter.IsUpscaled && !string.IsNullOrEmpty(library.UpscaledLibraryPath))
+                    upscaledPath = chapter.UpscaledFullPath;
+                    if (!File.Exists(upscaledPath))
                     {
-                        upscaledPath = chapter.UpscaledFullPath;
-                        if (!File.Exists(upscaledPath))
-                        {
-                            upscaledPath = null; // Don't pass invalid path
-                        }
-                    }
-
-                    // Apply filters to both original and upscaled using the new optimized method
-                    if (File.Exists(originalPath))
-                    {
-                        var result = await imageFilterService.ApplyFiltersToChapterAsync(
-                            originalPath,
-                            upscaledPath,
-                            library.FilteredImages,
-                            token
-                        );
-
-                        // Atomically increment the total filtered images
-                        Interlocked.Add(ref filteredImages, result.FilteredCount);
-
-                        if (result.FilteredCount > 0)
-                        {
-                            var message =
-                                upscaledPath != null
-                                    ? $"Filtered {result.FilteredCount} images from chapter {chapter.FileName} (both original and upscaled)"
-                                    : $"Filtered {result.FilteredCount} images from original chapter {chapter.FileName}";
-                            logger.LogInformation(message);
-                        }
-                    }
-                    else
-                    {
-                        logger.LogWarning(
-                            "Original chapter file not found: {OriginalPath}",
-                            originalPath
-                        );
-                    }
-
-                    // Use Interlocked for thread-safe increment of processed chapters
-                    int currentCount = Interlocked.Increment(ref processedChapters);
-
-                    // Use a lock to update the progress object
-                    lock (Progress)
-                    {
-                        Progress.Current = currentCount;
-                        // Progress.StatusMessage = $"Processed: {chapter.FileName}";
-                    }
-
-                    if (currentCount % 10 == 0)
-                    {
-                        logger.LogInformation(
-                            "Progress: {ProcessedChapters}/{TotalChapters} chapters processed, {FilteredImages} images filtered",
-                            currentCount,
-                            filteredImages,
-                            totalChapters
-                        );
+                        upscaledPath = null; // Don't pass invalid path
                     }
                 }
-                catch (Exception ex)
+
+                // Apply filters to both original and upscaled using the new optimized method
+                if (File.Exists(originalPath))
                 {
-                    logger.LogError(ex, "Error processing chapter {ChapterFile}", chapter.FileName);
+                    var result = await imageFilterService.ApplyFiltersToChapterAsync(
+                        originalPath,
+                        upscaledPath,
+                        library.FilteredImages,
+                        token
+                    );
+
+                    // Atomically increment the total filtered images
+                    Interlocked.Add(ref filteredImages, result.FilteredCount);
+
+                    if (result.FilteredCount > 0)
+                    {
+                        var message =
+                            upscaledPath != null
+                                ? $"Filtered {result.FilteredCount} images from chapter {chapter.FileName} (both original and upscaled)"
+                                : $"Filtered {result.FilteredCount} images from original chapter {chapter.FileName}";
+                        logger.LogInformation(message);
+                    }
+                }
+                else
+                {
+                    logger.LogWarning(
+                        "Original chapter file not found: {OriginalPath}",
+                        originalPath
+                    );
+                }
+
+                // Use Interlocked for thread-safe increment of processed chapters
+                int currentCount = Interlocked.Increment(ref processedChapters);
+
+                // Use a lock to update the progress object
+                lock (Progress)
+                {
+                    Progress.Current = currentCount;
+                    // Progress.StatusMessage = $"Processed: {chapter.FileName}";
+                }
+
+                if (currentCount % 10 == 0)
+                {
+                    logger.LogInformation(
+                        "Progress: {ProcessedChapters}/{TotalChapters} chapters processed, {FilteredImages} images filtered",
+                        currentCount,
+                        filteredImages,
+                        totalChapters
+                    );
                 }
             }
-        );
+            catch (Exception ex)
+            {
+                logger.LogError(ex, "Error processing chapter {ChapterFile}", chapter.FileName);
+            }
+        });
 
         // Update occurrence counts for filtered images
         foreach (var filteredImage in library.FilteredImages.Where(f => f.OccurrenceCount > 0))

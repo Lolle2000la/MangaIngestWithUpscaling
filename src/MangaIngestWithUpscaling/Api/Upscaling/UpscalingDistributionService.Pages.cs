@@ -1597,9 +1597,10 @@ public partial class UpscalingDistributionService
                 // Prefer the task's profile, which is also what the delegation response hands the worker
                 // as its engine profile, so the page descriptors/identity and the produced output agree.
                 // The chapter's profile is only a fallback if the task's profile was removed.
-                SharedUpscalerProfile? profile =
-                    await LoadProfileAsync(repairTask.UpscalerProfileId, ct)
-                    ?? chapter.UpscalerProfile;
+                SharedUpscalerProfile? profile = await LoadProfileAsync(
+                    repairTask.UpscalerProfileId,
+                    ct
+                ) ?? chapter.UpscalerProfile;
                 if (profile is null)
                 {
                     return null;

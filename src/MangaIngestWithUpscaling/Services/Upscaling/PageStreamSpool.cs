@@ -127,9 +127,8 @@ public sealed class PageStreamSpool : IPageSpoolStore
     {
         while (true)
         {
-            PageStreamSession session = _sessions.GetOrAdd(
-                taskId,
-                _ => NewSession(taskId, identity, engineIdentity, pageCount)
+            PageStreamSession session = _sessions.GetOrAdd(taskId, _ =>
+                NewSession(taskId, identity, engineIdentity, pageCount)
             );
 
             string? discardedDirectory = null;

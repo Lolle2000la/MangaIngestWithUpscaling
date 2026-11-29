@@ -190,9 +190,8 @@ public class RemoteTaskProcessor(IServiceScopeFactory serviceScopeFactory) : Bac
     ///     worker meets a server from the other side of the upgrade cutover.
     /// </summary>
     private static bool CarriesUnimplemented(Exception ex) =>
-        ExceptionChain.Contains(
-            ex,
-            current => current is RpcException { StatusCode: StatusCode.Unimplemented }
+        ExceptionChain.Contains(ex, current =>
+            current is RpcException { StatusCode: StatusCode.Unimplemented }
         );
 
     /// <summary>
