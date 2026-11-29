@@ -9,7 +9,7 @@ public class ImageConstantsTests
     {
         byte[] jpegHeader = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
         var result = ImageConstants.DetectImageFormatFromHeader(jpegHeader);
-        Assert.Equal(".jpg", result);
+        Assert.Equal(ImageFormat.Jpeg, result);
     }
 
     [Fact]
@@ -17,7 +17,7 @@ public class ImageConstantsTests
     {
         byte[] pngHeader = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
         var result = ImageConstants.DetectImageFormatFromHeader(pngHeader);
-        Assert.Equal(".png", result);
+        Assert.Equal(ImageFormat.Png, result);
     }
 
     [Fact]
@@ -39,7 +39,7 @@ public class ImageConstantsTests
             0x50, // WEBP
         ];
         var result = ImageConstants.DetectImageFormatFromHeader(webpHeader);
-        Assert.Equal(".webp", result);
+        Assert.Equal(ImageFormat.Webp, result);
     }
 
     [Fact]
@@ -47,7 +47,7 @@ public class ImageConstantsTests
     {
         byte[] bmpHeader = [0x42, 0x4D, 0x00, 0x00];
         var result = ImageConstants.DetectImageFormatFromHeader(bmpHeader);
-        Assert.Equal(".bmp", result);
+        Assert.Equal(ImageFormat.Bmp, result);
     }
 
     [Fact]
@@ -55,7 +55,7 @@ public class ImageConstantsTests
     {
         byte[] tiffHeader = [0x49, 0x49, 0x2A, 0x00];
         var result = ImageConstants.DetectImageFormatFromHeader(tiffHeader);
-        Assert.Equal(".tiff", result);
+        Assert.Equal(ImageFormat.Tiff, result);
     }
 
     [Fact]
@@ -63,7 +63,7 @@ public class ImageConstantsTests
     {
         byte[] tiffHeader = [0x4D, 0x4D, 0x00, 0x2A];
         var result = ImageConstants.DetectImageFormatFromHeader(tiffHeader);
-        Assert.Equal(".tiff", result);
+        Assert.Equal(ImageFormat.Tiff, result);
     }
 
     [Fact]
@@ -85,7 +85,7 @@ public class ImageConstantsTests
             0x66, // avif
         ];
         var result = ImageConstants.DetectImageFormatFromHeader(avifHeader);
-        Assert.Equal(".avif", result);
+        Assert.Equal(ImageFormat.Avif, result);
     }
 
     [Fact]
@@ -129,7 +129,7 @@ public class ImageConstantsTests
             File.WriteAllBytes(tempFile, jpegHeader);
 
             var result = ImageConstants.DetectImageFormatFromFile(tempFile);
-            Assert.Equal(".jpg", result);
+            Assert.Equal(ImageFormat.Jpeg, result);
         }
         finally
         {
@@ -148,7 +148,7 @@ public class ImageConstantsTests
             File.WriteAllBytes(tempFile, pngHeader);
 
             var result = ImageConstants.DetectImageFormatFromFile(tempFile);
-            Assert.Equal(".png", result);
+            Assert.Equal(ImageFormat.Png, result);
         }
         finally
         {
@@ -181,12 +181,73 @@ public class ImageConstantsTests
             File.WriteAllBytes(tempFile, webpHeader);
 
             var result = ImageConstants.DetectImageFormatFromFile(tempFile);
-            Assert.Equal(".webp", result);
+            Assert.Equal(ImageFormat.Webp, result);
         }
         finally
         {
             if (File.Exists(tempFile))
                 File.Delete(tempFile);
         }
+    }
+
+    [Fact]
+    public void EveryImageFormatMember_IsReachableThroughTheFormatTable()
+    {
+        HashSet<ImageFormat> reachable = ImageConstants.FormatByExtension.Values.ToHashSet();
+
+        Assert.Equal(Enum.GetValues<ImageFormat>().Order(), reachable.Order());
+    }
+
+    [Fact]
+    public void EveryImageFormatMember_CanonicalExtensionIsSupported()
+    {
+        foreach (ImageFormat format in Enum.GetValues<ImageFormat>())
+        {
+            Assert.True(
+                ImageConstants.SupportedImageExtensions.Contains(
+                    ImageConstants.ToExtension(format)
+                ),
+                $"Canonical extension {ImageConstants.ToExtension(format)} for {format} is not in SupportedImageExtensions."
+            );
+        }
+    }
+
+    [Fact]
+    public void EverySupportedExtension_ResolvesToAFormat()
+    {
+        foreach (string extension in ImageConstants.SupportedImageExtensions)
+        {
+            Assert.True(
+                ImageConstants.TryGetFormatForExtension(extension, out _),
+                $"Supported extension {extension} has no mapped format."
+            );
+        }
+    }
+
+    [Fact]
+    public void TryGetFormatForExtension_ForCanonicalExtension_RoundTrips()
+    {
+        foreach (ImageFormat format in Enum.GetValues<ImageFormat>())
+        {
+            Assert.True(
+                ImageConstants.TryGetFormatForExtension(
+                    ImageConstants.ToExtension(format),
+                    out ImageFormat resolved
+                )
+            );
+            Assert.Equal(format, resolved);
+        }
+    }
+
+    [Fact]
+    public void SupportedImageExtensions_WhenComparedWithFormatTable_Agree()
+    {
+        Assert.Equal(
+            ImageConstants.FormatByExtension.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase),
+            ImageConstants.SupportedImageExtensions.OrderBy(
+                k => k,
+                StringComparer.OrdinalIgnoreCase
+            )
+        );
     }
 }

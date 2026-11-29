@@ -637,6 +637,29 @@ public partial class IngestProcessor(
                     continue;
                 }
 
+                // Validate the final archive: conversion and the in-place rewrites are done, so this
+                // cannot read a half-written file, and a pageless archive would otherwise become a
+                // permanently failing chapter.
+                if (
+                    ChapterArchiveValidator.Validate(convertedChapterPath)
+                    == ChapterArchiveValidationResult.NoUsablePages
+                )
+                {
+                    if (originalChapter.StorageType == ChapterStorageType.Cbz)
+                    {
+                        RejectPagelessArchive(convertedChapterPath);
+                        continue;
+                    }
+
+                    // A folder's archive is derived from the folder, which the scanner keeps seeing,
+                    // so renaming it would only re-reject on the next sweep. Keep the existing
+                    // behaviour and report the problem instead.
+                    logger.LogWarning(
+                        "Chapter archive {File} has no usable image pages, but its source is a folder. Ingesting it unchanged; folder archives need a separate follow-up.",
+                        convertedChapterPath
+                    );
+                }
+
                 // Move converted file and add chapter entity
                 var chapterEntity = new Chapter
                 {
@@ -887,6 +910,64 @@ public partial class IngestProcessor(
         {
             FileSystemHelpers.DeleteEmptySubfolders(ingestPath, logger);
         }
+    }
+
+    /// <summary>
+    /// Renames a pageless archive to <c>&lt;name&gt;.cbz.rejected</c> (or <c>.rejected.N</c>) so the
+    /// recursive ingest scan stops matching it. Existing rejected files are never overwritten.
+    /// </summary>
+    private void RejectPagelessArchive(string archivePath)
+    {
+        logger.LogWarning("Rejecting chapter archive {File}: no usable image pages", archivePath);
+
+        string rejectedPath = BuildRejectedPath(archivePath);
+        try
+        {
+            File.Move(archivePath, rejectedPath);
+        }
+        catch (Exception ex)
+        {
+            // Leave the archive in place if the rename fails; one file must not stop the ingest run.
+            logger.LogError(
+                ex,
+                "Failed to rename rejected archive {File} to {RejectedPath}. It will be retried on the next ingest sweep.",
+                archivePath,
+                rejectedPath
+            );
+        }
+    }
+
+    /// <summary>
+    /// Returns a rejected path that does not exist yet, so a repeated rejection never overwrites an
+    /// earlier artifact. No candidate ends in <c>.cbz</c>, so none is re-scanned.
+    /// </summary>
+    private string BuildRejectedPath(string archivePath)
+    {
+        string basePath = archivePath + ".rejected";
+        if (!File.Exists(basePath))
+        {
+            return basePath;
+        }
+
+        const int maxProbes = 50;
+        for (int suffix = 2; suffix <= maxProbes; suffix++)
+        {
+            string candidate = $"{basePath}.{suffix}";
+            if (!File.Exists(candidate))
+            {
+                return candidate;
+            }
+        }
+
+        // Every probed name is taken; fall back to a timestamped one rather than overwrite.
+        string timestamped = $"{basePath}.{DateTime.UtcNow:yyyyMMddHHmmssfff}";
+        logger.LogWarning(
+            "All {MaxProbes} rejected-name variants for {File} exist; using timestamped path {RejectedPath}.",
+            maxProbes,
+            archivePath,
+            timestamped
+        );
+        return timestamped;
     }
 
     /// <summary>
