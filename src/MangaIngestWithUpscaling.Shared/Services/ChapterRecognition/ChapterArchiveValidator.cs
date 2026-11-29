@@ -90,7 +90,7 @@ public static class ChapterArchiveValidator
 
         // Fail open for a format the detector cannot recognise: dropping a good chapter is worse than
         // letting a bad archive through, so a non-zero entry of such a format counts as usable.
-        if (!ImageConstants.IsContentDetectableImageExtension(extension))
+        if (!ImageConstants.TryGetFormatForExtension(extension, out _))
         {
             return true;
         }

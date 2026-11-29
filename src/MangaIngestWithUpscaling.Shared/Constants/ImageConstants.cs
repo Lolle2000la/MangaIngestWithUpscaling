@@ -6,7 +6,25 @@ namespace MangaIngestWithUpscaling.Shared.Constants;
 public static class ImageConstants
 {
     /// <summary>
-    /// File extensions for supported image formats
+    /// Accepted extension to canonical format. Aliases (.jpeg/.jpg, .tif/.tiff) share a format.
+    /// </summary>
+    internal static readonly IReadOnlyDictionary<string, ImageFormat> FormatByExtension =
+        new Dictionary<string, ImageFormat>(StringComparer.OrdinalIgnoreCase)
+        {
+            [".jpg"] = ImageFormat.Jpeg,
+            [".jpeg"] = ImageFormat.Jpeg,
+            [".png"] = ImageFormat.Png,
+            [".webp"] = ImageFormat.Webp,
+            [".bmp"] = ImageFormat.Bmp,
+            [".tiff"] = ImageFormat.Tiff,
+            [".tif"] = ImageFormat.Tiff,
+            [".avif"] = ImageFormat.Avif,
+        };
+
+    /// <summary>
+    /// File extensions for supported image formats. Keep in agreement with
+    /// <see cref="FormatByExtension"/>; guarded by
+    /// <c>ImageConstantsTests.SupportedImageExtensions_WhenComparedWithFormatTable_Agree</c>.
     /// </summary>
     public static readonly HashSet<string> SupportedImageExtensions = new(
         StringComparer.OrdinalIgnoreCase
@@ -23,42 +41,14 @@ public static class ImageConstants
     };
 
     /// <summary>
-    /// MIME type mappings for supported image formats
+    /// MIME type mappings for supported image formats, derived from <see cref="FormatByExtension"/>.
     /// </summary>
-    public static readonly Dictionary<string, string> MimeTypeMapping = new(
-        StringComparer.OrdinalIgnoreCase
-    )
-    {
-        { ".jpg", "image/jpeg" },
-        { ".jpeg", "image/jpeg" },
-        { ".png", "image/png" },
-        { ".webp", "image/webp" },
-        { ".bmp", "image/bmp" },
-        { ".tiff", "image/tiff" },
-        { ".tif", "image/tiff" },
-        { ".avif", "image/avif" },
-    };
-
-    /// <summary>
-    /// Formats <see cref="DetectImageFormatFromHeader"/> can recognise from content. Aliases such as
-    /// .jpeg/.jpg and .tif/.tiff share a format.
-    /// </summary>
-    /// <remarks>
-    /// Guarded by
-    /// <c>ImageConstantsTests.IsContentDetectableImageExtension_ForEverySupportedExtension_ReturnsTrue</c>;
-    /// keep it in sync when the detector gains or loses a format.
-    /// </remarks>
-    public static readonly HashSet<string> DetectableImageFormats = new(
-        StringComparer.OrdinalIgnoreCase
-    )
-    {
-        ".jpg",
-        ".png",
-        ".webp",
-        ".bmp",
-        ".tiff",
-        ".avif",
-    };
+    public static readonly Dictionary<string, string> MimeTypeMapping =
+        FormatByExtension.ToDictionary(
+            entry => entry.Key,
+            entry => MimeTypeFor(entry.Value),
+            StringComparer.OrdinalIgnoreCase
+        );
 
     /// <summary>
     /// Gets the MIME type for a given file extension
@@ -95,42 +85,68 @@ public static class ImageConstants
     }
 
     /// <summary>
-    /// Determines whether the content of a file with <paramref name="extension"/> can be recognised
-    /// by <see cref="DetectImageFormatFromHeader"/>.
+    /// Resolves an accepted extension to its canonical format.
     /// </summary>
-    /// <remarks>
-    /// Resolves aliases through <see cref="MimeTypeMapping"/> (.jpeg is .jpg, .tif is .tiff) because
-    /// the detector identifies format by bytes, not by extension name.
-    /// </remarks>
     /// <param name="extension">File extension (with or without dot)</param>
-    /// <returns>True if the detector can recognise content of that format</returns>
-    public static bool IsContentDetectableImageExtension(string extension)
+    /// <param name="format">The format the extension maps to, when this returns true</param>
+    /// <returns>True if the extension is a supported image format</returns>
+    public static bool TryGetFormatForExtension(string extension, out ImageFormat format)
     {
-        string? mimeType = GetMimeTypeFromExtension(extension);
-        if (mimeType is null)
-            return false;
-
-        foreach (string format in DetectableImageFormats)
+        if (string.IsNullOrEmpty(extension))
         {
-            if (
-                string.Equals(
-                    GetMimeTypeFromExtension(format),
-                    mimeType,
-                    StringComparison.OrdinalIgnoreCase
-                )
-            )
-                return true;
+            format = default;
+            return false;
         }
 
-        return false;
+        if (!extension.StartsWith('.'))
+            extension = "." + extension;
+
+        return FormatByExtension.TryGetValue(extension, out format);
     }
+
+    /// <summary>
+    /// Gets the canonical extension for a format.
+    /// </summary>
+    /// <param name="format">The image format</param>
+    /// <returns>The extension, with dot</returns>
+    public static string ToExtension(ImageFormat format) =>
+        format switch
+        {
+            ImageFormat.Jpeg => ".jpg",
+            ImageFormat.Png => ".png",
+            ImageFormat.Webp => ".webp",
+            ImageFormat.Bmp => ".bmp",
+            ImageFormat.Tiff => ".tiff",
+            ImageFormat.Avif => ".avif",
+            _ => throw new ArgumentOutOfRangeException(
+                nameof(format),
+                format,
+                "Unhandled image format."
+            ),
+        };
+
+    private static string MimeTypeFor(ImageFormat format) =>
+        format switch
+        {
+            ImageFormat.Jpeg => "image/jpeg",
+            ImageFormat.Png => "image/png",
+            ImageFormat.Webp => "image/webp",
+            ImageFormat.Bmp => "image/bmp",
+            ImageFormat.Tiff => "image/tiff",
+            ImageFormat.Avif => "image/avif",
+            _ => throw new ArgumentOutOfRangeException(
+                nameof(format),
+                format,
+                "Unhandled image format."
+            ),
+        };
 
     /// <summary>
     /// Detects the image format from the file header (magic bytes)
     /// </summary>
     /// <param name="fileBytes">The first few bytes of the file (at least 12 bytes recommended)</param>
-    /// <returns>The detected file extension (with dot) or null if format is not recognized</returns>
-    public static string? DetectImageFormatFromHeader(ReadOnlySpan<byte> fileBytes)
+    /// <returns>The detected format, or null if the format is not recognized</returns>
+    public static ImageFormat? DetectImageFormatFromHeader(ReadOnlySpan<byte> fileBytes)
     {
         if (fileBytes.Length < 2)
             return null;
@@ -142,7 +158,7 @@ public static class ImageConstants
             && fileBytes.Length >= 3
             && fileBytes[2] == 0xFF
         )
-            return ".jpg";
+            return ImageFormat.Jpeg;
 
         // PNG: 89 50 4E 47 0D 0A 1A 0A
         if (
@@ -156,7 +172,7 @@ public static class ImageConstants
             && fileBytes[6] == 0x1A
             && fileBytes[7] == 0x0A
         )
-            return ".png";
+            return ImageFormat.Png;
 
         // WebP: "RIFF" followed by file size, then "WEBP"
         if (
@@ -177,11 +193,11 @@ public static class ImageConstants
             && // B
             fileBytes[11] == 0x50
         ) // P
-            return ".webp";
+            return ImageFormat.Webp;
 
         // BMP: "BM"
         if (fileBytes[0] == 0x42 && fileBytes[1] == 0x4D)
-            return ".bmp";
+            return ImageFormat.Bmp;
 
         // TIFF: "II" (little-endian) or "MM" (big-endian)
         if (fileBytes.Length >= 4)
@@ -200,7 +216,7 @@ public static class ImageConstants
                     && fileBytes[3] == 0x2A
                 )
             )
-                return ".tiff";
+                return ImageFormat.Tiff;
         }
 
         // AVIF: starts with ftyp box
@@ -234,7 +250,7 @@ public static class ImageConstants
                         && fileBytes[15] == 0x66
                     )
                 ) // avif in compatible brands
-                    return ".avif";
+                    return ImageFormat.Avif;
             }
         }
 
@@ -242,11 +258,11 @@ public static class ImageConstants
     }
 
     /// <summary>
-    /// Detects the image format from a file and returns the correct extension
+    /// Detects the image format from a file.
     /// </summary>
     /// <param name="filePath">Path to the image file</param>
-    /// <returns>The detected file extension (with dot) or null if format is not recognized</returns>
-    public static string? DetectImageFormatFromFile(string filePath)
+    /// <returns>The detected format, or null if the format is not recognized</returns>
+    public static ImageFormat? DetectImageFormatFromFile(string filePath)
     {
         if (!File.Exists(filePath))
             return null;
