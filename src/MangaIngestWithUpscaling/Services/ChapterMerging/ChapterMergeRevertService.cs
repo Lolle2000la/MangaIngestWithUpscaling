@@ -29,14 +29,6 @@ public class ChapterMergeRevertService(
         CancellationToken cancellationToken = default
     )
     {
-        MergedChapterInfo? mergeInfo = await GetMergeInfoAsync(chapter, cancellationToken);
-        if (mergeInfo == null)
-        {
-            throw new InvalidOperationException(
-                localizer["Error_NotAMergedChapter", chapter.FileName]
-            );
-        }
-
         // Load chapter dependencies
         if (!dbContext.Entry(chapter).Reference(c => c.Manga).IsLoaded)
         {
@@ -56,6 +48,22 @@ public class ChapterMergeRevertService(
             library.NotUpscaledLibraryPath,
             chapter.RelativePath
         );
+
+        // Held from here until the merged file is deleted: the parts are restored from that file and
+        // its part list is read below, so a merge appending pages between the read and the delete would
+        // have them dropped with it. The merge takes the same key before it reads the chapter.
+        using IDisposable chapterLock = await ChapterArchiveWriteGate.AcquireAsync(
+            mergedChapterPath,
+            cancellationToken
+        );
+
+        MergedChapterInfo? mergeInfo = await GetMergeInfoAsync(chapter, cancellationToken);
+        if (mergeInfo == null)
+        {
+            throw new InvalidOperationException(
+                localizer["Error_NotAMergedChapter", chapter.FileName]
+            );
+        }
 
         if (!File.Exists(mergedChapterPath))
         {
@@ -134,12 +142,8 @@ public class ChapterMergeRevertService(
             // Remove the merged chapter (but keep merge info for upscaled restoration)
             dbContext.Chapters.Remove(chapter);
 
-            // Delete the merged chapter file. Gated on the same key a merge publishes to, so a merge
-            // and this revert cannot interleave on the chapter.
-            using (ChapterArchiveWriteGate.Acquire(mergedChapterPath))
-            {
-                File.Delete(mergedChapterPath);
-            }
+            // Delete the merged chapter file; the gate held since the load still covers it.
+            File.Delete(mergedChapterPath);
 
             // Clean up empty directories
             FileSystemHelpers.DeleteIfEmpty(Path.GetDirectoryName(mergedChapterPath)!, logger);
@@ -357,6 +361,12 @@ public class ChapterMergeRevertService(
     {
         try
         {
+            // Same reason as the regular chapter: the parts come out of the file this method deletes.
+            using IDisposable upscaledChapterLock = await ChapterArchiveWriteGate.AcquireAsync(
+                upscaledMergedChapterPath,
+                cancellationToken
+            );
+
             // Restore the upscaled chapter parts using the same logic as regular restoration
             List<FoundChapter> upscaledRestoredChapters =
                 await chapterPartMerger.RestoreChapterPartsAsync(
@@ -409,11 +419,8 @@ public class ChapterMergeRevertService(
                 );
             }
 
-            // Delete the upscaled merged chapter file, on the key the merge publishes to.
-            using (ChapterArchiveWriteGate.Acquire(upscaledMergedChapterPath))
-            {
-                File.Delete(upscaledMergedChapterPath);
-            }
+            // Delete the upscaled merged chapter file; the gate held since the restore covers it.
+            File.Delete(upscaledMergedChapterPath);
 
             logger.LogInformation(
                 "Restored {Count} upscaled chapter parts from {MergedFile}",

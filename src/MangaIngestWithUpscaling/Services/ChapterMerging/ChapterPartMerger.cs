@@ -983,6 +983,9 @@ public partial class ChapterPartMerger(
             {
                 string partPath = Path.Combine(outputDirectory, originalPart.FileName);
 
+                // Not gated: Create opens with FileMode.CreateNew, so an existing part fails the restore
+                // instead of being truncated, and the only writer of a fresh part path is the revert,
+                // which holds the merged chapter's gate.
                 // Create the individual part CBZ
                 await using (
                     ZipArchive partArchive = await ZipFile.OpenAsync(
