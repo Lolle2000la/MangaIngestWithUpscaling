@@ -226,16 +226,11 @@ public class ChapterMergeCoordinator(
         }
 
         Library library = primaryChapter.Manga.Library;
-        string seriesLibraryPath = Path.Combine(
-            library.NotUpscaledLibraryPath,
-            PathEscaper.EscapeFileName(primaryChapter.Manga.PrimaryTitle!)
-        );
-
-        // Calculate the correct relative path from the library root
-        string mergedFilePath = Path.Combine(seriesLibraryPath, mergeInfo.MergedChapter.FileName);
-        primaryChapter.RelativePath = Path.GetRelativePath(
-            library.NotUpscaledLibraryPath,
-            mergedFilePath
+        // The merge wrote its output into the series directory, so record that same spelling here:
+        // deriving it a second time is how a row ends up pointing at a file that is not there.
+        primaryChapter.RelativePath = ChapterArchivePath.Relative(
+            primaryChapter.Manga.PrimaryTitle!,
+            mergeInfo.MergedChapter.FileName
         );
 
         // Create merge tracking record
@@ -303,12 +298,16 @@ public class ChapterMergeCoordinator(
                 );
             }
 
+            // Snapshot the parts' stored paths before the merge rewrites the primary row.
+            Dictionary<string, string> partRelativePaths = CapturePartRelativePaths(chapters);
+
             // Handle merging of upscaled versions if they exist
             UpscaledMergeResult upscaledMergeResult = await HandleUpscaledChapterMergingAsync(
                 chapters,
                 mergeInfo,
                 library,
                 seriesLibraryPath,
+                partRelativePaths,
                 cancellationToken
             );
 
@@ -330,7 +329,7 @@ public class ChapterMergeCoordinator(
             }
             finally
             {
-                DeleteOriginalChapterPartFiles(mergeInfo, library);
+                DeleteOriginalChapterPartFiles(mergeInfo, partRelativePaths, library);
             }
 
             await dbContext.SaveChangesAsync(cancellationToken);
@@ -424,10 +423,7 @@ public class ChapterMergeCoordinator(
                 // Create MergeInfo with corrected relative path
                 var correctedMergedChapter = new FoundChapter(
                     mergedChapter.FileName,
-                    Path.Combine(
-                        PathEscaper.EscapeFileName(manga.PrimaryTitle!),
-                        mergedChapter.FileName
-                    ),
+                    ChapterArchivePath.Relative(manga.PrimaryTitle!, mergedChapter.FileName),
                     mergedChapter.StorageType,
                     mergedChapter.Metadata
                 );
@@ -452,6 +448,9 @@ public class ChapterMergeCoordinator(
                 }
 
                 // Update database for the merge
+                Dictionary<string, string> partRelativePaths = CapturePartRelativePaths(
+                    originalChapters
+                );
                 await UpdateDatabaseForMergeAsync(mergeInfo, originalChapters, cancellationToken);
 
                 // Once the database rows are gone the original part files must not survive, or the
@@ -468,6 +467,7 @@ public class ChapterMergeCoordinator(
                             mergeInfo,
                             library,
                             seriesLibraryPath,
+                            partRelativePaths,
                             cancellationToken
                         );
 
@@ -488,7 +488,7 @@ public class ChapterMergeCoordinator(
                 {
                     // Delete original chapter part files now that the tasks that rewrite them are
                     // cancelled (or the steps failed after the rows were already dropped).
-                    DeleteOriginalChapterPartFiles(mergeInfo, library);
+                    DeleteOriginalChapterPartFiles(mergeInfo, partRelativePaths, library);
                 }
 
                 completedMerges.Add(mergeInfo);
@@ -859,6 +859,7 @@ public class ChapterMergeCoordinator(
         MergeInfo mergeInfo,
         Library library,
         string seriesLibraryPath,
+        IReadOnlyDictionary<string, string> partRelativePaths,
         CancellationToken cancellationToken
     )
     {
@@ -867,10 +868,11 @@ public class ChapterMergeCoordinator(
             return UpscaledMergeResult.NoUpscaledContent(); // No upscaled library is configured for this library
         }
 
-        // Determine the path where upscaled versions of the chapters should be located
-        string upscaledSeriesPath = Path.Combine(
+        // The merged upscaled archive is written where its row will record it; the parts are read
+        // from their own rows, which are not necessarily in that directory.
+        string upscaledSeriesPath = ChapterArchivePath.SeriesDirectory(
             library.UpscaledLibraryPath,
-            PathEscaper.EscapeFileName(mergeInfo.MergedChapter.Metadata.Series ?? "Unknown")
+            mergeInfo.MergedChapter.Metadata.Series ?? "Unknown"
         );
 
         var upscaledParts = new List<FoundChapter>();
@@ -879,7 +881,12 @@ public class ChapterMergeCoordinator(
         // Check which parts have upscaled versions and which are missing
         foreach (OriginalChapterPart originalPart in mergeInfo.OriginalParts)
         {
-            string upscaledFilePath = Path.Combine(upscaledSeriesPath, originalPart.FileName);
+            string upscaledFilePath = partRelativePaths.TryGetValue(
+                originalPart.FileName,
+                out string? partRelativePath
+            )
+                ? ChapterArchivePath.In(library.UpscaledLibraryPath, partRelativePath)
+                : Path.Combine(upscaledSeriesPath, originalPart.FileName);
 
             if (File.Exists(upscaledFilePath))
             {
@@ -965,13 +972,13 @@ public class ChapterMergeCoordinator(
                 );
 
             // Clean up original upscaled chapter part files after successful merging
-            foreach (OriginalChapterPart originalPart in mergeInfo.OriginalParts)
+            foreach (FoundChapter upscaledPart in upscaledParts)
             {
                 try
                 {
-                    string upscaledPartFilePath = Path.Combine(
-                        upscaledSeriesPath,
-                        originalPart.FileName
+                    string upscaledPartFilePath = ChapterArchivePath.In(
+                        library.UpscaledLibraryPath!,
+                        upscaledPart.RelativePath
                     );
                     if (File.Exists(upscaledPartFilePath))
                     {
@@ -987,7 +994,7 @@ public class ChapterMergeCoordinator(
                     logger.LogError(
                         deleteEx,
                         "Failed to delete original upscaled chapter part file: {PartFileName}",
-                        originalPart.FileName
+                        upscaledPart.FileName
                     );
                 }
             }
@@ -1037,9 +1044,9 @@ public class ChapterMergeCoordinator(
             {
                 try
                 {
-                    string upscaledPartFilePath = Path.Combine(
-                        upscaledSeriesPath,
-                        upscaledPart.FileName
+                    string upscaledPartFilePath = ChapterArchivePath.In(
+                        library.UpscaledLibraryPath!,
+                        upscaledPart.RelativePath
                     );
                     if (File.Exists(upscaledPartFilePath))
                     {
@@ -1080,19 +1087,37 @@ public class ChapterMergeCoordinator(
         }
     }
 
-    private void DeleteOriginalChapterPartFiles(MergeInfo mergeInfo, Library library)
+    /// <summary>
+    /// Deletes the part archives a merge consumed, at the paths their own rows recorded.
+    /// </summary>
+    /// <remarks>
+    /// The stored path is the only evidence of where a part file is; a series directory rebuilt
+    /// from the title can point at an unrelated file when the row was written with another spelling.
+    /// </remarks>
+    private void DeleteOriginalChapterPartFiles(
+        MergeInfo mergeInfo,
+        IReadOnlyDictionary<string, string> partRelativePaths,
+        Library library
+    )
     {
-        string seriesLibraryPath = Path.Combine(
-            library.NotUpscaledLibraryPath,
-            PathEscaper.EscapeFileName(mergeInfo.MergedChapter.Metadata.Series ?? "Unknown")
-        );
-
         // Delete original chapter part files from filesystem
         foreach (OriginalChapterPart originalPart in mergeInfo.OriginalParts)
         {
+            if (!partRelativePaths.TryGetValue(originalPart.FileName, out string? partRelativePath))
+            {
+                logger.LogWarning(
+                    "Skipping deletion of original chapter part file {PartFileName}: no stored path known",
+                    originalPart.FileName
+                );
+                continue;
+            }
+
             try
             {
-                string partFilePath = Path.Combine(seriesLibraryPath, originalPart.FileName);
+                string partFilePath = ChapterArchivePath.In(
+                    library.NotUpscaledLibraryPath,
+                    partRelativePath
+                );
                 if (File.Exists(partFilePath))
                 {
                     File.Delete(partFilePath);
@@ -1118,6 +1143,31 @@ public class ChapterMergeCoordinator(
                 );
             }
         }
+    }
+
+    /// <summary>
+    /// Snapshots each part's stored path before <see cref="UpdateDatabaseForMergeAsync"/> rewrites
+    /// the primary row into the merged chapter.
+    /// </summary>
+    private static Dictionary<string, string> CapturePartRelativePaths(
+        IEnumerable<Chapter> partChapters
+    )
+    {
+        var relativePaths = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (Chapter chapter in partChapters)
+        {
+            // An empty stored path points at the library root, not at a file, so it counts as unknown.
+            if (
+                string.IsNullOrEmpty(chapter.FileName) || string.IsNullOrEmpty(chapter.RelativePath)
+            )
+            {
+                continue;
+            }
+
+            relativePaths.TryAdd(chapter.FileName, chapter.RelativePath);
+        }
+
+        return relativePaths;
     }
 
     private async Task ProcessAdditionToExistingMergedChapterAsync(
@@ -1414,14 +1464,16 @@ public class ChapterMergeCoordinator(
             return; // No upscaled library configured
         }
 
-        string upscaledSeriesPath = Path.Combine(
-            library.UpscaledLibraryPath,
-            PathEscaper.EscapeFileName(existingMergedChapter.Manga.PrimaryTitle!)
+        // The merged chapter's upscaled archive is at its row's path, and the directory the addition
+        // writes into has to be the directory that file is in.
+        string upscaledSeriesPath = ChapterArchivePath.DirectoryIn(
+            existingMergedChapter,
+            library.UpscaledLibraryPath
         );
 
-        string existingUpscaledMergedFile = Path.Combine(
-            upscaledSeriesPath,
-            existingMergedChapter.FileName
+        string existingUpscaledMergedFile = ChapterArchivePath.In(
+            existingMergedChapter,
+            library.UpscaledLibraryPath
         );
 
         if (!File.Exists(existingUpscaledMergedFile))
@@ -1436,10 +1488,16 @@ public class ChapterMergeCoordinator(
         // Check if upscaled versions exist for all new parts
         var upscaledNewParts = new List<FoundChapter>();
         bool allPartsHaveUpscaledVersions = true;
+        Dictionary<string, string> newPartRelativePaths = CapturePartRelativePaths(newChapterParts);
 
         foreach (OriginalChapterPart newPart in mergeInfo.OriginalParts)
         {
-            string upscaledPartFilePath = Path.Combine(upscaledSeriesPath, newPart.FileName);
+            string upscaledPartFilePath = newPartRelativePaths.TryGetValue(
+                newPart.FileName,
+                out string? partRelativePath
+            )
+                ? ChapterArchivePath.In(library.UpscaledLibraryPath, partRelativePath)
+                : Path.Combine(upscaledSeriesPath, newPart.FileName);
 
             if (File.Exists(upscaledPartFilePath))
             {
@@ -1558,13 +1616,9 @@ public class ChapterMergeCoordinator(
         existingMergedChapter.IsUpscaled = false;
 
         // Remove any existing upscaled version since it's now outdated
-        string upscaledSeriesPath = Path.Combine(
-            library.UpscaledLibraryPath,
-            PathEscaper.EscapeFileName(existingMergedChapter.Manga.PrimaryTitle!)
-        );
-        string upscaledChapterPath = Path.Combine(
-            upscaledSeriesPath,
-            existingMergedChapter.FileName
+        string upscaledChapterPath = ChapterArchivePath.In(
+            existingMergedChapter,
+            library.UpscaledLibraryPath
         );
 
         if (File.Exists(upscaledChapterPath))
@@ -1759,12 +1813,16 @@ public class ChapterMergeCoordinator(
             return;
         }
 
+        // Snapshot the parts' stored paths before the merge rewrites the primary row.
+        Dictionary<string, string> partRelativePaths = CapturePartRelativePaths(originalChapters);
+
         // Handle merging of upscaled versions if they exist
         UpscaledMergeResult upscaledMergeResult = await HandleUpscaledChapterMergingAsync(
             originalChapters,
             mergeInfo,
             library,
             seriesLibraryPath,
+            partRelativePaths,
             cancellationToken
         );
 
@@ -1789,7 +1847,7 @@ public class ChapterMergeCoordinator(
         }
         finally
         {
-            DeleteOriginalChapterPartFiles(mergeInfo, library);
+            DeleteOriginalChapterPartFiles(mergeInfo, partRelativePaths, library);
         }
     }
 

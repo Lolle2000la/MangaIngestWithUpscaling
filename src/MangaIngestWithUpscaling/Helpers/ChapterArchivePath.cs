@@ -33,6 +33,19 @@ public static class ChapterArchivePath
     }
 
     /// <summary>
+    /// Directory an existing chapter's archive lives in, from the row. A caller that has to name a
+    /// sibling of the chapter (a restored part, the merged archive it becomes) wants this rather
+    /// than the series title, which is a different directory once the row was written differently.
+    /// </summary>
+    public static string DirectoryIn(Chapter chapter, string libraryRoot)
+    {
+        string? relativeDirectory = Path.GetDirectoryName(chapter.RelativePath);
+        return string.IsNullOrEmpty(relativeDirectory)
+            ? libraryRoot
+            : Path.Combine(libraryRoot, relativeDirectory);
+    }
+
+    /// <summary>
     /// Absolute series directory inside a library root. Pass either library path; a library's
     /// series directories are named the same in both.
     /// </summary>
