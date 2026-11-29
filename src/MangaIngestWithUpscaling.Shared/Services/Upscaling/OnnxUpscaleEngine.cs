@@ -411,7 +411,7 @@ public class OnnxUpscaleEngine(
     /// on one volume and is atomic.
     /// </summary>
     /// <remarks>
-    /// The dot prefix and the <c>.tmp</c> suffix are what <c>FileSystemHelpers.IsTempReplacementName</c>
+    /// The dot prefix and the <c>.tmp</c> suffix are what <c>TempSiblingPath.IsReplacementName</c>
     /// matches, so a hard kill — which skips the delete-on-failure paths — leaves behind a file the
     /// stale-temp sweep reclaims. Ending in <c>.tmp</c> also keeps it out of the ingest scanner, which
     /// looks for <c>.cbz</c>.
