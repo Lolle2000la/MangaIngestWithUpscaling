@@ -3,6 +3,7 @@ using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.Analysis;
 using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.Analysis;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
@@ -1814,6 +1815,97 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
         Assert.True(File.Exists(Path.Combine(temp, "Correct Series", "Chapter 001.cbz")));
 
         // Clean up
+        Directory.Delete(temp, true);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CheckIntegrity_OrphanedFileWithTitleNeedingEscape_RelocatesUnderEscapedDirectory()
+    {
+        using ApplicationDbContext ctx = _db.CreateContext();
+
+        string temp = Directory.CreateTempSubdirectory().FullName;
+        var lib = new Library
+        {
+            Name = "EscapedTitleLib",
+            NotUpscaledLibraryPath = temp,
+            IngestPaths = [new LibraryIngestPath { Path = temp }],
+        };
+        ctx.Libraries.Add(lib);
+        await ctx.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        const string title = "Fate/stay night";
+        // The title must actually need escaping, or this test would pass without testing anything.
+        Assert.NotEqual(title, PathEscaper.EscapeFileName(title));
+
+        string orphanedFile = Path.Combine(temp, "Wrong Place", "Chapter 001.cbz");
+        Directory.CreateDirectory(Path.GetDirectoryName(orphanedFile)!);
+        await File.WriteAllTextAsync(
+            orphanedFile,
+            "test content",
+            TestContext.Current.CancellationToken
+        );
+
+        var orphanedChapter =
+            new MangaIngestWithUpscaling.Shared.Services.ChapterRecognition.FoundChapter(
+                "Chapter 001.cbz",
+                Path.GetRelativePath(temp, orphanedFile),
+                MangaIngestWithUpscaling.Shared.Services.ChapterRecognition.ChapterStorageType.Cbz,
+                new MangaIngestWithUpscaling.Shared.Services.MetadataHandling.ExtractedMetadata(
+                    title,
+                    "Chapter 001",
+                    "001"
+                )
+            );
+
+        _chapterRecognition
+            .FindAllChaptersAt(temp, null, Arg.Any<CancellationToken>())
+            .Returns(new[] { orphanedChapter }.ToAsyncEnumerable());
+
+        var checker = new LibraryIntegrityChecker(
+            ctx,
+            _factory,
+            _metadata,
+            _chapterRecognition,
+            new ChapterProcessingService(
+                ctx,
+                _upscalerJsonHandling,
+                _fileSystem,
+                Substitute.For<IStringLocalizer<ChapterProcessingService>>(),
+                NullLogger<ChapterProcessingService>.Instance
+            ),
+            _taskQueue,
+            _cbzConverter,
+            NullLogger<LibraryIntegrityChecker>.Instance,
+            _options,
+            _splitCoordinator,
+            new SplitProcessingStateManager(ctx, NullLogger<SplitProcessingStateManager>.Instance),
+            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()
+        );
+
+        bool changed = await checker.CheckIntegrity(lib, TestContext.Current.CancellationToken);
+
+        Assert.True(changed);
+        var createdChapter = await ctx
+            .Chapters.Include(c => c.Manga)
+            .FirstAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(title, createdChapter.Manga.PrimaryTitle);
+
+        string expectedRelativePath = Path.Combine(
+            PathEscaper.EscapeDirectoryName(title),
+            "Chapter 001.cbz"
+        );
+        Assert.Equal(expectedRelativePath, createdChapter.RelativePath);
+
+        string expectedPath = Path.Combine(temp, expectedRelativePath);
+        Assert.False(File.Exists(orphanedFile));
+        Assert.True(File.Exists(expectedPath));
+        Assert.Equal(expectedPath, ChapterArchivePath.In(createdChapter, temp));
+
+        // The raw title must not become a directory hierarchy: "Fate/stay night" would create a
+        // "Fate" folder, and the chapter would then be unfindable by the merge and revert code.
+        Assert.False(Directory.Exists(Path.Combine(temp, "Fate")));
+
         Directory.Delete(temp, true);
     }
 

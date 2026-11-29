@@ -87,10 +87,11 @@ public class ChapterMergeRevertService(
                 originalParts.Count
             );
 
-            // Create output directory for the restored parts
-            string seriesDirectory = Path.Combine(
-                library.NotUpscaledLibraryPath,
-                PathEscaper.EscapeFileName(chapter.Manga.PrimaryTitle!)
+            // Restore the parts next to the merged archive the row points at, so the restored rows
+            // and the bytes they describe stay in one directory.
+            string seriesDirectory = ChapterArchivePath.DirectoryIn(
+                chapter,
+                library.NotUpscaledLibraryPath
             );
 
             // Restore the original parts
@@ -227,10 +228,10 @@ public class ChapterMergeRevertService(
             return;
         }
 
-        // Create upscaled directory structure for restored parts
-        string upscaledSeriesDirectory = Path.Combine(
-            library.UpscaledLibraryPath!,
-            PathEscaper.EscapeFileName(originalChapter.Manga.PrimaryTitle!)
+        // Restore the upscaled parts beside the upscaled merged archive the row points at
+        string upscaledSeriesDirectory = ChapterArchivePath.DirectoryIn(
+            originalChapter,
+            library.UpscaledLibraryPath!
         );
         Directory.CreateDirectory(upscaledSeriesDirectory);
 
@@ -269,9 +270,9 @@ public class ChapterMergeRevertService(
         }
 
         // Check if there are any individual upscaled parts that we can restore
-        string upscaledSeriesDirectory = Path.Combine(
-            library.UpscaledLibraryPath!,
-            PathEscaper.EscapeFileName(originalChapter.Manga.PrimaryTitle!)
+        string upscaledSeriesDirectory = ChapterArchivePath.DirectoryIn(
+            originalChapter,
+            library.UpscaledLibraryPath!
         );
 
         var availableUpscaledParts = new List<OriginalChapterPart>();
