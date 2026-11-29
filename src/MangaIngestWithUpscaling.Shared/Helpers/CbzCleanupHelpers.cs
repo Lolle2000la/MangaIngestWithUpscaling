@@ -1,6 +1,8 @@
 using System.IO.Compression;
 using MangaIngestWithUpscaling.Shared.Constants;
+using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace MangaIngestWithUpscaling.Shared.Helpers;
 
@@ -13,6 +15,7 @@ public static class CbzCleanupHelpers
     public static async Task<bool> TryRemoveImageByNameAsync(
         string cbzPath,
         string imageName,
+        IFileSystem fileSystem,
         ILogger? logger = null
     )
     {
@@ -20,34 +23,42 @@ public static class CbzCleanupHelpers
         {
             if (!File.Exists(cbzPath))
                 return false;
-            await using ZipArchive archive = await ZipFile.OpenAsync(
+
+            return await RewriteThroughSiblingCopyAsync(
                 cbzPath,
-                ZipArchiveMode.Update
+                fileSystem,
+                logger,
+                archive =>
+                {
+                    var entry = archive.GetEntry(imageName);
+                    if (entry == null)
+                    {
+                        // Try to find by name without path
+                        var nameOnly = Path.GetFileName(imageName);
+                        entry = archive.Entries.FirstOrDefault(e =>
+                            Path.GetFileName(e.FullName) == nameOnly
+                        );
+                    }
+
+                    if (entry == null)
+                    {
+                        logger?.LogWarning(
+                            "Image {ImageName} not found in {Cbz}",
+                            imageName,
+                            cbzPath
+                        );
+                        return false;
+                    }
+
+                    logger?.LogInformation(
+                        "Removing matching image from {Cbz}: {EntryFullName}",
+                        cbzPath,
+                        entry.FullName
+                    );
+                    entry.Delete();
+                    return true;
+                }
             );
-
-            var entry = archive.GetEntry(imageName);
-            if (entry == null)
-            {
-                // Try to find by name without path
-                var nameOnly = Path.GetFileName(imageName);
-                entry = archive.Entries.FirstOrDefault(e =>
-                    Path.GetFileName(e.FullName) == nameOnly
-                );
-            }
-
-            if (entry == null)
-            {
-                logger?.LogWarning("Image {ImageName} not found in {Cbz}", imageName, cbzPath);
-                return false;
-            }
-
-            logger?.LogInformation(
-                "Removing matching image from {Cbz}: {EntryFullName}",
-                cbzPath,
-                entry.FullName
-            );
-            entry.Delete();
-            return true;
         }
         catch (Exception ex)
         {
@@ -69,6 +80,7 @@ public static class CbzCleanupHelpers
     public static async Task<bool> TryRemoveImageByBaseNameAsync(
         string cbzPath,
         string imageName,
+        IFileSystem fileSystem,
         ILogger? logger = null
     )
     {
@@ -76,72 +88,80 @@ public static class CbzCleanupHelpers
         {
             if (!File.Exists(cbzPath))
                 return false;
-            await using ZipArchive archive = await ZipFile.OpenAsync(
+
+            return await RewriteThroughSiblingCopyAsync(
                 cbzPath,
-                ZipArchiveMode.Update
-            );
-
-            // Get the base name without extension from the original image
-            var baseNameWithoutExt = Path.GetFileNameWithoutExtension(imageName);
-            var directoryName = Path.GetDirectoryName(imageName);
-
-            // Find an image entry that matches the base name but potentially has a different extension
-            var entry = archive
-                .Entries.Where(e => !string.IsNullOrEmpty(e.Name)) // skip directories
-                .Where(e => ImageConstants.IsSupportedImageExtension(Path.GetExtension(e.FullName)))
-                .FirstOrDefault(e =>
+                fileSystem,
+                logger,
+                archive =>
                 {
-                    var entryBaseName = Path.GetFileNameWithoutExtension(e.FullName);
-                    var entryDirectory = Path.GetDirectoryName(e.FullName);
+                    // Get the base name without extension from the original image
+                    var baseNameWithoutExt = Path.GetFileNameWithoutExtension(imageName);
+                    var directoryName = Path.GetDirectoryName(imageName);
 
-                    // Match both the base name and directory path
-                    return string.Equals(
-                            entryBaseName,
-                            baseNameWithoutExt,
-                            StringComparison.OrdinalIgnoreCase
+                    // Find an image entry that matches the base name but potentially has a different extension
+                    var entry = archive
+                        .Entries.Where(e => !string.IsNullOrEmpty(e.Name)) // skip directories
+                        .Where(e =>
+                            ImageConstants.IsSupportedImageExtension(Path.GetExtension(e.FullName))
                         )
-                        && string.Equals(
-                            entryDirectory,
-                            directoryName,
-                            StringComparison.OrdinalIgnoreCase
+                        .FirstOrDefault(e =>
+                        {
+                            var entryBaseName = Path.GetFileNameWithoutExtension(e.FullName);
+                            var entryDirectory = Path.GetDirectoryName(e.FullName);
+
+                            // Match both the base name and directory path
+                            return string.Equals(
+                                    entryBaseName,
+                                    baseNameWithoutExt,
+                                    StringComparison.OrdinalIgnoreCase
+                                )
+                                && string.Equals(
+                                    entryDirectory,
+                                    directoryName,
+                                    StringComparison.OrdinalIgnoreCase
+                                );
+                        });
+
+                    if (entry == null)
+                    {
+                        // Fallback: try to find by base name only (ignore directory structure)
+                        entry = archive
+                            .Entries.Where(e => !string.IsNullOrEmpty(e.Name))
+                            .Where(e =>
+                                ImageConstants.IsSupportedImageExtension(
+                                    Path.GetExtension(e.FullName)
+                                )
+                            )
+                            .FirstOrDefault(e =>
+                                string.Equals(
+                                    Path.GetFileNameWithoutExtension(e.FullName),
+                                    baseNameWithoutExt,
+                                    StringComparison.OrdinalIgnoreCase
+                                )
+                            );
+                    }
+
+                    if (entry == null)
+                    {
+                        logger?.LogWarning(
+                            "Image with base name {BaseImageName} not found in {Cbz}",
+                            baseNameWithoutExt,
+                            cbzPath
                         );
-                });
+                        return false;
+                    }
 
-            if (entry == null)
-            {
-                // Fallback: try to find by base name only (ignore directory structure)
-                entry = archive
-                    .Entries.Where(e => !string.IsNullOrEmpty(e.Name))
-                    .Where(e =>
-                        ImageConstants.IsSupportedImageExtension(Path.GetExtension(e.FullName))
-                    )
-                    .FirstOrDefault(e =>
-                        string.Equals(
-                            Path.GetFileNameWithoutExtension(e.FullName),
-                            baseNameWithoutExt,
-                            StringComparison.OrdinalIgnoreCase
-                        )
+                    logger?.LogInformation(
+                        "Removing matching image by base name from {Cbz}: {EntryFullName} (original: {OriginalName})",
+                        cbzPath,
+                        entry.FullName,
+                        imageName
                     );
-            }
-
-            if (entry == null)
-            {
-                logger?.LogWarning(
-                    "Image with base name {BaseImageName} not found in {Cbz}",
-                    baseNameWithoutExt,
-                    cbzPath
-                );
-                return false;
-            }
-
-            logger?.LogInformation(
-                "Removing matching image by base name from {Cbz}: {EntryFullName} (original: {OriginalName})",
-                cbzPath,
-                entry.FullName,
-                imageName
+                    entry.Delete();
+                    return true;
+                }
             );
-            entry.Delete();
-            return true;
         }
         catch (Exception ex)
         {
@@ -153,5 +173,52 @@ public static class CbzCleanupHelpers
             );
             return false;
         }
+    }
+
+    /// <summary>
+    /// Applies <paramref name="mutate" /> to a copy of the chapter beside it and publishes that copy
+    /// with a rename, so a reader never sees the archive mid-rewrite. Returns false, publishing
+    /// nothing, when <paramref name="mutate" /> removes nothing.
+    /// </summary>
+    /// <remarks>
+    ///     <see cref="AtomicFileReplacement" /> provides the stale-temp sweep for this directory and
+    ///     the <paramref name="fileSystem" /> publish (configured owner, else the copying process's
+    ///     uid/gid); the gate serialises in-process rewrites of the same chapter, which a copy-rename
+    ///     publish does not do by itself.
+    /// </remarks>
+    private static async Task<bool> RewriteThroughSiblingCopyAsync(
+        string cbzPath,
+        IFileSystem fileSystem,
+        ILogger? logger,
+        Func<ZipArchive, bool> mutate
+    )
+    {
+        using IDisposable chapterLock = await ChapterArchiveWriteGate.AcquireAsync(cbzPath);
+        using AtomicFileReplacement replacement = AtomicFileReplacement.Begin(
+            cbzPath,
+            "cleanup",
+            logger ?? NullLogger.Instance
+        );
+
+        File.Copy(cbzPath, replacement.TempPath);
+        bool changed;
+        await using (
+            ZipArchive archive = await ZipFile.OpenAsync(
+                replacement.TempPath,
+                ZipArchiveMode.Update
+            )
+        )
+        {
+            changed = mutate(archive);
+        }
+
+        if (!changed)
+        {
+            // Dispose deletes the copy.
+            return false;
+        }
+
+        replacement.Commit(fileSystem);
+        return true;
     }
 }
