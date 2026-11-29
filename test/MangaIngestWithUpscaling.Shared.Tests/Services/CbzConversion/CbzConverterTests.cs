@@ -1,8 +1,11 @@
 using System.IO.Compression;
+using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.CbzConversion;
 using MangaIngestWithUpscaling.Shared.Services.ChapterRecognition;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
+using MangaIngestWithUpscaling.Shared.Tests.Infrastructure;
 using Microsoft.Extensions.Localization;
+using Microsoft.Extensions.Logging.Abstractions;
 using NSubstitute;
 
 namespace MangaIngestWithUpscaling.Shared.Tests.Services.CbzConversion;
@@ -11,13 +14,21 @@ public class CbzConverterTests : IDisposable
 {
     private readonly string _tempDir;
     private readonly CbzConverter _converter;
+    private readonly RecordingFileSystem _fileSystem = new();
 
     public CbzConverterTests()
     {
         _tempDir = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString());
         Directory.CreateDirectory(_tempDir);
-        _converter = new CbzConverter(Substitute.For<IStringLocalizer<CbzConverter>>());
+        _converter = CreateConverter(_fileSystem);
     }
+
+    private static CbzConverter CreateConverter(RecordingFileSystem fileSystem) =>
+        new(
+            Substitute.For<IStringLocalizer<CbzConverter>>(),
+            fileSystem,
+            NullLogger<CbzConverter>.Instance
+        );
 
     public void Dispose()
     {
@@ -327,5 +338,134 @@ public class CbzConverterTests : IDisposable
         Assert.Equal(2, entries.Count);
         Assert.Contains("ComicInfo.xml", entries);
         Assert.Contains("page001.webp", entries);
+    }
+
+    [Fact]
+    public void FixImageExtensionsInCbz_ReplacesTheChapterWithoutLeavingATempSibling()
+    {
+        var sourceDir = Path.Combine(_tempDir, "source");
+        var libraryDir = Path.Combine(_tempDir, "library");
+        Directory.CreateDirectory(sourceDir);
+        Directory.CreateDirectory(libraryDir);
+
+        byte[] pngHeader = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        File.WriteAllBytes(Path.Combine(sourceDir, "page001.jpg"), pngHeader);
+        var cbzPath = Path.Combine(libraryDir, "test.cbz");
+        ZipFile.CreateFromDirectory(sourceDir, cbzPath);
+
+        bool result = _converter.FixImageExtensionsInCbz(cbzPath);
+
+        Assert.True(result);
+        using (var archive = ZipFile.OpenRead(cbzPath))
+        {
+            Assert.Equal(["page001.png"], archive.Entries.Select(e => e.FullName));
+        }
+
+        // The rebuilt chapter was published by a rename, so the temp that held it is gone.
+        Assert.Equal(["test.cbz"], Directory.GetFiles(libraryDir).Select(Path.GetFileName));
+    }
+
+    [Fact]
+    public void FixImageExtensionsInCbz_WhenTheArchiveCannotBeRead_KeepsTheOriginal()
+    {
+        var libraryDir = Path.Combine(_tempDir, "library");
+        Directory.CreateDirectory(libraryDir);
+        var cbzPath = Path.Combine(libraryDir, "test.cbz");
+        byte[] notAZip = "not a zip archive"u8.ToArray();
+        File.WriteAllBytes(cbzPath, notAZip);
+
+        Assert.Throws<InvalidDataException>(() => _converter.FixImageExtensionsInCbz(cbzPath));
+
+        // The repackaging never got as far as replacing anything: the chapter is untouched.
+        Assert.Equal(notAZip, File.ReadAllBytes(cbzPath));
+    }
+
+    [Fact]
+    public void FixImageExtensionsInCbz_PublishesTheRepackagedChapterThroughTheFileSystem()
+    {
+        var (libraryDir, cbzPath) = CreateChapterNeedingCorrection();
+
+        bool result = _converter.FixImageExtensionsInCbz(cbzPath);
+
+        // Publishing through IFileSystem keeps the chapter's configured owner/group; a bare File.Move
+        // hands it to whoever wrote the repackaged copy.
+        Assert.True(result);
+        RecordingFileSystem.MoveCall move = Assert.Single(_fileSystem.Moves);
+        Assert.Equal(cbzPath, move.Destination);
+        Assert.Equal(libraryDir, Path.GetDirectoryName(move.Source));
+        Assert.StartsWith(".test.extfix.", Path.GetFileName(move.Source));
+        Assert.True(move.Overwrite);
+    }
+
+    [Fact]
+    public void FixImageExtensionsInCbz_WhenPublishingFails_KeepsTheChapterAndDeletesTheTemp()
+    {
+        var (libraryDir, cbzPath) = CreateChapterNeedingCorrection();
+        byte[] before = File.ReadAllBytes(cbzPath);
+        _fileSystem.FailOnMove = true;
+
+        Assert.Throws<IOException>(() => _converter.FixImageExtensionsInCbz(cbzPath));
+
+        Assert.Equal(before, File.ReadAllBytes(cbzPath));
+        Assert.Equal(["test.cbz"], Directory.GetFiles(libraryDir).Select(Path.GetFileName));
+        Assert.False(ChapterArchiveWriteGate.IsTracked(cbzPath));
+    }
+
+    [Fact]
+    public void FixImageExtensionsInCbz_ReclaimsAStaleTempBesideTheChapter()
+    {
+        var (libraryDir, cbzPath) = CreateChapterNeedingCorrection();
+        string stale = Path.Combine(libraryDir, ".test.splits.abcd0123.cbz.tmp");
+        File.WriteAllText(stale, "half a chapter");
+        File.SetLastWriteTimeUtc(stale, DateTime.UtcNow - TimeSpan.FromDays(2));
+
+        bool result = _converter.FixImageExtensionsInCbz(cbzPath);
+
+        Assert.True(result);
+        Assert.False(File.Exists(stale));
+        Assert.Equal(["test.cbz"], Directory.GetFiles(libraryDir).Select(Path.GetFileName));
+    }
+
+    [Fact]
+    public async Task FixImageExtensionsInCbz_WhileAnotherRewriteHoldsTheChapter_WaitsForTheGate()
+    {
+        var (libraryDir, cbzPath) = CreateChapterNeedingCorrection();
+        byte[] before = File.ReadAllBytes(cbzPath);
+        using IDisposable held = await ChapterArchiveWriteGate.AcquireAsync(
+            cbzPath,
+            TestContext.Current.CancellationToken
+        );
+
+        Task<bool> fix = Task.Run(
+            () => _converter.FixImageExtensionsInCbz(cbzPath),
+            TestContext.Current.CancellationToken
+        );
+
+        await Task.Delay(TimeSpan.FromMilliseconds(500), TestContext.Current.CancellationToken);
+        Assert.False(fix.IsCompleted);
+        Assert.Equal(before, File.ReadAllBytes(cbzPath));
+
+        held.Dispose();
+        Assert.True(
+            await fix.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken)
+        );
+        using var archive = ZipFile.OpenRead(cbzPath);
+        Assert.Equal(["page001.png"], archive.Entries.Select(e => e.FullName));
+        Assert.Equal(["test.cbz"], Directory.GetFiles(libraryDir).Select(Path.GetFileName));
+    }
+
+    private (string LibraryDir, string CbzPath) CreateChapterNeedingCorrection()
+    {
+        var sourceDir = Path.Combine(_tempDir, "source");
+        var libraryDir = Path.Combine(_tempDir, "library");
+        Directory.CreateDirectory(sourceDir);
+        Directory.CreateDirectory(libraryDir);
+
+        // A PNG saved as .jpg, so the extension has to be corrected and the chapter repackaged.
+        byte[] pngHeader = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        File.WriteAllBytes(Path.Combine(sourceDir, "page001.jpg"), pngHeader);
+        var cbzPath = Path.Combine(libraryDir, "test.cbz");
+        ZipFile.CreateFromDirectory(sourceDir, cbzPath);
+        return (libraryDir, cbzPath);
     }
 }

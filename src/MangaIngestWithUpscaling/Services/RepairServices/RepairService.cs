@@ -2,6 +2,7 @@ using System.IO.Compression;
 using AutoRegisterInject;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Shared.Constants;
+using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
@@ -12,7 +13,7 @@ namespace MangaIngestWithUpscaling.Services.RepairServices;
 /// Service for handling chapter repair operations, including preparation and merging of upscaled content.
 /// </summary>
 [RegisterScoped]
-public class RepairService : IRepairService
+public class RepairService(IFileSystem fileSystem) : IRepairService
 {
     /// <summary>
     /// Prepares a repair context by analyzing differences, extracting pages, and creating temporary CBZ files.
@@ -157,18 +158,16 @@ public class RepairService : IRepairService
             }
         }
 
-        // Build the repaired CBZ beside its destination and commit it atomically. The old code wrote
-        // to a temp under the system temp directory and deleted the destination before moving it in;
-        // on a cross-volume move that copy can fail (disk full, permission, I/O) after the
-        // destination is already gone, losing the only upscaled copy. The atomic replace overwrites
-        // in place and leaves the original untouched if anything fails.
+        // The chapter gate is held while the replacement is, because a copy-rename publish does not
+        // lock the chapter; publishing through IFileSystem applies the configured owner.
+        using IDisposable chapterLock = ChapterArchiveWriteGate.Acquire(finalUpscaledPath);
         using AtomicFileReplacement replacement = AtomicFileReplacement.Begin(
             finalUpscaledPath,
             "repair",
             logger
         );
         ZipFile.CreateFromDirectory(context.UpscaledDirectory, replacement.TempPath);
-        replacement.Commit();
+        replacement.Commit(fileSystem);
     }
 
     /// <summary>

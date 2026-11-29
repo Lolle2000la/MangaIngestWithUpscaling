@@ -7,6 +7,7 @@ using MangaIngestWithUpscaling.Services.Analysis;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Shared.Data.Analysis;
+using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.ChapterRecognition;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
@@ -23,6 +24,7 @@ public class ChapterMergeCoordinator(
     IChapterMergeUpscaleTaskManager upscaleTaskManager,
     ITaskQueue taskQueue,
     IMetadataHandlingService metadataHandlingService,
+    IFileSystem fileSystem,
     ISplitProcessingCoordinator splitProcessingCoordinator,
     IStringLocalizer<ChapterMergeCoordinator> localizer,
     ILogger<ChapterMergeCoordinator> logger
@@ -1242,6 +1244,8 @@ public class ChapterMergeCoordinator(
             await AddPartsToExistingMergedChapterAsync(
                 existingMergedChapter,
                 mergeInfo.OriginalParts,
+                library,
+                upscaled: false,
                 seriesLibraryPath,
                 cancellationToken
             );
@@ -1302,13 +1306,17 @@ public class ChapterMergeCoordinator(
     private async Task AddPartsToExistingMergedChapterAsync(
         Chapter existingMergedChapter,
         List<OriginalChapterPart> newParts,
+        Library library,
+        bool upscaled,
         string seriesLibraryPath,
         CancellationToken cancellationToken
     )
     {
-        string existingMergedFilePath = Path.Combine(
-            seriesLibraryPath,
-            existingMergedChapter.FileName
+        // The chapter's stored path, not one recomputed from the title: the revert gates on the same
+        // string, and a title-derived path can differ from it.
+        string existingMergedFilePath = ChapterArchivePath.In(
+            existingMergedChapter,
+            upscaled ? library.UpscaledLibraryPath! : library.NotUpscaledLibraryPath
         );
 
         if (!File.Exists(existingMergedFilePath))
@@ -1318,139 +1326,117 @@ public class ChapterMergeCoordinator(
             );
         }
 
-        // Create a temporary file for the updated merged chapter
-        string tempDirectory = Path.Combine(
-            Path.GetTempPath(),
-            $"manga_merge_addition_{Guid.NewGuid():N}"
+        // The updated chapter is built beside the merged chapter, not under the system temp directory:
+        // staging there made the publish a cross-device copy that rewrote the chapter in place. The
+        // gate keeps a merge and any other rewrite of this chapter from publishing over each other.
+        using IDisposable chapterLock = await ChapterArchiveWriteGate.AcquireAsync(
+            existingMergedFilePath,
+            cancellationToken
         );
-        string tempMergedFilePath = Path.Combine(tempDirectory, existingMergedChapter.FileName);
+        using AtomicFileReplacement replacement = AtomicFileReplacement.Begin(
+            existingMergedFilePath,
+            "merge",
+            logger
+        );
 
-        try
-        {
-            // Holds a copy of the existing merged chapter's private page bytes; create it owner-only
-            // rather than letting Directory.CreateDirectory honour the process umask.
-            DirectoryPermissions.CreateDirectoryRestricted(tempDirectory, logger);
+        // Copy the existing merged chapter to temp location for modification
+        File.Copy(existingMergedFilePath, replacement.TempPath);
 
-            // Copy the existing merged chapter to temp location for modification
-            File.Copy(existingMergedFilePath, tempMergedFilePath);
-
-            // Add the new parts to the merged chapter
-            await using (
-                ZipArchive existingArchive = await ZipFile.OpenAsync(
-                    tempMergedFilePath,
-                    ZipArchiveMode.Update,
-                    cancellationToken
-                )
+        // Add the new parts to the merged chapter
+        await using (
+            ZipArchive existingArchive = await ZipFile.OpenAsync(
+                replacement.TempPath,
+                ZipArchiveMode.Update,
+                cancellationToken
             )
-            {
-                // Find the current highest page number in the existing archive
-                int currentMaxPageNumber = 0;
-                foreach (ZipArchiveEntry entry in existingArchive.Entries)
-                {
-                    if (IsImageFile(entry.Name))
-                    {
-                        string nameWithoutExtension = Path.GetFileNameWithoutExtension(entry.Name);
-                        if (int.TryParse(nameWithoutExtension, out int pageNumber))
-                        {
-                            currentMaxPageNumber = Math.Max(currentMaxPageNumber, pageNumber);
-                        }
-                    }
-                }
-
-                int pageCounter = currentMaxPageNumber + 1;
-
-                // Add pages from each new part
-                foreach (OriginalChapterPart newPart in newParts)
-                {
-                    string newPartFilePath = Path.Combine(seriesLibraryPath, newPart.FileName);
-
-                    if (!File.Exists(newPartFilePath))
-                    {
-                        logger.LogWarning("New part file not found: {FilePath}", newPartFilePath);
-                        continue;
-                    }
-
-                    // Update the page indices for the new part
-                    newPart.StartPageIndex = pageCounter;
-
-                    await using (
-                        ZipArchive newPartArchive = await ZipFile.OpenReadAsync(
-                            newPartFilePath,
-                            cancellationToken
-                        )
-                    )
-                    {
-                        List<ZipArchiveEntry> imageEntries = newPartArchive
-                            .Entries.Where(e => IsImageFile(e.Name) && !e.FullName.EndsWith("/"))
-                            .Select(e => new { Entry = e, Name = e.Name })
-                            .OrderBy(x => x.Name, NaturalEntryNameComparer.Instance)
-                            .Select(x => x.Entry)
-                            .ToList();
-
-                        foreach (ZipArchiveEntry entry in imageEntries)
-                        {
-                            string newPageName = $"{pageCounter:D4}{Path.GetExtension(entry.Name)}";
-
-                            ZipArchiveEntry newEntry = existingArchive.CreateEntry(newPageName);
-                            await using (
-                                Stream originalStream = await entry.OpenAsync(cancellationToken)
-                            )
-                            await using (
-                                Stream newStream = await newEntry.OpenAsync(cancellationToken)
-                            )
-                            {
-                                await originalStream.CopyToAsync(newStream, cancellationToken);
-                            }
-
-                            pageCounter++;
-                        }
-                    }
-
-                    newPart.EndPageIndex = pageCounter - 1;
-
-                    // Delete the original new part file
-                    try
-                    {
-                        File.Delete(newPartFilePath);
-                        logger.LogInformation(
-                            "Deleted original new part file: {FilePath}",
-                            newPartFilePath
-                        );
-                    }
-                    catch (Exception deleteEx)
-                    {
-                        logger.LogError(
-                            deleteEx,
-                            "Failed to delete original new part file: {FilePath}",
-                            newPartFilePath
-                        );
-                    }
-                }
-            }
-
-            // Replace the original merged file with the updated one
-            File.Move(tempMergedFilePath, existingMergedFilePath, true);
-            logger.LogDebug("Updated existing merged file: {FilePath}", existingMergedFilePath);
-        }
-        finally
+        )
         {
-            // Clean up temporary directory
-            try
+            // Find the current highest page number in the existing archive
+            int currentMaxPageNumber = 0;
+            foreach (ZipArchiveEntry entry in existingArchive.Entries)
             {
-                if (Directory.Exists(tempDirectory))
+                if (IsImageFile(entry.Name))
                 {
-                    Directory.Delete(tempDirectory, true);
+                    string nameWithoutExtension = Path.GetFileNameWithoutExtension(entry.Name);
+                    if (int.TryParse(nameWithoutExtension, out int pageNumber))
+                    {
+                        currentMaxPageNumber = Math.Max(currentMaxPageNumber, pageNumber);
+                    }
                 }
             }
-            catch (Exception cleanupEx)
+
+            int pageCounter = currentMaxPageNumber + 1;
+
+            // Add pages from each new part
+            foreach (OriginalChapterPart newPart in newParts)
             {
-                logger.LogWarning(
-                    cleanupEx,
-                    "Failed to clean up temporary directory: {TempDirectory}",
-                    tempDirectory
-                );
+                string newPartFilePath = Path.Combine(seriesLibraryPath, newPart.FileName);
+
+                if (!File.Exists(newPartFilePath))
+                {
+                    logger.LogWarning("New part file not found: {FilePath}", newPartFilePath);
+                    continue;
+                }
+
+                // Update the page indices for the new part
+                newPart.StartPageIndex = pageCounter;
+
+                await using (
+                    ZipArchive newPartArchive = await ZipFile.OpenReadAsync(
+                        newPartFilePath,
+                        cancellationToken
+                    )
+                )
+                {
+                    List<ZipArchiveEntry> imageEntries = newPartArchive
+                        .Entries.Where(e => IsImageFile(e.Name) && !e.FullName.EndsWith("/"))
+                        .Select(e => new { Entry = e, Name = e.Name })
+                        .OrderBy(x => x.Name, NaturalEntryNameComparer.Instance)
+                        .Select(x => x.Entry)
+                        .ToList();
+
+                    foreach (ZipArchiveEntry entry in imageEntries)
+                    {
+                        string newPageName = $"{pageCounter:D4}{Path.GetExtension(entry.Name)}";
+
+                        ZipArchiveEntry newEntry = existingArchive.CreateEntry(newPageName);
+                        await using (
+                            Stream originalStream = await entry.OpenAsync(cancellationToken)
+                        )
+                        await using (Stream newStream = await newEntry.OpenAsync(cancellationToken))
+                        {
+                            await originalStream.CopyToAsync(newStream, cancellationToken);
+                        }
+
+                        pageCounter++;
+                    }
+                }
+
+                newPart.EndPageIndex = pageCounter - 1;
+
+                // Delete the original new part file
+                try
+                {
+                    File.Delete(newPartFilePath);
+                    logger.LogInformation(
+                        "Deleted original new part file: {FilePath}",
+                        newPartFilePath
+                    );
+                }
+                catch (Exception deleteEx)
+                {
+                    logger.LogError(
+                        deleteEx,
+                        "Failed to delete original new part file: {FilePath}",
+                        newPartFilePath
+                    );
+                }
             }
         }
+
+        // Publish the updated merged file; Dispose removes the copy if anything above threw.
+        replacement.Commit(fileSystem);
+        logger.LogDebug("Updated existing merged file: {FilePath}", existingMergedFilePath);
     }
 
     private async Task HandleUpscaledChapterAdditionAsync(
@@ -1535,6 +1521,8 @@ public class ChapterMergeCoordinator(
             await AddPartsToExistingMergedChapterAsync(
                 existingMergedChapter,
                 mergeInfo.OriginalParts,
+                library,
+                upscaled: true,
                 upscaledSeriesPath,
                 cancellationToken
             );

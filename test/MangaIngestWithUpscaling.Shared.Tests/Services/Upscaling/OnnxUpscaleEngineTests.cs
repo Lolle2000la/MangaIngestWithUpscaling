@@ -1067,7 +1067,7 @@ public class OnnxUpscaleEngineTests : IDisposable
     )
     {
         // Both staging sites (the whole CBZ and a single page) go through this helper, and the
-        // dot-prefixed ".tmp" shape is the only one FileSystemHelpers.IsTempReplacementName reclaims.
+        // dot-prefixed ".tmp" shape is the only one TempSiblingPath.IsReplacementName reclaims.
         string destination = Path.Combine(_tempDir, "Volume 1", fileName);
 
         string staging = OnnxUpscaleEngine.PartialPath(destination);

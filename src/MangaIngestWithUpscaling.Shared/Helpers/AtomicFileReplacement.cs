@@ -1,20 +1,22 @@
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
+using Microsoft.Extensions.Logging;
 
-namespace MangaIngestWithUpscaling.Helpers;
+namespace MangaIngestWithUpscaling.Shared.Helpers;
 
 /// <summary>
-///     Owns the "build a replacement beside its destination, then atomically move it into place"
-///     sequence, including the stale-temp sweep that reclaims a replacement an interrupted run left
-///     behind. Keeping the sequence in one place stops the atomicity and cleanup from drifting
-///     between call sites.
+///     Owns the "build a replacement beside its destination, then rename it into place" sequence,
+///     including the stale-temp sweep, so call sites cannot drift on atomicity or cleanup.
 /// </summary>
 /// <remarks>
-///     A replacement is built next to the file it replaces and moved onto it, so the swap is a
-///     same-directory rename: a concurrent reader sees either the old file or the new one, never a
-///     half-written archive. A temp under the system temp directory usually sits on another mount,
-///     where the move becomes a copy that rewrites the destination in place.
+///     Building beside the destination keeps the publish a same-directory rename, which a concurrent
+///     reader cannot observe half-done; a temp under the system temp directory usually sits on another
+///     mount, where the move degrades to a copy that rewrites the destination in place.
+///     <para>
+///         The sweep is opportunistic: it runs only where a replacement is built, against the
+///         destination's own directory, so a temp left in a folder nobody rewrites again persists.
+///     </para>
 /// </remarks>
-internal sealed class AtomicFileReplacement : IDisposable
+public sealed class AtomicFileReplacement : IDisposable
 {
     private readonly string _destinationPath;
     private readonly ILogger _logger;
@@ -35,18 +37,13 @@ internal sealed class AtomicFileReplacement : IDisposable
 
     /// <summary>
     ///     Sweeps stale replacements beside <paramref name="destinationPath" /> and reserves a fresh
-    ///     sibling temp named by <see cref="FileSystemHelpers.TempSiblingPathFor" />.
+    ///     sibling temp named by <see cref="TempSiblingPath.For" />.
     /// </summary>
     public static AtomicFileReplacement Begin(
         string destinationPath,
         string label,
         ILogger logger
-    ) =>
-        Prepare(
-            destinationPath,
-            FileSystemHelpers.TempSiblingPathFor(destinationPath, label),
-            logger
-        );
+    ) => Prepare(destinationPath, TempSiblingPath.For(destinationPath, label), logger);
 
     /// <summary>
     ///     Variant for a call site with its own temp name (the page-assembly path). The name must still
@@ -69,7 +66,7 @@ internal sealed class AtomicFileReplacement : IDisposable
         {
             // A hard kill between building the temp and moving it skips every delete-on-failure path,
             // so reclaim what an earlier run left before adding another.
-            FileSystemHelpers.DeleteStaleTempSiblings(directory, logger);
+            TempSiblingPath.DeleteStaleSiblings(directory, logger);
         }
 
         return new AtomicFileReplacement(destinationPath, tempPath, logger);
@@ -86,9 +83,14 @@ internal sealed class AtomicFileReplacement : IDisposable
     }
 
     /// <summary>
-    ///     Commit variant for call sites that move through <see cref="IFileSystem" />, preserving its
-    ///     permission handling.
+    ///     Commit variant that publishes through <see cref="IFileSystem" />, so the destination gets the
+    ///     owner that <c>UnixFileSystem.Move</c> applies instead of whoever wrote the temp.
     /// </summary>
+    /// <remarks>
+    ///     It chowns to the configured owner, and with no <c>UnixPermissions</c> configuration to the
+    ///     copying process's uid/gid — it does not restore the destination's previous owner, so an
+    ///     unset configuration leaves a chapter owned by the application user after any rewrite here.
+    /// </remarks>
     public void Commit(IFileSystem fileSystem)
     {
         fileSystem.Move(TempPath, _destinationPath, overwrite: true);

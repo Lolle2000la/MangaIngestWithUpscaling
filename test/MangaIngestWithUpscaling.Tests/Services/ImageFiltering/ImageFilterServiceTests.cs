@@ -1,6 +1,7 @@
 using System.IO.Compression;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Services.ImageFiltering;
+using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging;
 using NetVips;
@@ -21,7 +22,8 @@ public class ImageFilterServiceTests : IDisposable
         _mockLogger = Substitute.For<ILogger<ImageFilterService>>();
         _service = new ImageFilterService(
             _mockLogger,
-            Substitute.For<IStringLocalizer<ImageFilterService>>()
+            Substitute.For<IStringLocalizer<ImageFilterService>>(),
+            new GenericFileSystem()
         );
         _tempDir = Path.Combine(Path.GetTempPath(), $"image_filter_test_{Guid.NewGuid()}");
         Directory.CreateDirectory(_tempDir);
