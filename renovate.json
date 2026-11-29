@@ -48,7 +48,7 @@
       "automerge": true
     },
     {
-      "description": "Do not auto-upgrade .NET to a new major version; stay on the current LTS line (10.x) until .NET 11 is released and adopted deliberately",
+      "description": "Do not auto-upgrade the .NET framework-lockstep packages or the .NET container base images to a new major version; the app stays on the current LTS line (10.x) and adopts a new major deliberately instead",
       "matchDatasources": ["docker", "nuget"],
       "matchPackageNames": [
         "mcr.microsoft.com/dotnet/*",
@@ -56,6 +56,12 @@
         "Microsoft.EntityFrameworkCore*",
         "Microsoft.Extensions.*"
       ],
+      "matchUpdateTypes": ["major"],
+      "enabled": false
+    },
+    {
+      "description": "Do not auto-upgrade the .NET SDK to a new major version: odd-numbered .NET releases (9, 11, ...) are short-term support, so the project stays on the LTS line (10, then 12 when it lands) and moving to a new .NET major is a deliberate decision rather than an automated bump",
+      "matchDatasources": ["dotnet-version"],
       "matchUpdateTypes": ["major"],
       "enabled": false
     },
@@ -82,6 +88,12 @@
         "System.*"
       ],
       "minimumReleaseAge": "3 days"
+    },
+    {
+      "description": "bunit 2.14+ requires AngleSharp 1.10.1+ while bunit 2.13.x throws a TypeLoadException (HtmlAnchorElementWrapper.add_BeforeToggle) against AngleSharp 1.10, so the two must move together and separate PRs each fail on their own",
+      "matchDatasources": ["nuget"],
+      "matchPackageNames": ["bunit*", "AngleSharp*"],
+      "groupName": "bunit and AngleSharp"
     }
   ]
 }
