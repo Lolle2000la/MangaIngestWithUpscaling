@@ -987,7 +987,11 @@ public class OnnxUpscaleEngineTests : IDisposable
         Assert.Equal(width * scale, outImg.Width);
         Assert.Equal(height * scale, outImg.Height);
 
-        Assert.Empty(Directory.GetFiles(_tempDir, "*.part-*"));
+        // Nothing of the staging shape may survive a completed chapter.
+        Assert.DoesNotContain(
+            Directory.EnumerateFiles(_tempDir),
+            p => p.EndsWith(".tmp", StringComparison.Ordinal)
+        );
     }
 
     [Fact]
@@ -995,7 +999,7 @@ public class OnnxUpscaleEngineTests : IDisposable
     public async Task UpscaleFileAsync_WhenTheFinalMoveFails_DeletesTheStagingFileAndLeavesTheDestinationUntouched()
     {
         // The success path moves the staged file onto the destination, so the move itself removes
-        // the *.part-* file and the finally-block File.Delete never has anything to do — removing
+        // the staging file and the finally-block File.Delete never has anything to do — removing
         // that delete would leave the success-path test green. To exercise the cleanup, the final
         // move has to fail *after* the encoder has written the staged file. Pointing the destination
         // at an existing non-empty directory does that, because File.Move cannot replace a
@@ -1047,9 +1051,54 @@ public class OnnxUpscaleEngineTests : IDisposable
         );
 
         // Only the finally-block File.Delete can remove this; the failed move left it behind.
-        Assert.Empty(Directory.GetFiles(_tempDir, "*.part-*"));
+        Assert.DoesNotContain(
+            Directory.EnumerateFiles(_tempDir),
+            p => p.EndsWith(".tmp", StringComparison.Ordinal)
+        );
         Assert.True(Directory.Exists(destination));
         Assert.Equal("previous-output", File.ReadAllText(sentinel));
+    }
+
+    [Theory]
+    [InlineData("Chapter 5.cbz")]
+    [InlineData("upscaled.webp")]
+    public void PartialPath_WhenGivenAChapterOrPageDestination_ReturnsASweepableSiblingName(
+        string fileName
+    )
+    {
+        // Both staging sites (the whole CBZ and a single page) go through this helper, and the
+        // dot-prefixed ".tmp" shape is the only one FileSystemHelpers.IsTempReplacementName reclaims.
+        string destination = Path.Combine(_tempDir, "Volume 1", fileName);
+
+        string staging = OnnxUpscaleEngine.PartialPath(destination);
+
+        string name = Path.GetFileName(staging);
+        // Same directory, so the publish stays a same-volume rename and is atomic.
+        Assert.Equal(Path.GetDirectoryName(destination), Path.GetDirectoryName(staging));
+        Assert.StartsWith(".", name, StringComparison.Ordinal);
+        Assert.EndsWith(".tmp", name, StringComparison.Ordinal);
+        // Deriving from the destination keeps a leftover identifiable while it exists.
+        Assert.Contains(
+            Path.GetFileNameWithoutExtension(destination),
+            name,
+            StringComparison.Ordinal
+        );
+        // Never a name the ingest scanner reads as a chapter, which matches on ".cbz".
+        Assert.False(name.EndsWith(".cbz", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public void PartialPath_WhenCalledTwice_ReturnsDistinctNames()
+    {
+        // Two chapters published into the same directory, or a retry of the same one, must not share
+        // a staging file: the second writer would otherwise truncate a file the first still moves.
+        string destination = Path.Combine(_tempDir, "Chapter 5.cbz");
+
+        string first = OnnxUpscaleEngine.PartialPath(destination);
+        string second = OnnxUpscaleEngine.PartialPath(destination);
+
+        Assert.NotEqual(first, second);
+        Assert.EndsWith(".tmp", second, StringComparison.Ordinal);
     }
 
     [Fact]

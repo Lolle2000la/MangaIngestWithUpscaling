@@ -382,8 +382,7 @@ public class OnnxUpscaleEngine(
                 // Encode to a sibling temp and move only once it is complete. vips writes the file
                 // incrementally, so a codec or disk failure part-way would otherwise leave a
                 // truncated image where the destination should be. The CBZ path stages its archive
-                // the same way for the same reason. The extension is preserved because the fallback
-                // branch of SaveImage picks the format from it.
+                // the same way for the same reason.
                 string partial = PartialPath(outputPath);
                 try
                 {
@@ -409,15 +408,20 @@ public class OnnxUpscaleEngine(
     /// <summary>
     /// A sibling path the encoder writes to before the finished file is moved onto
     /// <paramref name="outputPath"/>. Kept in the same directory so the final <c>File.Move</c> stays
-    /// on one volume and is atomic, and keeps the extension so the format-by-extension fallback in
-    /// <see cref="SaveImage"/> still works.
+    /// on one volume and is atomic.
     /// </summary>
-    private static string PartialPath(string outputPath)
+    /// <remarks>
+    /// The dot prefix and the <c>.tmp</c> suffix are what <c>FileSystemHelpers.IsTempReplacementName</c>
+    /// matches, so a hard kill — which skips the delete-on-failure paths — leaves behind a file the
+    /// stale-temp sweep reclaims. Ending in <c>.tmp</c> also keeps it out of the ingest scanner, which
+    /// looks for <c>.cbz</c>.
+    /// </remarks>
+    internal static string PartialPath(string outputPath)
     {
         string directory = Path.GetDirectoryName(outputPath) ?? string.Empty;
         string name = Path.GetFileNameWithoutExtension(outputPath);
         string extension = Path.GetExtension(outputPath);
-        return Path.Combine(directory, $"{name}.part-{Guid.NewGuid():N}{extension}");
+        return Path.Combine(directory, $".{name}.{Guid.NewGuid():N}{extension}.tmp");
     }
 
     private static void WriteUpscaledPage(
