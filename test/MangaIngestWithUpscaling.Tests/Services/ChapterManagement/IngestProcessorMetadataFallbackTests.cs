@@ -54,7 +54,10 @@ public class IngestProcessorMetadataFallbackTests : IAsyncDisposable
         );
         Directory.CreateDirectory(_tempRoot);
         _recognitionLogger = Substitute.For<ILogger<ChapterInIngestRecognitionService>>();
-        _metadata = new MetadataHandlingService(NullLogger<MetadataHandlingService>.Instance);
+        _metadata = new MetadataHandlingService(
+            NullLogger<MetadataHandlingService>.Instance,
+            new GenericFileSystem()
+        );
     }
 
     public async ValueTask DisposeAsync()
@@ -395,10 +398,15 @@ public class IngestProcessorMetadataFallbackTests : IAsyncDisposable
     public async Task ProcessAsync_WhenFolderOfLooseImagesHasNoComicInfo_IngestsCbzUnderSeriesDirectory()
     {
         await using ApplicationDbContext db = _testDb.Context;
+        var fileSystem = new GenericFileSystem();
         IngestSetup setup = BuildIngestProcessor(
             db,
-            cbzConverter: new CbzConverter(Substitute.For<IStringLocalizer<CbzConverter>>()),
-            fileSystem: new GenericFileSystem()
+            cbzConverter: new CbzConverter(
+                Substitute.For<IStringLocalizer<CbzConverter>>(),
+                fileSystem,
+                NullLogger<CbzConverter>.Instance
+            ),
+            fileSystem: fileSystem
         );
 
         Library lib = CreateLibrary("FolderLooseLib");
@@ -449,10 +457,15 @@ public class IngestProcessorMetadataFallbackTests : IAsyncDisposable
     public async Task ProcessAsync_WhenFolderHasUsableComicInfo_UsesComicInfoAndStoresUnderItsSeries()
     {
         await using ApplicationDbContext db = _testDb.Context;
+        var fileSystem = new GenericFileSystem();
         IngestSetup setup = BuildIngestProcessor(
             db,
-            cbzConverter: new CbzConverter(Substitute.For<IStringLocalizer<CbzConverter>>()),
-            fileSystem: new GenericFileSystem()
+            cbzConverter: new CbzConverter(
+                Substitute.For<IStringLocalizer<CbzConverter>>(),
+                fileSystem,
+                NullLogger<CbzConverter>.Instance
+            ),
+            fileSystem: fileSystem
         );
 
         Library lib = CreateLibrary("FolderComicInfoLib");

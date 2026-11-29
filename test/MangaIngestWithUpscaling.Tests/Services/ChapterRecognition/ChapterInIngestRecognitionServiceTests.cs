@@ -3,6 +3,7 @@ using System.Text;
 using MangaIngestWithUpscaling.Services.ChapterRecognition;
 using MangaIngestWithUpscaling.Services.LibraryFiltering;
 using MangaIngestWithUpscaling.Shared.Services.ChapterRecognition;
+using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -25,7 +26,10 @@ public class ChapterInIngestRecognitionServiceTests : IDisposable
         Directory.CreateDirectory(_ingestRoot);
         _logger = Substitute.For<ILogger<ChapterInIngestRecognitionService>>();
         _service = new ChapterInIngestRecognitionService(
-            new MetadataHandlingService(NullLogger<MetadataHandlingService>.Instance),
+            new MetadataHandlingService(
+                NullLogger<MetadataHandlingService>.Instance,
+                Substitute.For<IFileSystem>()
+            ),
             Substitute.For<ILibraryFilteringService>(),
             _logger
         );

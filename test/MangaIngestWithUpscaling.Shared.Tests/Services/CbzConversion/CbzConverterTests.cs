@@ -208,6 +208,28 @@ public class CbzConverterTests : IDisposable
 
         // A failed conversion must not leave the half-built archive the next sweep would scan.
         Assert.False(File.Exists(Path.Combine(_tempDir, "MissingFolder.cbz")));
+        Assert.Empty(Directory.GetFiles(_tempDir, "*.tmp"));
+    }
+
+    [Fact]
+    public void ConvertToCbz_WhenPublishingFails_LeavesNoArchiveAndDeletesTheTemp()
+    {
+        string folder = Path.Combine(_tempDir, "PublishFailsChapter");
+        Directory.CreateDirectory(folder);
+        File.WriteAllBytes(Path.Combine(folder, "page001.jpg"), [0xFF, 0xD8, 0xFF, 0xE0]);
+
+        var chapter = new FoundChapter(
+            "PublishFailsChapter.cbz",
+            "PublishFailsChapter",
+            ChapterStorageType.Folder,
+            new ExtractedMetadata("Test", "1", null)
+        );
+
+        _fileSystem.FailOnMove = true;
+        Assert.Throws<IOException>(() => _converter.ConvertToCbz(chapter, _tempDir));
+
+        Assert.False(File.Exists(Path.Combine(_tempDir, "PublishFailsChapter.cbz")));
+        Assert.Empty(Directory.GetFiles(_tempDir, "*.tmp"));
     }
 
     [Fact]
