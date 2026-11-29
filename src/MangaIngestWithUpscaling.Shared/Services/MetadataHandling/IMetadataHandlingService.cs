@@ -5,6 +5,13 @@ namespace MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 public interface IMetadataHandlingService
 {
     Task<ExtractedMetadata> GetSeriesAndTitleFromComicInfoAsync(string file);
+
+    /// <summary>
+    /// Reads ComicInfo metadata in a single archive/file open, also reporting whether a ComicInfo.xml
+    /// was present at all.
+    /// </summary>
+    /// <param name="file">A .cbz archive or a ComicInfo.xml file.</param>
+    Task<ComicInfoReadResult> ReadComicInfoAsync(string file);
     Task WriteComicInfoAsync(string file, ExtractedMetadata metadata);
     Task WriteComicInfoAsync(ZipArchive archive, ExtractedMetadata metadata);
 

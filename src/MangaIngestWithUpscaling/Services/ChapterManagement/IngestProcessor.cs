@@ -557,7 +557,12 @@ public partial class IngestProcessor(
                         desiredMeta = desiredMeta with { Series = seriesEntity.PrimaryTitle! };
                     }
 
-                    if (!currentMeta.Equals(desiredMeta))
+                    // A path-derived chapter carries metadata the archive does not: write the ComicInfo
+                    // it would have had even though the parsed values already match.
+                    ComicInfoReadResult currentComicInfo =
+                        await metadataHandling.ReadComicInfoAsync(convertedChapterPath);
+
+                    if (!currentComicInfo.HasComicInfo || !currentMeta.Equals(desiredMeta))
                     {
                         logger.LogInformation(
                             "Updating metadata for {Path}. Old: {Old}, New: {New}",
