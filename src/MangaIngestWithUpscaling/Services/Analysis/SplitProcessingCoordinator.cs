@@ -42,6 +42,13 @@ public class SplitProcessingCoordinator(
             .ChapterSplitProcessingStates.AsNoTracking()
             .FirstOrDefaultAsync(s => s.ChapterId == chapterId, cancellationToken);
 
+        // A failure at the current version for the same file is final; without this the three-hour sweep
+        // re-enqueues the chapter forever.
+        if (await IsSuppressedByRecordedFailureAsync(db, state, chapterId, cancellationToken))
+        {
+            return false;
+        }
+
         // Process if no state exists or if the detector version is outdated
         if (
             state == null
@@ -79,6 +86,46 @@ public class SplitProcessingCoordinator(
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// True when a recorded failure still applies: the row is <see cref="SplitProcessingStatus.Failed"/>,
+    /// it failed at the current detector version, and the file on disk is the one that failed.
+    /// </summary>
+    /// <remarks>
+    /// The file check stops the verdict outliving the bytes: a repaired archive is overwritten in place and
+    /// nothing else tracks it. Status is checked too, so the decision does not depend on every status
+    /// transition clearing the marker.
+    /// </remarks>
+    private static async Task<bool> IsSuppressedByRecordedFailureAsync(
+        ApplicationDbContext db,
+        ChapterSplitProcessingState? state,
+        int chapterId,
+        CancellationToken cancellationToken
+    )
+    {
+        if (state is not { Status: SplitProcessingStatus.Failed })
+        {
+            return false;
+        }
+
+        if (state.FailedDetectorVersion != SplitDetectionService.CURRENT_DETECTOR_VERSION)
+        {
+            return false;
+        }
+
+        // Identity unconfirmed: run again and re-record.
+        if (state.FailedFileSignature is not { } failedSignature)
+        {
+            return false;
+        }
+
+        var chapter = await db
+            .Chapters.Include(c => c.Manga)
+                .ThenInclude(m => m.Library)
+            .FirstOrDefaultAsync(c => c.Id == chapterId, cancellationToken);
+
+        return ChapterFileSignature.TryCapture(chapter?.NotUpscaledFullPath) == failedSignature;
     }
 
     private bool HasImplausiblePages(string chapterPath)

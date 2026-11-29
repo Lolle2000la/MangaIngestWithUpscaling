@@ -131,6 +131,7 @@
         <MudTd DataLabel="@Loc["Header_Splits"]">
             <SplitStatusPill Status="context.SplitState?.Status"
                              HasSplits="context.SplitFindingsCount > 0"
+                             FailureReason="context.SplitState?.FailureMessage"
                              ViewSplitsCallback="EventCallback.Factory.Create(this, () => ViewSplits(context.Chapter))"
                              ApplySplitsCallback="EventCallback.Factory.Create(this, () => ApplySplits(context.Chapter))"
                              DetectSplitsCallback="EventCallback.Factory.Create(this, () => DetectSplits(context.Chapter))"
@@ -198,6 +199,7 @@
         <MudTd DataLabel="@Loc["Header_Splits"]">
             <SplitStatusPill Status="context.SplitState?.Status"
                              HasSplits="context.SplitFindingsCount > 0"
+                             FailureReason="context.SplitState?.FailureMessage"
                              ViewSplitsCallback="EventCallback.Factory.Create(this, () => ViewSplits(context.Chapter))"
                              ApplySplitsCallback="EventCallback.Factory.Create(this, () => ApplySplits(context.Chapter))"
                              DetectSplitsCallback="EventCallback.Factory.Create(this, () => DetectSplits(context.Chapter))"

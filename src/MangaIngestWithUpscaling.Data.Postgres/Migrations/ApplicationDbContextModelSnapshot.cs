@@ -18,7 +18,7 @@ namespace MangaIngestWithUpscaling.Data.Postgres.Migrations
         {
 #pragma warning disable 612, 618
             modelBuilder
-                .HasAnnotation("ProductVersion", "10.0.12")
+                .HasAnnotation("ProductVersion", "10.0.15")
                 .HasAnnotation("Relational:MaxIdentifierLength", 63);
 
             NpgsqlModelBuilderExtensions.UseIdentityByDefaultColumns(modelBuilder);
@@ -33,6 +33,19 @@ namespace MangaIngestWithUpscaling.Data.Postgres.Migrations
 
                     b.Property<int>("ChapterId")
                         .HasColumnType("integer");
+
+                    b.Property<int?>("FailedDetectorVersion")
+                        .HasColumnType("integer");
+
+                    b.Property<long?>("FailedFileLastWriteUtcTicks")
+                        .HasColumnType("bigint");
+
+                    b.Property<long?>("FailedFileLength")
+                        .HasColumnType("bigint");
+
+                    b.Property<string>("FailureMessage")
+                        .HasMaxLength(500)
+                        .HasColumnType("character varying(500)");
 
                     b.Property<int>("LastAppliedDetectorVersion")
                         .HasColumnType("integer");
