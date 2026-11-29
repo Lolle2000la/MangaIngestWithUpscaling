@@ -748,18 +748,21 @@ public class DeviceMemoryCalibratorTests
             using var sessionFactory = new ScopeCountingSessionFactory(modelPath);
             DeviceMemoryCalibrator calibrator = new(
                 sessionFactory,
-                Options.Create(new UpscalerConfig()),
+                // Pinned so the tile sizes, and with them the number of measurement points, do not
+                // come from the host: a card the detected budget sees as nearly full skips the
+                // benchmark outright, and the count below would be zero rather than three.
+                Options.Create(new UpscalerConfig { MemoryBudgetBytes = "4GiB" }),
                 new DeviceMemoryProfileStore(NullLogger<DeviceMemoryProfileStore>.Instance),
                 NullLogger<DeviceMemoryCalibrator>.Instance
             );
 
-            DeviceMemoryProfile? profile = await calibrator.GetOrCalibrateAsync(
-                0,
-                dir,
-                TestContext.Current.CancellationToken
-            );
+            // What the benchmark measures is deliberately not asserted: it samples device memory that
+            // every tenant on the card shares, and a concurrent test's ONNX session moves that figure by
+            // gigabytes, so on a host with a readable device the two samples can differ enough to yield
+            // a plausible measurement — and on one with no readable device (CI) they are both zero and
+            // the benchmark reports nothing. Neither is this test's subject; the scopes it takes are.
+            await calibrator.GetOrCalibrateAsync(0, dir, TestContext.Current.CancellationToken);
 
-            Assert.Null(profile);
             // One scope for probing the input type, then one for each of the two benchmark tiles.
             Assert.Equal(3, sessionFactory.ScopeCount);
         }
