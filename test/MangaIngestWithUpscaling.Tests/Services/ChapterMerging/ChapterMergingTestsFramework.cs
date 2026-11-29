@@ -1518,6 +1518,86 @@ public class ChapterMergeRevertServiceTests : IAsyncDisposable
         Assert.Null(result);
     }
 
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task RevertMergedChapterAsync_WhenRowDirectoryDiffersFromTitle_ShouldRestoreIntoTheRowsDirectory()
+    {
+        const string title = "Fate/stay night";
+        // Guard: for a title the escaper leaves alone the two directories coincide.
+        Assert.NotEqual(title, PathEscaper.EscapeFileName(title));
+
+        string root = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            _testLibrary.NotUpscaledLibraryPath = root;
+            await _dbContext.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+            // Explicit id: the fixtures pin id 1 and the provider sequences are not advanced past it.
+            var manga = new Manga
+            {
+                Id = 900,
+                PrimaryTitle = title,
+                Library = _testLibrary,
+            };
+            _dbContext.MangaSeries.Add(manga);
+            await _dbContext.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+            // The row keeps the raw-title spelling the repair bug used to persist.
+            var mergedChapter = new Chapter
+            {
+                FileName = "Chapter 8.cbz",
+                RelativePath = Path.Combine(title, "Chapter 8.cbz"),
+                Manga = manga,
+            };
+            _dbContext.Chapters.Add(mergedChapter);
+
+            var mergedChapterInfo = new MergedChapterInfo
+            {
+                Chapter = mergedChapter,
+                MergedChapterNumber = "8",
+                OriginalParts = [new OriginalChapterPart { FileName = "Chapter 8.1.cbz" }],
+            };
+            _dbContext.MergedChapterInfos.Add(mergedChapterInfo);
+            await _dbContext.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+            string mergedPath = Path.Combine(root, mergedChapter.RelativePath);
+            Directory.CreateDirectory(Path.GetDirectoryName(mergedPath)!);
+            await File.WriteAllTextAsync(
+                mergedPath,
+                "merged",
+                TestContext.Current.CancellationToken
+            );
+
+            _mockChapterPartMerger
+                .RestoreChapterPartsAsync(
+                    mergedPath,
+                    Arg.Any<List<OriginalChapterPart>>(),
+                    Arg.Any<string>(),
+                    Arg.Any<CancellationToken>()
+                )
+                .Returns(new List<FoundChapter>());
+
+            await _revertService.RevertMergedChapterAsync(
+                mergedChapter,
+                TestContext.Current.CancellationToken
+            );
+
+            // The parts are restored beside the merged archive the row points at.
+            await _mockChapterPartMerger
+                .Received(1)
+                .RestoreChapterPartsAsync(
+                    mergedPath,
+                    Arg.Any<List<OriginalChapterPart>>(),
+                    Path.Combine(root, title),
+                    Arg.Any<CancellationToken>()
+                );
+        }
+        finally
+        {
+            Directory.Delete(root, true);
+        }
+    }
+
     #region Helper Methods
 
     private Library CreateTestLibrary()
@@ -2964,8 +3044,18 @@ public class PartialUpscalingMergeTests : IAsyncDisposable
 
         var chapters = new List<Chapter>
         {
-            new() { FileName = "Chapter 7.1.cbz", Manga = manga },
-            new() { FileName = "Chapter 7.2.cbz", Manga = manga },
+            new()
+            {
+                FileName = "Chapter 7.1.cbz",
+                RelativePath = Path.Combine("Test Manga", "Chapter 7.1.cbz"),
+                Manga = manga,
+            },
+            new()
+            {
+                FileName = "Chapter 7.2.cbz",
+                RelativePath = Path.Combine("Test Manga", "Chapter 7.2.cbz"),
+                Manga = manga,
+            },
         };
 
         // Act
@@ -3263,6 +3353,7 @@ public class PartialUpscalingMergeTests : IAsyncDisposable
                 mergeInfo,
                 library,
                 library.NotUpscaledLibraryPath,
+                chapters.ToDictionary(c => c.FileName, c => c.RelativePath),
                 CancellationToken.None,
             }
         );
@@ -4466,5 +4557,176 @@ public class ChapterMergeRevertCornerCaseTests : IAsyncDisposable
         {
             return [0xFF, 0xD8, 0xFF, 0xD9]; // Minimal JPEG
         }
+    }
+}
+
+/// <summary>
+/// A merge deletes the part archives it consumed. Those deletes have to follow each chapter row's
+/// stored path: a series directory rebuilt from the title can name another file entirely.
+/// </summary>
+public class ChapterPartDeletionTests : IAsyncDisposable
+{
+    private readonly TestDatabaseHelper.TestDbContext _testDb;
+    private readonly string _tempRoot;
+
+    public ChapterPartDeletionTests()
+    {
+        _testDb = TestDatabaseHelper.CreateDatabase();
+        _tempRoot = Directory.CreateTempSubdirectory().FullName;
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await _testDb.DisposeAsync();
+        if (Directory.Exists(_tempRoot))
+        {
+            Directory.Delete(_tempRoot, true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task MergeChaptersAsync_WhenPartRowDiffersFromTitleDerivation_DeletesStoredPartAndSparesTitleDerivedFile()
+    {
+        const string title = "Fate/stay night";
+        // Guard: for a title the escaper leaves alone the two paths coincide and this test says nothing.
+        Assert.NotEqual(title, PathEscaper.EscapeFileName(title));
+
+        ApplicationDbContext context = _testDb.Context;
+        var library = new Library
+        {
+            Name = "MergeLib",
+            NotUpscaledLibraryPath = Path.Combine(_tempRoot, "regular"),
+            UpscaledLibraryPath = null,
+        };
+        Directory.CreateDirectory(library.NotUpscaledLibraryPath);
+
+        var manga = new Manga { PrimaryTitle = title, Library = library };
+        context.Libraries.Add(library);
+        context.MangaSeries.Add(manga);
+
+        // The part rows carry the raw-title spelling the repair bug used to persist.
+        var partOne = new Chapter
+        {
+            FileName = "Chapter 5.1.cbz",
+            RelativePath = Path.Combine(title, "Chapter 5.1.cbz"),
+            Manga = manga,
+        };
+        var partTwo = new Chapter
+        {
+            FileName = "Chapter 5.2.cbz",
+            RelativePath = Path.Combine(title, "Chapter 5.2.cbz"),
+            Manga = manga,
+        };
+        manga.Chapters.Add(partOne);
+        manga.Chapters.Add(partTwo);
+        context.Chapters.AddRange(partOne, partTwo);
+        await context.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        // The parts themselves, where their rows say they are ...
+        string storedDirectory = Path.Combine(library.NotUpscaledLibraryPath, title);
+        Directory.CreateDirectory(storedDirectory);
+        string storedPartOne = Path.Combine(storedDirectory, "Chapter 5.1.cbz");
+        string storedPartTwo = Path.Combine(storedDirectory, "Chapter 5.2.cbz");
+        await File.WriteAllTextAsync(
+            storedPartOne,
+            "part one",
+            TestContext.Current.CancellationToken
+        );
+        await File.WriteAllTextAsync(
+            storedPartTwo,
+            "part two",
+            TestContext.Current.CancellationToken
+        );
+
+        // ... and unrelated files where the title-derived directory would look.
+        string titleDerivedDirectory = Path.Combine(
+            library.NotUpscaledLibraryPath,
+            PathEscaper.EscapeDirectoryName(title)
+        );
+        Directory.CreateDirectory(titleDerivedDirectory);
+        string canaryOne = Path.Combine(titleDerivedDirectory, "Chapter 5.1.cbz");
+        string canaryTwo = Path.Combine(titleDerivedDirectory, "Chapter 5.2.cbz");
+        await File.WriteAllTextAsync(
+            canaryOne,
+            "canary one",
+            TestContext.Current.CancellationToken
+        );
+        await File.WriteAllTextAsync(
+            canaryTwo,
+            "canary two",
+            TestContext.Current.CancellationToken
+        );
+
+        var mergeInfo = new MergeInfo(
+            new FoundChapter(
+                "Chapter 5.cbz",
+                Path.Combine(PathEscaper.EscapeDirectoryName(title), "Chapter 5.cbz"),
+                ChapterStorageType.Cbz,
+                new ExtractedMetadata(title, "Chapter 5", "5")
+            ),
+            new List<OriginalChapterPart>
+            {
+                new() { FileName = "Chapter 5.1.cbz", ChapterNumber = "5.1" },
+                new() { FileName = "Chapter 5.2.cbz", ChapterNumber = "5.2" },
+            },
+            "5"
+        );
+
+        var chapterPartMerger = Substitute.For<IChapterPartMerger>();
+        chapterPartMerger
+            .ProcessExistingChapterPartsAsync(
+                Arg.Any<List<Chapter>>(),
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<HashSet<string>>(),
+                Arg.Any<HashSet<int>>(),
+                Arg.Any<HashSet<string>>(),
+                Arg.Any<Dictionary<string, List<string>>>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(new ChapterMergeResult(new List<FoundChapter>(), [mergeInfo]));
+
+        var upscaleTaskManager = Substitute.For<IChapterMergeUpscaleTaskManager>();
+        upscaleTaskManager
+            .CheckUpscaleCompatibilityForMergeAsync(
+                Arg.Any<List<Chapter>>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(new UpscaleCompatibilityResult(true));
+
+        var coordinator = new ChapterMergeCoordinator(
+            context,
+            chapterPartMerger,
+            upscaleTaskManager,
+            Substitute.For<ITaskQueue>(),
+            Substitute.For<IMetadataHandlingService>(),
+            Substitute.For<ISplitProcessingCoordinator>(),
+            Substitute.For<IStringLocalizer<ChapterMergeCoordinator>>(),
+            Substitute.For<ILogger<ChapterMergeCoordinator>>()
+        );
+
+        await coordinator.MergeChaptersAsync(
+            [partOne, partTwo],
+            library,
+            TestContext.Current.CancellationToken
+        );
+
+        // The consumed parts are gone from their own paths ...
+        Assert.False(File.Exists(storedPartOne));
+        Assert.False(File.Exists(storedPartTwo));
+
+        // ... and the files at the title-derived path were never touched.
+        Assert.Equal(
+            "canary one",
+            await File.ReadAllTextAsync(canaryOne, TestContext.Current.CancellationToken)
+        );
+        Assert.Equal(
+            "canary two",
+            await File.ReadAllTextAsync(canaryTwo, TestContext.Current.CancellationToken)
+        );
+
+        // The surviving row records where the merge put the merged archive.
+        Assert.Equal(Path.Combine("Fate%2Fstay night", "Chapter 5.cbz"), partOne.RelativePath);
     }
 }

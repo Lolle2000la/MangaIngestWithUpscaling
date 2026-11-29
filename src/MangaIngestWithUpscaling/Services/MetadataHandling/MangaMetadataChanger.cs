@@ -53,8 +53,7 @@ public class MangaMetadataChanger(
         // Move chapter to the correct directory with the new title
         var newChapterPath = Path.Combine(
             chapter.Manga.Library.UpscaledLibraryPath,
-            PathEscaper.EscapeDirectoryName(newTitle),
-            PathEscaper.EscapeFileName(chapter.FileName)
+            ChapterArchivePath.Relative(newTitle, chapter.FileName)
         );
 
         if (fileSystem.FileExists(newChapterPath))
@@ -155,8 +154,7 @@ public class MangaMetadataChanger(
 
             var newChapterPath = Path.Combine(
                 manga.Library.NotUpscaledLibraryPath,
-                PathEscaper.EscapeDirectoryName(newTitle),
-                PathEscaper.EscapeFileName(chapter.FileName)
+                ChapterArchivePath.Relative(newTitle, chapter.FileName)
             );
 
             if (fileSystem.FileExists(newChapterPath))
@@ -199,8 +197,7 @@ public class MangaMetadataChanger(
                 {
                     newUpscaledPath = Path.Combine(
                         manga.Library.UpscaledLibraryPath,
-                        PathEscaper.EscapeDirectoryName(newTitle),
-                        PathEscaper.EscapeFileName(chapter.FileName)
+                        ChapterArchivePath.Relative(newTitle, chapter.FileName)
                     );
 
                     if (fileSystem.FileExists(newUpscaledPath))
