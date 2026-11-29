@@ -116,8 +116,6 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="MangaIngestWithUpscaling.Shared.Tests" />
-    <!-- The app's test project pins the upscaler's staging name against the app's own stale-temp
-         sweep predicate (OnnxUpscaleEngine.PartialPath is internal), so it needs the same access. -->
     <InternalsVisibleTo Include="MangaIngestWithUpscaling.Tests" />
   </ItemGroup>
 </Project>

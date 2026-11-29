@@ -987,8 +987,7 @@ public class OnnxUpscaleEngineTests : IDisposable
         Assert.Equal(width * scale, outImg.Width);
         Assert.Equal(height * scale, outImg.Height);
 
-        // Nothing of the staging shape may survive: the sweep, not this test, is the only other
-        // thing that would ever remove one.
+        // Nothing of the staging shape may survive a completed chapter.
         Assert.DoesNotContain(
             Directory.EnumerateFiles(_tempDir),
             p => p.EndsWith(".tmp", StringComparison.Ordinal)
@@ -1067,11 +1066,8 @@ public class OnnxUpscaleEngineTests : IDisposable
         string fileName
     )
     {
-        // Both staging sites (the whole CBZ and a single page) go through this helper, so the shape
-        // pinned here is the shape that ends up beside every destination. It has to be dot-prefixed
-        // and ".tmp"-suffixed: that is the only thing FileSystemHelpers.IsTempReplacementName
-        // reclaims, so any other shape a hard kill leaves behind is a permanent orphan. The former
-        // "{name}.part-{guid}{extension}" shape matched neither half of that predicate.
+        // Both staging sites (the whole CBZ and a single page) go through this helper, and the
+        // dot-prefixed ".tmp" shape is the only one FileSystemHelpers.IsTempReplacementName reclaims.
         string destination = Path.Combine(_tempDir, "Volume 1", fileName);
 
         string staging = OnnxUpscaleEngine.PartialPath(destination);

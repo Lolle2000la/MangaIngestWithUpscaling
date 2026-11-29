@@ -102,9 +102,8 @@ public class FileSystemHelpers
     }
 
     /// <summary>
-    ///     True for the names <see cref="TempSiblingPathFor" />, the page-assembly path and the
-    ///     upscaler's staging path produce, so a sweep cannot touch unrelated files that happen to sit
-    ///     in a library directory.
+    ///     True for the names <see cref="TempSiblingPathFor" /> and the page-assembly path produce, so a
+    ///     sweep cannot touch unrelated files that happen to sit in a library directory.
     /// </summary>
     private static bool IsTempReplacementName(string name) =>
         name.StartsWith('.') && name.EndsWith(".tmp", StringComparison.Ordinal);

@@ -382,7 +382,7 @@ public class OnnxUpscaleEngine(
                 // Encode to a sibling temp and move only once it is complete. vips writes the file
                 // incrementally, so a codec or disk failure part-way would otherwise leave a
                 // truncated image where the destination should be. The CBZ path stages its archive
-                // the same way for the same reason; PartialPath is the single rule for that name.
+                // the same way for the same reason.
                 string partial = PartialPath(outputPath);
                 try
                 {
@@ -411,23 +411,10 @@ public class OnnxUpscaleEngine(
     /// on one volume and is atomic.
     /// </summary>
     /// <remarks>
-    /// The name is dot-prefixed and ends in <c>.tmp</c> because that is the only shape
-    /// <c>FileSystemHelpers.IsTempReplacementName</c> recognizes. A hard kill between creating this
-    /// file and moving it — OOM or a container stop, both of which this memory-heavy upscaler hits —
-    /// skips every delete-on-failure path, so the leftover has to be one the stale-temp sweep
-    /// reclaims. The former <c>"{name}.part-{guid}{extension}"</c> shape matched neither half of that
-    /// predicate and so was never swept, accumulating one orphan per killed chapter.
-    /// <para>
-    /// It also cannot be mistaken for a chapter: the ingest scanner enumerates names ending in
-    /// <c>.cbz</c>, and a staging file now ends in <c>.tmp</c>. That matters because a staging file
-    /// can be cross-checked against the archive reader, which reports a truncated archive as
-    /// "End of Central Directory record could not be found" and treats it as a real chapter.
-    /// </para>
-    /// <para>
-    /// The destination extension stays inside the name so the file is still identifiable while it
-    /// exists. The encoder does not read a format from it: <see cref="SaveImage"/> switches on the
-    /// explicit <see cref="CompressionFormat"/> and that enum's four values all have a case.
-    /// </para>
+    /// The dot prefix and the <c>.tmp</c> suffix are what <c>FileSystemHelpers.IsTempReplacementName</c>
+    /// matches, so a hard kill — which skips the delete-on-failure paths — leaves behind a file the
+    /// stale-temp sweep reclaims. Ending in <c>.tmp</c> also keeps it out of the ingest scanner, which
+    /// looks for <c>.cbz</c>.
     /// </remarks>
     internal static string PartialPath(string outputPath)
     {

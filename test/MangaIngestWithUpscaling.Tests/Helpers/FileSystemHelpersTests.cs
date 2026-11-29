@@ -64,20 +64,15 @@ public class FileSystemHelpersTests : IDisposable
     [Fact]
     public void DeleteStaleTempSiblings_WhenTheUpscalerLeftAStagingFile_ReclaimsItAndSparesTheChapter()
     {
-        // The upscaler stages a chapter beside its destination and moves it on completion, so a hard
-        // kill (OOM, container stop) skips its own cleanup and only this sweep can reclaim the
-        // orphan. The name comes from the engine rather than a literal here on purpose: it is the
-        // drift between the naming rule and the predicate that reintroduces the leak — the old
-        // ".part-{guid}.cbz" shape matched neither test and accumulated one orphan per killed
-        // chapter.
+        // The name comes from the engine rather than a literal: drift between the two rules is what
+        // leaks the orphan, and only this sweep can reclaim one a hard kill left behind.
         string directory = Path.Combine(_tempRoot, "upscaled", "Series");
         Directory.CreateDirectory(directory);
         string chapter = Path.Combine(directory, "Chapter 5.cbz");
         string staging = OnnxUpscaleEngine.PartialPath(chapter);
         File.WriteAllText(chapter, "published");
         File.WriteAllText(staging, "half-written archive");
-        // Both are old enough for a sweep: the chapter must survive because the predicate rejects its
-        // name, not because it is recent.
+        // Both are aged past the retention, so the chapter survives on its name, not on its age.
         DateTime old = DateTime.UtcNow - TimeSpan.FromDays(2);
         File.SetLastWriteTimeUtc(chapter, old);
         File.SetLastWriteTimeUtc(staging, old);
