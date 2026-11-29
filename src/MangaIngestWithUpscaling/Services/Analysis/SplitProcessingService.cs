@@ -62,14 +62,10 @@ public class SplitProcessingService(
                 .Distinct();
             var errorMessage = string.Join("; ", uniqueErrors);
 
-            // The stored reason is what a user reads in the UI, so it is a summary of the failure, not the
-            // raw tool output: vips' message names the extraction directory DetectSplitCandidatesTask
-            // deletes, and a per-page dump only shows the first page's noise inside a table cell.
             var failureSummary = SummarizeFailure(failedResults);
 
-            // Record the version and the bytes the verdict was made on. Without them ShouldProcessAsync
-            // cannot tell that this chapter already failed for this detector, and the integrity sweep
-            // re-arms detection roughly every three hours forever.
+            // Version and file signature: without them the sweep re-enqueues this chapter every three
+            // hours, and a repaired archive could never re-arm.
             var chapterPath = await GetChapterFilePathAsync(chapterId, cancellationToken);
             await stateManager.SetFailedAsync(
                 chapterId,
@@ -285,15 +281,8 @@ public class SplitProcessingService(
     }
 
     /// <summary>
-    /// A short statement of why every page failed, for the state row and the UI. Names the pages that
-    /// failed rather than repeating the decoder's message per page: the message embeds the extraction
-    /// directory, which is deleted before anyone can look at it.
-    /// <para>
-    /// The wording claims no cause. A page error can come from a corrupt page, from a model or backend
-    /// fault, or from this code's own setup around the model, and <see cref="SplitDetectionResult"/> does
-    /// not distinguish them — a summary that said "could not be decoded" would point a user with a healthy
-    /// archive at the archive.
-    /// </para>
+    /// A short, cause-neutral summary of an all-pages failure for the state row and the UI: page names
+    /// only, since a page error can equally come from the archive, the model, or this code.
     /// </summary>
     private static string SummarizeFailure(IReadOnlyCollection<SplitDetectionResult> failedResults)
     {

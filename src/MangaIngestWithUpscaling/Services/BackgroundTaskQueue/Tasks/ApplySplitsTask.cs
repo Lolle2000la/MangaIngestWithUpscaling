@@ -49,14 +49,11 @@ public class ApplySplitsTask : BaseTask, IChapterTask
         }
         catch (Exception ex)
         {
-            // A failed apply must not leave the chapter stuck at Processing: RetryFor is 0 and the UI
-            // only offers the action from Detected, so the chapter would wedge until the DB is edited.
-            // Mirror detection's failure handling, but keep the exception out of the stored reason: this
-            // column is read in the chapter table, and SplitApplicationService's missing-file message
-            // embeds the server's absolute library path while a ZipException/IOException means nothing to
-            // a user. The full exception, with that path, goes to the log only.
-            // No file signature is recorded either: applying reads the findings in the database, not the
-            // archive, so a failed apply must never suppress re-detection of the chapter's bytes.
+            // A failed apply must not wedge the chapter at Processing (RetryFor is 0, and the UI only
+            // offers the action from Detected). The stored reason stays a summary: the missing-file
+            // message embeds the server's absolute path, which the chapter table must not show. No file
+            // signature either — applying reads the database, not the archive, so it must not suppress
+            // re-detection of the chapter's bytes.
             var logger = services.GetRequiredService<ILogger<ApplySplitsTask>>();
             logger.LogError(
                 ex,

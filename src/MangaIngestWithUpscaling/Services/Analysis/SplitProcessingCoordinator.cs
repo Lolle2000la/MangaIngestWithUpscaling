@@ -42,9 +42,8 @@ public class SplitProcessingCoordinator(
             .ChapterSplitProcessingStates.AsNoTracking()
             .FirstOrDefaultAsync(s => s.ChapterId == chapterId, cancellationToken);
 
-        // A failure recorded against the current detector version is a terminal decision for the bytes it
-        // was made on, not a transient state: the integrity sweep runs ShouldProcessAsync every three
-        // hours, and without this gate it re-enqueued detection for the same undecodable chapter forever.
+        // A failure at the current version for the same file is final; without this the three-hour sweep
+        // re-enqueues the chapter forever.
         if (await IsSuppressedByRecordedFailureAsync(db, state, chapterId, cancellationToken))
         {
             return false;
@@ -90,19 +89,14 @@ public class SplitProcessingCoordinator(
     }
 
     /// <summary>
-    /// True when a recorded failure is still the answer for this chapter as it exists now: the row is
-    /// still <see cref="SplitProcessingStatus.Failed"/>, the failure was recorded against the current
-    /// detector version, and the file on disk is the same one that failed.
-    /// <para>
-    /// All three are required. The version alone outlived the bytes: a user who re-downloads a repaired
-    /// chapter overwrites the file in place, and nothing else tracks it — <c>Chapter.ModifiedAt</c> only
-    /// follows DB writes and no size or mtime is stored anywhere else — so the sweep would have skipped
-    /// the repaired file forever. The status is redundant while every transition goes through this
-    /// manager's clearing paths, but <see cref="ISplitProcessingStateManager.UpdateStatusAsync"/> can write
-    /// any status and leave a marker behind, and a suppression decision should not depend on an invariant
-    /// maintained somewhere else.
-    /// </para>
+    /// True when a recorded failure still applies: the row is <see cref="SplitProcessingStatus.Failed"/>,
+    /// it failed at the current detector version, and the file on disk is the one that failed.
     /// </summary>
+    /// <remarks>
+    /// The file check stops the verdict outliving the bytes: a repaired archive is overwritten in place and
+    /// nothing else tracks it. Status is checked too, so the decision does not depend on every status
+    /// transition clearing the marker.
+    /// </remarks>
     private static async Task<bool> IsSuppressedByRecordedFailureAsync(
         ApplicationDbContext db,
         ChapterSplitProcessingState? state,
@@ -120,8 +114,7 @@ public class SplitProcessingCoordinator(
             return false;
         }
 
-        // No recorded signature (a row written before the signature existed) or a file whose metadata
-        // cannot be read now: identity is unconfirmed, so the chapter runs again and re-records.
+        // Identity unconfirmed: run again and re-record.
         if (state.FailedFileSignature is not { } failedSignature)
         {
             return false;

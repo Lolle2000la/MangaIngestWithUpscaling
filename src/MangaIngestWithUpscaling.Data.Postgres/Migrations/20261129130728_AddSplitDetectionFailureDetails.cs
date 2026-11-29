@@ -10,11 +10,9 @@ namespace MangaIngestWithUpscaling.Data.Postgres.Migrations
         /// <inheritdoc />
         protected override void Up(MigrationBuilder migrationBuilder)
         {
-            // Column-only change, deliberately without a backfill: a ChapterSplitProcessingStates row that
-            // already says Failed has no record of which detector version it failed against, nor of the file
-            // it read, and guessing either would permanently suppress re-detection of a chapter that might
-            // now succeed. Such a row has no signature, so the sweep ignores its marker, re-runs it once (the
-            // integrity sweep reaches it within three hours) and it records both then.
+            // No backfill: an existing Failed row records neither a detector version nor a file signature,
+            // and guessing either would suppress a chapter that might now succeed. It re-runs once and
+            // records both then.
             migrationBuilder.AddColumn<int>(
                 name: "FailedDetectorVersion",
                 table: "ChapterSplitProcessingStates",

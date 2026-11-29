@@ -53,10 +53,8 @@ public interface ISplitProcessingStateManager
     );
 
     /// <summary>
-    /// Mark detection as failed for a chapter.
-    /// Sets Status to Failed and records the detector version that failed, a truncated reason, and the
-    /// signature of the file the verdict was made on, so the failure is a durable decision scoped to those
-    /// bytes rather than a state the scheduler re-queues forever.
+    /// Mark detection as failed, recording the version, a truncated reason, and the signature of the file
+    /// the verdict was made on, so the failure is a decision the scheduler honours rather than re-queues.
     /// </summary>
     Task SetFailedAsync(
         int chapterId,

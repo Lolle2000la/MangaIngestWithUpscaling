@@ -139,8 +139,7 @@
     [Parameter] public bool HasSplits { get; set; }
 
     /// <summary>
-    /// Why detection or application last failed for this chapter. Shown under the Failed chip so the
-    /// failure is actionable instead of silent; long reasons are shortened for the table cell.
+    /// Why detection or application last failed; shown under the Failed chip, shortened for the table cell.
     /// </summary>
     [Parameter] public string? FailureReason { get; set; }
     [Parameter] public EventCallback ViewSplitsCallback { get; set; }

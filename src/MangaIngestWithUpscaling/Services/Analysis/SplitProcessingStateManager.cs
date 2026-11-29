@@ -150,9 +150,7 @@ public class SplitProcessingStateManager(
             failureReason,
             ChapterSplitProcessingState.MaxFailureMessageLength
         );
-        // Scoped to the file the verdict was made on: without it a repaired chapter that was overwritten
-        // in place stayed suppressed, because nothing else tracks the bytes (Chapter.ModifiedAt tracks DB
-        // writes, and no size or mtime is stored anywhere else).
+        // Scoped to the file: nothing else tracks the bytes (Chapter.ModifiedAt only follows DB writes).
         state.FailedFileLength = failedFileSignature?.Length;
         state.FailedFileLastWriteUtcTicks = failedFileSignature?.LastWriteUtcTicks;
         state.ModifiedAt = DateTime.UtcNow;
@@ -172,9 +170,7 @@ public class SplitProcessingStateManager(
 
     private static void ClearFailure(ChapterSplitProcessingState state)
     {
-        // Any outcome other than a failure supersedes the recorded one, including a manual retry that
-        // finally detected or applied something. Leaving the marker behind would suppress the sweep for
-        // a chapter that no longer needs suppressing.
+        // Any non-failure outcome supersedes the recorded failure, including a successful manual retry.
         state.FailedDetectorVersion = null;
         state.FailureMessage = null;
         state.FailedFileLength = null;
