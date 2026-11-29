@@ -733,7 +733,7 @@ public class DeviceMemoryCalibratorTests
             // scope for its duration: without one, a concurrent upscale could evict the session at
             // capacity or invalidate it on its own failure and dispose it mid-Run. The factory hands
             // back a real tiny session (not the null the retry tests use), so the benchmark actually
-            // runs both measurement points rather than failing at the first session use — which is what
+            // runs every measurement point rather than failing at the first session use — which is what
             // makes the scope count below a read-out of the measurement scopes and not just the
             // input-type probe. The count is one for that probe plus one per measurement point; drop the
             // scope from MeasurePoint and it falls to one, which this assertion catches.
@@ -745,26 +745,171 @@ public class DeviceMemoryCalibratorTests
                 fileName: Path.GetFileName(modelPath)
             );
 
+            // How many scopes the benchmark takes follows from the pinned budget and the repeat
+            // structure rather than from this host: 4 GiB pins the two benchmark tiles at 96 px and
+            // 192 px (see HonestLargeGrowth), and RunBenchmark measures each tile twice now that a
+            // point only counts when its repetitions agree. Two tiles × two repetitions = four
+            // measurement points, one inference scope each, plus the one scope the input-type probe
+            // takes before the loop — five. Change the budget's selected tiles or the repetitions per
+            // tile and this count moves with them.
+            const int benchmarkTiles = 2;
+            const int repetitionsPerTile = 2;
+            const int inputTypeProbeScopes = 1;
+            const int measurementPoints = benchmarkTiles * repetitionsPerTile;
+
+            // One zero pair per measurement point, so the benchmark runs every point and reports
+            // nothing: how many points it takes must not depend on how busy the card is, and a busy
+            // one makes two real repetitions of the same tile disagree — which ends the benchmark
+            // early. The array is default-initialised, so its length is the only thing that carries
+            // information.
+            var sampler = new ScriptedSampler(new (long Baseline, long Growth)[measurementPoints]);
+
             using var sessionFactory = new ScopeCountingSessionFactory(modelPath);
             DeviceMemoryCalibrator calibrator = new(
                 sessionFactory,
                 // Pinned so the tile sizes, and with them the number of measurement points, do not
                 // come from the host: a card the detected budget sees as nearly full skips the
-                // benchmark outright, and the count below would be zero rather than three.
+                // benchmark outright, and the count below would be zero rather than five.
                 Options.Create(new UpscalerConfig { MemoryBudgetBytes = "4GiB" }),
                 new DeviceMemoryProfileStore(NullLogger<DeviceMemoryProfileStore>.Instance),
-                NullLogger<DeviceMemoryCalibrator>.Instance
+                NullLogger<DeviceMemoryCalibrator>.Instance,
+                deviceMemorySampler: sampler
             );
 
-            // What the benchmark measures is deliberately not asserted: it samples device memory that
-            // every tenant on the card shares, and a concurrent test's ONNX session moves that figure by
-            // gigabytes, so on a host with a readable device the two samples can differ enough to yield
-            // a plausible measurement — and on one with no readable device (CI) they are both zero and
-            // the benchmark reports nothing. Neither is this test's subject; the scopes it takes are.
+            // What the benchmark measures is not asserted: zero growths for both tiles fit to an
+            // activation scale of zero, which the plausibility band rejects, so the only result here
+            // is a null that pins the band — not the scopes this test is about. (An assertion on what
+            // a real sampler measures cannot be made at all: it reads device memory every tenant on the
+            // card shares.)
             await calibrator.GetOrCalibrateAsync(0, dir, TestContext.Current.CancellationToken);
 
-            // One scope for probing the input type, then one for each of the two benchmark tiles.
-            Assert.Equal(3, sessionFactory.ScopeCount);
+            // The benchmark really did take every point, so the scope count below cannot be reached by
+            // a benchmark that stopped early.
+            Assert.Equal(measurementPoints, sampler.PointsUsed);
+            // One scope per measurement point, plus the input-type probe. Dropping the scope from
+            // MeasurePoint leaves the probe alone, and dropping either repetition takes a point with
+            // it; both fail here.
+            Assert.Equal(inputTypeProbeScopes + measurementPoints, sessionFactory.ScopeCount);
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task GetOrCalibrate_WhenARepeatDoesNotReproduce_KeepsTheBuiltInCoefficients()
+    {
+        // The recorded failure: on an RTX 5070 Ti the usage figure went from 128 KB to 4.27 GB between
+        // the baseline and the peak of one point, because those two reads landed on different
+        // accounting bases — this process's heap usage against the whole card's occupancy. The
+        // fabricated growth fitted to an ActivationScale of 1.47, inside the sanity band, and was
+        // written out as a device-wide measurement. Here the small tile's two repetitions differ that
+        // way (the analogue of the jump), and the large pair is the recorded 4.29 GB growth against an
+        // honest one: with either pair believed the fit lands inside the band, so only a check that
+        // the repetitions agree can reject this.
+        const long baseline = 2L * 1024 * 1024;
+        const long smallGrowth = 400L * 1024 * 1024;
+
+        string dir = Path.Combine(Path.GetTempPath(), $"devmem_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var store = new DeviceMemoryProfileStore(NullLogger<DeviceMemoryProfileStore>.Instance);
+            string modelPath = WriteCalibrationModel(dir);
+            using var sessionFactory = new ScopeCountingSessionFactory(modelPath);
+            var sampler = new ScriptedSampler([
+                (baseline, smallGrowth),
+                (baseline, smallGrowth + 2L * 1024 * 1024 * 1024),
+                (baseline, 4_290_658_304 - baseline),
+                (baseline, HonestLargeGrowth(modelPath, smallGrowth)),
+            ]);
+            DeviceMemoryCalibrator calibrator = CreateScriptedCalibrator(
+                sessionFactory,
+                store,
+                sampler
+            );
+
+            DeviceMemoryProfile? profile = await calibrator.GetOrCalibrateAsync(
+                0,
+                dir,
+                TestContext.Current.CancellationToken
+            );
+
+            Assert.Null(profile);
+            // Nothing reached the store: a profile on disk is what the next process reads back as a
+            // device-wide measurement, and this one was not one.
+            var reloaded = new DeviceMemoryProfileStore(
+                NullLogger<DeviceMemoryProfileStore>.Instance
+            );
+            Assert.Null(reloaded.Load(dir, calibrator.BuildFingerprint(0)));
+            // Rejected at the first point that did not reproduce, without paying for the rest.
+            Assert.Equal(2, sampler.PointsUsed);
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task GetOrCalibrate_WithReproducibleSamples_StoresTheMeasuredDeviceWideProfile()
+    {
+        // The guard must not be satisfiable by rejecting everything: a quiet host measures the same
+        // tile twice to the byte here, and that has to end up on disk as a device-wide measurement.
+        const long baseline = 2L * 1024 * 1024;
+        const long smallGrowth = 400L * 1024 * 1024;
+
+        string dir = Path.Combine(Path.GetTempPath(), $"devmem_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var store = new DeviceMemoryProfileStore(NullLogger<DeviceMemoryProfileStore>.Instance);
+            string modelPath = WriteCalibrationModel(dir);
+            long largeGrowth = HonestLargeGrowth(modelPath, smallGrowth);
+            using var sessionFactory = new ScopeCountingSessionFactory(modelPath);
+            var sampler = new ScriptedSampler([
+                (baseline, smallGrowth),
+                (baseline, smallGrowth),
+                (baseline, largeGrowth),
+                (baseline, largeGrowth),
+            ]);
+            DeviceMemoryCalibrator calibrator = CreateScriptedCalibrator(
+                sessionFactory,
+                store,
+                sampler
+            );
+
+            DeviceMemoryProfile? profile = await calibrator.GetOrCalibrateAsync(
+                0,
+                dir,
+                TestContext.Current.CancellationToken
+            );
+
+            Assert.NotNull(profile);
+            Assert.True(profile!.DeviceWideMeasured);
+            Assert.Equal([96, 192], profile.MeasuredTiles);
+            Assert.Equal([smallGrowth, largeGrowth], profile.MeasuredPeakBytes);
+            // The growths are the analytic working set exactly, so the fit has to come out at 1.0 —
+            // and the intercept at what the large tile's growth leaves over that working set and the
+            // weights, which is what the planner needs besides the weights it adds itself.
+            Assert.Equal(1.0, profile.ActivationScale, 6);
+            double bytesPerPixel = OnnxTiler
+                .ActivationCoefficients.For(modelPath)
+                .BytesPerPixel(4, isFp16: false);
+            Assert.Equal(
+                largeGrowth - (long)(bytesPerPixel * 192L * 192L) - new FileInfo(modelPath).Length,
+                profile.SessionReservationBytes
+            );
+            Assert.Equal(4, sampler.PointsUsed);
+
+            var reloaded = new DeviceMemoryProfileStore(
+                NullLogger<DeviceMemoryProfileStore>.Instance
+            );
+            DeviceMemoryProfile? stored = reloaded.Load(dir, calibrator.BuildFingerprint(0));
+            Assert.NotNull(stored);
+            Assert.True(stored!.DeviceWideMeasured);
+            Assert.Equal(1.0, stored.ActivationScale, 6);
         }
         finally
         {
@@ -860,6 +1005,74 @@ public class DeviceMemoryCalibratorTests
 
         Assert.Equal(small.Fp16, small.Fp32);
         Assert.True(large.Fp16 > small.Fp16);
+    }
+
+    /// <summary>
+    /// Writes the model both scripted benchmarks calibrate against: small, and named so
+    /// <c>SelectCalibrationModel</c> prefers it and the analytic coefficients come from the ESRGAN row
+    /// instead of from the file size.
+    /// </summary>
+    private static string WriteCalibrationModel(string modelsDirectory)
+    {
+        string modelPath = Path.Combine(modelsDirectory, "4x_MangaJaNai_1600p_V1_ESRGAN_70k.onnx");
+        TinyOnnxModel.WriteNearestUpscaler(
+            modelsDirectory,
+            scale: 4,
+            fp16: false,
+            fileName: Path.GetFileName(modelPath)
+        );
+        return modelPath;
+    }
+
+    /// <summary>
+    /// A calibrator whose entire device-memory input is <paramref name="sampler"/>. Only the reading
+    /// is replaced: the fit, the band, the repeatability check and the store are the production ones.
+    /// The budget is pinned because the tile sizes, and with them which pair belongs to which point,
+    /// otherwise come from how much of the card happens to be free.
+    /// </summary>
+    private static DeviceMemoryCalibrator CreateScriptedCalibrator(
+        IOnnxSessionFactory sessionFactory,
+        DeviceMemoryProfileStore store,
+        ScriptedSampler sampler
+    ) =>
+        new(
+            sessionFactory,
+            Options.Create(new UpscalerConfig { MemoryBudgetBytes = "4GiB" }),
+            store,
+            NullLogger<DeviceMemoryCalibrator>.Instance,
+            deviceMemorySampler: sampler
+        );
+
+    /// <summary>
+    /// The 192 px tile's growth when the fit comes out at exactly 1.0, given the 96 px tile's. 96 and
+    /// 192 are the tiles <c>ChooseLargeTile</c> picks for the pinned 4 GiB budget.
+    /// </summary>
+    private static long HonestLargeGrowth(string modelPath, long smallGrowth)
+    {
+        double bytesPerPixel = OnnxTiler
+            .ActivationCoefficients.For(modelPath)
+            .BytesPerPixel(4, isFp16: false);
+        return smallGrowth + (long)(bytesPerPixel * (192L * 192L - 96L * 96L));
+    }
+
+    /// <summary>
+    /// One (baseline, growth) pair per benchmark point, in the order the benchmark measures them. The
+    /// action is still run, so the inference is real; only the device figure is scripted.
+    /// </summary>
+    private sealed class ScriptedSampler((long Baseline, long Growth)[] points)
+        : IDeviceMemorySampler
+    {
+        public int PointsUsed { get; private set; }
+
+        public long Read(int deviceId) => points[Math.Min(PointsUsed, points.Length - 1)].Baseline;
+
+        public long Measure(int deviceId, Action action)
+        {
+            (long baseline, long growth) = points[Math.Min(PointsUsed, points.Length - 1)];
+            PointsUsed++;
+            action();
+            return baseline + growth;
+        }
     }
 
     /// <summary>

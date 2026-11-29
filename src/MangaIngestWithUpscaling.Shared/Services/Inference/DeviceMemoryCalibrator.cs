@@ -117,7 +117,8 @@ public sealed class DeviceMemoryCalibrator(
     IOptions<UpscalerConfig> config,
     DeviceMemoryProfileStore store,
     ILogger<DeviceMemoryCalibrator> logger,
-    IDeviceMemoryBenchmarkProcessRunner? benchmarkRunner = null
+    IDeviceMemoryBenchmarkProcessRunner? benchmarkRunner = null,
+    IDeviceMemorySampler? deviceMemorySampler = null
 ) : IDeviceMemoryCalibrator
 {
     /// <summary>
@@ -129,11 +130,20 @@ public sealed class DeviceMemoryCalibrator(
         benchmarkRunner ?? NoDeviceMemoryBenchmarkProcessRunner.Instance;
 
     /// <summary>
-    /// Bumped whenever the built-in coefficients or the measurement method change, so a profile
-    /// stored by an older build is re-measured instead of trusted. v3 measures each benchmark tile
-    /// on its own session (see <see cref="MeasurePoint"/>) and records the result per model.
+    /// Where the usage figures the benchmark differences come from, or the real sampler. Optional for
+    /// the same reason as the runner: a caller that only reads profiles never samples anything.
     /// </summary>
-    public const int CalibrationVersion = 3;
+    private readonly IDeviceMemorySampler sampler =
+        deviceMemorySampler ?? DeviceMemorySampler.Instance;
+
+    /// <summary>
+    /// Bumped whenever the built-in coefficients or the measurement method change, so a profile
+    /// stored by an older build is re-measured instead of trusted. v3 measured each benchmark tile
+    /// on its own session (see <see cref="MeasurePoint"/>) and recorded the result per model. v4
+    /// measures each tile twice and rejects a measurement whose repetitions disagree, so v3 profiles
+    /// — including any fitted to a figure that changed accounting basis mid-point — are re-measured.
+    /// </summary>
+    public const int CalibrationVersion = 4;
 
     private static readonly Lock BenchmarkGate = new();
     private readonly SemaphoreSlim asyncGate = new(1, 1);
@@ -808,12 +818,24 @@ public sealed class DeviceMemoryCalibrator(
             }
 
             // The caller's cancellation is honoured at the measure-point boundaries: a cancelled task
-            // must not pay for two full benchmark inferences. A native Run already under way cannot be
-            // cancelled, so the token is checked before each point rather than during one.
+            // must not pay for another full benchmark inference. A native Run already under way cannot
+            // be cancelled, so the token is checked before each point rather than during one.
             cancellationToken.ThrowIfCancellationRequested();
-            long growthSmall = MeasurePoint(deviceId, modelPath, small, scale);
+            long? measuredSmall = MeasureRepeated(
+                deviceId,
+                modelPath,
+                small,
+                scale,
+                cancellationToken
+            );
             cancellationToken.ThrowIfCancellationRequested();
-            long growthLarge = MeasurePoint(deviceId, modelPath, large, scale);
+            long? measuredLarge = measuredSmall is null
+                ? null
+                : MeasureRepeated(deviceId, modelPath, large, scale, cancellationToken);
+            if (measuredSmall is not { } growthSmall || measuredLarge is not { } growthLarge)
+            {
+                return null;
+            }
 
             double analyticBytesPerPixel = analytic.BytesPerPixel(scale, isFp16);
             double bytesPerPixel =
@@ -868,6 +890,72 @@ public sealed class DeviceMemoryCalibrator(
     }
 
     /// <summary>
+    /// How far apart two measurements of the same tile may be and still count as the same
+    /// measurement.
+    /// <para>
+    /// The sampler polls once a millisecond and catches up for 20 ms after the inference returns, so
+    /// a spike that rises and falls inside one poll interval can be caught in one repetition and
+    /// missed in the next, and an execution provider's arenas settle a few tens of megabytes apart
+    /// for an identical shape. The 128 MiB floor covers that at the small tile, where the relative
+    /// term is negligible; 15% covers it at the large one. A figure that changed accounting basis
+    /// does not come near either: the card-wide number includes at least the desktop's own
+    /// allocations, so two repetitions differ by the hundreds of megabytes to gigabytes the
+    /// affected host reported.
+    /// </para>
+    /// </summary>
+    private const long RepeatNoiseFloorBytes = 128L * 1024 * 1024;
+
+    private const double RepeatNoiseFraction = 0.15;
+
+    private static long RepeatTolerance(long larger) =>
+        Math.Max(RepeatNoiseFloorBytes, (long)(larger * RepeatNoiseFraction));
+
+    /// <summary>
+    /// Measures one tile size twice and returns their mean, or null when the two do not agree.
+    /// <para>
+    /// The fit differences two tile sizes, so a constant external occupancy — another tenant on the
+    /// card, a compositor — cancels out of it. One that does not hold still does not cancel, and the
+    /// two figures in a point come from separate reads of a shared device that can land on different
+    /// accounting bases: this process's own heap usage versus the whole card's occupancy, a jump of
+    /// 128 KB to 4.27 GB between two reads milliseconds apart on an RTX 5070 Ti. Repeats of one tile
+    /// are structurally identical — same session, same shape, same reset before it — so a spread
+    /// beyond sampling noise means the growth was differenced against a figure that is not this
+    /// process's own. The band cannot catch that: what such a point fabricates is exactly the kind of
+    /// value the band is calibrated for (the recorded failure fitted to a plausible 1.47).
+    /// </para>
+    /// </summary>
+    private long? MeasureRepeated(
+        int deviceId,
+        string modelPath,
+        int n,
+        int scale,
+        CancellationToken cancellationToken
+    )
+    {
+        long first = MeasurePoint(deviceId, modelPath, n, scale);
+        cancellationToken.ThrowIfCancellationRequested();
+        long second = MeasurePoint(deviceId, modelPath, n, scale);
+
+        long larger = Math.Max(first, second);
+        long spread = Math.Abs(first - second);
+        if (spread > RepeatTolerance(larger))
+        {
+            logger.LogWarning(
+                "Device memory benchmark at {Tile}px did not reproduce: {First} MB then {Second} MB, {Spread} MB apart; keeping built-in coefficients",
+                n,
+                first / 1048576,
+                second / 1048576,
+                spread / 1048576
+            );
+            return null;
+        }
+
+        // The mean of two agreeing readings: the sampler's spread is one-sided (it reports a peak it
+        // managed to observe), so neither repetition is the more truthful one.
+        return (first + second) / 2;
+    }
+
+    /// <summary>
     /// Runs one inference on an n×n tile through the engine's real tiling path and returns the
     /// device-memory growth over the pre-session baseline.
     /// <para>
@@ -885,7 +973,7 @@ public sealed class DeviceMemoryCalibrator(
         GC.Collect();
         GC.WaitForPendingFinalizers();
 
-        long baseline = DeviceMemorySampler.Read(deviceId);
+        long baseline = sampler.Read(deviceId);
 
         long peak;
         try
@@ -911,7 +999,7 @@ public sealed class DeviceMemoryCalibrator(
     /// Runs one inference on an n×n tile through the engine's real tiling path and returns the peak
     /// device memory observed while it ran.
     /// </summary>
-    private static long MeasureTile(
+    private long MeasureTile(
         Microsoft.ML.OnnxRuntime.InferenceSession session,
         int deviceId,
         int n,
@@ -920,7 +1008,7 @@ public sealed class DeviceMemoryCalibrator(
     {
         byte[] input = new byte[n * n * 3];
         Random.Shared.NextBytes(input);
-        return DeviceMemorySampler.Measure(
+        return sampler.Measure(
             deviceId,
             () =>
                 OnnxTiler.UpscaleTile(input, n, n, scale, session, default, targetW: n, targetH: n)
@@ -1076,12 +1164,33 @@ public sealed class DeviceMemoryCalibrator(
 }
 
 /// <summary>
+/// The two device-memory figures one benchmark point is differenced from: the usage before the tile
+/// ran, and the peak while it did.
+/// <para>
+/// A seam rather than a detail of this file, because the figure belongs to the whole card: every
+/// tenant on it, and the accounting basis the figure is read on, can move it between two reads. A
+/// test that cannot script that sequence cannot exercise the check that exists to reject it, and the
+/// check is the difference between storing a measurement and storing a fabrication.
+/// </para>
+/// </summary>
+public interface IDeviceMemorySampler
+{
+    /// <summary>Device memory in use now, in bytes.</summary>
+    long Read(int deviceId);
+
+    /// <summary>Peak device memory in use while <paramref name="action"/> ran, in bytes.</summary>
+    long Measure(int deviceId, Action action);
+}
+
+/// <summary>
 /// Samples device memory on a background thread while an action runs and reports the peak. The
 /// ~1 ms sampling interval is the same one the calibration and the engine's own diagnostics use.
 /// </summary>
-internal static class DeviceMemorySampler
+internal sealed class DeviceMemorySampler : IDeviceMemorySampler
 {
-    public static long Read(int deviceId)
+    public static readonly DeviceMemorySampler Instance = new();
+
+    public long Read(int deviceId)
     {
         // VRAM + GTT. A card that spills keeps part of the footprint in shared memory, and the engine's
         // own recovery watches GTT growth for exactly that reason. Measuring VRAM alone would read a
@@ -1092,7 +1201,7 @@ internal static class DeviceMemorySampler
         return vram + gtt;
     }
 
-    public static long Measure(int deviceId, Action action)
+    public long Measure(int deviceId, Action action)
     {
         long before = Read(deviceId);
         using var cts = new CancellationTokenSource();
