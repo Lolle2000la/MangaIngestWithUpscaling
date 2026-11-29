@@ -1,13 +1,19 @@
 ﻿using System.IO.Compression;
 using MangaIngestWithUpscaling.Shared.Constants;
+using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.ChapterRecognition;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using Microsoft.Extensions.Localization;
+using Microsoft.Extensions.Logging;
 
 namespace MangaIngestWithUpscaling.Shared.Services.CbzConversion;
 
 [RegisterScoped]
-public class CbzConverter(IStringLocalizer<CbzConverter> localizer) : ICbzConverter
+public class CbzConverter(
+    IStringLocalizer<CbzConverter> localizer,
+    IFileSystem fileSystem,
+    ILogger<CbzConverter> logger
+) : ICbzConverter
 {
     public FoundChapter ConvertToCbz(FoundChapter chapter, string foundIn)
     {
@@ -66,13 +72,20 @@ public class CbzConverter(IStringLocalizer<CbzConverter> localizer) : ICbzConver
             throw new FileNotFoundException(localizer["Error_CbzFileNotFound", cbzPath]);
 
         var tempExtractDir = Path.Combine(Path.GetTempPath(), $"cbz_fix_{Guid.NewGuid()}");
-        var tempCbzPath = Path.Combine(Path.GetTempPath(), $"cbz_temp_{Guid.NewGuid()}.cbz");
+
+        // Built beside the chapter so publishing is a rename; AtomicFileReplacement also sweeps stale
+        // temps here and publishes through IFileSystem, which applies the configured owner.
+        using var chapterLock = ChapterArchiveWriteGate.Acquire(cbzPath);
+        using AtomicFileReplacement replacement = AtomicFileReplacement.Begin(
+            cbzPath,
+            "extfix",
+            logger
+        );
 
         try
         {
-            // Extract to temporary directory. The directory holds the chapter's private page bytes;
-            // create it owner-only rather than letting Directory.CreateDirectory honour the process
-            // umask. This class has no logger, so a failed chmod stays silent.
+            // The extract holds the chapter's private page bytes, so create it owner-only rather than
+            // letting Directory.CreateDirectory honour the process umask.
             DirectoryPermissions.CreateDirectoryRestricted(tempExtractDir);
             ZipFile.ExtractToDirectory(cbzPath, tempExtractDir);
 
@@ -125,23 +138,33 @@ public class CbzConverter(IStringLocalizer<CbzConverter> localizer) : ICbzConver
             if (anyCorrections)
             {
                 // Create new CBZ from corrected files
-                ZipFile.CreateFromDirectory(tempExtractDir, tempCbzPath);
+                ZipFile.CreateFromDirectory(tempExtractDir, replacement.TempPath);
 
-                // Replace original CBZ with corrected version
-                File.Delete(cbzPath);
-                File.Move(tempCbzPath, cbzPath);
+                // Rename rather than delete-and-replace, so a reader holding the chapter open keeps a
+                // complete archive; Dispose removes the temp if the publish throws.
+                replacement.Commit(fileSystem);
             }
 
             return anyCorrections;
         }
         finally
         {
-            // Clean up temporary files
-            if (Directory.Exists(tempExtractDir))
-                Directory.Delete(tempExtractDir, true);
-
-            if (File.Exists(tempCbzPath))
-                File.Delete(tempCbzPath);
+            // A delete failure must not replace the exception that brought us here, nor skip Dispose.
+            try
+            {
+                if (Directory.Exists(tempExtractDir))
+                {
+                    Directory.Delete(tempExtractDir, true);
+                }
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(
+                    ex,
+                    "Failed to delete the temporary extract directory {Directory}.",
+                    tempExtractDir
+                );
+            }
         }
     }
 

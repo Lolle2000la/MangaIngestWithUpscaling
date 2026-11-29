@@ -1,4 +1,3 @@
-using System.IO.Compression;
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
@@ -6,6 +5,7 @@ using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.Integrations;
+using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.ChapterRecognition;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using Microsoft.EntityFrameworkCore;
@@ -29,14 +29,6 @@ public class ChapterMergeRevertService(
         CancellationToken cancellationToken = default
     )
     {
-        MergedChapterInfo? mergeInfo = await GetMergeInfoAsync(chapter, cancellationToken);
-        if (mergeInfo == null)
-        {
-            throw new InvalidOperationException(
-                localizer["Error_NotAMergedChapter", chapter.FileName]
-            );
-        }
-
         // Load chapter dependencies
         if (!dbContext.Entry(chapter).Reference(c => c.Manga).IsLoaded)
         {
@@ -52,10 +44,23 @@ public class ChapterMergeRevertService(
         }
 
         Library library = chapter.Manga.Library;
-        string mergedChapterPath = Path.Combine(
-            library.NotUpscaledLibraryPath,
-            chapter.RelativePath
+        string mergedChapterPath = ChapterArchivePath.In(chapter, library.NotUpscaledLibraryPath);
+
+        // Held from here until the merged file is deleted: the parts are restored from that file and
+        // its part list is read below, so a merge appending pages between the read and the delete would
+        // have them dropped with it. The merge takes the same key before it reads the chapter.
+        using IDisposable chapterLock = await ChapterArchiveWriteGate.AcquireAsync(
+            mergedChapterPath,
+            cancellationToken
         );
+
+        MergedChapterInfo? mergeInfo = await GetMergeInfoAsync(chapter, cancellationToken);
+        if (mergeInfo == null)
+        {
+            throw new InvalidOperationException(
+                localizer["Error_NotAMergedChapter", chapter.FileName]
+            );
+        }
 
         if (!File.Exists(mergedChapterPath))
         {
@@ -135,7 +140,7 @@ public class ChapterMergeRevertService(
             // Remove the merged chapter (but keep merge info for upscaled restoration)
             dbContext.Chapters.Remove(chapter);
 
-            // Delete the merged chapter file
+            // Delete the merged chapter file; the gate held since the load still covers it.
             File.Delete(mergedChapterPath);
 
             // Clean up empty directories
@@ -200,9 +205,9 @@ public class ChapterMergeRevertService(
     )
     {
         // Get the path to the upscaled merged chapter file
-        string upscaledMergedChapterPath = Path.Combine(
-            library.UpscaledLibraryPath!,
-            originalChapter.RelativePath
+        string upscaledMergedChapterPath = ChapterArchivePath.In(
+            originalChapter,
+            library.UpscaledLibraryPath!
         );
 
         if (!File.Exists(upscaledMergedChapterPath))
@@ -304,14 +309,10 @@ public class ChapterMergeRevertService(
                     availablePart.FileName
                 );
 
-                // Add upscaler.json to the existing upscaled part
-                await using ZipArchive archive = await ZipFile.OpenAsync(
+                // Add upscaler.json to the existing upscaled part. The service publishes through a
+                // sibling temp so the restored part is never open for writing while something reads it.
+                await upscalerJsonHandlingService.WriteUpscalerJsonToChapterAsync(
                     upscaledPartPath,
-                    ZipArchiveMode.Update,
-                    cancellationToken
-                );
-                await upscalerJsonHandlingService.WriteUpscalerJsonAsync(
-                    archive,
                     originalChapter.UpscalerProfile!,
                     cancellationToken
                 );
@@ -358,6 +359,12 @@ public class ChapterMergeRevertService(
     {
         try
         {
+            // Same reason as the regular chapter: the parts come out of the file this method deletes.
+            using IDisposable upscaledChapterLock = await ChapterArchiveWriteGate.AcquireAsync(
+                upscaledMergedChapterPath,
+                cancellationToken
+            );
+
             // Restore the upscaled chapter parts using the same logic as regular restoration
             List<FoundChapter> upscaledRestoredChapters =
                 await chapterPartMerger.RestoreChapterPartsAsync(
@@ -402,20 +409,15 @@ public class ChapterMergeRevertService(
                     upscaledRestoredChapter.FileName
                 );
 
-                // Add upscaler.json to the upscaled chapter
-                await using ZipArchive archive = await ZipFile.OpenAsync(
+                // Add upscaler.json to the upscaled chapter; see the note above on the publish.
+                await upscalerJsonHandlingService.WriteUpscalerJsonToChapterAsync(
                     upscaledChapterPath,
-                    ZipArchiveMode.Update,
-                    cancellationToken
-                );
-                await upscalerJsonHandlingService.WriteUpscalerJsonAsync(
-                    archive,
                     originalChapter.UpscalerProfile!,
                     cancellationToken
                 );
             }
 
-            // Delete the upscaled merged chapter file
+            // Delete the upscaled merged chapter file; the gate held since the restore covers it.
             File.Delete(upscaledMergedChapterPath);
 
             logger.LogInformation(

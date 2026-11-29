@@ -13,6 +13,7 @@ using MangaIngestWithUpscaling.Shared.Configuration;
 using MangaIngestWithUpscaling.Shared.Data.Analysis;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Services.ChapterRecognition;
+using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Services.QuietHours;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
@@ -2300,8 +2301,8 @@ public class UpscaledChapterHandlingTests : IAsyncDisposable
             // Verify upscaler.json was added to restored upscaled parts
             _ = upscalerJsonService
                 .Received(2)
-                .WriteUpscalerJsonAsync(
-                    Arg.Any<ZipArchive>(),
+                .WriteUpscalerJsonToChapterAsync(
+                    Arg.Any<string>(),
                     Arg.Is<UpscalerProfile>(p => p.Name == "Test Profile"),
                     Arg.Any<CancellationToken>()
                 );
@@ -2439,8 +2440,8 @@ public class UpscaledChapterHandlingTests : IAsyncDisposable
             // Verify no upscaler.json calls were made
             _ = upscalerJsonService
                 .DidNotReceive()
-                .WriteUpscalerJsonAsync(
-                    Arg.Any<ZipArchive>(),
+                .WriteUpscalerJsonToChapterAsync(
+                    Arg.Any<string>(),
                     Arg.Any<UpscalerProfile>(),
                     Arg.Any<CancellationToken>()
                 );
@@ -2550,6 +2551,7 @@ public class PartialUpscalingMergeTests : IAsyncDisposable
             upscaleTaskManager,
             taskQueueStub,
             metadataHandling,
+            PublishingFileSystem.Create(),
             Substitute.For<ISplitProcessingCoordinator>(),
             Substitute.For<IStringLocalizer<ChapterMergeCoordinator>>(),
             logger
@@ -2990,6 +2992,7 @@ public class PartialUpscalingMergeTests : IAsyncDisposable
             upscaleTaskManager,
             taskQueueStub2,
             metadataHandling,
+            PublishingFileSystem.Create(),
             Substitute.For<ISplitProcessingCoordinator>(),
             Substitute.For<IStringLocalizer<ChapterMergeCoordinator>>(),
             logger
@@ -3105,6 +3108,7 @@ public class PartialUpscalingMergeTests : IAsyncDisposable
             upscaleTaskManager,
             taskQueueStub3,
             metadataHandling,
+            PublishingFileSystem.Create(),
             Substitute.For<ISplitProcessingCoordinator>(),
             Substitute.For<IStringLocalizer<ChapterMergeCoordinator>>(),
             logger
@@ -3196,6 +3200,7 @@ public class PartialUpscalingMergeTests : IAsyncDisposable
             upscaleTaskManager,
             taskQueue,
             metadataHandling,
+            PublishingFileSystem.Create(),
             splitCoordinator,
             Substitute.For<IStringLocalizer<ChapterMergeCoordinator>>(),
             logger
@@ -3823,8 +3828,8 @@ public class ChapterMergeRevertCornerCaseTests : IAsyncDisposable
         // The single available upscaled part should receive upscaler.json once
         await upscalerJsonHandling
             .Received(1)
-            .WriteUpscalerJsonAsync(
-                Arg.Any<ZipArchive>(),
+            .WriteUpscalerJsonToChapterAsync(
+                Arg.Any<string>(),
                 Arg.Is<UpscalerProfile>(p => p.Name == profile.Name),
                 Arg.Any<CancellationToken>()
             );
@@ -4561,6 +4566,24 @@ public class ChapterMergeRevertCornerCaseTests : IAsyncDisposable
 }
 
 /// <summary>
+///     A file system for merge tests that performs the real move and records where the staging file
+///     came from, so a test can assert a publish was a same-directory rename.
+/// </summary>
+internal static class PublishingFileSystem
+{
+    public static IFileSystem Create()
+    {
+        var fileSystem = Substitute.For<IFileSystem>();
+        fileSystem
+            .When(f => f.Move(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<bool>()))
+            .Do(call =>
+                File.Move(call.ArgAt<string>(0), call.ArgAt<string>(1), call.ArgAt<bool>(2))
+            );
+        return fileSystem;
+    }
+}
+
+/// <summary>
 /// A merge deletes the part archives it consumed. Those deletes have to follow each chapter row's
 /// stored path: a series directory rebuilt from the title can name another file entirely.
 /// </summary>
@@ -4701,6 +4724,7 @@ public class ChapterPartDeletionTests : IAsyncDisposable
             upscaleTaskManager,
             Substitute.For<ITaskQueue>(),
             Substitute.For<IMetadataHandlingService>(),
+            PublishingFileSystem.Create(),
             Substitute.For<ISplitProcessingCoordinator>(),
             Substitute.For<IStringLocalizer<ChapterMergeCoordinator>>(),
             Substitute.For<ILogger<ChapterMergeCoordinator>>()

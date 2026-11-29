@@ -11,6 +11,7 @@ using MangaIngestWithUpscaling.Services.Integrations;
 using MangaIngestWithUpscaling.Shared.Configuration;
 using MangaIngestWithUpscaling.Shared.Constants;
 using MangaIngestWithUpscaling.Shared.Data.Analysis;
+using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.Analysis;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
@@ -29,6 +30,7 @@ public class SplitApplicationService(
     IUpscaler upscaler,
     ITaskQueue taskQueue,
     IOptions<UpscalerConfig> upscalerConfig,
+    IFileSystem fileSystem,
     ILogger<SplitApplicationService> logger,
     IStringLocalizer<SplitApplicationService> localizer
 ) : ISplitApplicationService
@@ -100,14 +102,21 @@ public class SplitApplicationService(
         DirectoryPermissions.CreateDirectoryRestricted(originalExtractDir, logger);
         DirectoryPermissions.CreateDirectoryRestricted(newOriginalDir, logger);
 
-        // Each replacement is built next to the file it replaces and moved onto it, so the swap is a
-        // rename instead of a copy that rewrites the chapter in place (see AtomicFileReplacement).
-        // Both are removed below when the apply never reaches its move.
+        // Each replacement is built beside the file it replaces and moved onto it, so the swap is a
+        // rename. The chapter gate is held as long as the replacement is, because a copy-rename publish
+        // does not lock the chapter; it is always taken original-then-upscaled, so two applies cannot
+        // deadlock.
         AtomicFileReplacement? originalReplacement = null;
         AtomicFileReplacement? upscaledReplacement = null;
+        IDisposable? originalGate = null;
+        IDisposable? upscaledGate = null;
 
         try
         {
+            originalGate = await ChapterArchiveWriteGate.AcquireAsync(
+                originalCbzPath,
+                cancellationToken
+            );
             originalReplacement = AtomicFileReplacement.Begin(originalCbzPath, "splits", logger);
 
             // 1. Process Original
@@ -190,7 +199,7 @@ public class SplitApplicationService(
                     // Swap the original first so the enqueued repair reads the split chapter rather
                     // than the pre-split one.
                     cancellationToken.ThrowIfCancellationRequested();
-                    originalReplacement.Commit();
+                    originalReplacement.Commit(fileSystem);
                     originalSwapped = true;
 
                     // OnSplitsAppliedAsync (below) enqueues a repair of its own when the library
@@ -330,6 +339,10 @@ public class SplitApplicationService(
                     await UpdateComicInfoAsync(upscaledExtractDir, newUpscaledDir);
 
                     // Repack Upscaled
+                    upscaledGate = await ChapterArchiveWriteGate.AcquireAsync(
+                        chapter.UpscaledFullPath!,
+                        cancellationToken
+                    );
                     upscaledReplacement = AtomicFileReplacement.Begin(
                         chapter.UpscaledFullPath!,
                         "splits",
@@ -349,11 +362,11 @@ public class SplitApplicationService(
             cancellationToken.ThrowIfCancellationRequested();
             if (upscaledReplacement is not null)
             {
-                upscaledReplacement.Commit();
+                upscaledReplacement.Commit(fileSystem);
             }
             if (!originalSwapped)
             {
-                originalReplacement.Commit();
+                originalReplacement.Commit(fileSystem);
             }
 
             await splitProcessingCoordinator.OnSplitsAppliedAsync(
@@ -366,6 +379,8 @@ public class SplitApplicationService(
         {
             originalReplacement?.Dispose();
             upscaledReplacement?.Dispose();
+            originalGate?.Dispose();
+            upscaledGate?.Dispose();
 
             if (Directory.Exists(tempRoot))
             {

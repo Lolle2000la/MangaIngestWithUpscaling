@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Constants;
 using MangaIngestWithUpscaling.Shared.Helpers;
+using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using Microsoft.Extensions.Localization;
 using NetVips;
 
@@ -13,15 +14,18 @@ public class ImageFilterService : IImageFilterService
 {
     private readonly ILogger<ImageFilterService> _logger;
     private readonly IStringLocalizer<ImageFilterService> _localizer;
+    private readonly IFileSystem _fileSystem;
     private readonly NetVipsPerceptualHash _perceptualHasher;
 
     public ImageFilterService(
         ILogger<ImageFilterService> logger,
-        IStringLocalizer<ImageFilterService> localizer
+        IStringLocalizer<ImageFilterService> localizer,
+        IFileSystem fileSystem
     )
     {
         _logger = logger;
         _localizer = localizer;
+        _fileSystem = fileSystem;
         // Use NetVips-based perceptual hash implementation
         _perceptualHasher = new NetVipsPerceptualHash();
     }
@@ -159,6 +163,7 @@ public class ImageFilterService : IImageFilterService
                         await CbzCleanupHelpers.TryRemoveImageByNameAsync(
                             originalCbzPath,
                             imageToRemove,
+                            _fileSystem,
                             _logger
                         )
                     )
@@ -188,6 +193,7 @@ public class ImageFilterService : IImageFilterService
                             await CbzCleanupHelpers.TryRemoveImageByBaseNameAsync(
                                 upscaledCbzPath,
                                 imageToRemove,
+                                _fileSystem,
                                 _logger
                             )
                         )

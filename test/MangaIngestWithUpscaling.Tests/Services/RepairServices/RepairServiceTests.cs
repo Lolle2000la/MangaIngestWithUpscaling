@@ -1,5 +1,7 @@
 using System.IO.Compression;
 using MangaIngestWithUpscaling.Services.RepairServices;
+using MangaIngestWithUpscaling.Shared.Helpers;
+using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using Microsoft.Extensions.Logging;
 using NSubstitute;
@@ -72,7 +74,7 @@ public class RepairServiceTests
             return;
         }
 
-        var service = new RepairService();
+        var service = new RepairService(new GenericFileSystem());
         using RepairContext context = service.PrepareRepairContext(
             new PageDifferenceResult([], []),
             originalPath: Path.Combine(
@@ -91,6 +93,57 @@ public class RepairServiceTests
             UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute,
             File.GetUnixFileMode(context.WorkDirectory)
         );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task MergeRepairResults_WhileAnotherRewriteHoldsTheChapter_WaitsForTheGate()
+    {
+        // A copy-rename publish does not lock the chapter, so the merge has to take the chapter gate
+        // itself; otherwise a concurrent metadata write of the same chapter is silently overwritten.
+        string workDir = Directory.CreateTempSubdirectory("repair-gate-work-").FullName;
+        string upscaledDir = Directory.CreateTempSubdirectory("repair-gate-upscaled-").FullName;
+        string destDir = Directory.CreateTempSubdirectory("repair-gate-dest-").FullName;
+        try
+        {
+            string destination = Path.Combine(destDir, "Chapter 1.cbz");
+            File.WriteAllText(destination, "stale");
+            File.WriteAllBytes(Path.Combine(upscaledDir, "001.png"), [1, 2, 3]);
+
+            var context = new RepairContext
+            {
+                WorkDirectory = workDir,
+                UpscaledDirectory = upscaledDir,
+                MissingPagesCbz = string.Empty,
+                UpscaledMissingCbz = string.Empty,
+                HasMissingPages = false,
+            };
+            var service = new RepairService(new GenericFileSystem());
+            using IDisposable held = await ChapterArchiveWriteGate.AcquireAsync(
+                destination,
+                TestContext.Current.CancellationToken
+            );
+
+            Task merge = Task.Run(
+                () => service.MergeRepairResults(context, destination, Substitute.For<ILogger>()),
+                TestContext.Current.CancellationToken
+            );
+
+            await Task.Delay(TimeSpan.FromMilliseconds(500), TestContext.Current.CancellationToken);
+            Assert.False(merge.IsCompleted);
+            Assert.Equal("stale", File.ReadAllText(destination));
+
+            held.Dispose();
+            await merge.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            using var archive = ZipFile.OpenRead(destination);
+            Assert.Contains(archive.Entries, e => e.Name == "001.png");
+        }
+        finally
+        {
+            Directory.Delete(workDir, recursive: true);
+            Directory.Delete(upscaledDir, recursive: true);
+            Directory.Delete(destDir, recursive: true);
+        }
     }
 
     [Fact]
@@ -118,7 +171,11 @@ public class RepairServiceTests
                 HasMissingPages = false,
             };
 
-            new RepairService().MergeRepairResults(context, destination, Substitute.For<ILogger>());
+            new RepairService(new GenericFileSystem()).MergeRepairResults(
+                context,
+                destination,
+                Substitute.For<ILogger>()
+            );
 
             Assert.True(File.Exists(destination));
             using var archive = ZipFile.OpenRead(destination);

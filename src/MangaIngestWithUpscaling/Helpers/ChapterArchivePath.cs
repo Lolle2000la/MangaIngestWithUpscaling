@@ -10,7 +10,11 @@ namespace MangaIngestWithUpscaling.Helpers;
 /// a path rebuilt from <see cref="Manga.PrimaryTitle"/> is only a guess, and it is a different
 /// guess for titles that need escaping. Readers therefore resolve the row
 /// (<see cref="In(Chapter, string)"/>), and creators use <see cref="Relative"/> so that every one of
-/// them writes the same spelling for the same title.
+/// them writes the same spelling for the same title. Merge and revert gate on the row path, so they
+/// must derive it here and nowhere else: recomputing it from the manga's current title gives a
+/// different string whenever the stored path was written with another title spelling — a title the
+/// escaper rewrites, or a file the integrity checker moved — and the two operations would then hold
+/// different gates for one file.
 /// </remarks>
 public static class ChapterArchivePath
 {

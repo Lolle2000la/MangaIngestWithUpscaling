@@ -1,6 +1,8 @@
 using MangaIngestWithUpscaling.Shared.Configuration;
 using MangaIngestWithUpscaling.Shared.Services;
+using MangaIngestWithUpscaling.Shared.Services.CbzConversion;
 using MangaIngestWithUpscaling.Shared.Services.Inference;
+using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace MangaIngestWithUpscaling.Shared.Tests.Services;
@@ -50,6 +52,25 @@ public class ServiceRegistrationTests
 
         Assert.NotNull(provider.GetRequiredService<IDeviceMemoryBenchmarkProcessRunner>());
         Assert.NotNull(provider.GetRequiredService<IDeviceMemoryCalibrator>());
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void RegisterSharedServices_ResolvesTheArchiveRewritersThatPublishThroughTheFileSystem()
+    {
+        // Both rewriters take IFileSystem so a publish keeps the chapter's configured owner/group
+        // instead of handing it to whoever wrote the copy. A container that cannot supply it fails on
+        // the first metadata write, not at startup, so the resolution is what this pins.
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddOptions();
+        services.AddLocalization();
+        services.RegisterSharedServices();
+
+        using ServiceProvider provider = services.BuildServiceProvider();
+
+        Assert.NotNull(provider.GetRequiredService<ICbzConverter>());
+        Assert.NotNull(provider.GetRequiredService<IMetadataHandlingService>());
     }
 
     [Fact]

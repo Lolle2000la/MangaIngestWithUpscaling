@@ -1,13 +1,17 @@
 using System.IO.Compression;
 using System.Text.Json;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Shared.Helpers;
+using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using Microsoft.Extensions.Logging;
 
 namespace MangaIngestWithUpscaling.Shared.Services.Upscaling;
 
 [RegisterScoped]
-public class UpscalerJsonHandlingService(ILogger<UpscalerJsonHandlingService> logger)
-    : IUpscalerJsonHandlingService
+public class UpscalerJsonHandlingService(
+    ILogger<UpscalerJsonHandlingService> logger,
+    IFileSystem fileSystem
+) : IUpscalerJsonHandlingService
 {
     public async Task<UpscalerProfileJsonDto?> ReadUpscalerJsonAsync(
         string cbzFilePath,
@@ -67,6 +71,43 @@ public class UpscalerJsonHandlingService(ILogger<UpscalerJsonHandlingService> lo
             cancellationToken
         );
         await WriteUpscalerJsonAsync(archive, profile, cancellationToken);
+    }
+
+    /// <inheritdoc />
+    public async Task WriteUpscalerJsonToChapterAsync(
+        string cbzFilePath,
+        UpscalerProfile profile,
+        CancellationToken cancellationToken
+    )
+    {
+        if (!File.Exists(cbzFilePath))
+        {
+            return;
+        }
+
+        using IDisposable chapterLock = await ChapterArchiveWriteGate.AcquireAsync(
+            cbzFilePath,
+            cancellationToken
+        );
+        using AtomicFileReplacement replacement = AtomicFileReplacement.Begin(
+            cbzFilePath,
+            "upscalerjson",
+            logger
+        );
+
+        File.Copy(cbzFilePath, replacement.TempPath);
+        await using (
+            ZipArchive archive = await ZipFile.OpenAsync(
+                replacement.TempPath,
+                ZipArchiveMode.Update,
+                cancellationToken
+            )
+        )
+        {
+            await WriteUpscalerJsonAsync(archive, profile, cancellationToken);
+        }
+
+        replacement.Commit(fileSystem);
     }
 
     public async Task WriteUpscalerJsonAsync(

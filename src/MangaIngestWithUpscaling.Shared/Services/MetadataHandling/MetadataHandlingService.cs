@@ -1,13 +1,17 @@
 ﻿using System.IO.Compression;
 using System.Xml.Linq;
 using MangaIngestWithUpscaling.Shared.Constants;
+using MangaIngestWithUpscaling.Shared.Helpers;
+using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using Microsoft.Extensions.Logging;
 
 namespace MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 
 [RegisterScoped]
-public class MetadataHandlingService(ILogger<MetadataHandlingService> logger)
-    : IMetadataHandlingService
+public class MetadataHandlingService(
+    ILogger<MetadataHandlingService> logger,
+    IFileSystem fileSystem
+) : IMetadataHandlingService
 {
     private static readonly ExtractedMetadata EmptyMetadata = new(
         string.Empty,
@@ -233,8 +237,7 @@ public class MetadataHandlingService(ILogger<MetadataHandlingService> logger)
         metadata = metadata.CheckAndCorrect();
         if (file.EndsWith(".cbz"))
         {
-            await using ZipArchive archive = await ZipFile.OpenAsync(file, ZipArchiveMode.Update);
-            await WriteComicInfoAsync(archive, metadata);
+            await WriteComicInfoThroughSiblingCopyAsync(file, metadata);
         }
         else if (file.EndsWith("ComicInfo.xml"))
         {
@@ -242,6 +245,44 @@ public class MetadataHandlingService(ILogger<MetadataHandlingService> logger)
             WriteMetadataToXmlDoc(document, metadata);
             document.Save(file);
         }
+    }
+
+    /// <summary>
+    ///     Writes ComicInfo.xml into a copy of the chapter beside it and publishes that copy with a
+    ///     rename, so a concurrent reader sees the old archive or the new one rather than a truncated
+    ///     central directory.
+    /// </summary>
+    /// <remarks>
+    ///     <see cref="AtomicFileReplacement" /> sweeps stale temps in this directory. Publishing through
+    ///     <see cref="IFileSystem" /> applies the configured owner, and with <c>UnixPermissions</c>
+    ///     unset the chapter ends up owned by the copying process. The gate serialises in-process
+    ///     rewrites of the same chapter.
+    /// </remarks>
+    private async Task WriteComicInfoThroughSiblingCopyAsync(
+        string file,
+        ExtractedMetadata metadata
+    )
+    {
+        using IDisposable chapterLock = await ChapterArchiveWriteGate.AcquireAsync(file);
+        using AtomicFileReplacement replacement = AtomicFileReplacement.Begin(
+            file,
+            "comicinfo",
+            logger
+        );
+
+        File.Copy(file, replacement.TempPath);
+        await using (
+            ZipArchive archive = await ZipFile.OpenAsync(
+                replacement.TempPath,
+                ZipArchiveMode.Update
+            )
+        )
+        {
+            await WriteComicInfoAsync(archive, metadata);
+        }
+
+        // Dispose removes the copy if anything above threw.
+        replacement.Commit(fileSystem);
     }
 
     /// <summary>

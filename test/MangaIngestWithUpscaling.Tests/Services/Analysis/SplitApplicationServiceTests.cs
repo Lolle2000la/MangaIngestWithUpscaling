@@ -14,7 +14,9 @@ using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Shared.Configuration;
 using MangaIngestWithUpscaling.Shared.Data.Analysis;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.Analysis;
+using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.EntityFrameworkCore;
@@ -63,6 +65,7 @@ public class SplitApplicationServiceTests : IAsyncDisposable
             _upscaler,
             _taskQueue,
             Options.Create(new UpscalerConfig { RemoteOnly = remoteOnly }),
+            new GenericFileSystem(),
             _logger,
             Substitute.For<IStringLocalizer<SplitApplicationService>>()
         );
@@ -830,6 +833,105 @@ public class SplitApplicationServiceTests : IAsyncDisposable
                 Directory.Delete(libraryRoot, true);
             }
         }
+    }
+
+    [Fact]
+    public async Task ApplySplitsAsync_WhileAnotherRewriteHoldsTheChapter_WaitsForTheGate()
+    {
+        // Split apply publishes by copying and renaming, which does not lock the chapter. Without the
+        // gate a metadata write racing it would be discarded silently, where the old in-place update
+        // made one side throw.
+        var library = new Library
+        {
+            Name = "Test Library",
+            NotUpscaledLibraryPath = Path.Combine(_tempDir, "original_gate"),
+        };
+        _dbContext.Libraries.Add(library);
+        await _dbContext.SaveChangesAsync(TestContext.Current.CancellationToken);
+        Directory.CreateDirectory(library.NotUpscaledLibraryPath);
+
+        var manga = new Manga
+        {
+            PrimaryTitle = "Test Manga",
+            LibraryId = library.Id,
+            Library = library,
+        };
+        _dbContext.MangaSeries.Add(manga);
+        await _dbContext.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        var chapter = new Chapter
+        {
+            FileName = "chapter1.cbz",
+            RelativePath = "manga/chapter1.cbz",
+            MangaId = manga.Id,
+            Manga = manga,
+            IsUpscaled = false,
+        };
+        _dbContext.Chapters.Add(chapter);
+        await _dbContext.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        var originalCbzPath = Path.Combine(library.NotUpscaledLibraryPath, chapter.RelativePath);
+        Directory.CreateDirectory(Path.GetDirectoryName(originalCbzPath)!);
+        CreateTestCbz(originalCbzPath, "page1.png");
+
+        _dbContext.StripSplitFindings.Add(
+            new StripSplitFinding
+            {
+                ChapterId = chapter.Id,
+                DetectorVersion = 1,
+                PageFileName = "page1",
+                SplitJson = JsonSerializer.Serialize(
+                    new SplitDetectionResult
+                    {
+                        OriginalHeight = 1000,
+                        Splits = [new DetectedSplit { YOriginal = 500, Confidence = 0.9 }],
+                    }
+                ),
+            }
+        );
+        await _dbContext.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        _splitApplier
+            .ApplySplitsToImage(
+                Arg.Any<string>(),
+                Arg.Any<List<DetectedSplit>>(),
+                Arg.Any<string>()
+            )
+            .Returns(callInfo =>
+            {
+                var outputDir = callInfo.ArgAt<string>(2);
+                var part1 = Path.Combine(outputDir, "page1_part1.png");
+                var part2 = Path.Combine(outputDir, "page1_part2.png");
+                File.WriteAllText(part1, "dummy");
+                File.WriteAllText(part2, "dummy");
+                return new List<string> { part1, part2 };
+            });
+
+        using IDisposable held = await ChapterArchiveWriteGate.AcquireAsync(
+            originalCbzPath,
+            TestContext.Current.CancellationToken
+        );
+
+        Task apply = Task.Run(
+            () => _service.ApplySplitsAsync(chapter.Id, 1, TestContext.Current.CancellationToken),
+            TestContext.Current.CancellationToken
+        );
+
+        await Task.Delay(TimeSpan.FromMilliseconds(500), TestContext.Current.CancellationToken);
+        Assert.False(apply.IsCompleted);
+        using (var untouched = ZipFile.OpenRead(originalCbzPath))
+        {
+            Assert.Equal(["page1.png"], untouched.Entries.Select(e => e.FullName));
+        }
+
+        held.Dispose();
+        await apply.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+
+        using var replaced = ZipFile.OpenRead(originalCbzPath);
+        Assert.Equal(
+            ["page1_part1.png", "page1_part2.png"],
+            replaced.Entries.Select(e => e.FullName).OrderBy(n => n, StringComparer.Ordinal)
+        );
     }
 
     private const string SharedMemoryRoot = "/dev/shm";
