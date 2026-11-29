@@ -733,7 +733,7 @@ public class DeviceMemoryCalibratorTests
             // scope for its duration: without one, a concurrent upscale could evict the session at
             // capacity or invalidate it on its own failure and dispose it mid-Run. The factory hands
             // back a real tiny session (not the null the retry tests use), so the benchmark actually
-            // runs both measurement points rather than failing at the first session use — which is what
+            // runs every measurement point rather than failing at the first session use — which is what
             // makes the scope count below a read-out of the measurement scopes and not just the
             // input-type probe. The count is one for that probe plus one per measurement point; drop the
             // scope from MeasurePoint and it falls to one, which this assertion catches.
@@ -745,28 +745,51 @@ public class DeviceMemoryCalibratorTests
                 fileName: Path.GetFileName(modelPath)
             );
 
+            // How many scopes the benchmark takes follows from the pinned budget and the repeat
+            // structure rather than from this host: 4 GiB pins the two benchmark tiles at 96 px and
+            // 192 px (see HonestLargeGrowth), and RunBenchmark measures each tile twice now that a
+            // point only counts when its repetitions agree. Two tiles × two repetitions = four
+            // measurement points, one inference scope each, plus the one scope the input-type probe
+            // takes before the loop — five. Change the budget's selected tiles or the repetitions per
+            // tile and this count moves with them.
+            const int benchmarkTiles = 2;
+            const int repetitionsPerTile = 2;
+            const int inputTypeProbeScopes = 1;
+            const int measurementPoints = benchmarkTiles * repetitionsPerTile;
+
+            // One zero pair per measurement point, so the benchmark runs every point and reports
+            // nothing: how many points it takes must not depend on how busy the card is, and a busy
+            // one makes two real repetitions of the same tile disagree — which ends the benchmark
+            // early. The array is default-initialised, so its length is the only thing that carries
+            // information.
+            var sampler = new ScriptedSampler(new (long Baseline, long Growth)[measurementPoints]);
+
             using var sessionFactory = new ScopeCountingSessionFactory(modelPath);
             DeviceMemoryCalibrator calibrator = new(
                 sessionFactory,
-                Options.Create(new UpscalerConfig()),
+                // Pinned so the tile sizes, and with them the number of measurement points, do not
+                // come from the host: a card the detected budget sees as nearly full skips the
+                // benchmark outright, and the count below would be zero rather than five.
+                Options.Create(new UpscalerConfig { MemoryBudgetBytes = "4GiB" }),
                 new DeviceMemoryProfileStore(NullLogger<DeviceMemoryProfileStore>.Instance),
                 NullLogger<DeviceMemoryCalibrator>.Instance,
-                // Zero readings, so the benchmark runs every point and still reports nothing: how
-                // many points it takes must not depend on how busy the card is, and a busy one makes
-                // two real repetitions of the same tile disagree — which ends the benchmark early.
-                deviceMemorySampler: new ScriptedSampler([(0, 0), (0, 0), (0, 0), (0, 0)])
+                deviceMemorySampler: sampler
             );
 
-            DeviceMemoryProfile? profile = await calibrator.GetOrCalibrateAsync(
-                0,
-                dir,
-                TestContext.Current.CancellationToken
-            );
+            // What the benchmark measures is not asserted: zero growths for both tiles fit to an
+            // activation scale of zero, which the plausibility band rejects, so the only result here
+            // is a null that pins the band — not the scopes this test is about. (An assertion on what
+            // a real sampler measures cannot be made at all: it reads device memory every tenant on the
+            // card shares.)
+            await calibrator.GetOrCalibrateAsync(0, dir, TestContext.Current.CancellationToken);
 
-            Assert.Null(profile);
-            // One scope for probing the input type, then one per measurement point — and each tile is
-            // measured twice, because a point only counts if it reproduces.
-            Assert.Equal(5, sessionFactory.ScopeCount);
+            // The benchmark really did take every point, so the scope count below cannot be reached by
+            // a benchmark that stopped early.
+            Assert.Equal(measurementPoints, sampler.PointsUsed);
+            // One scope per measurement point, plus the input-type probe. Dropping the scope from
+            // MeasurePoint leaves the probe alone, and dropping either repetition takes a point with
+            // it; both fail here.
+            Assert.Equal(inputTypeProbeScopes + measurementPoints, sessionFactory.ScopeCount);
         }
         finally
         {
