@@ -86,7 +86,7 @@ public class LibraryRenamingService : ILibraryRenamingService
                         chapterTitle = result;
                         break;
                     case LibraryRenameTargetField.FileName:
-                        string extension = Path.GetExtension(chapter.RelativePath);
+                        string extension = Path.GetExtension(chapter.FileName);
                         fileName = result + extension;
                         string dir = Path.GetDirectoryName(relativePath) ?? string.Empty;
                         relativePath = string.IsNullOrEmpty(dir)

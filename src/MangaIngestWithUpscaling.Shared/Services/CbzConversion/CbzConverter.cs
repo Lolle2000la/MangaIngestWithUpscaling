@@ -21,7 +21,17 @@ public class CbzConverter(IStringLocalizer<CbzConverter> localizer) : ICbzConver
             var newRelativePath = Path.GetRelativePath(foundIn, cbzPath);
 
             // Create CBZ with corrected image file extensions
-            CreateCbzWithCorrectedExtensions(targetPath, cbzPath);
+            try
+            {
+                CreateCbzWithCorrectedExtensions(targetPath, cbzPath);
+            }
+            catch
+            {
+                // A half-built archive would be scanned as a chapter on the next sweep; remove it so
+                // a failed conversion leaves the ingest folder exactly as it was.
+                TryDelete(cbzPath);
+                throw;
+            }
 
             return chapter with
             {
@@ -32,6 +42,21 @@ public class CbzConverter(IStringLocalizer<CbzConverter> localizer) : ICbzConver
         }
 
         throw new InvalidOperationException(localizer["Error_UnsupportedChapterFormat"]);
+    }
+
+    private static void TryDelete(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch (Exception)
+        {
+            // Best effort: the conversion failure is the one worth reporting.
+        }
     }
 
     /// <inheritdoc/>

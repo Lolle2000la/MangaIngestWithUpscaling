@@ -3,6 +3,7 @@ using System.Runtime.CompilerServices;
 using System.Threading.Channels;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Services.LibraryFiltering;
+using MangaIngestWithUpscaling.Shared.Constants;
 using MangaIngestWithUpscaling.Shared.Services.ChapterRecognition;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 
@@ -37,9 +38,10 @@ public class ChapterInIngestRecognitionService(
             {
                 try
                 {
-                    var files = Directory
-                        .EnumerateFiles(ingestPath, "*.*", SearchOption.AllDirectories)
-                        .Where(f => f.EndsWith(".cbz") || f.EndsWith("ComicInfo.xml"));
+                    List<IngestCandidate> candidates = EnumerateCandidates(
+                        ingestPath,
+                        cancellationToken
+                    );
 
                     var parallelOptions = new ParallelOptions
                     {
@@ -47,27 +49,30 @@ public class ChapterInIngestRecognitionService(
                     };
 
                     await Parallel.ForEachAsync(
-                        files,
+                        candidates,
                         parallelOptions,
-                        async (file, ct) =>
+                        async (candidate, ct) =>
                         {
                             FoundChapter? foundChapter = null;
                             try
                             {
-                                var relativePath = Path.GetRelativePath(ingestPath, file);
-                                var storageType = file.EndsWith(".cbz")
-                                    ? ChapterStorageType.Cbz
-                                    : ChapterStorageType.Folder;
-
                                 ComicInfoReadResult comicInfo =
-                                    await metadataExtractionService.ReadComicInfoAsync(file);
+                                    candidate.StorageType == ChapterStorageType.Cbz
+                                        ? await metadataExtractionService.ReadComicInfoAsync(
+                                            candidate.FullPath
+                                        )
+                                    : candidate.ComicInfoPath is { } comicInfoPath
+                                        ? await metadataExtractionService.ReadComicInfoAsync(
+                                            comicInfoPath
+                                        )
+                                    : default;
 
                                 // ComicInfo wins when it is usable; otherwise the path supplies the
                                 // values, which is what lets bare archives be normalised on ingest.
                                 ExtractedMetadata? metadata = ResolveMetadata(
                                     comicInfo,
-                                    storageType,
-                                    relativePath
+                                    candidate.StorageType,
+                                    candidate.RelativePath
                                 );
 
                                 if (metadata == null)
@@ -81,16 +86,16 @@ public class ChapterInIngestRecognitionService(
                                     ignoredReasons.AddOrUpdate(reason, 1, (_, count) => count + 1);
                                     logger.LogDebug(
                                         "Ignoring {File} at ingest: {Reason}",
-                                        file,
+                                        candidate.FullPath,
                                         reason
                                     );
                                     return;
                                 }
 
                                 foundChapter = new FoundChapter(
-                                    Path.GetFileName(file),
-                                    relativePath,
-                                    storageType,
+                                    candidate.FileName,
+                                    candidate.RelativePath,
+                                    candidate.StorageType,
                                     metadata
                                 );
 
@@ -108,7 +113,11 @@ public class ChapterInIngestRecognitionService(
                             catch (Exception ex)
                             {
                                 // Don't let one bad file stop the whole process.
-                                logger.LogError(ex, "Failed to process file {File}", file);
+                                logger.LogError(
+                                    ex,
+                                    "Failed to process file {File}",
+                                    candidate.FullPath
+                                );
                             }
 
                             if (foundChapter != null)
@@ -176,8 +185,174 @@ public class ChapterInIngestRecognitionService(
 
         return storageType == ChapterStorageType.Cbz
             ? IngestPathMetadataDeriver.TryDeriveFromCbzPath(relativePath)
-            : IngestPathMetadataDeriver.TryDeriveFromChapterFolderPath(
-                Path.GetDirectoryName(relativePath) ?? string.Empty
-            );
+            : IngestPathMetadataDeriver.TryDeriveFromChapterFolderPath(relativePath);
     }
+
+    /// <summary>
+    /// One recursive listing pass over the ingest root: every .cbz file plus one chapter per image
+    /// folder. No file is opened here.
+    /// </summary>
+    private static List<IngestCandidate> EnumerateCandidates(
+        string ingestPath,
+        CancellationToken cancellationToken
+    )
+    {
+        var cbzFiles = new List<string>();
+        var folders = new List<FolderNode>();
+        Walk(new DirectoryInfo(ingestPath), string.Empty, 0, cbzFiles, folders, cancellationToken);
+
+        var selectedFolders = new List<IngestCandidate>();
+        var selectedPaths = new HashSet<string>(StringComparer.Ordinal);
+        // Shallowest first, so an ancestor chapter folder suppresses its nested sub-folders.
+        foreach (FolderNode folder in folders.OrderBy(node => node.Depth))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!folder.SubtreeHasImage)
+            {
+                continue;
+            }
+
+            // A folder at the ingest root has no series folder above it, so only its own ComicInfo
+            // can name the series. A folder inside a series folder always can.
+            bool canNameSeries = folder.Depth >= 2 || (folder.Depth == 1 && folder.HasComicInfo);
+            if (!canNameSeries || HasSelectedAncestor(folder.RelativePath, selectedPaths))
+            {
+                continue;
+            }
+
+            selectedPaths.Add(folder.RelativePath);
+            string folderName = Path.GetFileName(folder.RelativePath);
+            selectedFolders.Add(
+                new IngestCandidate(
+                    folder.FullPath,
+                    folder.RelativePath,
+                    // The final artifact is the folder converted to a cbz; naming it now keeps the
+                    // rename rules and the target path working on the pre-conversion record.
+                    folderName + ".cbz",
+                    ChapterStorageType.Folder,
+                    folder.HasComicInfo ? Path.Combine(folder.FullPath, "ComicInfo.xml") : null
+                )
+            );
+        }
+
+        var candidates = new List<IngestCandidate>(cbzFiles.Count + selectedFolders.Count);
+        foreach (string cbzFile in cbzFiles)
+        {
+            candidates.Add(
+                new IngestCandidate(
+                    cbzFile,
+                    Path.GetRelativePath(ingestPath, cbzFile),
+                    Path.GetFileName(cbzFile),
+                    ChapterStorageType.Cbz,
+                    null
+                )
+            );
+        }
+
+        candidates.AddRange(selectedFolders);
+        return candidates;
+    }
+
+    private static bool Walk(
+        DirectoryInfo directory,
+        string relativePath,
+        int depth,
+        List<string> cbzFiles,
+        List<FolderNode> folders,
+        CancellationToken cancellationToken
+    )
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        bool hasDirectImage = false;
+        bool hasComicInfo = false;
+        var subdirectories = new List<DirectoryInfo>();
+
+        try
+        {
+            foreach (FileSystemInfo entry in directory.EnumerateFileSystemInfos())
+            {
+                if (entry is DirectoryInfo child)
+                {
+                    // Never follow links: a linked folder must not become a chapter.
+                    if (child.LinkTarget is null)
+                    {
+                        subdirectories.Add(child);
+                    }
+                }
+                else if (entry is FileInfo file)
+                {
+                    if (ImageConstants.IsSupportedImageExtension(file.Extension))
+                    {
+                        hasDirectImage = true;
+                    }
+                    else if (file.Name == "ComicInfo.xml")
+                    {
+                        hasComicInfo = true;
+                    }
+                    else if (file.Name.EndsWith(".cbz", StringComparison.Ordinal))
+                    {
+                        cbzFiles.Add(file.FullName);
+                    }
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // An unreadable directory is skipped; one bad subtree must not stop the sweep.
+            return false;
+        }
+
+        bool subtreeHasImage = hasDirectImage;
+        foreach (DirectoryInfo child in subdirectories)
+        {
+            string childRelativePath =
+                relativePath.Length == 0 ? child.Name : Path.Combine(relativePath, child.Name);
+            subtreeHasImage |= Walk(
+                child,
+                childRelativePath,
+                depth + 1,
+                cbzFiles,
+                folders,
+                cancellationToken
+            );
+        }
+
+        folders.Add(
+            new FolderNode(directory.FullName, relativePath, depth, hasComicInfo, subtreeHasImage)
+        );
+        return subtreeHasImage;
+    }
+
+    private static bool HasSelectedAncestor(string relativePath, HashSet<string> selectedPaths)
+    {
+        string? ancestor = Path.GetDirectoryName(relativePath);
+        while (!string.IsNullOrEmpty(ancestor))
+        {
+            if (selectedPaths.Contains(ancestor))
+            {
+                return true;
+            }
+
+            ancestor = Path.GetDirectoryName(ancestor);
+        }
+
+        return false;
+    }
+
+    private readonly record struct IngestCandidate(
+        string FullPath,
+        string RelativePath,
+        string FileName,
+        ChapterStorageType StorageType,
+        string? ComicInfoPath
+    );
+
+    private sealed record FolderNode(
+        string FullPath,
+        string RelativePath,
+        int Depth,
+        bool HasComicInfo,
+        bool SubtreeHasImage
+    );
 }

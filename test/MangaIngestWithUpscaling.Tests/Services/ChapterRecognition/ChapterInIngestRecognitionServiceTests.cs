@@ -206,13 +206,41 @@ public class ChapterInIngestRecognitionServiceTests : IDisposable
     }
 
     [Fact]
-    public async Task FindAllChaptersAt_WhenFolderComicInfoHasSeries_YieldsFolderChapter()
+    public async Task FindAllChaptersAt_WhenFolderComicInfoHasSeries_YieldsOneChapterForTheFolder()
     {
-        string comicInfoPath = Path.Combine(_ingestRoot, "Series", "Chapter 1", "ComicInfo.xml");
-        Directory.CreateDirectory(Path.GetDirectoryName(comicInfoPath)!);
+        string folder = Path.Combine(_ingestRoot, "PathSeries", "Chapter 1");
+        Directory.CreateDirectory(folder);
         await File.WriteAllTextAsync(
-            comicInfoPath,
-            "<ComicInfo><Title>Chapter 1</Title><Series>Series</Series><Number>1</Number></ComicInfo>",
+            Path.Combine(folder, "ComicInfo.xml"),
+            "<ComicInfo><Title>ComicTitle</Title><Series>ComicSeries</Series><Number>2</Number></ComicInfo>",
+            TestContext.Current.CancellationToken
+        );
+        await File.WriteAllBytesAsync(
+            Path.Combine(folder, "001.jpg"),
+            [0xFF, 0xD8, 0xFF, 0xE0],
+            TestContext.Current.CancellationToken
+        );
+
+        List<FoundChapter> found = await CollectAsync(
+            _service.FindAllChaptersAt(_ingestRoot, null, TestContext.Current.CancellationToken)
+        );
+
+        // The chapter is the folder, not its ComicInfo.xml; that old shape is what made conversion fail.
+        FoundChapter chapter = Assert.Single(found);
+        Assert.Equal("Chapter 1.cbz", chapter.FileName);
+        Assert.Equal(Path.Combine("PathSeries", "Chapter 1"), chapter.RelativePath);
+        Assert.Equal(ChapterStorageType.Folder, chapter.StorageType);
+        Assert.Equal(new ExtractedMetadata("ComicSeries", "ComicTitle", "2"), chapter.Metadata);
+    }
+
+    [Fact]
+    public async Task FindAllChaptersAt_WhenFolderOfLooseImagesHasNoComicInfo_DerivesSeriesAndTitle()
+    {
+        string folder = Path.Combine(_ingestRoot, "Series", "Chapter 5");
+        Directory.CreateDirectory(folder);
+        await File.WriteAllBytesAsync(
+            Path.Combine(folder, "001.jpg"),
+            [0xFF, 0xD8, 0xFF, 0xE0],
             TestContext.Current.CancellationToken
         );
 
@@ -221,10 +249,89 @@ public class ChapterInIngestRecognitionServiceTests : IDisposable
         );
 
         FoundChapter chapter = Assert.Single(found);
-        Assert.Equal("ComicInfo.xml", chapter.FileName);
-        Assert.Equal(Path.Combine("Series", "Chapter 1", "ComicInfo.xml"), chapter.RelativePath);
+        Assert.Equal("Chapter 5.cbz", chapter.FileName);
+        Assert.Equal(Path.Combine("Series", "Chapter 5"), chapter.RelativePath);
         Assert.Equal(ChapterStorageType.Folder, chapter.StorageType);
-        Assert.Equal(new ExtractedMetadata("Series", "Chapter 1", "1"), chapter.Metadata);
+        Assert.Equal(new ExtractedMetadata("Series", "Chapter 5", null), chapter.Metadata);
+    }
+
+    [Fact]
+    public async Task FindAllChaptersAt_WhenChapterFolderHasNestedImageFolder_YieldsOneChapterForTheChapterFolder()
+    {
+        string nested = Path.Combine(_ingestRoot, "Series", "Chapter 5", "scans");
+        Directory.CreateDirectory(nested);
+        await File.WriteAllBytesAsync(
+            Path.Combine(nested, "001.jpg"),
+            [0xFF, 0xD8, 0xFF, 0xE0],
+            TestContext.Current.CancellationToken
+        );
+
+        List<FoundChapter> found = await CollectAsync(
+            _service.FindAllChaptersAt(_ingestRoot, null, TestContext.Current.CancellationToken)
+        );
+
+        FoundChapter chapter = Assert.Single(found);
+        Assert.Equal(Path.Combine("Series", "Chapter 5"), chapter.RelativePath);
+    }
+
+    [Fact]
+    public async Task FindAllChaptersAt_WhenFolderAtIngestRootHasNoComicInfo_YieldsNothing()
+    {
+        string folder = Path.Combine(_ingestRoot, "Chapter 5");
+        Directory.CreateDirectory(folder);
+        await File.WriteAllBytesAsync(
+            Path.Combine(folder, "001.jpg"),
+            [0xFF, 0xD8, 0xFF, 0xE0],
+            TestContext.Current.CancellationToken
+        );
+
+        List<FoundChapter> found = await CollectAsync(
+            _service.FindAllChaptersAt(_ingestRoot, null, TestContext.Current.CancellationToken)
+        );
+
+        Assert.Empty(found);
+    }
+
+    [Fact]
+    public async Task FindAllChaptersAt_WhenChapterFolderIsALinkedDirectory_DoesNotYieldChapter()
+    {
+        string external = Path.Combine(
+            Path.GetTempPath(),
+            "ingest_link_target_" + Guid.NewGuid().ToString("N")[..8]
+        );
+        Directory.CreateDirectory(external);
+        await File.WriteAllBytesAsync(
+            Path.Combine(external, "001.jpg"),
+            [0xFF, 0xD8, 0xFF, 0xE0],
+            TestContext.Current.CancellationToken
+        );
+
+        string seriesFolder = Path.Combine(_ingestRoot, "Series");
+        Directory.CreateDirectory(seriesFolder);
+        bool linked = true;
+        try
+        {
+            Directory.CreateSymbolicLink(Path.Combine(seriesFolder, "Chapter 5"), external);
+        }
+        catch (Exception ex)
+            when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            linked = false;
+        }
+
+        try
+        {
+            Assert.SkipWhen(!linked, "Symbolic links are not supported in this environment.");
+            List<FoundChapter> found = await CollectAsync(
+                _service.FindAllChaptersAt(_ingestRoot, null, TestContext.Current.CancellationToken)
+            );
+
+            Assert.Empty(found);
+        }
+        finally
+        {
+            Directory.Delete(external, true);
+        }
     }
 
     [Fact]

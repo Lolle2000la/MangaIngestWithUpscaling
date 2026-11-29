@@ -76,7 +76,11 @@ public class IngestProcessorMetadataFallbackTests : IAsyncDisposable
         ILogger<IngestProcessor> Logger
     );
 
-    private IngestSetup BuildIngestProcessor(ApplicationDbContext db)
+    private IngestSetup BuildIngestProcessor(
+        ApplicationDbContext db,
+        ICbzConverter? cbzConverter = null,
+        IFileSystem? fileSystem = null
+    )
     {
         var chapterRecognition = new ChapterInIngestRecognitionService(
             _metadata,
@@ -84,14 +88,26 @@ public class IngestProcessorMetadataFallbackTests : IAsyncDisposable
             _recognitionLogger
         );
         var renaming = Substitute.For<ILibraryRenamingService>();
-        var cbz = Substitute.For<ICbzConverter>();
         renaming
             .ApplyRenameRules(Arg.Any<FoundChapter>(), Arg.Any<IReadOnlyList<LibraryRenameRule>>())
             .Returns(ci => (FoundChapter)ci[0]!);
-        cbz.ConvertToCbz(Arg.Any<FoundChapter>(), Arg.Any<string>())
-            .Returns(ci => (FoundChapter)ci[0]!);
+
+        ICbzConverter cbz;
+        if (cbzConverter is null)
+        {
+            var cbzSubstitute = Substitute.For<ICbzConverter>();
+            cbzSubstitute
+                .ConvertToCbz(Arg.Any<FoundChapter>(), Arg.Any<string>())
+                .Returns(ci => (FoundChapter)ci[0]!);
+            cbz = cbzSubstitute;
+        }
+        else
+        {
+            cbz = cbzConverter;
+        }
+
         var logger = Substitute.For<ILogger<IngestProcessor>>();
-        var fs = Substitute.For<IFileSystem>();
+        var fs = fileSystem ?? Substitute.For<IFileSystem>();
         var changedNotifier = Substitute.For<IChapterChangedNotifier>();
         var chapterPartMerger = Substitute.For<IChapterPartMerger>();
         var mergeCoordinator = Substitute.For<IChapterMergeCoordinator>();
@@ -372,6 +388,167 @@ public class IngestProcessorMetadataFallbackTests : IAsyncDisposable
                 Arg.Any<Func<object, Exception?, string>>()
             );
         Assert.Empty(await db.Chapters.ToListAsync(TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ProcessAsync_WhenFolderOfLooseImagesHasNoComicInfo_IngestsCbzUnderSeriesDirectory()
+    {
+        await using ApplicationDbContext db = _testDb.Context;
+        IngestSetup setup = BuildIngestProcessor(
+            db,
+            cbzConverter: new CbzConverter(Substitute.For<IStringLocalizer<CbzConverter>>()),
+            fileSystem: new GenericFileSystem()
+        );
+
+        Library lib = CreateLibrary("FolderLooseLib");
+        db.Libraries.Add(lib);
+        var manga = new Manga { PrimaryTitle = "Series", Library = lib };
+        db.MangaSeries.Add(manga);
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        ConfigureIdentityConversion(setup);
+        setup
+            .ChapterProcessing.GetOrCreateMangaSeriesAsync(
+                Arg.Any<Library>(),
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(Task.FromResult(manga));
+
+        string chapterFolder = Path.Combine(lib.IngestPaths[0].Path, "Series", "Chapter 5");
+        Directory.CreateDirectory(chapterFolder);
+        await File.WriteAllBytesAsync(
+            Path.Combine(chapterFolder, "001.jpg"),
+            JpegHeader,
+            TestContext.Current.CancellationToken
+        );
+
+        await setup.Processor.ProcessAsync(lib, TestContext.Current.CancellationToken);
+
+        Chapter chapter = Assert.Single(
+            await db
+                .Chapters.Include(c => c.Manga)
+                .ToListAsync(TestContext.Current.CancellationToken)
+        );
+        Assert.Equal("Chapter 5.cbz", chapter.FileName);
+        Assert.Equal(Path.Combine("Series", "Chapter 5.cbz"), chapter.RelativePath);
+        Assert.Equal("Series", chapter.Manga.PrimaryTitle);
+
+        string targetPath = Path.Combine(lib.NotUpscaledLibraryPath, "Series", "Chapter 5.cbz");
+        Assert.True(File.Exists(targetPath));
+        // The converted archive is moved out, not left beside the source folder to be re-ingested.
+        Assert.False(File.Exists(Path.Combine(lib.IngestPaths[0].Path, "Series", "Chapter 5.cbz")));
+        ComicInfoReadResult written = await _metadata.ReadComicInfoAsync(targetPath);
+        Assert.Equal(new ExtractedMetadata("Series", "Chapter 5", "5"), written.Metadata);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ProcessAsync_WhenFolderHasUsableComicInfo_UsesComicInfoAndStoresUnderItsSeries()
+    {
+        await using ApplicationDbContext db = _testDb.Context;
+        IngestSetup setup = BuildIngestProcessor(
+            db,
+            cbzConverter: new CbzConverter(Substitute.For<IStringLocalizer<CbzConverter>>()),
+            fileSystem: new GenericFileSystem()
+        );
+
+        Library lib = CreateLibrary("FolderComicInfoLib");
+        db.Libraries.Add(lib);
+        var manga = new Manga { PrimaryTitle = "ComicSeries", Library = lib };
+        db.MangaSeries.Add(manga);
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        ConfigureIdentityConversion(setup);
+        setup
+            .ChapterProcessing.GetOrCreateMangaSeriesAsync(
+                Arg.Any<Library>(),
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(Task.FromResult(manga));
+
+        string chapterFolder = Path.Combine(lib.IngestPaths[0].Path, "PathSeries", "Chapter 5");
+        Directory.CreateDirectory(chapterFolder);
+        await File.WriteAllTextAsync(
+            Path.Combine(chapterFolder, "ComicInfo.xml"),
+            "<ComicInfo><Title>ComicTitle</Title><Series>ComicSeries</Series><Number>2</Number></ComicInfo>",
+            TestContext.Current.CancellationToken
+        );
+        await File.WriteAllBytesAsync(
+            Path.Combine(chapterFolder, "001.jpg"),
+            JpegHeader,
+            TestContext.Current.CancellationToken
+        );
+
+        await setup.Processor.ProcessAsync(lib, TestContext.Current.CancellationToken);
+
+        Chapter chapter = Assert.Single(
+            await db
+                .Chapters.Include(c => c.Manga)
+                .ToListAsync(TestContext.Current.CancellationToken)
+        );
+        Assert.Equal("Chapter 5.cbz", chapter.FileName);
+        Assert.Equal(Path.Combine("ComicSeries", "Chapter 5.cbz"), chapter.RelativePath);
+        Assert.Equal("ComicSeries", chapter.Manga.PrimaryTitle);
+        _ = setup
+            .ChapterProcessing.Received(1)
+            .GetOrCreateMangaSeriesAsync(
+                lib,
+                "ComicSeries",
+                "ComicSeries",
+                Arg.Any<CancellationToken>()
+            );
+
+        string targetPath = Path.Combine(
+            lib.NotUpscaledLibraryPath,
+            "ComicSeries",
+            "Chapter 5.cbz"
+        );
+        Assert.True(File.Exists(targetPath));
+        ComicInfoReadResult written = await _metadata.ReadComicInfoAsync(targetPath);
+        Assert.Equal(new ExtractedMetadata("ComicSeries", "ComicTitle", "2"), written.Metadata);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ProcessAsync_WhenFolderAtIngestRootHasNoComicInfo_IngestsNothingAndLeavesFolderUntouched()
+    {
+        await using ApplicationDbContext db = _testDb.Context;
+        IngestSetup setup = BuildIngestProcessor(db);
+
+        Library lib = CreateLibrary("FolderRootLib");
+        db.Libraries.Add(lib);
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        ConfigureIdentityConversion(setup);
+
+        string chapterFolder = Path.Combine(lib.IngestPaths[0].Path, "Chapter 5");
+        Directory.CreateDirectory(chapterFolder);
+        string imagePath = Path.Combine(chapterFolder, "001.jpg");
+        await File.WriteAllBytesAsync(imagePath, JpegHeader, TestContext.Current.CancellationToken);
+        byte[] originalBytes = await File.ReadAllBytesAsync(
+            imagePath,
+            TestContext.Current.CancellationToken
+        );
+
+        await setup.Processor.ProcessAsync(lib, TestContext.Current.CancellationToken);
+
+        Assert.Empty(await db.Chapters.ToListAsync(TestContext.Current.CancellationToken));
+        Assert.Empty(await db.MangaSeries.ToListAsync(TestContext.Current.CancellationToken));
+        Assert.True(Directory.Exists(chapterFolder));
+        Assert.Equal(
+            originalBytes,
+            await File.ReadAllBytesAsync(imagePath, TestContext.Current.CancellationToken)
+        );
+        Assert.False(
+            Directory
+                .EnumerateFiles(lib.IngestPaths[0].Path, "*.cbz", SearchOption.AllDirectories)
+                .Any()
+        );
     }
 
     private static async Task CreateArchiveAsync(

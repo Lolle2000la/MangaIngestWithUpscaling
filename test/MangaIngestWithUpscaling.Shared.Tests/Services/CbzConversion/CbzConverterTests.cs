@@ -184,6 +184,22 @@ public class CbzConverterTests : IDisposable
     }
 
     [Fact]
+    public void ConvertToCbz_WhenSourceFolderIsMissing_LeavesNoArchiveBehind()
+    {
+        var chapter = new FoundChapter(
+            "MissingFolder.cbz",
+            "MissingFolder",
+            ChapterStorageType.Folder,
+            new ExtractedMetadata("Test", "1", null)
+        );
+
+        Assert.Throws<DirectoryNotFoundException>(() => _converter.ConvertToCbz(chapter, _tempDir));
+
+        // A failed conversion must not leave the half-built archive the next sweep would scan.
+        Assert.False(File.Exists(Path.Combine(_tempDir, "MissingFolder.cbz")));
+    }
+
+    [Fact]
     public void ConvertToCbz_ThrowsForUnsupportedStorageType()
     {
         var chapter = new FoundChapter(
