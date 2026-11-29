@@ -1,4 +1,5 @@
 using MangaIngestWithUpscaling.Helpers;
+using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using Microsoft.Extensions.Logging;
 using NSubstitute;
 
@@ -58,6 +59,33 @@ public class FileSystemHelpersTests : IDisposable
             "the temp name must be shorter than the destination name"
         );
         Assert.EndsWith(".tmp", temp, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void DeleteStaleTempSiblings_WhenTheUpscalerLeftAStagingFile_ReclaimsItAndSparesTheChapter()
+    {
+        // The upscaler stages a chapter beside its destination and moves it on completion, so a hard
+        // kill (OOM, container stop) skips its own cleanup and only this sweep can reclaim the
+        // orphan. The name comes from the engine rather than a literal here on purpose: it is the
+        // drift between the naming rule and the predicate that reintroduces the leak — the old
+        // ".part-{guid}.cbz" shape matched neither test and accumulated one orphan per killed
+        // chapter.
+        string directory = Path.Combine(_tempRoot, "upscaled", "Series");
+        Directory.CreateDirectory(directory);
+        string chapter = Path.Combine(directory, "Chapter 5.cbz");
+        string staging = OnnxUpscaleEngine.PartialPath(chapter);
+        File.WriteAllText(chapter, "published");
+        File.WriteAllText(staging, "half-written archive");
+        // Both are old enough for a sweep: the chapter must survive because the predicate rejects its
+        // name, not because it is recent.
+        DateTime old = DateTime.UtcNow - TimeSpan.FromDays(2);
+        File.SetLastWriteTimeUtc(chapter, old);
+        File.SetLastWriteTimeUtc(staging, old);
+
+        FileSystemHelpers.DeleteStaleTempSiblings(directory, _logger);
+
+        Assert.False(File.Exists(staging));
+        Assert.Equal("published", File.ReadAllText(chapter));
     }
 
     [Fact]
