@@ -98,9 +98,15 @@
         <MudMenu ActivationEvent="@MouseEvent.MouseOver" AnchorOrigin="Origin.BottomCenter"
             TransformOrigin="Origin.TopCenter">
             <ActivatorContent Context="menuContext">
-                <MudChip T="string" Size="Size.Small" Color="Color.Error" Variant="Variant.Filled">
-                    @Loc["Chip_Failed"]
-                </MudChip>
+                <MudStack Spacing="0" AlignItems="AlignItems.Center">
+                    <MudChip T="string" Size="Size.Small" Color="Color.Error" Variant="Variant.Filled">
+                        @Loc["Chip_Failed"]
+                    </MudChip>
+                    @if (DisplayedFailureReason is not null)
+                    {
+                        <MudText Typo="Typo.caption" Color="Color.Error">@DisplayedFailureReason</MudText>
+                    }
+                </MudStack>
             </ActivatorContent>
             <ChildContent>
                 @if (ShouldShowViewEdit())
@@ -131,10 +137,33 @@
 @code {
     [Parameter] public SplitProcessingStatus? Status { get; set; }
     [Parameter] public bool HasSplits { get; set; }
+
+    /// <summary>
+    /// Why detection or application last failed for this chapter. Shown under the Failed chip so the
+    /// failure is actionable instead of silent; long reasons are shortened for the table cell.
+    /// </summary>
+    [Parameter] public string? FailureReason { get; set; }
     [Parameter] public EventCallback ViewSplitsCallback { get; set; }
     [Parameter] public EventCallback ManualSplitCallback { get; set; }
     [Parameter] public EventCallback DetectSplitsCallback { get; set; }
     [Parameter] public EventCallback ApplySplitsCallback { get; set; }
+
+    private const int MaxDisplayedFailureReasonLength = 160;
+
+    private string? DisplayedFailureReason
+    {
+        get
+        {
+            if (string.IsNullOrWhiteSpace(FailureReason))
+            {
+                return null;
+            }
+
+            return FailureReason.Length <= MaxDisplayedFailureReasonLength
+                ? FailureReason
+                : FailureReason[..MaxDisplayedFailureReasonLength] + "…";
+        }
+    }
 
     private bool ShouldShowViewEdit()
     {

@@ -4,7 +4,6 @@ using System.Collections.Generic;
 using MangaIngestWithUpscaling.Data;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
-using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 
 #nullable disable
@@ -17,7 +16,7 @@ namespace MangaIngestWithUpscaling.Data.Sqlite.Migrations
         protected override void BuildModel(ModelBuilder modelBuilder)
         {
 #pragma warning disable 612, 618
-            modelBuilder.HasAnnotation("ProductVersion", "10.0.12");
+            modelBuilder.HasAnnotation("ProductVersion", "10.0.15");
 
             modelBuilder.Entity("MangaIngestWithUpscaling.Data.Analysis.ChapterSplitProcessingState", b =>
                 {
@@ -27,6 +26,19 @@ namespace MangaIngestWithUpscaling.Data.Sqlite.Migrations
 
                     b.Property<int>("ChapterId")
                         .HasColumnType("INTEGER");
+
+                    b.Property<int?>("FailedDetectorVersion")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<long?>("FailedFileLastWriteUtcTicks")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<long?>("FailedFileLength")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("FailureMessage")
+                        .HasMaxLength(500)
+                        .HasColumnType("TEXT");
 
                     b.Property<int>("LastAppliedDetectorVersion")
                         .HasColumnType("INTEGER");

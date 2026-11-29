@@ -42,6 +42,14 @@ public class SplitProcessingCoordinator(
             .ChapterSplitProcessingStates.AsNoTracking()
             .FirstOrDefaultAsync(s => s.ChapterId == chapterId, cancellationToken);
 
+        // A failure recorded against the current detector version is a terminal decision for the bytes it
+        // was made on, not a transient state: the integrity sweep runs ShouldProcessAsync every three
+        // hours, and without this gate it re-enqueued detection for the same undecodable chapter forever.
+        if (await IsSuppressedByRecordedFailureAsync(db, state, chapterId, cancellationToken))
+        {
+            return false;
+        }
+
         // Process if no state exists or if the detector version is outdated
         if (
             state == null
@@ -79,6 +87,52 @@ public class SplitProcessingCoordinator(
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// True when a recorded failure is still the answer for this chapter as it exists now: the row is
+    /// still <see cref="SplitProcessingStatus.Failed"/>, the failure was recorded against the current
+    /// detector version, and the file on disk is the same one that failed.
+    /// <para>
+    /// All three are required. The version alone outlived the bytes: a user who re-downloads a repaired
+    /// chapter overwrites the file in place, and nothing else tracks it — <c>Chapter.ModifiedAt</c> only
+    /// follows DB writes and no size or mtime is stored anywhere else — so the sweep would have skipped
+    /// the repaired file forever. The status is redundant while every transition goes through this
+    /// manager's clearing paths, but <see cref="ISplitProcessingStateManager.UpdateStatusAsync"/> can write
+    /// any status and leave a marker behind, and a suppression decision should not depend on an invariant
+    /// maintained somewhere else.
+    /// </para>
+    /// </summary>
+    private static async Task<bool> IsSuppressedByRecordedFailureAsync(
+        ApplicationDbContext db,
+        ChapterSplitProcessingState? state,
+        int chapterId,
+        CancellationToken cancellationToken
+    )
+    {
+        if (state is not { Status: SplitProcessingStatus.Failed })
+        {
+            return false;
+        }
+
+        if (state.FailedDetectorVersion != SplitDetectionService.CURRENT_DETECTOR_VERSION)
+        {
+            return false;
+        }
+
+        // No recorded signature (a row written before the signature existed) or a file whose metadata
+        // cannot be read now: identity is unconfirmed, so the chapter runs again and re-records.
+        if (state.FailedFileSignature is not { } failedSignature)
+        {
+            return false;
+        }
+
+        var chapter = await db
+            .Chapters.Include(c => c.Manga)
+                .ThenInclude(m => m.Library)
+            .FirstOrDefaultAsync(c => c.Id == chapterId, cancellationToken);
+
+        return ChapterFileSignature.TryCapture(chapter?.NotUpscaledFullPath) == failedSignature;
     }
 
     private bool HasImplausiblePages(string chapterPath)

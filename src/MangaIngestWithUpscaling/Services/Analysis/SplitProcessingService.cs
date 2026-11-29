@@ -57,12 +57,28 @@ public class SplitProcessingService(
         bool allPagesFailed = failedResults.Count > 0 && successfulResults.Count == 0;
         if (allPagesFailed)
         {
-            await stateManager.SetFailedAsync(chapterId, null, cancellationToken);
-
             var uniqueErrors = failedResults
                 .Select(r => $"{Path.GetFileName(r.ImagePath)}: {r.Error}")
                 .Distinct();
             var errorMessage = string.Join("; ", uniqueErrors);
+
+            // The stored reason is what a user reads in the UI, so it is a summary of the failure, not the
+            // raw tool output: vips' message names the extraction directory DetectSplitCandidatesTask
+            // deletes, and a per-page dump only shows the first page's noise inside a table cell.
+            var failureSummary = SummarizeFailure(failedResults);
+
+            // Record the version and the bytes the verdict was made on. Without them ShouldProcessAsync
+            // cannot tell that this chapter already failed for this detector, and the integrity sweep
+            // re-arms detection roughly every three hours forever.
+            var chapterPath = await GetChapterFilePathAsync(chapterId, cancellationToken);
+            await stateManager.SetFailedAsync(
+                chapterId,
+                detectorVersion,
+                failureSummary,
+                ChapterFileSignature.TryCapture(chapterPath),
+                null,
+                cancellationToken
+            );
 
             logger.LogError(
                 "Split detection failed for every image in chapter {ChapterId}. Errors: {Errors}",
@@ -266,5 +282,54 @@ public class SplitProcessingService(
             .StripSplitFindings.Where(f => f.ChapterId == chapterId)
             .OrderBy(f => f.PageFileName)
             .ToListAsync();
+    }
+
+    /// <summary>
+    /// A short statement of why every page failed, for the state row and the UI. Names the pages that
+    /// failed rather than repeating the decoder's message per page: the message embeds the extraction
+    /// directory, which is deleted before anyone can look at it.
+    /// <para>
+    /// The wording claims no cause. A page error can come from a corrupt page, from a model or backend
+    /// fault, or from this code's own setup around the model, and <see cref="SplitDetectionResult"/> does
+    /// not distinguish them — a summary that said "could not be decoded" would point a user with a healthy
+    /// archive at the archive.
+    /// </para>
+    /// </summary>
+    private static string SummarizeFailure(IReadOnlyCollection<SplitDetectionResult> failedResults)
+    {
+        const int MaxNamedPages = 5;
+
+        var pageNames = failedResults
+            .Select(r => Path.GetFileName(r.ImagePath))
+            .Where(name => !string.IsNullOrEmpty(name))
+            .Distinct()
+            .ToList();
+
+        if (pageNames.Count == 0)
+        {
+            return "The detector could not process any page of this chapter.";
+        }
+
+        if (pageNames.Count == 1)
+        {
+            return $"The detector could not process {pageNames[0]}.";
+        }
+
+        var named = string.Join(", ", pageNames.Take(MaxNamedPages));
+        var remaining = pageNames.Count > MaxNamedPages ? ", …" : string.Empty;
+        return $"{pageNames.Count} pages could not be processed ({named}{remaining}).";
+    }
+
+    private async Task<string?> GetChapterFilePathAsync(
+        int chapterId,
+        CancellationToken cancellationToken
+    )
+    {
+        var chapter = await dbContext
+            .Chapters.Include(c => c.Manga)
+                .ThenInclude(m => m.Library)
+            .FirstOrDefaultAsync(c => c.Id == chapterId, cancellationToken);
+
+        return chapter?.NotUpscaledFullPath;
     }
 }

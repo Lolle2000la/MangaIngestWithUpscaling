@@ -63,6 +63,7 @@ public class SplitProcessingStateManager(
 
         state.LastProcessedDetectorVersion = detectorVersion;
         state.Status = SplitProcessingStatus.Detected;
+        ClearFailure(state);
         state.ModifiedAt = DateTime.UtcNow;
 
         ctx.ChapterSplitProcessingStates.Update(state);
@@ -87,6 +88,7 @@ public class SplitProcessingStateManager(
 
         state.LastProcessedDetectorVersion = detectorVersion;
         state.Status = SplitProcessingStatus.NoSplitsFound;
+        ClearFailure(state);
         state.ModifiedAt = DateTime.UtcNow;
 
         ctx.ChapterSplitProcessingStates.Update(state);
@@ -117,6 +119,7 @@ public class SplitProcessingStateManager(
 
         state.Status = SplitProcessingStatus.Applied;
         state.LastAppliedDetectorVersion = detectorVersion;
+        ClearFailure(state);
         state.ModifiedAt = DateTime.UtcNow;
 
         ctx.ChapterSplitProcessingStates.Update(state);
@@ -131,6 +134,9 @@ public class SplitProcessingStateManager(
 
     public async Task SetFailedAsync(
         int chapterId,
+        int detectorVersion,
+        string? failureReason = null,
+        ChapterFileSignature? failedFileSignature = null,
         ApplicationDbContext? context = null,
         CancellationToken cancellationToken = default
     )
@@ -139,12 +145,50 @@ public class SplitProcessingStateManager(
         var state = await GetOrCreateStateAsync(chapterId, context, cancellationToken);
 
         state.Status = SplitProcessingStatus.Failed;
+        state.FailedDetectorVersion = detectorVersion;
+        state.FailureMessage = Truncate(
+            failureReason,
+            ChapterSplitProcessingState.MaxFailureMessageLength
+        );
+        // Scoped to the file the verdict was made on: without it a repaired chapter that was overwritten
+        // in place stayed suppressed, because nothing else tracks the bytes (Chapter.ModifiedAt tracks DB
+        // writes, and no size or mtime is stored anywhere else).
+        state.FailedFileLength = failedFileSignature?.Length;
+        state.FailedFileLastWriteUtcTicks = failedFileSignature?.LastWriteUtcTicks;
         state.ModifiedAt = DateTime.UtcNow;
 
         ctx.ChapterSplitProcessingStates.Update(state);
         await ctx.SaveChangesAsync(cancellationToken);
 
-        logger.LogDebug("Set split processing state for chapter {ChapterId} to Failed", chapterId);
+        logger.LogDebug(
+            "Set split processing state for chapter {ChapterId} to Failed (version {Version}, file {Length} bytes @ {Ticks}): {Reason}",
+            chapterId,
+            detectorVersion,
+            state.FailedFileLength,
+            state.FailedFileLastWriteUtcTicks,
+            state.FailureMessage
+        );
+    }
+
+    private static void ClearFailure(ChapterSplitProcessingState state)
+    {
+        // Any outcome other than a failure supersedes the recorded one, including a manual retry that
+        // finally detected or applied something. Leaving the marker behind would suppress the sweep for
+        // a chapter that no longer needs suppressing.
+        state.FailedDetectorVersion = null;
+        state.FailureMessage = null;
+        state.FailedFileLength = null;
+        state.FailedFileLastWriteUtcTicks = null;
+    }
+
+    private static string? Truncate(string? message, int maxLength)
+    {
+        if (string.IsNullOrWhiteSpace(message))
+        {
+            return null;
+        }
+
+        return message.Length <= maxLength ? message : message[..maxLength];
     }
 
     public async Task SetProcessingAsync(
@@ -219,6 +263,7 @@ public class SplitProcessingStateManager(
         state.Status = SplitProcessingStatus.Pending;
         state.LastProcessedDetectorVersion = 0;
         state.LastAppliedDetectorVersion = 0;
+        ClearFailure(state);
         state.ModifiedAt = DateTime.UtcNow;
 
         ctx.ChapterSplitProcessingStates.Update(state);

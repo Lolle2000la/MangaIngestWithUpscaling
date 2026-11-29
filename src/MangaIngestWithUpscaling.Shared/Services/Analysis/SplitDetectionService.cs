@@ -884,8 +884,11 @@ public class SplitDetectionService(
             // types the upscaler's IsModelFault explicitly refuses to condemn a model for. Recording
             // it as a model verdict would permanently fail detection for every later chapter under
             // the current model file (a planner bug would outlive the budget that triggered it), so
-            // it is reported per page instead: the chapter fails, the next one retries, and the
-            // healthy session stays cached.
+            // it is reported per page instead: when every page carries one, the chapter is recorded as
+            // failed for the current detector version and the exact file it read. That record is final
+            // for those bytes — the sweep does not retry it — and is re-run only when the file is
+            // replaced, the detector version advances, or a user retries the chapter, while the healthy
+            // session stays cached.
             logger.LogError(ex, "Error running ONNX split detection for {ImagePath}", imagePath);
             return new SplitDetectionResult { ImagePath = imagePath, Error = ex.Message };
         }
