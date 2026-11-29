@@ -1191,6 +1191,8 @@ public class ChapterMergeCoordinator(
             await AddPartsToExistingMergedChapterAsync(
                 existingMergedChapter,
                 mergeInfo.OriginalParts,
+                library,
+                upscaled: false,
                 seriesLibraryPath,
                 cancellationToken
             );
@@ -1251,13 +1253,17 @@ public class ChapterMergeCoordinator(
     private async Task AddPartsToExistingMergedChapterAsync(
         Chapter existingMergedChapter,
         List<OriginalChapterPart> newParts,
+        Library library,
+        bool upscaled,
         string seriesLibraryPath,
         CancellationToken cancellationToken
     )
     {
-        string existingMergedFilePath = Path.Combine(
-            seriesLibraryPath,
-            existingMergedChapter.FileName
+        // The chapter's stored path, not one recomputed from the title: the revert gates on the same
+        // string, and a title-derived path can differ from it.
+        string existingMergedFilePath = ChapterArchivePath.In(
+            existingMergedChapter,
+            upscaled ? library.UpscaledLibraryPath! : library.NotUpscaledLibraryPath
         );
 
         if (!File.Exists(existingMergedFilePath))
@@ -1399,9 +1405,9 @@ public class ChapterMergeCoordinator(
             PathEscaper.EscapeFileName(existingMergedChapter.Manga.PrimaryTitle!)
         );
 
-        string existingUpscaledMergedFile = Path.Combine(
-            upscaledSeriesPath,
-            existingMergedChapter.FileName
+        string existingUpscaledMergedFile = ChapterArchivePath.In(
+            existingMergedChapter,
+            library.UpscaledLibraryPath
         );
 
         if (!File.Exists(existingUpscaledMergedFile))
@@ -1454,6 +1460,8 @@ public class ChapterMergeCoordinator(
             await AddPartsToExistingMergedChapterAsync(
                 existingMergedChapter,
                 mergeInfo.OriginalParts,
+                library,
+                upscaled: true,
                 upscaledSeriesPath,
                 cancellationToken
             );

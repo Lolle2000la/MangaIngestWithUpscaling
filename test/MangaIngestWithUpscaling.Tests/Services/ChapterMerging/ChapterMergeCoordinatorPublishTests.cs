@@ -3,6 +3,7 @@ using System.Reflection;
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.Analysis;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.ChapterMerging;
@@ -23,27 +24,35 @@ namespace MangaIngestWithUpscaling.Tests.Services.ChapterMerging;
 /// </summary>
 public class ChapterMergeCoordinatorPublishTests : IDisposable
 {
+    private readonly string _libraryRoot;
     private readonly string _seriesDir;
     private readonly string _mergedPath;
     private readonly string _newPartPath;
+    private readonly Library _library;
 
     public ChapterMergeCoordinatorPublishTests()
     {
-        _seriesDir = Path.Combine(
+        _libraryRoot = Path.Combine(
             Path.GetTempPath(),
-            "merge_publish_test_" + Guid.NewGuid().ToString("N")[..8],
-            "Test Manga"
+            "merge_publish_test_" + Guid.NewGuid().ToString("N")[..8]
         );
+        _seriesDir = Path.Combine(_libraryRoot, "Test Manga");
         Directory.CreateDirectory(_seriesDir);
         _mergedPath = Path.Combine(_seriesDir, "Chapter 12.cbz");
         _newPartPath = Path.Combine(_seriesDir, "Chapter 13.cbz");
+        _library = new Library
+        {
+            Name = "Test Library",
+            NotUpscaledLibraryPath = _libraryRoot,
+            UpscaledLibraryPath = Path.Combine(_libraryRoot, "upscaled"),
+        };
     }
 
     public void Dispose()
     {
-        if (Directory.Exists(_seriesDir))
+        if (Directory.Exists(_libraryRoot))
         {
-            Directory.Delete(_seriesDir, true);
+            Directory.Delete(_libraryRoot, true);
         }
     }
 
@@ -143,17 +152,71 @@ public class ChapterMergeCoordinatorPublishTests : IDisposable
             Substitute.For<ILogger<ChapterMergeCoordinator>>()
         );
 
-    private async Task InvokeAddPartsAsync(ChapterMergeCoordinator coordinator)
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task AddPartsToExistingMergedChapter_PublishesToTheChaptersStoredPath_NotOneRebuiltFromTheTitle()
     {
-        var chapter = new Chapter
+        // A title the escaper rewrites, with the chapter stored unescaped — the shape the integrity
+        // checker's repair writes (LibraryIntegrityChecker.MoveOrphanedOriginalFileToCorrectLocation
+        // combines the raw title). The revert gates on the stored path, so the merge must publish to
+        // the same string or the two gates cover different files.
+        const string title = "Fate/stay night";
+        string escapedTitle = PathEscaper.EscapeFileName(title);
+        Assert.NotEqual(title, escapedTitle);
+
+        string storedSeriesDir = Path.Combine(_libraryRoot, title);
+        Directory.CreateDirectory(storedSeriesDir);
+        Directory.CreateDirectory(Path.Combine(_libraryRoot, escapedTitle));
+        string mergedPath = Path.Combine(storedSeriesDir, "Chapter 12.cbz");
+        CreateChapter(mergedPath, "0001.png");
+        // Parts are still looked up through the title-derived series directory.
+        string newPartPath = Path.Combine(_libraryRoot, escapedTitle, "Chapter 13.cbz");
+        CreateChapter(newPartPath, "0001.png");
+        Chapter chapter = CreateChapterEntity(mergedPath, title);
+
+        Assert.Equal(
+            ChapterArchivePath.In(chapter, _library.NotUpscaledLibraryPath),
+            Path.Combine(_libraryRoot, title, "Chapter 12.cbz")
+        );
+        Assert.NotEqual(
+            ChapterArchivePath.In(chapter, _library.NotUpscaledLibraryPath),
+            Path.Combine(_libraryRoot, escapedTitle, "Chapter 12.cbz")
+        );
+
+        var moves = new List<(string Source, string Destination)>();
+        ChapterMergeCoordinator coordinator = CreateCoordinator(CreateRecordingFileSystem(moves));
+
+        await InvokeAddPartsAsync(
+            coordinator,
+            chapter,
+            [new OriginalChapterPart { FileName = Path.GetFileName(newPartPath) }]
+        );
+
+        // The same string the revert acquires its gate on.
+        (_, string destination) = Assert.Single(moves);
+        Assert.Equal(ChapterArchivePath.In(chapter, _library.NotUpscaledLibraryPath), destination);
+        using var archive = ZipFile.OpenRead(mergedPath);
+        Assert.Equal(2, archive.Entries.Count);
+    }
+
+    private Chapter CreateChapterEntity(string path, string mangaTitle) =>
+        new()
         {
-            FileName = Path.GetFileName(_mergedPath),
-            Manga = new Manga { PrimaryTitle = "Test Manga" },
+            FileName = Path.GetFileName(path),
+            RelativePath = Path.GetRelativePath(_libraryRoot, path),
+            Manga = new Manga { PrimaryTitle = mangaTitle },
         };
-        var newParts = new List<OriginalChapterPart>
-        {
-            new() { FileName = Path.GetFileName(_newPartPath) },
-        };
+
+    private async Task InvokeAddPartsAsync(
+        ChapterMergeCoordinator coordinator,
+        Chapter? chapter = null,
+        IEnumerable<OriginalChapterPart>? newParts = null
+    )
+    {
+        chapter ??= CreateChapterEntity(_mergedPath, "Test Manga");
+        List<OriginalChapterPart> parts =
+            newParts?.ToList()
+            ?? [new OriginalChapterPart { FileName = Path.GetFileName(_newPartPath) }];
 
         MethodInfo method =
             typeof(ChapterMergeCoordinator).GetMethod(
@@ -168,8 +231,15 @@ public class ChapterMergeCoordinatorPublishTests : IDisposable
                 new object[]
                 {
                     chapter,
-                    newParts,
-                    _seriesDir,
+                    parts,
+                    _library,
+                    false,
+                    // Exactly what the coordinator's callers pass: the series directory rebuilt from
+                    // the title, which is the spelling this test exists to keep out of the gate key.
+                    Path.Combine(
+                        _libraryRoot,
+                        PathEscaper.EscapeFileName(chapter.Manga.PrimaryTitle!)
+                    ),
                     TestContext.Current.CancellationToken,
                 }
             )!;

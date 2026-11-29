@@ -44,10 +44,7 @@ public class ChapterMergeRevertService(
         }
 
         Library library = chapter.Manga.Library;
-        string mergedChapterPath = Path.Combine(
-            library.NotUpscaledLibraryPath,
-            chapter.RelativePath
-        );
+        string mergedChapterPath = ChapterArchivePath.In(chapter, library.NotUpscaledLibraryPath);
 
         // Held from here until the merged file is deleted: the parts are restored from that file and
         // its part list is read below, so a merge appending pages between the read and the delete would
@@ -207,9 +204,9 @@ public class ChapterMergeRevertService(
     )
     {
         // Get the path to the upscaled merged chapter file
-        string upscaledMergedChapterPath = Path.Combine(
-            library.UpscaledLibraryPath!,
-            originalChapter.RelativePath
+        string upscaledMergedChapterPath = ChapterArchivePath.In(
+            originalChapter,
+            library.UpscaledLibraryPath!
         );
 
         if (!File.Exists(upscaledMergedChapterPath))
