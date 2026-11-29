@@ -80,8 +80,8 @@ public sealed record DatabaseConfiguration(
         var logsDbPath = string.Empty;
         if (isSqlite)
         {
-            var loggingConnectionString =
-                configuration.GetConnectionString("LoggingConnection") ?? "Data Source=logs.db";
+            var loggingConnectionString = configuration.GetConnectionString("LoggingConnection")
+                ?? "Data Source=logs.db";
             var loggingConnectionReadOnlyStringBuilder = new SqliteConnectionStringBuilder(
                 loggingConnectionString
             );

@@ -285,15 +285,13 @@ public class IngestProcessorTaskCancellationTests : IAsyncDisposable
         IReadOnlyList<PersistedTask> snapshot = taskQueue.GetUpscaleSnapshot();
 
         // No task for original parts
-        Assert.DoesNotContain(
-            snapshot,
-            t => t.Data is UpscaleTask ut && (ut.ChapterId == ch11.Id || ut.ChapterId == ch12.Id)
+        Assert.DoesNotContain(snapshot, t =>
+            t.Data is UpscaleTask ut && (ut.ChapterId == ch11.Id || ut.ChapterId == ch12.Id)
         );
 
         // Exactly one task for the merged chapter
-        Assert.Contains(
-            snapshot,
-            t => t.Data is UpscaleTask ut && ut.ChapterId != ch11.Id && ut.ChapterId != ch12.Id
+        Assert.Contains(snapshot, t =>
+            t.Data is UpscaleTask ut && ut.ChapterId != ch11.Id && ut.ChapterId != ch12.Id
         );
     }
 }

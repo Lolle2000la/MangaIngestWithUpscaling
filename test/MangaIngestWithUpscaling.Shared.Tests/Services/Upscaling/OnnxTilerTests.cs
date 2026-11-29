@@ -1295,16 +1295,15 @@ public class OnnxTilerTests : IDisposable
     /// </summary>
     private static OnnxRuntimeException OnnxRuntimeExceptionWithMessage(string message)
     {
-        Type errorCode =
-            typeof(OnnxRuntimeException).Assembly.GetType("Microsoft.ML.OnnxRuntime.ErrorCode")
-            ?? throw new InvalidOperationException("ErrorCode type not found");
-        ConstructorInfo constructor =
-            typeof(OnnxRuntimeException).GetConstructor(
-                BindingFlags.Instance | BindingFlags.NonPublic,
-                binder: null,
-                [errorCode, typeof(string)],
-                modifiers: null
-            ) ?? throw new InvalidOperationException("OnnxRuntimeException constructor not found");
+        Type errorCode = typeof(OnnxRuntimeException).Assembly.GetType(
+            "Microsoft.ML.OnnxRuntime.ErrorCode"
+        ) ?? throw new InvalidOperationException("ErrorCode type not found");
+        ConstructorInfo constructor = typeof(OnnxRuntimeException).GetConstructor(
+            BindingFlags.Instance | BindingFlags.NonPublic,
+            binder: null,
+            [errorCode, typeof(string)],
+            modifiers: null
+        ) ?? throw new InvalidOperationException("OnnxRuntimeException constructor not found");
         object code = Enum.Parse(errorCode, "RuntimeException");
         return (OnnxRuntimeException)constructor.Invoke([code, message]);
     }

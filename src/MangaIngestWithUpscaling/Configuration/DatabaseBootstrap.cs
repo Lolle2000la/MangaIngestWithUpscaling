@@ -147,8 +147,7 @@ public static class DatabaseBootstrap
         if (configuration.IsSqlite)
         {
             var dbPath = configuration.SqliteDatabasePath!;
-            string dbDirectory =
-                Path.GetDirectoryName(dbPath)
+            string dbDirectory = Path.GetDirectoryName(dbPath)
                 ?? throw new InvalidOperationException("Unable to determine database directory");
             upgradeMarkerFile = Path.Combine(dbDirectory, ".net10-upgrade-complete");
 

@@ -357,8 +357,7 @@ public partial class ChapterPartMerger(
                     {
                         processedChapterPaths.Add(part.RelativePath);
                         // Use the same path resolution logic that was used for reading the file
-                        string actualFilePath =
-                            getActualFilePath?.Invoke(part)
+                        string actualFilePath = getActualFilePath?.Invoke(part)
                             ?? Path.Combine(basePath, part.RelativePath);
                         originalFilesToDelete.Add(actualFilePath);
                     }
@@ -779,8 +778,7 @@ public partial class ChapterPartMerger(
                 foreach (FoundChapter part in sortedParts)
                 {
                     // Use the custom path function if provided, otherwise use the default path construction
-                    string partPath =
-                        getActualFilePath?.Invoke(part)
+                    string partPath = getActualFilePath?.Invoke(part)
                         ?? Path.Combine(basePath, part.RelativePath);
                     var pageNames = new List<string>();
                     int startPageIndex = pageCounter;
@@ -1272,18 +1270,16 @@ public partial class ChapterPartMerger(
         // Replace the chapter number in the filename with the base number
         string baseFileName = ChapterNumberHelper
             .ChapterNumberRegex()
-            .Replace(
-                nameWithoutExtension,
-                match =>
-                    match.Value.Replace(
-                        match.Groups["num"].Value
-                            + (
-                                string.IsNullOrEmpty(match.Groups["subnum"].Value)
-                                    ? ""
-                                    : "." + match.Groups["subnum"].Value
-                            ),
-                        baseChapterNumber
-                    )
+            .Replace(nameWithoutExtension, match =>
+                match.Value.Replace(
+                    match.Groups["num"].Value
+                        + (
+                            string.IsNullOrEmpty(match.Groups["subnum"].Value)
+                                ? ""
+                                : "." + match.Groups["subnum"].Value
+                        ),
+                    baseChapterNumber
+                )
             );
 
         return $"{baseFileName}{extension}";
@@ -1299,18 +1295,16 @@ public partial class ChapterPartMerger(
         // Replace the chapter number in the title with the base number
         return ChapterNumberHelper
             .ChapterNumberRegex()
-            .Replace(
-                originalTitle,
-                match =>
-                    match.Value.Replace(
-                        match.Groups["num"].Value
-                            + (
-                                string.IsNullOrEmpty(match.Groups["subnum"].Value)
-                                    ? ""
-                                    : "." + match.Groups["subnum"].Value
-                            ),
-                        baseChapterNumber
-                    )
+            .Replace(originalTitle, match =>
+                match.Value.Replace(
+                    match.Groups["num"].Value
+                        + (
+                            string.IsNullOrEmpty(match.Groups["subnum"].Value)
+                                ? ""
+                                : "." + match.Groups["subnum"].Value
+                        ),
+                    baseChapterNumber
+                )
             );
     }
 

@@ -15,8 +15,7 @@ public class UnixFileSystem(
     public void ApplyPermissions(string path)
     {
         path = Path.GetFullPath(path);
-        string? parentDirectory =
-            Path.GetDirectoryName(path)
+        string? parentDirectory = Path.GetDirectoryName(path)
             ?? throw new InvalidOperationException($"Unable to get parent directory for {path}");
 
         // Retrieve parent's permissions

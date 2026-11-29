@@ -184,32 +184,28 @@ public partial class LibraryIntegrityChecker(
             CancellationToken = ct,
         };
 
-        await Parallel.ForEachAsync(
-            chapterIds,
-            parallelOptions,
-            async (chapterId, token) =>
+        await Parallel.ForEachAsync(chapterIds, parallelOptions, async (chapterId, token) =>
+        {
+            bool changed = await ProcessChapterByIdAsync(chapterId, token);
+            if (changed)
             {
-                bool changed = await ProcessChapterByIdAsync(chapterId, token);
-                if (changed)
-                {
-                    Interlocked.Exchange(ref anyChange, 1);
-                }
-
-                int curr = Interlocked.Increment(ref currentInLibrary);
-                // Report progress every few chapters, and always at the last chapter
-                if (curr % _progressReportInterval == 0 || curr == totalChaptersInLibrary)
-                {
-                    progress.Report(
-                        new IntegrityProgress(
-                            totalChaptersInLibrary,
-                            curr,
-                            "chapter",
-                            $"Checked chapter {chapterId} in {library.Name}"
-                        )
-                    );
-                }
+                Interlocked.Exchange(ref anyChange, 1);
             }
-        );
+
+            int curr = Interlocked.Increment(ref currentInLibrary);
+            // Report progress every few chapters, and always at the last chapter
+            if (curr % _progressReportInterval == 0 || curr == totalChaptersInLibrary)
+            {
+                progress.Report(
+                    new IntegrityProgress(
+                        totalChaptersInLibrary,
+                        curr,
+                        "chapter",
+                        $"Checked chapter {chapterId} in {library.Name}"
+                    )
+                );
+            }
+        });
 
         // Check for orphaned files after processing existing chapters
         bool orphanedFilesFound = await CheckForOrphanedFiles(
@@ -272,28 +268,24 @@ public partial class LibraryIntegrityChecker(
             CancellationToken = ct,
         };
 
-        await Parallel.ForEachAsync(
-            chapterIds,
-            parallelOptions,
-            async (chapterId, token) =>
+        await Parallel.ForEachAsync(chapterIds, parallelOptions, async (chapterId, token) =>
+        {
+            bool changed = await ProcessChapterByIdAsync(chapterId, token);
+            if (changed)
             {
-                bool changed = await ProcessChapterByIdAsync(chapterId, token);
-                if (changed)
-                {
-                    Interlocked.Exchange(ref anyChange, 1);
-                }
-
-                int curr = Interlocked.Increment(ref current);
-                progress.Report(
-                    new IntegrityProgress(
-                        totalChapters,
-                        curr,
-                        "chapter",
-                        $"Checked chapter {chapterId} in {manga.PrimaryTitle}"
-                    )
-                );
+                Interlocked.Exchange(ref anyChange, 1);
             }
-        );
+
+            int curr = Interlocked.Increment(ref current);
+            progress.Report(
+                new IntegrityProgress(
+                    totalChapters,
+                    curr,
+                    "chapter",
+                    $"Checked chapter {chapterId} in {manga.PrimaryTitle}"
+                )
+            );
+        });
 
         progress.Report(
             new IntegrityProgress(

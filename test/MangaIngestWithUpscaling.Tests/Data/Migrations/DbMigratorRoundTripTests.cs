@@ -213,12 +213,10 @@ public class DbMigratorRoundTripTests
             ct
         );
 
-        Assert.Contains(
-            logs,
-            line =>
-                line.Contains("Warning", StringComparison.Ordinal)
-                && line.Contains($"row {taskId}", StringComparison.Ordinal)
-                && line.Contains("$type", StringComparison.Ordinal)
+        Assert.Contains(logs, line =>
+            line.Contains("Warning", StringComparison.Ordinal)
+            && line.Contains($"row {taskId}", StringComparison.Ordinal)
+            && line.Contains("$type", StringComparison.Ordinal)
         );
 
         // The warning must not stop the copy.

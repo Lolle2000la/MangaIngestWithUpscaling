@@ -101,9 +101,9 @@ public sealed class PageStreamClient(
         {
             // Deserialize through the source-generated context rather than reflection-based metadata.
             return JsonSerializer.Deserialize(
-                    manifest.PreprocessingJson,
-                    WorkerJsonContext.Default.ImagePreprocessingOptions
-                ) ?? ImagePreprocessingOptions.FromConfig(upscalerConfig.Value);
+                manifest.PreprocessingJson,
+                WorkerJsonContext.Default.ImagePreprocessingOptions
+            ) ?? ImagePreprocessingOptions.FromConfig(upscalerConfig.Value);
         }
         catch (JsonException ex)
         {

@@ -232,16 +232,11 @@ public sealed class TestDatabase : IAsyncDisposable
         keeper.Open();
 
         static void Configure(DbContextOptionsBuilder builder, string cs) =>
-            builder.UseSqlite(
-                cs,
-                sqlite =>
-                {
-                    sqlite.MigrationsAssembly(
-                        typeof(SqliteMigrationsAssemblyMarker).Assembly.FullName
-                    );
-                    sqlite.UseQuerySplittingBehavior(QuerySplittingBehavior.SplitQuery);
-                }
-            );
+            builder.UseSqlite(cs, sqlite =>
+            {
+                sqlite.MigrationsAssembly(typeof(SqliteMigrationsAssemblyMarker).Assembly.FullName);
+                sqlite.UseQuerySplittingBehavior(QuerySplittingBehavior.SplitQuery);
+            });
 
         async Task Dispose(CancellationToken token)
         {
@@ -270,16 +265,13 @@ public sealed class TestDatabase : IAsyncDisposable
         }.ConnectionString;
 
         static void Configure(DbContextOptionsBuilder builder, string cs) =>
-            builder.UseNpgsql(
-                cs,
-                npgsql =>
-                {
-                    npgsql.MigrationsAssembly(
-                        typeof(PostgresMigrationsAssemblyMarker).Assembly.FullName
-                    );
-                    npgsql.UseQuerySplittingBehavior(QuerySplittingBehavior.SplitQuery);
-                }
-            );
+            builder.UseNpgsql(cs, npgsql =>
+            {
+                npgsql.MigrationsAssembly(
+                    typeof(PostgresMigrationsAssemblyMarker).Assembly.FullName
+                );
+                npgsql.UseQuerySplittingBehavior(QuerySplittingBehavior.SplitQuery);
+            });
 
         async Task Dispose(CancellationToken token)
         {

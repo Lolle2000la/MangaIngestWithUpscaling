@@ -289,12 +289,10 @@ public static class DeviceMemoryBenchmarkHost
 
         try
         {
-            UpscalerConfig config =
-                JsonSerializer.Deserialize<UpscalerConfig>(
-                    Encoding.UTF8.GetString(Convert.FromBase64String(args[1])),
-                    ConfigJson
-                )
-                ?? throw new InvalidOperationException("the configuration argument did not decode");
+            UpscalerConfig config = JsonSerializer.Deserialize<UpscalerConfig>(
+                Encoding.UTF8.GetString(Convert.FromBase64String(args[1])),
+                ConfigJson
+            ) ?? throw new InvalidOperationException("the configuration argument did not decode");
 
             string modelPath = args[2];
             int scale = int.Parse(args[3], CultureInfo.InvariantCulture);

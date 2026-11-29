@@ -123,31 +123,25 @@ public sealed class TileBlender
                 if (blendSize > 0)
                 {
                     float[] blend = GetBlendWeights(blendSize);
-                    Parallel.For(
-                        0,
-                        _height,
-                        y =>
+                    Parallel.For(0, _height, y =>
+                    {
+                        int dstRowStart = (y * _width + (_offset - o.Start)) * _channels;
+                        int srcRowStart = (y * tileWidth + tileXStart) * _channels;
+
+                        for (int x = 0; x < blendSize; x++)
                         {
-                            int dstRowStart = (y * _width + (_offset - o.Start)) * _channels;
-                            int srcRowStart = (y * tileWidth + tileXStart) * _channels;
+                            float b = blend[x];
+                            float invB = 1.0f - b;
+                            int dstIdx = dstRowStart + x * _channels;
+                            int srcIdx = srcRowStart + x * _channels;
 
-                            for (int x = 0; x < blendSize; x++)
+                            for (int c = 0; c < _channels; c++)
                             {
-                                float b = blend[x];
-                                float invB = 1.0f - b;
-                                int dstIdx = dstRowStart + x * _channels;
-                                int srcIdx = srcRowStart + x * _channels;
-
-                                for (int c = 0; c < _channels; c++)
-                                {
-                                    float val =
-                                        _result[dstIdx + c] * invB + tileBytes[srcIdx + c] * b;
-                                    _result[dstIdx + c] = (byte)
-                                        Math.Clamp((int)(val + 0.5f), 0, 255);
-                                }
+                                float val = _result[dstIdx + c] * invB + tileBytes[srcIdx + c] * b;
+                                _result[dstIdx + c] = (byte)Math.Clamp((int)(val + 0.5f), 0, 255);
                             }
                         }
-                    );
+                    });
                 }
 
                 _offset += currentTileWidth - o.Total;
@@ -199,26 +193,20 @@ public sealed class TileBlender
                     float[] blend = GetBlendWeights(blendSize);
                     int rowBytes = _width * _channels;
 
-                    Parallel.For(
-                        0,
-                        blendSize,
-                        y =>
-                        {
-                            float b = blend[y];
-                            float invB = 1.0f - b;
-                            int dstRowStart = (_offset - o.Start + y) * rowBytes;
-                            int srcRowStart = (tileYStart + y) * rowBytes;
+                    Parallel.For(0, blendSize, y =>
+                    {
+                        float b = blend[y];
+                        float invB = 1.0f - b;
+                        int dstRowStart = (_offset - o.Start + y) * rowBytes;
+                        int srcRowStart = (tileYStart + y) * rowBytes;
 
-                            for (int i = 0; i < rowBytes; i++)
-                            {
-                                float val =
-                                    _result[dstRowStart + i] * invB
-                                    + tileBytes[srcRowStart + i] * b;
-                                _result[dstRowStart + i] = (byte)
-                                    Math.Clamp((int)(val + 0.5f), 0, 255);
-                            }
+                        for (int i = 0; i < rowBytes; i++)
+                        {
+                            float val =
+                                _result[dstRowStart + i] * invB + tileBytes[srcRowStart + i] * b;
+                            _result[dstRowStart + i] = (byte)Math.Clamp((int)(val + 0.5f), 0, 255);
                         }
-                    );
+                    });
                 }
 
                 _offset += currentTileHeight - o.Total;
@@ -289,26 +277,23 @@ public sealed class TileBlender
             BlendWeightCache.Clear();
         }
 
-        return BlendWeightCache.GetOrAdd(
-            blendSize,
-            static size =>
+        return BlendWeightCache.GetOrAdd(blendSize, static size =>
+        {
+            if (size == 1)
             {
-                if (size == 1)
-                {
-                    return [0.5f];
-                }
-
-                float[] blend = new float[size];
-                float denom = size - 1;
-                for (int i = 0; i < size; i++)
-                {
-                    float t = i / denom;
-                    blend[i] = HalfSinBlend(t);
-                }
-
-                return blend;
+                return [0.5f];
             }
-        );
+
+            float[] blend = new float[size];
+            float denom = size - 1;
+            for (int i = 0; i < size; i++)
+            {
+                float t = i / denom;
+                blend[i] = HalfSinBlend(t);
+            }
+
+            return blend;
+        });
     }
 
     public static float HalfSinBlend(float t)
@@ -1043,13 +1028,13 @@ public static class OnnxTiler
             + (long)(bytesPerPixel * split.PaddedTilePixels);
 
         return ObservedTileFootprint(
-                profile,
-                modelNameOrPath,
-                modelSizeBytes,
-                scale,
-                split,
-                analytic
-            ) ?? analytic;
+            profile,
+            modelNameOrPath,
+            modelSizeBytes,
+            scale,
+            split,
+            analytic
+        ) ?? analytic;
     }
 
     /// <summary>
@@ -2773,25 +2758,21 @@ public static class OnnxTiler
             paddedInput = new byte[
                 CheckedCount((long)paddedW * paddedH * 3, "The padded tile input")
             ];
-            Parallel.For(
-                0,
-                paddedH,
-                py =>
+            Parallel.For(0, paddedH, py =>
+            {
+                int srcY = Reflect(py, tileH);
+                int dstRowOff = py * paddedW * 3;
+                int srcRowOff = srcY * tileW * 3;
+                for (int px = 0; px < paddedW; px++)
                 {
-                    int srcY = Reflect(py, tileH);
-                    int dstRowOff = py * paddedW * 3;
-                    int srcRowOff = srcY * tileW * 3;
-                    for (int px = 0; px < paddedW; px++)
-                    {
-                        int srcX = Reflect(px, tileW);
-                        int srcIdx = srcRowOff + srcX * 3;
-                        int dstIdx = dstRowOff + px * 3;
-                        paddedInput[dstIdx] = tileBytes[srcIdx];
-                        paddedInput[dstIdx + 1] = tileBytes[srcIdx + 1];
-                        paddedInput[dstIdx + 2] = tileBytes[srcIdx + 2];
-                    }
+                    int srcX = Reflect(px, tileW);
+                    int srcIdx = srcRowOff + srcX * 3;
+                    int dstIdx = dstRowOff + px * 3;
+                    paddedInput[dstIdx] = tileBytes[srcIdx];
+                    paddedInput[dstIdx + 1] = tileBytes[srcIdx + 1];
+                    paddedInput[dstIdx + 2] = tileBytes[srcIdx + 2];
                 }
-            );
+            });
         }
 
         int planeSize = paddedW * paddedH;
@@ -2804,23 +2785,19 @@ public static class OnnxTiler
         if (elementType == typeof(Float16))
         {
             Float16[] halfData = new Float16[CheckedCount(3L * planeSize, "The input tensor")];
-            Parallel.For(
-                0,
-                paddedH,
-                y =>
+            Parallel.For(0, paddedH, y =>
+            {
+                int rowOff = y * paddedW;
+                int bRowOff = rowOff * 3;
+                for (int x = 0; x < paddedW; x++)
                 {
-                    int rowOff = y * paddedW;
-                    int bRowOff = rowOff * 3;
-                    for (int x = 0; x < paddedW; x++)
-                    {
-                        int pIdx = rowOff + x;
-                        int bIdx = bRowOff + x * 3;
-                        halfData[rOff + pIdx] = ByteToFloat16Lut[paddedInput[bIdx]];
-                        halfData[gOff + pIdx] = ByteToFloat16Lut[paddedInput[bIdx + 1]];
-                        halfData[bOff + pIdx] = ByteToFloat16Lut[paddedInput[bIdx + 2]];
-                    }
+                    int pIdx = rowOff + x;
+                    int bIdx = bRowOff + x * 3;
+                    halfData[rOff + pIdx] = ByteToFloat16Lut[paddedInput[bIdx]];
+                    halfData[gOff + pIdx] = ByteToFloat16Lut[paddedInput[bIdx + 1]];
+                    halfData[bOff + pIdx] = ByteToFloat16Lut[paddedInput[bIdx + 2]];
                 }
-            );
+            });
 
             var halfTensor = new DenseTensor<Float16>(halfData, [1, 3, paddedH, paddedW]);
             var inVal = NamedOnnxValue.CreateFromTensor(ModelInputName, halfTensor);
@@ -2829,23 +2806,19 @@ public static class OnnxTiler
         else
         {
             float[] floatData = new float[CheckedCount(3L * planeSize, "The input tensor")];
-            Parallel.For(
-                0,
-                paddedH,
-                y =>
+            Parallel.For(0, paddedH, y =>
+            {
+                int rowOff = y * paddedW;
+                int bRowOff = rowOff * 3;
+                for (int x = 0; x < paddedW; x++)
                 {
-                    int rowOff = y * paddedW;
-                    int bRowOff = rowOff * 3;
-                    for (int x = 0; x < paddedW; x++)
-                    {
-                        int pIdx = rowOff + x;
-                        int bIdx = bRowOff + x * 3;
-                        floatData[rOff + pIdx] = ByteToFloatLut[paddedInput[bIdx]];
-                        floatData[gOff + pIdx] = ByteToFloatLut[paddedInput[bIdx + 1]];
-                        floatData[bOff + pIdx] = ByteToFloatLut[paddedInput[bIdx + 2]];
-                    }
+                    int pIdx = rowOff + x;
+                    int bIdx = bRowOff + x * 3;
+                    floatData[rOff + pIdx] = ByteToFloatLut[paddedInput[bIdx]];
+                    floatData[gOff + pIdx] = ByteToFloatLut[paddedInput[bIdx + 1]];
+                    floatData[bOff + pIdx] = ByteToFloatLut[paddedInput[bIdx + 2]];
                 }
-            );
+            });
 
             var floatTensor = new DenseTensor<float>(floatData, [1, 3, paddedH, paddedW]);
             var inVal = NamedOnnxValue.CreateFromTensor(ModelInputName, floatTensor);
@@ -2922,27 +2895,23 @@ public static class OnnxTiler
                 EnsureOutputGeometry(halfOutTensor.Dimensions);
 
                 Memory<Float16> halfMem = halfOutTensor.Buffer;
-                Parallel.For(
-                    0,
-                    outTileH,
-                    oy =>
+                Parallel.For(0, outTileH, oy =>
+                {
+                    ReadOnlySpan<ushort> halfBits = MemoryMarshal.Cast<Float16, ushort>(
+                        halfMem.Span
+                    );
+                    int rowOffset = oy * outPaddedW;
+                    int dstRowOffset = oy * outTileW * 3;
+                    for (int ox = 0; ox < outTileW; ox++)
                     {
-                        ReadOnlySpan<ushort> halfBits = MemoryMarshal.Cast<Float16, ushort>(
-                            halfMem.Span
-                        );
-                        int rowOffset = oy * outPaddedW;
-                        int dstRowOffset = oy * outTileW * 3;
-                        for (int ox = 0; ox < outTileW; ox++)
-                        {
-                            int pIdx = rowOffset + ox;
-                            int dstIdx = dstRowOffset + ox * 3;
+                        int pIdx = rowOffset + ox;
+                        int dstIdx = dstRowOffset + ox * 3;
 
-                            outCrop[dstIdx] = Float16ToByteLut[halfBits[outROff + pIdx]];
-                            outCrop[dstIdx + 1] = Float16ToByteLut[halfBits[outGOff + pIdx]];
-                            outCrop[dstIdx + 2] = Float16ToByteLut[halfBits[outBOff + pIdx]];
-                        }
+                        outCrop[dstIdx] = Float16ToByteLut[halfBits[outROff + pIdx]];
+                        outCrop[dstIdx + 1] = Float16ToByteLut[halfBits[outGOff + pIdx]];
+                        outCrop[dstIdx + 2] = Float16ToByteLut[halfBits[outBOff + pIdx]];
                     }
-                );
+                });
             }
             else
             {
@@ -2955,25 +2924,21 @@ public static class OnnxTiler
                 EnsureOutputGeometry(floatOutTensor.Dimensions);
 
                 Memory<float> floatMem = floatOutTensor.Buffer;
-                Parallel.For(
-                    0,
-                    outTileH,
-                    oy =>
+                Parallel.For(0, outTileH, oy =>
+                {
+                    ReadOnlySpan<float> span = floatMem.Span;
+                    int rowOffset = oy * outPaddedW;
+                    int dstRowOffset = oy * outTileW * 3;
+                    for (int ox = 0; ox < outTileW; ox++)
                     {
-                        ReadOnlySpan<float> span = floatMem.Span;
-                        int rowOffset = oy * outPaddedW;
-                        int dstRowOffset = oy * outTileW * 3;
-                        for (int ox = 0; ox < outTileW; ox++)
-                        {
-                            int pIdx = rowOffset + ox;
-                            int dstIdx = dstRowOffset + ox * 3;
+                        int pIdx = rowOffset + ox;
+                        int dstIdx = dstRowOffset + ox * 3;
 
-                            outCrop[dstIdx] = FloatToByte(span[outROff + pIdx]);
-                            outCrop[dstIdx + 1] = FloatToByte(span[outGOff + pIdx]);
-                            outCrop[dstIdx + 2] = FloatToByte(span[outBOff + pIdx]);
-                        }
+                        outCrop[dstIdx] = FloatToByte(span[outROff + pIdx]);
+                        outCrop[dstIdx + 1] = FloatToByte(span[outGOff + pIdx]);
+                        outCrop[dstIdx + 2] = FloatToByte(span[outBOff + pIdx]);
                     }
-                );
+                });
             }
 
             return outCrop;

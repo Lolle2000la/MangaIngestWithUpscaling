@@ -222,8 +222,7 @@ public sealed class PageStreamFinalizer(IPageSpoolStore spool, ILogger logger)
     ///     already-upscaled pages.
     /// </summary>
     internal static bool IsTransientStorageFailure(Exception ex) =>
-        ExceptionChain.Contains(
-            ex,
-            current => current is IOException or UnauthorizedAccessException
+        ExceptionChain.Contains(ex, current =>
+            current is IOException or UnauthorizedAccessException
         );
 }

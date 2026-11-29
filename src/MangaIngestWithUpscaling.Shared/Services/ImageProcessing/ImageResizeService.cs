@@ -542,14 +542,12 @@ public class ImageResizeService(
     /// </para>
     /// </summary>
     private static bool IsInfrastructureFailure(Exception ex) =>
-        ExceptionChain.Contains(
-            ex,
-            current =>
-                current
-                    is DllNotFoundException
-                        or EntryPointNotFoundException
-                        or BadImageFormatException
-                        or TypeInitializationException
+        ExceptionChain.Contains(ex, current =>
+            current
+                is DllNotFoundException
+                    or EntryPointNotFoundException
+                    or BadImageFormatException
+                    or TypeInitializationException
         );
 
     private void ProcessImage(

@@ -356,14 +356,8 @@ public class SplitDetectionServiceTests : IDisposable
 
         // The band has to exist, or the comparison below would pass vacuously for an empty result.
         Assert.NotEmpty(wholePage.Splits);
-        Assert.All(
-            wholePage.Splits,
-            split =>
-                Assert.InRange(
-                    split.YOriginal,
-                    brightRow - contextRadius,
-                    brightRow + contextRadius
-                )
+        Assert.All(wholePage.Splits, split =>
+            Assert.InRange(split.YOriginal, brightRow - contextRadius, brightRow + contextRadius)
         );
 
         // The 64 MiB budget splits the 7000 rows into 512-row windows, the 4 GiB one runs the whole
@@ -1108,9 +1102,8 @@ public class SplitDetectionServiceTests : IDisposable
         );
 
         Assert.Null(result.Error);
-        Assert.Contains(
-            logger.Messages,
-            m => m.Contains("4 window(s) of 2048 rows", StringComparison.Ordinal)
+        Assert.Contains(logger.Messages, m =>
+            m.Contains("4 window(s) of 2048 rows", StringComparison.Ordinal)
         );
     }
 
@@ -1293,9 +1286,8 @@ public class SplitDetectionServiceTests : IDisposable
             largestWindow > failingWindowRows,
             $"no over-budget window was attempted; largest was {largestWindow} rows"
         );
-        Assert.Contains(
-            logger.Messages,
-            m => m.Contains("halving the window and retrying", StringComparison.Ordinal)
+        Assert.Contains(logger.Messages, m =>
+            m.Contains("halving the window and retrying", StringComparison.Ordinal)
         );
         // ...and the page came back fully detected from the smaller windows.
         Assert.Null(result.Error);

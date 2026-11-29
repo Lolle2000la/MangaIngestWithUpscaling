@@ -31,12 +31,10 @@ public class AddMultipleIngestPathsMigrationTests
         try
         {
             var options = new DbContextOptionsBuilder<ApplicationDbContext>()
-                .UseSqlite(
-                    connection,
-                    sqlite =>
-                        sqlite.MigrationsAssembly(
-                            typeof(SqliteMigrationsAssemblyMarker).Assembly.FullName
-                        )
+                .UseSqlite(connection, sqlite =>
+                    sqlite.MigrationsAssembly(
+                        typeof(SqliteMigrationsAssemblyMarker).Assembly.FullName
+                    )
                 )
                 .Options;
             await using var context = new ApplicationDbContext(options);
@@ -78,12 +76,10 @@ public class AddMultipleIngestPathsMigrationTests
         try
         {
             var options = new DbContextOptionsBuilder<ApplicationDbContext>()
-                .UseSqlite(
-                    connection,
-                    sqlite =>
-                        sqlite.MigrationsAssembly(
-                            typeof(SqliteMigrationsAssemblyMarker).Assembly.FullName
-                        )
+                .UseSqlite(connection, sqlite =>
+                    sqlite.MigrationsAssembly(
+                        typeof(SqliteMigrationsAssemblyMarker).Assembly.FullName
+                    )
                 )
                 .Options;
             await using var context = new ApplicationDbContext(options);

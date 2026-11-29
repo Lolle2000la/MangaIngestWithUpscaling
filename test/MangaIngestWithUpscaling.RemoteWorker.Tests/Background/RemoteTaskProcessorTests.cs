@@ -396,10 +396,8 @@ public class RemoteTaskProcessorTests
         );
 
     private static void AssertNoFailureReported(UpscalingService.UpscalingServiceClient client) =>
-        Assert.DoesNotContain(
-            client.ReceivedCalls(),
-            call =>
-                call.GetMethodInfo().Name
-                == nameof(UpscalingService.UpscalingServiceClient.ReportTaskFailedAsync)
+        Assert.DoesNotContain(client.ReceivedCalls(), call =>
+            call.GetMethodInfo().Name
+            == nameof(UpscalingService.UpscalingServiceClient.ReportTaskFailedAsync)
         );
 }

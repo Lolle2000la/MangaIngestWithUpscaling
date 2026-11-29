@@ -366,11 +366,10 @@ public class ImageResizeServiceTests
     /// </summary>
     private static Image InvokeFindContentCrop(Image image)
     {
-        var method =
-            typeof(ImageResizeService).GetMethod(
-                "FindContentCrop",
-                BindingFlags.NonPublic | BindingFlags.Static
-            ) ?? throw new MissingMethodException(nameof(ImageResizeService), "FindContentCrop");
+        var method = typeof(ImageResizeService).GetMethod(
+            "FindContentCrop",
+            BindingFlags.NonPublic | BindingFlags.Static
+        ) ?? throw new MissingMethodException(nameof(ImageResizeService), "FindContentCrop");
 
         return (Image)method.Invoke(null, [image])!;
     }

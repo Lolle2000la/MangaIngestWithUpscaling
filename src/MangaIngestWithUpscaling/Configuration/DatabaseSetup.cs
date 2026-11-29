@@ -17,27 +17,21 @@ public static class DatabaseSetup
         switch (provider)
         {
             case DatabaseProvider.Sqlite:
-                options.UseSqlite(
-                    connectionString,
-                    sqlite =>
-                    {
-                        sqlite.MigrationsAssembly(migrationsAssembly);
-                        sqlite.UseQuerySplittingBehavior(QuerySplittingBehavior.SplitQuery);
-                    }
-                );
+                options.UseSqlite(connectionString, sqlite =>
+                {
+                    sqlite.MigrationsAssembly(migrationsAssembly);
+                    sqlite.UseQuerySplittingBehavior(QuerySplittingBehavior.SplitQuery);
+                });
                 break;
             case DatabaseProvider.Postgres:
                 // Note: retry-on-failure is intentionally not enabled. Several services open
                 // user-initiated transactions, which a retrying execution strategy rejects unless
                 // every transaction is wrapped in CreateExecutionStrategy().
-                options.UseNpgsql(
-                    connectionString,
-                    npgsql =>
-                    {
-                        npgsql.MigrationsAssembly(migrationsAssembly);
-                        npgsql.UseQuerySplittingBehavior(QuerySplittingBehavior.SplitQuery);
-                    }
-                );
+                options.UseNpgsql(connectionString, npgsql =>
+                {
+                    npgsql.MigrationsAssembly(migrationsAssembly);
+                    npgsql.UseQuerySplittingBehavior(QuerySplittingBehavior.SplitQuery);
+                });
                 break;
             default:
                 throw new ArgumentOutOfRangeException(nameof(provider), provider, null);

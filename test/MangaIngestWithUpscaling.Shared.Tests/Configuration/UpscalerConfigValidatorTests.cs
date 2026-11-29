@@ -97,13 +97,11 @@ public class UpscalerConfigValidatorTests
 
         Assert.Equal(4, invalid.Count);
         Assert.Contains(invalid, m => m.Contains("MemoryBudgetBytes", StringComparison.Ordinal));
-        Assert.Contains(
-            invalid,
-            m => m.Contains("VramSafetyMarginBytes", StringComparison.Ordinal)
+        Assert.Contains(invalid, m =>
+            m.Contains("VramSafetyMarginBytes", StringComparison.Ordinal)
         );
-        Assert.Contains(
-            invalid,
-            m => m.Contains("VramExclusiveThresholdBytes", StringComparison.Ordinal)
+        Assert.Contains(invalid, m =>
+            m.Contains("VramExclusiveThresholdBytes", StringComparison.Ordinal)
         );
         Assert.Contains(invalid, m => m.Contains("MaxSpoolBytesPerTask", StringComparison.Ordinal));
     }

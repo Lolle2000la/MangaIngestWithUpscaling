@@ -1077,9 +1077,8 @@ public class MangaJaNaiUpscalerTests : IDisposable
         // one precision overwrites the other and there is nothing to fall back to.
         Assert.NotEmpty(MangaJaNaiUpscaler.Fp32ModelPackages);
         Assert.NotEmpty(MangaJaNaiUpscaler.Fp16ModelPackages);
-        Assert.All(
-            MangaJaNaiUpscaler.Fp32ModelPackages,
-            p => Assert.Equal(ModelFileNames.Fp32Suffix, p.PrecisionSuffix)
+        Assert.All(MangaJaNaiUpscaler.Fp32ModelPackages, p =>
+            Assert.Equal(ModelFileNames.Fp32Suffix, p.PrecisionSuffix)
         );
         Assert.All(MangaJaNaiUpscaler.Fp16ModelPackages, p => Assert.Null(p.PrecisionSuffix));
     }

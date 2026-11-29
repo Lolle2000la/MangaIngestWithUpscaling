@@ -241,9 +241,8 @@ public class ChapterPartMergerTests : IDisposable
         };
 
         // Act
-        var result = _chapterPartMerger.GroupChapterPartsForMerging(
-            chapters,
-            baseNumber => baseNumber == "7"
+        var result = _chapterPartMerger.GroupChapterPartsForMerging(chapters, baseNumber =>
+            baseNumber == "7"
         );
 
         // Assert
@@ -2311,9 +2310,8 @@ public class UpscaledChapterHandlingTests : IAsyncDisposable
             var remainingChapters = context.Chapters.Where(c => c.MangaId == manga.Id).ToList();
             Assert.Equal(2, remainingChapters.Count);
             Assert.All(remainingChapters, c => Assert.True(c.IsUpscaled));
-            Assert.All(
-                remainingChapters,
-                c => Assert.Equal(upscalerProfile.Id, c.UpscalerProfileId)
+            Assert.All(remainingChapters, c =>
+                Assert.Equal(upscalerProfile.Id, c.UpscalerProfileId)
             );
         }
         finally
@@ -4341,16 +4339,14 @@ public class ChapterMergeRevertCornerCaseTests : IAsyncDisposable
 
         // Assert: the pending RepairUpscaleTask should be removed from the queue
         IReadOnlyList<PersistedTask> upscaleSnapshot = taskQueue.GetUpscaleSnapshot();
-        Assert.DoesNotContain(
-            upscaleSnapshot,
-            t => t.Data is RepairUpscaleTask r && r.ChapterId == merged.Id
+        Assert.DoesNotContain(upscaleSnapshot, t =>
+            t.Data is RepairUpscaleTask r && r.ChapterId == merged.Id
         );
 
         // And a per-part UpscaleTask should be scheduled for the missing upscaled part (20.2)
         Chapter restored20_2 = restored.Single(c => c.FileName == "Chapter 20.2.cbz");
-        Assert.Contains(
-            upscaleSnapshot,
-            t => t.Data is UpscaleTask u && u.ChapterId == restored20_2.Id
+        Assert.Contains(upscaleSnapshot, t =>
+            t.Data is UpscaleTask u && u.ChapterId == restored20_2.Id
         );
     }
 

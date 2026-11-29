@@ -1000,9 +1000,8 @@ public class DistributedUpscaleTaskProcessorPersistenceTests : IAsyncDisposable
             // The blocked head is deferred, so this request is answered with no task...
             PersistedTask? first = await _processor.GetTask(TestContext.Current.CancellationToken);
             Assert.Null(first);
-            Assert.DoesNotContain(
-                _taskQueue.GetUpscaleSnapshot(),
-                t => ((DetectSplitCandidatesTask)t.Data).ChapterId == 7
+            Assert.DoesNotContain(_taskQueue.GetUpscaleSnapshot(), t =>
+                ((DetectSplitCandidatesTask)t.Data).ChapterId == 7
             );
 
             // ...and the task behind it is served instead of the head being re-picked forever.
@@ -1082,9 +1081,8 @@ public class DistributedUpscaleTaskProcessorPersistenceTests : IAsyncDisposable
             PersistedTask? first = await _processor.GetTask(TestContext.Current.CancellationToken);
             Assert.Null(first);
             Assert.Equal(PersistedTaskStatus.Pending, await GetStatusAsync(repairTaskId));
-            Assert.DoesNotContain(
-                _taskQueue.GetUpscaleSnapshot(),
-                t => t.Data is RepairUpscaleTask
+            Assert.DoesNotContain(_taskQueue.GetUpscaleSnapshot(), t =>
+                t.Data is RepairUpscaleTask
             );
 
             // ...and the task behind it is served instead of the loop spinning on the unreadable one.
@@ -1545,10 +1543,8 @@ public class DistributedUpscaleTaskProcessorPersistenceTests : IAsyncDisposable
 
         lock (emitted)
         {
-            Assert.DoesNotContain(
-                emitted,
-                status =>
-                    status == PersistedTaskStatus.Completed || status == PersistedTaskStatus.Failed
+            Assert.DoesNotContain(emitted, status =>
+                status == PersistedTaskStatus.Completed || status == PersistedTaskStatus.Failed
             );
         }
 
@@ -1591,10 +1587,8 @@ public class DistributedUpscaleTaskProcessorPersistenceTests : IAsyncDisposable
 
         lock (emitted)
         {
-            Assert.DoesNotContain(
-                emitted,
-                status =>
-                    status == PersistedTaskStatus.Completed || status == PersistedTaskStatus.Failed
+            Assert.DoesNotContain(emitted, status =>
+                status == PersistedTaskStatus.Completed || status == PersistedTaskStatus.Failed
             );
         }
 

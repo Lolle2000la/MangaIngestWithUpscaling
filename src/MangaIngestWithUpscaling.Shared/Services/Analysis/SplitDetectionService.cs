@@ -309,13 +309,11 @@ public class SplitDetectionService(
         // The whole chain, not just the outermost exception: a mount that is briefly unavailable
         // during detection should not permanently fail the chapter when the same condition during
         // upscaling is retryable, even when it surfaces wrapped in another exception.
-        ExceptionChain.Contains(
-            ex,
-            current =>
-                OnnxTiler.IsMemoryException(current)
-                || current is IOException
-                || current is UnauthorizedAccessException
-                || current is NonFiniteModelOutputException
+        ExceptionChain.Contains(ex, current =>
+            OnnxTiler.IsMemoryException(current)
+            || current is IOException
+            || current is UnauthorizedAccessException
+            || current is NonFiniteModelOutputException
         );
 
     public async Task<List<SplitDetectionResult>> DetectSplitsAsync(

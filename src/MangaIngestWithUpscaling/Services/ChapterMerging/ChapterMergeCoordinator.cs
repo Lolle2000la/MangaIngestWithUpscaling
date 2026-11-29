@@ -802,18 +802,16 @@ public class ChapterMergeCoordinator(
         // Replace the chapter number in the title with the base number
         return ChapterNumberHelper
             .ChapterNumberRegex()
-            .Replace(
-                originalTitle,
-                match =>
-                    match.Value.Replace(
-                        match.Groups["num"].Value
-                            + (
-                                string.IsNullOrEmpty(match.Groups["subnum"].Value)
-                                    ? ""
-                                    : "." + match.Groups["subnum"].Value
-                            ),
-                        baseChapterNumber
-                    )
+            .Replace(originalTitle, match =>
+                match.Value.Replace(
+                    match.Groups["num"].Value
+                        + (
+                            string.IsNullOrEmpty(match.Groups["subnum"].Value)
+                                ? ""
+                                : "." + match.Groups["subnum"].Value
+                        ),
+                    baseChapterNumber
+                )
             );
     }
 

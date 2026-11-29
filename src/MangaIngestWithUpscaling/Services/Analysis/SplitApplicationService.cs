@@ -178,8 +178,8 @@ public class SplitApplicationService(
             // with an inherited library/manga profile and no explicit FK (e.g. LibraryIntegrityChecker
             // sets IsUpscaled without one), so the explicit FK alone would skip the rebuild and leave
             // a stale upscaled CBZ in RemoteOnly.
-            var effectiveProfile =
-                chapter.UpscalerProfile ?? chapter.Manga?.EffectiveUpscalerProfile;
+            var effectiveProfile = chapter.UpscalerProfile
+                ?? chapter.Manga?.EffectiveUpscalerProfile;
             bool originalSwapped = false;
             if (
                 chapter.IsUpscaled

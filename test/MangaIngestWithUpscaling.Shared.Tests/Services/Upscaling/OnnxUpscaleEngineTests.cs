@@ -350,9 +350,8 @@ public class OnnxUpscaleEngineTests : IDisposable
             scale: 4
         );
 
-        string v1 = Assert.Single(
-            candidates,
-            c => Path.GetFileName(c).Contains("V1_ESRGAN", StringComparison.OrdinalIgnoreCase)
+        string v1 = Assert.Single(candidates, c =>
+            Path.GetFileName(c).Contains("V1_ESRGAN", StringComparison.OrdinalIgnoreCase)
         );
         int v1Rank = candidates.ToList().IndexOf(v1);
         foreach (string transformer in modelFiles.Where(f => !f.Contains("V1_ESRGAN")))
@@ -988,9 +987,8 @@ public class OnnxUpscaleEngineTests : IDisposable
         Assert.Equal(height * scale, outImg.Height);
 
         // Nothing of the staging shape may survive a completed chapter.
-        Assert.DoesNotContain(
-            Directory.EnumerateFiles(_tempDir),
-            p => p.EndsWith(".tmp", StringComparison.Ordinal)
+        Assert.DoesNotContain(Directory.EnumerateFiles(_tempDir), p =>
+            p.EndsWith(".tmp", StringComparison.Ordinal)
         );
     }
 
@@ -1051,9 +1049,8 @@ public class OnnxUpscaleEngineTests : IDisposable
         );
 
         // Only the finally-block File.Delete can remove this; the failed move left it behind.
-        Assert.DoesNotContain(
-            Directory.EnumerateFiles(_tempDir),
-            p => p.EndsWith(".tmp", StringComparison.Ordinal)
+        Assert.DoesNotContain(Directory.EnumerateFiles(_tempDir), p =>
+            p.EndsWith(".tmp", StringComparison.Ordinal)
         );
         Assert.True(Directory.Exists(destination));
         Assert.Equal("previous-output", File.ReadAllText(sentinel));

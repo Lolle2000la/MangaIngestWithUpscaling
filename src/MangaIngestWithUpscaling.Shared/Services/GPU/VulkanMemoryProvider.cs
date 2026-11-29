@@ -933,8 +933,7 @@ public static class VulkanMemoryProvider
 
                         unsafe
                         {
-                            _deviceNames[i] =
-                                Marshal.PtrToStringUTF8((IntPtr)devProps.deviceName)
+                            _deviceNames[i] = Marshal.PtrToStringUTF8((IntPtr)devProps.deviceName)
                                 ?? $"Device {i}";
                         }
                     }
