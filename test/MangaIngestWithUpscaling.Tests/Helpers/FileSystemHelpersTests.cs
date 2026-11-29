@@ -1,4 +1,5 @@
 using MangaIngestWithUpscaling.Helpers;
+using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using Microsoft.Extensions.Logging;
 using NSubstitute;
 
@@ -58,6 +59,28 @@ public class FileSystemHelpersTests : IDisposable
             "the temp name must be shorter than the destination name"
         );
         Assert.EndsWith(".tmp", temp, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void DeleteStaleTempSiblings_WhenTheUpscalerLeftAStagingFile_ReclaimsItAndSparesTheChapter()
+    {
+        // The name comes from the engine rather than a literal: drift between the two rules is what
+        // leaks the orphan, and only this sweep can reclaim one a hard kill left behind.
+        string directory = Path.Combine(_tempRoot, "upscaled", "Series");
+        Directory.CreateDirectory(directory);
+        string chapter = Path.Combine(directory, "Chapter 5.cbz");
+        string staging = OnnxUpscaleEngine.PartialPath(chapter);
+        File.WriteAllText(chapter, "published");
+        File.WriteAllText(staging, "half-written archive");
+        // Both are aged past the retention, so the chapter survives on its name, not on its age.
+        DateTime old = DateTime.UtcNow - TimeSpan.FromDays(2);
+        File.SetLastWriteTimeUtc(chapter, old);
+        File.SetLastWriteTimeUtc(staging, old);
+
+        FileSystemHelpers.DeleteStaleTempSiblings(directory, _logger);
+
+        Assert.False(File.Exists(staging));
+        Assert.Equal("published", File.ReadAllText(chapter));
     }
 
     [Fact]

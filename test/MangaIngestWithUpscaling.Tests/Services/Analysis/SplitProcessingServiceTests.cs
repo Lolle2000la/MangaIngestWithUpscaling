@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -30,6 +31,7 @@ public class SplitProcessingServiceTests : IAsyncDisposable
     private readonly ISplitProcessingStateManager _stateManager;
     private readonly ILogger<SplitProcessingStateManager> _stateManagerLogger;
     private readonly SplitProcessingService _service;
+    private readonly List<string> _tempDirectories = [];
 
     public SplitProcessingServiceTests()
     {
@@ -54,6 +56,18 @@ public class SplitProcessingServiceTests : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         await _testDb.DisposeAsync();
+
+        foreach (var directory in _tempDirectories)
+        {
+            try
+            {
+                Directory.Delete(directory, recursive: true);
+            }
+            catch (IOException)
+            {
+                // A leftover temp directory must not fail an otherwise passing test run.
+            }
+        }
     }
 
     [Fact]
@@ -396,6 +410,17 @@ public class SplitProcessingServiceTests : IAsyncDisposable
         );
         Assert.Equal(SplitProcessingStatus.Failed, state.Status);
 
+        // The failure has to record the version it failed against: without it ShouldProcessAsync cannot
+        // tell that the chapter already failed for this detector and the integrity sweep re-runs it every
+        // three hours. The stored reason is a summary for a human, not the decoder's raw output: that
+        // names the extraction directory the task deletes and is only kept in the log.
+        Assert.Equal(1, state.FailedDetectorVersion);
+        Assert.Equal(
+            "2 pages could not be processed (page1.png, page2.png).",
+            state.FailureMessage
+        );
+        Assert.DoesNotContain("Something went wrong", state.FailureMessage);
+
         // Ensure no findings were saved
         var findings = await _dbContext
             .StripSplitFindings.Where(f => f.ChapterId == chapter.Id)
@@ -459,6 +484,11 @@ public class SplitProcessingServiceTests : IAsyncDisposable
             TestContext.Current.CancellationToken
         );
         Assert.Equal(SplitProcessingStatus.NoSplitsFound, state.Status);
+
+        // A partial failure only skips the bad page, so it must not leave a terminal marker behind: doing
+        // so would suppress re-detection of a chapter that is not actually failing.
+        Assert.Null(state.FailedDetectorVersion);
+        Assert.Null(state.FailureMessage);
 
         // Neither the errored page nor the split-free page is saved as a finding.
         var findings = await _dbContext
@@ -538,5 +568,81 @@ public class SplitProcessingServiceTests : IAsyncDisposable
             .ToListAsync(TestContext.Current.CancellationToken);
         Assert.Single(findings);
         Assert.Equal("page3", findings[0].PageFileName);
+    }
+
+    [Fact]
+    public async Task ProcessDetectionResultsAsync_WhenEveryPageFails_RecordsTheChapterFileSignature()
+    {
+        // The verdict belongs to the bytes it was made on: the sweep compares this signature against the
+        // file before honouring the failure, so a re-downloaded chapter is re-detected. Recording nothing
+        // here would suppress a repaired file forever.
+        var libraryPath = Path.Combine(
+            Path.GetTempPath(),
+            "mangaingest-split-service",
+            Guid.NewGuid().ToString("N")
+        );
+        Directory.CreateDirectory(libraryPath);
+        _tempDirectories.Add(libraryPath);
+
+        var library = new Library
+        {
+            Name = "Test Library",
+            NotUpscaledLibraryPath = libraryPath,
+            StripDetectionMode = StripDetectionMode.DetectOnly,
+        };
+        _dbContext.Libraries.Add(library);
+        await _dbContext.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        var manga = new Manga { PrimaryTitle = "Test Manga", Library = library };
+        _dbContext.MangaSeries.Add(manga);
+        await _dbContext.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        var chapter = new Chapter
+        {
+            FileName = "ch1.cbz",
+            RelativePath = "ch1.cbz",
+            Manga = manga,
+        };
+        _dbContext.Chapters.Add(chapter);
+        await _dbContext.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        var chapterPath = Path.Combine(libraryPath, chapter.RelativePath);
+        await File.WriteAllTextAsync(
+            chapterPath,
+            "a structurally valid archive with a zero-byte page",
+            TestContext.Current.CancellationToken
+        );
+        var fileInfo = new FileInfo(chapterPath);
+
+        var results = new List<SplitDetectionResult>
+        {
+            new()
+            {
+                ImagePath = Path.Combine(libraryPath, "001.jpg"),
+                Error = "unable to load from file; is not a known file format",
+            },
+        };
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            _service.ProcessDetectionResultsAsync(
+                chapter.Id,
+                results,
+                2,
+                TestContext.Current.CancellationToken
+            )
+        );
+
+        var state = await _dbContext.ChapterSplitProcessingStates.FirstAsync(
+            s => s.ChapterId == chapter.Id,
+            TestContext.Current.CancellationToken
+        );
+        Assert.Equal(2, state.FailedDetectorVersion);
+        Assert.Equal((long?)fileInfo.Length, state.FailedFileLength);
+        Assert.Equal((long?)fileInfo.LastWriteTimeUtc.Ticks, state.FailedFileLastWriteUtcTicks);
+
+        // One failing page reads as a statement about that page, with the directory the decoder named
+        // dropped: it no longer exists by the time anyone reads this.
+        Assert.Equal("The detector could not process 001.jpg.", state.FailureMessage);
+        Assert.DoesNotContain(libraryPath, state.FailureMessage);
     }
 }

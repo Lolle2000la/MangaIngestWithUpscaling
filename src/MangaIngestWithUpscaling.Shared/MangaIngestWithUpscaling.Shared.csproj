@@ -116,5 +116,6 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="MangaIngestWithUpscaling.Shared.Tests" />
+    <InternalsVisibleTo Include="MangaIngestWithUpscaling.Tests" />
   </ItemGroup>
 </Project>

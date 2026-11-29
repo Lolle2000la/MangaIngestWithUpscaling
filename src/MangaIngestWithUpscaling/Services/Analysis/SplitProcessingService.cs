@@ -57,12 +57,24 @@ public class SplitProcessingService(
         bool allPagesFailed = failedResults.Count > 0 && successfulResults.Count == 0;
         if (allPagesFailed)
         {
-            await stateManager.SetFailedAsync(chapterId, null, cancellationToken);
-
             var uniqueErrors = failedResults
                 .Select(r => $"{Path.GetFileName(r.ImagePath)}: {r.Error}")
                 .Distinct();
             var errorMessage = string.Join("; ", uniqueErrors);
+
+            var failureSummary = SummarizeFailure(failedResults);
+
+            // Version and file signature: without them the sweep re-enqueues this chapter every three
+            // hours, and a repaired archive could never re-arm.
+            var chapterPath = await GetChapterFilePathAsync(chapterId, cancellationToken);
+            await stateManager.SetFailedAsync(
+                chapterId,
+                detectorVersion,
+                failureSummary,
+                ChapterFileSignature.TryCapture(chapterPath),
+                null,
+                cancellationToken
+            );
 
             logger.LogError(
                 "Split detection failed for every image in chapter {ChapterId}. Errors: {Errors}",
@@ -266,5 +278,47 @@ public class SplitProcessingService(
             .StripSplitFindings.Where(f => f.ChapterId == chapterId)
             .OrderBy(f => f.PageFileName)
             .ToListAsync();
+    }
+
+    /// <summary>
+    /// A short, cause-neutral summary of an all-pages failure for the state row and the UI: page names
+    /// only, since a page error can equally come from the archive, the model, or this code.
+    /// </summary>
+    private static string SummarizeFailure(IReadOnlyCollection<SplitDetectionResult> failedResults)
+    {
+        const int MaxNamedPages = 5;
+
+        var pageNames = failedResults
+            .Select(r => Path.GetFileName(r.ImagePath))
+            .Where(name => !string.IsNullOrEmpty(name))
+            .Distinct()
+            .ToList();
+
+        if (pageNames.Count == 0)
+        {
+            return "The detector could not process any page of this chapter.";
+        }
+
+        if (pageNames.Count == 1)
+        {
+            return $"The detector could not process {pageNames[0]}.";
+        }
+
+        var named = string.Join(", ", pageNames.Take(MaxNamedPages));
+        var remaining = pageNames.Count > MaxNamedPages ? ", …" : string.Empty;
+        return $"{pageNames.Count} pages could not be processed ({named}{remaining}).";
+    }
+
+    private async Task<string?> GetChapterFilePathAsync(
+        int chapterId,
+        CancellationToken cancellationToken
+    )
+    {
+        var chapter = await dbContext
+            .Chapters.Include(c => c.Manga)
+                .ThenInclude(m => m.Library)
+            .FirstOrDefaultAsync(c => c.Id == chapterId, cancellationToken);
+
+        return chapter?.NotUpscaledFullPath;
     }
 }

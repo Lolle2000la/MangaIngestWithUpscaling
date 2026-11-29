@@ -879,13 +879,11 @@ public class SplitDetectionService(
         }
         catch (Exception ex) when (reachedModel)
         {
-            // The model was reached, but the failure is not a property of it or of the backend: it
-            // is this code's own setup around the model — an argument or invariant fault, the same
-            // types the upscaler's IsModelFault explicitly refuses to condemn a model for. Recording
-            // it as a model verdict would permanently fail detection for every later chapter under
-            // the current model file (a planner bug would outlive the budget that triggered it), so
-            // it is reported per page instead: the chapter fails, the next one retries, and the
-            // healthy session stays cached.
+            // The model was reached, but the failure is not a property of it or of the backend: it is
+            // this code's own setup around the model, the same types the upscaler's IsModelFault refuses
+            // to condemn a model for. Recorded as a model verdict it would fail every later chapter under
+            // the current model file, so it is reported per page instead; a chapter whose pages all fail
+            // is re-run only when the file is replaced, the version advances, or a user retries.
             logger.LogError(ex, "Error running ONNX split detection for {ImagePath}", imagePath);
             return new SplitDetectionResult { ImagePath = imagePath, Error = ex.Message };
         }

@@ -81,27 +81,31 @@ public class CbzConverter(
                     continue;
 
                 // Detect actual image format
-                var detectedExtension = ImageConstants.DetectImageFormatFromFile(filePath);
-
-                // If extension is incorrect, rename the file
                 if (
-                    detectedExtension != null
-                    && !currentExtension.Equals(
-                        detectedExtension,
-                        StringComparison.OrdinalIgnoreCase
-                    )
+                    ImageConstants.DetectImageFormatFromFile(filePath) is ImageFormat detectedFormat
                 )
                 {
-                    var directory = Path.GetDirectoryName(filePath)!;
-                    var fileNameWithoutExt = Path.GetFileNameWithoutExtension(filePath);
-                    var newFilePath = Path.Combine(
-                        directory,
-                        $"{fileNameWithoutExt}{detectedExtension}"
-                    );
+                    string detectedExtension = ImageConstants.ToExtension(detectedFormat);
 
-                    // Rename the file
-                    File.Move(filePath, newFilePath);
-                    anyCorrections = true;
+                    // If extension is incorrect, rename the file
+                    if (
+                        !currentExtension.Equals(
+                            detectedExtension,
+                            StringComparison.OrdinalIgnoreCase
+                        )
+                    )
+                    {
+                        var directory = Path.GetDirectoryName(filePath)!;
+                        var fileNameWithoutExt = Path.GetFileNameWithoutExtension(filePath);
+                        var newFilePath = Path.Combine(
+                            directory,
+                            $"{fileNameWithoutExt}{detectedExtension}"
+                        );
+
+                        // Rename the file
+                        File.Move(filePath, newFilePath);
+                        anyCorrections = true;
+                    }
                 }
             }
 
@@ -163,22 +167,21 @@ public class CbzConverter(
             }
 
             // Detect actual image format from file header
-            var detectedExtension = ImageConstants.DetectImageFormatFromFile(filePath);
-
             var entryPath = Path.GetRelativePath(sourceDirectory, filePath).Replace('\\', '/');
 
-            // If extension is incorrect, correct it
-            if (
-                detectedExtension != null
-                && !currentExtension.Equals(detectedExtension, StringComparison.OrdinalIgnoreCase)
-            )
+            // If the header identifies a different format, correct the extension in the entry name
+            if (ImageConstants.DetectImageFormatFromFile(filePath) is ImageFormat detectedFormat)
             {
-                // Replace the extension in the entry name
-                var fileNameWithoutExt = Path.GetFileNameWithoutExtension(entryPath);
-                var directory = Path.GetDirectoryName(entryPath)?.Replace('\\', '/');
-                entryPath = string.IsNullOrEmpty(directory)
-                    ? $"{fileNameWithoutExt}{detectedExtension}"
-                    : $"{directory}/{fileNameWithoutExt}{detectedExtension}";
+                string detectedExtension = ImageConstants.ToExtension(detectedFormat);
+                if (!currentExtension.Equals(detectedExtension, StringComparison.OrdinalIgnoreCase))
+                {
+                    // Replace the extension in the entry name
+                    var fileNameWithoutExt = Path.GetFileNameWithoutExtension(entryPath);
+                    var directory = Path.GetDirectoryName(entryPath)?.Replace('\\', '/');
+                    entryPath = string.IsNullOrEmpty(directory)
+                        ? $"{fileNameWithoutExt}{detectedExtension}"
+                        : $"{directory}/{fileNameWithoutExt}{detectedExtension}";
+                }
             }
 
             archive.CreateEntryFromFile(filePath, entryPath);
