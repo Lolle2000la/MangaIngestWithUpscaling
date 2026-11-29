@@ -189,4 +189,19 @@ public class ImageConstantsTests
                 File.Delete(tempFile);
         }
     }
+
+    [Fact]
+    public void IsContentDetectableImageExtension_ForEverySupportedExtension_ReturnsTrue()
+    {
+        // Guards DetectableImageFormats against drifting from DetectImageFormatFromHeader. A
+        // supported format missing from the detector's coverage silently falls back to fail-open in
+        // ChapterArchiveValidator, making the ingest gate stop rejecting that format's placeholders.
+        foreach (string extension in ImageConstants.SupportedImageExtensions)
+        {
+            Assert.True(
+                ImageConstants.IsContentDetectableImageExtension(extension),
+                $"Supported extension {extension} is not content-detectable; DetectableImageFormats is out of sync with DetectImageFormatFromHeader."
+            );
+        }
+    }
 }

@@ -40,6 +40,31 @@ public static class ImageConstants
     };
 
     /// <summary>
+    /// Formats <see cref="DetectImageFormatFromHeader"/> can recognise from content. Keep this in
+    /// sync with the values that detector returns; an extension whose bytes resolve to one of these
+    /// formats can be validated by its magic bytes. This is the detector's coverage, not a list of
+    /// file extensions: aliases such as .jpeg/.jpg and .tif/.tiff share a format.
+    /// </summary>
+    /// <remarks>
+    /// The guard is
+    /// <c>ImageConstantsTests.IsContentDetectableImageExtension_ForEverySupportedExtension_ReturnsTrue</c>:
+    /// every supported extension must resolve to a detectable format here, so adding a supported
+    /// format without teaching the detector (and this set) about it fails the build's tests instead
+    /// of silently switching that format to fail-open.
+    /// </remarks>
+    public static readonly HashSet<string> DetectableImageFormats = new(
+        StringComparer.OrdinalIgnoreCase
+    )
+    {
+        ".jpg",
+        ".png",
+        ".webp",
+        ".bmp",
+        ".tiff",
+        ".avif",
+    };
+
+    /// <summary>
     /// Gets the MIME type for a given file extension
     /// </summary>
     /// <param name="extension">File extension (with or without dot)</param>
@@ -71,6 +96,39 @@ public static class ImageConstants
             extension = "." + extension;
 
         return SupportedImageExtensions.Contains(extension);
+    }
+
+    /// <summary>
+    /// Determines whether the content of a file with <paramref name="extension"/> can be recognised
+    /// by <see cref="DetectImageFormatFromHeader"/>.
+    /// </summary>
+    /// <remarks>
+    /// This resolves aliases through <see cref="MimeTypeMapping"/>: .jpeg is the same format as .jpg
+    /// and .tif the same as .tiff, so their content is detectable even though the detector never
+    /// returns those exact extension strings. An extension with no known format returns false, which
+    /// lets callers fail open rather than reject content they cannot inspect.
+    /// </remarks>
+    /// <param name="extension">File extension (with or without dot)</param>
+    /// <returns>True if the detector can recognise content of that format</returns>
+    public static bool IsContentDetectableImageExtension(string extension)
+    {
+        string? mimeType = GetMimeTypeFromExtension(extension);
+        if (mimeType is null)
+            return false;
+
+        foreach (string format in DetectableImageFormats)
+        {
+            if (
+                string.Equals(
+                    GetMimeTypeFromExtension(format),
+                    mimeType,
+                    StringComparison.OrdinalIgnoreCase
+                )
+            )
+                return true;
+        }
+
+        return false;
     }
 
     /// <summary>
