@@ -13,77 +13,56 @@ public class MetadataHandlingService(
     IFileSystem fileSystem
 ) : IMetadataHandlingService
 {
-    public async Task<ExtractedMetadata> GetSeriesAndTitleFromComicInfoAsync(string file)
-    {
-        var title = string.Empty;
-        var series = string.Empty;
-        var number = string.Empty;
+    private static readonly ExtractedMetadata EmptyMetadata = new(
+        string.Empty,
+        string.Empty,
+        string.Empty
+    );
 
+    public async Task<ExtractedMetadata> GetSeriesAndTitleFromComicInfoAsync(string file) =>
+        (await ReadComicInfoAsync(file)).Metadata;
+
+    /// <inheritdoc/>
+    public async Task<ComicInfoReadResult> ReadComicInfoAsync(string file)
+    {
         if (!File.Exists(file))
         {
-            return new ExtractedMetadata(series, title, number);
+            return new ComicInfoReadResult(false, EmptyMetadata);
         }
 
         if (file.EndsWith(".cbz"))
         {
             await using ZipArchive archive = await ZipFile.OpenReadAsync(file);
             var comicInfoEntry = archive.GetEntry("ComicInfo.xml");
-            if (comicInfoEntry != null)
+            if (comicInfoEntry == null)
             {
-                await using Stream stream = await comicInfoEntry.OpenAsync();
-                var document = XDocument.Load(stream);
-                if (document.Root == null)
-                {
-                    return new ExtractedMetadata(series, title, number);
-                }
-
-                var titleElement = document.Root.Element("Title");
-                if (titleElement != null)
-                {
-                    title = titleElement.Value;
-                }
-
-                var seriesElement = document.Root.Element("Series");
-                if (seriesElement != null)
-                {
-                    series = seriesElement.Value;
-                }
-
-                var numberElement = document.Root.Element("Number");
-                if (numberElement != null)
-                {
-                    number = numberElement.Value;
-                }
+                return new ComicInfoReadResult(false, EmptyMetadata);
             }
+
+            await using Stream stream = await comicInfoEntry.OpenAsync();
+            return new ComicInfoReadResult(true, ReadMetadata(XDocument.Load(stream)));
         }
-        else if (file.EndsWith("ComicInfo.xml"))
+
+        if (file.EndsWith("ComicInfo.xml"))
         {
-            var document = XDocument.Load(file);
-            if (document.Root == null)
-            {
-                return new ExtractedMetadata(series, title, number);
-            }
-
-            var titleElement = document.Root.Element("Title");
-            if (titleElement != null)
-            {
-                title = titleElement.Value;
-            }
-
-            var seriesElement = document.Root.Element("Series");
-            if (seriesElement != null)
-            {
-                series = seriesElement.Value;
-            }
-
-            var numberElement = document.Root.Element("Number");
-            if (numberElement != null)
-            {
-                number = numberElement.Value;
-            }
+            return new ComicInfoReadResult(true, ReadMetadata(XDocument.Load(file)));
         }
 
-        return new ExtractedMetadata(series, title, number);
+        return new ComicInfoReadResult(false, EmptyMetadata);
+    }
+
+    private static ExtractedMetadata ReadMetadata(XDocument document)
+    {
+        if (document.Root == null)
+        {
+            return EmptyMetadata;
+        }
+
+        return new ExtractedMetadata(
+            document.Root.Element("Series")?.Value ?? string.Empty,
+            document.Root.Element("Title")?.Value ?? string.Empty,
+            document.Root.Element("Number")?.Value ?? string.Empty
+        );
     }
 
     /// <inheritdoc/>

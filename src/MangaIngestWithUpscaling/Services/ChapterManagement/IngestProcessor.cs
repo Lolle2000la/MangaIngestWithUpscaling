@@ -534,6 +534,27 @@ public partial class IngestProcessor(
                     continue;
                 }
 
+                var relativeDbPath = ChapterArchivePath.Relative(
+                    seriesEntity.PrimaryTitle!,
+                    renamedChapter.FileName
+                );
+                var targetPath = Path.Combine(library.NotUpscaledLibraryPath, relativeDbPath);
+
+                // A folder stays in the ingest tree after conversion, so converting before checking
+                // the target would drop a fresh archive into the ingest folder on every sweep.
+                if (
+                    originalChapter.StorageType == ChapterStorageType.Folder
+                    && File.Exists(targetPath)
+                )
+                {
+                    logger.LogWarning(
+                        "Chapter {File} exists at {Target}. Skipping.",
+                        renamedChapter.FileName,
+                        targetPath
+                    );
+                    continue;
+                }
+
                 FoundChapter convertedChapter;
                 var convertedChapterPath = string.Empty;
                 try
@@ -549,7 +570,6 @@ public partial class IngestProcessor(
 
                     // Update metadata if needed
                     var desiredMeta = renamedChapter.Metadata;
-                    var currentMeta = originalChapter.Metadata;
 
                     // Make sure we use the primary title from the database entity
                     if (desiredMeta.Series != seriesEntity.PrimaryTitle)
@@ -557,12 +577,22 @@ public partial class IngestProcessor(
                         desiredMeta = desiredMeta with { Series = seriesEntity.PrimaryTitle! };
                     }
 
-                    if (!currentMeta.Equals(desiredMeta))
+                    // Compare against what the archive actually holds, not against the derived values:
+                    // a derived chapter carries metadata the archive does not, and a folder's own
+                    // ComicInfo may be blank, so both must be written with the resolved values.
+                    ComicInfoReadResult currentComicInfo =
+                        await metadataHandling.ReadComicInfoAsync(convertedChapterPath);
+
+                    if (
+                        !currentComicInfo.HasComicInfo
+                        || currentComicInfo.Metadata is not { } currentMeta
+                        || !currentMeta.Equals(desiredMeta)
+                    )
                     {
                         logger.LogInformation(
                             "Updating metadata for {Path}. Old: {Old}, New: {New}",
                             convertedChapterPath,
-                            currentMeta,
+                            currentComicInfo.Metadata,
                             desiredMeta
                         );
                         await metadataHandling.WriteComicInfoAsync(
@@ -600,12 +630,6 @@ public partial class IngestProcessor(
                     );
                     continue;
                 }
-
-                var relativeDbPath = ChapterArchivePath.Relative(
-                    seriesEntity.PrimaryTitle!,
-                    renamedChapter.FileName
-                );
-                var targetPath = Path.Combine(library.NotUpscaledLibraryPath, relativeDbPath);
 
                 if (File.Exists(targetPath))
                 {

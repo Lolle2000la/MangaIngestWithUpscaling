@@ -1,0 +1,411 @@
+using System.IO.Compression;
+using System.Text;
+using MangaIngestWithUpscaling.Services.ChapterRecognition;
+using MangaIngestWithUpscaling.Services.LibraryFiltering;
+using MangaIngestWithUpscaling.Shared.Services.ChapterRecognition;
+using MangaIngestWithUpscaling.Shared.Services.FileSystem;
+using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using NSubstitute;
+
+namespace MangaIngestWithUpscaling.Tests.Services.ChapterRecognition;
+
+public class ChapterInIngestRecognitionServiceTests : IDisposable
+{
+    private readonly string _ingestRoot;
+    private readonly ILogger<ChapterInIngestRecognitionService> _logger;
+    private readonly ChapterInIngestRecognitionService _service;
+
+    public ChapterInIngestRecognitionServiceTests()
+    {
+        _ingestRoot = Path.Combine(
+            Path.GetTempPath(),
+            "ingest_recognition_test_" + Guid.NewGuid().ToString("N")[..8]
+        );
+        Directory.CreateDirectory(_ingestRoot);
+        _logger = Substitute.For<ILogger<ChapterInIngestRecognitionService>>();
+        _service = new ChapterInIngestRecognitionService(
+            new MetadataHandlingService(
+                NullLogger<MetadataHandlingService>.Instance,
+                Substitute.For<IFileSystem>()
+            ),
+            Substitute.For<ILibraryFilteringService>(),
+            _logger
+        );
+    }
+
+    public void Dispose()
+    {
+        if (Directory.Exists(_ingestRoot))
+        {
+            try
+            {
+                Directory.Delete(_ingestRoot, true);
+            }
+            catch { }
+        }
+    }
+
+    [Fact]
+    public async Task FindAllChaptersAt_WhenCbzInSeriesFolderHasNoComicInfo_DerivesSeriesAndTitle()
+    {
+        string archivePath = Path.Combine(_ingestRoot, "Series", "Chapter 5.cbz");
+        await CreateArchiveAsync(archivePath, ("001.jpg", [1, 2, 3]));
+
+        List<FoundChapter> found = await CollectAsync(
+            _service.FindAllChaptersAt(_ingestRoot, null, TestContext.Current.CancellationToken)
+        );
+
+        FoundChapter chapter = Assert.Single(found);
+        Assert.Equal("Chapter 5.cbz", chapter.FileName);
+        Assert.Equal(Path.Combine("Series", "Chapter 5.cbz"), chapter.RelativePath);
+        Assert.Equal(ChapterStorageType.Cbz, chapter.StorageType);
+        Assert.Equal(new ExtractedMetadata("Series", "Chapter 5", null), chapter.Metadata);
+        _logger
+            .DidNotReceive()
+            .Log(
+                LogLevel.Warning,
+                Arg.Any<EventId>(),
+                Arg.Any<object>(),
+                Arg.Any<Exception>(),
+                Arg.Any<Func<object, Exception?, string>>()
+            );
+    }
+
+    [Fact]
+    public async Task FindAllChaptersAt_WhenCbzHasValidComicInfo_PrefersComicInfoOverPath()
+    {
+        // Folder and file names say something else entirely; ComicInfo must win.
+        string archivePath = Path.Combine(_ingestRoot, "PathSeries", "PathChapter.cbz");
+        await CreateArchiveAsync(
+            archivePath,
+            (
+                "ComicInfo.xml",
+                Encoding.UTF8.GetBytes(
+                    "<ComicInfo><Title>ComicTitle</Title><Series>ComicSeries</Series><Number>7</Number></ComicInfo>"
+                )
+            ),
+            ("001.jpg", [1, 2, 3])
+        );
+
+        List<FoundChapter> found = await CollectAsync(
+            _service.FindAllChaptersAt(_ingestRoot, null, TestContext.Current.CancellationToken)
+        );
+
+        FoundChapter chapter = Assert.Single(found);
+        Assert.Equal(Path.Combine("PathSeries", "PathChapter.cbz"), chapter.RelativePath);
+        Assert.Equal(new ExtractedMetadata("ComicSeries", "ComicTitle", "7"), chapter.Metadata);
+    }
+
+    [Fact]
+    public async Task FindAllChaptersAt_WhenCbzIsInIngestRootWithoutComicInfo_IsIgnoredAndUntouched()
+    {
+        string archivePath = Path.Combine(_ingestRoot, "Chapter 1.cbz");
+        await CreateArchiveAsync(archivePath, ("001.jpg", [1, 2, 3]));
+        byte[] originalBytes = await File.ReadAllBytesAsync(
+            archivePath,
+            TestContext.Current.CancellationToken
+        );
+
+        List<FoundChapter> found = await CollectAsync(
+            _service.FindAllChaptersAt(_ingestRoot, null, TestContext.Current.CancellationToken)
+        );
+
+        Assert.Empty(found);
+        Assert.Equal(
+            originalBytes,
+            await File.ReadAllBytesAsync(archivePath, TestContext.Current.CancellationToken)
+        );
+        // Per file at Debug, once per run at Information.
+        _logger
+            .Received(1)
+            .Log(
+                LogLevel.Debug,
+                Arg.Any<EventId>(),
+                Arg.Is<object>(o =>
+                    o.ToString()!.Contains("no parent folder to derive a series from")
+                ),
+                Arg.Any<Exception>(),
+                Arg.Any<Func<object, Exception?, string>>()
+            );
+        _logger
+            .Received(1)
+            .Log(
+                LogLevel.Information,
+                Arg.Any<EventId>(),
+                Arg.Is<object>(o =>
+                    o.ToString()!.Contains("ignored 1 file(s)")
+                    && o.ToString()!.Contains("no parent folder to derive a series from")
+                ),
+                Arg.Any<Exception>(),
+                Arg.Any<Func<object, Exception?, string>>()
+            );
+        _logger
+            .DidNotReceive()
+            .Log(
+                LogLevel.Warning,
+                Arg.Any<EventId>(),
+                Arg.Any<object>(),
+                Arg.Any<Exception>(),
+                Arg.Any<Func<object, Exception?, string>>()
+            );
+    }
+
+    [Fact]
+    public async Task FindAllChaptersAt_WhenRootCbzComicInfoHasBlankSeries_IsIgnoredWithDistinctReason()
+    {
+        string archivePath = Path.Combine(_ingestRoot, "Chapter 1.cbz");
+        await CreateArchiveAsync(
+            archivePath,
+            (
+                "ComicInfo.xml",
+                Encoding.UTF8.GetBytes(
+                    "<ComicInfo><Title>Chapter 1</Title><Series>   </Series></ComicInfo>"
+                )
+            ),
+            ("001.jpg", [1, 2, 3])
+        );
+
+        List<FoundChapter> found = await CollectAsync(
+            _service.FindAllChaptersAt(_ingestRoot, null, TestContext.Current.CancellationToken)
+        );
+
+        Assert.Empty(found);
+        _logger
+            .Received(1)
+            .Log(
+                LogLevel.Information,
+                Arg.Any<EventId>(),
+                Arg.Is<object>(o =>
+                    o.ToString()!.Contains("ignored 1 file(s)")
+                    && o.ToString()!.Contains("ComicInfo.xml has no <Series>")
+                ),
+                Arg.Any<Exception>(),
+                Arg.Any<Func<object, Exception?, string>>()
+            );
+    }
+
+    [Fact]
+    public async Task FindAllChaptersAt_WhenSeriesFolderCbzComicInfoHasBlankSeries_DerivesFromPath()
+    {
+        string archivePath = Path.Combine(_ingestRoot, "Series", "Chapter 1.cbz");
+        await CreateArchiveAsync(
+            archivePath,
+            (
+                "ComicInfo.xml",
+                Encoding.UTF8.GetBytes(
+                    "<ComicInfo><Title>Old Title</Title><Series></Series></ComicInfo>"
+                )
+            ),
+            ("001.jpg", [1, 2, 3])
+        );
+
+        List<FoundChapter> found = await CollectAsync(
+            _service.FindAllChaptersAt(_ingestRoot, null, TestContext.Current.CancellationToken)
+        );
+
+        FoundChapter chapter = Assert.Single(found);
+        Assert.Equal(new ExtractedMetadata("Series", "Chapter 1", null), chapter.Metadata);
+    }
+
+    [Fact]
+    public async Task FindAllChaptersAt_WhenFolderComicInfoHasSeries_YieldsOneChapterForTheFolder()
+    {
+        string folder = Path.Combine(_ingestRoot, "PathSeries", "Chapter 1");
+        Directory.CreateDirectory(folder);
+        await File.WriteAllTextAsync(
+            Path.Combine(folder, "ComicInfo.xml"),
+            "<ComicInfo><Title>ComicTitle</Title><Series>ComicSeries</Series><Number>2</Number></ComicInfo>",
+            TestContext.Current.CancellationToken
+        );
+        await File.WriteAllBytesAsync(
+            Path.Combine(folder, "001.jpg"),
+            [0xFF, 0xD8, 0xFF, 0xE0],
+            TestContext.Current.CancellationToken
+        );
+
+        List<FoundChapter> found = await CollectAsync(
+            _service.FindAllChaptersAt(_ingestRoot, null, TestContext.Current.CancellationToken)
+        );
+
+        // The chapter is the folder, not its ComicInfo.xml; that old shape is what made conversion fail.
+        FoundChapter chapter = Assert.Single(found);
+        Assert.Equal("Chapter 1.cbz", chapter.FileName);
+        Assert.Equal(Path.Combine("PathSeries", "Chapter 1"), chapter.RelativePath);
+        Assert.Equal(ChapterStorageType.Folder, chapter.StorageType);
+        Assert.Equal(new ExtractedMetadata("ComicSeries", "ComicTitle", "2"), chapter.Metadata);
+    }
+
+    [Fact]
+    public async Task FindAllChaptersAt_WhenFolderOfLooseImagesHasNoComicInfo_DerivesSeriesAndTitle()
+    {
+        string folder = Path.Combine(_ingestRoot, "Series", "Chapter 5");
+        Directory.CreateDirectory(folder);
+        await File.WriteAllBytesAsync(
+            Path.Combine(folder, "001.jpg"),
+            [0xFF, 0xD8, 0xFF, 0xE0],
+            TestContext.Current.CancellationToken
+        );
+
+        List<FoundChapter> found = await CollectAsync(
+            _service.FindAllChaptersAt(_ingestRoot, null, TestContext.Current.CancellationToken)
+        );
+
+        FoundChapter chapter = Assert.Single(found);
+        Assert.Equal("Chapter 5.cbz", chapter.FileName);
+        Assert.Equal(Path.Combine("Series", "Chapter 5"), chapter.RelativePath);
+        Assert.Equal(ChapterStorageType.Folder, chapter.StorageType);
+        Assert.Equal(new ExtractedMetadata("Series", "Chapter 5", null), chapter.Metadata);
+    }
+
+    [Fact]
+    public async Task FindAllChaptersAt_WhenChapterFolderHasNestedImageFolder_YieldsOneChapterForTheChapterFolder()
+    {
+        string nested = Path.Combine(_ingestRoot, "Series", "Chapter 5", "scans");
+        Directory.CreateDirectory(nested);
+        await File.WriteAllBytesAsync(
+            Path.Combine(nested, "001.jpg"),
+            [0xFF, 0xD8, 0xFF, 0xE0],
+            TestContext.Current.CancellationToken
+        );
+
+        List<FoundChapter> found = await CollectAsync(
+            _service.FindAllChaptersAt(_ingestRoot, null, TestContext.Current.CancellationToken)
+        );
+
+        FoundChapter chapter = Assert.Single(found);
+        Assert.Equal(Path.Combine("Series", "Chapter 5"), chapter.RelativePath);
+    }
+
+    [Fact]
+    public async Task FindAllChaptersAt_WhenFolderAtIngestRootHasNoComicInfo_YieldsNothing()
+    {
+        string folder = Path.Combine(_ingestRoot, "Chapter 5");
+        Directory.CreateDirectory(folder);
+        await File.WriteAllBytesAsync(
+            Path.Combine(folder, "001.jpg"),
+            [0xFF, 0xD8, 0xFF, 0xE0],
+            TestContext.Current.CancellationToken
+        );
+
+        List<FoundChapter> found = await CollectAsync(
+            _service.FindAllChaptersAt(_ingestRoot, null, TestContext.Current.CancellationToken)
+        );
+
+        Assert.Empty(found);
+    }
+
+    [Fact]
+    public async Task FindAllChaptersAt_WhenChapterFolderIsALinkedDirectory_DoesNotYieldChapter()
+    {
+        string external = Path.Combine(
+            Path.GetTempPath(),
+            "ingest_link_target_" + Guid.NewGuid().ToString("N")[..8]
+        );
+        Directory.CreateDirectory(external);
+        await File.WriteAllBytesAsync(
+            Path.Combine(external, "001.jpg"),
+            [0xFF, 0xD8, 0xFF, 0xE0],
+            TestContext.Current.CancellationToken
+        );
+
+        string seriesFolder = Path.Combine(_ingestRoot, "Series");
+        Directory.CreateDirectory(seriesFolder);
+        bool linked = true;
+        try
+        {
+            Directory.CreateSymbolicLink(Path.Combine(seriesFolder, "Chapter 5"), external);
+        }
+        catch (Exception ex)
+            when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            linked = false;
+        }
+
+        try
+        {
+            Assert.SkipWhen(!linked, "Symbolic links are not supported in this environment.");
+            List<FoundChapter> found = await CollectAsync(
+                _service.FindAllChaptersAt(_ingestRoot, null, TestContext.Current.CancellationToken)
+            );
+
+            Assert.Empty(found);
+        }
+        finally
+        {
+            Directory.Delete(external, true);
+        }
+    }
+
+    [Fact]
+    public async Task FindAllChaptersAt_WhenSeveralFilesAreIgnored_EmitsOneSummaryWithCountAndReasons()
+    {
+        await CreateArchiveAsync(Path.Combine(_ingestRoot, "Alpha.cbz"), ("001.jpg", [1, 2, 3]));
+        await CreateArchiveAsync(
+            Path.Combine(_ingestRoot, "Beta.cbz"),
+            ("ComicInfo.xml", Encoding.UTF8.GetBytes("<ComicInfo><Series></Series></ComicInfo>")),
+            ("001.jpg", [1, 2, 3])
+        );
+
+        List<FoundChapter> found = await CollectAsync(
+            _service.FindAllChaptersAt(_ingestRoot, null, TestContext.Current.CancellationToken)
+        );
+
+        Assert.Empty(found);
+        _logger
+            .Received(1)
+            .Log(
+                LogLevel.Information,
+                Arg.Any<EventId>(),
+                Arg.Is<object>(o =>
+                    o.ToString()!.Contains("ignored 2 file(s)")
+                    && o.ToString()!.Contains("1 no ComicInfo.xml and no parent folder")
+                    && o.ToString()!
+                        .Contains("1 ComicInfo.xml has no <Series> and no parent folder")
+                ),
+                Arg.Any<Exception>(),
+                Arg.Any<Func<object, Exception?, string>>()
+            );
+        _logger
+            .Received(2)
+            .Log(
+                LogLevel.Debug,
+                Arg.Any<EventId>(),
+                Arg.Any<object>(),
+                Arg.Any<Exception>(),
+                Arg.Any<Func<object, Exception?, string>>()
+            );
+    }
+
+    private static async Task<List<FoundChapter>> CollectAsync(
+        IAsyncEnumerable<FoundChapter> source
+    )
+    {
+        var result = new List<FoundChapter>();
+        await foreach (
+            FoundChapter chapter in source.WithCancellation(TestContext.Current.CancellationToken)
+        )
+        {
+            result.Add(chapter);
+        }
+
+        return result;
+    }
+
+    private static async Task CreateArchiveAsync(
+        string archivePath,
+        params (string Name, byte[] Content)[] entries
+    )
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(archivePath)!);
+        await using FileStream file = new(archivePath, FileMode.CreateNew, FileAccess.Write);
+        using var archive = new ZipArchive(file, ZipArchiveMode.Create);
+        foreach ((string name, byte[] content) in entries)
+        {
+            ZipArchiveEntry entry = archive.CreateEntry(name);
+            await using Stream entryStream = entry.Open();
+            await entryStream.WriteAsync(content, TestContext.Current.CancellationToken);
+        }
+    }
+}

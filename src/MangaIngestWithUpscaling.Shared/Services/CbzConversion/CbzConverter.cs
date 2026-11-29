@@ -26,8 +26,20 @@ public class CbzConverter(
             var cbzPath = Path.Combine(foundIn, $"{chapter.RelativePath}.cbz");
             var newRelativePath = Path.GetRelativePath(foundIn, cbzPath);
 
-            // Create CBZ with corrected image file extensions
-            CreateCbzWithCorrectedExtensions(targetPath, cbzPath);
+            // Build beside the destination and publish with a rename: a failed pack leaves no archive
+            // behind (Dispose removes the temp), and a concurrent reader never sees a partial CBZ.
+            using (ChapterArchiveWriteGate.Acquire(cbzPath))
+            using (
+                AtomicFileReplacement replacement = AtomicFileReplacement.Begin(
+                    cbzPath,
+                    "to-cbz",
+                    logger
+                )
+            )
+            {
+                CreateCbzWithCorrectedExtensions(targetPath, replacement.TempPath);
+                replacement.Commit(fileSystem);
+            }
 
             return chapter with
             {
