@@ -109,6 +109,10 @@ public static class ImageConstants
     /// </summary>
     /// <param name="format">The image format</param>
     /// <returns>The extension, with dot</returns>
+    // An ImageFormat value can only come from the sniffer or the alias table, both closed over the
+    // enum, so an unnamed value cannot reach these switches. Suppressing CS8524 rather than adding a
+    // discard keeps them exhaustive, so CS8509 fails the build when a member is added.
+#pragma warning disable CS8524
     public static string ToExtension(ImageFormat format) =>
         format switch
         {
@@ -118,11 +122,6 @@ public static class ImageConstants
             ImageFormat.Bmp => ".bmp",
             ImageFormat.Tiff => ".tiff",
             ImageFormat.Avif => ".avif",
-            _ => throw new ArgumentOutOfRangeException(
-                nameof(format),
-                format,
-                "Unhandled image format."
-            ),
         };
 
     private static string MimeTypeFor(ImageFormat format) =>
@@ -134,12 +133,8 @@ public static class ImageConstants
             ImageFormat.Bmp => "image/bmp",
             ImageFormat.Tiff => "image/tiff",
             ImageFormat.Avif => "image/avif",
-            _ => throw new ArgumentOutOfRangeException(
-                nameof(format),
-                format,
-                "Unhandled image format."
-            ),
         };
+#pragma warning restore CS8524
 
     /// <summary>
     /// Detects the image format from the file header (magic bytes)
