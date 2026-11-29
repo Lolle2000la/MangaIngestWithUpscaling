@@ -99,8 +99,7 @@ public class MangaMerger(
 
                 var targetPath = Path.Combine(
                     primary.Library!.NotUpscaledLibraryPath,
-                    PathEscaper.EscapeFileName(primary.PrimaryTitle!),
-                    PathEscaper.EscapeFileName(chapter.FileName)
+                    ChapterArchivePath.Relative(primary.PrimaryTitle!, chapter.FileName)
                 );
 
                 if (File.Exists(targetPath))

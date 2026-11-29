@@ -616,7 +616,7 @@
 
         var mangaTitle = Manga.PrimaryTitle ?? "Unknown_Series";
         string oldPath = Path.Combine(chapter.Manga.Library.NotUpscaledLibraryPath, chapter.RelativePath);
-        var targetRelativePath = Path.Combine(PathEscaper.EscapeFileName(mangaTitle), newFileName);
+        var targetRelativePath = ChapterArchivePath.Relative(mangaTitle, newFileName);
         string newPath = Path.Combine(chapter.Manga.Library.NotUpscaledLibraryPath, targetRelativePath);
         bool success = true;
 

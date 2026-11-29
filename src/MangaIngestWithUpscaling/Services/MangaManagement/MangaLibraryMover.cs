@@ -51,9 +51,9 @@ public class MangaLibraryMover(
 
         // Let's get all the target paths we need and ensure they exist.
         // This is where we will move the chapters to.
-        var targetNotUpscaledLibraryPath = Path.Combine(
+        var targetNotUpscaledLibraryPath = ChapterArchivePath.SeriesDirectory(
             targetLibrary.NotUpscaledLibraryPath,
-            PathEscaper.EscapeFileName(manga.PrimaryTitle)
+            manga.PrimaryTitle
         );
         if (!Directory.Exists(targetNotUpscaledLibraryPath))
         {
@@ -63,9 +63,9 @@ public class MangaLibraryMover(
         var targetUpscaledLibraryPath =
             targetLibrary.UpscaledLibraryPath == null
                 ? null
-                : Path.Combine(
+                : ChapterArchivePath.SeriesDirectory(
                     targetLibrary.UpscaledLibraryPath,
-                    PathEscaper.EscapeFileName(manga.PrimaryTitle)
+                    manga.PrimaryTitle
                 );
         if (targetUpscaledLibraryPath != null && !Directory.Exists(targetUpscaledLibraryPath))
         {

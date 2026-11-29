@@ -1,0 +1,61 @@
+using MangaIngestWithUpscaling.Data.LibraryManagement;
+
+namespace MangaIngestWithUpscaling.Helpers;
+
+/// <summary>
+/// The single answer to "where is this chapter's archive".
+/// </summary>
+/// <remarks>
+/// A chapter row's <see cref="Chapter.RelativePath"/> is the record of where its file actually is;
+/// a path rebuilt from <see cref="Manga.PrimaryTitle"/> is only a guess, and it is a different
+/// guess for titles that need escaping. Readers therefore resolve the row
+/// (<see cref="In(Chapter, string)"/>), and creators use <see cref="Relative"/> so that every one of
+/// them writes the same spelling for the same title.
+/// </remarks>
+public static class ChapterArchivePath
+{
+    /// <summary>
+    /// Absolute path of an existing chapter: its stored relative path resolved against a library
+    /// root. Works for both the original and the upscaled library, which share relative paths.
+    /// </summary>
+    public static string In(Chapter chapter, string libraryRoot)
+    {
+        return Path.Combine(libraryRoot, chapter.RelativePath);
+    }
+
+    /// <summary>
+    /// Absolute path of a file the library scan located, before it has a chapter row. The scan's
+    /// relative path is the only record of where the file is, so it is resolved as-is.
+    /// </summary>
+    public static string In(string libraryRoot, string relativePath)
+    {
+        return Path.Combine(libraryRoot, relativePath);
+    }
+
+    /// <summary>
+    /// Absolute series directory inside a library root. Pass either library path; a library's
+    /// series directories are named the same in both.
+    /// </summary>
+    public static string SeriesDirectory(string libraryRoot, string seriesTitle)
+    {
+        return Path.Combine(libraryRoot, SeriesDirectoryName(seriesTitle));
+    }
+
+    /// <summary>
+    /// Relative path a newly created archive occupies, as stored in
+    /// <see cref="Chapter.RelativePath"/>.
+    /// </summary>
+    public static string Relative(string seriesTitle, string fileName)
+    {
+        return Path.Combine(SeriesDirectoryName(seriesTitle), PathEscaper.EscapeFileName(fileName));
+    }
+
+    /// <summary>
+    /// A title becomes a directory segment, so it gets the directory escape rather than the file
+    /// name escape: a title of "." or ".." would otherwise name the library root or its parent.
+    /// </summary>
+    private static string SeriesDirectoryName(string seriesTitle)
+    {
+        return PathEscaper.EscapeDirectoryName(seriesTitle);
+    }
+}

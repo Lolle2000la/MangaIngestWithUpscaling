@@ -1695,7 +1695,7 @@ public class ChapterMergeCoordinator(
     /// </summary>
     private static string BuildSeriesLibraryPath(Library library, string mangaTitle)
     {
-        return Path.Combine(library.NotUpscaledLibraryPath, PathEscaper.EscapeFileName(mangaTitle));
+        return ChapterArchivePath.SeriesDirectory(library.NotUpscaledLibraryPath, mangaTitle);
     }
 
     /// <summary>
