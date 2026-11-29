@@ -88,6 +88,12 @@
         "System.*"
       ],
       "minimumReleaseAge": "3 days"
+    },
+    {
+      "description": "bunit 2.14+ requires AngleSharp 1.10.1+ while bunit 2.13.x throws a TypeLoadException (HtmlAnchorElementWrapper.add_BeforeToggle) against AngleSharp 1.10, so the two must move together and separate PRs each fail on their own",
+      "matchDatasources": ["nuget"],
+      "matchPackageNames": ["bunit*", "AngleSharp*"],
+      "groupName": "bunit and AngleSharp"
     }
   ]
 }
