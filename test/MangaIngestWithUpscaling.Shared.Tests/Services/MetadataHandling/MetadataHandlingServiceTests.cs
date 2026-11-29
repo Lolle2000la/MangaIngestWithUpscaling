@@ -191,46 +191,78 @@ public class MetadataHandlingServiceTests : IDisposable
         int completedReads = 0;
         Exception? readerFailure = null;
 
-        Task reader = Task.Run(
-            () =>
+        // A dedicated thread rather than the pool: a queued work item first waits for the pool to
+        // inject a thread, and on a loaded runner the rewrite loop below can finish in tens of
+        // milliseconds before it ever runs, which leaves completedReads at zero on a rewrite that is
+        // perfectly atomic. The thread below is scheduled by the OS.
+        var reader = new Thread(() =>
+        {
+            while (!stopReading.IsCancellationRequested)
             {
-                while (!stopReading.IsCancellationRequested)
+                try
                 {
-                    try
-                    {
-                        using var archive = ZipFile.OpenRead(cbz);
-                        List<string> names = archive.Entries.Select(e => e.FullName).ToList();
+                    using var archive = ZipFile.OpenRead(cbz);
+                    List<string> names = archive.Entries.Select(e => e.FullName).ToList();
 
-                        // A complete archive lists every page in order, optionally followed by the
-                        // ComicInfo.xml the rewrite adds. Fewer entries means a reader caught the
-                        // archive mid-rewrite.
-                        Assert.InRange(names.Count, pageCount, pageCount + 1);
-                        for (int i = 0; i < pageCount; i++)
+                    // A complete archive lists every page in order, optionally followed by the
+                    // ComicInfo.xml the rewrite adds. Fewer entries means a reader caught the
+                    // archive mid-rewrite.
+                    Assert.InRange(names.Count, pageCount, pageCount + 1);
+                    for (int i = 0; i < pageCount; i++)
+                    {
+                        if (names[i] != $"page{i + 1:D3}.jpg")
                         {
-                            if (names[i] != $"page{i + 1:D3}.jpg")
-                            {
-                                throw new InvalidOperationException(
-                                    $"reader saw {names[i]} at position {i} instead of a complete archive"
-                                );
-                            }
+                            throw new InvalidOperationException(
+                                $"reader saw {names[i]} at position {i} instead of a complete archive"
+                            );
                         }
+                    }
 
-                        completedReads++;
-                    }
-                    catch (Exception ex)
-                    {
-                        readerFailure = ex;
-                        return;
-                    }
+                    Interlocked.Increment(ref completedReads);
                 }
-            },
-            TestContext.Current.CancellationToken
-        );
+                catch (Exception ex)
+                {
+                    readerFailure = ex;
+                    return;
+                }
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "ComicInfoRewriteReader",
+        };
+
+        // Rewrite only once the reader has completed another pass, so every rewrite is preceded by a
+        // read of the archive that the previous one published. A reader that stopped making progress
+        // either failed (readerFailure says why) or never got a turn; return instead of spinning out
+        // the budget and let the assertions below report which.
+        async Task WaitForReaderProgressAsync(int baseline)
+        {
+            long deadline = Environment.TickCount64 + 30_000;
+            while (Volatile.Read(ref completedReads) <= baseline)
+            {
+                if (
+                    Volatile.Read(ref readerFailure) is not null
+                    || Environment.TickCount64 > deadline
+                )
+                {
+                    return;
+                }
+
+                await Task.Yield();
+            }
+        }
+
+        reader.Start();
 
         try
         {
+            int readsSoFar = 0;
             for (int i = 0; i < 20; i++)
             {
+                await WaitForReaderProgressAsync(readsSoFar);
+                readsSoFar = Volatile.Read(ref completedReads);
+
                 await _service.WriteComicInfoAsync(
                     cbz,
                     new ExtractedMetadata("Series", $"Chapter {i}", "1")
@@ -239,8 +271,8 @@ public class MetadataHandlingServiceTests : IDisposable
         }
         finally
         {
-            await stopReading.CancelAsync();
-            await reader;
+            stopReading.Cancel();
+            reader.Join();
         }
 
         Assert.Null(readerFailure);
