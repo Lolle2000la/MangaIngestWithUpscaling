@@ -423,7 +423,6 @@ public class IngestProcessorPagelessArchiveTests : IAsyncDisposable
                 TestContext.Current.CancellationToken
             )
         );
-        // Neither rejected name ends in .cbz, so the recursive scan cannot pick either up again.
         Assert.False(Path.GetFileName(archivePath + ".rejected").EndsWith(".cbz"));
         Assert.False(Path.GetFileName(suffixedRejectedPath).EndsWith(".cbz"));
         Assert.Empty(await db.Chapters.ToListAsync(TestContext.Current.CancellationToken));

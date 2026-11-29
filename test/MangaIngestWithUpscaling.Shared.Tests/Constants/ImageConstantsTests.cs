@@ -193,9 +193,8 @@ public class ImageConstantsTests
     [Fact]
     public void IsContentDetectableImageExtension_ForEverySupportedExtension_ReturnsTrue()
     {
-        // Guards DetectableImageFormats against drifting from DetectImageFormatFromHeader. A
-        // supported format missing from the detector's coverage silently falls back to fail-open in
-        // ChapterArchiveValidator, making the ingest gate stop rejecting that format's placeholders.
+        // Guards DetectableImageFormats against drifting from the detector: a missed format would
+        // silently fall back to fail-open in the ingest gate.
         foreach (string extension in ImageConstants.SupportedImageExtensions)
         {
             Assert.True(

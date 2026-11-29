@@ -15,9 +15,8 @@ public enum ChapterArchiveValidationResult
     NoUsablePages,
 
     /// <summary>
-    /// The archive could not be opened or read. This is deliberately distinct from
-    /// <see cref="NoUsablePages"/>: an unreadable archive says nothing about its contents, so callers
-    /// must not treat it as proof that the chapter is empty.
+    /// The archive could not be opened or fully read, so its contents are unknown. Distinct from
+    /// <see cref="NoUsablePages"/> so callers fail open instead of treating it as empty.
     /// </summary>
     Unreadable,
 }
@@ -26,10 +25,7 @@ public enum ChapterArchiveValidationResult
 /// Structural check for chapter archives at ingest time.
 /// </summary>
 /// <remarks>
-/// A structurally valid ZIP can still be useless as a chapter: a ComicInfo.xml plus a zero-byte
-/// page passes every earlier check, becomes a <c>Chapter</c>, and then fails split detection on
-/// every retry forever. This validator answers the narrower question "is there at least one image
-/// page a reader could actually open?" and nothing more.
+/// A structurally valid ZIP can still hold no page a reader could open.
 /// </remarks>
 public static class ChapterArchiveValidator
 {
@@ -39,12 +35,6 @@ public static class ChapterArchiveValidator
     /// content the magic-byte detector recognises as an image.
     /// </summary>
     /// <param name="archivePath">Path to the archive to inspect.</param>
-    /// <returns>
-    /// <see cref="ChapterArchiveValidationResult.HasUsablePages"/> when a page qualifies,
-    /// <see cref="ChapterArchiveValidationResult.NoUsablePages"/> when the archive read cleanly but
-    /// none did, and <see cref="ChapterArchiveValidationResult.Unreadable"/> when the archive could
-    /// not be opened or enumerated.
-    /// </returns>
     public static ChapterArchiveValidationResult Validate(string archivePath)
     {
         try
@@ -60,11 +50,8 @@ public static class ChapterArchiveValidator
                 }
                 catch (Exception)
                 {
-                    // An entry that cannot be read (encrypted, deflate64, one .NET cannot inflate,
-                    // or a CRC/block error) might be a perfectly good page. Record it and keep
-                    // looking; a single bad entry must not abort the caller's ingest sweep. The
-                    // extension filter runs before the open, so a corrupt ComicInfo.xml or a junk
-                    // non-image entry never reaches this point.
+                    // A page we cannot read might still be a good page, so remember it. The extension
+                    // filter runs before the open, so non-image entries never reach here.
                     anyPageUnreadable = true;
                     continue;
                 }
@@ -75,9 +62,7 @@ public static class ChapterArchiveValidator
                 }
             }
 
-            // No page was found usable, but if a supported-extension page could not be read we do not
-            // know whether the chapter is empty. Report it as unreadable so the caller fails open,
-            // rather than quarantining an archive we never fully read.
+            // An unreadable page leaves the archive's contents unknown; do not claim it is empty.
             return anyPageUnreadable
                 ? ChapterArchiveValidationResult.Unreadable
                 : ChapterArchiveValidationResult.NoUsablePages;
@@ -85,8 +70,7 @@ public static class ChapterArchiveValidator
         catch (Exception ex)
             when (ex is IOException or InvalidDataException or UnauthorizedAccessException)
         {
-            // A missing, locked or malformed file is not evidence that the chapter is empty. Report
-            // it separately so the caller can decide, rather than rejecting a chapter we never read.
+            // A missing, locked or malformed file says nothing about its contents.
             return ChapterArchiveValidationResult.Unreadable;
         }
     }
@@ -99,19 +83,13 @@ public static class ChapterArchiveValidator
             return false;
         }
 
-        // ComicInfo.xml and other metadata entries are filtered out by the extension check above.
-        // A directory entry has a zero length and is filtered here.
         if (entry.Length == 0)
         {
             return false;
         }
 
-        // Fail open on detection gaps. If the extension's format has no magic-byte signature the
-        // detector understands, we cannot inspect its content, and silently dropping a good chapter
-        // from the user's library is far worse than letting one bad archive through. Such an entry
-        // counts as usable on its non-zero length alone. No current supported format hits this
-        // branch (JPEG, PNG, WebP, BMP, TIFF and AVIF, including the .jpeg/.tif aliases, are all
-        // detectable); it exists so a future format cannot become a false rejection.
+        // Fail open for a format the detector cannot recognise: dropping a good chapter is worse than
+        // letting a bad archive through, so a non-zero entry of such a format counts as usable.
         if (!ImageConstants.IsContentDetectableImageExtension(extension))
         {
             return true;

@@ -40,17 +40,13 @@ public static class ImageConstants
     };
 
     /// <summary>
-    /// Formats <see cref="DetectImageFormatFromHeader"/> can recognise from content. Keep this in
-    /// sync with the values that detector returns; an extension whose bytes resolve to one of these
-    /// formats can be validated by its magic bytes. This is the detector's coverage, not a list of
-    /// file extensions: aliases such as .jpeg/.jpg and .tif/.tiff share a format.
+    /// Formats <see cref="DetectImageFormatFromHeader"/> can recognise from content. Aliases such as
+    /// .jpeg/.jpg and .tif/.tiff share a format.
     /// </summary>
     /// <remarks>
-    /// The guard is
-    /// <c>ImageConstantsTests.IsContentDetectableImageExtension_ForEverySupportedExtension_ReturnsTrue</c>:
-    /// every supported extension must resolve to a detectable format here, so adding a supported
-    /// format without teaching the detector (and this set) about it fails the build's tests instead
-    /// of silently switching that format to fail-open.
+    /// Guarded by
+    /// <c>ImageConstantsTests.IsContentDetectableImageExtension_ForEverySupportedExtension_ReturnsTrue</c>;
+    /// keep it in sync when the detector gains or loses a format.
     /// </remarks>
     public static readonly HashSet<string> DetectableImageFormats = new(
         StringComparer.OrdinalIgnoreCase
@@ -103,10 +99,8 @@ public static class ImageConstants
     /// by <see cref="DetectImageFormatFromHeader"/>.
     /// </summary>
     /// <remarks>
-    /// This resolves aliases through <see cref="MimeTypeMapping"/>: .jpeg is the same format as .jpg
-    /// and .tif the same as .tiff, so their content is detectable even though the detector never
-    /// returns those exact extension strings. An extension with no known format returns false, which
-    /// lets callers fail open rather than reject content they cannot inspect.
+    /// Resolves aliases through <see cref="MimeTypeMapping"/> (.jpeg is .jpg, .tif is .tiff) because
+    /// the detector identifies format by bytes, not by extension name.
     /// </remarks>
     /// <param name="extension">File extension (with or without dot)</param>
     /// <returns>True if the detector can recognise content of that format</returns>

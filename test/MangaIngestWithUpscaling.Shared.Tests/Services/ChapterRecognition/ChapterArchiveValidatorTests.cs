@@ -90,9 +90,8 @@ public class ChapterArchiveValidatorTests : IDisposable
         string extension
     )
     {
-        // .jpeg and .tif are aliases of formats the magic-byte detector does recognise (JPEG and
-        // TIFF), so their content must be inspected like any other. A zero-page placeholder under an
-        // alias extension must not slip through on length alone.
+        // .jpeg/.tif are aliases of formats the detector does recognise, so their content must be
+        // inspected like any other.
         string archivePath = CreateArchive(
             ("ComicInfo.xml", "<ComicInfo></ComicInfo>"u8.ToArray()),
             ($"001{extension}", [0x00, 0x01, 0x02, 0x03, 0x04])
@@ -131,7 +130,6 @@ public class ChapterArchiveValidatorTests : IDisposable
     [Fact]
     public void Validate_WhenACorruptPageSitsBesideAGoodPage_ReturnsHasUsablePages()
     {
-        // The corrupt entry must not veto a chapter that also has a readable page.
         string archivePath = CreateArchiveWithCorruptPageAndGoodPage();
 
         ChapterArchiveValidationResult result = ChapterArchiveValidator.Validate(archivePath);

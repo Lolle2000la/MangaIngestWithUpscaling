@@ -637,10 +637,9 @@ public partial class IngestProcessor(
                     continue;
                 }
 
-                // The archive is final at this point: conversion and the in-place metadata and
-                // extension rewrites have run. Validating here avoids reading a half-written
-                // archive mid-conversion. An archive with no usable page would only become a
-                // permanently failing chapter, retried by the integrity sweep forever.
+                // Validate the final archive: conversion and the in-place rewrites are done, so this
+                // cannot read a half-written file, and a pageless archive would otherwise become a
+                // permanently failing chapter.
                 if (
                     ChapterArchiveValidator.Validate(convertedChapterPath)
                     == ChapterArchiveValidationResult.NoUsablePages
@@ -652,11 +651,9 @@ public partial class IngestProcessor(
                         continue;
                     }
 
-                    // For a folder source the validated archive is a derived artifact
-                    // (CbzConverter builds <folder>.cbz), while the scanner keeps enumerating the
-                    // source folder and its ComicInfo.xml. Renaming the artifact would not stop the
-                    // next sweep from re-converting and re-rejecting it, so this case keeps the
-                    // pre-existing behaviour (a Chapter row) and only reports the problem.
+                    // A folder's archive is derived from the folder, which the scanner keeps seeing,
+                    // so renaming it would only re-reject on the next sweep. Keep the existing
+                    // behaviour and report the problem instead.
                     logger.LogWarning(
                         "Chapter archive {File} has no usable image pages, but its source is a folder. Ingesting it unchanged; folder archives need a separate follow-up.",
                         convertedChapterPath
@@ -916,14 +913,8 @@ public partial class IngestProcessor(
     }
 
     /// <summary>
-    /// Refuses a chapter archive that reached the storage step with no usable image page. Only a
-    /// <see cref="ChapterStorageType.Cbz"/> source is renamed: its path is the user's own archive, so
-    /// renaming it to <c>&lt;name&gt;.cbz.rejected</c> (or <c>.rejected.N</c>) stops the recursive
-    /// ingest scan, which matches <c>.EndsWith(".cbz")</c>, from re-validating it every sweep. A
-    /// folder source is not renamed, because the validated archive is derived from the folder and the
-    /// scanner would keep seeing the folder; the caller keeps the pre-existing behaviour for those.
-    /// Existing rejected files are never overwritten, so an operator can inspect or repair one without
-    /// losing it to a later still-bad copy of the same chapter.
+    /// Renames a pageless archive to <c>&lt;name&gt;.cbz.rejected</c> (or <c>.rejected.N</c>) so the
+    /// recursive ingest scan stops matching it. Existing rejected files are never overwritten.
     /// </summary>
     private void RejectPagelessArchive(string archivePath)
     {
@@ -936,9 +927,7 @@ public partial class IngestProcessor(
         }
         catch (Exception ex)
         {
-            // Match the per-file resilience elsewhere in ingest: one file must not stop the run.
-            // If the rename fails the archive is left in place and will simply be re-evaluated next
-            // sweep, which is the same state the repository was in before this gate existed.
+            // Leave the archive in place if the rename fails; one file must not stop the ingest run.
             logger.LogError(
                 ex,
                 "Failed to rename rejected archive {File} to {RejectedPath}. It will be retried on the next ingest sweep.",
@@ -949,9 +938,8 @@ public partial class IngestProcessor(
     }
 
     /// <summary>
-    /// Picks a rejected archive path that does not already exist, so a repeated rejection of the same
-    /// chapter never destroys an earlier artifact. Every candidate keeps the file out of the scan
-    /// because none of them ends in <c>.cbz</c>.
+    /// Returns a rejected path that does not exist yet, so a repeated rejection never overwrites an
+    /// earlier artifact. No candidate ends in <c>.cbz</c>, so none is re-scanned.
     /// </summary>
     private string BuildRejectedPath(string archivePath)
     {
@@ -971,8 +959,7 @@ public partial class IngestProcessor(
             }
         }
 
-        // Pathological directory: every probed name is taken. Fall back to a timestamped name rather
-        // than throwing or overwriting an existing rejected file.
+        // Every probed name is taken; fall back to a timestamped one rather than overwrite.
         string timestamped = $"{basePath}.{DateTime.UtcNow:yyyyMMddHHmmssfff}";
         logger.LogWarning(
             "All {MaxProbes} rejected-name variants for {File} exist; using timestamped path {RejectedPath}.",
