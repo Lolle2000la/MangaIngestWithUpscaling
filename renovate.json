@@ -13,6 +13,12 @@
       "automerge": true
     },
     {
+      "description": "Keep every ONNX Runtime package in one PR: the core runtime and its Gpu/EP companions come from the same upstream release and are consumed by the same inference code, and Microsoft.ML.OnnxRuntime.EP.WebGpu declares no dependency on the runtime it has to match, so nothing else stops a runtime bump and an execution-provider bump from landing as two PRs that merge out of step",
+      "matchDatasources": ["nuget"],
+      "matchPackageNames": ["Microsoft.ML.OnnxRuntime*"],
+      "groupName": "ONNX Runtime"
+    },
+    {
       "description": "Bundle all ReactiveUI updates",
       "matchPackageNames": ["ReactiveUI", "ReactiveUI.Blazor", "ReactiveUI*"],
       "groupName": "ReactiveUI",
