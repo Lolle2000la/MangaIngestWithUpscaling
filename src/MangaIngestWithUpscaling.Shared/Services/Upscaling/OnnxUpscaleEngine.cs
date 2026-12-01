@@ -1776,8 +1776,8 @@ public class OnnxUpscaleEngine(
                 scale,
                 session,
                 split,
-                cancellationToken: cancellationToken,
-                sessionFactory: sessionFactory
+                sessionFactory,
+                cancellationToken: cancellationToken
             )
         );
 
@@ -2120,8 +2120,8 @@ public class OnnxUpscaleEngine(
                                 ModelProbeTilePixels,
                                 scale,
                                 session,
-                                cancellationToken,
-                                sessionFactory: sessionFactory
+                                sessionFactory,
+                                cancellationToken
                             )
                         );
                     }

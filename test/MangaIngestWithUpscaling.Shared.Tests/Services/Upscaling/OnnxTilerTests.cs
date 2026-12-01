@@ -482,6 +482,7 @@ public class OnnxTilerTests : IDisposable
             h,
             scale,
             session,
+            CpuSessionFactory.Instance,
             tileSize: 0,
             cancellationToken: TestContext.Current.CancellationToken
         );
@@ -493,6 +494,7 @@ public class OnnxTilerTests : IDisposable
             h,
             scale,
             session,
+            CpuSessionFactory.Instance,
             tileSize: 32,
             cancellationToken: TestContext.Current.CancellationToken
         );
@@ -531,6 +533,7 @@ public class OnnxTilerTests : IDisposable
                 32,
                 2,
                 session,
+                CpuSessionFactory.Instance,
                 TestContext.Current.CancellationToken
             )
         );
@@ -2653,6 +2656,7 @@ public class OnnxTilerTests : IDisposable
                 scale,
                 session,
                 split,
+                CpuSessionFactory.Instance,
                 cancellationToken: cts.Token
             )
         );
@@ -2706,6 +2710,7 @@ public class OnnxTilerTests : IDisposable
                     scale,
                     session,
                     split,
+                    CpuSessionFactory.Instance,
                     cancellationToken: cts.Token
                 );
             }

@@ -1014,10 +1014,10 @@ public sealed class DeviceMemoryCalibrator(
                 n,
                 scale,
                 session,
+                sessionFactory,
                 default,
                 targetW: n,
-                targetH: n,
-                sessionFactory: sessionFactory
+                targetH: n
             )
         );
     }

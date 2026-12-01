@@ -824,6 +824,10 @@ public sealed class OnnxSessionFactory(
             };
 
             options.AppendExecutionProvider(env, new[] { webGpuDevice }, webGpuOptions);
+            // The gate's trigger: a WebGPU session now exists (or, on the probe path, provably can).
+            // Recorded here rather than at lease time so a later provisional re-resolution away from
+            // WebGPU (see GetEffectiveBackend) cannot hand out ungated leases while this session runs.
+            WebGpuRunGateRegistry.For(this).MarkWebGpuAttached(logger);
             return true;
         }
         catch (Exception ex)

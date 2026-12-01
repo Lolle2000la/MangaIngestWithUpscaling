@@ -96,23 +96,34 @@ public interface IOnnxSessionFactory : IDisposable
     IDisposable EnterInferenceScope() => NullInferenceScope.Instance;
 
     /// <summary>
-    /// Acquires the process-wide execution gate that must be held around a <c>Session.Run</c> call.
+    /// Acquires the per-factory execution gate that must be held around a <c>Session.Run</c> call.
     /// <para>
-    /// On the WebGPU execution provider this serialises <c>Run</c> across every session the factory
-    /// hands out, because the WebGPU EP segfaults (Linux/Vulkan) when two sessions run concurrently
-    /// (upstream onnxruntime #32561), and such a fault kills the process rather than surfacing as an
-    /// exception. On every other backend it is a no-op, so CUDA/CPU/DirectML/OpenVINO/MIGraphX pay
-    /// nothing for it.
+    /// Once the WebGPU execution provider has been attached to a session this serialises <c>Run</c>
+    /// across every session the factory hands out, because the WebGPU EP segfaults (Linux/Vulkan) when
+    /// two sessions run concurrently (upstream onnxruntime #32561), and such a fault kills the process
+    /// rather than surfacing as an exception. The trigger is the attach event, not the current
+    /// resolution: <see cref="GetEffectiveBackend"/> re-resolves a provisional resolution and can move
+    /// away from WebGPU without releasing the sessions built on it, so the gate must stay engaged for
+    /// as long as those sessions can run. A process that never attaches WebGPU gets a no-op lease, so
+    /// CUDA/CPU/DirectML/OpenVINO/MIGraphX pay nothing for it.
     /// </para>
     /// <para>
-    /// Must be acquired <em>after</em> <see cref="EnterInferenceScope"/> and released <em>before</em>
-    /// that scope is disposed. Taken outside a scope it would deadlock against the write lock that
-    /// retirement and <see cref="ReleaseCachedSessions"/> take to wait out the read scopes; with this
-    /// order every acquisition path is scope → gate and the write lock is only ever taken by callers
-    /// holding neither.
+    /// Must be acquired <em>after</em> <see cref="EnterInferenceScope"/> and released <em>before</em> it.
+    /// The write lock that retirement, <see cref="ReleaseCachedSessions"/> and disposal take does
+    /// <em>not</em> wait for the gate, so a gate held outside a scope would let those free a session a
+    /// <c>Run</c> is still executing — a use-after-free. Inside the scope, the gate holder is counted by
+    /// the read lock and the free waits for it; with this order every acquisition path is scope → gate
+    /// and the write lock is only ever taken by callers holding neither.
+    /// </para>
+    /// <para>
+    /// The wait is bounded by <paramref name="cancellationToken"/>; cancellation throws
+    /// <see cref="OperationCanceledException"/> so a page waiting behind a wedged provider fails and the
+    /// queue moves on rather than freezing. <paramref name="seam"/> names the caller in the slow-wait
+    /// diagnostic only.
     /// </para>
     /// </summary>
-    IDisposable EnterRunGate() => WebGpuRunGateRegistry.For(this).Enter(GetEffectiveBackend());
+    IDisposable? EnterRunGate(CancellationToken cancellationToken, string seam) =>
+        WebGpuRunGateRegistry.For(this).Enter(cancellationToken, seam);
 
     private sealed class NullInferenceScope : IDisposable
     {

@@ -154,6 +154,7 @@ public class OnnxTilerNonFiniteDecodeTests : IDisposable
                 64,
                 Scale,
                 session,
+                CpuSessionFactory.Instance,
                 tileSize: 32,
                 cancellationToken: CancellationToken.None
             )

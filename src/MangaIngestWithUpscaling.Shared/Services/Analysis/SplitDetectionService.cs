@@ -656,7 +656,8 @@ public class SplitDetectionService(
                                         localSession,
                                         inputs,
                                         [PeakMaskOutputName, ProbabilitiesOutputName],
-                                        runOptions
+                                        runOptions,
+                                        cancellationToken
                                     );
 
                                 var windowPeakMask = windowOutputs
@@ -989,10 +990,11 @@ public class SplitDetectionService(
         InferenceSession session,
         IReadOnlyCollection<NamedOnnxValue> inputs,
         IReadOnlyCollection<string> outputNames,
-        RunOptions runOptions
+        RunOptions runOptions,
+        CancellationToken cancellationToken
     )
     {
-        using IDisposable runGate = sessionFactory.EnterRunGate();
+        using IDisposable? runGate = sessionFactory.EnterRunGate(cancellationToken, "detector");
         return RunDetector(session, inputs, outputNames, runOptions);
     }
 

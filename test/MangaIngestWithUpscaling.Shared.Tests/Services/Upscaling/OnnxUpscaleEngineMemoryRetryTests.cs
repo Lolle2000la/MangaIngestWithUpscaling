@@ -311,6 +311,7 @@ public class OnnxUpscaleEngineMemoryRetryTests : IDisposable
                 scale,
                 session,
                 split,
+                CpuSessionFactory.Instance,
                 cancellationToken: TestContext.Current.CancellationToken
             )
         );

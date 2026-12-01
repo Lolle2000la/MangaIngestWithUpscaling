@@ -15,23 +15,27 @@ namespace MangaIngestWithUpscaling.Shared.Tests.Services.Inference;
 
 /// <summary>
 /// Pins that the two production <c>Session.Run</c> seams — the tiler's <see cref="OnnxTiler.RunImplOverride"/>
-/// and the detector's <c>SplitDetectionService.RunImplOverride</c> — do not execute concurrently when the
-/// factory's effective backend is WebGPU. Upstream onnxruntime #32561 segfaults the WebGPU EP when two
-/// sessions <c>Run</c> at once, and a SIGSEGV cannot be caught or retried, so this is a process kill
-/// waiting to happen whenever the detector and the upscaler overlap (they are independent hosted
-/// services running under separate read scopes, which do not serialise).
+/// and the detector's <c>SplitDetectionService.RunImplOverride</c> — do not execute concurrently once the
+/// WebGPU execution provider has been attached. Upstream onnxruntime #32561 segfaults the WebGPU EP when
+/// two sessions <c>Run</c> at once, and a SIGSEGV cannot be caught or retried, so this is a process kill
+/// waiting to happen wherever the detector and the upscaler overlap (they are independent hosted services
+/// running under separate read scopes, which do not serialise).
 /// <para>
-/// The harness is CPU-only: it never needs a GPU, because the factory is a stub that just reports the
-/// backend and the seam overrides replace the actual inference. What is measured is the gate the seams
-/// take, which is exactly the production behaviour on WebGPU.
+/// The harness is CPU-only: it never needs a GPU, because the factory is a stub and the seam overrides
+/// replace the actual inference. What is measured is the gate the seams take, which is the production
+/// behaviour on WebGPU.
 /// </para>
 /// </summary>
 public sealed class WebGpuRunGateTests : IDisposable
 {
-    private const int HoldMilliseconds = 1000;
+    /// <summary>
+    /// How long a seam waits for the other to reach the rendezvous. A gated seam never arrives (that is
+    /// the point of the gate), so the first waiter times out and proceeds; an ungated one arrives well
+    /// inside this bound.
+    /// </summary>
+    private static readonly TimeSpan RendezvousTimeout = TimeSpan.FromSeconds(5);
 
     private readonly string _dir = Directory.CreateTempSubdirectory("webgpu_run_gate").FullName;
-    private readonly ConcurrencyProbe _probe = new(HoldMilliseconds);
 
     public void Dispose()
     {
@@ -46,33 +50,74 @@ public sealed class WebGpuRunGateTests : IDisposable
 
     [Fact]
     [Trait("Category", "Unit")]
-    public async Task ConcurrentUpscaleAndDetection_OnWebGpu_NeverRunAtTheSameTime()
+    public async Task WhenWebGpuIsAttached_ConcurrentUpscaleAndDetection__NeverRunAtTheSameTime()
     {
         // The regression: a read scope only guards a session's lifetime, so on WebGPU the detector and
         // the upscaler can both be inside Session.Run at once — and the second one segfaults the
-        // process. With the gate the two seam calls are serialised and the peak concurrency is 1.
-        int maxConcurrency = await RunBothSeamsConcurrently(GpuBackend.WebGPU);
+        // process. With the gate the two seam calls are serialised and peak concurrency is 1.
+        var probe = new ConcurrencyProbe(RendezvousTimeout);
 
+        int maxConcurrency = await RunBothSeams(
+            GpuBackend.WebGPU,
+            webGpuSessionCreated: true,
+            probe
+        );
+
+        // Both seams must actually have run: a green that only measured one seam would prove nothing
+        // about their interaction (and would also be what a detector that never reached its seam shows).
+        Assert.Equal(1, probe.UpscaleCalls);
+        Assert.Equal(1, probe.DetectorCalls);
         Assert.Equal(1, maxConcurrency);
     }
 
     [Fact]
     [Trait("Category", "Unit")]
-    public async Task ConcurrentUpscaleAndDetection_OnCuda_StillRunsInParallel()
+    public async Task WhenWebGpuIsNotAttached_ConcurrentUpscaleAndDetection__StillRunInParallel()
     {
         // The negative control: the gate is WebGPU-only. If the harness could not observe >1 here it
-        // would prove nothing about the test above (it might be measuring a harness that never overlaps
-        // at all), and a change that serialised every backend would silently halve a CUDA worker's
-        // throughput. Both seams must reach concurrency 2.
-        int maxConcurrency = await RunBothSeamsConcurrently(GpuBackend.CUDA);
+        // would prove nothing about the test above, and a change that serialised every backend would
+        // silently halve a CUDA worker's throughput. The rendezvous latches both seams inside before
+        // either leaves, so the overlap is established rather than hoped for.
+        var probe = new ConcurrencyProbe(RendezvousTimeout);
 
+        int maxConcurrency = await RunBothSeams(
+            GpuBackend.CUDA,
+            webGpuSessionCreated: false,
+            probe
+        );
+
+        Assert.Equal(1, probe.UpscaleCalls);
+        Assert.Equal(1, probe.DetectorCalls);
         Assert.True(
             maxConcurrency >= 2,
-            $"CUDA runs were serialised (peak concurrency {maxConcurrency}); the WebGPU gate is not backend-scoped"
+            $"CUDA runs were serialised (peak concurrency {maxConcurrency}); the WebGPU gate is not scoped to WebGPU"
         );
     }
 
-    private async Task<int> RunBothSeamsConcurrently(GpuBackend backend)
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task AfterAProvisionalReresolutionMovesOffWebGpu_WebGpuSessionsStillSerialise()
+    {
+        // Finding: the trigger must be the attach event, not the current resolution. GetEffectiveBackend
+        // re-resolves a provisional (WebGPU-at-boot) resolution on an interval; if the re-probe lands on
+        // CUDA nothing releases the WebGPU sessions already built, so a lease that reads the *current*
+        // backend would be ungated while a WebGPU session is still executing. Here a WebGPU session was
+        // created, then the resolution flipped to CUDA before any seam ran: the two seams must still be
+        // serialised.
+        var probe = new ConcurrencyProbe(RendezvousTimeout);
+
+        int maxConcurrency = await RunBothSeams(GpuBackend.CUDA, webGpuSessionCreated: true, probe);
+
+        Assert.Equal(1, probe.UpscaleCalls);
+        Assert.Equal(1, probe.DetectorCalls);
+        Assert.Equal(1, maxConcurrency);
+    }
+
+    private async Task<int> RunBothSeams(
+        GpuBackend reportedBackend,
+        bool webGpuSessionCreated,
+        ConcurrencyProbe probe
+    )
     {
         CancellationToken token = TestContext.Current.CancellationToken;
 
@@ -90,7 +135,11 @@ public sealed class WebGpuRunGateTests : IDisposable
 
         using var detectorSession = new InferenceSession(detectorModel);
         using var upscalerSession = new InferenceSession(upscalerModel);
-        var factory = new ReportingSessionFactory(backend, detectorSession);
+        var factory = new ReportingSessionFactory(
+            reportedBackend,
+            detectorSession,
+            webGpuSessionCreated
+        );
 
         var service = new SplitDetectionService(
             factory,
@@ -105,17 +154,31 @@ public sealed class WebGpuRunGateTests : IDisposable
             )
         );
 
-        // Both overrides hold the seam for a fixed window, counting how many are inside it at once.
-        // They run inside the gate the seam takes, so on WebGPU only one can hold at a time.
+        // Both overrides latch with the peer and count how many are inside at once. They run inside
+        // the gate the seam takes, so on WebGPU only one can be inside at a time.
         OnnxTiler.RunImplOverride.Value = (session, input) =>
         {
-            _probe.EnterAndHold();
-            return session.Run([input]);
+            probe.BeginUpscale(token);
+            try
+            {
+                return session.Run([input]);
+            }
+            finally
+            {
+                probe.End();
+            }
         };
         SplitDetectionService.RunImplOverride.Value = (session, inputs, outputNames, runOptions) =>
         {
-            _probe.EnterAndHold();
-            return session.Run(inputs, outputNames, runOptions);
+            probe.BeginDetector(token);
+            try
+            {
+                return session.Run(inputs, outputNames, runOptions);
+            }
+            finally
+            {
+                probe.End();
+            }
         };
 
         const int size = 32;
@@ -137,8 +200,8 @@ public sealed class WebGpuRunGateTests : IDisposable
                     scale,
                     upscalerSession,
                     split,
-                    cancellationToken: token,
-                    sessionFactory: factory
+                    factory,
+                    cancellationToken: token
                 );
             },
             token,
@@ -161,7 +224,7 @@ public sealed class WebGpuRunGateTests : IDisposable
         start.Set();
         await Task.WhenAll(upscale, detect);
 
-        return _probe.MaxConcurrency;
+        return probe.MaxConcurrency;
     }
 
     private string WriteDecodableImage(string fileName)
@@ -180,19 +243,36 @@ public sealed class WebGpuRunGateTests : IDisposable
     }
 
     /// <summary>
-    /// Reports the backend the test wants and hands out one pre-built session; the seams never fetch
-    /// it for the upscaler (the test passes that session directly), and the detector gets the one it
-    /// was built with. <see cref="IOnnxSessionFactory.EnterRunGate"/> is the interface default, so this
-    /// stub exercises the same gate logic production does.
+    /// Reports the backend the test wants, hands out one pre-built session, and — when
+    /// <c>webGpuSessionCreated</c> is set — marks this factory's gate as having attached WebGPU, exactly
+    /// as <see cref="OnnxSessionFactory"/>'s provider-attach path does when it builds a WebGPU session.
+    /// The reported backend and the attach mark are independent so a test can model the provisional
+    /// re-resolution that moves the backend away from WebGPU while the WebGPU session still exists.
     /// </summary>
-    private sealed class ReportingSessionFactory(GpuBackend backend, InferenceSession session)
-        : IOnnxSessionFactory
+    private sealed class ReportingSessionFactory : IOnnxSessionFactory
     {
-        public GpuBackend GetEffectiveBackend() => backend;
+        private readonly GpuBackend _backend;
+        private readonly InferenceSession _session;
 
-        public InferenceSession GetOrCreateSession(string modelPath) => session;
+        public ReportingSessionFactory(
+            GpuBackend backend,
+            InferenceSession session,
+            bool webGpuSessionCreated
+        )
+        {
+            _backend = backend;
+            _session = session;
+            if (webGpuSessionCreated)
+            {
+                WebGpuRunGateRegistry.For(this).MarkWebGpuAttached(null);
+            }
+        }
 
-        public InferenceSession CreateSession(string modelPath) => session;
+        public GpuBackend GetEffectiveBackend() => _backend;
+
+        public InferenceSession GetOrCreateSession(string modelPath) => _session;
+
+        public InferenceSession CreateSession(string modelPath) => _session;
 
         public void InvalidateSession(string modelPath) { }
 
@@ -202,17 +282,41 @@ public sealed class WebGpuRunGateTests : IDisposable
     }
 
     /// <summary>
-    /// Counts the seam calls that are inside their hold window at the same time and remembers the
-    /// peak, so an overlap of two is distinguishable from two serial calls.
+    /// Counts the seam calls that are inside their window at the same time and remembers the peak, so
+    /// an overlap of two is distinguishable from two serial calls. Each seam call also latches on a
+    /// two-party <see cref="CountdownEvent"/> before running: an ungated peer arrives and releases the
+    /// latch while the first is still inside (so the overlap is established, not a wall-clock race),
+    /// while a gated peer cannot arrive and the first waits out <see cref="RendezvousTimeout"/>.
     /// </summary>
-    private sealed class ConcurrencyProbe(int holdMilliseconds)
+    private sealed class ConcurrencyProbe(TimeSpan rendezvousTimeout)
     {
+        private readonly CountdownEvent _rendezvous = new(2);
         private int _active;
         private int _maxConcurrency;
+        private int _upscaleCalls;
+        private int _detectorCalls;
 
         public int MaxConcurrency => Volatile.Read(ref _maxConcurrency);
 
-        public void EnterAndHold()
+        public int UpscaleCalls => Volatile.Read(ref _upscaleCalls);
+
+        public int DetectorCalls => Volatile.Read(ref _detectorCalls);
+
+        public void BeginUpscale(CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref _upscaleCalls);
+            Begin(cancellationToken);
+        }
+
+        public void BeginDetector(CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref _detectorCalls);
+            Begin(cancellationToken);
+        }
+
+        public void End() => Interlocked.Decrement(ref _active);
+
+        private void Begin(CancellationToken cancellationToken)
         {
             int active = Interlocked.Increment(ref _active);
             int observed;
@@ -227,8 +331,8 @@ public sealed class WebGpuRunGateTests : IDisposable
                 Interlocked.CompareExchange(ref _maxConcurrency, active, observed) != observed
             );
 
-            Thread.Sleep(holdMilliseconds);
-            Interlocked.Decrement(ref _active);
+            _rendezvous.Signal();
+            _rendezvous.Wait(rendezvousTimeout, cancellationToken);
         }
     }
 }

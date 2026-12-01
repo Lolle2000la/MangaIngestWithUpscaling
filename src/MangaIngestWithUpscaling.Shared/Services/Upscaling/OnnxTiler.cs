@@ -2061,9 +2061,9 @@ public static class OnnxTiler
         int scale,
         InferenceSession session,
         TileSplit split,
+        IOnnxSessionFactory sessionFactory,
         int tilePad = DefaultTilePad,
-        CancellationToken cancellationToken = default,
-        IOnnxSessionFactory? sessionFactory = null
+        CancellationToken cancellationToken = default
     )
     {
         // No halve-and-retry loop here. The caller owns the recovery, because the recovery is not
@@ -2099,10 +2099,10 @@ public static class OnnxTiler
         int height,
         int scale,
         InferenceSession session,
+        IOnnxSessionFactory sessionFactory,
         int tileSize = DefaultTileSize,
         int tilePad = DefaultTilePad,
-        CancellationToken cancellationToken = default,
-        IOnnxSessionFactory? sessionFactory = null
+        CancellationToken cancellationToken = default
     ) =>
         UpscaleRgb(
             rgbBytes,
@@ -2111,9 +2111,9 @@ public static class OnnxTiler
             scale,
             session,
             TileSplit.For(width, height, tileSize),
+            sessionFactory,
             tilePad,
-            cancellationToken,
-            sessionFactory
+            cancellationToken
         );
 
     /// <summary>
@@ -2148,7 +2148,7 @@ public static class OnnxTiler
         TileSplit split,
         int overlap,
         CancellationToken cancellationToken,
-        IOnnxSessionFactory? sessionFactory
+        IOnnxSessionFactory sessionFactory
     )
     {
         int tileCountX = split.Columns;
@@ -2172,10 +2172,10 @@ public static class OnnxTiler
                 height,
                 scale,
                 session,
+                sessionFactory,
                 cancellationToken,
                 targetW: uniformTargetW,
-                targetH: uniformTargetH,
-                sessionFactory: sessionFactory
+                targetH: uniformTargetH
             );
         }
 
@@ -2311,6 +2311,7 @@ public static class OnnxTiler
                 IDisposableReadOnlyCollection<DisposableNamedOnnxValue> outputs = RunOnSession(
                     session,
                     inVal,
+                    cancellationToken,
                     sessionFactory
                 );
 
@@ -3107,10 +3108,10 @@ public static class OnnxTiler
         int tileH,
         int scale,
         InferenceSession session,
+        IOnnxSessionFactory sessionFactory,
         CancellationToken cancellationToken,
         int targetW = 0,
-        int targetH = 0,
-        IOnnxSessionFactory? sessionFactory = null
+        int targetH = 0
     )
     {
         Type elementType = RequireInputMetadata(session).ElementType;
@@ -3127,6 +3128,7 @@ public static class OnnxTiler
         IDisposableReadOnlyCollection<DisposableNamedOnnxValue> outputs = RunOnSession(
             session,
             inVal,
+            cancellationToken,
             sessionFactory
         );
 
@@ -3169,15 +3171,17 @@ public static class OnnxTiler
     private static IDisposableReadOnlyCollection<DisposableNamedOnnxValue> RunOnSession(
         InferenceSession session,
         NamedOnnxValue input,
-        IOnnxSessionFactory? sessionFactory
+        CancellationToken cancellationToken,
+        IOnnxSessionFactory sessionFactory
     )
     {
         // The gate is taken here, around the seam, inside the caller's inference scope and released
         // before it: the scope is a lifetime barrier, the gate an execution one, and the ordering is
-        // what keeps them from deadlocking (see IOnnxSessionFactory.EnterRunGate). Wrapping the seam
-        // rather than DefaultRun is what makes a test's RunImplOverride injection run under the same
-        // gate production uses.
-        using IDisposable? runGate = sessionFactory?.EnterRunGate();
+        // what keeps the write lock from freeing a session a Run still holds (see
+        // IOnnxSessionFactory.EnterRunGate). Wrapping the seam rather than DefaultRun is what makes a
+        // test's RunImplOverride injection run under the same gate production uses. The page token
+        // bounds the wait so a wedged provider cannot park this page past its own cancellation.
+        using IDisposable? runGate = sessionFactory.EnterRunGate(cancellationToken, "upscaler");
         return (RunImplOverride.Value ?? DefaultRun)(session, input);
     }
 }
