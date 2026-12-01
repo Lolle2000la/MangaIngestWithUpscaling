@@ -1008,7 +1008,17 @@ public sealed class DeviceMemoryCalibrator(
         byte[] input = new byte[n * n * 3];
         Random.Shared.NextBytes(input);
         return sampler.Measure(deviceId, () =>
-            OnnxTiler.UpscaleTile(input, n, n, scale, session, default, targetW: n, targetH: n)
+            OnnxTiler.UpscaleTile(
+                input,
+                n,
+                n,
+                scale,
+                session,
+                default,
+                targetW: n,
+                targetH: n,
+                sessionFactory: sessionFactory
+            )
         );
     }
 

@@ -83,9 +83,36 @@ public interface IOnnxSessionFactory : IDisposable
 
     /// <summary>
     /// Enters a scoped execution block during which active model sessions cannot be disposed by
-    /// eviction or session invalidation. Multiple inference scopes may run concurrently.
+    /// eviction or session invalidation.
+    /// <para>
+    /// Multiple inference scopes may run concurrently, and on every provider but WebGPU they do: the
+    /// scope is a lifetime barrier, not an execution one. On WebGPU, <em>execution</em> is
+    /// additionally serialised by <see cref="EnterRunGate"/> inside each scope, because upstream
+    /// onnxruntime #32561 makes concurrent <c>Session.Run</c> calls across sessions segfault on
+    /// Linux/Vulkan — a SIGSEGV cannot be caught or retried. The scopes themselves remain concurrent
+    /// for lifetime purposes on that provider too.
+    /// </para>
     /// </summary>
     IDisposable EnterInferenceScope() => NullInferenceScope.Instance;
+
+    /// <summary>
+    /// Acquires the process-wide execution gate that must be held around a <c>Session.Run</c> call.
+    /// <para>
+    /// On the WebGPU execution provider this serialises <c>Run</c> across every session the factory
+    /// hands out, because the WebGPU EP segfaults (Linux/Vulkan) when two sessions run concurrently
+    /// (upstream onnxruntime #32561), and such a fault kills the process rather than surfacing as an
+    /// exception. On every other backend it is a no-op, so CUDA/CPU/DirectML/OpenVINO/MIGraphX pay
+    /// nothing for it.
+    /// </para>
+    /// <para>
+    /// Must be acquired <em>after</em> <see cref="EnterInferenceScope"/> and released <em>before</em>
+    /// that scope is disposed. Taken outside a scope it would deadlock against the write lock that
+    /// retirement and <see cref="ReleaseCachedSessions"/> take to wait out the read scopes; with this
+    /// order every acquisition path is scope → gate and the write lock is only ever taken by callers
+    /// holding neither.
+    /// </para>
+    /// </summary>
+    IDisposable EnterRunGate() => WebGpuRunGateRegistry.For(this).Enter(GetEffectiveBackend());
 
     private sealed class NullInferenceScope : IDisposable
     {

@@ -2062,7 +2062,8 @@ public static class OnnxTiler
         InferenceSession session,
         TileSplit split,
         int tilePad = DefaultTilePad,
-        CancellationToken cancellationToken = default
+        CancellationToken cancellationToken = default,
+        IOnnxSessionFactory? sessionFactory = null
     )
     {
         // No halve-and-retry loop here. The caller owns the recovery, because the recovery is not
@@ -2081,7 +2082,8 @@ public static class OnnxTiler
             session,
             split,
             tilePad,
-            cancellationToken
+            cancellationToken,
+            sessionFactory
         );
     }
 
@@ -2099,7 +2101,8 @@ public static class OnnxTiler
         InferenceSession session,
         int tileSize = DefaultTileSize,
         int tilePad = DefaultTilePad,
-        CancellationToken cancellationToken = default
+        CancellationToken cancellationToken = default,
+        IOnnxSessionFactory? sessionFactory = null
     ) =>
         UpscaleRgb(
             rgbBytes,
@@ -2109,7 +2112,8 @@ public static class OnnxTiler
             session,
             TileSplit.For(width, height, tileSize),
             tilePad,
-            cancellationToken
+            cancellationToken,
+            sessionFactory
         );
 
     /// <summary>
@@ -2143,7 +2147,8 @@ public static class OnnxTiler
         InferenceSession session,
         TileSplit split,
         int overlap,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        IOnnxSessionFactory? sessionFactory
     )
     {
         int tileCountX = split.Columns;
@@ -2169,7 +2174,8 @@ public static class OnnxTiler
                 session,
                 cancellationToken,
                 targetW: uniformTargetW,
-                targetH: uniformTargetH
+                targetH: uniformTargetH,
+                sessionFactory: sessionFactory
             );
         }
 
@@ -2304,7 +2310,8 @@ public static class OnnxTiler
 
                 IDisposableReadOnlyCollection<DisposableNamedOnnxValue> outputs = RunOnSession(
                     session,
-                    inVal
+                    inVal,
+                    sessionFactory
                 );
 
                 // Ownership of the native output collection is handed to whichever path gets there
@@ -3102,7 +3109,8 @@ public static class OnnxTiler
         InferenceSession session,
         CancellationToken cancellationToken,
         int targetW = 0,
-        int targetH = 0
+        int targetH = 0,
+        IOnnxSessionFactory? sessionFactory = null
     )
     {
         Type elementType = RequireInputMetadata(session).ElementType;
@@ -3118,7 +3126,8 @@ public static class OnnxTiler
 
         IDisposableReadOnlyCollection<DisposableNamedOnnxValue> outputs = RunOnSession(
             session,
-            inVal
+            inVal,
+            sessionFactory
         );
 
         return DecodeOutputTensor(
@@ -3159,6 +3168,16 @@ public static class OnnxTiler
 
     private static IDisposableReadOnlyCollection<DisposableNamedOnnxValue> RunOnSession(
         InferenceSession session,
-        NamedOnnxValue input
-    ) => (RunImplOverride.Value ?? DefaultRun)(session, input);
+        NamedOnnxValue input,
+        IOnnxSessionFactory? sessionFactory
+    )
+    {
+        // The gate is taken here, around the seam, inside the caller's inference scope and released
+        // before it: the scope is a lifetime barrier, the gate an execution one, and the ordering is
+        // what keeps them from deadlocking (see IOnnxSessionFactory.EnterRunGate). Wrapping the seam
+        // rather than DefaultRun is what makes a test's RunImplOverride injection run under the same
+        // gate production uses.
+        using IDisposable? runGate = sessionFactory?.EnterRunGate();
+        return (RunImplOverride.Value ?? DefaultRun)(session, input);
+    }
 }

@@ -102,10 +102,16 @@ the budget once, as `OnnxTiler.SessionReservationBytes` (384 MiB).
 model doubles `C` for no gain while consecutive chapters are the common case. The page-break
 detector shares the same factory, so on a worker that runs detection and upscaling at the same time
 the two evict each other's model: every switch pays a reload. That is a throughput cost, not a
-correctness one — `EnterInferenceScope` takes a **read** lock, so the two do run concurrently rather
-than being serialised, and the eviction is made safe by retiring the session and disposing it only
-once every scope has drained (`OnnxSessionFactory.RetireLocked` / `DrainRetired`) — and it is the
-deliberate price of keeping `C` to a single model.
+correctness one — `EnterInferenceScope` takes a **read** lock, so the two scopes do run concurrently
+rather than being serialised, and the eviction is made safe by retiring the session and disposing it
+only once every scope has drained (`OnnxSessionFactory.RetireLocked` / `DrainRetired`) — and it is the
+deliberate price of keeping `C` to a single model. What that concurrency costs on **WebGPU** is
+correctness, not throughput: concurrent `Session.Run` calls across sessions segfault the WebGPU EP on
+Linux/Vulkan (upstream onnxruntime #32561), and a SIGSEGV cannot be caught or retried. So *execution*
+is serialised on WebGPU by `IOnnxSessionFactory.EnterRunGate` — a per-process gate taken inside each
+scope, after `EnterInferenceScope` and released before it — while the scopes themselves stay concurrent
+for lifetime purposes. On every other provider the gate is a no-op, so a CUDA/CPU worker keeps running
+detection and upscaling in parallel.
 
 The detector infers one window at a time, sized to the same budget tile sizing uses: the whole page in
 a single pass when it fits, otherwise the largest window that does (a window's context rows are

@@ -645,8 +645,14 @@ public class SplitDetectionService(
                                 // The two outputs are named explicitly rather than passing null for "all":
                                 // with a RunOptions the null-outputNames overload does not hand back every
                                 // output, and these are the only two this reads.
+                                // RunDetectorWithGate takes the execution gate around the Run and releases
+                                // it before returning: on WebGPU concurrent Session.Run calls across
+                                // sessions segfault, and this scope — a read scope shared with the
+                                // upscaler's — does not serialise them (see
+                                // IOnnxSessionFactory.EnterRunGate).
                                 using IDisposableReadOnlyCollection<DisposableNamedOnnxValue> windowOutputs =
-                                    RunDetector(
+                                    RunDetectorWithGate(
+                                        onnxSessionFactory,
                                         localSession,
                                         inputs,
                                         [PeakMaskOutputName, ProbabilitiesOutputName],
@@ -971,6 +977,24 @@ public class SplitDetectionService(
         IReadOnlyCollection<string> outputNames,
         RunOptions runOptions
     ) => (RunImplOverride.Value ?? DefaultRun)(session, inputs, outputNames, runOptions);
+
+    /// <summary>
+    /// The detector seam with the factory's WebGPU execution gate held around it. Taken here, inside
+    /// the caller's inference scope and released before it ends, because concurrent <c>Session.Run</c>
+    /// calls across sessions segfault on the WebGPU EP (upstream onnxruntime #32561) and a read scope
+    /// does not serialise them — see <see cref="IOnnxSessionFactory.EnterRunGate"/>.
+    /// </summary>
+    private static IDisposableReadOnlyCollection<DisposableNamedOnnxValue> RunDetectorWithGate(
+        IOnnxSessionFactory sessionFactory,
+        InferenceSession session,
+        IReadOnlyCollection<NamedOnnxValue> inputs,
+        IReadOnlyCollection<string> outputNames,
+        RunOptions runOptions
+    )
+    {
+        using IDisposable runGate = sessionFactory.EnterRunGate();
+        return RunDetector(session, inputs, outputNames, runOptions);
+    }
 
     /// <summary>
     /// Observe the fault of a detection task that <c>Task.WaitAsync</c> may abandon on a timeout or
