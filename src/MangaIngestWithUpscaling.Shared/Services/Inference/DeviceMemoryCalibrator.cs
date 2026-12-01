@@ -931,9 +931,9 @@ public sealed class DeviceMemoryCalibrator(
         CancellationToken cancellationToken
     )
     {
-        long first = MeasurePoint(deviceId, modelPath, n, scale);
+        long first = MeasurePoint(deviceId, modelPath, n, scale, cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
-        long second = MeasurePoint(deviceId, modelPath, n, scale);
+        long second = MeasurePoint(deviceId, modelPath, n, scale, cancellationToken);
 
         long larger = Math.Max(first, second);
         long spread = Math.Abs(first - second);
@@ -966,7 +966,13 @@ public sealed class DeviceMemoryCalibrator(
     /// session genuinely gone.
     /// </para>
     /// </summary>
-    private long MeasurePoint(int deviceId, string modelPath, int n, int scale)
+    private long MeasurePoint(
+        int deviceId,
+        string modelPath,
+        int n,
+        int scale,
+        CancellationToken cancellationToken
+    )
     {
         sessionFactory.ReleaseCachedSessions();
         GC.Collect();
@@ -980,7 +986,7 @@ public sealed class DeviceMemoryCalibrator(
             using (sessionFactory.EnterInferenceScope())
             {
                 InferenceSession session = sessionFactory.GetOrCreateSession(modelPath);
-                peak = MeasureTile(session, deviceId, n, scale);
+                peak = MeasureTile(session, deviceId, n, scale, cancellationToken);
             }
         }
         finally
@@ -1002,7 +1008,8 @@ public sealed class DeviceMemoryCalibrator(
         Microsoft.ML.OnnxRuntime.InferenceSession session,
         int deviceId,
         int n,
-        int scale
+        int scale,
+        CancellationToken cancellationToken
     )
     {
         byte[] input = new byte[n * n * 3];
@@ -1015,7 +1022,7 @@ public sealed class DeviceMemoryCalibrator(
                 scale,
                 session,
                 sessionFactory,
-                default,
+                cancellationToken,
                 targetW: n,
                 targetH: n
             )

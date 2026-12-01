@@ -25,6 +25,17 @@ namespace MangaIngestWithUpscaling.Shared.Tests.Services.Inference;
 /// replace the actual inference. What is measured is the gate the seams take, which is the production
 /// behaviour on WebGPU.
 /// </para>
+/// <para>
+/// <b>What this suite does not prove.</b> The production trigger — the mark in
+/// <see cref="OnnxSessionFactory.CreateSession"/> that fires once a real WebGPU session has been
+/// constructed — is exercised here only through a test double that calls
+/// <see cref="WebGpuRunGateRegistry"/> directly, not through the real attach path, which needs a WebGPU
+/// device this CPU-only suite does not have. That one line is therefore verified by inspection
+/// (it is the only WebGPU <c>AppendExecutionProvider</c> call site in <c>src/</c>, and the mark sits
+/// after the session is constructed so the CPU fallback cannot set it), not by a test. A regression
+/// there — deleting the mark, or moving it back onto the probe path — would leave all three tests
+/// green: they would merely be gating a double that still marks itself.
+/// </para>
 /// </summary>
 public sealed class WebGpuRunGateTests : IDisposable
 {

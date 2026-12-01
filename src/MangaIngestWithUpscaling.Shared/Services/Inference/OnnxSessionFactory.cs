@@ -421,7 +421,18 @@ public sealed class OnnxSessionFactory(
 
         try
         {
-            return new InferenceSession(modelPath, options);
+            InferenceSession session = new InferenceSession(modelPath, options);
+            // The gate's trigger: a session was actually constructed on WebGPU. Marked here, after
+            // construction succeeds, rather than from TryConfigureWebGpu — which the Auto probe path
+            // also runs, and which the CPU fallback below can follow. A WebGPU attach whose session
+            // construction throws falls back to a CPU session and must not engage the gate, or the
+            // process would serialise every Run on a CPU-only machine for the rest of its life.
+            if (effectiveBackend == GpuBackend.WebGPU && gpuConfigured)
+            {
+                WebGpuRunGateRegistry.For(this).MarkWebGpuAttached(logger);
+            }
+
+            return session;
         }
         catch (Exception ex) when (gpuConfigured)
         {
@@ -824,10 +835,6 @@ public sealed class OnnxSessionFactory(
             };
 
             options.AppendExecutionProvider(env, new[] { webGpuDevice }, webGpuOptions);
-            // The gate's trigger: a WebGPU session now exists (or, on the probe path, provably can).
-            // Recorded here rather than at lease time so a later provisional re-resolution away from
-            // WebGPU (see GetEffectiveBackend) cannot hand out ungated leases while this session runs.
-            WebGpuRunGateRegistry.For(this).MarkWebGpuAttached(logger);
             return true;
         }
         catch (Exception ex)
