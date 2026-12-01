@@ -110,6 +110,40 @@ public class SplitDetectionService(
     private const int DetectorMinChunkRows = 512;
 
     /// <summary>
+    /// The memory arena shrink list a detector Run on <paramref name="backend"/> may name.
+    /// <para>
+    /// ONNX Runtime resolves every entry against the arena based allocators the session registered and
+    /// fails the whole Run on one it cannot match — "[ErrorCode:InvalidArgument] Did not find an arena
+    /// based allocator registered for device-id combination in the memory arena shrink list: gpu:0" —
+    /// which is what the unconditional <c>"cpu:0;gpu:0"</c> the detector used to pass became once the
+    /// runtime tightened that check. Measured on the two packages with this same tree: 1.31.1 runs a
+    /// CPU session with <c>"cpu:0;gpu:0"</c> and 1.32.0 fails it, while a bare <c>"gpu:0"</c> fails on
+    /// both — the mixed list is what changed, not the GPU entry on its own.
+    /// </para>
+    /// <para>
+    /// The CPU arena exists in every session, so <c>"cpu:0"</c> is always valid. A GPU arena is a
+    /// property of the provider, not of running on a GPU: the CUDA provider runs a BFC arena on the
+    /// device it was configured with (see UPSCALING_MEMORY_MODEL.md), while the WebGPU provider
+    /// allocates through Dawn and registers none — a live WebGPU session rejects <c>"gpu:0"</c> on
+    /// 1.32.0 exactly as a CPU-only one does. DirectML, MIGraphX and OpenVINO are left out for the same
+    /// reason: naming an arena that does not exist costs the whole page, while omitting one that does
+    /// only leaves a high-water mark resident.
+    /// </para>
+    /// <para>
+    /// <paramref name="backend"/> is the resolution <c>OnnxSessionFactory.CreateSession</c> attaches,
+    /// so the list describes the session that will run. The one case it cannot see is a session that
+    /// fell back to CPU after its provider attached: the factory logs that and keeps reporting the
+    /// provider, and nothing on the session exposes which allocators it registered.
+    /// </para>
+    /// </summary>
+    /// <param name="deviceId">
+    /// The CUDA device the session was configured with, which is also the device its arena belongs to;
+    /// naming another one is the same unmatched-device failure.
+    /// </param>
+    internal static string ShrinkListFor(GpuBackend backend, int deviceId) =>
+        backend == GpuBackend.CUDA ? $"cpu:0;gpu:{deviceId}" : "cpu:0";
+
+    /// <summary>
     /// Largest chunk (and number of windows) whose inference fits <paramref name="budgetBytes"/>.
     /// <para>
     /// One window, i.e. the whole page in a single pass, whenever the page fits: windowing exists only
@@ -420,6 +454,11 @@ public class SplitDetectionService(
         // decoding the page. Only a model-path failure can be a property of the detector and cached.
         bool reachedModel = false;
 
+        // The device the session is configured with, computed as OnnxSessionFactory.CreateSession does,
+        // so the arena named below is the one that session registered. Also the device the VRAM budget
+        // is measured on.
+        int deviceId = Math.Max(0, upscalerConfig?.Value.SelectedDeviceIndex - 1 ?? 0);
+
         // Handed to Run so a timeout can actually abort the native call rather than only abandoning
         // the await. Kept alive (not disposed) if the run is abandoned, because ORT is still reading
         // it; the abandoned run's completion continuation releases it the moment the native call
@@ -429,7 +468,10 @@ public class SplitDetectionService(
         // OnnxSessionFactory.CreateSession): the detector runs a different image shape on every page, so
         // its arena would otherwise stay at the high-water mark of the largest page it has seen. This is
         // the one place in the engine that passes a RunOptions anyway, so it costs nothing.
-        runOptions.AddRunConfigEntry("memory.enable_memory_arena_shrinkage", "cpu:0;gpu:0");
+        runOptions.AddRunConfigEntry(
+            "memory.enable_memory_arena_shrinkage",
+            ShrinkListFor(backend, deviceId)
+        );
         bool disposeRunOptions = true;
         // Declared out here so the cancellation path can tell whether the abandoned task is still
         // running: the options may only be freed once the native call has returned (see
@@ -539,7 +581,6 @@ public class SplitDetectionService(
                     // side, so a 2048-row chunk costs about 2.5 times the page's rows. The margin (not
                     // the chunk) is what makes a window exact, so the chunk only trades memory against
                     // speed and the budget is free to buy the faster whole-page pass.
-                    int deviceId = Math.Max(0, upscalerConfig?.Value.SelectedDeviceIndex - 1 ?? 0);
                     long budget;
                     if ((upscalerConfig?.Value.ResolvedMemoryBudgetBytes ?? 0) > 0)
                     {
