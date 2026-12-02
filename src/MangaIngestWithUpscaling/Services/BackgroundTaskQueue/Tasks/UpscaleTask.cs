@@ -139,8 +139,10 @@ public class UpscaleTask : BaseTask, IChapterTask
             cancellationToken
         );
 
-        // If splits were just applied, and we have an upscaled file, check if it's valid.
-        // This prevents redundant upscaling if SplitApplicationService already handled the upscaled file.
+        // If splits were just applied, and we have an upscaled file, check if it's valid. The apply
+        // itself never writes the upscaled file: it commits the split original and enqueues a
+        // RepairUpscaleTask, which upscales only the pages the split renamed. When that repair has
+        // already run the pages match, and upscaling the whole chapter here would redo all of it.
         if (
             splitState != null
             && splitState.Status == SplitProcessingStatus.Applied
