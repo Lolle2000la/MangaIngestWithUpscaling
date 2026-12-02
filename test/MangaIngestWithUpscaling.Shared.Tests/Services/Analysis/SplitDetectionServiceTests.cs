@@ -81,6 +81,129 @@ public class SplitDetectionServiceTests : IDisposable
 
     [Fact]
     [Trait("Category", "Unit")]
+    public async Task DetectSplitsAsync_CancelledWhileTheNativeRunIsGoing_InvalidatesTheSession()
+    {
+        // Cancelling the await abandons the native Run; it is not stopped, so it keeps executing on
+        // its own thread and holding its inference scope. Without invalidating the session the next
+        // page starts a second Run beside it on the same session. The timeout path already drops the
+        // session for exactly this reason: the retire drain takes the factory's write lock, which
+        // blocks the next reader until the abandoned run's scope ends. The run is held here at the
+        // Run seam (not by a timing guess), so the cancel deterministically lands while it is in
+        // flight.
+        string modelsDir = Path.Combine(_root, "cancel_run_models");
+        Directory.CreateDirectory(modelsDir);
+        string modelPath = TinyOnnxModel.WritePeakMaskDetector(
+            modelsDir,
+            fileName: "page_break_detector.onnx"
+        );
+
+        var factory = Substitute.For<IOnnxSessionFactory>();
+        using var session = new InferenceSession(modelPath);
+        factory.GetOrCreateSession(Arg.Any<string>()).Returns(session);
+        factory.GetEffectiveBackend().Returns(GpuBackend.CPU);
+
+        using var runStarted = new ManualResetEventSlim(false);
+        using var releaseRun = new ManualResetEventSlim(false);
+        using var runFinished = new ManualResetEventSlim(false);
+        SplitDetectionService.RunImplOverride.Value = (runSession, inputs, outputNames, options) =>
+        {
+            runStarted.Set();
+            releaseRun.Wait(TimeSpan.FromSeconds(30));
+            try
+            {
+                return runSession.Run(inputs, outputNames, options);
+            }
+            finally
+            {
+                runFinished.Set();
+            }
+        };
+
+        using var cts = new CancellationTokenSource();
+        var service = new SplitDetectionService(
+            factory,
+            NullLogger<SplitDetectionService>.Instance,
+            Substitute.For<IStringLocalizer<SplitDetectionService>>(),
+            Options.Create(new UpscalerConfig { ModelsDirectory = modelsDir, UseCPU = true })
+        );
+
+        try
+        {
+            Task<OperationCanceledException> cancelled =
+                Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                    service.DetectSplitsAsync(
+                        WriteDecodableImage("cancel_run.png"),
+                        cancellationToken: cts.Token
+                    )
+                );
+
+            // Only cancel once the native call is really in flight, so this exercises the
+            // cancellation path rather than the pre-flight check.
+            Assert.True(
+                runStarted.Wait(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken),
+                "the detector's Run was never reached"
+            );
+            cts.Cancel();
+            await cancelled;
+        }
+        finally
+        {
+            releaseRun.Set();
+            if (runStarted.IsSet)
+            {
+                // The abandoned native call would otherwise still be reading this test's session when
+                // the using above disposes it, which crashes the process instead of failing the test.
+                _ = runFinished.Wait(
+                    TimeSpan.FromSeconds(30),
+                    TestContext.Current.CancellationToken
+                );
+            }
+        }
+
+        // The abandoned Run still holds this session, so the next page has to be kept off it.
+        factory.Received(1).InvalidateSession(modelPath);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task DetectSplitsAsync_SuccessfulDetection_DoesNotInvalidateTheSession()
+    {
+        // The counterpart of the cancellation and timeout paths: a page that detects normally must
+        // leave the session alone. Invalidating on every page would rebuild the detector (~300 ms per
+        // page of every chapter) for no reason.
+        string modelsDir = Path.Combine(_root, "healthy_models");
+        Directory.CreateDirectory(modelsDir);
+        string modelPath = TinyOnnxModel.WritePeakMaskDetector(
+            modelsDir,
+            fileName: "page_break_detector.onnx"
+        );
+
+        var factory = Substitute.For<IOnnxSessionFactory>();
+        using var session = new InferenceSession(modelPath);
+        factory.GetOrCreateSession(Arg.Any<string>()).Returns(session);
+
+        var service = new SplitDetectionService(
+            factory,
+            NullLogger<SplitDetectionService>.Instance,
+            Substitute.For<IStringLocalizer<SplitDetectionService>>(),
+            Options.Create(new UpscalerConfig { ModelsDirectory = modelsDir })
+        );
+
+        SplitDetectionResult result = Assert.Single(
+            await service.DetectSplitsAsync(
+                WriteDecodableImage("healthy.png"),
+                cancellationToken: TestContext.Current.CancellationToken
+            )
+        );
+
+        Assert.Null(result.Error);
+        Assert.NotEmpty(result.Splits);
+        factory.DidNotReceive().InvalidateSession(Arg.Any<string>());
+        factory.Received(1).GetOrCreateSession(modelPath);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public async Task DetectSplitsAsync_WhenInferenceFails_InvalidatesTheCachedSession()
     {
         // A model that loads and runs, but whose outputs are not the detector's, so reading the

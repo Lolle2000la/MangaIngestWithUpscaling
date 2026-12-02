@@ -822,6 +822,15 @@ public class SplitDetectionService(
                 DisposeRunOptionsWhenRunCompletes(detection, runOptions);
             }
 
+            // A cancelled native Run keeps executing behind the abandoned await, and nothing stops
+            // the next page from starting another Run beside it. Invalidating retires this session and
+            // schedules a drain that takes the factory's write lock, so the next reader blocks until
+            // the abandoned run's inference scope ends — the same mechanism the timeout path relies on.
+            if (session is not null)
+            {
+                onnxSessionFactory.InvalidateSession(modelPath);
+            }
+
             throw;
         }
         catch (TimeoutException ex)
