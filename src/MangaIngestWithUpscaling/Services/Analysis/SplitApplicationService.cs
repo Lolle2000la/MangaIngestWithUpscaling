@@ -8,17 +8,13 @@ using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.Integrations;
-using MangaIngestWithUpscaling.Shared.Configuration;
 using MangaIngestWithUpscaling.Shared.Constants;
 using MangaIngestWithUpscaling.Shared.Data.Analysis;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.Analysis;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
-using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
-using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Localization;
-using Microsoft.Extensions.Options;
 
 namespace MangaIngestWithUpscaling.Services.Analysis;
 
@@ -27,9 +23,7 @@ public class SplitApplicationService(
     ApplicationDbContext dbContext,
     ISplitProcessingCoordinator splitProcessingCoordinator,
     ISplitApplier splitApplier,
-    IUpscaler upscaler,
     ITaskQueue taskQueue,
-    IOptions<UpscalerConfig> upscalerConfig,
     IFileSystem fileSystem,
     ILogger<SplitApplicationService> logger,
     IStringLocalizer<SplitApplicationService> localizer
@@ -93,23 +87,18 @@ public class SplitApplicationService(
             Guid.NewGuid().ToString()
         );
         var originalExtractDir = Path.Combine(tempRoot, "original");
-        var upscaledExtractDir = Path.Combine(tempRoot, "upscaled");
         var newOriginalDir = Path.Combine(tempRoot, "new_original");
-        var newUpscaledDir = Path.Combine(tempRoot, "new_upscaled");
 
-        // These directories hold the chapter's private page bytes (original and upscaled); create
-        // them owner-only rather than letting Directory.CreateDirectory honour the process umask.
+        // These directories hold the chapter's private page bytes; create them owner-only rather than
+        // letting Directory.CreateDirectory honour the process umask.
         DirectoryPermissions.CreateDirectoryRestricted(originalExtractDir, logger);
         DirectoryPermissions.CreateDirectoryRestricted(newOriginalDir, logger);
 
-        // Each replacement is built beside the file it replaces and moved onto it, so the swap is a
+        // The replacement is built beside the file it replaces and moved onto it, so the swap is a
         // rename. The chapter gate is held as long as the replacement is, because a copy-rename publish
-        // does not lock the chapter; it is always taken original-then-upscaled, so two applies cannot
-        // deadlock.
+        // does not lock the chapter.
         AtomicFileReplacement? originalReplacement = null;
-        AtomicFileReplacement? upscaledReplacement = null;
         IDisposable? originalGate = null;
-        IDisposable? upscaledGate = null;
 
         try
         {
@@ -168,205 +157,43 @@ public class SplitApplicationService(
             // Repack Original
             ZipFile.CreateFromDirectory(newOriginalDir, originalReplacement.TempPath);
 
-            // The original is swapped in only after the upscaled rebuild below succeeds: moving it
-            // first left the chapter with split pages but a stale upscaled CBZ when the rebuild threw,
-            // and a retry could no longer match the findings (the original page is already split), so
-            // it silently marked the stale upscaled chapter as applied. Both swaps happen together at
-            // the end.
+            cancellationToken.ThrowIfCancellationRequested();
+            originalReplacement.Commit(fileSystem);
 
-            // 2. Process Upscaled if exists. Resolve the effective profile: a chapter can be upscaled
-            // with an inherited library/manga profile and no explicit FK (e.g. LibraryIntegrityChecker
-            // sets IsUpscaled without one), so the explicit FK alone would skip the rebuild and leave
-            // a stale upscaled CBZ in RemoteOnly.
+            // 2. An already-upscaled chapter is repaired by a RepairUpscaleTask, never upscaled here.
+            // This apply runs on the standard task processor, concurrently with the ML loop
+            // (UpscaleTaskProcessor) that owns the engine; upscaling the split pages inline would be a
+            // second copy of the repair algorithm racing that loop for the same engine. The repair
+            // instead diffs the page names: it upscales exactly the pages the split renamed (from this
+            // now-committed original), drops the renamed-away page and reuses every other page.
+            //
+            // Resolve the effective profile: a chapter can be upscaled with an inherited library/manga
+            // profile and no explicit FK (e.g. LibraryIntegrityChecker sets IsUpscaled without one), and
+            // the repair needs a profile to upscale the new pages with.
             var effectiveProfile = chapter.UpscalerProfile
                 ?? chapter.Manga?.EffectiveUpscalerProfile;
-            bool originalSwapped = false;
             if (
-                chapter.IsUpscaled
+                effectiveProfile is not null
+                && chapter.IsUpscaled
                 && chapter.UpscaledFullPath != null
                 && File.Exists(chapter.UpscaledFullPath)
-                && effectiveProfile != null
             )
             {
-                if (upscalerConfig.Value.RemoteOnly)
-                {
-                    // A remote-only server has no local ML backend, so it cannot upscale the new
-                    // split pages inline. Enqueue a repair task: the worker upscales only the pages
-                    // that differ (the new split pages) and merges them into the existing upscaled
-                    // CBZ. A plain UpscaleTask would be skipped because the chapter is already
-                    // upscaled, leaving the stale upscaled CBZ in place.
-                    //
-                    // Swap the original first so the enqueued repair reads the split chapter rather
-                    // than the pre-split one.
-                    cancellationToken.ThrowIfCancellationRequested();
-                    originalReplacement.Commit(fileSystem);
-                    originalSwapped = true;
-
-                    // OnSplitsAppliedAsync (below) enqueues a repair of its own when the library
-                    // upscales on ingest; only enqueue one here when it will not, so the upscaled CBZ
-                    // is never left stale (the inline path always updates it).
-                    bool repairedOnApplied =
-                        chapter.Manga?.Library?.UpscaleOnIngest == true
-                        && chapter.Manga.ShouldUpscale != false
-                        && chapter.Manga.Library.UpscalerProfileId != null;
-                    if (!repairedOnApplied)
-                    {
-                        logger.LogInformation(
-                            "Remote-only mode: deferring the split-chapter repair for {ChapterId} to a worker.",
-                            chapterId
-                        );
-                        await taskQueue.EnqueueAsync(
-                            new RepairUpscaleTask(chapter, effectiveProfile)
-                        );
-                    }
-                }
-                else
+                // OnSplitsAppliedAsync (below) enqueues a repair of its own when the library upscales on
+                // ingest; only enqueue one here when it will not, so the upscaled CBZ is never left
+                // stale and no chapter is repaired twice.
+                bool repairedOnApplied =
+                    chapter.Manga?.Library?.UpscaleOnIngest == true
+                    && chapter.Manga.ShouldUpscale != false
+                    && chapter.Manga.Library.UpscalerProfileId != null;
+                if (!repairedOnApplied)
                 {
                     logger.LogInformation(
-                        "Applying splits to upscaled chapter {ChapterId}",
+                        "Enqueuing a repair of the split pages of upscaled chapter {ChapterId}.",
                         chapterId
                     );
-                    DirectoryPermissions.CreateDirectoryRestricted(upscaledExtractDir, logger);
-                    DirectoryPermissions.CreateDirectoryRestricted(newUpscaledDir, logger);
-
-                    cancellationToken.ThrowIfCancellationRequested();
-                    ZipFile.ExtractToDirectory(chapter.UpscaledFullPath, upscaledExtractDir);
-
-                    var upscaledImages = Directory
-                        .GetFiles(upscaledExtractDir)
-                        .Where(f =>
-                            ImageConstants.SupportedImageExtensions.Contains(Path.GetExtension(f))
-                        )
-                        .ToList();
-
-                    // Collect pages that need to be upscaled (split pages from original)
-                    var splitPagesToUpscale = new Dictionary<string, List<string>>(
-                        StringComparer.OrdinalIgnoreCase
-                    ); // old page name -> new split page paths
-
-                    foreach (var imagePath in upscaledImages)
-                    {
-                        var fileNameWithoutExt = Path.GetFileNameWithoutExtension(imagePath);
-
-                        if (splitPagesMap.TryGetValue(fileNameWithoutExt, out var splitPages))
-                        {
-                            // This page was split in the original. Instead of trying to split the upscaled
-                            // version with coordinate scaling (which doesn't work correctly with
-                            // MaxDimensionBeforeUpscaling), we'll upscale the new split pages from the original.
-                            splitPagesToUpscale[fileNameWithoutExt] = splitPages;
-                            // Don't copy this old upscaled page - it will be replaced by split upscaled pages
-                        }
-                        else
-                        {
-                            // Copy unsplit image
-                            var destPath = Path.Combine(
-                                newUpscaledDir,
-                                Path.GetFileName(imagePath)
-                            );
-                            File.Copy(imagePath, destPath);
-                        }
-                    }
-
-                    // Upscale the split pages if there are any
-                    if (splitPagesToUpscale.Count > 0)
-                    {
-                        logger.LogInformation(
-                            "Upscaling {Count} split pages for chapter {ChapterId}",
-                            splitPagesToUpscale.Values.Sum(v => v.Count),
-                            chapterId
-                        );
-
-                        // Create a temporary CBZ with just the split pages
-                        var splitPagesCbzDir = Path.Combine(tempRoot, "split_pages_to_upscale");
-                        DirectoryPermissions.CreateDirectoryRestricted(splitPagesCbzDir, logger);
-
-                        foreach (var splitPages in splitPagesToUpscale.Values)
-                        {
-                            foreach (var splitPagePath in splitPages)
-                            {
-                                var destPath = Path.Combine(
-                                    splitPagesCbzDir,
-                                    Path.GetFileName(splitPagePath)
-                                );
-                                File.Copy(splitPagePath, destPath);
-                            }
-                        }
-
-                        var splitPagesCbz = Path.Combine(tempRoot, "split_pages.cbz");
-                        var upscaledSplitPagesCbz = Path.Combine(
-                            tempRoot,
-                            "split_pages_upscaled.cbz"
-                        );
-
-                        ZipFile.CreateFromDirectory(splitPagesCbzDir, splitPagesCbz);
-
-                        // Upscale the split pages
-                        await upscaler.Upscale(
-                            splitPagesCbz,
-                            upscaledSplitPagesCbz,
-                            effectiveProfile,
-                            cancellationToken
-                        );
-
-                        // Extract upscaled split pages and add them to the new upscaled directory
-                        var upscaledSplitPagesDir = Path.Combine(tempRoot, "upscaled_split_pages");
-                        DirectoryPermissions.CreateDirectoryRestricted(
-                            upscaledSplitPagesDir,
-                            logger
-                        );
-                        ZipFile.ExtractToDirectory(upscaledSplitPagesCbz, upscaledSplitPagesDir);
-
-                        var upscaledSplitImages = Directory
-                            .GetFiles(upscaledSplitPagesDir)
-                            .Where(f =>
-                                ImageConstants.SupportedImageExtensions.Contains(
-                                    Path.GetExtension(f)
-                                )
-                            )
-                            .ToList();
-
-                        foreach (var upscaledSplitImage in upscaledSplitImages)
-                        {
-                            var destPath = Path.Combine(
-                                newUpscaledDir,
-                                Path.GetFileName(upscaledSplitImage)
-                            );
-                            File.Copy(upscaledSplitImage, destPath);
-                        }
-                    }
-
-                    // Update ComicInfo in newUpscaledDir
-                    await UpdateComicInfoAsync(upscaledExtractDir, newUpscaledDir);
-
-                    // Repack Upscaled
-                    upscaledGate = await ChapterArchiveWriteGate.AcquireAsync(
-                        chapter.UpscaledFullPath!,
-                        cancellationToken
-                    );
-                    upscaledReplacement = AtomicFileReplacement.Begin(
-                        chapter.UpscaledFullPath!,
-                        "splits",
-                        logger
-                    );
-                    ZipFile.CreateFromDirectory(newUpscaledDir, upscaledReplacement.TempPath);
-
-                    // The upscaled swap happens with the original swap below.
+                    await taskQueue.EnqueueAsync(new RepairUpscaleTask(chapter, effectiveProfile));
                 }
-            }
-
-            // Observe cancellation once, before the pair. The two swaps are not atomic across two files,
-            // so order them so a failure between them is retryable: commit the upscaled first, leaving the
-            // original unsplit, so a retry re-matches the findings and rebuilds the upscaled archive.
-            // Committing the original first left a split original with a stale unsplit upscaled that a
-            // retry could no longer match (the _part names differ) and would mark Applied.
-            cancellationToken.ThrowIfCancellationRequested();
-            if (upscaledReplacement is not null)
-            {
-                upscaledReplacement.Commit(fileSystem);
-            }
-            if (!originalSwapped)
-            {
-                originalReplacement.Commit(fileSystem);
             }
 
             await splitProcessingCoordinator.OnSplitsAppliedAsync(
@@ -378,9 +205,7 @@ public class SplitApplicationService(
         finally
         {
             originalReplacement?.Dispose();
-            upscaledReplacement?.Dispose();
             originalGate?.Dispose();
-            upscaledGate?.Dispose();
 
             if (Directory.Exists(tempRoot))
             {

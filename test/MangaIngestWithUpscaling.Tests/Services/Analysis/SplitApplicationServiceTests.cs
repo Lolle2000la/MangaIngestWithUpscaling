@@ -20,6 +20,7 @@ using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -51,24 +52,48 @@ public class SplitApplicationServiceTests : IAsyncDisposable
         _taskQueue = Substitute.For<ITaskQueue>();
         _logger = Substitute.For<ILogger<SplitApplicationService>>();
 
-        _service = CreateService(remoteOnly: false);
+        _service = CreateService();
 
         _tempDir = Path.Combine(Path.GetTempPath(), $"split_test_{Guid.NewGuid()}");
         Directory.CreateDirectory(_tempDir);
     }
 
-    private SplitApplicationService CreateService(bool remoteOnly) =>
+    private SplitApplicationService CreateService() =>
         new(
             _dbContext,
             _coordinator,
             _splitApplier,
-            _upscaler,
             _taskQueue,
-            Options.Create(new UpscalerConfig { RemoteOnly = remoteOnly }),
             new GenericFileSystem(),
             _logger,
             Substitute.For<IStringLocalizer<SplitApplicationService>>()
         );
+
+    /// <summary>
+    ///     Builds the service through the container with <see cref="UpscalerConfig.RemoteOnly" /> set
+    ///     to <paramref name="remoteOnly" />, the way the application composes it. The apply must behave
+    ///     identically in both modes, so a service that started branching on the setting again would
+    ///     fail the local-mode arm of the test that uses this.
+    /// </summary>
+    private SplitApplicationService CreateServiceConfiguredFor(bool remoteOnly)
+    {
+        var services = new ServiceCollection();
+        services.AddSingleton(_dbContext);
+        services.AddSingleton(_coordinator);
+        services.AddSingleton(_splitApplier);
+        services.AddSingleton<IUpscaler>(_upscaler);
+        services.AddSingleton(_taskQueue);
+        services.AddSingleton<IFileSystem>(new GenericFileSystem());
+        services.AddSingleton(_logger);
+        services.AddSingleton(Substitute.For<IStringLocalizer<SplitApplicationService>>());
+        services.AddSingleton(Options.Create(new UpscalerConfig { RemoteOnly = remoteOnly }));
+
+        // The provider only hands out objects this test already owns, so it is deliberately not
+        // disposed: disposing it would dispose the shared DbContext.
+        return ActivatorUtilities.CreateInstance<SplitApplicationService>(
+            services.BuildServiceProvider()
+        );
+    }
 
     public async ValueTask DisposeAsync()
     {
@@ -81,7 +106,7 @@ public class SplitApplicationServiceTests : IAsyncDisposable
     }
 
     [Fact]
-    public async Task ApplySplitsAsync_WhenChapterIsUpscaled_UpscalesSplitPagesOnly()
+    public async Task ApplySplitsAsync_WhenChapterIsUpscaled_EnqueuesARepairInsteadOfUpscaling()
     {
         // Arrange
         var library = new Library
@@ -136,6 +161,10 @@ public class SplitApplicationServiceTests : IAsyncDisposable
         // Create upscaled CBZ with same pages
         var upscaledCbzPath = chapter.UpscaledFullPath!;
         CreateTestCbz(upscaledCbzPath, "page1.png", "page2.png");
+        byte[] upscaledBefore = await File.ReadAllBytesAsync(
+            upscaledCbzPath,
+            TestContext.Current.CancellationToken
+        );
 
         // Create split finding for page1 only
         var finding = new StripSplitFinding
@@ -171,33 +200,41 @@ public class SplitApplicationServiceTests : IAsyncDisposable
                 return new List<string> { part1, part2 };
             });
 
-        // Configure upscaler to create dummy upscaled CBZ
-        _upscaler
+        // Act
+        await _service.ApplySplitsAsync(chapter.Id, 1, TestContext.Current.CancellationToken);
+
+        // Assert: the apply itself upscales nothing. Only the repair task may upscale a split chapter,
+        // and it upscales just the pages whose names changed.
+        await _upscaler
+            .DidNotReceiveWithAnyArgs()
             .Upscale(
                 Arg.Any<string>(),
                 Arg.Any<string>(),
                 Arg.Any<UpscalerProfile>(),
                 Arg.Any<CancellationToken>()
-            )
-            .Returns(callInfo =>
-            {
-                var outputPath = callInfo.ArgAt<string>(1);
-                // Create a CBZ with upscaled split pages
-                CreateTestCbz(outputPath, "page1_part1.png", "page1_part2.png");
-                return Task.CompletedTask;
-            });
-
-        // Act
-        await _service.ApplySplitsAsync(chapter.Id, 1, TestContext.Current.CancellationToken);
-
-        // Assert
-        // Verify upscaler was called to upscale the split pages
-        await _upscaler
+            );
+        await _taskQueue
             .Received(1)
-            .Upscale(Arg.Any<string>(), Arg.Any<string>(), profile, Arg.Any<CancellationToken>());
+            .EnqueueAsync(
+                Arg.Is<RepairUpscaleTask>(t =>
+                    t.ChapterId == chapter.Id && t.UpscalerProfileId == profile.Id
+                )
+            );
 
-        // Verify the upscaled CBZ still exists and has been updated
-        Assert.True(File.Exists(upscaledCbzPath), "Upscaled CBZ should still exist");
+        // The upscaled archive is left to the repair, byte for byte.
+        Assert.Equal(
+            upscaledBefore,
+            await File.ReadAllBytesAsync(upscaledCbzPath, TestContext.Current.CancellationToken)
+        );
+
+        // The original is committed first: the repair upscales the new pages out of this archive.
+        using (ZipArchive original = ZipFile.OpenRead(originalCbzPath))
+        {
+            Assert.Equal(
+                ["page1_part1.png", "page1_part2.png", "page2.png"],
+                original.Entries.Select(e => e.FullName).OrderBy(n => n, StringComparer.Ordinal)
+            );
+        }
 
         // Chapter should remain upscaled
         await _dbContext.Entry(chapter).ReloadAsync(TestContext.Current.CancellationToken);
@@ -211,12 +248,13 @@ public class SplitApplicationServiceTests : IAsyncDisposable
     }
 
     [Fact]
-    public async Task ApplySplitsAsync_WhenTheUpscaledRebuildFails_LeavesTheOriginalUntouched()
+    public async Task ApplySplitsAsync_WhenTheRepairEnqueueFails_LeavesARecoverableState()
     {
-        // Regression guard: the original was swapped in before the upscaled rebuild, so a rebuild
-        // failure left the chapter with split pages but a stale upscaled CBZ; a retry could no longer
-        // match the findings (the original page was already split) and marked the stale upscaled
-        // chapter as applied.
+        // The original is committed before the repair is enqueued, because the repair upscales the new
+        // pages from it. If the enqueue then throws, the state has to stay recoverable: the split
+        // original is in place, the upscaled archive is untouched (stale), and the apply is not recorded
+        // as applied. LibraryIntegrityChecker enqueues a repair on the resulting page-set mismatch, and
+        // a retry of the whole apply still finds the chapter upscaled and re-enqueues.
         var library = new Library
         {
             Name = "Test Library",
@@ -263,7 +301,12 @@ public class SplitApplicationServiceTests : IAsyncDisposable
         var originalCbzPath = Path.Combine(library.NotUpscaledLibraryPath, chapter.RelativePath);
         Directory.CreateDirectory(Path.GetDirectoryName(originalCbzPath)!);
         CreateTestCbz(originalCbzPath, "page1.png", "page2.png");
-        CreateTestCbz(chapter.UpscaledFullPath!, "page1.png", "page2.png");
+        var upscaledCbzPath = chapter.UpscaledFullPath!;
+        CreateTestCbz(upscaledCbzPath, "page1.png", "page2.png");
+        byte[] upscaledBefore = await File.ReadAllBytesAsync(
+            upscaledCbzPath,
+            TestContext.Current.CancellationToken
+        );
 
         _dbContext.StripSplitFindings.Add(
             new StripSplitFinding
@@ -297,25 +340,29 @@ public class SplitApplicationServiceTests : IAsyncDisposable
                 File.WriteAllText(part2, "dummy part2");
                 return new List<string> { part1, part2 };
             });
-        _upscaler
-            .Upscale(
-                Arg.Any<string>(),
-                Arg.Any<string>(),
-                Arg.Any<UpscalerProfile>(),
-                Arg.Any<CancellationToken>()
-            )
-            .Returns(Task.FromException(new InvalidOperationException("boom")));
+        _taskQueue
+            .EnqueueAsync(Arg.Any<RepairUpscaleTask>())
+            .Returns(Task.FromException(new InvalidOperationException("queue unavailable")));
 
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
             _service.ApplySplitsAsync(chapter.Id, 1, TestContext.Current.CancellationToken)
         );
 
-        // The original must still hold the pre-split pages, so a retry can match the finding again.
+        // The original did get the split result, so the repair that follows can see the new pages.
         using (ZipArchive original = ZipFile.OpenRead(originalCbzPath))
         {
-            Assert.Contains(original.Entries, e => e.FullName == "page1.png");
-            Assert.DoesNotContain(original.Entries, e => e.FullName == "page1_part1.png");
+            Assert.Equal(
+                ["page1_part1.png", "page1_part2.png", "page2.png"],
+                original.Entries.Select(e => e.FullName).OrderBy(n => n, StringComparer.Ordinal)
+            );
         }
+
+        // The upscaled archive was not touched: it still holds the pre-split page set, which is the
+        // mismatch a repair (or the integrity checker) resolves.
+        Assert.Equal(
+            upscaledBefore,
+            await File.ReadAllBytesAsync(upscaledCbzPath, TestContext.Current.CancellationToken)
+        );
 
         // And the apply must not be recorded as applied.
         await _coordinator
@@ -323,10 +370,16 @@ public class SplitApplicationServiceTests : IAsyncDisposable
             .OnSplitsAppliedAsync(default, default, TestContext.Current.CancellationToken);
     }
 
-    [Fact]
-    public async Task ApplySplitsAsync_RemoteOnly_EnqueuesARepairInsteadOfUpscalingInline()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ApplySplitsAsync_WhenChapterIsUpscaled_EnqueuesARepairInEitherMode(
+        bool remoteOnly
+    )
     {
-        // Arrange: an upscaled chapter with a split finding (a remote-only server has no ML backend).
+        // Arrange: an upscaled chapter with a split finding. The apply no longer branches on
+        // RemoteOnly: whether the local ML backend is configured or not, the upscaled chapter gets a
+        // repair task and nothing is upscaled inline.
         var library = new Library
         {
             Name = "Test Library",
@@ -377,6 +430,10 @@ public class SplitApplicationServiceTests : IAsyncDisposable
 
         var upscaledCbzPath = chapter.UpscaledFullPath!;
         CreateTestCbz(upscaledCbzPath, "page1.png", "page2.png");
+        byte[] upscaledBefore = await File.ReadAllBytesAsync(
+            upscaledCbzPath,
+            TestContext.Current.CancellationToken
+        );
 
         _dbContext.StripSplitFindings.Add(
             new StripSplitFinding
@@ -409,13 +466,13 @@ public class SplitApplicationServiceTests : IAsyncDisposable
                 return new List<string> { part1 };
             });
 
-        var service = CreateService(remoteOnly: true);
+        var service = CreateServiceConfiguredFor(remoteOnly);
 
         // Act
         await service.ApplySplitsAsync(chapter.Id, 1, TestContext.Current.CancellationToken);
 
-        // Assert: no local ML backend call; the worker is asked to repair the split chapter (a plain
-        // UpscaleTask would be skipped because the chapter is already upscaled).
+        // Assert: no local ML backend call; the repair task is asked for instead (a plain UpscaleTask
+        // would be skipped because the chapter is already upscaled).
         await _upscaler
             .DidNotReceiveWithAnyArgs()
             .Upscale(
@@ -425,13 +482,17 @@ public class SplitApplicationServiceTests : IAsyncDisposable
                 Arg.Any<CancellationToken>()
             );
         await _taskQueue.Received(1).EnqueueAsync(Arg.Any<RepairUpscaleTask>());
+        Assert.Equal(
+            upscaledBefore,
+            await File.ReadAllBytesAsync(upscaledCbzPath, TestContext.Current.CancellationToken)
+        );
         await _coordinator
             .Received(1)
             .OnSplitsAppliedAsync(chapter.Id, 1, Arg.Any<CancellationToken>());
     }
 
     [Fact]
-    public async Task ApplySplitsAsync_RemoteOnly_WithInheritedProfile_StillEnqueuesARepair()
+    public async Task ApplySplitsAsync_WithInheritedProfile_StillEnqueuesARepair()
     {
         // Arrange: the chapter is upscaled but has no explicit profile FK; the profile is inherited
         // from the library. The repair enqueue must still happen, which requires the query to load
@@ -521,7 +582,7 @@ public class SplitApplicationServiceTests : IAsyncDisposable
         // inherited profile from the database rather than reusing an already-populated navigation.
         _dbContext.ChangeTracker.Clear();
 
-        var service = CreateService(remoteOnly: true);
+        var service = CreateService();
 
         // Act
         await service.ApplySplitsAsync(chapter.Id, 1, TestContext.Current.CancellationToken);
