@@ -1107,6 +1107,44 @@ public class SplitDetectionServiceTests : IDisposable
         );
     }
 
+    [Theory]
+    [Trait("Category", "Unit")]
+    [InlineData(GpuBackend.CPU, "cpu:0")]
+    [InlineData(GpuBackend.Auto, "cpu:0")]
+    [InlineData(GpuBackend.OpenVINO, "cpu:0")]
+    [InlineData(GpuBackend.DirectML, "cpu:0")]
+    [InlineData(GpuBackend.MIGraphX, "cpu:0")]
+    [InlineData(GpuBackend.WebGPU, "cpu:0")]
+    [InlineData(GpuBackend.CUDA, "cpu:0;gpu:0")]
+    public void ShrinkListFor_NamesTheGpuArenaOnlyForABackendThatRegistersOne(
+        GpuBackend backend,
+        string expected
+    )
+    {
+        // ONNX Runtime resolves the shrink list against the arena based allocators the session
+        // registered and fails the whole Run on an entry it cannot match (1.32.0; 1.31.1 ran a session
+        // with the mixed list). Handing "gpu:0" to a session without a GPU arena is what broke every
+        // split-detection test on a machine with no GPU arena — and a live WebGPU session rejects it
+        // too, because that provider allocates through Dawn. The other direction matters as much:
+        // deleting "gpu:0" outright also turns those tests green and silently stops releasing the CUDA
+        // detector's high-water mark, which nothing on a GPU-less runner can notice.
+        Assert.Equal(expected, SplitDetectionService.ShrinkListFor(backend, deviceId: 0));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void ShrinkListFor_NamesTheCudaDeviceTheSessionWasConfiguredWith()
+    {
+        // The arena belongs to the device the CUDA provider was given, so a second GPU's session has
+        // its arena on gpu:1. Naming gpu:0 there is the same unmatched-device failure this list exists
+        // to avoid, and it is the only branch that may name a device other than 0.
+        Assert.Equal(
+            "cpu:0;gpu:1",
+            SplitDetectionService.ShrinkListFor(GpuBackend.CUDA, deviceId: 1)
+        );
+        Assert.Equal("cpu:0", SplitDetectionService.ShrinkListFor(GpuBackend.WebGPU, deviceId: 1));
+    }
+
     [Fact]
     [Trait("Category", "Unit")]
     public async Task DetectSplitsAsync_ModelWithAFixedWidthOtherThan768_ReportsAContractError()
