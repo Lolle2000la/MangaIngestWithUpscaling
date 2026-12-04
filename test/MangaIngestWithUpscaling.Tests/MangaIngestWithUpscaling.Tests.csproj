@@ -30,7 +30,7 @@
          these transitively at 10.0.13; pin them to the line the rest of this graph uses. -->
     <PackageReference Include="Microsoft.Extensions.Http" Version="10.0.15" />
     <PackageReference Include="Microsoft.Extensions.ObjectPool" Version="10.0.15" />
-    <PackageReference Include="Npgsql" Version="10.0.3" />
+    <PackageReference Include="Npgsql" Version="10.0.4" />
     <PackageReference Include="Testcontainers.PostgreSql" Version="4.17.0" />
   </ItemGroup>
   <ItemGroup>
