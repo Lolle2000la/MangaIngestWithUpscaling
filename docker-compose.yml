@@ -77,7 +77,7 @@ services:
   #   docker compose --profile postgres up
   # and uncomment the Ingest_DatabaseProvider / PostgresConnection variables on the app service.
   postgres:
-    image: postgres:17
+    image: postgres:19
     environment:
       - POSTGRES_USER=postgres
       - POSTGRES_PASSWORD=postgres
