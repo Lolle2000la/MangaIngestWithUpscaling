@@ -31,6 +31,11 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
     private readonly TestDatabase _database;
     private readonly ServiceProvider _provider;
     private readonly string _root;
+    private readonly IUpscaler _upscaler;
+    private readonly ITaskQueue _taskQueue;
+    private readonly IMetadataHandlingService _metadataHandling;
+    private Func<Task>? _metadataReadHook;
+    private string? _metadataHookPath;
 
     public UpscaleTaskRenameTests()
     {
@@ -41,15 +46,35 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
         services.AddLogging();
         services.AddDbContext<ApplicationDbContext>(options => _database.Configure(options));
         services.AddSingleton<IFileSystem>(new GenericFileSystem());
-        services.AddSingleton<IMetadataHandlingService>(sp => new MetadataHandlingService(
-            sp.GetRequiredService<ILogger<MetadataHandlingService>>(),
+        var realMetadata = new MetadataHandlingService(
+            Substitute.For<ILogger<MetadataHandlingService>>(),
             new GenericFileSystem()
-        ));
+        );
+        _metadataHandling = Substitute.For<IMetadataHandlingService>();
+        _metadataHandling
+            .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
+            .Returns(ci => ReadMetadataAsync(ci.Arg<string>(), realMetadata));
+        _metadataHandling
+            .WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>())
+            .Returns(ci =>
+                realMetadata.WriteComicInfoAsync(
+                    ci.ArgAt<string>(0),
+                    ci.ArgAt<ExtractedMetadata>(1)
+                )
+            );
+        _metadataHandling
+            .PagesEqualAsync(Arg.Any<string?>(), Arg.Any<string?>())
+            .Returns(ci =>
+                realMetadata.PagesEqualAsync(ci.ArgAt<string?>(0), ci.ArgAt<string?>(1))
+            );
+        services.AddSingleton(_metadataHandling);
         services.AddSingleton<IPreprocessedInputCache>(new PreprocessedInputCache());
-        services.AddSingleton(Substitute.For<IUpscaler>());
+        _upscaler = Substitute.For<IUpscaler>();
+        _taskQueue = Substitute.For<ITaskQueue>();
+        services.AddSingleton(_upscaler);
         services.AddSingleton(Substitute.For<IChapterChangedNotifier>());
         services.AddSingleton(Substitute.For<IDialogService>());
-        services.AddSingleton(Substitute.For<ITaskQueue>());
+        services.AddSingleton(_taskQueue);
         services.AddSingleton(Substitute.For<IStringLocalizer<UpscaleTask>>());
         services.AddSingleton(Substitute.For<IStringLocalizer<MangaMetadataChanger>>());
         services.AddSingleton<IMangaMetadataChanger>(sp => new MangaMetadataChanger(
@@ -63,6 +88,26 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
             sp.GetRequiredService<IStringLocalizer<MangaMetadataChanger>>()
         ));
         _provider = services.BuildServiceProvider();
+    }
+
+    private async Task<ExtractedMetadata> ReadMetadataAsync(
+        string path,
+        MetadataHandlingService realMetadata
+    )
+    {
+        Func<Task>? hook = _metadataReadHook;
+        if (
+            hook is not null
+            && _metadataHookPath is not null
+            && string.Equals(path, _metadataHookPath, StringComparison.Ordinal)
+        )
+        {
+            _metadataReadHook = null;
+            _metadataHookPath = null;
+            await hook();
+        }
+
+        return await realMetadata.GetSeriesAndTitleFromComicInfoAsync(path);
     }
 
     public async ValueTask DisposeAsync()
@@ -204,7 +249,155 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
-    public async Task ProcessAsync_WhenRenameAdoptsValidTargetAndUpscalerWritesStaleOutput_PreservesAdoptedTarget()
+    public async Task ProcessAsync_WhenRenameAdoptsDifferingTargetAndUpscalerWritesOutput_PreservesBothAndDoesNotMarkUpscaled()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        string notUpscaledRoot = Path.Combine(_root, "not_upscaled");
+        string upscaledRoot = Path.Combine(_root, "upscaled");
+        Directory.CreateDirectory(notUpscaledRoot);
+        Directory.CreateDirectory(upscaledRoot);
+
+        string relativePath = Path.Combine("Old Title", "Chapter 1.cbz");
+        string oldSourcePath = Path.Combine(notUpscaledRoot, relativePath);
+        string oldUpscaledPath = Path.Combine(upscaledRoot, relativePath);
+        string newRelativePath = ChapterArchivePath.Relative("New Title", "Chapter 1.cbz");
+        string newSourcePath = Path.Combine(notUpscaledRoot, newRelativePath);
+        string newUpscaledPath = Path.Combine(upscaledRoot, newRelativePath);
+
+        Directory.CreateDirectory(Path.GetDirectoryName(oldSourcePath)!);
+        CreateCbz(
+            oldSourcePath,
+            ("001.jpg", new byte[] { 1, 2, 3 }),
+            ("002.jpg", new byte[] { 4, 5, 6 }),
+            ("ComicInfo.xml", ComicInfo("Old Title"))
+        );
+
+        int chapterId;
+        int profileId;
+        int mangaId;
+        int libraryId;
+        await using (ApplicationDbContext seed = await _database.CreateContextAsync(ct))
+        {
+            var profile = new UpscalerProfile
+            {
+                Name = "Test Profile",
+                ScalingFactor = ScaleFactor.TwoX,
+                CompressionFormat = CompressionFormat.Png,
+                Quality = 90,
+            };
+            var library = new Library
+            {
+                Name = "Test Library",
+                NotUpscaledLibraryPath = notUpscaledRoot,
+                UpscaledLibraryPath = upscaledRoot,
+            };
+            var manga = new Manga
+            {
+                PrimaryTitle = "Old Title",
+                Library = library,
+                UpscalerProfilePreference = profile,
+            };
+            var chapter = new Chapter
+            {
+                Manga = manga,
+                FileName = "Chapter 1.cbz",
+                RelativePath = relativePath,
+                UpscalerProfile = profile,
+                IsUpscaled = false,
+            };
+            manga.Chapters.Add(chapter);
+            seed.AddRange(library, profile, manga, chapter);
+            await seed.SaveChangesAsync(ct);
+            chapterId = chapter.Id;
+            profileId = profile.Id;
+            mangaId = manga.Id;
+            libraryId = library.Id;
+        }
+
+        byte[] adoptedPage1 = [9, 9, 9];
+        byte[] adoptedPage2 = [8, 8, 8];
+        var upscaler = _provider.GetRequiredService<IUpscaler>();
+        upscaler
+            .Upscale(
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<UpscalerProfile>(),
+                Arg.Any<IProgress<UpscaleProgress>>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(async callInfo =>
+            {
+                string outputPath = callInfo.ArgAt<string>(1);
+
+                // The concurrent rename already adopted a valid upscaled archive at the new
+                // canonical path.
+                await RenameMangaAsync(mangaId, ct);
+                CreateCbz(
+                    newUpscaledPath,
+                    ("001.webp", adoptedPage1),
+                    ("002.webp", adoptedPage2),
+                    ("ComicInfo.xml", ComicInfo("Old Title"))
+                );
+
+                // The upscaler still writes its (differing) result to the old path.
+                Assert.Equal(oldUpscaledPath, outputPath);
+                CreateCbz(
+                    outputPath,
+                    ("001.webp", new byte[] { 1, 1, 1 }),
+                    ("002.webp", new byte[] { 2, 2, 2 }),
+                    ("ComicInfo.xml", ComicInfo("Old Title"))
+                );
+            });
+
+        var task = new UpscaleTask { ChapterId = chapterId, UpscalerProfileId = profileId };
+
+        // Act
+        await task.ProcessAsync(_provider, ct);
+
+        // Assert: differing-byte archives are never overwritten or deleted. Both files survive
+        // byte-for-byte, the row is not falsely marked upscaled, and integrity recovery is queued.
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Chapter verifiedChapter = await verify
+            .Chapters.Include(c => c.Manga)
+            .FirstAsync(c => c.Id == chapterId, ct);
+        Assert.Equal("New Title", verifiedChapter.Manga.PrimaryTitle);
+        Assert.Equal(newRelativePath, verifiedChapter.RelativePath);
+        Assert.False(verifiedChapter.IsUpscaled);
+
+        Assert.True(File.Exists(newSourcePath));
+        Assert.False(File.Exists(oldSourcePath));
+        Assert.True(File.Exists(newUpscaledPath));
+        Assert.True(File.Exists(oldUpscaledPath));
+
+        using (ZipArchive archive = ZipFile.OpenRead(newUpscaledPath))
+        {
+            Assert.Equal(adoptedPage1, ReadEntry(archive, "001.webp"));
+            Assert.Equal(adoptedPage2, ReadEntry(archive, "002.webp"));
+        }
+
+        using (ZipArchive archive = ZipFile.OpenRead(oldUpscaledPath))
+        {
+            Assert.Equal(new byte[] { 1, 1, 1 }, ReadEntry(archive, "001.webp"));
+            Assert.Equal(new byte[] { 2, 2, 2 }, ReadEntry(archive, "002.webp"));
+        }
+
+        // The conflicted canonical target is left untouched (stale series, not rewritten).
+        ExtractedMetadata targetMetadata =
+            await _metadataHandling.GetSeriesAndTitleFromComicInfoAsync(newUpscaledPath);
+        Assert.Equal("Old Title", targetMetadata.Series);
+        ExtractedMetadata sourceMetadata =
+            await _metadataHandling.GetSeriesAndTitleFromComicInfoAsync(oldUpscaledPath);
+        Assert.Equal("Old Title", sourceMetadata.Series);
+
+        await _taskQueue
+            .Received(1)
+            .EnqueueAsync(Arg.Is<LibraryIntegrityCheckTask>(t => t.LibraryId == libraryId));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ProcessAsync_WhenRenameCommitsAfterPostUpscaleReload_MovesOutputToNewTitleAndUpdatesMetadata()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
 
@@ -268,10 +461,7 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
             mangaId = manga.Id;
         }
 
-        byte[] adoptedPage1 = [9, 9, 9];
-        byte[] adoptedPage2 = [8, 8, 8];
-        var upscaler = _provider.GetRequiredService<IUpscaler>();
-        upscaler
+        _upscaler
             .Upscale(
                 Arg.Any<string>(),
                 Arg.Any<string>(),
@@ -279,36 +469,31 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
                 Arg.Any<IProgress<UpscaleProgress>>(),
                 Arg.Any<CancellationToken>()
             )
-            .Returns(async callInfo =>
+            .Returns(callInfo =>
             {
                 string outputPath = callInfo.ArgAt<string>(1);
-
-                // The concurrent rename already adopted a valid upscaled archive at the new
-                // canonical path.
-                await RenameMangaAsync(mangaId, ct);
-                CreateCbz(
-                    newUpscaledPath,
-                    ("001.webp", adoptedPage1),
-                    ("002.webp", adoptedPage2),
-                    ("ComicInfo.xml", ComicInfo("Old Title"))
-                );
-
-                // The upscaler still writes its (valid but redundant) result to the old path.
                 Assert.Equal(oldUpscaledPath, outputPath);
                 CreateCbz(
                     outputPath,
-                    ("001.webp", new byte[] { 1, 1, 1 }),
-                    ("002.webp", new byte[] { 2, 2, 2 }),
+                    ("001.webp", new byte[] { 3, 2, 1 }),
+                    ("002.webp", new byte[] { 6, 5, 4 }),
                     ("ComicInfo.xml", ComicInfo("Old Title"))
                 );
+                return Task.CompletedTask;
             });
+
+        // Trigger the rename only on the first metadata read after the upscale/reload: the
+        // reconciliation's first iteration has already reloaded the old title and now writes the
+        // metadata; the rename commits while that is in flight, leaving the output at the old path.
+        _metadataHookPath = oldUpscaledPath;
+        _metadataReadHook = () => SimulateRenameDbAndOriginalAsync(mangaId, "New Title", ct);
 
         var task = new UpscaleTask { ChapterId = chapterId, UpscalerProfileId = profileId };
 
         // Act
         await task.ProcessAsync(_provider, ct);
 
-        // Assert: canonical adopted bytes win over the stale output, which is removed as a verified duplicate.
+        // Assert
         await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
         Chapter verifiedChapter = await verify
             .Chapters.Include(c => c.Manga)
@@ -319,18 +504,22 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
 
         Assert.True(File.Exists(newSourcePath));
         Assert.False(File.Exists(oldSourcePath));
+
         Assert.True(File.Exists(newUpscaledPath));
         Assert.False(File.Exists(oldUpscaledPath));
         Assert.False(Directory.Exists(Path.GetDirectoryName(oldUpscaledPath)!));
 
-        using ZipArchive archive = ZipFile.OpenRead(newUpscaledPath);
-        Assert.Equal(adoptedPage1, ReadEntry(archive, "001.webp"));
-        Assert.Equal(adoptedPage2, ReadEntry(archive, "002.webp"));
-
-        ExtractedMetadata metadata = await _provider
-            .GetRequiredService<IMetadataHandlingService>()
-            .GetSeriesAndTitleFromComicInfoAsync(newUpscaledPath);
+        ExtractedMetadata metadata = await _metadataHandling.GetSeriesAndTitleFromComicInfoAsync(
+            newUpscaledPath
+        );
         Assert.Equal("New Title", metadata.Series);
+        Assert.Equal("Chapter 1", metadata.ChapterTitle);
+
+        using ZipArchive archive = ZipFile.OpenRead(newUpscaledPath);
+        Assert.Equal(new byte[] { 3, 2, 1 }, ReadEntry(archive, "001.webp"));
+        Assert.Equal(new byte[] { 6, 5, 4 }, ReadEntry(archive, "002.webp"));
+
+        await _taskQueue.DidNotReceive().EnqueueAsync(Arg.Any<LibraryIntegrityCheckTask>());
     }
 
     [Fact]
@@ -464,6 +653,37 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
         using ZipArchive archive = ZipFile.OpenRead(canonicalUpscaled);
         Assert.Equal(new byte[] { 3, 2, 1 }, ReadEntry(archive, "001.webp"));
         Assert.Equal(new byte[] { 6, 5, 4 }, ReadEntry(archive, "002.webp"));
+    }
+
+    private async Task SimulateRenameDbAndOriginalAsync(
+        int mangaId,
+        string newTitle,
+        CancellationToken cancellationToken
+    )
+    {
+        await using ApplicationDbContext renameDb = await _database.CreateContextAsync(
+            cancellationToken
+        );
+        Manga mangaToRename = await renameDb
+            .MangaSeries.Include(m => m.Library)
+            .Include(m => m.Chapters)
+            .FirstAsync(m => m.Id == mangaId, cancellationToken);
+        Chapter chapter = mangaToRename.Chapters.First();
+        Library library = mangaToRename.Library!;
+        string newRelative = ChapterArchivePath.Relative(newTitle, chapter.FileName);
+        string oldSource = Path.Combine(library.NotUpscaledLibraryPath, chapter.RelativePath);
+        string newSource = Path.Combine(library.NotUpscaledLibraryPath, newRelative);
+        if (File.Exists(oldSource))
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(newSource)!);
+            File.Move(oldSource, newSource);
+        }
+
+        // Deliberately update only the row and the original archive: the upscaled output is still
+        // at the old title path when reconciliation resumes.
+        chapter.RelativePath = newRelative;
+        mangaToRename.PrimaryTitle = newTitle;
+        await renameDb.SaveChangesAsync(cancellationToken);
     }
 
     private async Task RenameMangaAsync(int mangaId, CancellationToken cancellationToken)

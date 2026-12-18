@@ -20,16 +20,19 @@
     <PackageReference Include="xunit.v3" Version="4.0.3" />
     <PackageReference Include="xunit.runner.visualstudio" Version="4.0.1" />
     <PackageReference Include="NSubstitute" Version="6.2.0" />
-    <PackageReference Include="Microsoft.AspNetCore.Mvc.Testing" Version="10.0.15" />
-    <PackageReference Include="Microsoft.EntityFrameworkCore.InMemory" Version="10.0.15" />
-    <PackageReference Include="Microsoft.EntityFrameworkCore.Sqlite" Version="10.0.15" />
+    <PackageReference Include="Microsoft.AspNetCore.Mvc.Testing" Version="10.0.16" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore.InMemory" Version="10.0.16" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Sqlite" Version="10.0.16" />
     <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" Version="3.0.5" />
     <PackageReference Include="Microsoft.Data.Sqlite" Version="11.0.0" />
-    <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="10.0.15" />
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="10.0.16" />
     <!-- Microsoft.Extensions.Http.Resilience 10.11.0 was built against the 10.0.13 line and pulls
          these transitively at 10.0.13; pin them to the line the rest of this graph uses. -->
-    <PackageReference Include="Microsoft.Extensions.Http" Version="10.0.15" />
-    <PackageReference Include="Microsoft.Extensions.ObjectPool" Version="10.0.15" />
+    <PackageReference Include="Microsoft.Extensions.Http" Version="10.0.16" />
+    <PackageReference Include="Microsoft.Extensions.ObjectPool" Version="10.0.16" />
+    <!-- Pulled transitively at 10.0.1 through MudBlazor -> Components.Forms, which carries
+         GHSA-rqwp-67g9-2w53; pin it to the 10.0.16 line so the NuGet audit stays clean. -->
+    <PackageReference Include="Microsoft.Extensions.Validation" Version="10.0.16" />
     <PackageReference Include="Npgsql" Version="11.0.0" />
     <PackageReference Include="Testcontainers.PostgreSql" Version="4.17.0" />
   </ItemGroup>

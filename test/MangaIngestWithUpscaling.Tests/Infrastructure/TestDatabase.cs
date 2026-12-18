@@ -24,7 +24,9 @@ public enum TestDatabaseBackend
 public static class TestDatabaseFactory
 {
     private const int ContainerStartAttempts = 3;
+    private const int MinimumPostgresWorkerThreads = 128;
 
+    private static readonly object ThreadPoolHeadroomSync = new();
     private static readonly Lazy<TestDatabaseBackend> CurrentBackend = new(() =>
         ResolveBackend(Environment.GetEnvironmentVariable("TEST_DB_PROVIDER"))
     );
@@ -34,6 +36,7 @@ public static class TestDatabaseFactory
     // transient Docker/Testcontainers failure would fail every later test in the run.
     private static readonly object PostgresSync = new();
     private static Task<PostgreSqlContainer>? _postgresContainer;
+    private static int _postgresThreadPoolHeadroomInitialized;
 
     public static TestDatabaseBackend Backend => CurrentBackend.Value;
 
@@ -48,13 +51,55 @@ public static class TestDatabaseFactory
             TestDatabaseBackend.Sqlite => TestDatabase.CreateSqlite(),
             // Run the async startup on the thread pool: callers block on this call, and starting the
             // container from a thread with a synchronization context could deadlock.
-            TestDatabaseBackend.Postgres => Task.Run(async () =>
-                    await TestDatabase.CreatePostgresAsync(await GetPostgresContainerAsync())
-                )
-                .GetAwaiter()
-                .GetResult(),
+            TestDatabaseBackend.Postgres => CreatePostgres(),
             _ => throw new ArgumentOutOfRangeException(nameof(backend), backend, null),
         };
+
+    private static TestDatabase CreatePostgres()
+    {
+        EnsurePostgresThreadPoolHeadroom();
+        return Task.Run(async () =>
+                await TestDatabase.CreatePostgresAsync(await GetPostgresContainerAsync())
+            )
+            .GetAwaiter()
+            .GetResult();
+    }
+
+    /// <summary>
+    /// Raises the thread-pool minimum worker count once before PostgreSQL setup starts. Test classes
+    /// call <see cref="Create()" /> synchronously from constructors and other test setup, blocking a
+    /// worker thread while the Testcontainers/Npgsql continuations behind the Task.Run need workers to
+    /// complete. With many classes starting together the pool hill-climbs slowly and stalls unrelated
+    /// timer-based tests, so give PostgreSQL setup headroom up front. Existing minimums are never
+    /// lowered, and the completion-port minimum is preserved for the rest of the process.
+    /// </summary>
+    private static void EnsurePostgresThreadPoolHeadroom()
+    {
+        if (Volatile.Read(ref _postgresThreadPoolHeadroomInitialized) != 0)
+        {
+            return;
+        }
+
+        lock (ThreadPoolHeadroomSync)
+        {
+            if (Volatile.Read(ref _postgresThreadPoolHeadroomInitialized) != 0)
+            {
+                return;
+            }
+
+            ThreadPool.GetMinThreads(out int currentWorker, out int currentIo);
+            int targetWorker = Math.Max(
+                currentWorker,
+                Math.Max(MinimumPostgresWorkerThreads, Environment.ProcessorCount * 4)
+            );
+            if (targetWorker > currentWorker)
+            {
+                ThreadPool.SetMinThreads(targetWorker, currentIo);
+            }
+
+            Volatile.Write(ref _postgresThreadPoolHeadroomInitialized, 1);
+        }
+    }
 
     /// <summary>
     /// Maps a <c>TEST_DB_PROVIDER</c> value to a backend. Empty/whitespace selects SQLite (the

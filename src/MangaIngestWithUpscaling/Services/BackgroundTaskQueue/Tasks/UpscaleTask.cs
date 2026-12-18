@@ -7,9 +7,11 @@ using MangaIngestWithUpscaling.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Data.Analysis;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Services.Analysis;
+using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Localization;
 
 namespace MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
@@ -61,8 +63,8 @@ public class UpscaleTask : BaseTask, IChapterTask
         var logger = services.GetRequiredService<ILogger<UpscaleTask>>();
         var localizer = services.GetRequiredService<IStringLocalizer<UpscaleTask>>();
         var dbContext = services.GetRequiredService<ApplicationDbContext>();
-        var metadataChanger = services.GetRequiredService<IMangaMetadataChanger>();
         var metadataHandling = services.GetRequiredService<IMetadataHandlingService>();
+        var fileSystem = services.GetService<IFileSystem>() ?? new GenericFileSystem();
         var chapterChangedNotifier = services.GetRequiredService<IChapterChangedNotifier>();
 
         Chapter? chapter = await dbContext
@@ -237,31 +239,102 @@ public class UpscaleTask : BaseTask, IChapterTask
             throw;
         }
 
-        // save the manga title to see if it has changed in the meantime
-        string oldMangaTitle = chapter.Manga.PrimaryTitle;
-        string oldChapterFileName = chapter.FileName;
-        string oldRelativePath = chapter.RelativePath;
+        // A rename may commit before/during/after the upscale. Reconcile the committed output
+        // against the chapter's current row path and series, reloading to converge across a rename
+        // that lands while reconciliation is running.
+        UpscaledChapterFileHelper.CommittedOutputReconciliationResult reconciliation =
+            await UpscaledChapterFileHelper.ReconcileCommittedUpscaledOutputAsync(
+                fileSystem,
+                metadataHandling,
+                logger,
+                chapter,
+                upscaleTargetPath,
+                token => ReloadChapterContextAsync(dbContext, chapter, token),
+                cancellationToken
+            );
 
-        // reload the chapter and manga from db to see if the title has changed in the meantime
-        await dbContext.Entry(chapter).ReloadAsync();
-        await dbContext.Entry(chapter.Manga).ReloadAsync();
+        if (reconciliation.Reconciled)
+        {
+            chapter.IsUpscaled = true;
+            chapter.UpscalerProfileId = upscalerProfile.Id;
+            await dbContext.SaveChangesAsync();
+            return;
+        }
 
-        chapter.IsUpscaled = true;
-        chapter.UpscalerProfileId = upscalerProfile.Id;
-        await dbContext.SaveChangesAsync();
+        // Never mark the chapter upscaled on an unverified/conflicting result. Reload the fresh row
+        // (preserving whatever flags the database actually holds) and hand the preserved files to
+        // integrity recovery.
+        await ReloadChapterContextAsync(dbContext, chapter, cancellationToken);
+        logger.LogWarning(
+            "Upscaled chapter {ChapterId} was not marked upscaled after reconciliation failed: {Reason} All files were preserved for integrity recovery.",
+            chapter.Id,
+            reconciliation.FailureReason
+        );
+        await TryEnqueueIntegrityRecoveryAsync(services, chapter, logger);
+    }
 
-        // make sure that the new chapter is applied
+    private static async Task ReloadChapterContextAsync(
+        ApplicationDbContext dbContext,
+        Chapter chapter,
+        CancellationToken cancellationToken
+    )
+    {
+        await dbContext.Entry(chapter).ReloadAsync(cancellationToken);
+        if (chapter.Manga is null)
+        {
+            return;
+        }
+
+        if (dbContext.Entry(chapter.Manga).State != EntityState.Detached)
+        {
+            await dbContext.Entry(chapter.Manga).ReloadAsync(cancellationToken);
+        }
+
         if (
-            oldMangaTitle != chapter.Manga.PrimaryTitle
-            || oldChapterFileName != chapter.FileName
-            || oldRelativePath != chapter.RelativePath
-            || !UpscaledChapterFileHelper.PathsEqual(upscaleTargetPath, chapter.UpscaledFullPath)
+            chapter.Manga.Library is not null
+            && dbContext.Entry(chapter.Manga.Library).State != EntityState.Detached
         )
         {
-            await metadataChanger.ApplyMangaTitleToUpscaledAsync(
-                chapter,
-                chapter.Manga.PrimaryTitle,
-                upscaleTargetPath
+            await dbContext.Entry(chapter.Manga.Library).ReloadAsync(cancellationToken);
+        }
+    }
+
+    private static async Task TryEnqueueIntegrityRecoveryAsync(
+        IServiceProvider services,
+        Chapter chapter,
+        ILogger logger
+    )
+    {
+        Library? library = chapter.Manga?.Library;
+        if (library is null)
+        {
+            logger.LogWarning(
+                "Cannot enqueue library integrity recovery for chapter {ChapterId}: its library is unavailable.",
+                chapter.Id
+            );
+            return;
+        }
+
+        ITaskQueue? taskQueue = services.GetService<ITaskQueue>();
+        if (taskQueue is null)
+        {
+            logger.LogWarning(
+                "Cannot enqueue library integrity recovery for library {LibraryId}: no task queue is registered.",
+                library.Id
+            );
+            return;
+        }
+
+        try
+        {
+            await taskQueue.EnqueueAsync(new LibraryIntegrityCheckTask(library));
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(
+                ex,
+                "Failed to enqueue library integrity check for library {LibraryId} after upscale reconciliation failed.",
+                library.Id
             );
         }
     }

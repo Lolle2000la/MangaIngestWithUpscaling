@@ -170,6 +170,7 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
         );
         builder.Services.AddDbContext<ApplicationDbContext>(o => _database.Configure(o));
         builder.Services.AddSingleton<TaskQueue>();
+        builder.Services.AddScoped<IQueueCleanup, QueueCleanup>();
         builder.Services.AddSingleton<ITaskPersistenceService, TaskPersistenceService>();
         builder.Services.AddSingleton<DistributedUpscaleTaskProcessor>();
         builder.Services.AddSingleton<PageStreamSpool>();
@@ -649,6 +650,173 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
         Assert.True(verified.IsUpscaled);
         PersistedTask task = await verify.PersistedTasks.FirstAsync(t => t.Id == _taskId, ct);
         Assert.Equal(PersistedTaskStatus.Completed, task.Status);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task AssemblesAndReconcilesToNewTitle_WhenRenameCommitsDuringReconcileMetadataRead()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        const string newSeries = "New Series";
+        string newRelative = Path.Combine(newSeries, "Chapter 1.cbz");
+        string newSource = Path.Combine(_root, "not_upscaled", newRelative);
+        string newDestination = Path.Combine(_root, "upscaled", newRelative);
+        var realMetadata = new MetadataHandlingService(
+            Substitute.For<ILogger<MetadataHandlingService>>(),
+            new GenericFileSystem()
+        );
+        bool renamed = false;
+
+        async Task<ExtractedMetadata> ReadMetadataAsync(string path)
+        {
+            if (!renamed && path == _upscaledPath)
+            {
+                renamed = true;
+                await CommitRenameDbAndOriginalAsync(ct, newRelative, newSeries);
+            }
+
+            return await realMetadata.GetSeriesAndTitleFromComicInfoAsync(path);
+        }
+
+        _metadata
+            .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
+            .Returns(ci => ReadMetadataAsync(ci.Arg<string>()));
+        _metadata
+            .WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>())
+            .Returns(ci =>
+                realMetadata.WriteComicInfoAsync(
+                    ci.ArgAt<string>(0),
+                    ci.ArgAt<ExtractedMetadata>(1)
+                )
+            );
+
+        var client = new RemoteUpscalingServiceClient(_channel);
+        var worker = new FakeWorkerClient();
+        var sut = CreatePageStreamClient(worker);
+
+        await sut.RunAsync(client, _taskId, _profile, ct);
+
+        Assert.True(renamed);
+        Assert.True(File.Exists(newSource));
+        Assert.False(File.Exists(_sourcePath));
+        Assert.True(File.Exists(newDestination));
+        Assert.False(File.Exists(_upscaledPath));
+        Assert.False(Directory.Exists(Path.GetDirectoryName(_upscaledPath)!));
+
+        using (ZipArchive result = ZipFile.OpenRead(newDestination))
+        {
+            Assert.Equal(new byte[] { 3, 2, 1 }, ReadEntry(result, "001.webp"));
+            Assert.Equal(new byte[] { 6, 5, 4 }, ReadEntry(result, "002.webp"));
+            Assert.Contains(result.Entries, e => e.FullName == "upscaler.json");
+        }
+
+        ExtractedMetadata metadata = await realMetadata.GetSeriesAndTitleFromComicInfoAsync(
+            newDestination
+        );
+        Assert.Equal(newSeries, metadata.Series);
+
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Chapter verified = await verify
+            .Chapters.Include(c => c.Manga)
+            .FirstAsync(c => c.Id == _chapterId, ct);
+        Assert.Equal(newRelative, verified.RelativePath);
+        Assert.Equal(newSeries, verified.Manga.PrimaryTitle);
+        Assert.True(verified.IsUpscaled);
+        PersistedTask task = await verify.PersistedTasks.FirstAsync(t => t.Id == _taskId, ct);
+        Assert.Equal(PersistedTaskStatus.Completed, task.Status);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ConflictAfterAssembly_PreservesBothDifferingFilesAndEnqueuesIntegrityRecovery()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        const string newSeries = "New Series";
+        string newRelative = Path.Combine(newSeries, "Chapter 1.cbz");
+        string newSource = Path.Combine(_root, "not_upscaled", newRelative);
+        string newDestination = Path.Combine(_root, "upscaled", newRelative);
+        byte[] adoptedPage1 = [9, 9, 9];
+        byte[] adoptedPage2 = [8, 8, 8];
+        bool renamed = false;
+
+        async Task<ExtractedMetadata> ReadMetadataAsync(string path)
+        {
+            if (!renamed && path == _upscaledPath)
+            {
+                renamed = true;
+                // The rename commits after assembly and a different adopted archive already sits at
+                // the new canonical path; the committed output stays at the old path.
+                await CommitRenameDbAndOriginalAndAdoptedTargetAsync(
+                    ct,
+                    newRelative,
+                    newSeries,
+                    newDestination,
+                    adoptedPage1,
+                    adoptedPage2
+                );
+            }
+
+            // Matches the old series so the reconciliation does not rewrite old-path metadata bytes.
+            return new ExtractedMetadata("Series", "Chapter 1", "1");
+        }
+
+        _metadata
+            .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
+            .Returns(ci => ReadMetadataAsync(ci.Arg<string>()));
+
+        int libraryId;
+        await using (ApplicationDbContext context = await _database.CreateContextAsync(ct))
+        {
+            libraryId = await context
+                .Libraries.Where(l =>
+                    l.MangaSeries.Any(m => m.Chapters.Any(c => c.Id == _chapterId))
+                )
+                .Select(l => l.Id)
+                .FirstAsync(ct);
+        }
+
+        var client = new RemoteUpscalingServiceClient(_channel);
+        var worker = new FakeWorkerClient();
+        var sut = CreatePageStreamClient(worker);
+
+        await sut.RunAsync(client, _taskId, _profile, ct);
+
+        Assert.True(renamed);
+        Assert.True(File.Exists(newSource));
+        Assert.False(File.Exists(_sourcePath));
+        Assert.True(File.Exists(newDestination));
+        Assert.True(File.Exists(_upscaledPath));
+
+        using (ZipArchive target = ZipFile.OpenRead(newDestination))
+        {
+            Assert.Equal(adoptedPage1, ReadEntry(target, "001.webp"));
+            Assert.Equal(adoptedPage2, ReadEntry(target, "002.webp"));
+        }
+
+        using (ZipArchive output = ZipFile.OpenRead(_upscaledPath))
+        {
+            Assert.Equal(new byte[] { 3, 2, 1 }, ReadEntry(output, "001.webp"));
+            Assert.Equal(new byte[] { 6, 5, 4 }, ReadEntry(output, "002.webp"));
+            Assert.Contains(output.Entries, e => e.FullName == "upscaler.json");
+        }
+
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Chapter verified = await verify
+            .Chapters.Include(c => c.Manga)
+            .FirstAsync(c => c.Id == _chapterId, ct);
+        Assert.Equal(newSeries, verified.Manga.PrimaryTitle);
+        Assert.Equal(newRelative, verified.RelativePath);
+        // Never falsely marked upscaled on an unreconciled conflict.
+        Assert.False(verified.IsUpscaled);
+        PersistedTask task = await verify.PersistedTasks.FirstAsync(t => t.Id == _taskId, ct);
+        Assert.Equal(PersistedTaskStatus.Completed, task.Status);
+
+        List<PersistedTask> allTasks = await verify.PersistedTasks.AsNoTracking().ToListAsync(ct);
+        Assert.Contains(allTasks, t =>
+            t.Data is LibraryIntegrityCheckTask check
+            && check.LibraryId == libraryId
+            && t.Status == PersistedTaskStatus.Pending
+        );
     }
 
     [Fact]
@@ -2024,6 +2192,55 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
     {
         await using ApplicationDbContext context = await _database.CreateContextAsync();
         return await context.PersistedTasks.FirstAsync(t => t.Id == taskId);
+    }
+
+    private async Task CommitRenameDbAndOriginalAsync(
+        CancellationToken ct,
+        string newRelative,
+        string newSeries
+    )
+    {
+        await using ApplicationDbContext renameDb = await _database.CreateContextAsync(ct);
+        Chapter chapter = await renameDb
+            .Chapters.Include(c => c.Manga)
+                .ThenInclude(m => m.Library)
+            .FirstAsync(c => c.Id == _chapterId, ct);
+        string notUpscaledRoot = chapter.Manga.Library!.NotUpscaledLibraryPath;
+        string oldSource = Path.Combine(notUpscaledRoot, chapter.RelativePath);
+        string newSource = Path.Combine(notUpscaledRoot, newRelative);
+        if (File.Exists(oldSource))
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(newSource)!);
+            File.Move(oldSource, newSource);
+        }
+
+        chapter.RelativePath = newRelative;
+        chapter.Manga.PrimaryTitle = newSeries;
+        await renameDb.SaveChangesAsync(ct);
+    }
+
+    private async Task CommitRenameDbAndOriginalAndAdoptedTargetAsync(
+        CancellationToken ct,
+        string newRelative,
+        string newSeries,
+        string newDestination,
+        byte[] adoptedPage1,
+        byte[] adoptedPage2
+    )
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(newDestination)!);
+        using (ZipArchive zip = ZipFile.Open(newDestination, ZipArchiveMode.Create))
+        {
+            WriteEntry(zip, "001.webp", adoptedPage1);
+            WriteEntry(zip, "002.webp", adoptedPage2);
+            WriteEntry(
+                zip,
+                "ComicInfo.xml",
+                "<ComicInfo><Title>Chapter 1</Title><Series>Old Series</Series><Number>1</Number></ComicInfo>"u8.ToArray()
+            );
+        }
+
+        await CommitRenameDbAndOriginalAsync(ct, newRelative, newSeries);
     }
 
     private async Task SeedAsync(string notUpscaledDir, string upscaledDir)

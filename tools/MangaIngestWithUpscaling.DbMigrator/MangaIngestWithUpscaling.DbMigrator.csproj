@@ -24,8 +24,11 @@
     <PackageReference Include="System.CommandLine" Version="3.0.0" />
     <!-- Microsoft.Extensions.Http.Resilience/Telemetry 10.11.0 were built against the 10.0.13 line and
          pull these transitively at 10.0.13; pin them to the line the rest of this graph uses. -->
-    <PackageReference Include="Microsoft.Extensions.Http" Version="10.0.15" />
-    <PackageReference Include="Microsoft.Extensions.ObjectPool" Version="10.0.15" />
-    <PackageReference Include="Microsoft.Extensions.Logging.Configuration" Version="10.0.15" />
+    <PackageReference Include="Microsoft.Extensions.Http" Version="10.0.16" />
+    <PackageReference Include="Microsoft.Extensions.ObjectPool" Version="10.0.16" />
+    <PackageReference Include="Microsoft.Extensions.Logging.Configuration" Version="10.0.16" />
+    <!-- Pulled transitively at 10.0.1 through MudBlazor -> Components.Forms, which carries
+         GHSA-rqwp-67g9-2w53; pin it to the 10.0.16 line so the NuGet audit stays clean. -->
+    <PackageReference Include="Microsoft.Extensions.Validation" Version="10.0.16" />
   </ItemGroup>
 </Project>

@@ -288,6 +288,32 @@ public partial class LibraryIntegrityChecker(
             );
         });
 
+        Library? library = manga.Library;
+        if (library is null)
+        {
+            library = await dbContext
+                .Libraries.AsNoTracking()
+                .FirstOrDefaultAsync(l => l.Id == manga.LibraryId, ct);
+            library ??= await dbContext
+                .Libraries.AsNoTracking()
+                .FirstOrDefaultAsync(l => l.MangaSeries.Any(m => m.Id == manga.Id), ct);
+        }
+
+        if (library != null)
+        {
+            bool orphanChanged = await CheckForOrphanedFiles(
+                library,
+                progress,
+                totalChapters,
+                ct,
+                targetManga: manga
+            );
+            if (orphanChanged)
+            {
+                Interlocked.Exchange(ref anyChange, 1);
+            }
+        }
+
         progress.Report(
             new IntegrityProgress(
                 totalChapters,
@@ -316,10 +342,10 @@ public partial class LibraryIntegrityChecker(
             )
                 upscaledIntegrity = await CheckUpscaledIntegrity(chapter, cancellationToken);
 
-            if (
+            bool chapterChanged =
                 origIntegrity != IntegrityCheckResult.Ok
-                || upscaledIntegrity != IntegrityCheckResult.Ok
-            )
+                || upscaledIntegrity != IntegrityCheckResult.Ok;
+            if (chapterChanged)
             {
                 logger.LogWarning(
                     "Chapter {chapterFileName} ({chapterId}) of {seriesTitle} has integrity issues. Original: {origIntegrity}, Upscaled: {upscaledIntegrity}. Check the other log messages for more information on the cause of this.\n\nNote that this doesn't have to be a problem as many problems can and probably were corrected.",
@@ -329,10 +355,13 @@ public partial class LibraryIntegrityChecker(
                     origIntegrity,
                     upscaledIntegrity
                 );
-                return true;
             }
 
-            return false;
+            bool orphanChanged = await ReconcileOrphansForChapterMangaAsync(
+                chapter,
+                cancellationToken ?? CancellationToken.None
+            );
+            return chapterChanged || orphanChanged;
         }
         catch (Exception ex)
         {
@@ -344,6 +373,51 @@ public partial class LibraryIntegrityChecker(
                 chapter.Manga.PrimaryTitle
             );
             return true; // An error indicates a problem that needs attention
+        }
+    }
+
+    private async Task<bool> ReconcileOrphansForChapterMangaAsync(
+        Chapter chapter,
+        CancellationToken cancellationToken
+    )
+    {
+        int mangaId = chapter.MangaId != 0 ? chapter.MangaId : chapter.Manga?.Id ?? 0;
+        if (mangaId == 0)
+        {
+            return false;
+        }
+
+        try
+        {
+            Manga? manga = await dbContext
+                .MangaSeries.AsNoTracking()
+                .Include(m => m.Library)
+                .FirstOrDefaultAsync(m => m.Id == mangaId, cancellationToken);
+            if (manga?.Library == null)
+            {
+                return false;
+            }
+
+            int chapterCount = await dbContext.Chapters.CountAsync(
+                c => c.MangaId == mangaId,
+                cancellationToken
+            );
+            return await CheckForOrphanedFiles(
+                manga.Library,
+                new Progress<IntegrityProgress>(_ => { }),
+                chapterCount,
+                cancellationToken,
+                targetManga: manga
+            );
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(
+                ex,
+                "Could not reconcile orphaned files for manga {MangaId}.",
+                mangaId
+            );
+            return false;
         }
     }
 
@@ -457,6 +531,20 @@ public partial class LibraryIntegrityChecker(
 
     private async Task<bool> PagesEqualSafeAsync(string? originalPath, string? upscaledPath)
     {
+        if (
+            string.IsNullOrEmpty(originalPath)
+            || string.IsNullOrEmpty(upscaledPath)
+            || LibraryIntegrityFileOperations.PathsEqual(originalPath, upscaledPath)
+        )
+        {
+            logger.LogWarning(
+                "Refusing to compare archive '{UpscaledPath}' against '{OriginalPath}' because the paths are missing or identical.",
+                upscaledPath,
+                originalPath
+            );
+            return false;
+        }
+
         try
         {
             Task<bool>? compareTask = metadataHandling.PagesEqualAsync(originalPath, upscaledPath);
@@ -582,8 +670,19 @@ public partial class LibraryIntegrityChecker(
             {
                 try
                 {
-                    if (File.Exists(chapter.UpscaledFullPath))
-                        File.Delete(chapter.UpscaledFullPath);
+                    string? upscaledFullPath = chapter.UpscaledFullPath;
+                    if (
+                        !string.IsNullOrEmpty(library.UpscaledLibraryPath)
+                        && upscaledFullPath is not null
+                        && !LibraryIntegrityFileOperations.PathsEqual(
+                            upscaledFullPath,
+                            chapter.NotUpscaledFullPath
+                        )
+                        && File.Exists(upscaledFullPath)
+                    )
+                    {
+                        File.Delete(upscaledFullPath);
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -768,11 +867,58 @@ public partial class LibraryIntegrityChecker(
         string canonicalDirectory = PathEscaper.EscapeDirectoryName(manga.PrimaryTitle);
         bool changed = false;
 
-        bool IsExcludedUpscaledSource(string path) =>
-            orphanUpscaledSourcePath is not null
-            && LibraryIntegrityFileOperations.PathsEqual(path, orphanUpscaledSourcePath);
+        string canonicalOriginalCandidatePath = Path.Combine(
+            notRoot,
+            ChapterArchivePath.Relative(manga.PrimaryTitle, chapter.FileName)
+        );
 
-        bool oldExists = File.Exists(oldPath) && !IsExcludedUpscaledSource(oldPath);
+        bool IsExcludedUpscaledSource(string path)
+        {
+            if (
+                orphanUpscaledSourcePath is null
+                || !LibraryIntegrityFileOperations.PathsEqual(path, orphanUpscaledSourcePath)
+            )
+            {
+                return false;
+            }
+
+            // The chapter's own original file is never an "orphan upscale", even when its metadata
+            // or path makes it look upscaled: treating it as an upscale source would move or delete
+            // the only original copy.
+            if (LibraryIntegrityFileOperations.PathsEqual(path, oldPath))
+            {
+                return false;
+            }
+
+            try
+            {
+                if (
+                    File.Exists(chapter.NotUpscaledFullPath)
+                    && LibraryIntegrityFileOperations.PathsEqual(path, chapter.NotUpscaledFullPath)
+                )
+                {
+                    return false;
+                }
+            }
+            catch
+            {
+                // Navigation properties may not be populated; oldPath already covers the row path.
+            }
+
+            if (
+                File.Exists(canonicalOriginalCandidatePath)
+                && LibraryIntegrityFileOperations.PathsEqual(path, canonicalOriginalCandidatePath)
+            )
+            {
+                return false;
+            }
+
+            return true;
+        }
+
+        // Conservatively treat whatever exists at the chapter's original row path as the original,
+        // regardless of whether it was detected as an upscaled file elsewhere.
+        bool oldExists = File.Exists(oldPath);
         string? orphanOriginalPath = orphanOriginalRelativePath is not null
             ? Path.Combine(notRoot, orphanOriginalRelativePath)
             : null;
@@ -1569,7 +1715,9 @@ public partial class LibraryIntegrityChecker(
     {
         CancellationToken ct = cancellationToken ?? CancellationToken.None;
         Library? library = chapter.Manga?.Library;
-        string? upscaledRoot = library?.UpscaledLibraryPath;
+        string? upscaledRoot = string.IsNullOrEmpty(library?.UpscaledLibraryPath)
+            ? null
+            : library.UpscaledLibraryPath;
         List<string> mangaTitles =
             library != null
                 ? await GetMangaTitlesAsync(context, chapter.Manga!, ct)
@@ -1813,8 +1961,9 @@ public partial class LibraryIntegrityChecker(
 
         // Legacy/old-title directories may not be in PrimaryTitle/OtherTitles (for example after
         // a rename with addOldToAlternative:false). This recursive fallback is only for recovery
-        // of a chapter that was already marked upscaled; it is ownership-scoped so same-named
-        // archives from other series are never stolen.
+        // of a chapter that was already marked upscaled; it only accepts a candidate whose
+        // ownership is unambiguous for this chapter's manga (metadata or directory), and never a
+        // candidate owned by another series.
         if (chapter.IsUpscaled)
         {
             try
@@ -1834,6 +1983,20 @@ public partial class LibraryIntegrityChecker(
                         otherTitleDirectories.Add(PathEscaper.EscapeDirectoryName(title));
                         otherTitleDirectories.Add(title);
                     }
+                }
+
+                var ownSeriesTitles = new HashSet<string>(StringComparer.Ordinal);
+                var ownTitleDirectories = new HashSet<string>(StringComparer.Ordinal);
+                foreach (string title in mangaTitles)
+                {
+                    if (string.IsNullOrEmpty(title))
+                    {
+                        continue;
+                    }
+
+                    ownSeriesTitles.Add(title);
+                    ownTitleDirectories.Add(PathEscaper.EscapeDirectoryName(title));
+                    ownTitleDirectories.Add(title);
                 }
 
                 if (Directory.Exists(upscaledRoot))
@@ -1882,6 +2045,25 @@ public partial class LibraryIntegrityChecker(
                             continue;
                         }
 
+                        bool directoryOwnedByThisManga =
+                            ownTitleDirectories.Contains(candidateDirectory)
+                            || (firstSegment != null && ownTitleDirectories.Contains(firstSegment));
+                        bool metadataOwnedByThisManga =
+                            candidateMetadata is not null
+                            && !string.IsNullOrEmpty(candidateMetadata.Series)
+                            && ownSeriesTitles.Contains(candidateMetadata.Series);
+                        if (!directoryOwnedByThisManga && !metadataOwnedByThisManga)
+                        {
+                            logger.LogDebug(
+                                "Ignoring recursive alternate upscale candidate '{Candidate}' for chapter '{FileName}' ({ChapterId}) of series '{SeriesTitle}' because its directory and metadata are not owned by this manga.",
+                                relativePath,
+                                chapter.FileName,
+                                chapter.Id,
+                                chapter.Manga.PrimaryTitle
+                            );
+                            continue;
+                        }
+
                         AddCandidate(relativePath);
                     }
                 }
@@ -1895,6 +2077,37 @@ public partial class LibraryIntegrityChecker(
                     upscaledRoot
                 );
             }
+        }
+
+        if (candidatePaths.Count > 0)
+        {
+            var filteredCandidates = new List<string>();
+            foreach (string candidate in candidatePaths)
+            {
+                if (
+                    await IsExistingChapterOriginalPathAsync(
+                        context,
+                        chapter.Manga.Library,
+                        chapter.Manga,
+                        chapter,
+                        candidate,
+                        cancellationToken
+                    )
+                )
+                {
+                    logger.LogWarning(
+                        "Ignoring alternate upscale candidate '{Candidate}' for chapter '{FileName}' ({ChapterId}) because it is an existing chapter's original path.",
+                        candidate,
+                        chapter.FileName,
+                        chapter.Id
+                    );
+                    continue;
+                }
+
+                filteredCandidates.Add(candidate);
+            }
+
+            candidatePaths = filteredCandidates;
         }
 
         if (candidatePaths.Count == 0)
@@ -2405,8 +2618,20 @@ public partial class LibraryIntegrityChecker(
                     chapter.Manga?.PrimaryTitle
                 );
 
-                if (chapter.UpscaledFullPath != null && File.Exists(chapter.UpscaledFullPath))
-                    File.Delete(chapter.UpscaledFullPath);
+                string? invalidUpscaledFullPath = chapter.UpscaledFullPath;
+                if (
+                    !string.IsNullOrEmpty(chapter.Manga?.Library?.UpscaledLibraryPath)
+                    && invalidUpscaledFullPath is not null
+                    && !LibraryIntegrityFileOperations.PathsEqual(
+                        invalidUpscaledFullPath,
+                        chapter.NotUpscaledFullPath
+                    )
+                    && File.Exists(invalidUpscaledFullPath)
+                )
+                {
+                    File.Delete(invalidUpscaledFullPath);
+                }
+
                 if (chapter.IsUpscaled)
                 {
                     chapter.IsUpscaled = false;
@@ -2588,7 +2813,8 @@ public partial class LibraryIntegrityChecker(
         Library library,
         IProgress<IntegrityProgress> progress,
         int baseProgressCount,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        Manga? targetManga = null
     )
     {
         progress.Report(
@@ -2611,26 +2837,15 @@ public partial class LibraryIntegrityChecker(
         // Check NotUpscaled library path
         if (Directory.Exists(library.NotUpscaledLibraryPath))
         {
-            try
-            {
-                var foundChapters = chapterRecognitionService.FindAllChaptersAt(
+            foreach (
+                FoundChapter foundChapter in await FindFoundChaptersSafeAsync(
                     library.NotUpscaledLibraryPath,
-                    null,
+                    library,
                     cancellationToken
-                );
-                await foreach (var foundChapter in foundChapters)
-                {
-                    allFoundChapters.Add((foundChapter, false));
-                }
-            }
-            catch (Exception ex)
+                )
+            )
             {
-                logger.LogError(
-                    ex,
-                    "Error checking for orphaned files in NotUpscaled path {LibraryPath} for library {LibraryName}",
-                    library.NotUpscaledLibraryPath,
-                    library.Name
-                );
+                allFoundChapters.Add((foundChapter, false));
             }
         }
 
@@ -2640,26 +2855,15 @@ public partial class LibraryIntegrityChecker(
             && Directory.Exists(library.UpscaledLibraryPath)
         )
         {
-            try
-            {
-                var foundChapters = chapterRecognitionService.FindAllChaptersAt(
+            foreach (
+                FoundChapter foundChapter in await FindFoundChaptersSafeAsync(
                     library.UpscaledLibraryPath,
-                    null,
+                    library,
                     cancellationToken
-                );
-                await foreach (var foundChapter in foundChapters)
-                {
-                    allFoundChapters.Add((foundChapter, true));
-                }
-            }
-            catch (Exception ex)
+                )
+            )
             {
-                logger.LogError(
-                    ex,
-                    "Error checking for orphaned files in Upscaled path {LibraryPath} for library {LibraryName}",
-                    library.UpscaledLibraryPath,
-                    library.Name
-                );
+                allFoundChapters.Add((foundChapter, true));
             }
         }
 
@@ -2676,6 +2880,16 @@ public partial class LibraryIntegrityChecker(
             .Where(m => m.LibraryId == library.Id)
             .ToListAsync(cancellationToken);
 
+        Manga? scopedManga = null;
+        if (targetManga != null)
+        {
+            scopedManga = libraryMangas.FirstOrDefault(m => m.Id == targetManga.Id);
+            if (scopedManga == null)
+            {
+                return false;
+            }
+        }
+
         // Process each chapter group
         foreach (var group in chapterGroups)
         {
@@ -2687,7 +2901,8 @@ public partial class LibraryIntegrityChecker(
                         library,
                         group,
                         libraryMangas,
-                        cancellationToken
+                        cancellationToken,
+                        scopedManga
                     ) || anyChanges;
             }
             catch (Exception ex)
@@ -2703,12 +2918,47 @@ public partial class LibraryIntegrityChecker(
         return anyChanges;
     }
 
+    private async Task<List<FoundChapter>> FindFoundChaptersSafeAsync(
+        string rootPath,
+        Library library,
+        CancellationToken cancellationToken
+    )
+    {
+        var found = new List<FoundChapter>();
+        try
+        {
+            IAsyncEnumerable<FoundChapter>? foundChapters =
+                chapterRecognitionService.FindAllChaptersAt(rootPath, null, cancellationToken);
+            if (foundChapters is null)
+            {
+                return found;
+            }
+
+            await foreach (FoundChapter foundChapter in foundChapters)
+            {
+                found.Add(foundChapter);
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(
+                ex,
+                "Error checking for orphaned files in path {LibraryPath} for library {LibraryName}",
+                rootPath,
+                library.Name
+            );
+        }
+
+        return found;
+    }
+
     private async Task<bool> ProcessOrphanedChapterGroupAsync(
         ApplicationDbContext context,
         Library library,
         ChapterGroup group,
         List<Manga> libraryMangas,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        Manga? targetManga = null
     )
     {
         List<Manga> matches = ResolveOrphanAssociation(group, libraryMangas);
@@ -2723,8 +2973,41 @@ public partial class LibraryIntegrityChecker(
             return false;
         }
 
-        Manga? associatedManga = matches.Count == 1 ? matches[0] : null;
         string? groupFileName = group.OriginalChapter?.FileName ?? group.UpscaledChapter?.FileName;
+        Manga? associatedManga;
+        if (targetManga != null)
+        {
+            if (matches.Count == 0 || matches[0].Id != targetManga.Id)
+            {
+                if (matches.Count == 0)
+                {
+                    logger.LogWarning(
+                        "Orphaned chapter group '{CanonicalPath}' (file '{FileName}') could not be unambiguously associated with manga '{SeriesTitle}'. Leaving it untouched.",
+                        group.CanonicalRelativePath,
+                        groupFileName,
+                        targetManga.PrimaryTitle
+                    );
+                }
+                else
+                {
+                    logger.LogWarning(
+                        "Orphaned chapter group '{CanonicalPath}' (file '{FileName}') belongs to manga '{MatchedSeries}' rather than '{SeriesTitle}'. Leaving it untouched.",
+                        group.CanonicalRelativePath,
+                        groupFileName,
+                        matches[0].PrimaryTitle,
+                        targetManga.PrimaryTitle
+                    );
+                }
+
+                return false;
+            }
+
+            associatedManga = matches[0];
+        }
+        else
+        {
+            associatedManga = matches.Count == 1 ? matches[0] : null;
+        }
 
         OrphanChapterLookup lookup = await FindExistingChapterForGroupAsync(
             context,
@@ -2747,6 +3030,18 @@ public partial class LibraryIntegrityChecker(
         if (lookup.Chapter != null)
         {
             Manga resolvedManga = lookup.Manga ?? lookup.Chapter.Manga;
+            if (targetManga != null && resolvedManga.Id != targetManga.Id)
+            {
+                logger.LogWarning(
+                    "Chapter lookup for orphaned chapter group '{CanonicalPath}' (file '{FileName}') resolved to another manga ('{ResolvedSeries}') instead of '{SeriesTitle}'. Leaving everything untouched.",
+                    group.CanonicalRelativePath,
+                    groupFileName,
+                    resolvedManga.PrimaryTitle,
+                    targetManga.PrimaryTitle
+                );
+                return false;
+            }
+
             return await ReconcileExistingChapterForOrphanAsync(
                 context,
                 library,
@@ -2976,6 +3271,215 @@ public partial class LibraryIntegrityChecker(
         return new OrphanChapterLookup { Manga = lookupManga };
     }
 
+    /// <summary>
+    /// Returns true when <paramref name="candidatePath"/> is the original archive path of an
+    /// existing chapter in the library (the chapter row's own path or its canonical path). Such a
+    /// file must never be verified, moved, adopted or deleted as an orphan upscale.
+    /// </summary>
+    private async Task<bool> IsExistingChapterOriginalPathAsync(
+        ApplicationDbContext context,
+        Library library,
+        Manga? manga,
+        Chapter? chapter,
+        string? candidatePath,
+        CancellationToken cancellationToken
+    )
+    {
+        if (
+            string.IsNullOrEmpty(candidatePath)
+            || string.IsNullOrEmpty(library.NotUpscaledLibraryPath)
+        )
+        {
+            return false;
+        }
+
+        bool underNotUpscaledRoot;
+        try
+        {
+            underNotUpscaledRoot = LibraryIntegrityFileOperations.IsUnderDirectory(
+                candidatePath,
+                library.NotUpscaledLibraryPath
+            );
+        }
+        catch
+        {
+            return false;
+        }
+
+        if (!underNotUpscaledRoot)
+        {
+            return false;
+        }
+
+        string notRoot = library.NotUpscaledLibraryPath;
+        if (chapter != null)
+        {
+            if (!string.IsNullOrEmpty(chapter.RelativePath))
+            {
+                string rowPath = Path.Combine(notRoot, chapter.RelativePath);
+                if (LibraryIntegrityFileOperations.PathsEqual(rowPath, candidatePath))
+                {
+                    return true;
+                }
+            }
+
+            try
+            {
+                if (
+                    LibraryIntegrityFileOperations.PathsEqual(
+                        chapter.NotUpscaledFullPath,
+                        candidatePath
+                    )
+                )
+                {
+                    return true;
+                }
+            }
+            catch
+            {
+                // Navigation properties may not be populated; the explicit paths cover it.
+            }
+        }
+
+        var libraryRows = await context
+            .Chapters.AsNoTracking()
+            .Where(c => c.Manga.LibraryId == library.Id)
+            .Select(c => new
+            {
+                c.MangaId,
+                c.RelativePath,
+                c.FileName,
+                MangaTitle = c.Manga.PrimaryTitle,
+            })
+            .ToListAsync(cancellationToken);
+
+        var alternativeTitlesByManga = (
+            await context
+                .MangaAlternativeTitles.AsNoTracking()
+                .Where(t => t.Manga.LibraryId == library.Id)
+                .Select(t => new { t.MangaId, t.Title })
+                .ToListAsync(cancellationToken)
+        )
+            .GroupBy(t => t.MangaId)
+            .ToDictionary(
+                g => g.Key,
+                g => g.Select(t => t.Title).Where(t => !string.IsNullOrEmpty(t)).ToList()
+            );
+
+        if (
+            manga != null
+            && !string.IsNullOrEmpty(manga.PrimaryTitle)
+            && chapter != null
+            && !string.IsNullOrEmpty(chapter.FileName)
+        )
+        {
+            var chapterTitles = new List<string> { manga.PrimaryTitle };
+            if (manga.OtherTitles != null)
+            {
+                chapterTitles.AddRange(
+                    manga.OtherTitles.Select(t => t.Title).Where(t => !string.IsNullOrEmpty(t))
+                );
+            }
+
+            if (
+                manga.Id != 0
+                && alternativeTitlesByManga.TryGetValue(manga.Id, out List<string>? storedTitles)
+            )
+            {
+                chapterTitles.AddRange(storedTitles);
+            }
+
+            foreach (string title in chapterTitles.Distinct(StringComparer.Ordinal))
+            {
+                string canonicalOriginal = Path.Combine(
+                    notRoot,
+                    ChapterArchivePath.Relative(title, chapter.FileName)
+                );
+                if (LibraryIntegrityFileOperations.PathsEqual(canonicalOriginal, candidatePath))
+                {
+                    return true;
+                }
+            }
+        }
+
+        foreach (var row in libraryRows)
+        {
+            if (!string.IsNullOrEmpty(row.RelativePath))
+            {
+                string existingPath = Path.Combine(notRoot, row.RelativePath);
+                if (LibraryIntegrityFileOperations.PathsEqual(existingPath, candidatePath))
+                {
+                    return true;
+                }
+            }
+
+            if (string.IsNullOrEmpty(row.FileName))
+            {
+                continue;
+            }
+
+            var rowTitles = new List<string>();
+            if (!string.IsNullOrEmpty(row.MangaTitle))
+            {
+                rowTitles.Add(row.MangaTitle);
+            }
+
+            if (alternativeTitlesByManga.TryGetValue(row.MangaId, out List<string>? rowAltTitles))
+            {
+                rowTitles.AddRange(rowAltTitles);
+            }
+
+            foreach (string title in rowTitles.Distinct(StringComparer.Ordinal))
+            {
+                string canonicalExisting = Path.Combine(
+                    notRoot,
+                    ChapterArchivePath.Relative(title, row.FileName)
+                );
+                if (LibraryIntegrityFileOperations.PathsEqual(canonicalExisting, candidatePath))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private async Task<string?> NeutralizeOrphanUpscaledSourceIfChapterOriginalAsync(
+        ApplicationDbContext context,
+        Library library,
+        Manga manga,
+        Chapter chapter,
+        string? orphanUpscaledSource,
+        CancellationToken cancellationToken
+    )
+    {
+        if (string.IsNullOrEmpty(orphanUpscaledSource))
+        {
+            return orphanUpscaledSource;
+        }
+
+        if (
+            await IsExistingChapterOriginalPathAsync(
+                context,
+                library,
+                manga,
+                chapter,
+                orphanUpscaledSource,
+                cancellationToken
+            )
+        )
+        {
+            logger.LogWarning(
+                "Archive at existing chapter original path '{SourcePath}' was detected as upscaled; treating conservatively as the chapter's original; preserving it.",
+                orphanUpscaledSource
+            );
+            return null;
+        }
+
+        return orphanUpscaledSource;
+    }
+
     private async Task<bool> ReconcileExistingChapterForOrphanAsync(
         ApplicationDbContext context,
         Library library,
@@ -2992,6 +3496,14 @@ public partial class LibraryIntegrityChecker(
         List<string> mangaTitles = await GetMangaTitlesAsync(context, manga, cancellationToken);
         string? groupFileName = group.OriginalChapter?.FileName ?? group.UpscaledChapter?.FileName;
         string? orphanUpscaledSource = GetOrphanUpscaledSourcePath(library, group);
+        orphanUpscaledSource = await NeutralizeOrphanUpscaledSourceIfChapterOriginalAsync(
+            context,
+            library,
+            manga,
+            chapter,
+            orphanUpscaledSource,
+            cancellationToken
+        );
 
         var (originalOutcome, originalChanged) = await ReconcileChapterOriginalFileAsync(
             context,
@@ -3017,6 +3529,18 @@ public partial class LibraryIntegrityChecker(
             return true;
         }
 
+        // The chapter's row path may have changed during original reconciliation (for example from
+        // an old title directory to the canonical path); re-check so the original is never treated
+        // as an orphan upscale.
+        orphanUpscaledSource = await NeutralizeOrphanUpscaledSourceIfChapterOriginalAsync(
+            context,
+            library,
+            manga,
+            chapter,
+            orphanUpscaledSource,
+            cancellationToken
+        );
+
         bool changed = originalChanged;
 
         string canonicalRelative = LibraryIntegrityFileOperations.ComputeCanonicalRelativePath(
@@ -3029,7 +3553,12 @@ public partial class LibraryIntegrityChecker(
             string canonicalOriginalPath = Path.Combine(notRoot, canonicalRelative);
             bool IsExcludedUpscaledSource(string path) =>
                 orphanUpscaledSource != null
-                && LibraryIntegrityFileOperations.PathsEqual(path, orphanUpscaledSource);
+                && LibraryIntegrityFileOperations.PathsEqual(path, orphanUpscaledSource)
+                && !LibraryIntegrityFileOperations.PathsEqual(path, oldRowOriginalPath)
+                && !(
+                    File.Exists(canonicalOriginalPath)
+                    && LibraryIntegrityFileOperations.PathsEqual(path, canonicalOriginalPath)
+                );
             bool oldRowHasOriginal =
                 File.Exists(oldRowOriginalPath) && !IsExcludedUpscaledSource(oldRowOriginalPath);
             bool canonicalOriginalExists =
@@ -3057,7 +3586,7 @@ public partial class LibraryIntegrityChecker(
             }
         }
 
-        if (upscaledRoot != null)
+        if (!string.IsNullOrEmpty(upscaledRoot))
         {
             string canonicalUpscaledPath = Path.Combine(upscaledRoot, canonicalRelative);
             bool targetExists = File.Exists(canonicalUpscaledPath);
@@ -3074,7 +3603,6 @@ public partial class LibraryIntegrityChecker(
             {
                 bool identical = false;
                 bool targetValid = false;
-                bool targetVerified = true;
                 if (orphanSourceDiffers)
                 {
                     identical = LibraryIntegrityFileOperations.FilesAreByteIdentical(
@@ -3092,8 +3620,6 @@ public partial class LibraryIntegrityChecker(
                             canonicalUpscaledPath
                         );
                     }
-
-                    targetVerified = identical || targetValid;
                 }
                 else if (!chapter.IsUpscaled)
                 {
@@ -3107,18 +3633,16 @@ public partial class LibraryIntegrityChecker(
                         originalForComparison,
                         canonicalUpscaledPath
                     );
-                    targetVerified = targetValid;
                 }
-
-                string verificationReason = identical
-                    ? "the files are byte-identical"
-                    : "the canonical target was verified by page comparison";
 
                 if (chapter.IsUpscaled)
                 {
                     if (orphanSourceDiffers)
                     {
-                        if (associationConfident && targetVerified)
+                        // Deleting a duplicate archive requires byte-for-byte identity with the
+                        // preserved canonical target; page-name equality alone authorizes a move,
+                        // never a delete.
+                        if (associationConfident && identical)
                         {
                             if (
                                 LibraryIntegrityFileOperations.TryDeleteFile(
@@ -3133,24 +3657,24 @@ public partial class LibraryIntegrityChecker(
                                     logger
                                 );
                                 logger.LogInformation(
-                                    "Deleted stale duplicate upscaled orphan file '{SourcePath}' for chapter '{FileName}' ({ChapterId}) because the canonical upscale exists at '{CanonicalPath}' and {Reason}.",
+                                    "Deleted stale duplicate upscaled orphan file '{SourcePath}' for chapter '{FileName}' ({ChapterId}) because the canonical upscale exists at '{CanonicalPath}' and the files are byte-identical.",
                                     orphanUpscaledSource,
                                     chapter.FileName,
                                     chapter.Id,
-                                    canonicalUpscaledPath,
-                                    verificationReason
+                                    canonicalUpscaledPath
                                 );
                                 changed = true;
                             }
                         }
-                        else if (!targetVerified)
+                        else if (!identical)
                         {
                             logger.LogWarning(
-                                "Preserving both upscaled archives for chapter '{FileName}' ({ChapterId}): orphan source '{SourcePath}' differs from canonical target '{CanonicalPath}', and the canonical target could not be verified as a valid upscale.",
+                                "Preserving both upscaled archives for chapter '{FileName}' ({ChapterId}): orphan source '{SourcePath}' differs byte-wise from canonical target '{CanonicalPath}' (page comparison: {TargetValid}). Deleting a duplicate requires byte-identical content.",
                                 chapter.FileName,
                                 chapter.Id,
                                 orphanUpscaledSource,
-                                canonicalUpscaledPath
+                                canonicalUpscaledPath,
+                                targetValid
                             );
                         }
                         else
@@ -3191,7 +3715,9 @@ public partial class LibraryIntegrityChecker(
                     {
                         if (orphanSourceDiffers)
                         {
-                            if (associationConfident)
+                            // Adopting a page-verified canonical target is safe, but deleting the
+                            // source is only allowed when it is byte-identical to the target.
+                            if (associationConfident && identical)
                             {
                                 if (
                                     LibraryIntegrityFileOperations.TryDeleteFile(
@@ -3206,15 +3732,24 @@ public partial class LibraryIntegrityChecker(
                                         logger
                                     );
                                     logger.LogInformation(
-                                        "Deleted stale duplicate upscaled source '{SourcePath}' while adopting canonical upscale '{CanonicalPath}' for chapter '{FileName}' ({ChapterId}) because {Reason}.",
+                                        "Deleted stale duplicate upscaled source '{SourcePath}' while adopting canonical upscale '{CanonicalPath}' for chapter '{FileName}' ({ChapterId}) because the files are byte-identical.",
                                         orphanUpscaledSource,
                                         canonicalUpscaledPath,
                                         chapter.FileName,
-                                        chapter.Id,
-                                        verificationReason
+                                        chapter.Id
                                     );
                                     changed = true;
                                 }
+                            }
+                            else if (!identical)
+                            {
+                                logger.LogWarning(
+                                    "Preserving upscaled source '{SourcePath}' while adopting canonical upscale '{CanonicalPath}' for chapter '{FileName}' ({ChapterId}) because the files are not byte-identical. Deleting a duplicate requires byte-identical content.",
+                                    orphanUpscaledSource,
+                                    canonicalUpscaledPath,
+                                    chapter.FileName,
+                                    chapter.Id
+                                );
                             }
                             else
                             {
@@ -3400,9 +3935,32 @@ public partial class LibraryIntegrityChecker(
             return null;
         }
 
-        if (group.RequiresFileMovement && group.SourcePath != null)
+        if (group.SourcePath != null)
         {
-            return group.SourcePath;
+            // A file detected as upscaled inside the not-upscaled root (upscaler.json or a
+            // "_upscaled" path segment) lives at its actual physical location. Returning a guessed
+            // upscaled-root path would hide that it is an original-root file from callers that
+            // must protect existing chapter originals.
+            bool sourceUnderNotUpscaledRoot = false;
+            if (!string.IsNullOrEmpty(library.NotUpscaledLibraryPath))
+            {
+                try
+                {
+                    sourceUnderNotUpscaledRoot = LibraryIntegrityFileOperations.IsUnderDirectory(
+                        group.SourcePath,
+                        library.NotUpscaledLibraryPath
+                    );
+                }
+                catch
+                {
+                    sourceUnderNotUpscaledRoot = false;
+                }
+            }
+
+            if (group.RequiresFileMovement || sourceUnderNotUpscaledRoot)
+            {
+                return group.SourcePath;
+            }
         }
 
         if (string.IsNullOrEmpty(library.UpscaledLibraryPath))
@@ -3588,6 +4146,24 @@ public partial class LibraryIntegrityChecker(
             string sourceOriginalPath = Path.Combine(notRoot, originalChapter.RelativePath);
             string targetOriginalPath = Path.Combine(notRoot, canonicalRelative);
 
+            if (
+                await IsExistingChapterOriginalPathAsync(
+                    context,
+                    library,
+                    manga,
+                    null,
+                    sourceOriginalPath,
+                    cancellationToken
+                )
+            )
+            {
+                logger.LogWarning(
+                    "Orphaned original '{SourcePath}' is an existing chapter's original path. Leaving it untouched and skipping chapter creation.",
+                    originalChapter.RelativePath
+                );
+                return false;
+            }
+
             if (!LibraryIntegrityFileOperations.PathsEqual(sourceOriginalPath, targetOriginalPath))
             {
                 if (File.Exists(targetOriginalPath))
@@ -3672,7 +4248,7 @@ public partial class LibraryIntegrityChecker(
             string? finalUpscaledPath = null;
             if (group.UpscaledChapter != null)
             {
-                if (upscaledRoot == null)
+                if (string.IsNullOrEmpty(upscaledRoot))
                 {
                     hasUpscaled = false;
                     logger.LogWarning(
@@ -3683,6 +4259,36 @@ public partial class LibraryIntegrityChecker(
                 else
                 {
                     string? sourceUpscaled = GetOrphanUpscaledSourcePath(library, group);
+                    if (
+                        sourceUpscaled != null
+                        && (
+                            LibraryIntegrityFileOperations.PathsEqual(
+                                sourceUpscaled,
+                                targetOriginalPath
+                            )
+                            || LibraryIntegrityFileOperations.PathsEqual(
+                                sourceUpscaled,
+                                sourceOriginalPath
+                            )
+                            || await IsExistingChapterOriginalPathAsync(
+                                context,
+                                library,
+                                manga,
+                                null,
+                                sourceUpscaled,
+                                cancellationToken
+                            )
+                        )
+                    )
+                    {
+                        logger.LogWarning(
+                            "Archive '{SourcePath}' detected as upscaled for orphaned chapter '{FileName}' is an existing chapter original path; treating conservatively as the original and preserving it.",
+                            sourceUpscaled,
+                            originalChapter.FileName
+                        );
+                        sourceUpscaled = null;
+                    }
+
                     string targetUpscaled = Path.Combine(upscaledRoot, canonicalRelative);
                     finalUpscaledPath = targetUpscaled;
                     bool targetExists = File.Exists(targetUpscaled);

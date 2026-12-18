@@ -1416,25 +1416,31 @@ public partial class UpscalingDistributionService
         // A rename can land while the pages are streaming: reload the chapter and its manga so the
         // archive is assembled at the chapter's current path with the current series metadata.
         Chapter chapter = pageContext.Chapter;
-        if (dbContext.Entry(chapter).State != EntityState.Detached)
-        {
-            await dbContext.Entry(chapter).ReloadAsync();
-            if (chapter.Manga is not null)
-            {
-                if (dbContext.Entry(chapter.Manga).State != EntityState.Detached)
-                {
-                    await dbContext.Entry(chapter.Manga).ReloadAsync();
-                }
 
-                if (
-                    chapter.Manga.Library is not null
-                    && dbContext.Entry(chapter.Manga.Library).State != EntityState.Detached
-                )
+        async Task ReloadChapterContextAsync(CancellationToken token)
+        {
+            if (dbContext.Entry(chapter).State != EntityState.Detached)
+            {
+                await dbContext.Entry(chapter).ReloadAsync(token);
+                if (chapter.Manga is not null)
                 {
-                    await dbContext.Entry(chapter.Manga.Library).ReloadAsync();
+                    if (dbContext.Entry(chapter.Manga).State != EntityState.Detached)
+                    {
+                        await dbContext.Entry(chapter.Manga).ReloadAsync(token);
+                    }
+
+                    if (
+                        chapter.Manga.Library is not null
+                        && dbContext.Entry(chapter.Manga.Library).State != EntityState.Detached
+                    )
+                    {
+                        await dbContext.Entry(chapter.Manga.Library).ReloadAsync(token);
+                    }
                 }
             }
         }
+
+        await ReloadChapterContextAsync(CancellationToken.None);
 
         string destination = chapter.UpscaledFullPath!;
         string seriesTitle = chapter.Manga!.PrimaryTitle;
@@ -1509,16 +1515,40 @@ public partial class UpscalingDistributionService
 
         replacement.Commit(fileSystem);
 
-        await UpscaledChapterFileHelper.EnsureSeriesMetadataAsync(
-            metadataHandling,
-            _logger,
-            destination,
-            seriesTitle
-        );
+        // A rename may commit after the assembly destination was resolved, or while this commit is
+        // finishing. Reconcile the committed archive with the chapter's current row path/series
+        // instead of assuming it landed at the final canonical location.
+        UpscaledChapterFileHelper.CommittedOutputReconciliationResult reconciliation =
+            await UpscaledChapterFileHelper.ReconcileCommittedUpscaledOutputAsync(
+                fileSystem,
+                metadataHandling,
+                _logger,
+                chapter,
+                destination,
+                ReloadChapterContextAsync,
+                CancellationToken.None
+            );
 
-        chapter.IsUpscaled = true;
-        chapter.UpscalerProfileId = pageContext.Profile!.Id;
-        await dbContext.SaveChangesAsync();
+        if (reconciliation.Reconciled)
+        {
+            chapter.IsUpscaled = true;
+            chapter.UpscalerProfileId = pageContext.Profile!.Id;
+            await dbContext.SaveChangesAsync();
+            await taskProcessor.TaskCompleted(pageContext.Task.Id);
+            _ = chapterChangedNotifier.Notify(chapter, true);
+            return;
+        }
+
+        // Never falsely mark the chapter upscaled on a conflict/unreconciled result. Keep the
+        // database flags as they actually are, preserve every file, and hand it to integrity
+        // recovery before completing the task.
+        await ReloadChapterContextAsync(CancellationToken.None);
+        _logger.LogWarning(
+            "Committed upscaled chapter output for task {TaskId} could not be reconciled: {Reason} All files were preserved and the chapter was left for integrity recovery.",
+            pageContext.Task.Id,
+            reconciliation.FailureReason
+        );
+        await taskProcessor.EnqueueIntegrityRecoveryAsync(chapter.Manga?.Library);
         await taskProcessor.TaskCompleted(pageContext.Task.Id);
         _ = chapterChangedNotifier.Notify(chapter, true);
     }

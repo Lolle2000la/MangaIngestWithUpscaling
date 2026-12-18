@@ -1123,7 +1123,7 @@ public class MangaMetadataChangerTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Unit")]
-    public async Task ApplyMangaTitleToUpscaled_WhenTargetAlreadyExists_ShouldKeepValidTargetAndRemoveSource()
+    public async Task ApplyMangaTitleToUpscaled_WhenTargetAlreadyExistsAndIsByteIdentical_ShouldKeepTargetAndRemoveSource()
     {
         // Arrange
         var library = CreateTestLibrary();
@@ -1150,7 +1150,12 @@ public class MangaMetadataChangerTests : IAsyncDisposable
             "original",
             TestContext.Current.CancellationToken
         );
-        await File.WriteAllTextAsync(sourcePath, "source", TestContext.Current.CancellationToken);
+        // Only a byte-identical duplicate may be deleted; page-name equality is not enough.
+        await File.WriteAllTextAsync(
+            sourcePath,
+            "valid-target",
+            TestContext.Current.CancellationToken
+        );
         await File.WriteAllTextAsync(
             targetPath,
             "valid-target",
@@ -1160,12 +1165,6 @@ public class MangaMetadataChangerTests : IAsyncDisposable
         _mockMetadataHandling
             .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
             .Returns(Task.FromResult(new ExtractedMetadata("Old Title", "Chapter 1", "1")));
-        _mockMetadataHandling
-            .PagesEqualAsync(originalPath, targetPath)
-            .Returns(Task.FromResult(true));
-        _mockMetadataHandling
-            .PagesEqualAsync(originalPath, sourcePath)
-            .Returns(Task.FromResult(true));
 
         var changer = CreateMetadataChanger(new GenericFileSystem());
 
@@ -1186,12 +1185,15 @@ public class MangaMetadataChangerTests : IAsyncDisposable
         await _mockMetadataHandling
             .DidNotReceive()
             .WriteComicInfoAsync(sourcePath, Arg.Any<ExtractedMetadata>());
+        await _mockMetadataHandling
+            .DidNotReceive()
+            .PagesEqualAsync(Arg.Any<string?>(), Arg.Any<string?>());
         await _mockChapterChangedNotifier.Received(1).Notify(chapter, true);
     }
 
     [Fact]
     [Trait("Category", "Unit")]
-    public async Task ApplyMangaTitleToUpscaled_WhenTargetInvalidAndSourceValid_ShouldReplaceTarget()
+    public async Task ApplyMangaTitleToUpscaled_WhenTargetExistsWithDifferentBytes_PreservesBothAndEnqueuesIntegrityRecovery()
     {
         // Arrange
         var library = CreateTestLibrary();
@@ -1231,11 +1233,9 @@ public class MangaMetadataChangerTests : IAsyncDisposable
         _mockMetadataHandling
             .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
             .Returns(Task.FromResult(new ExtractedMetadata("Old Title", "Chapter 1", "1")));
+        // Old page-name logic would have replaced the target; differing bytes must preserve both.
         _mockMetadataHandling
-            .PagesEqualAsync(originalPath, targetPath)
-            .Returns(Task.FromResult(false));
-        _mockMetadataHandling
-            .PagesEqualAsync(originalPath, sourcePath)
+            .PagesEqualAsync(Arg.Any<string?>(), Arg.Any<string?>())
             .Returns(Task.FromResult(true));
 
         var changer = CreateMetadataChanger(new GenericFileSystem());
@@ -1243,19 +1243,29 @@ public class MangaMetadataChangerTests : IAsyncDisposable
         // Act
         await changer.ApplyMangaTitleToUpscaledAsync(chapter, newTitle, sourcePath);
 
-        // Assert
+        // Assert: both files and their bytes are preserved, metadata is not rewritten, the row points
+        // at the canonical path, and integrity recovery is scheduled.
+        Assert.True(File.Exists(sourcePath));
         Assert.True(File.Exists(targetPath));
         Assert.Equal(
             "valid-source",
+            await File.ReadAllTextAsync(sourcePath, TestContext.Current.CancellationToken)
+        );
+        Assert.Equal(
+            "invalid-target",
             await File.ReadAllTextAsync(targetPath, TestContext.Current.CancellationToken)
         );
-        Assert.False(File.Exists(sourcePath));
-        Assert.False(Directory.Exists(Path.GetDirectoryName(sourcePath)!));
         Assert.Equal(canonicalRelative, chapter.RelativePath);
         await _mockMetadataHandling
-            .Received(1)
-            .WriteComicInfoAsync(sourcePath, Arg.Is<ExtractedMetadata>(m => m.Series == newTitle));
+            .DidNotReceive()
+            .WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>());
+        await _mockMetadataHandling
+            .DidNotReceive()
+            .PagesEqualAsync(Arg.Any<string?>(), Arg.Any<string?>());
         await _mockChapterChangedNotifier.Received(1).Notify(chapter, true);
+        await _mockTaskQueue
+            .Received(1)
+            .EnqueueAsync(Arg.Is<LibraryIntegrityCheckTask>(t => t.LibraryId == library.Id));
 
         _dbContext.ChangeTracker.Clear();
         Chapter? reloaded = await _dbContext.Chapters.FirstOrDefaultAsync(
@@ -2469,8 +2479,8 @@ public class MangaMetadataChangerTests : IAsyncDisposable
             await File.ReadAllTextAsync(targetPath, TestContext.Current.CancellationToken)
         );
         await _mockMetadataHandling
-            .Received(1)
-            .WriteComicInfoAsync(targetPath, Arg.Is<ExtractedMetadata>(m => m.Series == newTitle));
+            .DidNotReceive()
+            .WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>());
         await _mockChapterChangedNotifier.Received(1).Notify(chapter, true);
 
         _dbContext.ChangeTracker.Clear();

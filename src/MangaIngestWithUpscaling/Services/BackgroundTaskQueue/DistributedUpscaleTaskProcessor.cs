@@ -967,6 +967,35 @@ public class DistributedUpscaleTaskProcessor(
         }
     }
 
+    /// <summary>
+    ///     Best-effort trigger for library integrity recovery after a committed remote upscale could
+    ///     not be reconciled with the chapter's current row path. Failures are logged and swallowed
+    ///     so recovery scheduling can never prevent the task from being completed.
+    /// </summary>
+    public async Task EnqueueIntegrityRecoveryAsync(Library? library)
+    {
+        if (library is null)
+        {
+            logger.LogWarning(
+                "Cannot enqueue library integrity recovery: the chapter's library is unavailable."
+            );
+            return;
+        }
+
+        try
+        {
+            await taskQueue.EnqueueAsync(new LibraryIntegrityCheckTask(library));
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(
+                ex,
+                "Failed to enqueue library integrity check for library {LibraryId} after remote upscale reconciliation failed.",
+                library.Id
+            );
+        }
+    }
+
     public async Task TaskCompleted(int taskId)
     {
         DateTime time = DateTime.UtcNow;
