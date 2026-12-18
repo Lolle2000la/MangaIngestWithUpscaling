@@ -213,6 +213,10 @@ public class ChapterArchivePathTests
             db.Libraries.Add(library);
             await db.SaveChangesAsync(TestContext.Current.CancellationToken);
 
+            var manga = new Manga { PrimaryTitle = title, Library = library };
+            db.MangaSeries.Add(manga);
+            await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+
             string orphanedPath = Path.Combine(tempRoot, "Wrong Place", fileName);
             Directory.CreateDirectory(Path.GetDirectoryName(orphanedPath)!);
             await CreateArchiveAsync(orphanedPath);

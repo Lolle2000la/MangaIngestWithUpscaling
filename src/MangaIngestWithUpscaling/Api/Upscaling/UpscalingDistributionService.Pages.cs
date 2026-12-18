@@ -7,6 +7,7 @@ using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Services.Upscaling;
 using MangaIngestWithUpscaling.Shared.Configuration;
 using MangaIngestWithUpscaling.Shared.Constants;
@@ -1412,7 +1413,66 @@ public partial class UpscalingDistributionService
             return;
         }
 
-        string destination = pageContext.Chapter.UpscaledFullPath!;
+        // A rename can land while the pages are streaming: reload the chapter and its manga so the
+        // archive is assembled at the chapter's current path with the current series metadata.
+        Chapter chapter = pageContext.Chapter;
+        if (dbContext.Entry(chapter).State != EntityState.Detached)
+        {
+            await dbContext.Entry(chapter).ReloadAsync();
+            if (chapter.Manga is not null)
+            {
+                if (dbContext.Entry(chapter.Manga).State != EntityState.Detached)
+                {
+                    await dbContext.Entry(chapter.Manga).ReloadAsync();
+                }
+
+                if (
+                    chapter.Manga.Library is not null
+                    && dbContext.Entry(chapter.Manga.Library).State != EntityState.Detached
+                )
+                {
+                    await dbContext.Entry(chapter.Manga.Library).ReloadAsync();
+                }
+            }
+        }
+
+        string destination = chapter.UpscaledFullPath!;
+        string seriesTitle = chapter.Manga!.PrimaryTitle;
+        string sourcePath = pageContext.SourcePath;
+        if (!File.Exists(sourcePath) && File.Exists(chapter.NotUpscaledFullPath))
+        {
+            // The original archive was moved by a rename after the manifest was resolved; it holds
+            // the same pages, so assemble from its new path instead of failing/restarting.
+            sourcePath = chapter.NotUpscaledFullPath;
+        }
+
+        bool intentionalReupscale =
+            pageContext.Task.Data is UpscaleTask upscaleTask && upscaleTask.UpdateIfProfileNew;
+
+        if (
+            !intentionalReupscale
+            && File.Exists(destination)
+            && await metadataHandling.PagesEqualAsync(sourcePath, destination)
+        )
+        {
+            // A valid upscaled archive already sits at the chapter's current path (e.g. a rename
+            // adopted one). Keep it instead of overwriting it with this worker's output. An
+            // intentional UpdateIfProfileNew re-upscale must never be short-circuited here: its
+            // worker output is what carries the newly requested profile.
+            await UpscaledChapterFileHelper.EnsureSeriesMetadataAsync(
+                metadataHandling,
+                _logger,
+                destination,
+                seriesTitle
+            );
+            chapter.IsUpscaled = true;
+            chapter.UpscalerProfileId = pageContext.Profile!.Id;
+            await dbContext.SaveChangesAsync();
+            await taskProcessor.TaskCompleted(pageContext.Task.Id);
+            _ = chapterChangedNotifier.Notify(chapter, true);
+            return;
+        }
+
         string? destinationDirectory = Path.GetDirectoryName(destination);
         if (destinationDirectory is not null)
         {
@@ -1436,7 +1496,7 @@ public partial class UpscalingDistributionService
         pageStreamSpool.Assemble(
             session,
             pageContext.Identity,
-            pageContext.SourcePath,
+            sourcePath,
             pageContext.Pages,
             replacement.TempPath
         );
@@ -1449,11 +1509,18 @@ public partial class UpscalingDistributionService
 
         replacement.Commit(fileSystem);
 
-        pageContext.Chapter.IsUpscaled = true;
-        pageContext.Chapter.UpscalerProfileId = pageContext.Profile!.Id;
+        await UpscaledChapterFileHelper.EnsureSeriesMetadataAsync(
+            metadataHandling,
+            _logger,
+            destination,
+            seriesTitle
+        );
+
+        chapter.IsUpscaled = true;
+        chapter.UpscalerProfileId = pageContext.Profile!.Id;
         await dbContext.SaveChangesAsync();
         await taskProcessor.TaskCompleted(pageContext.Task.Id);
-        _ = chapterChangedNotifier.Notify(pageContext.Chapter, true);
+        _ = chapterChangedNotifier.Notify(chapter, true);
     }
 
     /// <summary>

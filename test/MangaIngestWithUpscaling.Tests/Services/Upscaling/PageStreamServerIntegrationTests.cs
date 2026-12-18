@@ -173,9 +173,9 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
         builder.Services.AddSingleton<ITaskPersistenceService, TaskPersistenceService>();
         builder.Services.AddSingleton<DistributedUpscaleTaskProcessor>();
         builder.Services.AddSingleton<PageStreamSpool>();
-        builder.Services.AddSingleton<IPageSpoolStore>(sp =>
+        builder.Services.AddSingleton<IPageSpoolStore>(sp => new HookedPageSpoolStore(
             sp.GetRequiredService<PageStreamSpool>()
-        );
+        ));
         builder.Services.AddSingleton<PageContextCache>();
         var fileSystem = new GenericFileSystem();
         builder.Services.AddSingleton<IUpscalerJsonHandlingService>(
@@ -305,6 +305,349 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
             t => t.Id == _taskId,
             TestContext.Current.CancellationToken
         );
+        Assert.Equal(PersistedTaskStatus.Completed, task.Status);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ExistingDestinationWithDifferentPages_IsReplacedByUpscaledOutput()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Directory.CreateDirectory(Path.GetDirectoryName(_upscaledPath)!);
+        using (ZipArchive stale = ZipFile.Open(_upscaledPath, ZipArchiveMode.Create))
+        {
+            WriteEntry(stale, "001.webp", new byte[] { 9, 9, 9 });
+            WriteEntry(stale, "002.webp", new byte[] { 8, 8, 8 });
+        }
+
+        _metadata.PagesEqualAsync(_sourcePath, _upscaledPath).Returns(false);
+
+        var client = new RemoteUpscalingServiceClient(_channel);
+        var worker = new FakeWorkerClient();
+        var sut = CreatePageStreamClient(worker);
+
+        await sut.RunAsync(client, _taskId, _profile, ct);
+
+        // The existing destination does not match the source page set, so the guard must not adopt
+        // it; the worker's assembled output replaces it.
+        Assert.Equal(2, worker.ProcessedPages);
+        using ZipArchive result = ZipFile.OpenRead(_upscaledPath);
+        Assert.Equal(new byte[] { 3, 2, 1 }, ReadEntry(result, "001.webp"));
+        Assert.Equal(new byte[] { 6, 5, 4 }, ReadEntry(result, "002.webp"));
+        await _metadata.Received(1).PagesEqualAsync(_sourcePath, _upscaledPath);
+
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Chapter verified = await verify
+            .Chapters.Include(c => c.Manga)
+            .FirstAsync(c => c.Id == _chapterId, ct);
+        Assert.True(verified.IsUpscaled);
+        PersistedTask task = await verify.PersistedTasks.FirstAsync(t => t.Id == _taskId, ct);
+        Assert.Equal(PersistedTaskStatus.Completed, task.Status);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task IntentionalReupscale_WithNewProfile_OverwritesExistingDestinationInsteadOfAdoptingIt()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Directory.CreateDirectory(Path.GetDirectoryName(_upscaledPath)!);
+        using (ZipArchive stale = ZipFile.Open(_upscaledPath, ZipArchiveMode.Create))
+        {
+            WriteEntry(stale, "001.webp", new byte[] { 9, 9, 9 });
+            WriteEntry(stale, "002.webp", new byte[] { 8, 8, 8 });
+        }
+
+        // Page names match the source, so an unconditional adopted-target guard would keep the
+        // stale bytes while claiming the new profile.
+        _metadata.PagesEqualAsync(_sourcePath, _upscaledPath).Returns(true);
+
+        var newProfile = new SharedUpscalerProfile
+        {
+            Name = "Updated profile",
+            CompressionFormat = SharedCompressionFormat.Webp,
+            ScalingFactor = SharedScaleFactor.TwoX,
+            Quality = 75,
+        };
+        int reupscaleTaskId;
+        await using (ApplicationDbContext context = await _database.CreateContextAsync(ct))
+        {
+            context.UpscalerProfiles.Add(newProfile);
+            Chapter chapter = await context.Chapters.FirstAsync(c => c.Id == _chapterId, ct);
+            chapter.IsUpscaled = true;
+            chapter.UpscalerProfileId = _profile.Id;
+            await context.SaveChangesAsync(ct);
+
+            var task = new PersistedTask
+            {
+                Data = new UpscaleTask
+                {
+                    ChapterId = _chapterId,
+                    UpscalerProfileId = newProfile.Id,
+                    UpdateIfProfileNew = true,
+                },
+                Status = PersistedTaskStatus.Pending,
+            };
+            context.PersistedTasks.Add(task);
+            await context.SaveChangesAsync(ct);
+            reupscaleTaskId = task.Id;
+        }
+
+        var client = new RemoteUpscalingServiceClient(_channel);
+        var worker = new FakeWorkerClient();
+        var sut = CreatePageStreamClient(worker);
+
+        await sut.RunAsync(client, reupscaleTaskId, newProfile, ct);
+
+        Assert.Equal(2, worker.ProcessedPages);
+        using ZipArchive result = ZipFile.OpenRead(_upscaledPath);
+        Assert.Equal(new byte[] { 3, 2, 1 }, ReadEntry(result, "001.webp"));
+        Assert.Equal(new byte[] { 6, 5, 4 }, ReadEntry(result, "002.webp"));
+
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Chapter verified = await verify
+            .Chapters.Include(c => c.Manga)
+            .FirstAsync(c => c.Id == _chapterId, ct);
+        Assert.True(verified.IsUpscaled);
+        Assert.Equal(newProfile.Id, verified.UpscalerProfileId);
+        PersistedTask persistedTask = await verify.PersistedTasks.FirstAsync(
+            t => t.Id == reupscaleTaskId,
+            ct
+        );
+        Assert.Equal(PersistedTaskStatus.Completed, persistedTask.Status);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task AssembleAfterRename_AdoptsValidRenamedTargetWithoutOverwritingIt()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        const string newSeries = "New Series";
+        string newRelative = Path.Combine(newSeries, "Chapter 1.cbz");
+        string newSource = Path.Combine(_root, "not_upscaled", newRelative);
+        string newDestination = Path.Combine(_root, "upscaled", newRelative);
+
+        // A rename moved the original and adopted a valid upscaled archive at the new title path.
+        Directory.CreateDirectory(Path.GetDirectoryName(newSource)!);
+        File.Move(_sourcePath, newSource);
+        Directory.CreateDirectory(Path.GetDirectoryName(newDestination)!);
+        using (ZipArchive zip = ZipFile.Open(newDestination, ZipArchiveMode.Create))
+        {
+            WriteEntry(zip, "001.webp", new byte[] { 9, 9, 9 });
+            WriteEntry(zip, "002.webp", new byte[] { 8, 8, 8 });
+            WriteEntry(
+                zip,
+                "ComicInfo.xml",
+                "<ComicInfo><Title>Chapter 1</Title><Series>Old Series</Series><Number>1</Number></ComicInfo>"u8.ToArray()
+            );
+        }
+
+        await using (ApplicationDbContext context = await _database.CreateContextAsync(ct))
+        {
+            Chapter chapter = await context
+                .Chapters.Include(c => c.Manga)
+                .FirstAsync(c => c.Id == _chapterId, ct);
+            chapter.RelativePath = newRelative;
+            chapter.Manga.PrimaryTitle = newSeries;
+            await context.SaveChangesAsync(ct);
+        }
+
+        _metadata.PagesEqualAsync(newSource, newDestination).Returns(true);
+        _metadata
+            .GetSeriesAndTitleFromComicInfoAsync(newDestination)
+            .Returns(Task.FromResult(new ExtractedMetadata("Old Series", "Chapter 1", "1")));
+
+        var client = new RemoteUpscalingServiceClient(_channel);
+        var worker = new FakeWorkerClient();
+        var sut = CreatePageStreamClient(worker);
+
+        await sut.RunAsync(client, _taskId, _profile, ct);
+
+        // The worker's assembled output (reversed bytes) must not replace the valid adopted archive.
+        Assert.False(File.Exists(_upscaledPath));
+        Assert.True(File.Exists(newDestination));
+        using ZipArchive result = ZipFile.OpenRead(newDestination);
+        Assert.Equal(new byte[] { 9, 9, 9 }, ReadEntry(result, "001.webp"));
+        Assert.Equal(new byte[] { 8, 8, 8 }, ReadEntry(result, "002.webp"));
+        await _metadata
+            .Received(1)
+            .WriteComicInfoAsync(
+                newDestination,
+                Arg.Is<ExtractedMetadata>(m => m.Series == newSeries)
+            );
+
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Chapter verified = await verify
+            .Chapters.Include(c => c.Manga)
+            .FirstAsync(c => c.Id == _chapterId, ct);
+        Assert.Equal(newRelative, verified.RelativePath);
+        Assert.Equal(newSeries, verified.Manga.PrimaryTitle);
+        Assert.True(verified.IsUpscaled);
+        PersistedTask task = await verify.PersistedTasks.FirstAsync(t => t.Id == _taskId, ct);
+        Assert.Equal(PersistedTaskStatus.Completed, task.Status);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task AssemblesAtNewTitlePath_WhenRenameCommitsDuringFinalPageUpload()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var realMetadata = new MetadataHandlingService(
+            Substitute.For<ILogger<MetadataHandlingService>>(),
+            new GenericFileSystem()
+        );
+        _metadata
+            .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
+            .Returns(ci => realMetadata.GetSeriesAndTitleFromComicInfoAsync(ci.Arg<string>()));
+        _metadata
+            .WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>())
+            .Returns(ci =>
+                realMetadata.WriteComicInfoAsync(
+                    ci.ArgAt<string>(0),
+                    ci.ArgAt<ExtractedMetadata>(1)
+                )
+            );
+
+        const string newSeries = "New Series";
+        string newRelative = Path.Combine(newSeries, "Chapter 1.cbz");
+        string newSource = Path.Combine(_root, "not_upscaled", newRelative);
+        string newDestination = Path.Combine(_root, "upscaled", newRelative);
+
+        // The final page's UploadPage RPC resolves its PageContext while the chapter is still under
+        // the old title. Commit the rename from inside the page commit (after that resolution, before
+        // finalize/assembly) so assembly must reload the chapter and fall back to the new source path.
+        var spoolStore = (HookedPageSpoolStore)_app.Services.GetRequiredService<IPageSpoolStore>();
+        bool renamed = false;
+        spoolStore.OnPageCommitted = pageIndex =>
+        {
+            if (pageIndex != 1 || renamed)
+            {
+                return;
+            }
+
+            Directory.CreateDirectory(Path.GetDirectoryName(newSource)!);
+            File.Move(_sourcePath, newSource);
+            using ApplicationDbContext context = _database.CreateContext();
+            Chapter chapter = context.Chapters.Include(c => c.Manga).First(c => c.Id == _chapterId);
+            chapter.RelativePath = newRelative;
+            chapter.Manga.PrimaryTitle = newSeries;
+            context.SaveChanges();
+            renamed = true;
+        };
+
+        var client = new RemoteUpscalingServiceClient(_channel);
+        var worker = new FakeWorkerClient();
+        var sut = CreatePageStreamClient(worker);
+
+        await sut.RunAsync(client, _taskId, _profile, ct);
+
+        Assert.True(renamed);
+        Assert.False(File.Exists(_sourcePath));
+        Assert.True(File.Exists(newSource));
+        Assert.False(File.Exists(_upscaledPath));
+        Assert.True(File.Exists(newDestination));
+
+        using ZipArchive result = ZipFile.OpenRead(newDestination);
+        Assert.Equal(new byte[] { 3, 2, 1 }, ReadEntry(result, "001.webp"));
+        Assert.Equal(new byte[] { 6, 5, 4 }, ReadEntry(result, "002.webp"));
+        Assert.Contains(result.Entries, e => e.FullName == "upscaler.json");
+        ExtractedMetadata metadata = await realMetadata.GetSeriesAndTitleFromComicInfoAsync(
+            newDestination
+        );
+        Assert.Equal(newSeries, metadata.Series);
+
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Chapter verified = await verify
+            .Chapters.Include(c => c.Manga)
+            .FirstAsync(c => c.Id == _chapterId, ct);
+        Assert.Equal(newRelative, verified.RelativePath);
+        Assert.Equal(newSeries, verified.Manga.PrimaryTitle);
+        Assert.True(verified.IsUpscaled);
+        PersistedTask task = await verify.PersistedTasks.FirstAsync(t => t.Id == _taskId, ct);
+        Assert.Equal(PersistedTaskStatus.Completed, task.Status);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task AdoptsRenamedTargetAgainstStillExistingOldSource_WhenDbRenamePrecedesOriginalMove()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        const string newSeries = "New Series";
+        string newRelative = Path.Combine(newSeries, "Chapter 1.cbz");
+        string newSource = Path.Combine(_root, "not_upscaled", newRelative);
+        string newDestination = Path.Combine(_root, "upscaled", newRelative);
+
+        // A valid adopted archive already exists at the new-title path.
+        Directory.CreateDirectory(Path.GetDirectoryName(newDestination)!);
+        using (ZipArchive zip = ZipFile.Open(newDestination, ZipArchiveMode.Create))
+        {
+            WriteEntry(zip, "001.webp", new byte[] { 9, 9, 9 });
+            WriteEntry(zip, "002.webp", new byte[] { 8, 8, 8 });
+            WriteEntry(
+                zip,
+                "ComicInfo.xml",
+                "<ComicInfo><Title>Chapter 1</Title><Series>Old Series</Series><Number>1</Number></ComicInfo>"u8.ToArray()
+            );
+        }
+
+        // Production rename order commits the DB row before moving the original. During the final
+        // page upload (after the old PageContext was resolved), update the DB title/RelativePath but
+        // deliberately leave the old original in place; the new NotUpscaledFullPath does not exist.
+        var spoolStore = (HookedPageSpoolStore)_app.Services.GetRequiredService<IPageSpoolStore>();
+        bool renamed = false;
+        spoolStore.OnPageCommitted = pageIndex =>
+        {
+            if (pageIndex != 1 || renamed)
+            {
+                return;
+            }
+
+            using ApplicationDbContext context = _database.CreateContext();
+            Chapter chapter = context.Chapters.Include(c => c.Manga).First(c => c.Id == _chapterId);
+            chapter.RelativePath = newRelative;
+            chapter.Manga.PrimaryTitle = newSeries;
+            context.SaveChanges();
+            renamed = true;
+        };
+
+        // Equality must be checked against the old source path actually used for assembly, not the
+        // not-yet-moved new path.
+        _metadata.PagesEqualAsync(_sourcePath, newDestination).Returns(true);
+        _metadata
+            .GetSeriesAndTitleFromComicInfoAsync(newDestination)
+            .Returns(Task.FromResult(new ExtractedMetadata("Old Series", "Chapter 1", "1")));
+
+        var client = new RemoteUpscalingServiceClient(_channel);
+        var worker = new FakeWorkerClient();
+        var sut = CreatePageStreamClient(worker);
+
+        await sut.RunAsync(client, _taskId, _profile, ct);
+
+        Assert.True(renamed);
+        Assert.True(File.Exists(_sourcePath));
+        Assert.False(File.Exists(newSource));
+        Assert.True(File.Exists(newDestination));
+        Assert.False(File.Exists(_upscaledPath));
+
+        // The valid adopted target keeps its bytes; the worker's output must not replace it.
+        using ZipArchive result = ZipFile.OpenRead(newDestination);
+        Assert.Equal(new byte[] { 9, 9, 9 }, ReadEntry(result, "001.webp"));
+        Assert.Equal(new byte[] { 8, 8, 8 }, ReadEntry(result, "002.webp"));
+        await _metadata.Received(1).PagesEqualAsync(_sourcePath, newDestination);
+        await _metadata
+            .Received(1)
+            .WriteComicInfoAsync(
+                newDestination,
+                Arg.Is<ExtractedMetadata>(m => m.Series == newSeries)
+            );
+
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Chapter verified = await verify
+            .Chapters.Include(c => c.Manga)
+            .FirstAsync(c => c.Id == _chapterId, ct);
+        Assert.Equal(newRelative, verified.RelativePath);
+        Assert.Equal(newSeries, verified.Manga.PrimaryTitle);
+        Assert.True(verified.IsUpscaled);
+        PersistedTask task = await verify.PersistedTasks.FirstAsync(t => t.Id == _taskId, ct);
         Assert.Equal(PersistedTaskStatus.Completed, task.Status);
     }
 
@@ -1812,6 +2155,99 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
         );
         await call.RequestStream.CompleteAsync();
         return await call.ResponseAsync;
+    }
+
+    /// <summary>
+    /// Delegates to the real PageStreamSpool and exposes a deterministic post-commit hook so a test
+    /// can mutate the chapter (e.g. commit a rename) between page-context resolution and assembly.
+    /// </summary>
+    private sealed class HookedPageSpoolStore(IPageSpoolStore inner) : IPageSpoolStore
+    {
+        public Action<int>? OnPageCommitted { get; set; }
+
+        public PageStreamSession GetOrCreateSession(
+            int taskId,
+            string identity,
+            string engineIdentity,
+            int pageCount
+        ) => inner.GetOrCreateSession(taskId, identity, engineIdentity, pageCount);
+
+        public PageStreamSession? TryGetSession(int taskId) => inner.TryGetSession(taskId);
+
+        public IReadOnlyCollection<int> GetCompletedPages(PageStreamSession session) =>
+            inner.GetCompletedPages(session);
+
+        public FileStream BeginPageWrite(
+            PageStreamSession session,
+            int pageIndex,
+            out string tempPath
+        ) => inner.BeginPageWrite(session, pageIndex, out tempPath);
+
+        public CommitPageResult TryCommitPage(
+            PageStreamSession session,
+            string expectedIdentity,
+            string expectedEngineIdentity,
+            int pageIndex,
+            string tempPath,
+            long size = 0
+        )
+        {
+            CommitPageResult result = inner.TryCommitPage(
+                session,
+                expectedIdentity,
+                expectedEngineIdentity,
+                pageIndex,
+                tempPath,
+                size
+            );
+            if (result == CommitPageResult.Committed)
+            {
+                OnPageCommitted?.Invoke(pageIndex);
+            }
+
+            return result;
+        }
+
+        public ReserveInFlightResult TryReserveInFlight(
+            PageStreamSession session,
+            int pageIndex,
+            long bytes,
+            out long generation
+        ) => inner.TryReserveInFlight(session, pageIndex, bytes, out generation);
+
+        public void ReleaseInFlight(PageStreamSession session, long generation, long bytes) =>
+            inner.ReleaseInFlight(session, generation, bytes);
+
+        public bool IsComplete(PageStreamSession session) => inner.IsComplete(session);
+
+        public bool TryBeginAssembly(PageStreamSession session, string expectedIdentity) =>
+            inner.TryBeginAssembly(session, expectedIdentity);
+
+        public bool IsFinalized(PageStreamSession session) => inner.IsFinalized(session);
+
+        public void EndAssembly(PageStreamSession session) => inner.EndAssembly(session);
+
+        public void ForgetMissingPages(PageStreamSession session) =>
+            inner.ForgetMissingPages(session);
+
+        public void Assemble(
+            PageStreamSession session,
+            string expectedIdentity,
+            string sourcePath,
+            IReadOnlyList<SpoolPageDescriptor> pages,
+            string destinationPath
+        ) => inner.Assemble(session, expectedIdentity, sourcePath, pages, destinationPath);
+
+        public void AssemblePagesOnly(
+            PageStreamSession session,
+            string expectedIdentity,
+            IReadOnlyList<SpoolPageDescriptor> pages,
+            string destinationPath
+        ) => inner.AssemblePagesOnly(session, expectedIdentity, pages, destinationPath);
+
+        public string? Detach(PageStreamSession session) => inner.Detach(session);
+
+        public void DeleteDirectory(string directory) => inner.DeleteDirectory(directory);
     }
 
     /// <summary>
