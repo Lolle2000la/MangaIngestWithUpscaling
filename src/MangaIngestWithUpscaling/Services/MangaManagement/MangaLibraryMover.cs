@@ -358,13 +358,20 @@ public class MangaLibraryMover(
             return;
         }
 
-        // All file moves succeeded; now update the database and save once. A save failure moves the
-        // files back and restores the entity values so the row is never aimed at a missing target.
+        // All file moves succeeded; now update the database and save once. The save runs under the
+        // library mutation gate for both libraries and publishes its version only after it commits,
+        // so a snapshot cannot capture the moved rows with a still-current pre-save version.
+        // A save failure moves the files back and restores the entity values so the row is never
+        // aimed at a missing target.
         var previousLibrary = oldLibrary;
         int previousLibraryId = manga.LibraryId;
         var previousRelativePaths = movePlan.ToDictionary(
             plan => plan.Chapter,
             plan => plan.Chapter.RelativePath
+        );
+        string?[] graphRoots = LibraryGraphMutationVersioning.ConfiguredRoots(
+            oldLibrary,
+            targetLibrary
         );
 
         try
@@ -376,7 +383,12 @@ public class MangaLibraryMover(
                 plan.Chapter.RelativePath = plan.TargetRelativePath;
             }
 
-            await dbContext.SaveChangesAsync(cancellationToken);
+            await LibraryGraphMutationVersioning.SaveGraphChangesAsync(
+                dbContext,
+                graphRoots,
+                ct => dbContext.SaveChangesAsync(ct),
+                cancellationToken
+            );
         }
         catch (Exception ex)
         {

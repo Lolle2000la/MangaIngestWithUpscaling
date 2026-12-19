@@ -409,72 +409,96 @@ public class MangaMerger(
             return;
         }
 
-        // Step 2: Perform database operations in a transaction
-        await using IDbContextTransaction transaction =
-            await dbContext.Database.BeginTransactionAsync(cancellationToken);
+        // Step 2: Perform database operations in a transaction. The library mutation gate for every
+        // affected library is held across the commit and the version publication, so a snapshot
+        // cannot capture the committed rows with the pre-commit version and a failed/rolled-back
+        // transaction publishes nothing.
+        string?[] graphRoots = LibraryGraphMutationVersioning.ConfiguredRoots(
+            new[] { primary.Library! }
+                .Concat(mergeOperations.Select(operation => operation.SourceManga.Library))
+                .ToArray()
+        );
+        LibraryMutationBatch? mergeBatch = null;
         try
         {
-            // Update chapter associations in the database
-            foreach (var operation in mergeOperations)
+            mergeBatch = await LibraryArchiveMutationGate.AcquireBatchAsync(
+                graphRoots,
+                cancellationToken
+            );
+            await using IDbContextTransaction transaction =
+                await dbContext.Database.BeginTransactionAsync(cancellationToken);
+            try
             {
-                foreach (var chapterMove in operation.ChapterMoves)
+                // Update chapter associations in the database
+                foreach (var operation in mergeOperations)
                 {
-                    chapterMove.Chapter.RelativePath = chapterMove.NewRelativePath;
-                    chapterMove.Chapter.Manga = primary;
-                    chapterMove.Chapter.MangaId = primary.Id;
-                    primary.Chapters.Add(chapterMove.Chapter);
-                    operation.SourceManga.Chapters.Remove(chapterMove.Chapter);
-                }
-            }
-
-            // Remove mangas that have no chapters left and handle alternative titles
-            foreach (var manga in mangasToRemove)
-            {
-                var operation = mergeOperations.First(o => o.SourceManga == manga);
-
-                dbContext.MangaSeries.Remove(manga);
-
-                // Transfer alternative titles using EF Core's recommended approach
-                // Phase 1: Remove all existing alternative titles from source
-                foreach (var title in manga.OtherTitles.ToList())
-                {
-                    manga.OtherTitles.Remove(title);
-                }
-
-                // Save changes to delete the old entities first
-                await dbContext.SaveChangesAsync(cancellationToken);
-
-                // Phase 2: Create new alternative title entities with correct principal
-                foreach (var titleText in operation.TitlesToTransfer)
-                {
-                    // Avoid duplicates across multiple merged sources in the same transaction
-                    if (
-                        !primary.OtherTitles.Any(t =>
-                            string.Equals(t.Title, titleText, StringComparison.Ordinal)
-                        )
-                    )
+                    foreach (var chapterMove in operation.ChapterMoves)
                     {
-                        primary.OtherTitles.Add(
-                            new MangaAlternativeTitle
-                            {
-                                Title = titleText,
-                                Manga = primary,
-                                MangaId = primary.Id,
-                            }
-                        );
+                        chapterMove.Chapter.RelativePath = chapterMove.NewRelativePath;
+                        chapterMove.Chapter.Manga = primary;
+                        chapterMove.Chapter.MangaId = primary.Id;
+                        primary.Chapters.Add(chapterMove.Chapter);
+                        operation.SourceManga.Chapters.Remove(chapterMove.Chapter);
                     }
                 }
-            }
 
-            // Save all database changes
-            await dbContext.SaveChangesAsync(cancellationToken);
-            await transaction.CommitAsync(cancellationToken);
+                // Remove mangas that have no chapters left and handle alternative titles
+                foreach (var manga in mangasToRemove)
+                {
+                    var operation = mergeOperations.First(o => o.SourceManga == manga);
+
+                    dbContext.MangaSeries.Remove(manga);
+
+                    // Transfer alternative titles using EF Core's recommended approach
+                    // Phase 1: Remove all existing alternative titles from source
+                    foreach (var title in manga.OtherTitles.ToList())
+                    {
+                        manga.OtherTitles.Remove(title);
+                    }
+
+                    // Save changes to delete the old entities first
+                    await dbContext.SaveChangesAsync(cancellationToken);
+
+                    // Phase 2: Create new alternative title entities with correct principal
+                    foreach (var titleText in operation.TitlesToTransfer)
+                    {
+                        // Avoid duplicates across multiple merged sources in the same transaction
+                        if (
+                            !primary.OtherTitles.Any(t =>
+                                string.Equals(t.Title, titleText, StringComparison.Ordinal)
+                            )
+                        )
+                        {
+                            primary.OtherTitles.Add(
+                                new MangaAlternativeTitle
+                                {
+                                    Title = titleText,
+                                    Manga = primary,
+                                    MangaId = primary.Id,
+                                }
+                            );
+                        }
+                    }
+                }
+
+                // Save all database changes
+                await dbContext.SaveChangesAsync(cancellationToken);
+                await transaction.CommitAsync(cancellationToken);
+                mergeBatch.PublishMutationVersion();
+            }
+            catch (Exception ex)
+            {
+                await transaction.RollbackAsync(cancellationToken);
+                logger.LogError(
+                    ex,
+                    "Database transaction failed during manga merge. Rolling back."
+                );
+                throw;
+            }
         }
-        catch (Exception ex)
+        finally
         {
-            await transaction.RollbackAsync(cancellationToken);
-            logger.LogError(ex, "Database transaction failed during manga merge. Rolling back.");
-            throw;
+            mergeBatch?.Dispose();
         }
 
         // Step 3: If database transaction succeeded, perform file operations and metadata updates

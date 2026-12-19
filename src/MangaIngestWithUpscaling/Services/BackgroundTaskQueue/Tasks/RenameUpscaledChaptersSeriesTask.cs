@@ -1,6 +1,7 @@
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
+using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using Microsoft.EntityFrameworkCore;
@@ -86,9 +87,10 @@ public class RenameUpscaledChaptersSeriesTask : BaseTask, IChapterTask
             throw new InvalidOperationException(localizer["Error_ChapterFileNotFound"]);
         }
 
+        Library currentLibrary = chapter.Manga.Library;
         OriginalArchiveIndex protectedOriginals = await OriginalArchiveIndex.LoadForLibraryAsync(
             dbContext,
-            chapter.Manga.Library,
+            currentLibrary,
             cancellationToken
         );
 
@@ -97,19 +99,19 @@ public class RenameUpscaledChaptersSeriesTask : BaseTask, IChapterTask
         // the old library's originals in the protection index so an internal symlink there to
         // another old-library original is refused before any mutation (Apply re-resolves the same
         // source root for the actual relocation).
-        string? currentUpscaledRoot = chapter.Manga.Library.UpscaledLibraryPath;
+        string? currentUpscaledRoot = currentLibrary.UpscaledLibraryPath;
+        MangaMetadataChanger.UscaledSourceLibrary? sourceLibrary = null;
         if (
             !string.IsNullOrWhiteSpace(currentUpscaledRoot)
             && !ArchiveFileSafety.IsStrictlyUnderDirectory(origChapterPath, currentUpscaledRoot)
         )
         {
-            MangaMetadataChanger.UscaledSourceLibrary? sourceLibrary =
-                await MangaMetadataChanger.TryResolveUpscaledSourceLibraryAsync(
-                    dbContext,
-                    chapter.Manga.Library,
-                    origChapterPath,
-                    cancellationToken
-                );
+            sourceLibrary = await MangaMetadataChanger.TryResolveUpscaledSourceLibraryAsync(
+                dbContext,
+                currentLibrary,
+                origChapterPath,
+                cancellationToken
+            );
             if (sourceLibrary is not null)
             {
                 OriginalArchiveIndex sourceLibraryOriginals =
@@ -138,23 +140,78 @@ public class RenameUpscaledChaptersSeriesTask : BaseTask, IChapterTask
             }
         }
 
-        ArchiveDecision sourceProtection = protectedOriginals.Evaluate(
-            origChapterPath,
-            chapter.Id,
-            operationTargetsOwnOriginal: false,
-            logger
-        );
-        string? chapterUpscaledPath = chapter.UpscaledFullPath;
-        ArchiveDecision targetProtection =
-            sourceProtection.Action == ArchiveMutationDecision.Proceed
-            && !string.IsNullOrWhiteSpace(chapterUpscaledPath)
-                ? protectedOriginals.Evaluate(
-                    chapterUpscaledPath!,
-                    chapter.Id,
-                    operationTargetsOwnOriginal: false,
-                    logger
-                )
-                : sourceProtection;
+        // Pre-flight evaluation must run against an index freshly loaded and validated under the
+        // held library mutation gate. A snapshot captured before a completed mutation is replaced by
+        // that fresh load instead of causing a stale refusal; if no fresh versioned snapshot can be
+        // obtained the task still fails closed.
+        string?[] preflightRoots = LibraryMutationValidation
+            .ConfiguredRoots(currentLibrary)
+            .Concat(
+                sourceLibrary is null
+                    ? Array.Empty<string?>()
+                    : LibraryMutationValidation.ConfiguredRoots(sourceLibrary.Library)
+            )
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        LibraryMutationSession? acquiredPreflightSession =
+            await LibraryMutationSession.TryAcquireAsync(
+                preflightRoots,
+                snapshot: protectedOriginals,
+                freshOriginalsLoader: async ct =>
+                {
+                    OriginalArchiveIndex currentOriginals =
+                        await OriginalArchiveIndex.LoadForLibraryAsync(
+                            dbContext,
+                            currentLibrary,
+                            ct
+                        );
+                    if (sourceLibrary is null)
+                    {
+                        return currentOriginals;
+                    }
+
+                    OriginalArchiveIndex sourceOriginals =
+                        await OriginalArchiveIndex.LoadForLibraryAsync(
+                            dbContext,
+                            sourceLibrary.Library,
+                            ct
+                        );
+                    return OriginalArchiveIndex.Combine(currentOriginals, sourceOriginals);
+                },
+                logger,
+                cancellationToken
+            );
+        if (acquiredPreflightSession is null)
+        {
+            string message =
+                $"Refusing to rename upscaled chapter {chapter.Id} ({chapter.FileName}) to title '{NewTitle}': no complete fresh versioned original archive index is available under the library mutation gate for pre-flight validation. No files were moved or deleted.";
+            logger.LogError(message);
+            throw new InvalidOperationException(message);
+        }
+
+        ArchiveDecision sourceProtection;
+        ArchiveDecision targetProtection;
+        await using (LibraryMutationSession preflightSession = acquiredPreflightSession)
+        {
+            string? chapterUpscaledPath = chapter.UpscaledFullPath;
+            sourceProtection = preflightSession.Index.Evaluate(
+                origChapterPath,
+                chapter.Id,
+                operationTargetsOwnOriginal: false,
+                logger
+            );
+            targetProtection =
+                sourceProtection.Action == ArchiveMutationDecision.Proceed
+                && !string.IsNullOrWhiteSpace(chapterUpscaledPath)
+                    ? preflightSession.Index.Evaluate(
+                        chapterUpscaledPath!,
+                        chapter.Id,
+                        operationTargetsOwnOriginal: false,
+                        logger
+                    )
+                    : sourceProtection;
+        }
+
         if (
             sourceProtection.Action != ArchiveMutationDecision.Proceed
             || targetProtection.Action != ArchiveMutationDecision.Proceed

@@ -6,6 +6,7 @@ using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.Analysis;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Shared.Data.Analysis;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.ChapterRecognition;
@@ -241,7 +242,12 @@ public class ChapterMergeCoordinator(
                 );
             }
 
-            await dbContext.SaveChangesAsync(cancellationToken);
+            await LibraryGraphMutationVersioning.SaveGraphChangesAsync(
+                dbContext,
+                ChapterMergeLibraryMutation.Roots(library),
+                ct => dbContext.SaveChangesAsync(ct),
+                cancellationToken
+            );
 
             // Ownership changed: reload the original index from the database before validating and
             // deleting any consumed input files. If the reload fails, preserve every file.
@@ -469,7 +475,12 @@ public class ChapterMergeCoordinator(
                 cancellationToken
             );
 
-            await dbContext.SaveChangesAsync(cancellationToken);
+            await LibraryGraphMutationVersioning.SaveGraphChangesAsync(
+                dbContext,
+                ChapterMergeLibraryMutation.Roots(library),
+                ct => dbContext.SaveChangesAsync(ct),
+                cancellationToken
+            );
 
             // Ownership changed: reload the original index from the database before validating and
             // deleting any consumed input files (the new merged row is now an original to protect).
@@ -740,7 +751,12 @@ public class ChapterMergeCoordinator(
         }
 
         // Save all database changes
-        await dbContext.SaveChangesAsync(cancellationToken);
+        await LibraryGraphMutationVersioning.SaveGraphChangesAsync(
+            dbContext,
+            ChapterMergeLibraryMutation.Roots(library),
+            ct => dbContext.SaveChangesAsync(ct),
+            cancellationToken
+        );
 
         // Ownership changed: reload the original index from the database before validating and
         // deleting any consumed input files.

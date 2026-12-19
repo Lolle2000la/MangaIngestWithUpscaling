@@ -967,6 +967,89 @@ public class MangaLibraryMoverTests : IAsyncDisposable
         Assert.All(targetRoots, root => Assert.False(LibraryArchiveMutationGate.IsTracked(root)));
     }
 
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task MoveMangaAsync_WhileLoaderLoadsAfterDatabaseCommit_InvalidatesCapturedSnapshotAndPublishesVersion()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using TestDatabase database = TestDatabaseFactory.Create();
+        Library sourceLibrary = CreateTestLibrary("Gap Source");
+        Library targetLibrary = CreateTestLibrary("Gap Target");
+        Manga manga = CreateTestManga(sourceLibrary, "Test Manga");
+        Chapter chapter = CreateTestChapter(manga, "chapter1.cbz");
+        manga.Chapters.Add(chapter);
+        await using (ApplicationDbContext seed = await database.CreateContextAsync(ct))
+        {
+            seed.Libraries.AddRange(sourceLibrary, targetLibrary);
+            seed.MangaSeries.Add(manga);
+            await seed.SaveChangesAsync(ct);
+        }
+
+        string sourcePath = Path.Combine(
+            sourceLibrary.NotUpscaledLibraryPath,
+            chapter.RelativePath
+        );
+        Directory.CreateDirectory(Path.GetDirectoryName(sourcePath)!);
+        await File.WriteAllTextAsync(sourcePath, "chapter-content", ct);
+        string targetRelative = ChapterArchivePath.Relative("Test Manga", chapter.FileName);
+        string targetPath = Path.Combine(targetLibrary.NotUpscaledLibraryPath, targetRelative);
+
+        var observer = new LibrarySaveGapObserver(database, () => targetLibrary);
+        await using ApplicationDbContext db = MutationGateTestSupport.CreateContextWithInterceptor(
+            database,
+            observer
+        );
+        Manga trackedManga = await db
+            .MangaSeries.Include(m => m.Library)
+            .Include(m => m.Chapters)
+            .FirstAsync(m => m.Id == manga.Id, ct);
+        Library trackedTarget = await db.Libraries.FirstAsync(l => l.Id == targetLibrary.Id, ct);
+        var mover = new MangaLibraryMover(
+            Substitute.For<ILogger<MangaLibraryMover>>(),
+            db,
+            Substitute.For<ITaskQueue>(),
+            new GenericFileSystem()
+        );
+        long beforeTarget = MutationGateTestSupport.Version(targetLibrary.NotUpscaledLibraryPath);
+        long beforeSource = MutationGateTestSupport.Version(sourceLibrary.NotUpscaledLibraryPath);
+
+        await mover.MoveMangaAsync(trackedManga, trackedTarget, ct);
+
+        OriginalArchiveIndex gapSnapshot = Assert.Single(observer.Snapshots);
+        Assert.Contains(gapSnapshot.Entries, entry =>
+            entry.ChapterId == trackedManga.Chapters.Single().Id
+            && PathsEqual(entry.Path, targetPath)
+        );
+        GraphVersionAssertions.AssertSnapshotStale(gapSnapshot, targetPath);
+        Assert.True(
+            MutationGateTestSupport.Version(targetLibrary.NotUpscaledLibraryPath) > beforeTarget
+        );
+        Assert.True(
+            MutationGateTestSupport.Version(sourceLibrary.NotUpscaledLibraryPath) > beforeSource
+        );
+        await GraphVersionAssertions.AssertFreshIndexConsistentAsync(
+            database,
+            targetLibrary,
+            fresh =>
+                fresh.Entries.Any(entry =>
+                    entry.ChapterId == trackedManga.Chapters.Single().Id
+                    && PathsEqual(entry.Path, targetPath)
+                ),
+            ct
+        );
+        Assert.Equal(targetRelative, trackedManga.Chapters.Single().RelativePath);
+        Assert.True(File.Exists(targetPath));
+    }
+
+    private static bool PathsEqual(string first, string second) =>
+        string.Equals(
+            Path.GetFullPath(first),
+            Path.GetFullPath(second),
+            OperatingSystem.IsWindows()
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal
+        );
+
     private Library CreateTestLibrary(string name, bool hasUpscaledPath = true)
     {
         var notUpscaledPath = Path.Combine(_tempDir, $"{name}_not_upscaled");

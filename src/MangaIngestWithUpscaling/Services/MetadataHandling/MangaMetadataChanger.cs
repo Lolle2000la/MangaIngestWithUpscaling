@@ -4,6 +4,7 @@ using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.Integrations;
 using MangaIngestWithUpscaling.Services.LibraryIntegrity;
 using MangaIngestWithUpscaling.Shared.Helpers;
@@ -248,7 +249,18 @@ public class MangaMetadataChanger(
                 entry.Property(c => c.RelativePath).IsModified = true;
             }
 
-            await dbContext.SaveChangesAsync();
+            string?[] graphRoots = resolvedSourceLibrary is null
+                ? BuildLibraryRoots(chapter.Manga.Library)
+                : BuildLibraryRoots(chapter.Manga.Library)
+                    .Concat(BuildLibraryRoots(resolvedSourceLibrary.Library))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToArray();
+            await LibraryGraphMutationVersioning.SaveGraphChangesAsync(
+                dbContext,
+                graphRoots,
+                ct => dbContext.SaveChangesAsync(ct),
+                CancellationToken.None
+            );
         }
 
         if (needsIntegrityRecovery)
@@ -359,6 +371,43 @@ public class MangaMetadataChanger(
             );
             return RenameResult.Cancelled;
         }
+
+        // Acquire the library mutation session and reload the original index under its held gate
+        // before pre-flight evaluation. A snapshot loaded before a completed mutation is replaced
+        // here so the pre-flight checks never refuse from a stale pre-epoch snapshot, while an
+        // unavailable fresh loader/snapshot still fails closed.
+        string[] renameLibraryRoots = BuildLibraryRoots(manga.Library);
+        if (renameLibraryRoots.Length == 0)
+        {
+            logger.LogError(
+                "Refusing to rename manga {MangaId} ({PrimaryTitle}) because the library has no configured root to synchronise library mutations for. No database or file changes were made.",
+                manga.Id,
+                manga.PrimaryTitle
+            );
+            return RenameResult.Cancelled;
+        }
+
+        LibraryMutationSession? acquiredRenameSession =
+            await LibraryMutationSession.TryAcquireAsync(
+                renameLibraryRoots,
+                protectedOriginals,
+                token => OriginalArchiveIndex.LoadForLibraryAsync(dbContext, manga.Library, token),
+                logger,
+                cancellationToken
+            );
+        if (acquiredRenameSession is null)
+        {
+            logger.LogError(
+                "Refusing to rename manga {MangaId} ({PrimaryTitle}) because a fresh versioned original archive index could not be validated under the library mutation gate. No database or file changes were made.",
+                manga.Id,
+                manga.PrimaryTitle
+            );
+            return RenameResult.Cancelled;
+        }
+
+        await using LibraryMutationSession renameSession = acquiredRenameSession;
+        LibraryMutationBatch renameBatch = renameSession.Batch;
+        protectedOriginals = renameSession.Index;
 
         // The index describes the originals' pre-move locations. The title/path transaction commits
         // before files move, so reloading rows then would point at the new title and neither prove
@@ -691,41 +740,6 @@ public class MangaMetadataChanger(
             );
         }
 
-        string[] renameLibraryRoots = BuildLibraryRoots(manga.Library);
-        if (renameLibraryRoots.Length == 0)
-        {
-            logger.LogError(
-                "Refusing to rename manga {MangaId} ({PrimaryTitle}) because the library has no configured root to synchronise library mutations for. No database or file changes were made.",
-                manga.Id,
-                manga.PrimaryTitle
-            );
-            return RenameResult.Cancelled;
-        }
-
-        LibraryMutationSession? acquiredRenameSession =
-            await LibraryMutationSession.TryAcquireAsync(
-                renameLibraryRoots,
-                protectedOriginals,
-                token => OriginalArchiveIndex.LoadForLibraryAsync(dbContext, manga.Library, token),
-                logger,
-                cancellationToken
-            );
-        if (acquiredRenameSession is null)
-        {
-            logger.LogError(
-                "Refusing to rename manga {MangaId} ({PrimaryTitle}) because a fresh versioned original archive index could not be validated under the library mutation gate. No database or file changes were made.",
-                manga.Id,
-                manga.PrimaryTitle
-            );
-            return RenameResult.Cancelled;
-        }
-
-        await using LibraryMutationSession renameSession = acquiredRenameSession;
-        LibraryMutationBatch renameBatch = renameSession.Batch;
-        protectedOriginals = renameSession.Index;
-        protectedOriginalEntries = protectedOriginals.Entries.ToList();
-        protectedOriginalSnapshotDirty = false;
-
         // Step 2: Perform database operations in a transaction
         progress?.Report(
             new MangaRenameProgress(renameOperations.Count, 0, RenamePhase.Moving, null)
@@ -744,13 +758,19 @@ public class MangaMetadataChanger(
                 operation.Chapter.RelativePath = operation.NewRelativePath;
             }
 
+            bool databaseGraphChanged = LibraryGraphMutationVersioning.HasGraphChanges(dbContext);
+
             // Save all database changes
             await dbContext.SaveChangesAsync(cancellationToken);
             await transaction.CommitAsync(cancellationToken);
             // The committed title/relative-path rows are the first library graph mutation of this
             // rename epoch; mark before any filesystem mutation so the version advances even on a
-            // partial outcome while the library gate is still held.
-            renameSession.MarkMutationStarting();
+            // partial outcome while the library gate is still held. A no-op save publishes nothing
+            // here (only a later actual directory deletion below may mark the session).
+            if (databaseGraphChanged)
+            {
+                renameSession.MarkMutationStarting();
+            }
         }
         catch (Exception ex)
         {
@@ -1163,6 +1183,11 @@ public class MangaMetadataChanger(
             // Clean up empty source directory
             if (sourceDir != null)
             {
+                if (IsDeletableEmptyDirectory(sourceDir))
+                {
+                    renameSession.MarkMutationStarting();
+                }
+
                 FileSystemHelpers.DeleteIfEmpty(sourceDir, logger);
             }
         }
@@ -1174,22 +1199,26 @@ public class MangaMetadataChanger(
             await TryEnqueueIntegrityRecoveryAsync(manga.Library);
         }
 
-        // Clean up empty subdirectories in library paths
-        _ = Task.Run(() =>
+        // Clean up empty subdirectories in library paths while the rename session still holds the
+        // library gate and publishes the mutation version on disposal. Only mark when a deletion
+        // is actually attempted so a no-op rename with no empty directories publishes nothing.
+        var pathsToClean = new[]
         {
-            var pathsToClean = new[]
+            manga.Library.NotUpscaledLibraryPath,
+            manga.Library.UpscaledLibraryPath,
+        }
+            .Where(path => !string.IsNullOrWhiteSpace(path))
+            .Distinct(StringComparer.OrdinalIgnoreCase);
+        foreach (string? libraryPath in pathsToClean)
+        {
+            if (!HasEmptySubdirectory(libraryPath!))
             {
-                manga.Library.NotUpscaledLibraryPath,
-                manga.Library.UpscaledLibraryPath,
+                continue;
             }
-                .Where(path => path != null)
-                .Distinct();
 
-            foreach (var libraryPath in pathsToClean)
-            {
-                FileSystemHelpers.DeleteEmptySubfolders(libraryPath!, logger);
-            }
-        });
+            renameSession.MarkMutationStarting();
+            FileSystemHelpers.DeleteEmptySubfolders(libraryPath!, logger);
+        }
 
         progress?.Report(
             new MangaRenameProgress(
@@ -1574,6 +1603,50 @@ public class MangaMetadataChanger(
                 targetDirectory
             );
         }
+    }
+
+    private static bool IsDeletableEmptyDirectory(string directory)
+    {
+        try
+        {
+            return Directory.Exists(directory)
+                && !TempSiblingPath.ContainsSafetyArtifact(directory)
+                && !Directory.EnumerateFileSystemEntries(directory).Any();
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool HasEmptySubdirectory(string root)
+    {
+        try
+        {
+            if (!Directory.Exists(root))
+            {
+                return false;
+            }
+
+            foreach (string directory in Directory.GetDirectories(root))
+            {
+                if (HasEmptySubdirectory(directory))
+                {
+                    return true;
+                }
+
+                if (!Directory.EnumerateFileSystemEntries(directory).Any())
+                {
+                    return true;
+                }
+            }
+        }
+        catch
+        {
+            return false;
+        }
+
+        return false;
     }
 
     private async Task TryEnqueueIntegrityRecoveryAsync(Library library)

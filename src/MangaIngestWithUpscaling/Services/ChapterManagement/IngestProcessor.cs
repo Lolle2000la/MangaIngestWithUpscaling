@@ -23,6 +23,7 @@ using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.ChangeTracking;
 using Microsoft.Extensions.Localization;
 
 namespace MangaIngestWithUpscaling.Services.ChapterManagement;
@@ -855,6 +856,23 @@ public partial class IngestProcessor(
                     IsUpscaled = false,
                 };
 
+                string? mergeInfoPayload = null;
+                ExtractedMetadata? cleanMergeMetadata = null;
+                if (renamedChapter.Metadata.ChapterTitle?.Contains("__MERGE_INFO__") == true)
+                {
+                    string[] mergeInfoParts = renamedChapter.Metadata.ChapterTitle.Split(
+                        "__MERGE_INFO__"
+                    );
+                    if (mergeInfoParts.Length == 2)
+                    {
+                        mergeInfoPayload = mergeInfoParts[1];
+                        cleanMergeMetadata = renamedChapter.Metadata with
+                        {
+                            ChapterTitle = mergeInfoParts[0],
+                        };
+                    }
+                }
+
                 LibraryMutationSession? placementSession = await AcquireLibraryMutationSessionAsync(
                     library,
                     $"place original chapter '{renamedChapter.FileName}'",
@@ -960,6 +978,61 @@ public partial class IngestProcessor(
                                 );
                             }
                         }
+
+                        // Merge-info cleanup rewrites the archive that was just placed into the
+                        // library, so it has to stay inside the held library mutation session and
+                        // chapter gate/permit and be validated against the same fresh index.
+                        if (mergeInfoPayload is not null && cleanMergeMetadata is not null)
+                        {
+                            try
+                            {
+                                var mergeInfo = JsonSerializer.Deserialize<MergedChapterInfo>(
+                                    mergeInfoPayload
+                                );
+                                if (mergeInfo != null)
+                                {
+                                    ArchiveDecision cleanupDecision =
+                                        placementSession.Index.Evaluate(
+                                            targetPath,
+                                            chapterEntity.Id,
+                                            operationTargetsOwnOriginal: false,
+                                            logger
+                                        );
+                                    if (cleanupDecision.Action != ArchiveMutationDecision.Proceed)
+                                    {
+                                        logger.LogError(
+                                            "Failed to save merge information for chapter {ChapterFile}: metadata cleanup target {TargetPath} was refused: {Reason}",
+                                            renamedChapter.FileName,
+                                            targetPath,
+                                            cleanupDecision.Reason
+                                        );
+                                    }
+                                    else
+                                    {
+                                        mergeInfo.ChapterId = chapterEntity.Id;
+                                        mergeInfo.Chapter = chapterEntity;
+                                        dbContext.MergedChapterInfos.Add(mergeInfo);
+
+                                        // The placement already marked the session; re-marking right
+                                        // before the metadata rewrite is idempotent and keeps the
+                                        // mutation-version publication tied to this write.
+                                        placementSession.MarkMutationStarting();
+                                        await metadataHandling.WriteComicInfoAsync(
+                                            targetPath,
+                                            cleanMergeMetadata
+                                        );
+                                    }
+                                }
+                            }
+                            catch (Exception ex)
+                            {
+                                logger.LogError(
+                                    ex,
+                                    "Failed to save merge information for chapter {ChapterFile}",
+                                    renamedChapter.FileName
+                                );
+                            }
+                        }
                     }
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -984,43 +1057,6 @@ public partial class IngestProcessor(
 
                 seriesEntity.Chapters.Add(chapterEntity);
                 allProcessedChapters.Add(chapterEntity);
-
-                // Check if this chapter has merge information
-                if (renamedChapter.Metadata.ChapterTitle?.Contains("__MERGE_INFO__") == true)
-                {
-                    string[] parts = renamedChapter.Metadata.ChapterTitle.Split("__MERGE_INFO__");
-                    if (parts.Length == 2)
-                    {
-                        try
-                        {
-                            var mergeInfo = JsonSerializer.Deserialize<MergedChapterInfo>(parts[1]);
-                            if (mergeInfo != null)
-                            {
-                                mergeInfo.ChapterId = chapterEntity.Id;
-                                mergeInfo.Chapter = chapterEntity;
-                                dbContext.MergedChapterInfos.Add(mergeInfo);
-
-                                // Clean up the chapter title
-                                ExtractedMetadata cleanMetadata = renamedChapter.Metadata with
-                                {
-                                    ChapterTitle = parts[0],
-                                };
-                                await metadataHandling.WriteComicInfoAsync(
-                                    targetPath,
-                                    cleanMetadata
-                                );
-                            }
-                        }
-                        catch (Exception ex)
-                        {
-                            logger.LogError(
-                                ex,
-                                "Failed to save merge information for chapter {ChapterFile}",
-                                renamedChapter.FileName
-                            );
-                        }
-                    }
-                }
 
                 scans.Add(chapterChangedNotifier.Notify(chapterEntity, false));
 
@@ -1129,7 +1165,12 @@ public partial class IngestProcessor(
                 }
             }
 
-            await dbContext.SaveChangesAsync(cancellationToken);
+            await LibraryGraphMutationVersioning.SaveGraphChangesAsync(
+                dbContext,
+                LibraryMutationValidation.ConfiguredRoots(library),
+                ct => dbContext.SaveChangesAsync(ct),
+                cancellationToken
+            );
 
             // Only after the database changes persist may the merged ingest input parts be deleted.
             await DeletePendingIngestPartFilesAsync(
@@ -3036,4 +3077,127 @@ public partial class IngestProcessor(
         bool IsUpscaled,
         UpscalerProfileJsonDto? UpscalerProfile
     );
+}
+
+/// <summary>
+///     Serialises database-only chapter-graph changes with the library mutation gate and publishes
+///     one mutation version bump while that gate is still held, but only after the save committed.
+/// </summary>
+/// <remarks>
+///     A loader racing the save either runs before the commit (capturing old rows and the old
+///     version, which the publish then invalidates), captures the old version and any committed
+///     rows between commit and publish (invalidated by the publish), or runs after the publish
+///     (capturing current rows and the new version). A loader waiting on the gate sees the new
+///     rows and new version together. A failed save throws before publication, so a rolled-back
+///     transaction does not advance the version.
+/// </remarks>
+internal static class LibraryGraphMutationVersioning
+{
+    public static string?[] ConfiguredRoots(params Library?[] libraries)
+    {
+        var roots = new List<string?>();
+        foreach (Library? library in libraries)
+        {
+            if (library is null)
+            {
+                continue;
+            }
+
+            foreach (string? root in LibraryMutationValidation.ConfiguredRoots(library))
+            {
+                if (
+                    !roots.Any(existing =>
+                        string.Equals(existing, root, StringComparison.OrdinalIgnoreCase)
+                    )
+                )
+                {
+                    roots.Add(root);
+                }
+            }
+        }
+
+        return roots.ToArray();
+    }
+
+    public static bool HasGraphChanges(ApplicationDbContext dbContext)
+    {
+        dbContext.ChangeTracker.DetectChanges();
+        foreach (EntityEntry entry in dbContext.ChangeTracker.Entries())
+        {
+            if (entry.State is EntityState.Added or EntityState.Deleted)
+            {
+                if (entry.Entity is Chapter or Manga or MangaAlternativeTitle)
+                {
+                    return true;
+                }
+
+                continue;
+            }
+
+            if (entry.State != EntityState.Modified)
+            {
+                continue;
+            }
+
+            switch (entry.Entity)
+            {
+                case Chapter:
+                    if (
+                        entry.Property(nameof(Chapter.RelativePath)).IsModified
+                        || entry.Property(nameof(Chapter.FileName)).IsModified
+                        || entry.Property(nameof(Chapter.IsUpscaled)).IsModified
+                        || entry.Property(nameof(Chapter.MangaId)).IsModified
+                    )
+                    {
+                        return true;
+                    }
+
+                    break;
+                case Manga:
+                    if (
+                        entry.Property(nameof(Manga.PrimaryTitle)).IsModified
+                        || entry.Property(nameof(Manga.LibraryId)).IsModified
+                    )
+                    {
+                        return true;
+                    }
+
+                    break;
+                case MangaAlternativeTitle:
+                    if (
+                        entry.Property(nameof(MangaAlternativeTitle.Title)).IsModified
+                        || entry.Property(nameof(MangaAlternativeTitle.MangaId)).IsModified
+                    )
+                    {
+                        return true;
+                    }
+
+                    break;
+            }
+        }
+
+        return false;
+    }
+
+    public static async Task SaveGraphChangesAsync(
+        ApplicationDbContext dbContext,
+        IEnumerable<string?> libraryRoots,
+        Func<CancellationToken, Task> saveAsync,
+        CancellationToken cancellationToken
+    )
+    {
+        if (!HasGraphChanges(dbContext))
+        {
+            await saveAsync(cancellationToken);
+            return;
+        }
+
+        string?[] roots = libraryRoots.ToArray();
+        await using LibraryMutationBatch batch = await LibraryArchiveMutationGate.AcquireBatchAsync(
+            roots,
+            cancellationToken
+        );
+        await saveAsync(cancellationToken);
+        batch.PublishMutationVersion();
+    }
 }
