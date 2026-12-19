@@ -6,6 +6,7 @@ using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.Integrations;
+using MangaIngestWithUpscaling.Services.LibraryIntegrity;
 using MangaIngestWithUpscaling.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Services.RepairServices;
 using MangaIngestWithUpscaling.Services.Upscaling;
@@ -982,18 +983,14 @@ public class DistributedUpscaleTaskProcessor(
             return;
         }
 
-        try
-        {
-            await taskQueue.EnqueueAsync(new LibraryIntegrityCheckTask(library));
-        }
-        catch (Exception ex)
-        {
-            logger.LogWarning(
-                ex,
-                "Failed to enqueue library integrity check for library {LibraryId} after remote upscale reconciliation failed.",
-                library.Id
-            );
-        }
+        using IServiceScope scope = scopeFactory.CreateScope();
+        var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        await LibraryIntegrityRecoveryScheduler.TryEnqueueAsync(
+            dbContext,
+            taskQueue,
+            library,
+            logger
+        );
     }
 
     public async Task TaskCompleted(int taskId)

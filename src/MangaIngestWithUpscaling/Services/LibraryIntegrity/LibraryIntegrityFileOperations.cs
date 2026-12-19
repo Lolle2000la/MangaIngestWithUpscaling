@@ -11,23 +11,8 @@ namespace MangaIngestWithUpscaling.Services.LibraryIntegrity;
 /// </summary>
 internal static class LibraryIntegrityFileOperations
 {
-    internal static bool PathsEqual(string? left, string? right)
-    {
-        if (left is null || right is null)
-        {
-            return left is null && right is null;
-        }
-
-        string normalizedLeft = Path.TrimEndingDirectorySeparator(Path.GetFullPath(left));
-        string normalizedRight = Path.TrimEndingDirectorySeparator(Path.GetFullPath(right));
-        return string.Equals(
-            normalizedLeft,
-            normalizedRight,
-            OperatingSystem.IsWindows()
-                ? StringComparison.OrdinalIgnoreCase
-                : StringComparison.Ordinal
-        );
-    }
+    internal static bool PathsEqual(string? left, string? right) =>
+        ArchiveFileSafety.PathsEqual(left, right);
 
     internal static bool IsUnderDirectory(string path, string directory)
     {
@@ -73,47 +58,8 @@ internal static class LibraryIntegrityFileOperations
         return ChapterArchivePath.Relative(manga.PrimaryTitle, chapter.FileName);
     }
 
-    internal static bool FilesAreByteIdentical(string leftPath, string rightPath)
-    {
-        try
-        {
-            var leftInfo = new FileInfo(leftPath);
-            var rightInfo = new FileInfo(rightPath);
-            if (!leftInfo.Exists || !rightInfo.Exists || leftInfo.Length != rightInfo.Length)
-            {
-                return false;
-            }
-
-            using FileStream left = File.OpenRead(leftPath);
-            using FileStream right = File.OpenRead(rightPath);
-            byte[] leftBuffer = new byte[81920];
-            byte[] rightBuffer = new byte[81920];
-            while (true)
-            {
-                int leftRead = left.Read(leftBuffer, 0, leftBuffer.Length);
-                int rightRead = right.Read(rightBuffer, 0, rightBuffer.Length);
-                if (leftRead != rightRead)
-                {
-                    return false;
-                }
-
-                if (leftRead == 0)
-                {
-                    return true;
-                }
-
-                if (!leftBuffer.AsSpan(0, leftRead).SequenceEqual(rightBuffer.AsSpan(0, rightRead)))
-                {
-                    return false;
-                }
-            }
-        }
-        catch
-        {
-            // A read error must never be interpreted as "identical" for deletion decisions.
-            return false;
-        }
-    }
+    internal static bool FilesAreByteIdentical(string leftPath, string rightPath) =>
+        ArchiveFileSafety.FilesAreByteIdentical(leftPath, rightPath);
 
     internal static bool TryDeleteFile(string path, ILogger logger)
     {

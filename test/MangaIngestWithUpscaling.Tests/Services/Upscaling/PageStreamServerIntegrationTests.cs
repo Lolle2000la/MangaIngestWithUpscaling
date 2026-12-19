@@ -821,6 +821,101 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
 
     [Fact]
     [Trait("Category", "Integration")]
+    public async Task EqualUpscaledAndNotUpscaledRoots_RefusesToAssembleOverOriginalAndFailsTask()
+    {
+        await AssertRemoteUpscaledRootAliasIsRefusedAsync(Path.Combine(_root, "not_upscaled"));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task SymlinkedUpscaledRootToNotUpscaledRoot_RefusesToAssembleOverOriginalAndFailsTask()
+    {
+        Assert.SkipWhen(
+            OperatingSystem.IsWindows(),
+            "Symbolic links require elevated privileges on Windows."
+        );
+
+        string linkedUpscaledRoot = Path.Combine(_root, "upscaled-link");
+        if (!TryCreateDirectoryLink(linkedUpscaledRoot, Path.Combine(_root, "not_upscaled")))
+        {
+            Assert.Skip("Symbolic links are not supported in this environment.");
+        }
+
+        await AssertRemoteUpscaledRootAliasIsRefusedAsync(linkedUpscaledRoot);
+    }
+
+    private async Task AssertRemoteUpscaledRootAliasIsRefusedAsync(string aliasedUpscaledRoot)
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        byte[] originalBytes = await File.ReadAllBytesAsync(_sourcePath, ct);
+
+        int libraryId;
+        await using (ApplicationDbContext context = await _database.CreateContextAsync(ct))
+        {
+            Library library = await context.Libraries.FirstAsync(
+                l => l.MangaSeries.Any(m => m.Chapters.Any(c => c.Id == _chapterId)),
+                ct
+            );
+            libraryId = library.Id;
+            library.UpscaledLibraryPath = aliasedUpscaledRoot;
+            await context.SaveChangesAsync(ct);
+        }
+
+        var client = new RemoteUpscalingServiceClient(_channel);
+        var worker = new FakeWorkerClient();
+        var sut = CreatePageStreamClient(worker);
+
+        try
+        {
+            await sut.RunAsync(client, _taskId, _profile, ct);
+        }
+        catch (Exception)
+        {
+            // The worker may surface the server-side task failure as an RPC error; the persisted
+            // state and untouched original below are what this test asserts.
+        }
+
+        Assert.Equal(originalBytes, await File.ReadAllBytesAsync(_sourcePath, ct));
+        Assert.False(File.Exists(_upscaledPath));
+        await _metadata.DidNotReceive().PagesEqualAsync(Arg.Any<string?>(), Arg.Any<string?>());
+        await _metadata
+            .DidNotReceive()
+            .WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>());
+
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Chapter verified = await verify
+            .Chapters.Include(c => c.Manga)
+            .FirstAsync(c => c.Id == _chapterId, ct);
+        Assert.False(verified.IsUpscaled);
+        PersistedTask task = await verify.PersistedTasks.FirstAsync(t => t.Id == _taskId, ct);
+        Assert.Equal(PersistedTaskStatus.Failed, task.Status);
+        List<PersistedTask> allTasks = await verify.PersistedTasks.AsNoTracking().ToListAsync(ct);
+        Assert.DoesNotContain(allTasks, t =>
+            t.Data is LibraryIntegrityCheckTask check && check.LibraryId == libraryId
+        );
+    }
+
+    private static bool TryCreateDirectoryLink(string linkPath, string targetPath)
+    {
+        try
+        {
+            Directory.CreateSymbolicLink(linkPath, targetPath);
+            return true;
+        }
+        catch (Exception ex)
+            when (ex
+                    is IOException
+                        or UnauthorizedAccessException
+                        or PlatformNotSupportedException
+                        or System.Security.SecurityException
+            )
+        {
+            return false;
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
     public async Task UploadPage_RejectsATruncatedStreamWithoutTheFinalChunk()
     {
         var client = new RemoteUpscalingServiceClient(_channel);

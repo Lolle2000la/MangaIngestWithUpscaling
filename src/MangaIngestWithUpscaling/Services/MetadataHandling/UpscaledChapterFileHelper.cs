@@ -79,13 +79,14 @@ public static class UpscaledChapterFileHelper
     /// Moves an upscaled archive from <paramref name="sourcePath"/> to <paramref name="targetPath"/>
     /// and reconciles metadata, without overwriting or deleting an archive whose identity cannot be
     /// proven. An existing target is only treated as the same archive when the two files are
-    /// byte-for-byte identical; any other target/source combination preserves both files unchanged.
+    /// byte-for-byte identical and physically distinct; any other target/source combination
+    /// preserves both files unchanged.
     /// </summary>
     /// <returns>
-    /// <c>true</c> when the target now holds the chapter (moved, kept a byte-identical target, or
-    /// corrected metadata in place); <c>false</c> when neither source nor target exists, when an
-    /// in-place reconciliation made no change, or when differing/unverifiable archives were both
-    /// preserved for integrity recovery.
+    /// <c>true</c> when the target now holds the chapter (moved, verified an already-relocated
+    /// target, or reconciled byte-identical duplicates); <c>false</c> when neither source nor target
+    /// exists, when an in-place reconciliation made no change, or when differing/unverifiable/aliased
+    /// archives were preserved for integrity recovery.
     /// </returns>
     public static async Task<bool> MoveUpscaledFileWithReconciliationAsync(
         IFileSystem fileSystem,
@@ -111,13 +112,94 @@ public static class UpscaledChapterFileHelper
             );
         }
 
-        if (!fileSystem.FileExists(sourcePath))
+        if (ArchiveFileSafety.AreSamePhysicalFile(sourcePath, targetPath))
         {
-            // Another actor already moved/adopted the archive to the canonical path. Never delete
-            // anything here; only bring the existing target's metadata forward on a best-effort
-            // basis and report success when the target actually exists.
-            if (!fileSystem.FileExists(targetPath))
+            // Old-title and new-title paths can resolve to the same file through a symlinked
+            // directory or file. Never delete either alias or overwrite the sole physical archive;
+            // metadata on the target is the same physical file, so updating it is a single safe
+            // mutation, but the caller still has to treat the move as unverified for recovery.
+            // Write metadata to the resolved physical file: WriteComicInfoAsync replaces the path
+            // it is given, so writing through a file-symlink alias would replace the symlink
+            // itself and split it from the physical archive.
+            logger.LogWarning(
+                "Upscaled chapter source {SourcePath} and target {TargetPath} resolve to the same physical file (for example through a symlinked directory or file alias). Refusing to overwrite or delete either path; preserving the physical file and both paths for integrity recovery.",
+                sourcePath,
+                targetPath
+            );
+            string metadataTargetPath;
+            try
             {
+                string resolved = ArchiveFileSafety.ResolvePhysicalPath(targetPath);
+                metadataTargetPath = string.IsNullOrEmpty(resolved) ? targetPath : resolved;
+            }
+            catch
+            {
+                metadataTargetPath = targetPath;
+            }
+
+            await EnsureSeriesMetadataAsync(
+                metadataHandling,
+                logger,
+                metadataTargetPath,
+                expectedSeries,
+                cancellationToken
+            );
+            return false;
+        }
+
+        if (!FileExists(fileSystem, sourcePath))
+        {
+            if (!FileExists(fileSystem, targetPath))
+            {
+                return false;
+            }
+
+            // The source is gone and a file sits at the canonical target. Only report success when
+            // that target can be verified as this chapter's upscaled archive: the original must
+            // exist, be a distinct physical file from the target (so the target is not the original
+            // itself) and hold the same page set. Otherwise preserve the target untouched and let
+            // integrity recovery decide.
+            string? originalPath = TryGetOriginalPath(chapter);
+            bool originalExists =
+                !string.IsNullOrEmpty(originalPath) && FileExists(fileSystem, originalPath);
+            bool originalDistinctFromTarget =
+                !string.IsNullOrEmpty(originalPath)
+                && !PathsEqual(originalPath, targetPath)
+                && !ArchiveFileSafety.AreSamePhysicalFile(originalPath, targetPath);
+            bool pagesEqual = false;
+            if (originalExists && originalDistinctFromTarget)
+            {
+                try
+                {
+                    pagesEqual = await metadataHandling.PagesEqualAsync(originalPath, targetPath);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    logger.LogWarning(
+                        ex,
+                        "Could not verify that existing target {TargetPath} belongs to chapter {ChapterId} against original {OriginalPath}; treating the target as unverified.",
+                        targetPath,
+                        chapter.Id,
+                        originalPath
+                    );
+                    pagesEqual = false;
+                }
+            }
+
+            if (!originalExists || !originalDistinctFromTarget || !pagesEqual)
+            {
+                logger.LogWarning(
+                    "Upscaled chapter source {SourcePath} is missing and existing target {TargetPath} could not be verified as this chapter's upscaled archive (originalExists={OriginalExists}, originalDistinctFromTarget={OriginalDistinctFromTarget}, pagesEqual={PagesEqual}). Preserving the target and refusing to report success; leaving recovery to the integrity checker.",
+                    sourcePath,
+                    targetPath,
+                    originalExists,
+                    originalDistinctFromTarget,
+                    pagesEqual
+                );
                 return false;
             }
 
@@ -131,7 +213,7 @@ public static class UpscaledChapterFileHelper
             return true;
         }
 
-        if (!fileSystem.FileExists(targetPath))
+        if (!FileExists(fileSystem, targetPath))
         {
             // Normal case: bring the source metadata forward before moving it. A corrupt/unreadable
             // source archive must not prevent the move itself; leave metadata for integrity recovery.
@@ -161,7 +243,13 @@ public static class UpscaledChapterFileHelper
                 expectedSeries,
                 cancellationToken
             );
-            DeleteSource(sourcePath, targetPath, logger);
+            if (!ArchiveFileSafety.TryDeleteDuplicateFile(sourcePath, targetPath, logger))
+            {
+                // Same physical file through an alias, or the duplicate could not be removed:
+                // preserve both and let callers schedule recovery instead of claiming a move.
+                return false;
+            }
+
             CleanupEmptySourceDirectory(chapter, sourcePath, logger);
             return true;
         }
@@ -230,32 +318,20 @@ public static class UpscaledChapterFileHelper
 
                 if (!reconciled)
                 {
-                    bool sourceExists = FileExists(fileSystem, currentOutputPath);
-                    bool targetExists = FileExists(fileSystem, canonicalPath);
-                    if (!sourceExists && targetExists)
-                    {
-                        // Another actor already relocated the archive to the canonical path.
-                        currentOutputPath = canonicalPath;
-                    }
-                    else
-                    {
-                        string reason =
-                            $"The committed output at '{currentOutputPath}' could not be moved to '{canonicalPath}' without risking an overwrite (sourceExists={sourceExists}, targetExists={targetExists}).";
-                        logger.LogWarning(
-                            "Committed upscaled output for chapter {ChapterId} was not reconciled: {Reason} Leaving all files untouched for integrity recovery.",
-                            chapter.Id,
-                            reason
-                        );
-                        return CommittedOutputReconciliationResult.NotReconciled(
-                            currentOutputPath,
-                            reason
-                        );
-                    }
+                    string reason =
+                        $"The committed output at '{currentOutputPath}' could not be moved to '{canonicalPath}' without risking an overwrite or unverified identity.";
+                    logger.LogWarning(
+                        "Committed upscaled output for chapter {ChapterId} was not reconciled: {Reason} Leaving all files untouched for integrity recovery.",
+                        chapter.Id,
+                        reason
+                    );
+                    return CommittedOutputReconciliationResult.NotReconciled(
+                        currentOutputPath,
+                        reason
+                    );
                 }
-                else
-                {
-                    currentOutputPath = canonicalPath;
-                }
+
+                currentOutputPath = canonicalPath;
             }
 
             await EnsureSeriesMetadataAsync(
@@ -332,71 +408,17 @@ public static class UpscaledChapterFileHelper
     }
 
     /// <summary>
-    /// Compares two files byte-for-byte using streaming reads. Any missing file or read error is
-    /// reported as not identical, so a deletion decision is never made on an unreadable archive.
+    /// Compares two files byte-for-byte through <see cref="ArchiveFileSafety"/>; read errors report
+    /// false so deletions are never based on unreadable archives.
     /// </summary>
-    public static bool FilesAreByteIdentical(string leftPath, string rightPath)
-    {
-        try
-        {
-            var leftInfo = new FileInfo(leftPath);
-            var rightInfo = new FileInfo(rightPath);
-            if (!leftInfo.Exists || !rightInfo.Exists || leftInfo.Length != rightInfo.Length)
-            {
-                return false;
-            }
-
-            using FileStream left = File.OpenRead(leftPath);
-            using FileStream right = File.OpenRead(rightPath);
-            byte[] leftBuffer = new byte[81920];
-            byte[] rightBuffer = new byte[81920];
-            while (true)
-            {
-                int leftRead = left.Read(leftBuffer, 0, leftBuffer.Length);
-                int rightRead = right.Read(rightBuffer, 0, rightBuffer.Length);
-                if (leftRead != rightRead)
-                {
-                    return false;
-                }
-
-                if (leftRead == 0)
-                {
-                    return true;
-                }
-
-                if (!leftBuffer.AsSpan(0, leftRead).SequenceEqual(rightBuffer.AsSpan(0, rightRead)))
-                {
-                    return false;
-                }
-            }
-        }
-        catch
-        {
-            // A read error must never be interpreted as "identical" for deletion decisions.
-            return false;
-        }
-    }
+    public static bool FilesAreByteIdentical(string leftPath, string rightPath) =>
+        ArchiveFileSafety.FilesAreByteIdentical(leftPath, rightPath);
 
     /// <summary>
-    /// Compares two paths after normalisation, tolerating trailing directory separators.
+    /// Compares two paths after normalisation through <see cref="ArchiveFileSafety.PathsEqual"/>.
     /// </summary>
-    internal static bool PathsEqual(string? left, string? right)
-    {
-        if (left is null || right is null)
-        {
-            return left is null && right is null;
-        }
-
-        string normalizedLeft = Path.TrimEndingDirectorySeparator(Path.GetFullPath(left));
-        string normalizedRight = Path.TrimEndingDirectorySeparator(Path.GetFullPath(right));
-        return string.Equals(
-            normalizedLeft,
-            normalizedRight,
-            OperatingSystem.IsWindows()
-                ? StringComparison.OrdinalIgnoreCase
-                : StringComparison.Ordinal
-        );
-    }
+    internal static bool PathsEqual(string? left, string? right) =>
+        ArchiveFileSafety.PathsEqual(left, right);
 
     private static bool FileExists(IFileSystem fileSystem, string path) =>
         fileSystem.FileExists(path) || File.Exists(path);
@@ -438,32 +460,15 @@ public static class UpscaledChapterFileHelper
         FileSystemHelpers.DeleteIfEmpty(directory, logger);
     }
 
-    private static void DeleteSource(string sourcePath, string targetPath, ILogger logger)
+    private static string? TryGetOriginalPath(Chapter chapter)
     {
-        if (!File.Exists(sourcePath))
-        {
-            return;
-        }
-
         try
         {
-            File.Delete(sourcePath);
-            logger.LogInformation(
-                "Kept existing upscaled chapter at {TargetPath} and removed byte-identical source {SourcePath}.",
-                targetPath,
-                sourcePath
-            );
+            return chapter.Manga?.Library is null ? null : chapter.NotUpscaledFullPath;
         }
-        catch (Exception ex)
+        catch
         {
-            // The target is already the canonical archive; a failed cleanup of the duplicate must
-            // not fail the caller or become an accidental overwrite.
-            logger.LogWarning(
-                ex,
-                "Kept existing upscaled chapter at {TargetPath} but could not delete byte-identical source {SourcePath}; leaving it for integrity recovery.",
-                targetPath,
-                sourcePath
-            );
+            return null;
         }
     }
 

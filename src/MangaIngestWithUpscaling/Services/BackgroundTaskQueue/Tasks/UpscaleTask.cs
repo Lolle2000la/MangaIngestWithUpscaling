@@ -1,8 +1,10 @@
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.Analysis;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.Integrations;
+using MangaIngestWithUpscaling.Services.LibraryIntegrity;
 using MangaIngestWithUpscaling.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Data.Analysis;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
@@ -90,7 +92,7 @@ public class UpscaleTask : BaseTask, IChapterTask
             );
         }
 
-        if (chapter.Manga?.Library?.UpscaledLibraryPath == null)
+        if (string.IsNullOrEmpty(chapter.Manga?.Library?.UpscaledLibraryPath))
         {
             throw new InvalidOperationException(
                 localizer[
@@ -109,6 +111,14 @@ public class UpscaleTask : BaseTask, IChapterTask
             chapter.Manga.Library.NotUpscaledLibraryPath,
             chapter.RelativePath
         );
+
+        if (ArchiveFileSafety.AreSamePhysicalFile(currentStoragePath, upscaleTargetPath))
+        {
+            string message =
+                $"Refusing to upscale chapter \"{chapter.FileName}\" of {chapter.Manga.PrimaryTitle}: source {currentStoragePath} and target {upscaleTargetPath} resolve to the same physical file (equal or symlinked library roots). The original archive must not be overwritten.";
+            logger.LogError(message);
+            throw new InvalidOperationException(message);
+        }
 
         // Await any preprocessed input the prefetch pipeline produced for this chapter.
         // Returns null (fall back to inline preprocessing) when no prefetch was started.
@@ -231,7 +241,10 @@ public class UpscaleTask : BaseTask, IChapterTask
         }
         catch (Exception)
         {
-            if (File.Exists(upscaleTargetPath))
+            if (
+                File.Exists(upscaleTargetPath)
+                && !ArchiveFileSafety.AreSamePhysicalFile(currentStoragePath, upscaleTargetPath)
+            )
             {
                 File.Delete(upscaleTargetPath);
             }
@@ -306,37 +319,14 @@ public class UpscaleTask : BaseTask, IChapterTask
     )
     {
         Library? library = chapter.Manga?.Library;
-        if (library is null)
-        {
-            logger.LogWarning(
-                "Cannot enqueue library integrity recovery for chapter {ChapterId}: its library is unavailable.",
-                chapter.Id
-            );
-            return;
-        }
-
+        ApplicationDbContext dbContext = services.GetRequiredService<ApplicationDbContext>();
         ITaskQueue? taskQueue = services.GetService<ITaskQueue>();
-        if (taskQueue is null)
-        {
-            logger.LogWarning(
-                "Cannot enqueue library integrity recovery for library {LibraryId}: no task queue is registered.",
-                library.Id
-            );
-            return;
-        }
-
-        try
-        {
-            await taskQueue.EnqueueAsync(new LibraryIntegrityCheckTask(library));
-        }
-        catch (Exception ex)
-        {
-            logger.LogWarning(
-                ex,
-                "Failed to enqueue library integrity check for library {LibraryId} after upscale reconciliation failed.",
-                library.Id
-            );
-        }
+        await LibraryIntegrityRecoveryScheduler.TryEnqueueAsync(
+            dbContext,
+            taskQueue,
+            library,
+            logger
+        );
     }
 
     /// <summary>

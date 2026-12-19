@@ -1452,6 +1452,21 @@ public partial class UpscalingDistributionService
             sourcePath = chapter.NotUpscaledFullPath;
         }
 
+        if (ArchiveFileSafety.AreSamePhysicalFile(sourcePath, destination))
+        {
+            // A library whose upscaled root equals its not-upscaled root (or resolves there through
+            // symlinks) would have the worker assemble over the only original archive, and the
+            // adopted-target check would compare the source with itself. Refuse before any page
+            // equality check, metadata rewrite or assembly; preserve the original bytes and fail
+            // the task without scheduling recovery (which would re-check the same misconfigured
+            // roots on every run and loop).
+            string message =
+                $"Refusing to assemble upscaled output for task {pageContext.Task.Id}: source {sourcePath} and destination {destination} resolve to the same physical file. Check the library's upscaled and not-upscaled roots; the original archive was preserved.";
+            _logger.LogError(message);
+            await MarkTaskFailedQuietlyAsync(pageContext.Task.Id, message);
+            return;
+        }
+
         bool intentionalReupscale =
             pageContext.Task.Data is UpscaleTask upscaleTask && upscaleTask.UpdateIfProfileNew;
 

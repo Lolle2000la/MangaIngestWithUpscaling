@@ -327,6 +327,94 @@ public class DistributedUpscaleTaskProcessorPersistenceTests : IAsyncDisposable
         Assert.False(_processor.IsRunningRemotely(taskId));
     }
 
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task EnqueueIntegrityRecoveryAsync_WhenNoPendingCheck_EnqueuesOnePendingCheck()
+    {
+        Library library = await SeedLibraryAsync();
+
+        await _processor.EnqueueIntegrityRecoveryAsync(library);
+
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(
+            TestContext.Current.CancellationToken
+        );
+        List<PersistedTask> checks = (
+            await verify
+                .PersistedTasks.AsNoTracking()
+                .ToListAsync(TestContext.Current.CancellationToken)
+        )
+            .Where(t => t.Data is LibraryIntegrityCheckTask check && check.LibraryId == library.Id)
+            .ToList();
+        PersistedTask enqueued = Assert.Single(checks);
+        Assert.Equal(PersistedTaskStatus.Pending, enqueued.Status);
+    }
+
+    [Theory]
+    [Trait("Category", "Unit")]
+    [InlineData(PersistedTaskStatus.Pending)]
+    [InlineData(PersistedTaskStatus.Processing)]
+    public async Task EnqueueIntegrityRecoveryAsync_WhenCheckAlreadyPendingOrProcessing_DoesNotEnqueueDuplicate(
+        PersistedTaskStatus existingStatus
+    )
+    {
+        Library library = await SeedLibraryAsync();
+        int existingTaskId;
+        await using (
+            ApplicationDbContext seed = await _database.CreateContextAsync(
+                TestContext.Current.CancellationToken
+            )
+        )
+        {
+            var existing = new PersistedTask
+            {
+                Data = new LibraryIntegrityCheckTask(library),
+                Status = existingStatus,
+                Order = 1,
+            };
+            seed.PersistedTasks.Add(existing);
+            await seed.SaveChangesAsync(TestContext.Current.CancellationToken);
+            existingTaskId = existing.Id;
+        }
+
+        Exception? exception = await Record.ExceptionAsync(() =>
+            _processor.EnqueueIntegrityRecoveryAsync(library)
+        );
+
+        Assert.Null(exception);
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(
+            TestContext.Current.CancellationToken
+        );
+        List<PersistedTask> checks = (
+            await verify
+                .PersistedTasks.AsNoTracking()
+                .ToListAsync(TestContext.Current.CancellationToken)
+        )
+            .Where(t => t.Data is LibraryIntegrityCheckTask check && check.LibraryId == library.Id)
+            .ToList();
+        PersistedTask preserved = Assert.Single(checks);
+        Assert.Equal(existingTaskId, preserved.Id);
+        Assert.Equal(existingStatus, preserved.Status);
+    }
+
+    private async Task<Library> SeedLibraryAsync()
+    {
+        var library = new Library
+        {
+            Name = "Library",
+            NotUpscaledLibraryPath = Path.Combine(
+                Path.GetTempPath(),
+                "processor-test-not-upscaled"
+            ),
+            UpscaledLibraryPath = Path.Combine(Path.GetTempPath(), "processor-test-upscaled"),
+        };
+        await using ApplicationDbContext seed = await _database.CreateContextAsync(
+            TestContext.Current.CancellationToken
+        );
+        seed.Libraries.Add(library);
+        await seed.SaveChangesAsync(TestContext.Current.CancellationToken);
+        return library;
+    }
+
     private async Task<PersistedTaskStatus?> GetStatusAsync(int id)
     {
         using var scope = _provider.CreateScope();

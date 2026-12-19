@@ -5,6 +5,7 @@ using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.Integrations;
+using MangaIngestWithUpscaling.Services.LibraryIntegrity;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using Microsoft.EntityFrameworkCore;
@@ -39,7 +40,7 @@ public class MangaMetadataChanger(
         }
 
         string? upscaledLibraryPath = chapter.Manga.Library.UpscaledLibraryPath;
-        if (upscaledLibraryPath == null)
+        if (string.IsNullOrEmpty(upscaledLibraryPath))
         {
             throw new InvalidOperationException(loc["Error_UpscaledLibraryPathNotSet"]);
         }
@@ -111,24 +112,21 @@ public class MangaMetadataChanger(
             throw new InvalidOperationException(loc["Error_ChapterFileNotFound"]);
         }
 
-        if (!handled && targetExistsAfter)
+        if (
+            !handled
+            && targetExistsAfter
+            && !UpscaledChapterFileHelper.PathsEqual(origChapterPath, newChapterPath)
+        )
         {
-            bool sourceStillExists =
-                fileSystem.FileExists(origChapterPath) || File.Exists(origChapterPath);
-            if (
-                sourceStillExists
-                && !UpscaledChapterFileHelper.PathsEqual(origChapterPath, newChapterPath)
-            )
-            {
-                // The helper preserved both files because their identity/conflict could not be
-                // verified. Schedule integrity recovery instead of silently reporting success.
-                logger.LogWarning(
-                    "Could not reconcile upscaled chapter conflict between source {SourcePath} and existing target {TargetPath}; leaving both files for integrity recovery.",
-                    origChapterPath,
-                    newChapterPath
-                );
-                await TryEnqueueIntegrityRecoveryAsync(chapter.Manga.Library);
-            }
+            // The helper preserved the files because either their identity/conflict could not be
+            // verified or a source-missing target could not be confirmed as this chapter's archive.
+            // Schedule integrity recovery instead of silently reporting success.
+            logger.LogWarning(
+                "Could not reconcile upscaled chapter conflict between source {SourcePath} and existing target {TargetPath}; leaving both files for integrity recovery.",
+                origChapterPath,
+                newChapterPath
+            );
+            await TryEnqueueIntegrityRecoveryAsync(chapter.Manga.Library);
         }
 
         bool pathChanged = !string.Equals(
@@ -278,7 +276,7 @@ public class MangaMetadataChanger(
 
             string? currentUpscaledPath = null;
             string? newUpscaledPath = null;
-            if (manga.Library.UpscaledLibraryPath != null)
+            if (!string.IsNullOrEmpty(manga.Library.UpscaledLibraryPath))
             {
                 currentUpscaledPath = Path.Combine(
                     manga.Library.UpscaledLibraryPath,
@@ -449,9 +447,22 @@ public class MangaMetadataChanger(
                             newTitle,
                             cancellationToken
                         );
-                        if (File.Exists(operation.CurrentPath))
+                        if (
+                            !ArchiveFileSafety.TryDeleteDuplicateFile(
+                                operation.CurrentPath,
+                                operation.NewPath,
+                                logger
+                            )
+                        )
                         {
-                            File.Delete(operation.CurrentPath);
+                            // Same physical file through a symlinked directory/file alias, or the
+                            // duplicate could not be removed: preserve both and recover later.
+                            logger.LogWarning(
+                                "Preserved byte-identical chapter file {SourcePath} and target {TargetPath} without deleting either because they could not be proven physically distinct or the duplicate could not be removed.",
+                                operation.CurrentPath,
+                                operation.NewPath
+                            );
+                            requiresIntegrityRecovery = true;
                         }
 
                         originalReady = true;
@@ -566,13 +577,19 @@ public class MangaMetadataChanger(
                         _ = chapterChangedNotifier.Notify(operation.Chapter, true);
                     }
 
-                    bool upscaledSourceExists =
-                        fileSystem.FileExists(operation.CurrentUpscaledPath)
-                        || File.Exists(operation.CurrentUpscaledPath);
                     bool upscaledTargetExists =
                         fileSystem.FileExists(operation.NewUpscaledPath)
                         || File.Exists(operation.NewUpscaledPath);
-                    if ((!handled && upscaledSourceExists) || !upscaledTargetExists)
+                    if (
+                        !upscaledTargetExists
+                        || (
+                            !handled
+                            && !ArchiveFileSafety.PathsEqual(
+                                operation.CurrentUpscaledPath,
+                                operation.NewUpscaledPath
+                            )
+                        )
+                    )
                     {
                         requiresIntegrityRecovery = true;
                     }
@@ -757,21 +774,13 @@ public class MangaMetadataChanger(
         return false;
     }
 
-    private async Task TryEnqueueIntegrityRecoveryAsync(Library library)
-    {
-        try
-        {
-            await taskQueue.EnqueueAsync(new LibraryIntegrityCheckTask(library));
-        }
-        catch (Exception ex)
-        {
-            logger.LogWarning(
-                ex,
-                "Failed to enqueue library integrity check for library {LibraryId}.",
-                library.Id
-            );
-        }
-    }
+    private async Task TryEnqueueIntegrityRecoveryAsync(Library library) =>
+        await LibraryIntegrityRecoveryScheduler.TryEnqueueAsync(
+            dbContext,
+            taskQueue,
+            library,
+            logger
+        );
 
     private class ChapterRenameOperation
     {
