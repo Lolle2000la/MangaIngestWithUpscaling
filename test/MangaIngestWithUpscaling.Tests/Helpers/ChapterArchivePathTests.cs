@@ -390,10 +390,15 @@ public class ChapterArchivePathTests
                     }.ToAsyncEnumerable()
                 );
 
+            var metadataHandling = Substitute.For<IMetadataHandlingService>();
+            metadataHandling
+                .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
+                .Returns(Task.FromResult(new ExtractedMetadata(title, "Chapter 1", "1")));
+
             var checker = new LibraryIntegrityChecker(
                 db,
                 new SingleDatabaseContextFactory(database),
-                Substitute.For<IMetadataHandlingService>(),
+                metadataHandling,
                 chapterRecognition,
                 new ChapterProcessingService(
                     db,

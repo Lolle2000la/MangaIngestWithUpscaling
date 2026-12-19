@@ -1,0 +1,231 @@
+using System.IO.Compression;
+using MangaIngestWithUpscaling.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Services.ChapterMerging;
+using MangaIngestWithUpscaling.Shared.Helpers;
+using MangaIngestWithUpscaling.Shared.Services.ChapterRecognition;
+using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
+using Microsoft.Extensions.Localization;
+using Microsoft.Extensions.Logging.Abstractions;
+using NSubstitute;
+
+namespace MangaIngestWithUpscaling.Tests.Services.ChapterMerging;
+
+public class ChapterPartMergerRestoreSafetyTests : IDisposable
+{
+    private readonly string _tempDir;
+
+    public ChapterPartMergerRestoreSafetyTests()
+    {
+        _tempDir = Directory.CreateTempSubdirectory("restore-safety-round6-").FullName;
+    }
+
+    public void Dispose()
+    {
+        if (Directory.Exists(_tempDir))
+        {
+            Directory.Delete(_tempDir, true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task RestoreChapterPartsAsync_WhenDestinationAlreadyExists_PreservesExistingWithoutOverwrite()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string mergedPath = CreateMergedChapter("Chapter 5.cbz", 4);
+        string existingPartPath = Path.Combine(_tempDir, "Chapter 5.1.cbz");
+        byte[] existingBytes = "existing-part-bytes"u8.ToArray();
+        await File.WriteAllBytesAsync(existingPartPath, existingBytes, ct);
+        ChapterPartMerger merger = CreateMerger(NoOpMetadataService());
+
+        await Assert.ThrowsAsync<IOException>(() =>
+            merger.RestoreChapterPartsAsync(
+                mergedPath,
+                CreateParts(includeOriginalComicInfo: true),
+                _tempDir,
+                ct
+            )
+        );
+
+        Assert.Equal(existingBytes, await File.ReadAllBytesAsync(existingPartPath, ct));
+        Assert.False(File.Exists(Path.Combine(_tempDir, "Chapter 5.2.cbz")));
+        Assert.DoesNotContain(Directory.GetFiles(_tempDir), path =>
+            path.EndsWith(".tmp", StringComparison.Ordinal)
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task RestoreChapterPartsAsync_WhenMetadataFallbackThrows_DeletesStagingTempAndLeavesNoLivePart()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string mergedPath = CreateMergedChapter("Chapter 5.cbz", 4);
+        byte[] mergedBytes = await File.ReadAllBytesAsync(mergedPath, ct);
+        ChapterPartMerger merger = CreateMerger(
+            new ThrowingArchiveMetadataService(new IOException("injected restore write failure"))
+        );
+
+        await Assert.ThrowsAsync<IOException>(() =>
+            merger.RestoreChapterPartsAsync(
+                mergedPath,
+                CreateParts(includeOriginalComicInfo: false),
+                _tempDir,
+                ct
+            )
+        );
+
+        Assert.False(File.Exists(Path.Combine(_tempDir, "Chapter 5.1.cbz")));
+        Assert.False(File.Exists(Path.Combine(_tempDir, "Chapter 5.2.cbz")));
+        Assert.Equal(mergedBytes, await File.ReadAllBytesAsync(mergedPath, ct));
+        Assert.Equal(
+            [Path.GetFileName(mergedPath)],
+            Directory.GetFiles(_tempDir).Select(Path.GetFileName).ToArray()
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task RestoreChapterPartsAsync_WithEscapingPartFileName_RefusesWithoutWriting()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string mergedPath = CreateMergedChapter("Chapter 5.cbz", 4);
+        ChapterPartMerger merger = CreateMerger(NoOpMetadataService());
+        List<OriginalChapterPart> parts = CreateParts(includeOriginalComicInfo: true);
+        parts[0].FileName = "../escape.cbz";
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            merger.RestoreChapterPartsAsync(mergedPath, parts, _tempDir, ct)
+        );
+
+        Assert.False(File.Exists(Path.Combine(Path.GetDirectoryName(_tempDir)!, "escape.cbz")));
+        Assert.Equal(
+            [Path.GetFileName(mergedPath)],
+            Directory.GetFiles(_tempDir).Select(Path.GetFileName).ToArray()
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task RestoreChapterPartsAsync_WhileAnotherWriterHoldsPartGate_WaitsThenRestoresCompleteArchive()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string mergedPath = CreateMergedChapter("Chapter 5.cbz", 4);
+        ChapterPartMerger merger = CreateMerger(NoOpMetadataService());
+        List<OriginalChapterPart> parts = CreateParts(includeOriginalComicInfo: true);
+        string firstPartPath = Path.Combine(_tempDir, parts[0].FileName);
+
+        using IDisposable held = await ChapterArchiveWriteGate.AcquireExclusiveAsync(
+            [firstPartPath],
+            ct
+        );
+        Task<List<FoundChapter>> restoreTask = Task.Run(
+            () => merger.RestoreChapterPartsAsync(mergedPath, parts, _tempDir, ct),
+            ct
+        );
+
+        await Task.Delay(TimeSpan.FromMilliseconds(500), ct);
+        Assert.False(restoreTask.IsCompleted);
+        Assert.False(File.Exists(firstPartPath));
+        Assert.DoesNotContain(Directory.GetFiles(_tempDir), path =>
+            path.EndsWith(".tmp", StringComparison.Ordinal)
+        );
+
+        held.Dispose();
+        List<FoundChapter> restored = await restoreTask.WaitAsync(TimeSpan.FromSeconds(30), ct);
+
+        Assert.Equal(2, restored.Count);
+        foreach (OriginalChapterPart part in parts)
+        {
+            string partPath = Path.Combine(_tempDir, part.FileName);
+            Assert.True(File.Exists(partPath));
+            using ZipArchive archive = ZipFile.OpenRead(partPath);
+            Assert.Equal(
+                part.PageNames,
+                archive
+                    .Entries.Where(e => e.FullName.EndsWith(".jpg", StringComparison.Ordinal))
+                    .Select(e => e.FullName)
+                    .ToArray()
+            );
+        }
+
+        Assert.DoesNotContain(Directory.GetFiles(_tempDir), path =>
+            path.EndsWith(".tmp", StringComparison.Ordinal)
+        );
+    }
+
+    private ChapterPartMerger CreateMerger(IMetadataHandlingService metadata) =>
+        new(
+            metadata,
+            Substitute.For<IStringLocalizer<ChapterPartMerger>>(),
+            NullLogger<ChapterPartMerger>.Instance
+        );
+
+    private static IMetadataHandlingService NoOpMetadataService() =>
+        Substitute.For<IMetadataHandlingService>();
+
+    private string CreateMergedChapter(string fileName, int pageCount)
+    {
+        string path = Path.Combine(_tempDir, fileName);
+        using FileStream stream = new(path, FileMode.CreateNew, FileAccess.Write);
+        using var archive = new ZipArchive(stream, ZipArchiveMode.Create);
+        for (int i = 0; i < pageCount; i++)
+        {
+            using Stream entry = archive.CreateEntry($"{i:D4}.jpg").Open();
+            entry.Write([0xFF, 0xD8, 0xFF, 0xE0, (byte)i]);
+        }
+
+        return path;
+    }
+
+    private static List<OriginalChapterPart> CreateParts(bool includeOriginalComicInfo) =>
+        [
+            new OriginalChapterPart
+            {
+                FileName = "Chapter 5.1.cbz",
+                ChapterNumber = "5.1",
+                PageNames = ["0001.jpg", "0002.jpg"],
+                StartPageIndex = 0,
+                EndPageIndex = 1,
+                Metadata = new ExtractedMetadata("Series", "Chapter 5.1", "5.1"),
+                OriginalComicInfoXml = includeOriginalComicInfo
+                    ? "<ComicInfo><Series>Series</Series><Number>5.1</Number></ComicInfo>"
+                    : null,
+            },
+            new OriginalChapterPart
+            {
+                FileName = "Chapter 5.2.cbz",
+                ChapterNumber = "5.2",
+                PageNames = ["0003.jpg", "0004.jpg"],
+                StartPageIndex = 2,
+                EndPageIndex = 3,
+                Metadata = new ExtractedMetadata("Series", "Chapter 5.2", "5.2"),
+                OriginalComicInfoXml = includeOriginalComicInfo
+                    ? "<ComicInfo><Series>Series</Series><Number>5.2</Number></ComicInfo>"
+                    : null,
+            },
+        ];
+
+    private sealed class ThrowingArchiveMetadataService(IOException failure)
+        : IMetadataHandlingService
+    {
+        public Task<ExtractedMetadata> GetSeriesAndTitleFromComicInfoAsync(string file) =>
+            throw new NotSupportedException();
+
+        public Task<ComicInfoReadResult> ReadComicInfoAsync(string file) =>
+            throw new NotSupportedException();
+
+        public Task WriteComicInfoAsync(string file, ExtractedMetadata metadata) =>
+            throw new NotSupportedException();
+
+        public Task WriteComicInfoAsync(ZipArchive archive, ExtractedMetadata metadata) =>
+            Task.FromException(failure);
+
+        public Task<bool> PagesEqualAsync(string? file1, string? file2) =>
+            throw new NotSupportedException();
+
+        public Task<PageDifferenceResult> AnalyzePageDifferencesAsync(
+            string? originalFile,
+            string? upscaledFile
+        ) => throw new NotSupportedException();
+    }
+}

@@ -61,6 +61,9 @@ public class ArchiveMutationBoundaryTests : IDisposable
         _metadata
             .GetSeriesAndTitleFromComicInfoAsync(path)
             .Returns(Task.FromResult(new ExtractedMetadata("Old Series", "Chapter 5", "5")));
+        _metadata
+            .When(m => m.WriteComicInfoAsync(path, Arg.Any<ExtractedMetadata>()))
+            .Do(_ => File.AppendAllText(path, "updated-metadata"));
 
         MetadataEnsureResult result = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
             _metadata,
@@ -218,8 +221,8 @@ public class ArchiveMutationBoundaryTests : IDisposable
             .GetSeriesAndTitleFromComicInfoAsync(originalPath)
             .Returns(Task.FromResult(new ExtractedMetadata("Old", "Chapter 5", "5")));
         _metadata
-            .WriteComicInfoAsync(originalPath, Arg.Any<ExtractedMetadata>())
-            .Returns(Task.CompletedTask);
+            .When(m => m.WriteComicInfoAsync(originalPath, Arg.Any<ExtractedMetadata>()))
+            .Do(_ => File.AppendAllText(originalPath, "updated-metadata"));
 
         MetadataEnsureResult result = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
             _metadata,
@@ -302,8 +305,8 @@ public class ArchiveMutationBoundaryTests : IDisposable
             .GetSeriesAndTitleFromComicInfoAsync(path)
             .Returns(Task.FromResult(new ExtractedMetadata("Old", "Chapter 5", "5")));
         _metadata
-            .WriteComicInfoAsync(path, Arg.Any<ExtractedMetadata>())
-            .Returns(Task.CompletedTask);
+            .When(m => m.WriteComicInfoAsync(path, Arg.Any<ExtractedMetadata>()))
+            .Do(_ => File.AppendAllText(path, "updated-metadata"));
 
         try
         {
@@ -1397,6 +1400,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
         {
             WriteCalled = true;
             using IDisposable scope = await ChapterArchiveWriteGate.AcquireAsync(file);
+            File.AppendAllText(file, "updated-metadata");
         }
 
         public Task WriteComicInfoAsync(ZipArchive archive, ExtractedMetadata metadata) =>
@@ -1448,6 +1452,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
             try
             {
                 await _releaseWrite.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                File.AppendAllText(file, "updated-metadata");
             }
             finally
             {

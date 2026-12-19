@@ -19,6 +19,53 @@ public class MetadataHandlingService(
         string.Empty
     );
 
+    /// <summary>
+    ///     True for a CBZ archive path or a replacement temp built beside one by
+    ///     <see cref="TempSiblingPath.For" /> (a dot-prefixed <c>.cbz.tmp</c> sibling). Archive
+    ///     writers stage merged/rewritten CBZ files under such temp names, so metadata reads and
+    ///     writes must recognise them instead of silently treating the temp as an unknown format.
+    /// </summary>
+    public static bool IsArchivePath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return false;
+        }
+
+        string fileName;
+        try
+        {
+            fileName = Path.GetFileName(path);
+        }
+        catch
+        {
+            return false;
+        }
+
+        if (fileName.EndsWith(".cbz", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return fileName.StartsWith('.')
+            && fileName.EndsWith(".cbz.tmp", StringComparison.OrdinalIgnoreCase)
+            && !fileName.StartsWith(TempSiblingPath.SafetyTempPrefix, StringComparison.Ordinal);
+    }
+
+    /// <summary>True for a loose <c>ComicInfo.xml</c> file path.</summary>
+    public static bool IsComicInfoXmlPath(string? path) =>
+        !string.IsNullOrWhiteSpace(path)
+        && Path.GetFileName(path).EndsWith("ComicInfo.xml", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    ///     True for paths <see cref="ReadComicInfoAsync" /> and
+    ///     <see cref="WriteComicInfoAsync(string, ExtractedMetadata)" /> can handle. An unsupported
+    ///     path would make the real write a silent no-op, so callers that must not report success
+    ///     for a no-op check this before writing.
+    /// </summary>
+    public static bool IsSupportedMetadataPath(string? path) =>
+        IsArchivePath(path) || IsComicInfoXmlPath(path);
+
     public async Task<ExtractedMetadata> GetSeriesAndTitleFromComicInfoAsync(string file) =>
         (await ReadComicInfoAsync(file)).Metadata;
 
@@ -30,7 +77,7 @@ public class MetadataHandlingService(
             return new ComicInfoReadResult(false, EmptyMetadata);
         }
 
-        if (file.EndsWith(".cbz"))
+        if (IsArchivePath(file))
         {
             await using ZipArchive archive = await ZipFile.OpenReadAsync(file);
             var comicInfoEntry = archive.GetEntry("ComicInfo.xml");
@@ -43,7 +90,7 @@ public class MetadataHandlingService(
             return new ComicInfoReadResult(true, ReadMetadata(XDocument.Load(stream)));
         }
 
-        if (file.EndsWith("ComicInfo.xml"))
+        if (IsComicInfoXmlPath(file))
         {
             return new ComicInfoReadResult(true, ReadMetadata(XDocument.Load(file)));
         }
@@ -71,7 +118,7 @@ public class MetadataHandlingService(
         if (string.IsNullOrEmpty(file1) || string.IsNullOrEmpty(file2))
             return false;
 
-        if (!file1.EndsWith(".cbz") || !file2.EndsWith(".cbz"))
+        if (!IsArchivePath(file1) || !IsArchivePath(file2))
         {
             return false;
         }
@@ -157,7 +204,7 @@ public class MetadataHandlingService(
             return new PageDifferenceResult([], []) { ReadFailed = true };
         }
 
-        if (!originalFile.EndsWith(".cbz") || !upscaledFile.EndsWith(".cbz"))
+        if (!IsArchivePath(originalFile) || !IsArchivePath(upscaledFile))
         {
             return new PageDifferenceResult([], []) { ReadFailed = true };
         }
@@ -235,11 +282,11 @@ public class MetadataHandlingService(
         }
 
         metadata = metadata.CheckAndCorrect();
-        if (file.EndsWith(".cbz"))
+        if (IsArchivePath(file))
         {
             await WriteComicInfoThroughSiblingCopyAsync(file, metadata);
         }
-        else if (file.EndsWith("ComicInfo.xml"))
+        else if (IsComicInfoXmlPath(file))
         {
             var document = XDocument.Load(file);
             WriteMetadataToXmlDoc(document, metadata);

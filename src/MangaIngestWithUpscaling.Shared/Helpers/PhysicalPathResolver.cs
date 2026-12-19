@@ -136,10 +136,14 @@ public static class PhysicalPathResolver
     ///     path, plus the resolved physical path when symlink resolution succeeds and differs.
     /// </summary>
     /// <remarks>
-    ///     Keys are compared with <see cref="StringComparer.Ordinal" /> and never lowercased: on Linux
-    ///     two names differing only by case are different files, so lock identity must stay exact.
-    ///     Acquiring both spellings is what makes two aliases of one chapter serialise on a shared
-    ///     gate.
+    ///     Keys are compared case-insensitively with
+    ///     <see cref="StringComparison.OrdinalIgnoreCase" /> and are never lowercased: on Windows
+    ///     and macOS two spellings differing only by case name the same file, so they must share one
+    ///     gate, and the same comparison is applied on every platform. On a case-sensitive filesystem
+    ///     that can serialise two genuinely distinct chapters whose names differ only by case; the
+    ///     over-serialisation is intentional and conservative, and is not a claim that the paths name
+    ///     the same directory entry. A resolved physical path that differs from the lexical path only
+    ///     by case is the same gate key and is not returned twice.
     /// </remarks>
     /// <exception cref="ArgumentException">The path is null, whitespace or invalid.</exception>
     public static IReadOnlyList<string> GetGateKeys(string path)
@@ -154,7 +158,7 @@ public static class PhysicalPathResolver
 
         if (
             !TryResolvePhysicalPath(path, out string resolved)
-            || string.Equals(resolved, lexical, StringComparison.Ordinal)
+            || string.Equals(resolved, lexical, StringComparison.OrdinalIgnoreCase)
         )
         {
             return [lexical];

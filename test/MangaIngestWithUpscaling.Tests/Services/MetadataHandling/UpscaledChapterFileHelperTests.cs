@@ -36,9 +36,17 @@ public class UpscaledChapterFileHelperTests : IDisposable
     public async Task EnsureSeriesMetadataAsync_CorrectsSeriesAndChapterNumber_PreservingTitle()
     {
         string path = Path.Combine(_tempDir, "chapter.cbz");
+        await File.WriteAllBytesAsync(
+            path,
+            "archive-bytes"u8.ToArray(),
+            TestContext.Current.CancellationToken
+        );
         _metadataHandling
             .GetSeriesAndTitleFromComicInfoAsync(path)
             .Returns(Task.FromResult(new ExtractedMetadata("Old Series", "Chapter 5", "1")));
+        _metadataHandling
+            .When(m => m.WriteComicInfoAsync(path, Arg.Any<ExtractedMetadata>()))
+            .Do(_ => File.AppendAllText(path, "updated-metadata"));
 
         MetadataEnsureResult result = await UpscaledChapterFileHelper.EnsureSeriesMetadataAsync(
             _metadataHandling,
@@ -65,6 +73,11 @@ public class UpscaledChapterFileHelperTests : IDisposable
     public async Task EnsureSeriesMetadataAsync_WhenAlreadyCorrect_DoesNotWrite()
     {
         string path = Path.Combine(_tempDir, "chapter.cbz");
+        await File.WriteAllBytesAsync(
+            path,
+            "archive-bytes"u8.ToArray(),
+            TestContext.Current.CancellationToken
+        );
         _metadataHandling
             .GetSeriesAndTitleFromComicInfoAsync(path)
             .Returns(Task.FromResult(new ExtractedMetadata("Current Series", "Chapter 5", "5")));
@@ -751,6 +764,16 @@ public class UpscaledChapterFileHelperTests : IDisposable
         _metadataHandling
             .GetSeriesAndTitleFromComicInfoAsync(targetPath)
             .Returns(Task.FromResult(new ExtractedMetadata("Old Series", "Chapter 1", "1")));
+        _metadataHandling
+            .ReadComicInfoAsync(targetPath)
+            .Returns(
+                Task.FromResult(
+                    new ComicInfoReadResult(
+                        true,
+                        new ExtractedMetadata("New Series", "Chapter 1", "1")
+                    )
+                )
+            );
 
         UpscaledFileReconciliationResult result =
             await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
@@ -809,6 +832,16 @@ public class UpscaledChapterFileHelperTests : IDisposable
         _metadataHandling
             .GetSeriesAndTitleFromComicInfoAsync(targetPath)
             .Returns(Task.FromResult(new ExtractedMetadata("Old Series", "Chapter 1", "1")));
+        _metadataHandling
+            .ReadComicInfoAsync(targetPath)
+            .Returns(
+                Task.FromResult(
+                    new ComicInfoReadResult(
+                        true,
+                        new ExtractedMetadata("New Series", "Chapter 1", "1")
+                    )
+                )
+            );
 
         UpscaledFileReconciliationResult result =
             await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
@@ -2999,6 +3032,9 @@ public class UpscaledChapterFileHelperTests : IDisposable
         _metadataHandling
             .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
             .Returns(Task.FromResult(new ExtractedMetadata("Old Series", "Chapter 1", "1")));
+        _metadataHandling
+            .When(m => m.WriteComicInfoAsync(canonicalPath, Arg.Any<ExtractedMetadata>()))
+            .Do(_ => File.AppendAllText(canonicalPath, "updated-metadata"));
 
         UpscaledFileReconciliationResult result =
             await UpscaledChapterFileHelper.ReconcileCommittedUpscaledOutputAsync(

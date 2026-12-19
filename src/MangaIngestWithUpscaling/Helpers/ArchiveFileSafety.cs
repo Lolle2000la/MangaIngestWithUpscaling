@@ -333,6 +333,221 @@ public static class ArchiveFileSafety
         IsUnderDirectoryCore(path, root, allowEqual: false);
 
     /// <summary>
+    /// True when <paramref name="path" /> names an existing directory entry, including a symlink
+    /// whose target is missing or loops (which <see cref="File.Exists" /> /
+    /// <see cref="Directory.Exists" /> report as absent), or when entry presence could not be
+    /// inspected because a component is inaccessible. A valid, inspectable path with no entry
+    /// returns false. Never throws.
+    /// </summary>
+    public static bool IsExistingDirectoryEntryOrLink(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return false;
+        }
+
+        try
+        {
+            if (!PhysicalPathResolver.TryNormalizeFullPath(path, out string normalized))
+            {
+                return false;
+            }
+
+            if (!TryReadLinkTarget(normalized, out bool inspected, out string? linkTarget))
+            {
+                // The entry could not be inspected (permissions/IO): treat presence as unknown.
+                return true;
+            }
+
+            if (!inspected)
+            {
+                return true;
+            }
+
+            if (linkTarget is not null)
+            {
+                return true;
+            }
+
+            if (File.Exists(normalized) || Directory.Exists(normalized))
+            {
+                return true;
+            }
+
+            string? parent = Path.GetDirectoryName(normalized);
+            if (string.IsNullOrEmpty(parent) || !Directory.Exists(parent))
+            {
+                return false;
+            }
+
+            string name = Path.GetFileName(normalized);
+            if (string.IsNullOrEmpty(name))
+            {
+                return false;
+            }
+
+            foreach (string entry in Directory.EnumerateFileSystemEntries(parent))
+            {
+                if (string.Equals(Path.GetFileName(entry), name, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+        catch (Exception ex)
+            when (ex
+                    is IOException
+                        or UnauthorizedAccessException
+                        or System.Security.SecurityException
+            )
+        {
+            // Inaccessible or interrupted inspection: conservative "may exist".
+            return true;
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// True when <paramref name="path" /> cannot be resolved to a physical path by
+    /// <see cref="TryResolvePhysicalPath" /> and the path is, or passes through, a directory entry
+    /// that is a dangling/looping symlink, a non-directory used as a directory, or an inaccessible
+    /// component. A valid path that merely does not exist under accessible directories resolves
+    /// with a non-existing tail and returns false. Never throws.
+    /// </summary>
+    public static bool IsUnresolvableLinkEntry(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return false;
+        }
+
+        try
+        {
+            if (!PhysicalPathResolver.TryNormalizeFullPath(path, out string normalized))
+            {
+                return false;
+            }
+
+            if (TryResolvePhysicalPath(normalized, out _))
+            {
+                return false;
+            }
+
+            if (IsExistingDirectoryEntryOrLink(normalized))
+            {
+                return true;
+            }
+
+            // The final entry may not be listable when an ancestor is a dangling/looping symlink or
+            // an inaccessible directory: inspect each ancestor component.
+            string? current = Path.GetDirectoryName(normalized);
+            int guard = 0;
+            while (!string.IsNullOrEmpty(current) && guard++ < 256)
+            {
+                if (
+                    IsExistingDirectoryEntryOrLink(current)
+                    && (
+                        !TryReadLinkTarget(current, out bool inspected, out string? linkTarget)
+                        || !inspected
+                        || linkTarget is not null
+                        || !Directory.Exists(current)
+                    )
+                )
+                {
+                    return true;
+                }
+
+                string? parent = Path.GetDirectoryName(current);
+                if (
+                    string.IsNullOrEmpty(parent)
+                    || string.Equals(parent, current, StringComparison.Ordinal)
+                )
+                {
+                    break;
+                }
+
+                current = parent;
+            }
+
+            // Resolution failed without an entry that could be positively inspected; treat the
+            // path as unverifiable rather than absent.
+            return true;
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
+    private static bool TryReadLinkTarget(string path, out bool inspected, out string? linkTarget)
+    {
+        inspected = false;
+        linkTarget = null;
+        try
+        {
+            string? fileTarget = new FileInfo(path).LinkTarget;
+            inspected = true;
+            if (fileTarget is not null)
+            {
+                linkTarget = fileTarget;
+                return true;
+            }
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            inspected = true;
+        }
+        catch (Exception ex)
+            when (ex
+                    is IOException
+                        or UnauthorizedAccessException
+                        or System.Security.SecurityException
+            )
+        {
+            return false;
+        }
+        catch
+        {
+            return false;
+        }
+
+        try
+        {
+            string? directoryTarget = new DirectoryInfo(path).LinkTarget;
+            inspected = true;
+            if (directoryTarget is not null)
+            {
+                linkTarget = directoryTarget;
+            }
+
+            return true;
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            inspected = true;
+            return true;
+        }
+        catch (Exception ex)
+            when (ex
+                    is IOException
+                        or UnauthorizedAccessException
+                        or System.Security.SecurityException
+            )
+        {
+            return false;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
     /// Deletes <paramref name="sourcePath" /> only when its directory-entry identity is proven
     /// distinct from <paramref name="preservedTargetPath" />, both files exist, and the bytes are
     /// identical. The source is first moved to a fresh unique temporary name in the same directory

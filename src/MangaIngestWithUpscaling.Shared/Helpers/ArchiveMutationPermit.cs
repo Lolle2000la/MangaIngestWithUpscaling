@@ -8,8 +8,11 @@ namespace MangaIngestWithUpscaling.Shared.Helpers;
 /// </summary>
 /// <remarks>
 ///     The permit is stored in an <see cref="AsyncLocal{T}" /> so it follows the asynchronous call
-///     graph of the boundary without becoming ambient process state. It is never used to re-enter a
-///     gate by itself: the boundary first acquires the real gate through
+///     graph of the boundary without becoming ambient process state. It covers the same gate keys as
+///     <see cref="ChapterArchiveWriteGate" />, matched case-insensitively
+///     (<see cref="StringComparer.OrdinalIgnoreCase" />) so a permit established for one spelling also
+///     covers case-variant spellings of the same path. It is never used to re-enter a gate by itself:
+///     the boundary first acquires the real gate through
 ///     <see cref="ChapterArchiveWriteGate.AcquireExclusiveAsync" /> and only then creates the scope.
 ///     Disposing the scope marks the permit inactive before the caller releases the gate, so a writer
 ///     that observes the permit after the boundary has unwound cannot bypass the gate.
@@ -33,7 +36,8 @@ public sealed class ArchiveMutationPermit
 
     /// <summary>
     ///     True when this permit is still active and every gate key
-    ///     (<see cref="PhysicalPathResolver.GetGateKeys" />) for <paramref name="path" /> is covered.
+    ///     (<see cref="PhysicalPathResolver.GetGateKeys" />) for <paramref name="path" /> is covered;
+    ///     keys are matched case-insensitively like the gate itself.
     /// </summary>
     public bool Covers(string path)
     {
@@ -74,7 +78,7 @@ public sealed class ArchiveMutationPermit
     {
         ArgumentNullException.ThrowIfNull(coveredPaths);
 
-        var coveredKeys = new HashSet<string>(StringComparer.Ordinal);
+        var coveredKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (string path in coveredPaths)
         {
             foreach (string key in PhysicalPathResolver.GetGateKeys(path))

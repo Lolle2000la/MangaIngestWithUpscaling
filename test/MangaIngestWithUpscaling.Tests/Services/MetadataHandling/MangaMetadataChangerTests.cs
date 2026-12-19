@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.IO.Compression;
 using System.Text;
 using System.Xml.Linq;
@@ -83,6 +84,8 @@ public class MangaMetadataChangerTests : IAsyncDisposable
                     "Upscaled library path not set"
                 )
             );
+
+        ConfigureStatefulMetadataMock();
 
         _tempDir = Path.Combine(Path.GetTempPath(), $"metadata_test_{Guid.NewGuid()}");
         Directory.CreateDirectory(_tempDir);
@@ -3861,6 +3864,44 @@ public class MangaMetadataChangerTests : IAsyncDisposable
     /// interface) and updates the mock's <see cref="IFileSystem.FileExists" /> answers so the
     /// source is reported gone and the target present afterwards.
     /// </summary>
+    private readonly ConcurrentDictionary<string, ExtractedMetadata> _writtenMetadata = new(
+        StringComparer.Ordinal
+    );
+
+    private void ConfigureStatefulMetadataMock()
+    {
+        _mockMetadataHandling
+            .When(m => m.WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>()))
+            .Do(call =>
+                _writtenMetadata[NormalizeMetadataPath(call.ArgAt<string>(0))] =
+                    call.ArgAt<ExtractedMetadata>(1)
+            );
+        _mockMetadataHandling
+            .ReadComicInfoAsync(Arg.Any<string>())
+            .Returns(call =>
+                Task.FromResult(
+                    _writtenMetadata.TryGetValue(
+                        NormalizeMetadataPath(call.ArgAt<string>(0)),
+                        out ExtractedMetadata? written
+                    )
+                        ? new ComicInfoReadResult(true, written)
+                        : default(ComicInfoReadResult)
+                )
+            );
+    }
+
+    private static string NormalizeMetadataPath(string path)
+    {
+        try
+        {
+            return Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        }
+        catch
+        {
+            return path;
+        }
+    }
+
     private void SimulateMockFileMove(string sourcePath, string targetPath)
     {
         bool moved = false;

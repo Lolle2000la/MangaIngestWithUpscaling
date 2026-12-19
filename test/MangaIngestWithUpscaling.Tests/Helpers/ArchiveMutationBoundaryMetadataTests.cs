@@ -1,0 +1,387 @@
+using System.IO.Compression;
+using System.Text;
+using MangaIngestWithUpscaling.Helpers;
+using MangaIngestWithUpscaling.Shared.Helpers;
+using MangaIngestWithUpscaling.Shared.Services.FileSystem;
+using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
+using Microsoft.Extensions.Logging.Abstractions;
+
+namespace MangaIngestWithUpscaling.Tests.Helpers;
+
+public class ArchiveMutationBoundaryMetadataTests : IDisposable
+{
+    private readonly MetadataHandlingService _metadata;
+    private readonly string _tempDir;
+
+    public ArchiveMutationBoundaryMetadataTests()
+    {
+        _metadata = new MetadataHandlingService(
+            NullLogger<MetadataHandlingService>.Instance,
+            new GenericFileSystem()
+        );
+        _tempDir = Directory.CreateTempSubdirectory("boundary-metadata-test-").FullName;
+    }
+
+    public void Dispose()
+    {
+        if (Directory.Exists(_tempDir))
+        {
+            Directory.Delete(_tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task EnsureSeriesMetadataAsync_WithRealServiceAndMissingArchive_ReturnsFailedWithoutCreatingFile()
+    {
+        string path = Path.Combine(_tempDir, "Series", "Missing.cbz");
+
+        MetadataEnsureResult result = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
+            _metadata,
+            NullLogger.Instance,
+            path,
+            "Series",
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
+        Assert.False(result.IsSatisfied);
+        Assert.Contains("missing or unreadable", result.Reason);
+        Assert.False(File.Exists(path));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task EnsureSeriesMetadataAsync_WithUnsupportedPath_ReturnsFailedAndLeavesBytesUnchanged()
+    {
+        byte[] bytes = "not an archive"u8.ToArray();
+        string path = Path.Combine(_tempDir, "Series", "notes.txt");
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        await File.WriteAllBytesAsync(path, bytes, TestContext.Current.CancellationToken);
+
+        MetadataEnsureResult result = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
+            _metadata,
+            NullLogger.Instance,
+            path,
+            "Series",
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
+        Assert.False(result.IsSatisfied);
+        Assert.Contains("not a supported", result.Reason);
+        Assert.Equal(
+            bytes,
+            await File.ReadAllBytesAsync(path, TestContext.Current.CancellationToken)
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task EnsureSeriesMetadataAsync_WithDirectoryNamedLikeArchive_ReturnsFailed()
+    {
+        string path = Path.Combine(_tempDir, "Series", "directory.cbz");
+        Directory.CreateDirectory(path);
+
+        MetadataEnsureResult result = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
+            _metadata,
+            NullLogger.Instance,
+            path,
+            "Series",
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
+        Assert.False(result.IsSatisfied);
+        Assert.Contains("missing or unreadable", result.Reason);
+        Assert.True(Directory.Exists(path));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task EnsureSeriesMetadataAsync_WithBrokenSymlinkArchive_ReturnsFailed()
+    {
+        Assert.SkipWhen(
+            OperatingSystem.IsWindows(),
+            "Symbolic links require elevated privileges on Windows."
+        );
+        string path = Path.Combine(_tempDir, "Series", "broken.cbz");
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        string missingTarget = Path.Combine(_tempDir, "Series", "does-not-exist.cbz");
+        try
+        {
+            File.CreateSymbolicLink(path, missingTarget);
+        }
+        catch (Exception ex)
+            when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            Assert.Skip("Symbolic links are not supported in this environment.");
+        }
+
+        MetadataEnsureResult result = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
+            _metadata,
+            NullLogger.Instance,
+            path,
+            "Series",
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
+        Assert.False(result.IsSatisfied);
+        Assert.Contains("missing or unreadable", result.Reason);
+        Assert.False(File.Exists(missingTarget));
+        Assert.NotNull(new FileInfo(path).LinkTarget);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task EnsureSeriesMetadataAsync_WithCorruptCbz_ReturnsFailedAndLeavesBytesUnchanged()
+    {
+        byte[] corruptBytes = "not a zip archive"u8.ToArray();
+        string path = Path.Combine(_tempDir, "Series", "corrupt.cbz");
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        await File.WriteAllBytesAsync(path, corruptBytes, TestContext.Current.CancellationToken);
+
+        MetadataEnsureResult result = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
+            _metadata,
+            NullLogger.Instance,
+            path,
+            "New Series",
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
+        Assert.False(result.IsSatisfied);
+        Assert.Equal(
+            corruptBytes,
+            await File.ReadAllBytesAsync(path, TestContext.Current.CancellationToken)
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task EnsureSeriesMetadataAsync_WithRealArchive_UpdatesAndVerifiesCorrectedMetadata()
+    {
+        string path = CreateCbz(
+            "Series/Chapter 5.cbz",
+            new ExtractedMetadata("Old Series", "Chapter 5", "1")
+        );
+
+        MetadataEnsureResult result = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
+            _metadata,
+            NullLogger.Instance,
+            path,
+            "New Series",
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.Equal(MetadataEnsureStatus.Updated, result.Status);
+        Assert.True(result.IsSatisfied);
+
+        ComicInfoReadResult read = await _metadata.ReadComicInfoAsync(path);
+        Assert.True(read.HasComicInfo);
+        Assert.Equal("New Series", read.Metadata.Series);
+        Assert.Equal("Chapter 5", read.Metadata.ChapterTitle);
+        Assert.Equal("5", read.Metadata.Number);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task EnsureSeriesMetadataAsync_WithRealTempSiblingArchive_UpdatesTheTempArchive()
+    {
+        string archivePath = CreateCbz(
+            "Series/Chapter 5.cbz",
+            new ExtractedMetadata("Old Series", "Chapter 5", "5")
+        );
+        string tempPath = TempSiblingPath.For(archivePath, "merge");
+        File.Copy(archivePath, tempPath);
+
+        MetadataEnsureResult result = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
+            _metadata,
+            NullLogger.Instance,
+            tempPath,
+            "New Series",
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.Equal(MetadataEnsureStatus.Updated, result.Status);
+        Assert.True(result.IsSatisfied);
+        ComicInfoReadResult tempRead = await _metadata.ReadComicInfoAsync(tempPath);
+        Assert.True(tempRead.HasComicInfo);
+        Assert.Equal("New Series", tempRead.Metadata.Series);
+        ComicInfoReadResult originalRead = await _metadata.ReadComicInfoAsync(archivePath);
+        Assert.Equal("Old Series", originalRead.Metadata.Series);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task EnsureSeriesMetadataAsync_WhenWriteIsNoOpAndReadbackStillOld_ReturnsFailed()
+    {
+        string path = CreateCbz(
+            "Series/noop-readback.cbz",
+            new ExtractedMetadata("Old Series", "Chapter 5", "5")
+        );
+        byte[] before = await File.ReadAllBytesAsync(path, TestContext.Current.CancellationToken);
+        var noop = new NoOpMetadataService(
+            "Old Series",
+            "Chapter 5",
+            "5",
+            NoOpReadbackMode.OldMetadata
+        );
+
+        MetadataEnsureResult result = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
+            noop,
+            NullLogger.Instance,
+            path,
+            "New Series",
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
+        Assert.False(result.IsSatisfied);
+        Assert.Contains("did not match", result.Reason);
+        Assert.Equal(
+            before,
+            await File.ReadAllBytesAsync(path, TestContext.Current.CancellationToken)
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task EnsureSeriesMetadataAsync_WhenWriteIsNoOpAndReadbackReturnsDefault_ReturnsFailed()
+    {
+        string path = CreateCbz(
+            "Series/noop-default-readback.cbz",
+            new ExtractedMetadata("Old Series", "Chapter 5", "5")
+        );
+        byte[] before = await File.ReadAllBytesAsync(path, TestContext.Current.CancellationToken);
+        var noop = new NoOpMetadataService(
+            "Old Series",
+            "Chapter 5",
+            "5",
+            NoOpReadbackMode.DefaultResult
+        );
+
+        MetadataEnsureResult result = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
+            noop,
+            NullLogger.Instance,
+            path,
+            "New Series",
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
+        Assert.False(result.IsSatisfied);
+        Assert.Contains("did not change", result.Reason);
+        Assert.Equal(
+            before,
+            await File.ReadAllBytesAsync(path, TestContext.Current.CancellationToken)
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task EnsureSeriesMetadataAsync_WhenWriteIsNoOpAndReadbackThrowsNotSupported_ReturnsFailed()
+    {
+        string path = CreateCbz(
+            "Series/noop-unsupported-readback.cbz",
+            new ExtractedMetadata("Old Series", "Chapter 5", "5")
+        );
+        byte[] before = await File.ReadAllBytesAsync(path, TestContext.Current.CancellationToken);
+        var noop = new NoOpMetadataService(
+            "Old Series",
+            "Chapter 5",
+            "5",
+            NoOpReadbackMode.ThrowNotSupported
+        );
+
+        MetadataEnsureResult result = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
+            noop,
+            NullLogger.Instance,
+            path,
+            "New Series",
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
+        Assert.False(result.IsSatisfied);
+        Assert.Contains("did not change", result.Reason);
+        Assert.Equal(
+            before,
+            await File.ReadAllBytesAsync(path, TestContext.Current.CancellationToken)
+        );
+    }
+
+    private string CreateCbz(string relativePath, ExtractedMetadata metadata)
+    {
+        string path = Path.Combine(_tempDir, relativePath);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        using FileStream stream = new(path, FileMode.CreateNew, FileAccess.Write);
+        using var archive = new ZipArchive(stream, ZipArchiveMode.Create);
+        using (Stream page = archive.CreateEntry("001.jpg").Open())
+        {
+            page.Write([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46]);
+        }
+
+        using (Stream comicInfo = archive.CreateEntry("ComicInfo.xml").Open())
+        {
+            byte[] xml = Encoding.UTF8.GetBytes(
+                $"""
+                <?xml version="1.0" encoding="utf-8"?>
+                <ComicInfo>
+                    <Series>{metadata.Series}</Series>
+                    <Title>{metadata.ChapterTitle}</Title>
+                    <Number>{metadata.Number}</Number>
+                </ComicInfo>
+                """
+            );
+            comicInfo.Write(xml);
+        }
+
+        return path;
+    }
+
+    private enum NoOpReadbackMode
+    {
+        OldMetadata,
+        DefaultResult,
+        ThrowNotSupported,
+    }
+
+    private sealed class NoOpMetadataService(
+        string series,
+        string title,
+        string number,
+        NoOpReadbackMode readbackMode
+    ) : IMetadataHandlingService
+    {
+        private ExtractedMetadata Metadata => new(series, title, number);
+
+        public Task<ExtractedMetadata> GetSeriesAndTitleFromComicInfoAsync(string file) =>
+            Task.FromResult(Metadata);
+
+        public Task<ComicInfoReadResult> ReadComicInfoAsync(string file) =>
+            readbackMode switch
+            {
+                NoOpReadbackMode.ThrowNotSupported => throw new NotSupportedException(
+                    "readback not supported"
+                ),
+                NoOpReadbackMode.DefaultResult => Task.FromResult(default(ComicInfoReadResult)),
+                _ => Task.FromResult(new ComicInfoReadResult(true, Metadata)),
+            };
+
+        public Task WriteComicInfoAsync(string file, ExtractedMetadata metadata) =>
+            Task.CompletedTask;
+
+        public Task WriteComicInfoAsync(ZipArchive archive, ExtractedMetadata metadata) =>
+            Task.CompletedTask;
+
+        public Task<bool> PagesEqualAsync(string? file1, string? file2) =>
+            throw new NotSupportedException();
+
+        public Task<PageDifferenceResult> AnalyzePageDifferencesAsync(
+            string? originalFile,
+            string? upscaledFile
+        ) => throw new NotSupportedException();
+    }
+}

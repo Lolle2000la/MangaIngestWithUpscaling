@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.IO.Compression;
 using System.Text;
 using System.Xml.Linq;
@@ -62,6 +63,28 @@ public class MangaMergerTests : IAsyncDisposable
         _mockFileSystem
             .When(x => x.Move(Arg.Any<string>(), Arg.Any<string>()))
             .Do(call => realFileSystem.Move(call.ArgAt<string>(0), call.ArgAt<string>(1)));
+
+        var writtenMetadata = new ConcurrentDictionary<string, ExtractedMetadata>(
+            StringComparer.Ordinal
+        );
+        _mockMetadataHandling
+            .When(m => m.WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>()))
+            .Do(call =>
+                writtenMetadata[NormalizeMetadataPath(call.ArgAt<string>(0))] =
+                    call.ArgAt<ExtractedMetadata>(1)
+            );
+        _mockMetadataHandling
+            .ReadComicInfoAsync(Arg.Any<string>())
+            .Returns(call =>
+                Task.FromResult(
+                    writtenMetadata.TryGetValue(
+                        NormalizeMetadataPath(call.ArgAt<string>(0)),
+                        out ExtractedMetadata? written
+                    )
+                        ? new ComicInfoReadResult(true, written)
+                        : default(ComicInfoReadResult)
+                )
+            );
 
         _tempDir = Path.Combine(Path.GetTempPath(), $"merger_test_{Guid.NewGuid()}");
         Directory.CreateDirectory(_tempDir);
@@ -733,6 +756,18 @@ public class MangaMergerTests : IAsyncDisposable
                 Arg.Any<Exception>(),
                 Arg.Any<Func<object, Exception?, string>>()
             );
+    }
+
+    private static string NormalizeMetadataPath(string path)
+    {
+        try
+        {
+            return Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        }
+        catch
+        {
+            return path;
+        }
     }
 
     private Library CreateNamedLibrary(string name)

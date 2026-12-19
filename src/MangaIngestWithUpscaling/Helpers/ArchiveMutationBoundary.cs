@@ -1,3 +1,4 @@
+﻿using System.Security.Cryptography;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
@@ -1615,6 +1616,42 @@ public static class ArchiveMutationBoundary
         cancellationToken.ThrowIfCancellationRequested();
         try
         {
+            if (!MetadataHandlingService.IsSupportedMetadataPath(filePath))
+            {
+                logger.LogWarning(
+                    "Could not ensure metadata for archive {FilePath} while ensuring series {ExpectedSeries}: the path is not a supported CBZ archive or ComicInfo.xml path; refusing to report success for a write the metadata service would ignore.",
+                    filePath,
+                    expectedSeries
+                );
+                return MetadataEnsureResult.Failed(
+                    $"the archive path '{filePath}' is not a supported CBZ archive or ComicInfo.xml path"
+                );
+            }
+
+            // The real metadata service silently returns for a missing file, so every real
+            // metadata write is probed for an existing, readable target. A substituted service that
+            // does not touch a real archive (its caller may simulate the file system) is only
+            // probed when the path actually exists; callers that require nonexistent targets to
+            // fail use the real service.
+            bool requireFileProbe =
+                metadataHandling is MetadataHandlingService || HasFileSystemEntry(filePath);
+            FileProbeState beforeWrite = default;
+            if (
+                requireFileProbe
+                && !TryProbeReadableArchive(filePath, out beforeWrite, out string beforeReason)
+            )
+            {
+                logger.LogWarning(
+                    "Could not read metadata for archive {FilePath} while ensuring series {ExpectedSeries}: {Reason}; leaving the archive unchanged.",
+                    filePath,
+                    expectedSeries,
+                    beforeReason
+                );
+                return MetadataEnsureResult.Failed(
+                    $"the archive '{filePath}' is missing or unreadable: {beforeReason}"
+                );
+            }
+
             Task<ExtractedMetadata>? readTask =
                 metadataHandling.GetSeriesAndTitleFromComicInfoAsync(filePath);
             if (readTask is null)
@@ -1669,6 +1706,63 @@ public static class ArchiveMutationBoundary
             }
 
             await writeTask;
+
+            FileProbeState afterWrite = default;
+            if (
+                requireFileProbe
+                && !TryProbeReadableArchive(filePath, out afterWrite, out string afterReason)
+            )
+            {
+                logger.LogWarning(
+                    "Could not verify metadata for archive {FilePath} while ensuring series {ExpectedSeries}: {Reason}; the archive is missing or unreadable after the write.",
+                    filePath,
+                    expectedSeries,
+                    afterReason
+                );
+                return MetadataEnsureResult.Failed(
+                    $"the archive '{filePath}' is missing or unreadable after writing metadata: {afterReason}"
+                );
+            }
+
+            MetadataReadbackResult readback = await VerifyMetadataReadbackAsync(
+                metadataHandling,
+                logger,
+                filePath,
+                corrected,
+                cancellationToken
+            );
+            if (readback.Status == MetadataReadbackStatus.Mismatch)
+            {
+                logger.LogWarning(
+                    "Metadata write for archive {FilePath} while ensuring series {ExpectedSeries} did not take effect: {Reason}.",
+                    filePath,
+                    expectedSeries,
+                    readback.Reason
+                );
+                return MetadataEnsureResult.Failed(
+                    $"metadata for '{filePath}' did not match the corrected values after writing: {readback.Reason}"
+                );
+            }
+
+            if (
+                readback.Status
+                    is MetadataReadbackStatus.ReadbackUnsupported
+                        or MetadataReadbackStatus.ReadbackUnavailable
+                && requireFileProbe
+                && beforeWrite == afterWrite
+            )
+            {
+                logger.LogWarning(
+                    "Metadata write for archive {FilePath} while ensuring series {ExpectedSeries} completed but neither changed the archive nor could be confirmed by reading it back ({ReadbackStatus}); refusing to report success for a no-op write.",
+                    filePath,
+                    expectedSeries,
+                    readback.Status
+                );
+                return MetadataEnsureResult.Failed(
+                    $"the metadata write for '{filePath}' did not change the archive and could not be verified"
+                );
+            }
+
             return MetadataEnsureResult.Updated(
                 $"updated metadata for '{filePath}' to series '{expectedSeries}' with a corrected chapter number"
             );
@@ -1688,6 +1782,209 @@ public static class ArchiveMutationBoundary
             return MetadataEnsureResult.Failed(
                 $"could not ensure metadata for '{filePath}': {ex.Message}"
             );
+        }
+    }
+
+    private enum MetadataReadbackStatus
+    {
+        Matches,
+        Mismatch,
+
+        /// <summary>
+        /// The readback returned a default/empty result (for example an unconfigured test
+        /// substitute) or no task, so the implementation cannot be asked to confirm the write.
+        /// </summary>
+        ReadbackUnavailable,
+
+        /// <summary>
+        /// The readback explicitly reported it does not implement metadata reads; a write that
+        /// also left the archive's bytes and timestamps unchanged is then a no-op failure.
+        /// </summary>
+        ReadbackUnsupported,
+    }
+
+    private readonly record struct MetadataReadbackResult(
+        MetadataReadbackStatus Status,
+        string? Reason
+    );
+
+    private readonly record struct FileProbeState(
+        long Length,
+        DateTime LastWriteTimeUtc,
+        DateTime CreationTimeUtc,
+        string Fingerprint
+    );
+
+    private static async Task<MetadataReadbackResult> VerifyMetadataReadbackAsync(
+        IMetadataHandlingService metadataHandling,
+        ILogger logger,
+        string filePath,
+        ExtractedMetadata expected,
+        CancellationToken cancellationToken
+    )
+    {
+        try
+        {
+            Task<ComicInfoReadResult>? readbackTask = metadataHandling.ReadComicInfoAsync(filePath);
+            if (readbackTask is null)
+            {
+                return new MetadataReadbackResult(MetadataReadbackStatus.ReadbackUnavailable, null);
+            }
+
+            ComicInfoReadResult result = await readbackTask;
+            if (result.Metadata is null)
+            {
+                return new MetadataReadbackResult(MetadataReadbackStatus.ReadbackUnavailable, null);
+            }
+
+            bool matches =
+                result.HasComicInfo
+                && string.Equals(
+                    result.Metadata.Series ?? string.Empty,
+                    expected.Series ?? string.Empty,
+                    StringComparison.Ordinal
+                )
+                && string.Equals(
+                    result.Metadata.ChapterTitle ?? string.Empty,
+                    expected.ChapterTitle ?? string.Empty,
+                    StringComparison.Ordinal
+                )
+                && string.Equals(
+                    result.Metadata.Number ?? string.Empty,
+                    expected.Number ?? string.Empty,
+                    StringComparison.Ordinal
+                );
+            if (matches)
+            {
+                return new MetadataReadbackResult(MetadataReadbackStatus.Matches, null);
+            }
+
+            string reason = result.HasComicInfo
+                ? $"read back Series='{result.Metadata.Series}', Title='{result.Metadata.ChapterTitle}', Number='{result.Metadata.Number}' instead of Series='{expected.Series}', Title='{expected.ChapterTitle}', Number='{expected.Number}'"
+                : "the archive carries no ComicInfo.xml after the write";
+            return new MetadataReadbackResult(MetadataReadbackStatus.Mismatch, reason);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is NotSupportedException or NotImplementedException)
+        {
+            // A minimal implementation of the interface may not implement readback; the caller
+            // then falls back to comparing the archive's file state.
+            return new MetadataReadbackResult(MetadataReadbackStatus.ReadbackUnsupported, null);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(
+                ex,
+                "Reading back metadata from archive {FilePath} after writing it failed.",
+                filePath
+            );
+            return new MetadataReadbackResult(
+                MetadataReadbackStatus.Mismatch,
+                $"reading the archive back failed: {ex.Message}"
+            );
+        }
+    }
+
+    private static bool HasFileSystemEntry(string path)
+    {
+        try
+        {
+            if (File.Exists(path) || Directory.Exists(path))
+            {
+                return true;
+            }
+
+            return new FileInfo(path).LinkTarget is not null;
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
+    private static bool TryProbeReadableArchive(
+        string path,
+        out FileProbeState state,
+        out string reason
+    )
+    {
+        state = default;
+        reason = string.Empty;
+        try
+        {
+            if (Directory.Exists(path))
+            {
+                reason = "the path is a directory, not an archive file";
+                return false;
+            }
+
+            if (!File.Exists(path))
+            {
+                string linkDetail = string.Empty;
+                try
+                {
+                    if (new FileInfo(path).LinkTarget is not null)
+                    {
+                        linkDetail = " (a broken or looping symbolic link)";
+                    }
+                }
+                catch
+                {
+                    // The link probe is diagnostic only.
+                }
+
+                reason = $"the archive file does not exist{linkDetail}";
+                return false;
+            }
+
+            var info = new FileInfo(path);
+            using FileStream stream = new(
+                path,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete,
+                bufferSize: 4096,
+                FileOptions.SequentialScan
+            );
+            long length = stream.Length;
+            int sampleLength = (int)Math.Min(length, 8192);
+            byte[] sample = new byte[sampleLength];
+            if (sampleLength > 0)
+            {
+                int headLength = Math.Min(sampleLength, 4096);
+                stream.ReadAtLeast(
+                    sample.AsSpan(0, headLength),
+                    headLength,
+                    throwOnEndOfStream: false
+                );
+                int tailLength = sampleLength - headLength;
+                if (tailLength > 0)
+                {
+                    stream.Seek(length - tailLength, SeekOrigin.Begin);
+                    stream.ReadAtLeast(
+                        sample.AsSpan(headLength, tailLength),
+                        tailLength,
+                        throwOnEndOfStream: false
+                    );
+                }
+            }
+
+            string fingerprint = Convert.ToHexString(SHA256.HashData(sample));
+            state = new FileProbeState(
+                length,
+                info.LastWriteTimeUtc,
+                info.CreationTimeUtc,
+                fingerprint
+            );
+            return true;
+        }
+        catch (Exception ex)
+        {
+            reason = ex.Message;
+            return false;
         }
     }
 

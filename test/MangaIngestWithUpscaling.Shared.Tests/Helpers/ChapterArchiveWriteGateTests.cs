@@ -437,6 +437,212 @@ public class ChapterArchiveWriteGateTests
         }
     }
 
+    [Fact]
+    public async Task AcquireAsync_WithCaseVariantSpelling_SharesOneGateAndReleasesIt()
+    {
+        string root = CreateTempRoot();
+        try
+        {
+            string lower = Path.Combine(root, "chapter.cbz");
+            string upper = Path.Combine(root, "CHAPTER.CBZ");
+
+            bool released = false;
+            bool secondEnteredBeforeRelease = false;
+            IDisposable held = await ChapterArchiveWriteGate.AcquireAsync(
+                lower,
+                TestContext.Current.CancellationToken
+            );
+            // The case-variant spelling must observe the same entry: on Windows/macOS it names the
+            // same file, and the gate conservatively serialises it on every filesystem.
+            Assert.True(ChapterArchiveWriteGate.IsTracked(upper));
+            Assert.Equal(1, ChapterArchiveWriteGate.ReferencesFor(upper));
+
+            Task second = Task.Run(
+                async () =>
+                {
+                    using IDisposable inner = await ChapterArchiveWriteGate.AcquireAsync(
+                        upper,
+                        TestContext.Current.CancellationToken
+                    );
+                    secondEnteredBeforeRelease = !Volatile.Read(ref released);
+                },
+                TestContext.Current.CancellationToken
+            );
+
+            await WaitForReferencesAsync(upper, expected: 2);
+            await Task.Delay(TimeSpan.FromMilliseconds(100), TestContext.Current.CancellationToken);
+            Assert.False(second.IsCompleted);
+
+            Volatile.Write(ref released, true);
+            held.Dispose();
+            await second.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+            Assert.False(secondEnteredBeforeRelease);
+            Assert.False(ChapterArchiveWriteGate.IsTracked(lower));
+            Assert.False(ChapterArchiveWriteGate.IsTracked(upper));
+            Assert.Equal(0, ChapterArchiveWriteGate.ReferencesFor(upper));
+        }
+        finally
+        {
+            TryDeleteDirectory(root);
+        }
+    }
+
+    [Fact]
+    public async Task AcquireAsync_UnderPermitCoveringCaseVariantSpelling_IsCovered()
+    {
+        string root = CreateTempRoot();
+        try
+        {
+            string chapter = Path.Combine(root, "permit_chapter.cbz");
+            string variant = Path.Combine(root, "PERMIT_CHAPTER.CBZ");
+            using IDisposable exclusive = await ChapterArchiveWriteGate.AcquireExclusiveAsync(
+                [chapter],
+                TestContext.Current.CancellationToken
+            );
+            Assert.True(ChapterArchiveWriteGate.IsTracked(variant));
+
+            using (ArchiveMutationPermit.CreateScope([chapter]))
+            {
+                ArchiveMutationPermit permit = ArchiveMutationPermit.Current!;
+                Assert.True(permit.Covers(variant));
+
+                // The held gate is the same gate, so an uncovered variant would block until the
+                // timeout cancels it; the permit must make this a no-op that rents nothing.
+                using var cts = CancellationTokenSource.CreateLinkedTokenSource(
+                    TestContext.Current.CancellationToken
+                );
+                cts.CancelAfter(TimeSpan.FromSeconds(5));
+                using IDisposable nested = await ChapterArchiveWriteGate.AcquireAsync(
+                    variant,
+                    cts.Token
+                );
+                Assert.Equal(1, ChapterArchiveWriteGate.ReferencesFor(chapter));
+                Assert.Equal(1, ChapterArchiveWriteGate.ReferencesFor(variant));
+            }
+
+            // A permit established from the variant spelling covers the original spelling too.
+            using (ArchiveMutationPermit.CreateScope([variant]))
+            {
+                Assert.True(ArchiveMutationPermit.Current!.Covers(chapter));
+            }
+
+            exclusive.Dispose();
+            Assert.False(ChapterArchiveWriteGate.IsTracked(chapter));
+            Assert.False(ChapterArchiveWriteGate.IsTracked(variant));
+            Assert.Equal(0, ChapterArchiveWriteGate.ReferencesFor(chapter));
+        }
+        finally
+        {
+            TryDeleteDirectory(root);
+        }
+    }
+
+    [Fact]
+    public async Task AcquireAsync_MultiPathWithCaseVariantSpellingsOfOnePath_RentsOneGate()
+    {
+        string root = CreateTempRoot();
+        try
+        {
+            string lower = Path.Combine(root, "same.cbz");
+            string upper = Path.Combine(root, "SAME.CBZ");
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(
+                TestContext.Current.CancellationToken
+            );
+            cts.CancelAfter(TimeSpan.FromSeconds(5));
+
+            // Without case-insensitive dedupe these two keys would rent the same entry's semaphore
+            // twice in one acquire and wait on themselves until the timeout.
+            IDisposable gate = await ChapterArchiveWriteGate.AcquireAsync(
+                [lower, upper],
+                cts.Token
+            );
+            try
+            {
+                Assert.True(ChapterArchiveWriteGate.IsTracked(lower));
+                Assert.True(ChapterArchiveWriteGate.IsTracked(upper));
+                Assert.Equal(1, ChapterArchiveWriteGate.ReferencesFor(lower));
+                Assert.Equal(1, ChapterArchiveWriteGate.ReferencesFor(upper));
+            }
+            finally
+            {
+                gate.Dispose();
+            }
+
+            Assert.False(ChapterArchiveWriteGate.IsTracked(lower));
+            Assert.False(ChapterArchiveWriteGate.IsTracked(upper));
+        }
+        finally
+        {
+            TryDeleteDirectory(root);
+        }
+    }
+
+    [Fact]
+    public async Task AcquireAsync_MultiPathOppositeOrdersWithMixedCaseVariants_DoesNotDeadlock()
+    {
+        string root = CreateTempRoot();
+        try
+        {
+            // Mixed casing makes an ordinal sort order the two keys differently for each pair of
+            // spellings ("B" < "a" ordinally but "a" < "B" case-insensitively), so only a
+            // case-insensitive comparator gives both callers one acquisition order.
+            string lowerA = Path.Combine(root, "a.cbz");
+            string upperA = Path.Combine(root, "A.CBZ");
+            string upperB = Path.Combine(root, "B.CBZ");
+            string lowerB = Path.Combine(root, "b.cbz");
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(
+                TestContext.Current.CancellationToken
+            );
+            cts.CancelAfter(TimeSpan.FromSeconds(10));
+
+            for (int iteration = 0; iteration < 20; iteration++)
+            {
+                var start = new TaskCompletionSource(
+                    TaskCreationOptions.RunContinuationsAsynchronously
+                );
+                Task first = Task.Run(
+                    async () =>
+                    {
+                        await start.Task;
+                        using IDisposable gate = await ChapterArchiveWriteGate.AcquireAsync(
+                            [lowerA, upperB],
+                            cts.Token
+                        );
+                        await Task.Delay(TimeSpan.FromMilliseconds(5), cts.Token);
+                    },
+                    cts.Token
+                );
+                Task second = Task.Run(
+                    async () =>
+                    {
+                        await start.Task;
+                        using IDisposable gate = await ChapterArchiveWriteGate.AcquireAsync(
+                            [lowerB, upperA],
+                            cts.Token
+                        );
+                        await Task.Delay(TimeSpan.FromMilliseconds(5), cts.Token);
+                    },
+                    cts.Token
+                );
+
+                start.SetResult();
+                await Task.WhenAll(first, second)
+                    .WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+            }
+
+            Assert.False(ChapterArchiveWriteGate.IsTracked(lowerA));
+            Assert.False(ChapterArchiveWriteGate.IsTracked(upperA));
+            Assert.False(ChapterArchiveWriteGate.IsTracked(upperB));
+            Assert.False(ChapterArchiveWriteGate.IsTracked(lowerB));
+            Assert.Equal(0, ChapterArchiveWriteGate.ReferencesFor(lowerA));
+            Assert.Equal(0, ChapterArchiveWriteGate.ReferencesFor(upperB));
+        }
+        finally
+        {
+            TryDeleteDirectory(root);
+        }
+    }
+
     private static string CreateTempRoot()
     {
         string root = Path.Combine(

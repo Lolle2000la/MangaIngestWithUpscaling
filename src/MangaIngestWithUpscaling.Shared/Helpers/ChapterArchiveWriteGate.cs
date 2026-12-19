@@ -9,15 +9,20 @@ namespace MangaIngestWithUpscaling.Shared.Helpers;
 ///     <para>
 ///         Keyed on both the destination's normalised full path and, when symlink resolution succeeds,
 ///         its resolved physical path, so two spellings of one chapter share a gate (a symlinked
-///         directory root or a symlinked file alias cannot be used to bypass it). Every entry is
-///         dropped once its last holder releases it. Every publish site that goes through
-///         <see cref="AtomicFileReplacement" /> holds it; only in-process writers are covered, so a
-///         second replica or an external tool still wins by last write.
+///         directory root or a symlinked file alias cannot be used to bypass it). Gate keys are
+///         matched case-insensitively (<see cref="StringComparer.OrdinalIgnoreCase" />) so a
+///         case-variant spelling shares the gate on case-insensitive filesystems; on a
+///         case-sensitive filesystem that conservatively serialises distinct names differing only by
+///         case without treating them as the same file. Every entry is dropped once its last holder
+///         releases it. Every publish site that goes through <see cref="AtomicFileReplacement" />
+///         holds it; only in-process writers are covered, so a second replica or an external tool
+///         still wins by last write.
 ///     </para>
 ///     <para>
-///         Multi-path acquisition dedupes and sorts keys ordinally, so two callers acquiring opposite
-///         orders cannot deadlock. Nesting inside a boundary that already owns the gate uses an
-///         explicit <see cref="ArchiveMutationPermit" /> rather than ambient reentrancy.
+///         Multi-path acquisition dedupes and sorts keys case-insensitively, so two callers acquiring
+///         opposite orders (including case-variant spellings of the same paths) cannot deadlock.
+///         Nesting inside a boundary that already owns the gate uses an explicit
+///         <see cref="ArchiveMutationPermit" /> rather than ambient reentrancy.
 ///     </para>
 /// </remarks>
 public static class ChapterArchiveWriteGate
@@ -61,11 +66,15 @@ public static class ChapterArchiveWriteGate
 
     // Never held across an await: it only guards the dictionary.
     private static readonly object Sync = new();
-    private static readonly Dictionary<string, Entry> Gates = new(StringComparer.Ordinal);
+
+    // Case-insensitive so case-variant spellings share one gate on Windows/macOS and conservatively
+    // serialise names differing only by case elsewhere.
+    private static readonly Dictionary<string, Entry> Gates = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
-    ///     Whether a gate entry exists for the lexical key of <paramref name="destinationPath" />;
-    ///     tests use it to prove the entry is dropped once its last holder releases it.
+    ///     Whether a gate entry exists for the lexical key of <paramref name="destinationPath" />
+    ///     (matched case-insensitively, like every gate key); tests use it to prove the entry is
+    ///     dropped once its last holder releases it.
     /// </summary>
     internal static bool IsTracked(string destinationPath)
     {
@@ -95,9 +104,9 @@ public static class ChapterArchiveWriteGate
 
     /// <summary>
     ///     Waits for exclusive use of every path in <paramref name="paths" />. Gate keys are deduped
-    ///     and acquired in ordinal sorted order, so concurrent callers passing the same paths in
-    ///     opposite order cannot deadlock. On cancellation or failure every already-acquired key is
-    ///     released in reverse before the exception propagates.
+    ///     and acquired in case-insensitive sorted order, so concurrent callers passing the same paths
+    ///     (or case-variant spellings of them) in opposite order cannot deadlock. On cancellation or
+    ///     failure every already-acquired key is released in reverse before the exception propagates.
     /// </summary>
     public static async Task<IDisposable> AcquireAsync(
         IReadOnlyCollection<string> paths,
@@ -176,8 +185,8 @@ public static class ChapterArchiveWriteGate
     public static IDisposable Acquire(string destinationPath) => Acquire([destinationPath]);
 
     /// <summary>
-    ///     Blocking multi-path variant; same key dedupe, ordinal sorting and permit behaviour as
-    ///     <see cref="AcquireAsync(IReadOnlyCollection{string}, CancellationToken)" />.
+    ///     Blocking multi-path variant; same case-insensitive key dedupe and sorting plus permit
+    ///     behaviour as <see cref="AcquireAsync(IReadOnlyCollection{string}, CancellationToken)" />.
     /// </summary>
     public static IDisposable Acquire(IReadOnlyCollection<string> paths)
     {
@@ -227,8 +236,9 @@ public static class ChapterArchiveWriteGate
     }
 
     /// <summary>
-    ///     Holders plus waiters for the lexical key of <paramref name="destinationPath" />, zero when
-    ///     untracked; tests wait on it to know a second writer is queued.
+    ///     Holders plus waiters for the lexical key of <paramref name="destinationPath" />
+    ///     (matched case-insensitively), zero when untracked; tests wait on it to know a second writer
+    ///     is queued.
     /// </summary>
     internal static int ReferencesFor(string destinationPath)
     {
@@ -264,7 +274,10 @@ public static class ChapterArchiveWriteGate
 
     private static string[] GetSortedKeys(IReadOnlyCollection<string> paths)
     {
-        var keys = new HashSet<string>(StringComparer.Ordinal);
+        // Case-insensitive dedupe is load-bearing twice over: case-variant spellings of one path must
+        // share a gate, and two keys that match the same gate entry must not be rented twice in one
+        // acquire (an Entry has a single semaphore, so waiting on it twice would self-deadlock).
+        var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (string path in paths)
         {
             foreach (string key in PhysicalPathResolver.GetGateKeys(path))
@@ -275,7 +288,9 @@ public static class ChapterArchiveWriteGate
 
         string[] sorted = new string[keys.Count];
         keys.CopyTo(sorted);
-        Array.Sort(sorted, StringComparer.Ordinal);
+        // OrdinalIgnoreCase gives the same relative order for any casing of two distinct keys, so
+        // callers using case-variant spellings still acquire in one global order.
+        Array.Sort(sorted, StringComparer.OrdinalIgnoreCase);
         return sorted;
     }
 

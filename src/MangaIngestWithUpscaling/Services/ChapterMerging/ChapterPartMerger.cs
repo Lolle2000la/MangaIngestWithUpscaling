@@ -817,6 +817,10 @@ public partial class ChapterPartMerger(
             throw new ArgumentException("No valid chapter parts found", nameof(chapterParts));
         }
 
+        // Normalise through the same correction the metadata writer applies, so the written
+        // ComicInfo.xml and the returned chapter metadata agree on the corrected chapter number.
+        targetMetadata = targetMetadata.CheckAndCorrect();
+
         var originalParts = new List<OriginalChapterPart>();
         string mergedFileName = GenerateMergedFileName(chapterParts.First(), baseChapterNumber);
         string finalMergedFilePath = Path.Combine(outputPath, mergedFileName);
@@ -1036,8 +1040,70 @@ public partial class ChapterPartMerger(
                 }
             }
 
-            // Update the merged CBZ's ComicInfo.xml with the target metadata
-            await metadataHandling.WriteComicInfoAsync(tempMergedFilePath, targetMetadata);
+            // Update the merged CBZ's ComicInfo.xml with the target metadata. The staging temp is
+            // a recognised archive path in the metadata service (a sibling `.cbz.tmp` replacement),
+            // so a real metadata service writes into it instead of silently ignoring the path.
+            Task? writeTask = metadataHandling.WriteComicInfoAsync(
+                tempMergedFilePath,
+                targetMetadata
+            );
+            if (writeTask is null)
+            {
+                throw new InvalidOperationException(
+                    $"Could not write metadata for merged chapter '{mergedFileName}': the metadata write returned no task. No merged archive was published."
+                );
+            }
+
+            await writeTask;
+
+            // Verify the metadata rewrite left the staging archive readable before publishing it.
+            try
+            {
+                await using ZipArchive metadataCheck = await ZipFile.OpenReadAsync(
+                    tempMergedFilePath,
+                    cancellationToken
+                );
+                _ = metadataCheck.Entries.Count;
+            }
+            catch (Exception ex) when (ex is InvalidDataException or IOException)
+            {
+                throw new InvalidOperationException(
+                    $"The merged chapter '{mergedFileName}' staging archive '{tempMergedFilePath}' could not be read after writing its metadata: {ex.Message}. No merged archive was published.",
+                    ex
+                );
+            }
+
+            // The real metadata service is expected to persist exactly the normalised target
+            // metadata; never publish a merged archive whose metadata write silently did nothing.
+            if (metadataHandling is MetadataHandlingService)
+            {
+                ComicInfoReadResult written = await metadataHandling.ReadComicInfoAsync(
+                    tempMergedFilePath
+                );
+                bool matches =
+                    written.HasComicInfo
+                    && string.Equals(
+                        written.Metadata.Series ?? string.Empty,
+                        targetMetadata.Series ?? string.Empty,
+                        StringComparison.Ordinal
+                    )
+                    && string.Equals(
+                        written.Metadata.ChapterTitle ?? string.Empty,
+                        targetMetadata.ChapterTitle ?? string.Empty,
+                        StringComparison.Ordinal
+                    )
+                    && string.Equals(
+                        written.Metadata.Number ?? string.Empty,
+                        targetMetadata.Number ?? string.Empty,
+                        StringComparison.Ordinal
+                    );
+                if (!matches)
+                {
+                    throw new InvalidOperationException(
+                        $"The merged chapter '{mergedFileName}' staging archive '{tempMergedFilePath}' does not carry the expected metadata after the write (expected Series='{targetMetadata.Series}', Title='{targetMetadata.ChapterTitle}', Number='{targetMetadata.Number}'). No merged archive was published."
+                    );
+                }
+            }
 
             // Publish under the alias-aware exclusive chapter gate, re-validating the protected
             // originals under the lock, and never overwriting an existing/differing destination.
@@ -1177,6 +1243,21 @@ public partial class ChapterPartMerger(
         CancellationToken cancellationToken = default
     )
     {
+        if (
+            string.IsNullOrWhiteSpace(outputDirectory)
+            || !Path.IsPathRooted(outputDirectory)
+            || !PhysicalPathResolver.TryNormalizeFullPath(
+                outputDirectory,
+                out string normalizedOutputDirectory
+            )
+            || !Directory.Exists(normalizedOutputDirectory)
+        )
+        {
+            throw new InvalidOperationException(
+                $"Refusing to restore chapter parts: the output directory '{outputDirectory}' is empty, not absolute, invalid or missing. No files were changed."
+            );
+        }
+
         var restoredChapters = new List<FoundChapter>();
 
         await using (
@@ -1188,15 +1269,57 @@ public partial class ChapterPartMerger(
         {
             foreach (OriginalChapterPart originalPart in originalParts)
             {
-                string partPath = Path.Combine(outputDirectory, originalPart.FileName);
+                if (
+                    !ChapterArchivePath.TryResolveForMutation(
+                        normalizedOutputDirectory,
+                        originalPart.FileName,
+                        out string partPath,
+                        out string partPathError
+                    )
+                )
+                {
+                    throw new InvalidOperationException(
+                        $"Refusing to restore chapter part '{originalPart.FileName}': {partPathError}. No files were changed."
+                    );
+                }
 
-                // Not gated: Create opens with FileMode.CreateNew, so an existing part fails the restore
-                // instead of being truncated, and the only writer of a fresh part path is the revert,
-                // which holds the merged chapter's gate.
-                // Create the individual part CBZ
+                // Build the restored part in a sibling staging temp and publish it exclusively;
+                // the live path is never opened for writing, so an existing part is preserved and
+                // a failure cannot leave a truncated/partial live archive.
+                using AtomicFileReplacement replacement = AtomicFileReplacement.Begin(
+                    partPath,
+                    "restore",
+                    logger
+                );
+                string stagedPartPath = replacement.TempPath;
+
+                using IDisposable gate = await ChapterArchiveWriteGate.AcquireExclusiveAsync(
+                    [partPath, stagedPartPath],
+                    cancellationToken
+                );
+                using IDisposable permit = ArchiveMutationPermit.CreateScope([
+                    partPath,
+                    stagedPartPath,
+                ]);
+
+                if (PathEntryExists(partPath))
+                {
+                    throw new IOException(
+                        $"Refusing to restore chapter part '{partPath}': the path already exists and will not be overwritten."
+                    );
+                }
+
+                if (PathEntryExists(stagedPartPath))
+                {
+                    throw new IOException(
+                        $"Refusing to restore chapter part '{partPath}': the staging path '{stagedPartPath}' already exists."
+                    );
+                }
+
+                // Create the individual part CBZ in the staging temp.
                 await using (
                     ZipArchive partArchive = await ZipFile.OpenAsync(
-                        partPath,
+                        stagedPartPath,
                         ZipArchiveMode.Create,
                         cancellationToken
                     )
@@ -1295,10 +1418,37 @@ public partial class ChapterPartMerger(
                     }
                 }
 
+                // Verify the staged archive is a complete readable ZIP before publishing.
+                try
+                {
+                    await using ZipArchive stagedCheck = await ZipFile.OpenReadAsync(
+                        stagedPartPath,
+                        cancellationToken
+                    );
+                    _ = stagedCheck.Entries.Count;
+                }
+                catch (Exception ex) when (ex is InvalidDataException or IOException)
+                {
+                    throw new IOException(
+                        $"Refusing to publish restored chapter part '{partPath}': the staged archive '{stagedPartPath}' is not readable: {ex.Message}",
+                        ex
+                    );
+                }
+
+                // Exclusive publish: fails if anything appeared at the destination.
+                replacement.CommitExclusive();
+
+                if (!File.Exists(partPath) || PathEntryExists(stagedPartPath))
+                {
+                    throw new IOException(
+                        $"Publishing restored chapter part '{partPath}' could not be verified (target exists: {File.Exists(partPath)}, staging temp remains: {PathEntryExists(stagedPartPath)})."
+                    );
+                }
+
                 restoredChapters.Add(
                     new FoundChapter(
                         originalPart.FileName,
-                        Path.GetRelativePath(outputDirectory, partPath),
+                        Path.GetRelativePath(normalizedOutputDirectory, partPath),
                         ChapterStorageType.Cbz,
                         originalPart.Metadata
                     )
@@ -1313,6 +1463,24 @@ public partial class ChapterPartMerger(
         );
 
         return restoredChapters;
+    }
+
+    private static bool PathEntryExists(string path)
+    {
+        try
+        {
+            if (File.Exists(path) || Directory.Exists(path))
+            {
+                return true;
+            }
+
+            return new FileInfo(path).LinkTarget is not null;
+        }
+        catch
+        {
+            // Fail closed: an entry that cannot be inspected is not proven absent.
+            return true;
+        }
     }
 
     /// <summary>

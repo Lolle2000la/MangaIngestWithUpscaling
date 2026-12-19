@@ -13,12 +13,6 @@ namespace MangaIngestWithUpscaling.Services.LibraryIntegrity;
 /// </summary>
 internal static class LibraryIntegrityFileOperations
 {
-    internal static bool PathsEqual(string? left, string? right) =>
-        ArchiveFileSafety.PathsEqual(left, right);
-
-    internal static bool IsUnderDirectory(string path, string directory) =>
-        ArchiveFileSafety.IsSameOrUnderDirectory(path, directory);
-
     internal static string? GetFirstDirectorySegment(string relativePath)
     {
         if (string.IsNullOrEmpty(relativePath))
@@ -95,7 +89,10 @@ internal static class LibraryIntegrityFileOperations
         directory = Path.TrimEndingDirectorySeparator(directory);
         for (int depth = 0; depth < 256; depth++)
         {
-            if (PathsEqual(directory, root) || !IsUnderDirectory(directory, root))
+            if (
+                ArchiveFileSafety.MayReferToSamePath(directory, root)
+                || !ArchiveFileSafety.IsStrictlyUnderDirectory(directory, root)
+            )
             {
                 break;
             }

@@ -356,6 +356,47 @@ public class ChapterDeletionTests : IAsyncDisposable
                     | UnixFileMode.OtherRead
                     | UnixFileMode.OtherExecute
             );
+
+            // A privileged account (for example root) can still write into a read-only directory, so
+            // prove the write is actually blocked before relying on the probe failure.
+            string probePath = Path.Combine(
+                library.NotUpscaledLibraryPath,
+                $".write-probe-{Guid.NewGuid():N}.tmp"
+            );
+            bool couldWriteProbe = false;
+            try
+            {
+                await File.WriteAllTextAsync(
+                    probePath,
+                    string.Empty,
+                    TestContext.Current.CancellationToken
+                );
+                couldWriteProbe = true;
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+            {
+                // The directory is read-only for this account as intended.
+            }
+            finally
+            {
+                try
+                {
+                    if (File.Exists(probePath))
+                    {
+                        File.Delete(probePath);
+                    }
+                }
+                catch
+                {
+                    // Best-effort cleanup of the permission probe.
+                }
+            }
+
+            Assert.SkipWhen(
+                couldWriteProbe,
+                "This account can still write into a read-only directory (for example when running as root); the root-alias probe failure cannot be exercised."
+            );
+
             _deletion.DeleteChapter(chapter, deleteNormal: false, deleteUpscaled: true);
         }
         finally

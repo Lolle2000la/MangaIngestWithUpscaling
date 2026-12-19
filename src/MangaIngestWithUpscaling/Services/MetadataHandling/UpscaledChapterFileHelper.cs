@@ -1474,17 +1474,11 @@ public static class UpscaledChapterFileHelper
     }
 
     /// <summary>
-    /// Compares two files byte-for-byte through <see cref="ArchiveFileSafety"/>; read errors report
-    /// false so deletions are never based on unreadable archives.
+    ///     Compares two files byte-for-byte through <see cref="ArchiveFileSafety"/>; read errors report
+    ///     false so deletions are never based on unreadable archives.
     /// </summary>
     public static bool FilesAreByteIdentical(string leftPath, string rightPath) =>
         ArchiveFileSafety.FilesAreByteIdentical(leftPath, rightPath);
-
-    /// <summary>
-    /// Compares two paths after normalisation through <see cref="ArchiveFileSafety.PathsEqual"/>.
-    /// </summary>
-    internal static bool PathsEqual(string? left, string? right) =>
-        ArchiveFileSafety.PathsEqual(left, right);
 
     private static bool FileExists(IFileSystem fileSystem, string path) =>
         fileSystem.FileExists(path) || File.Exists(path);
@@ -1511,12 +1505,15 @@ public static class UpscaledChapterFileHelper
         }
 
         Library? library = chapter.Manga?.Library;
-        // Never remove the library root itself, even if it happens to be empty.
+        // Never remove the library root itself, even if it happens to be empty. The fail-closed
+        // comparison refuses cleanup when the directory is the root, an alias of it, or cannot be
+        // proven distinct from it (unknown identity also refuses), so a symlink or unreadable root
+        // can never let the cleanup delete the root.
         if (
             library is not null
             && (
-                PathsEqual(directory, library.UpscaledLibraryPath)
-                || PathsEqual(directory, library.NotUpscaledLibraryPath)
+                ArchiveFileSafety.MayReferToSamePath(directory, library.UpscaledLibraryPath)
+                || ArchiveFileSafety.MayReferToSamePath(directory, library.NotUpscaledLibraryPath)
             )
         )
         {
