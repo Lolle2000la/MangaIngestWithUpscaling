@@ -911,6 +911,22 @@ public partial class LibraryIntegrityChecker(
         );
     }
 
+    /// <summary>
+    /// True only when an index returned by <see cref="GetOriginalArchiveIndexAsync" /> can be
+    /// trusted: a stale index (invalidated after the library changed, or returned after bounded
+    /// reload attempts under continuous invalidation) or an incomplete index (load failure) must
+    /// never prove ownership. Guard-style consumers get this check from
+    /// <see cref="OriginalArchiveIndex.Evaluate" />; any consumer that reads
+    /// <see cref="OriginalArchiveIndex.Entries" /> directly must gate on this helper first.
+    /// </summary>
+    private static bool IsUsableOriginalIndex(OriginalArchiveIndex index) =>
+        index.IsComplete && !index.IsStale;
+
+    private static string DescribeUnusableOriginalIndex(OriginalArchiveIndex index) =>
+        index.IsStale
+            ? "the original archive index is stale because the library changed after it was loaded"
+            : $"the original archive index is incomplete ({index.FailureReason ?? "unknown load failure"})";
+
     private bool EvaluateOriginalGuard(
         OriginalArchiveIndex index,
         string? candidatePath,
@@ -1737,6 +1753,8 @@ public partial class LibraryIntegrityChecker(
         public required HashSet<string> OtherSeriesTitles { get; init; }
         public required HashSet<string> OtherTitleDirectories { get; init; }
         public required IReadOnlyList<ChapterOriginalPath> ChapterOriginalPaths { get; init; }
+        public bool IsUnverifiable { get; init; }
+        public string? UnverifiableReason { get; init; }
     }
 
     private enum CandidateOwnershipRejection
@@ -1745,6 +1763,7 @@ public partial class LibraryIntegrityChecker(
         OtherChapterOriginal,
         ConflictingOwnership,
         NotOwned,
+        IndexUnverifiable,
     }
 
     private sealed record CandidateOwnershipResult(
@@ -2007,6 +2026,27 @@ public partial class LibraryIntegrityChecker(
             cancellationToken,
             scanCache
         );
+        if (!IsUsableOriginalIndex(index))
+        {
+            string reason = DescribeUnusableOriginalIndex(index);
+            logger.LogWarning(
+                "Cannot verify candidate ownership for library {LibraryName}: {Reason}. Treating original archive candidates as unverifiable and preserving all files and rows.",
+                library.Name,
+                reason
+            );
+            return new CandidateOwnershipContext
+            {
+                NotRoot = notRoot,
+                OwnSeriesTitles = ownSeriesTitles,
+                OwnTitleDirectories = ownTitleDirectories,
+                OtherSeriesTitles = otherSeriesTitles,
+                OtherTitleDirectories = otherTitleDirectories,
+                ChapterOriginalPaths = [],
+                IsUnverifiable = true,
+                UnverifiableReason = reason,
+            };
+        }
+
         List<ChapterOriginalPath> chapterOriginalPaths = index
             .Entries.Select(entry => new ChapterOriginalPath(entry.ChapterId, entry.Path))
             .ToList();
@@ -2038,6 +2078,16 @@ public partial class LibraryIntegrityChecker(
     )
     {
         string candidateDirectory = Path.GetDirectoryName(candidateRelative) ?? string.Empty;
+        if (ownership.IsUnverifiable)
+        {
+            return new CandidateOwnershipResult(
+                false,
+                CandidateOwnershipRejection.IndexUnverifiable,
+                candidateDirectory,
+                string.Empty
+            );
+        }
+
         string? candidateFirstSegment = LibraryIntegrityFileOperations.GetFirstDirectorySegment(
             candidateRelative
         );
@@ -2882,7 +2932,8 @@ public partial class LibraryIntegrityChecker(
                 library,
                 manga,
                 mangaTitles,
-                cancellationToken
+                cancellationToken,
+                scanCache
             );
 
             var verifiedCandidates = new List<string>();
@@ -2895,6 +2946,19 @@ public partial class LibraryIntegrityChecker(
                     candidateRelative,
                     chapter.Id
                 );
+                if (ownershipResult.Rejection == CandidateOwnershipRejection.IndexUnverifiable)
+                {
+                    logger.LogWarning(
+                        "Could not verify candidate ownership of original candidate '{Candidate}' for chapter '{FileName}' ({ChapterId}) of series '{SeriesTitle}' because the original archive index is stale or incomplete ({Reason}). Treating the chapter as unverified and preserving the row, all original candidates and any upscaled archive.",
+                        candidateRelative,
+                        chapter.FileName,
+                        chapter.Id,
+                        manga.PrimaryTitle,
+                        ownership.UnverifiableReason
+                    );
+                    return (OriginalFileOutcome.Unverified, changed);
+                }
+
                 if (ownershipResult.IsOwned)
                 {
                     verifiedCandidates.Add(candidate);
@@ -2947,6 +3011,18 @@ public partial class LibraryIntegrityChecker(
                     string.Join(", ", verifiedCandidates)
                 );
                 return (OriginalFileOutcome.Ambiguous, changed);
+            }
+
+            if (ownership.IsUnverifiable && verifiedCandidates.Count == 0)
+            {
+                logger.LogWarning(
+                    "Could not verify original archive candidate ownership for chapter '{FileName}' ({ChapterId}) of series '{SeriesTitle}' because the original archive index is stale or incomplete ({Reason}). Treating the chapter as unverified and preserving the row, its files and any upscaled archive.",
+                    chapter.FileName,
+                    chapter.Id,
+                    manga.PrimaryTitle,
+                    ownership.UnverifiableReason
+                );
+                return (OriginalFileOutcome.Unverified, changed);
             }
 
             // An incomplete or failed search can never prove the original is absent, and a
@@ -3989,6 +4065,19 @@ public partial class LibraryIntegrityChecker(
                     candidateRelative,
                     chapter.Id
                 );
+                if (ownershipResult.Rejection == CandidateOwnershipRejection.IndexUnverifiable)
+                {
+                    logger.LogWarning(
+                        "Could not verify candidate ownership of alternate upscale candidate '{Candidate}' for chapter '{FileName}' ({ChapterId}) of series '{SeriesTitle}' because the original archive index is stale or incomplete ({Reason}). Preserving the candidate, source, row and all files.",
+                        candidate,
+                        chapter.FileName,
+                        chapter.Id,
+                        chapter.Manga.PrimaryTitle,
+                        ownership.UnverifiableReason
+                    );
+                    return AlternateUpscaleOutcome.Unverified;
+                }
+
                 if (ownershipResult.IsOwned)
                 {
                     filteredCandidates.Add(candidate);

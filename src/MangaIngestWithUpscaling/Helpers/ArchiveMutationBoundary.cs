@@ -1635,10 +1635,9 @@ public static class ArchiveMutationBoundary
             // fail use the real service.
             bool requireFileProbe =
                 metadataHandling is MetadataHandlingService || HasFileSystemEntry(filePath);
-            FileProbeState beforeWrite = default;
             if (
                 requireFileProbe
-                && !TryProbeReadableArchive(filePath, out beforeWrite, out string beforeReason)
+                && !TryProbeReadableArchive(filePath, out _, out string beforeReason)
             )
             {
                 logger.LogWarning(
@@ -1707,10 +1706,9 @@ public static class ArchiveMutationBoundary
 
             await writeTask;
 
-            FileProbeState afterWrite = default;
             if (
                 requireFileProbe
-                && !TryProbeReadableArchive(filePath, out afterWrite, out string afterReason)
+                && !TryProbeReadableArchive(filePath, out _, out string afterReason)
             )
             {
                 logger.LogWarning(
@@ -1744,22 +1742,16 @@ public static class ArchiveMutationBoundary
                 );
             }
 
-            if (
-                readback.Status
-                    is MetadataReadbackStatus.ReadbackUnsupported
-                        or MetadataReadbackStatus.ReadbackUnavailable
-                && requireFileProbe
-                && beforeWrite == afterWrite
-            )
+            if (readback.Status != MetadataReadbackStatus.Matches)
             {
                 logger.LogWarning(
-                    "Metadata write for archive {FilePath} while ensuring series {ExpectedSeries} completed but neither changed the archive nor could be confirmed by reading it back ({ReadbackStatus}); refusing to report success for a no-op write.",
+                    "Metadata write for archive {FilePath} while ensuring series {ExpectedSeries} could not be confirmed by reading it back ({ReadbackStatus}); refusing to report success.",
                     filePath,
                     expectedSeries,
                     readback.Status
                 );
                 return MetadataEnsureResult.Failed(
-                    $"the metadata write for '{filePath}' did not change the archive and could not be verified"
+                    $"the metadata write for '{filePath}' could not be confirmed by reading it back ({readback.Status})"
                 );
             }
 
@@ -1797,8 +1789,8 @@ public static class ArchiveMutationBoundary
         ReadbackUnavailable,
 
         /// <summary>
-        /// The readback explicitly reported it does not implement metadata reads; a write that
-        /// also left the archive's bytes and timestamps unchanged is then a no-op failure.
+        /// The readback explicitly reported it does not implement metadata reads; the write
+        /// therefore cannot be confirmed and is reported as a failure.
         /// </summary>
         ReadbackUnsupported,
     }
@@ -1870,8 +1862,9 @@ public static class ArchiveMutationBoundary
         }
         catch (Exception ex) when (ex is NotSupportedException or NotImplementedException)
         {
-            // A minimal implementation of the interface may not implement readback; the caller
-            // then falls back to comparing the archive's file state.
+            // A minimal implementation may not implement readback, so the write cannot be
+            // confirmed; the caller reports the write as Failed rather than falling back to
+            // comparing the archive's file state.
             return new MetadataReadbackResult(MetadataReadbackStatus.ReadbackUnsupported, null);
         }
         catch (Exception ex)

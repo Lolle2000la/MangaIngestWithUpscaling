@@ -1,5 +1,7 @@
+using System.Collections.Concurrent;
 using System.Data.Common;
 using System.IO.Compression;
+using System.Reflection;
 using System.Text;
 using MangaIngestWithUpscaling.Configuration;
 using MangaIngestWithUpscaling.Data;
@@ -11250,6 +11252,719 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             entry.Message.Contains("Created chapter entity", StringComparison.Ordinal)
         );
         Assert.DoesNotContain(logger.Entries, entry => entry.Level == LogLevel.Error);
+    }
+
+    private const string CandidateOriginalBytes = "chapter B original bytes";
+    private const string ChapterAUpscaledBytes = "chapter A upscaled bytes";
+
+    private sealed record CandidateOwnershipScenario(
+        Library Library,
+        Manga Manga,
+        Chapter ChapterA,
+        Chapter ChapterB,
+        string NotRoot,
+        string UpscaledRoot,
+        string CandidatePath,
+        string UpscaledPath
+    );
+
+    private async Task<CandidateOwnershipScenario> SeedCandidateOwnershipScenarioAsync(
+        IDbContextFactory<ApplicationDbContext> factory,
+        string notRoot,
+        string upscaledRoot,
+        CancellationToken cancellationToken
+    )
+    {
+        Directory.CreateDirectory(notRoot);
+        Directory.CreateDirectory(upscaledRoot);
+        await using ApplicationDbContext seed = await factory.CreateDbContextAsync(
+            cancellationToken
+        );
+        var library = new Library
+        {
+            Name = "Lib",
+            NotUpscaledLibraryPath = notRoot,
+            UpscaledLibraryPath = upscaledRoot,
+        };
+        var manga = new Manga { PrimaryTitle = "New Title", Library = library };
+        manga.OtherTitles.Add(new MangaAlternativeTitle { Title = "Legacy", Manga = manga });
+        string chapterARelative = Path.Combine("Legacy", "Ch1.cbz");
+        string chapterBRelative = Path.Combine("New Title", "Ch1.cbz");
+        var chapterA = new Chapter
+        {
+            FileName = "Ch1.cbz",
+            RelativePath = chapterARelative,
+            Manga = manga,
+            IsUpscaled = true,
+        };
+        var chapterB = new Chapter
+        {
+            FileName = "Ch1.cbz",
+            RelativePath = chapterBRelative,
+            Manga = manga,
+            IsUpscaled = false,
+        };
+        manga.Chapters.Add(chapterA);
+        manga.Chapters.Add(chapterB);
+        library.MangaSeries.Add(manga);
+        await seed.Database.EnsureCreatedAsync(cancellationToken);
+        seed.Libraries.Add(library);
+        await seed.SaveChangesAsync(cancellationToken);
+
+        string candidatePath = Path.Combine(notRoot, chapterBRelative);
+        string upscaledPath = Path.Combine(upscaledRoot, chapterARelative);
+        Directory.CreateDirectory(Path.GetDirectoryName(candidatePath)!);
+        Directory.CreateDirectory(Path.GetDirectoryName(upscaledPath)!);
+        await File.WriteAllTextAsync(candidatePath, CandidateOriginalBytes, cancellationToken);
+        await File.WriteAllTextAsync(upscaledPath, ChapterAUpscaledBytes, cancellationToken);
+
+        return new CandidateOwnershipScenario(
+            library,
+            manga,
+            chapterA,
+            chapterB,
+            notRoot,
+            upscaledRoot,
+            candidatePath,
+            upscaledPath
+        );
+    }
+
+    private static object CreateScanCacheWithOriginalIndex(
+        int libraryId,
+        LibraryIntegrityChecker.CachedOriginalArchiveIndex cached
+    )
+    {
+        Type scanCacheType = typeof(LibraryIntegrityChecker).GetNestedType(
+            "LibraryScanCache",
+            BindingFlags.NonPublic
+        )!;
+        object scanCache = Activator.CreateInstance(scanCacheType, nonPublic: true)!;
+        var indexes =
+            (ConcurrentDictionary<int, LibraryIntegrityChecker.CachedOriginalArchiveIndex>)
+                scanCacheType
+                    .GetProperty("OriginalIndexes", BindingFlags.Instance | BindingFlags.Public)!
+                    .GetValue(scanCache)!;
+        indexes[libraryId] = cached;
+        return scanCache;
+    }
+
+    private static async Task<object> InvokeLoadCandidateOwnershipContextAsync(
+        LibraryIntegrityChecker checker,
+        ApplicationDbContext context,
+        Library library,
+        Manga? manga,
+        IReadOnlyCollection<string> mangaTitles,
+        CancellationToken cancellationToken,
+        object? scanCache
+    )
+    {
+        MethodInfo method = typeof(LibraryIntegrityChecker).GetMethod(
+            "LoadCandidateOwnershipContextAsync",
+            BindingFlags.Instance | BindingFlags.NonPublic
+        )!;
+        object? invocation = method.Invoke(
+            checker,
+            [context, library, manga, mangaTitles, cancellationToken, scanCache]
+        );
+        return await AwaitTaskResultAsync(invocation!);
+    }
+
+    private static async Task<object> InvokeEvaluateCandidateOwnershipAsync(
+        LibraryIntegrityChecker checker,
+        object ownership,
+        string candidatePath,
+        string candidateRelative,
+        int? excludedChapterId
+    )
+    {
+        MethodInfo method = typeof(LibraryIntegrityChecker).GetMethod(
+            "EvaluateCandidateOwnershipAsync",
+            BindingFlags.Instance | BindingFlags.NonPublic
+        )!;
+        object? invocation = method.Invoke(
+            checker,
+            [ownership, candidatePath, candidateRelative, excludedChapterId]
+        );
+        return await AwaitTaskResultAsync(invocation!);
+    }
+
+    private static async Task<bool> ProcessChapterByIdWithScanCacheAsync(
+        LibraryIntegrityChecker checker,
+        int chapterId,
+        object scanCache,
+        CancellationToken cancellationToken
+    )
+    {
+        MethodInfo method = typeof(LibraryIntegrityChecker).GetMethod(
+            "ProcessChapterByIdAsync",
+            BindingFlags.Instance | BindingFlags.NonPublic
+        )!;
+        object? invocation = method.Invoke(checker, [chapterId, cancellationToken, scanCache]);
+        return await (Task<bool>)invocation!;
+    }
+
+    private static async Task<object> AwaitTaskResultAsync(object taskObject)
+    {
+        var task = (Task)taskObject;
+        await task;
+        return task.GetType().GetProperty("Result")!.GetValue(task)!;
+    }
+
+    private static T GetResultProperty<T>(object instance, string propertyName) =>
+        (T)instance.GetType().GetProperty(propertyName)!.GetValue(instance)!;
+
+    private static void AssertCandidateOutcomePreserved(
+        CandidateOwnershipScenario scenario,
+        CapturingLogger<LibraryIntegrityChecker> logger,
+        Chapter reloadedA,
+        Chapter reloadedB
+    )
+    {
+        Assert.Equal(Path.Combine("Legacy", "Ch1.cbz"), reloadedA.RelativePath);
+        Assert.True(reloadedA.IsUpscaled);
+        Assert.Equal(Path.Combine("New Title", "Ch1.cbz"), reloadedB.RelativePath);
+        Assert.False(reloadedB.IsUpscaled);
+        Assert.True(File.Exists(scenario.CandidatePath));
+        Assert.Equal(CandidateOriginalBytes, File.ReadAllText(scenario.CandidatePath));
+        Assert.True(File.Exists(scenario.UpscaledPath));
+        Assert.Equal(ChapterAUpscaledBytes, File.ReadAllText(scenario.UpscaledPath));
+        Assert.Contains(logger.Entries, entry =>
+            entry.Level == LogLevel.Warning
+            && entry.Message.Contains("candidate ownership", StringComparison.OrdinalIgnoreCase)
+            && entry.Message.Contains("stale or incomplete", StringComparison.OrdinalIgnoreCase)
+            && entry.Message.Contains("preserving", StringComparison.OrdinalIgnoreCase)
+        );
+        Assert.DoesNotContain(logger.Entries, entry => entry.Level == LogLevel.Error);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CandidateOwnership_StaleIndexFromContinuousInvalidation_FailsClosedAndPreservesAll()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string temp = Directory.CreateTempSubdirectory().FullName;
+        string dbFile = Path.Combine(temp, "stale-index.db");
+        var cached = new LibraryIntegrityChecker.CachedOriginalArchiveIndex();
+        int invalidate = 0;
+        var interceptor = new InvalidatingCommandInterceptor(command =>
+        {
+            if (Volatile.Read(ref invalidate) == 0)
+            {
+                return;
+            }
+
+            cached.Invalidate();
+            // Fail the original-index chapter load while it is continuously invalidated, so the
+            // bounded reload loop returns a stale index whose entry list predates this library
+            // state (the other chapter's original is absent from it). Worker chapter loads include
+            // the Libraries table; only the index projection queries Chapters directly.
+            if (
+                command.Contains("FROM \"Chapters\"", StringComparison.OrdinalIgnoreCase)
+                && !command.Contains("\"Libraries\"", StringComparison.OrdinalIgnoreCase)
+            )
+            {
+                throw new InvalidOperationException(
+                    "simulated concurrent database failure during original archive index load"
+                );
+            }
+        });
+        var options = new DbContextOptionsBuilder<ApplicationDbContext>()
+            .UseSqlite($"Data Source={dbFile}")
+            .AddInterceptors(interceptor)
+            .Options;
+        var factory = new OptionsDbContextFactory(options);
+        try
+        {
+            string notRoot = Path.Combine(temp, "orig");
+            string upscaledRoot = Path.Combine(temp, "up");
+            CandidateOwnershipScenario scenario = await SeedCandidateOwnershipScenarioAsync(
+                factory,
+                notRoot,
+                upscaledRoot,
+                ct
+            );
+            object scanCache = CreateScanCacheWithOriginalIndex(scenario.Library.Id, cached);
+
+            _metadata
+                .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
+                .Returns(Task.FromResult(new ExtractedMetadata("New Title", "Ch1", "1")));
+            var logger = new CapturingLogger<LibraryIntegrityChecker>();
+            await using ApplicationDbContext ctx = await factory.CreateDbContextAsync(ct);
+            LibraryIntegrityChecker checker = CreateChecker(
+                ctx,
+                new GenericFileSystem(),
+                logger,
+                factory: factory
+            );
+
+            Volatile.Write(ref invalidate, 1);
+
+            object ownership = await InvokeLoadCandidateOwnershipContextAsync(
+                checker,
+                ctx,
+                scenario.Library,
+                scenario.Manga,
+                [scenario.Manga.PrimaryTitle, "Legacy"],
+                ct,
+                scanCache
+            );
+            Assert.True(GetResultProperty<bool>(ownership, "IsUnverifiable"));
+            string? reason = GetResultProperty<string?>(ownership, "UnverifiableReason");
+            Assert.NotNull(reason);
+            Assert.Contains("stale", reason, StringComparison.OrdinalIgnoreCase);
+            var originalEntries = (System.Collections.ICollection)
+                ownership.GetType().GetProperty("ChapterOriginalPaths")!.GetValue(ownership)!;
+            Assert.Empty(originalEntries.Cast<object>());
+
+            object evaluation = await InvokeEvaluateCandidateOwnershipAsync(
+                checker,
+                ownership,
+                scenario.CandidatePath,
+                Path.GetRelativePath(scenario.NotRoot, scenario.CandidatePath),
+                scenario.ChapterA.Id
+            );
+            Assert.False(GetResultProperty<bool>(evaluation, "IsOwned"));
+            Assert.Equal(
+                "IndexUnverifiable",
+                GetResultProperty<object>(evaluation, "Rejection").ToString()
+            );
+
+            logger.Entries.Clear();
+            bool changed = await ProcessChapterByIdWithScanCacheAsync(
+                checker,
+                scenario.ChapterA.Id,
+                scanCache,
+                ct
+            );
+            Assert.True(changed);
+            Volatile.Write(ref invalidate, 0);
+
+            await using ApplicationDbContext verify = await factory.CreateDbContextAsync(ct);
+            var reloadedA = await verify
+                .Chapters.AsNoTracking()
+                .FirstAsync(c => c.Id == scenario.ChapterA.Id, ct);
+            var reloadedB = await verify
+                .Chapters.AsNoTracking()
+                .FirstAsync(c => c.Id == scenario.ChapterB.Id, ct);
+            Assert.Equal(2, await verify.Chapters.CountAsync(ct));
+            AssertCandidateOutcomePreserved(scenario, logger, reloadedA, reloadedB);
+            await _metadata
+                .DidNotReceive()
+                .WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>());
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CandidateOwnership_IncompleteIndex_FailsClosedAndPreservesAll()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using ApplicationDbContext ctx = _db.CreateContext();
+        string temp = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string notRoot = Path.Combine(temp, "orig");
+            string upscaledRoot = Path.Combine(temp, "up");
+            CandidateOwnershipScenario scenario = await SeedCandidateOwnershipScenarioAsync(
+                _factory,
+                notRoot,
+                upscaledRoot,
+                ct
+            );
+            var cached = new LibraryIntegrityChecker.CachedOriginalArchiveIndex();
+            OriginalArchiveIndex incomplete = await cached.GetAsync(
+                _ =>
+                    Task.FromResult(
+                        OriginalArchiveIndex.FromEntries(
+                            [],
+                            isComplete: false,
+                            failureReason: "simulated database load failure"
+                        )
+                    ),
+                ct
+            );
+            Assert.False(incomplete.IsComplete);
+            Assert.False(incomplete.IsStale);
+            object scanCache = CreateScanCacheWithOriginalIndex(scenario.Library.Id, cached);
+
+            _metadata
+                .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
+                .Returns(Task.FromResult(new ExtractedMetadata("New Title", "Ch1", "1")));
+            var logger = new CapturingLogger<LibraryIntegrityChecker>();
+            LibraryIntegrityChecker checker = CreateChecker(ctx, new GenericFileSystem(), logger);
+
+            object ownership = await InvokeLoadCandidateOwnershipContextAsync(
+                checker,
+                ctx,
+                scenario.Library,
+                scenario.Manga,
+                [scenario.Manga.PrimaryTitle, "Legacy"],
+                ct,
+                scanCache
+            );
+            Assert.True(GetResultProperty<bool>(ownership, "IsUnverifiable"));
+            string? reason = GetResultProperty<string?>(ownership, "UnverifiableReason");
+            Assert.NotNull(reason);
+            Assert.Contains("incomplete", reason, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("simulated database load failure", reason, StringComparison.Ordinal);
+            var originalEntries = (System.Collections.ICollection)
+                ownership.GetType().GetProperty("ChapterOriginalPaths")!.GetValue(ownership)!;
+            Assert.Empty(originalEntries.Cast<object>());
+
+            object evaluation = await InvokeEvaluateCandidateOwnershipAsync(
+                checker,
+                ownership,
+                scenario.CandidatePath,
+                Path.GetRelativePath(scenario.NotRoot, scenario.CandidatePath),
+                scenario.ChapterA.Id
+            );
+            Assert.False(GetResultProperty<bool>(evaluation, "IsOwned"));
+            Assert.Equal(
+                "IndexUnverifiable",
+                GetResultProperty<object>(evaluation, "Rejection").ToString()
+            );
+
+            logger.Entries.Clear();
+            bool changed = await ProcessChapterByIdWithScanCacheAsync(
+                checker,
+                scenario.ChapterA.Id,
+                scanCache,
+                ct
+            );
+            Assert.True(changed);
+
+            var reloadedA = await ctx
+                .Chapters.AsNoTracking()
+                .FirstAsync(c => c.Id == scenario.ChapterA.Id, ct);
+            var reloadedB = await ctx
+                .Chapters.AsNoTracking()
+                .FirstAsync(c => c.Id == scenario.ChapterB.Id, ct);
+            Assert.Equal(2, await ctx.Chapters.CountAsync(ct));
+            AssertCandidateOutcomePreserved(scenario, logger, reloadedA, reloadedB);
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CandidateOwnership_CompleteIndex_StillClassifiesCandidates()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using ApplicationDbContext ctx = _db.CreateContext();
+        string temp = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string notRoot = Path.Combine(temp, "orig");
+            string upscaledRoot = Path.Combine(temp, "up");
+            CandidateOwnershipScenario scenario = await SeedCandidateOwnershipScenarioAsync(
+                _factory,
+                notRoot,
+                upscaledRoot,
+                ct
+            );
+            OriginalArchiveIndex complete = await OriginalArchiveIndex.LoadForLibraryAsync(
+                ctx,
+                scenario.Library,
+                ct
+            );
+            Assert.True(complete.IsComplete);
+            var cached = new LibraryIntegrityChecker.CachedOriginalArchiveIndex();
+            OriginalArchiveIndex published = await cached.GetAsync(
+                _ => Task.FromResult(complete),
+                ct
+            );
+            Assert.Same(complete, published);
+            object scanCache = CreateScanCacheWithOriginalIndex(scenario.Library.Id, cached);
+
+            _metadata
+                .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
+                .Returns(Task.FromResult(new ExtractedMetadata("New Title", "Ch1", "1")));
+            var logger = new CapturingLogger<LibraryIntegrityChecker>();
+            LibraryIntegrityChecker checker = CreateChecker(ctx, new GenericFileSystem(), logger);
+
+            object ownership = await InvokeLoadCandidateOwnershipContextAsync(
+                checker,
+                ctx,
+                scenario.Library,
+                scenario.Manga,
+                [scenario.Manga.PrimaryTitle, "Legacy"],
+                ct,
+                scanCache
+            );
+            Assert.False(GetResultProperty<bool>(ownership, "IsUnverifiable"));
+            var originalEntries = (System.Collections.ICollection)
+                ownership.GetType().GetProperty("ChapterOriginalPaths")!.GetValue(ownership)!;
+            Assert.True(originalEntries.Count > 0);
+
+            object otherChapterCandidate = await InvokeEvaluateCandidateOwnershipAsync(
+                checker,
+                ownership,
+                scenario.CandidatePath,
+                Path.GetRelativePath(scenario.NotRoot, scenario.CandidatePath),
+                scenario.ChapterA.Id
+            );
+            Assert.False(GetResultProperty<bool>(otherChapterCandidate, "IsOwned"));
+            Assert.Equal(
+                "OtherChapterOriginal",
+                GetResultProperty<object>(otherChapterCandidate, "Rejection").ToString()
+            );
+
+            string ownCandidatePath = Path.Combine(notRoot, "New Title", "OwnNew.cbz");
+            object ownCandidate = await InvokeEvaluateCandidateOwnershipAsync(
+                checker,
+                ownership,
+                ownCandidatePath,
+                Path.Combine("New Title", "OwnNew.cbz"),
+                scenario.ChapterA.Id
+            );
+            Assert.True(GetResultProperty<bool>(ownCandidate, "IsOwned"));
+            Assert.Equal("None", GetResultProperty<object>(ownCandidate, "Rejection").ToString());
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CandidateOwnership_IncompleteIndexNoCandidateOnDisk_FailsClosedAndPreservesRowAndFiles()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using ApplicationDbContext ctx = _db.CreateContext();
+        string temp = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string notRoot = Path.Combine(temp, "orig");
+            string upscaledRoot = Path.Combine(temp, "up");
+            Directory.CreateDirectory(notRoot);
+            Directory.CreateDirectory(upscaledRoot);
+            var library = new Library
+            {
+                Name = "Lib",
+                NotUpscaledLibraryPath = notRoot,
+                UpscaledLibraryPath = upscaledRoot,
+            };
+            var manga = new Manga { PrimaryTitle = "Series", Library = library };
+            string relative = Path.Combine("Series", "Ch1.cbz");
+            var chapter = new Chapter
+            {
+                FileName = "Ch1.cbz",
+                RelativePath = relative,
+                Manga = manga,
+                IsUpscaled = true,
+            };
+            manga.Chapters.Add(chapter);
+            library.MangaSeries.Add(manga);
+            ctx.Libraries.Add(library);
+            await ctx.SaveChangesAsync(ct);
+
+            string upscaledPath = Path.Combine(upscaledRoot, relative);
+            Directory.CreateDirectory(Path.GetDirectoryName(upscaledPath)!);
+            await File.WriteAllTextAsync(upscaledPath, "upscaled bytes", ct);
+
+            // An incomplete original archive index with no original candidate anywhere on disk:
+            // the candidate loop never runs, so only the no-candidate fail-closed guard can stop
+            // the chapter from being reported Missing and removed.
+            var cached = new LibraryIntegrityChecker.CachedOriginalArchiveIndex();
+            OriginalArchiveIndex incomplete = await cached.GetAsync(
+                _ =>
+                    Task.FromResult(
+                        OriginalArchiveIndex.FromEntries(
+                            [],
+                            isComplete: false,
+                            failureReason: "simulated database load failure"
+                        )
+                    ),
+                ct
+            );
+            Assert.False(incomplete.IsComplete);
+            object scanCache = CreateScanCacheWithOriginalIndex(library.Id, cached);
+
+            _metadata
+                .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
+                .Returns(Task.FromResult(new ExtractedMetadata("Series", "Ch1", "1")));
+            _metadata
+                .When(m => m.WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>()))
+                .Do(_ => { });
+            var logger = new CapturingLogger<LibraryIntegrityChecker>();
+            LibraryIntegrityChecker checker = CreateChecker(ctx, new GenericFileSystem(), logger);
+
+            bool changed = await ProcessChapterByIdWithScanCacheAsync(
+                checker,
+                chapter.Id,
+                scanCache,
+                ct
+            );
+
+            Assert.True(changed);
+            Assert.Empty(Directory.EnumerateFileSystemEntries(notRoot));
+            Assert.True(File.Exists(upscaledPath));
+            Assert.Equal("upscaled bytes", await File.ReadAllTextAsync(upscaledPath, ct));
+            var reloaded = await ctx
+                .Chapters.AsNoTracking()
+                .FirstAsync(c => c.Id == chapter.Id, ct);
+            Assert.Equal(relative, reloaded.RelativePath);
+            Assert.True(reloaded.IsUpscaled);
+            Assert.Contains(logger.Entries, entry =>
+                entry.Level == LogLevel.Warning
+                && entry.Message.Contains("candidate ownership", StringComparison.OrdinalIgnoreCase)
+                && entry.Message.Contains("stale or incomplete", StringComparison.OrdinalIgnoreCase)
+                && entry.Message.Contains("preserving", StringComparison.OrdinalIgnoreCase)
+            );
+            Assert.DoesNotContain(logger.Entries, entry =>
+                entry.Message.Contains("is missing. Removing", StringComparison.Ordinal)
+            );
+            Assert.DoesNotContain(logger.Entries, entry => entry.Level == LogLevel.Error);
+            await _metadata
+                .DidNotReceive()
+                .WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>());
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CandidateOwnership_IncompleteIndex_AlternateUpscaleCandidateFailsClosedAndPreservesAll()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using ApplicationDbContext ctx = _db.CreateContext();
+        string temp = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string notRoot = Path.Combine(temp, "orig");
+            string upscaledRoot = Path.Combine(temp, "up");
+            Directory.CreateDirectory(notRoot);
+            Directory.CreateDirectory(upscaledRoot);
+            var library = new Library
+            {
+                Name = "Lib",
+                NotUpscaledLibraryPath = notRoot,
+                UpscaledLibraryPath = upscaledRoot,
+            };
+            var manga = new Manga { PrimaryTitle = "Series", Library = library };
+            string relative = Path.Combine("Series", "Ch1.cbz");
+            var chapter = new Chapter
+            {
+                FileName = "Ch1.cbz",
+                RelativePath = relative,
+                Manga = manga,
+                IsUpscaled = true,
+            };
+            manga.Chapters.Add(chapter);
+            library.MangaSeries.Add(manga);
+            ctx.Libraries.Add(library);
+            await ctx.SaveChangesAsync(ct);
+
+            string originalPath = Path.Combine(notRoot, relative);
+            string alternateUpscaledPath = Path.Combine(upscaledRoot, "OldSeries", "Ch1.cbz");
+            string canonicalUpscaledPath = Path.Combine(upscaledRoot, relative);
+            Directory.CreateDirectory(Path.GetDirectoryName(originalPath)!);
+            Directory.CreateDirectory(Path.GetDirectoryName(alternateUpscaledPath)!);
+            await File.WriteAllTextAsync(originalPath, "series original bytes", ct);
+            await File.WriteAllTextAsync(alternateUpscaledPath, "alternate upscaled bytes", ct);
+
+            var cached = new LibraryIntegrityChecker.CachedOriginalArchiveIndex();
+            OriginalArchiveIndex incomplete = await cached.GetAsync(
+                _ =>
+                    Task.FromResult(
+                        OriginalArchiveIndex.FromEntries(
+                            [],
+                            isComplete: false,
+                            failureReason: "simulated database load failure"
+                        )
+                    ),
+                ct
+            );
+            Assert.False(incomplete.IsComplete);
+            object scanCache = CreateScanCacheWithOriginalIndex(library.Id, cached);
+
+            _metadata
+                .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
+                .Returns(Task.FromResult(new ExtractedMetadata("Series", "Ch1", "1")));
+            _metadata
+                .When(m => m.WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>()))
+                .Do(_ => { });
+            var logger = new CapturingLogger<LibraryIntegrityChecker>();
+            LibraryIntegrityChecker checker = CreateChecker(ctx, new GenericFileSystem(), logger);
+
+            bool changed = await ProcessChapterByIdWithScanCacheAsync(
+                checker,
+                chapter.Id,
+                scanCache,
+                ct
+            );
+
+            Assert.False(changed);
+            Assert.True(File.Exists(originalPath));
+            Assert.Equal("series original bytes", await File.ReadAllTextAsync(originalPath, ct));
+            Assert.True(File.Exists(alternateUpscaledPath));
+            Assert.Equal(
+                "alternate upscaled bytes",
+                await File.ReadAllTextAsync(alternateUpscaledPath, ct)
+            );
+            Assert.False(File.Exists(canonicalUpscaledPath));
+            var reloaded = await ctx
+                .Chapters.AsNoTracking()
+                .FirstAsync(c => c.Id == chapter.Id, ct);
+            Assert.Equal(relative, reloaded.RelativePath);
+            Assert.True(reloaded.IsUpscaled);
+            Assert.Contains(logger.Entries, entry =>
+                entry.Level == LogLevel.Warning
+                && entry.Message.Contains(
+                    "alternate upscale candidate",
+                    StringComparison.OrdinalIgnoreCase
+                )
+                && entry.Message.Contains("candidate ownership", StringComparison.OrdinalIgnoreCase)
+                && entry.Message.Contains("incomplete", StringComparison.OrdinalIgnoreCase)
+                && entry.Message.Contains("preserving", StringComparison.OrdinalIgnoreCase)
+            );
+            Assert.DoesNotContain(logger.Entries, entry => entry.Level == LogLevel.Error);
+            await _metadata
+                .DidNotReceive()
+                .WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>());
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    private sealed class InvalidatingCommandInterceptor(Action<string> onCommand)
+        : DbCommandInterceptor
+    {
+        public override InterceptionResult<DbDataReader> ReaderExecuting(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<DbDataReader> result
+        )
+        {
+            onCommand(command.CommandText);
+            return result;
+        }
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<DbDataReader> result,
+            CancellationToken cancellationToken = default
+        )
+        {
+            onCommand(command.CommandText);
+            return ValueTask.FromResult(result);
+        }
     }
 
     private static async Task<bool> BytesUnchangedAsync(

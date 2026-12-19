@@ -292,6 +292,553 @@ public class IngestUpscaledPublishBoundaryTests : IAsyncDisposable
         Assert.True(stored.IsUpscaled);
     }
 
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ProcessAsync_WhenSourceIsReDeliveredWhilePublishGateHeld_PublishesOldSourceAndPreservesNewSource()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        ApplicationDbContext db = _testDb.Context;
+        (Library library, Manga manga, string originalRoot, string upscaledRoot) = await SeedAsync(
+            db,
+            "redeliver-success"
+        );
+        IngestSetup setup = BuildIngestProcessor(db, new GenericFileSystem());
+        FoundChapter chapter = CreateChapter();
+        string originalPath = Path.Combine(originalRoot, chapter.RelativePath);
+        string upscaledPath = Path.Combine(upscaledRoot, chapter.RelativePath);
+        CreateArchive(originalPath, 1);
+        CreateArchive(upscaledPath, 2);
+        byte[] originalUpscaledBytes = await File.ReadAllBytesAsync(upscaledPath, ct);
+        string targetPath = Path.Combine(library.UpscaledLibraryPath!, "Series", "Chapter 1.cbz");
+        string targetDirectory = Path.GetDirectoryName(targetPath)!;
+        Directory.CreateDirectory(targetDirectory);
+        StubDependencies(setup, library, manga, originalRoot, upscaledRoot, upscaledPath, chapter);
+
+        using IDisposable held = await ChapterArchiveWriteGate.AcquireExclusiveAsync(
+            [targetPath],
+            ct
+        );
+        Task ingestTask = Task.Run(() => setup.Processor.ProcessAsync(library, ct), ct);
+        await WaitForBoundaryGateWaitAsync(targetDirectory, targetPath, ingestTask, ct);
+
+        Assert.False(File.Exists(upscaledPath));
+        CreateArchive(upscaledPath, 9);
+        byte[] reDeliveredBytes = await File.ReadAllBytesAsync(upscaledPath, ct);
+
+        held.Dispose();
+        await ingestTask.WaitAsync(TimeSpan.FromSeconds(30), ct);
+
+        Assert.True(File.Exists(targetPath));
+        Assert.Equal(originalUpscaledBytes, await File.ReadAllBytesAsync(targetPath, ct));
+        Assert.True(File.Exists(upscaledPath));
+        Assert.Equal(reDeliveredBytes, await File.ReadAllBytesAsync(upscaledPath, ct));
+        Assert.DoesNotContain(Directory.GetFiles(targetDirectory), path =>
+            path.EndsWith(".tmp", StringComparison.Ordinal)
+            || path.Contains(".miwu-delete-", StringComparison.Ordinal)
+        );
+        Chapter stored = Assert.Single(
+            await db.Chapters.Where(c => c.FileName == "Chapter 1.cbz").ToListAsync(ct)
+        );
+        Assert.True(stored.IsUpscaled);
+        Assert.Contains(setup.Logger.Entries, entry =>
+            entry.Level == LogLevel.Warning
+            && entry.Message.Contains("re-delivered source", StringComparison.Ordinal)
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ProcessAsync_WhenTargetAppearsWhilePublishGateHeld_PreservesExistingTargetAndRestoresSource()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        ApplicationDbContext db = _testDb.Context;
+        (Library library, Manga manga, string originalRoot, string upscaledRoot) = await SeedAsync(
+            db,
+            "target-race"
+        );
+        IngestSetup setup = BuildIngestProcessor(db, new GenericFileSystem());
+        FoundChapter chapter = CreateChapter();
+        string originalPath = Path.Combine(originalRoot, chapter.RelativePath);
+        string upscaledPath = Path.Combine(upscaledRoot, chapter.RelativePath);
+        CreateArchive(originalPath, 1);
+        CreateArchive(upscaledPath, 2);
+        byte[] originalUpscaledBytes = await File.ReadAllBytesAsync(upscaledPath, ct);
+        string targetPath = Path.Combine(library.UpscaledLibraryPath!, "Series", "Chapter 1.cbz");
+        string targetDirectory = Path.GetDirectoryName(targetPath)!;
+        Directory.CreateDirectory(targetDirectory);
+        StubDependencies(setup, library, manga, originalRoot, upscaledRoot, upscaledPath, chapter);
+
+        using IDisposable held = await ChapterArchiveWriteGate.AcquireExclusiveAsync(
+            [targetPath],
+            ct
+        );
+        Task ingestTask = Task.Run(() => setup.Processor.ProcessAsync(library, ct), ct);
+        await WaitForBoundaryGateWaitAsync(targetDirectory, targetPath, ingestTask, ct);
+
+        byte[] existingTargetBytes = "existing-target-during-gate"u8.ToArray();
+        await File.WriteAllBytesAsync(targetPath, existingTargetBytes, ct);
+
+        held.Dispose();
+        await ingestTask.WaitAsync(TimeSpan.FromSeconds(30), ct);
+
+        Assert.True(File.Exists(targetPath));
+        Assert.Equal(existingTargetBytes, await File.ReadAllBytesAsync(targetPath, ct));
+        Assert.True(File.Exists(upscaledPath));
+        Assert.Equal(originalUpscaledBytes, await File.ReadAllBytesAsync(upscaledPath, ct));
+        Assert.Empty(Directory.GetFiles(targetDirectory, ".miwu-staged-*"));
+        Assert.DoesNotContain(Directory.GetFiles(targetDirectory), path =>
+            path.EndsWith(".tmp", StringComparison.Ordinal)
+        );
+        Chapter stored = Assert.Single(
+            await db.Chapters.Where(c => c.FileName == "Chapter 1.cbz").ToListAsync(ct)
+        );
+        Assert.False(stored.IsUpscaled);
+        Assert.Contains(setup.Logger.Entries, entry =>
+            entry.Level == LogLevel.Warning
+            && entry.Message.Contains("Preserved existing destination", StringComparison.Ordinal)
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ProcessAsync_WhenTargetAppearsAndSourceIsReDeliveredWhilePublishGateHeld_PreservesAllArchives()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        ApplicationDbContext db = _testDb.Context;
+        (Library library, Manga manga, string originalRoot, string upscaledRoot) = await SeedAsync(
+            db,
+            "target-and-redeliver-race"
+        );
+        IngestSetup setup = BuildIngestProcessor(db, new GenericFileSystem());
+        FoundChapter chapter = CreateChapter();
+        string originalPath = Path.Combine(originalRoot, chapter.RelativePath);
+        string upscaledPath = Path.Combine(upscaledRoot, chapter.RelativePath);
+        CreateArchive(originalPath, 1);
+        CreateArchive(upscaledPath, 2);
+        byte[] originalUpscaledBytes = await File.ReadAllBytesAsync(upscaledPath, ct);
+        string targetPath = Path.Combine(library.UpscaledLibraryPath!, "Series", "Chapter 1.cbz");
+        string targetDirectory = Path.GetDirectoryName(targetPath)!;
+        Directory.CreateDirectory(targetDirectory);
+        StubDependencies(setup, library, manga, originalRoot, upscaledRoot, upscaledPath, chapter);
+
+        using IDisposable held = await ChapterArchiveWriteGate.AcquireExclusiveAsync(
+            [targetPath],
+            ct
+        );
+        Task ingestTask = Task.Run(() => setup.Processor.ProcessAsync(library, ct), ct);
+        await WaitForBoundaryGateWaitAsync(targetDirectory, targetPath, ingestTask, ct);
+
+        Assert.False(File.Exists(upscaledPath));
+        CreateArchive(upscaledPath, 9);
+        byte[] reDeliveredBytes = await File.ReadAllBytesAsync(upscaledPath, ct);
+        byte[] existingTargetBytes = "existing-target-during-refusal-gate"u8.ToArray();
+        await File.WriteAllBytesAsync(targetPath, existingTargetBytes, ct);
+
+        held.Dispose();
+        await ingestTask.WaitAsync(TimeSpan.FromSeconds(30), ct);
+
+        Assert.True(File.Exists(targetPath));
+        Assert.Equal(existingTargetBytes, await File.ReadAllBytesAsync(targetPath, ct));
+        Assert.True(File.Exists(upscaledPath));
+        Assert.Equal(reDeliveredBytes, await File.ReadAllBytesAsync(upscaledPath, ct));
+        string durableStaged = Assert.Single(Directory.GetFiles(targetDirectory, ".miwu-staged-*"));
+        Assert.Equal(originalUpscaledBytes, await File.ReadAllBytesAsync(durableStaged, ct));
+        Assert.DoesNotContain(Directory.GetFiles(targetDirectory), path =>
+            path.EndsWith(".tmp", StringComparison.Ordinal)
+        );
+        Chapter stored = Assert.Single(
+            await db.Chapters.Where(c => c.FileName == "Chapter 1.cbz").ToListAsync(ct)
+        );
+        Assert.False(stored.IsUpscaled);
+        Assert.Contains(setup.Logger.Entries, entry =>
+            entry.Level == LogLevel.Warning
+            && entry.Message.Contains(
+                "re-delivered ingest upscaled source",
+                StringComparison.Ordinal
+            )
+            && entry.Message.Contains(".miwu-staged-", StringComparison.Ordinal)
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ProcessAsync_WhenStagingMoveLeavesByteIdenticalDuplicate_DeletesVerifiedDuplicateOnSuccess()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        ApplicationDbContext db = _testDb.Context;
+        (Library library, Manga manga, string originalRoot, string upscaledRoot) = await SeedAsync(
+            db,
+            "non-consuming-success"
+        );
+        var fileSystem = new NonConsumingStagingMoveFileSystem(
+            new GenericFileSystem(),
+            ".ingestupscale"
+        );
+        IngestSetup setup = BuildIngestProcessor(db, fileSystem);
+        FoundChapter chapter = CreateChapter();
+        string originalPath = Path.Combine(originalRoot, chapter.RelativePath);
+        string upscaledPath = Path.Combine(upscaledRoot, chapter.RelativePath);
+        CreateArchive(originalPath, 1);
+        CreateArchive(upscaledPath, 2);
+        byte[] originalUpscaledBytes = await File.ReadAllBytesAsync(upscaledPath, ct);
+        string targetPath = Path.Combine(library.UpscaledLibraryPath!, "Series", "Chapter 1.cbz");
+        string targetDirectory = Path.GetDirectoryName(targetPath)!;
+        StubDependencies(setup, library, manga, originalRoot, upscaledRoot, upscaledPath, chapter);
+
+        await setup.Processor.ProcessAsync(library, ct);
+
+        Assert.True(File.Exists(targetPath));
+        Assert.Equal(originalUpscaledBytes, await File.ReadAllBytesAsync(targetPath, ct));
+        Assert.False(File.Exists(upscaledPath));
+        Assert.DoesNotContain(Directory.GetFiles(targetDirectory), path =>
+            path.EndsWith(".tmp", StringComparison.Ordinal)
+        );
+        Chapter stored = Assert.Single(
+            await db.Chapters.Where(c => c.FileName == "Chapter 1.cbz").ToListAsync(ct)
+        );
+        Assert.True(stored.IsUpscaled);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ProcessAsync_WhenDuplicateSourceIsReplacedWhilePublishGateHeld_PreservesReplacementSource()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        ApplicationDbContext db = _testDb.Context;
+        (Library library, Manga manga, string originalRoot, string upscaledRoot) = await SeedAsync(
+            db,
+            "non-consuming-replaced"
+        );
+        var fileSystem = new NonConsumingStagingMoveFileSystem(
+            new GenericFileSystem(),
+            ".ingestupscale"
+        );
+        IngestSetup setup = BuildIngestProcessor(db, fileSystem);
+        FoundChapter chapter = CreateChapter();
+        string originalPath = Path.Combine(originalRoot, chapter.RelativePath);
+        string upscaledPath = Path.Combine(upscaledRoot, chapter.RelativePath);
+        CreateArchive(originalPath, 1);
+        CreateArchive(upscaledPath, 2);
+        byte[] originalUpscaledBytes = await File.ReadAllBytesAsync(upscaledPath, ct);
+        string targetPath = Path.Combine(library.UpscaledLibraryPath!, "Series", "Chapter 1.cbz");
+        string targetDirectory = Path.GetDirectoryName(targetPath)!;
+        Directory.CreateDirectory(targetDirectory);
+        StubDependencies(setup, library, manga, originalRoot, upscaledRoot, upscaledPath, chapter);
+
+        using IDisposable held = await ChapterArchiveWriteGate.AcquireExclusiveAsync(
+            [targetPath],
+            ct
+        );
+        Task ingestTask = Task.Run(() => setup.Processor.ProcessAsync(library, ct), ct);
+        await WaitForBoundaryGateWaitAsync(targetDirectory, targetPath, ingestTask, ct);
+
+        Assert.True(File.Exists(upscaledPath));
+        File.Delete(upscaledPath);
+        CreateArchive(upscaledPath, 9);
+        byte[] replacementBytes = await File.ReadAllBytesAsync(upscaledPath, ct);
+
+        held.Dispose();
+        await ingestTask.WaitAsync(TimeSpan.FromSeconds(30), ct);
+
+        Assert.True(File.Exists(targetPath));
+        Assert.Equal(originalUpscaledBytes, await File.ReadAllBytesAsync(targetPath, ct));
+        Assert.True(File.Exists(upscaledPath));
+        Assert.Equal(replacementBytes, await File.ReadAllBytesAsync(upscaledPath, ct));
+        Assert.DoesNotContain(Directory.GetFiles(targetDirectory), path =>
+            path.EndsWith(".tmp", StringComparison.Ordinal)
+        );
+        Chapter stored = Assert.Single(
+            await db.Chapters.Where(c => c.FileName == "Chapter 1.cbz").ToListAsync(ct)
+        );
+        Assert.True(stored.IsUpscaled);
+        Assert.Contains(setup.Logger.Entries, entry =>
+            entry.Level == LogLevel.Warning
+            && entry.Message.Contains(
+                "no longer matches the verified duplicate",
+                StringComparison.Ordinal
+            )
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ProcessAsync_WhenTargetAppearsWhileGateHeldWithDuplicateSource_PreservesSourceTargetAndDurableStaged()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        ApplicationDbContext db = _testDb.Context;
+        (Library library, Manga manga, string originalRoot, string upscaledRoot) = await SeedAsync(
+            db,
+            "non-consuming-target-race"
+        );
+        var fileSystem = new NonConsumingStagingMoveFileSystem(
+            new GenericFileSystem(),
+            ".ingestupscale"
+        );
+        IngestSetup setup = BuildIngestProcessor(db, fileSystem);
+        FoundChapter chapter = CreateChapter();
+        string originalPath = Path.Combine(originalRoot, chapter.RelativePath);
+        string upscaledPath = Path.Combine(upscaledRoot, chapter.RelativePath);
+        CreateArchive(originalPath, 1);
+        CreateArchive(upscaledPath, 2);
+        byte[] originalUpscaledBytes = await File.ReadAllBytesAsync(upscaledPath, ct);
+        string targetPath = Path.Combine(library.UpscaledLibraryPath!, "Series", "Chapter 1.cbz");
+        string targetDirectory = Path.GetDirectoryName(targetPath)!;
+        Directory.CreateDirectory(targetDirectory);
+        StubDependencies(setup, library, manga, originalRoot, upscaledRoot, upscaledPath, chapter);
+
+        using IDisposable held = await ChapterArchiveWriteGate.AcquireExclusiveAsync(
+            [targetPath],
+            ct
+        );
+        Task ingestTask = Task.Run(() => setup.Processor.ProcessAsync(library, ct), ct);
+        await WaitForBoundaryGateWaitAsync(targetDirectory, targetPath, ingestTask, ct);
+
+        byte[] existingTargetBytes = "existing-target-with-duplicate-source"u8.ToArray();
+        await File.WriteAllBytesAsync(targetPath, existingTargetBytes, ct);
+
+        held.Dispose();
+        await ingestTask.WaitAsync(TimeSpan.FromSeconds(30), ct);
+
+        Assert.True(File.Exists(targetPath));
+        Assert.Equal(existingTargetBytes, await File.ReadAllBytesAsync(targetPath, ct));
+        Assert.True(File.Exists(upscaledPath));
+        Assert.Equal(originalUpscaledBytes, await File.ReadAllBytesAsync(upscaledPath, ct));
+        string durableStaged = Assert.Single(Directory.GetFiles(targetDirectory, ".miwu-staged-*"));
+        Assert.Equal(originalUpscaledBytes, await File.ReadAllBytesAsync(durableStaged, ct));
+        Assert.DoesNotContain(Directory.GetFiles(targetDirectory), path =>
+            path.EndsWith(".tmp", StringComparison.Ordinal)
+        );
+        Chapter stored = Assert.Single(
+            await db.Chapters.Where(c => c.FileName == "Chapter 1.cbz").ToListAsync(ct)
+        );
+        Assert.False(stored.IsUpscaled);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ProcessAsync_WhenPublishMoveFailsAndSourceIsReDelivered_PreservesNewSourceAndDurablyStagesTransientOldArchive()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        ApplicationDbContext db = _testDb.Context;
+        (Library library, Manga manga, string originalRoot, string upscaledRoot) = await SeedAsync(
+            db,
+            "move-fail-redelivered"
+        );
+        FoundChapter chapter = CreateChapter();
+        string originalPath = Path.Combine(originalRoot, chapter.RelativePath);
+        string upscaledPath = Path.Combine(upscaledRoot, chapter.RelativePath);
+        CreateArchive(originalPath, 1);
+        CreateArchive(upscaledPath, 2);
+        byte[] originalUpscaledBytes = await File.ReadAllBytesAsync(upscaledPath, ct);
+        string targetPath = Path.Combine(library.UpscaledLibraryPath!, "Series", "Chapter 1.cbz");
+        string targetDirectory = Path.GetDirectoryName(targetPath)!;
+        Directory.CreateDirectory(targetDirectory);
+        var failingFileSystem = new FailDestinationMoveFileSystem(
+            new GenericFileSystem(),
+            targetPath
+        );
+        IngestSetup setup = BuildIngestProcessor(db, failingFileSystem);
+        StubDependencies(setup, library, manga, originalRoot, upscaledRoot, upscaledPath, chapter);
+
+        using IDisposable held = await ChapterArchiveWriteGate.AcquireExclusiveAsync(
+            [targetPath],
+            ct
+        );
+        Task ingestTask = Task.Run(() => setup.Processor.ProcessAsync(library, ct), ct);
+        await WaitForBoundaryGateWaitAsync(targetDirectory, targetPath, ingestTask, ct);
+
+        Assert.False(File.Exists(upscaledPath));
+        CreateArchive(upscaledPath, 9);
+        byte[] reDeliveredBytes = await File.ReadAllBytesAsync(upscaledPath, ct);
+
+        held.Dispose();
+        await ingestTask.WaitAsync(TimeSpan.FromSeconds(30), ct);
+
+        Assert.False(File.Exists(targetPath));
+        Assert.True(File.Exists(upscaledPath));
+        Assert.Equal(reDeliveredBytes, await File.ReadAllBytesAsync(upscaledPath, ct));
+        string durableStaged = Assert.Single(Directory.GetFiles(targetDirectory, ".miwu-staged-*"));
+        Assert.Equal(originalUpscaledBytes, await File.ReadAllBytesAsync(durableStaged, ct));
+        Assert.DoesNotContain(Directory.GetFiles(targetDirectory), path =>
+            path.EndsWith(".tmp", StringComparison.Ordinal)
+        );
+        Chapter stored = Assert.Single(
+            await db.Chapters.Where(c => c.FileName == "Chapter 1.cbz").ToListAsync(ct)
+        );
+        Assert.False(stored.IsUpscaled);
+        Assert.Contains(setup.Logger.Entries, entry =>
+            entry.Level == LogLevel.Warning
+            && entry.Message.Contains(
+                "durably staged the previous ingest archive",
+                StringComparison.Ordinal
+            )
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ProcessAsync_WhenTargetIsDanglingSymlink_PreservesLinkAndSourceAndDoesNotMarkUpscaled()
+    {
+        Assert.SkipWhen(
+            OperatingSystem.IsWindows(),
+            "Symbolic links require elevated privileges on Windows."
+        );
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        ApplicationDbContext db = _testDb.Context;
+        (Library library, Manga manga, string originalRoot, string upscaledRoot) = await SeedAsync(
+            db,
+            "dangling-target-symlink"
+        );
+        IngestSetup setup = BuildIngestProcessor(db, new GenericFileSystem());
+        FoundChapter chapter = CreateChapter();
+        string originalPath = Path.Combine(originalRoot, chapter.RelativePath);
+        string upscaledPath = Path.Combine(upscaledRoot, chapter.RelativePath);
+        CreateArchive(originalPath, 1);
+        CreateArchive(upscaledPath, 2);
+        byte[] sourceBytes = await File.ReadAllBytesAsync(upscaledPath, ct);
+        string targetPath = Path.Combine(library.UpscaledLibraryPath!, "Series", "Chapter 1.cbz");
+        string targetDirectory = Path.GetDirectoryName(targetPath)!;
+        Directory.CreateDirectory(targetDirectory);
+        string missingTarget = Path.Combine(targetDirectory, "missing.cbz");
+        try
+        {
+            File.CreateSymbolicLink(targetPath, missingTarget);
+        }
+        catch (Exception ex)
+            when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            Assert.Skip("Symbolic links are not supported in this environment.");
+        }
+
+        StubDependencies(setup, library, manga, originalRoot, upscaledRoot, upscaledPath, chapter);
+
+        await setup.Processor.ProcessAsync(library, ct);
+
+        Assert.Equal(missingTarget, new FileInfo(targetPath).LinkTarget);
+        Assert.DoesNotContain(Directory.GetFileSystemEntries(targetDirectory), path =>
+            path.EndsWith(".tmp", StringComparison.Ordinal)
+        );
+        Assert.True(File.Exists(upscaledPath));
+        Assert.Equal(sourceBytes, await File.ReadAllBytesAsync(upscaledPath, ct));
+        Chapter stored = Assert.Single(
+            await db.Chapters.Where(c => c.FileName == "Chapter 1.cbz").ToListAsync(ct)
+        );
+        Assert.False(stored.IsUpscaled);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ProcessAsync_WhenTargetIsLoopingSymlink_PreservesLinkAndSourceAndDoesNotMarkUpscaled()
+    {
+        Assert.SkipWhen(
+            OperatingSystem.IsWindows(),
+            "Symbolic links require elevated privileges on Windows."
+        );
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        ApplicationDbContext db = _testDb.Context;
+        (Library library, Manga manga, string originalRoot, string upscaledRoot) = await SeedAsync(
+            db,
+            "looping-target-symlink"
+        );
+        IngestSetup setup = BuildIngestProcessor(db, new GenericFileSystem());
+        FoundChapter chapter = CreateChapter();
+        string originalPath = Path.Combine(originalRoot, chapter.RelativePath);
+        string upscaledPath = Path.Combine(upscaledRoot, chapter.RelativePath);
+        CreateArchive(originalPath, 1);
+        CreateArchive(upscaledPath, 2);
+        byte[] sourceBytes = await File.ReadAllBytesAsync(upscaledPath, ct);
+        string targetPath = Path.Combine(library.UpscaledLibraryPath!, "Series", "Chapter 1.cbz");
+        string targetDirectory = Path.GetDirectoryName(targetPath)!;
+        Directory.CreateDirectory(targetDirectory);
+        string loopPeer = Path.Combine(targetDirectory, "loop-peer.cbz");
+        try
+        {
+            File.CreateSymbolicLink(targetPath, loopPeer);
+            File.CreateSymbolicLink(loopPeer, targetPath);
+        }
+        catch (Exception ex)
+            when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            Assert.Skip("Symbolic links are not supported in this environment.");
+        }
+
+        StubDependencies(setup, library, manga, originalRoot, upscaledRoot, upscaledPath, chapter);
+
+        await setup.Processor.ProcessAsync(library, ct);
+
+        Assert.Equal(loopPeer, new FileInfo(targetPath).LinkTarget);
+        Assert.Equal(targetPath, new FileInfo(loopPeer).LinkTarget);
+        Assert.True(File.Exists(upscaledPath));
+        Assert.Equal(sourceBytes, await File.ReadAllBytesAsync(upscaledPath, ct));
+        Chapter stored = Assert.Single(
+            await db.Chapters.Where(c => c.FileName == "Chapter 1.cbz").ToListAsync(ct)
+        );
+        Assert.False(stored.IsUpscaled);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ProcessAsync_WhenTargetIsDirectory_PreservesDirectoryAndSourceAndDoesNotMarkUpscaled()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        ApplicationDbContext db = _testDb.Context;
+        (Library library, Manga manga, string originalRoot, string upscaledRoot) = await SeedAsync(
+            db,
+            "directory-target"
+        );
+        IngestSetup setup = BuildIngestProcessor(db, new GenericFileSystem());
+        FoundChapter chapter = CreateChapter();
+        string originalPath = Path.Combine(originalRoot, chapter.RelativePath);
+        string upscaledPath = Path.Combine(upscaledRoot, chapter.RelativePath);
+        CreateArchive(originalPath, 1);
+        CreateArchive(upscaledPath, 2);
+        byte[] sourceBytes = await File.ReadAllBytesAsync(upscaledPath, ct);
+        string targetPath = Path.Combine(library.UpscaledLibraryPath!, "Series", "Chapter 1.cbz");
+        string targetDirectory = Path.GetDirectoryName(targetPath)!;
+        Directory.CreateDirectory(targetPath);
+        StubDependencies(setup, library, manga, originalRoot, upscaledRoot, upscaledPath, chapter);
+
+        await setup.Processor.ProcessAsync(library, ct);
+
+        Assert.True(Directory.Exists(targetPath));
+        Assert.True(File.Exists(upscaledPath));
+        Assert.Equal(sourceBytes, await File.ReadAllBytesAsync(upscaledPath, ct));
+        Assert.Empty(Directory.GetFiles(targetDirectory));
+        Chapter stored = Assert.Single(
+            await db.Chapters.Where(c => c.FileName == "Chapter 1.cbz").ToListAsync(ct)
+        );
+        Assert.False(stored.IsUpscaled);
+    }
+
+    private static async Task WaitForBoundaryGateWaitAsync(
+        string targetDirectory,
+        string targetPath,
+        Task ingestTask,
+        CancellationToken ct
+    )
+    {
+        long deadline = Environment.TickCount64 + 10_000;
+        while (
+            Environment.TickCount64 < deadline
+            && !ingestTask.IsCompleted
+            && (
+                !Directory
+                    .GetFiles(targetDirectory)
+                    .Any(path => path.EndsWith(".tmp", StringComparison.Ordinal))
+                || ChapterArchiveWriteGate.ReferencesFor(targetPath) < 2
+            )
+        )
+        {
+            await Task.Delay(20, ct);
+        }
+
+        Assert.False(ingestTask.IsCompleted);
+        Assert.Contains(Directory.GetFiles(targetDirectory), path =>
+            path.EndsWith(".tmp", StringComparison.Ordinal)
+        );
+        Assert.True(ChapterArchiveWriteGate.ReferencesFor(targetPath) >= 2);
+    }
+
     private async Task<(
         Library Library,
         Manga Manga,
@@ -401,7 +948,7 @@ public class IngestUpscaledPublishBoundaryTests : IAsyncDisposable
         var chapterRecognition = Substitute.For<IChapterInIngestRecognitionService>();
         var renaming = Substitute.For<ILibraryRenamingService>();
         var cbz = Substitute.For<ICbzConverter>();
-        var logger = Substitute.For<ILogger<IngestProcessor>>();
+        var logger = new CapturingLogger<IngestProcessor>();
         var metadata = new MetadataHandlingService(
             NullLogger<MetadataHandlingService>.Instance,
             fileSystem
@@ -471,7 +1018,14 @@ public class IngestUpscaledPublishBoundaryTests : IAsyncDisposable
             Substitute.For<IStringLocalizer<IngestProcessor>>()
         );
 
-        return new IngestSetup(ingest, chapterRecognition, renaming, cbz, chapterProcessingService);
+        return new IngestSetup(
+            ingest,
+            chapterRecognition,
+            renaming,
+            cbz,
+            chapterProcessingService,
+            logger
+        );
     }
 
     private static void CreateArchive(string path, byte marker)
@@ -488,8 +1042,82 @@ public class IngestUpscaledPublishBoundaryTests : IAsyncDisposable
         IChapterInIngestRecognitionService ChapterRecognition,
         ILibraryRenamingService Renaming,
         ICbzConverter Cbz,
-        IChapterProcessingService ChapterProcessing
+        IChapterProcessingService ChapterProcessing,
+        CapturingLogger<IngestProcessor> Logger
     );
+
+    private sealed class CapturingLogger<T> : ILogger<T>
+    {
+        private readonly object _sync = new();
+        private readonly List<(LogLevel Level, string Message)> _entries = [];
+
+        public IReadOnlyList<(LogLevel Level, string Message)> Entries
+        {
+            get
+            {
+                lock (_sync)
+                {
+                    return _entries.ToList();
+                }
+            }
+        }
+
+        public IDisposable? BeginScope<TState>(TState state)
+            where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(
+            LogLevel logLevel,
+            EventId eventId,
+            TState state,
+            Exception? exception,
+            Func<TState, Exception?, string> formatter
+        )
+        {
+            lock (_sync)
+            {
+                _entries.Add((logLevel, formatter(state, exception)));
+            }
+        }
+    }
+
+    private sealed class NonConsumingStagingMoveFileSystem(
+        IFileSystem inner,
+        string stagingLabelFragment
+    ) : IFileSystem
+    {
+        public void Move(string sourceFileName, string destFileName)
+        {
+            if (IsStagingDestination(destFileName))
+            {
+                File.Copy(sourceFileName, destFileName, overwrite: false);
+                return;
+            }
+
+            inner.Move(sourceFileName, destFileName);
+        }
+
+        public void Move(string sourceFileName, string destFileName, bool overwrite)
+        {
+            if (IsStagingDestination(destFileName))
+            {
+                File.Copy(sourceFileName, destFileName, overwrite);
+                return;
+            }
+
+            inner.Move(sourceFileName, destFileName, overwrite);
+        }
+
+        public void CreateDirectory(string path) => inner.CreateDirectory(path);
+
+        public void ApplyPermissions(string path) => inner.ApplyPermissions(path);
+
+        public bool FileExists(string path) => inner.FileExists(path);
+
+        private bool IsStagingDestination(string path) =>
+            Path.GetFileName(path).Contains(stagingLabelFragment, StringComparison.Ordinal);
+    }
 
     private sealed class FailDestinationMoveFileSystem(IFileSystem inner, string failingDestination)
         : IFileSystem

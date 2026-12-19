@@ -272,7 +272,7 @@ public class ArchiveMutationBoundaryMetadataTests : IDisposable
 
         Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
         Assert.False(result.IsSatisfied);
-        Assert.Contains("did not change", result.Reason);
+        Assert.Contains("could not be confirmed", result.Reason);
         Assert.Equal(
             before,
             await File.ReadAllBytesAsync(path, TestContext.Current.CancellationToken)
@@ -305,11 +305,95 @@ public class ArchiveMutationBoundaryMetadataTests : IDisposable
 
         Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
         Assert.False(result.IsSatisfied);
-        Assert.Contains("did not change", result.Reason);
+        Assert.Contains("could not be confirmed", result.Reason);
         Assert.Equal(
             before,
             await File.ReadAllBytesAsync(path, TestContext.Current.CancellationToken)
         );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task EnsureSeriesMetadataAsync_WithStubServiceAndNonexistentArchiveUnsupportedReadback_ReturnsFailedWithoutCreatingFile()
+    {
+        string path = Path.Combine(_tempDir, "StubSeries", "missing.cbz");
+        var stale = new StatefulMetadataService(
+            new Dictionary<string, ExtractedMetadata>
+            {
+                [path] = new("Old Series", "Chapter 5", "5"),
+            },
+            throwNotSupportedOnReadback: true
+        );
+
+        MetadataEnsureResult result = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
+            stale,
+            NullLogger.Instance,
+            path,
+            "New Series",
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
+        Assert.False(result.IsSatisfied);
+        Assert.Contains("could not be confirmed", result.Reason);
+        Assert.Contains("ReadbackUnsupported", result.Reason);
+        Assert.Equal(1, stale.WriteCount);
+        Assert.False(File.Exists(path));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task EnsureSeriesMetadataAsync_WithStubServiceAndNonexistentArchiveDefaultReadback_ReturnsFailedWithoutCreatingFile()
+    {
+        string path = Path.Combine(_tempDir, "StubSeries", "missing-default.cbz");
+        var stale = new StatefulMetadataService(
+            new Dictionary<string, ExtractedMetadata>
+            {
+                [path] = new("Old Series", "Chapter 5", "5"),
+            },
+            defaultComicInfoReadResult: true
+        );
+
+        MetadataEnsureResult result = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
+            stale,
+            NullLogger.Instance,
+            path,
+            "New Series",
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
+        Assert.False(result.IsSatisfied);
+        Assert.Contains("could not be confirmed", result.Reason);
+        Assert.Contains("ReadbackUnavailable", result.Reason);
+        Assert.Equal(1, stale.WriteCount);
+        Assert.False(File.Exists(path));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task EnsureSeriesMetadataAsync_WithStubServiceAndNonexistentArchiveConfirmedReadback_ReturnsUpdated()
+    {
+        string path = Path.Combine(_tempDir, "StubSeries", "missing-confirmed.cbz");
+        var confirmed = new StatefulMetadataService(
+            new Dictionary<string, ExtractedMetadata>
+            {
+                [path] = new("Old Series", "Chapter 5", "5"),
+            }
+        );
+
+        MetadataEnsureResult result = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
+            confirmed,
+            NullLogger.Instance,
+            path,
+            "New Series",
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.Equal(MetadataEnsureStatus.Updated, result.Status);
+        Assert.True(result.IsSatisfied);
+        Assert.Equal(1, confirmed.WriteCount);
+        Assert.False(File.Exists(path));
     }
 
     private string CreateCbz(string relativePath, ExtractedMetadata metadata)
@@ -372,6 +456,55 @@ public class ArchiveMutationBoundaryMetadataTests : IDisposable
 
         public Task WriteComicInfoAsync(string file, ExtractedMetadata metadata) =>
             Task.CompletedTask;
+
+        public Task WriteComicInfoAsync(ZipArchive archive, ExtractedMetadata metadata) =>
+            Task.CompletedTask;
+
+        public Task<bool> PagesEqualAsync(string? file1, string? file2) =>
+            throw new NotSupportedException();
+
+        public Task<PageDifferenceResult> AnalyzePageDifferencesAsync(
+            string? originalFile,
+            string? upscaledFile
+        ) => throw new NotSupportedException();
+    }
+
+    private sealed class StatefulMetadataService(
+        Dictionary<string, ExtractedMetadata> store,
+        bool throwNotSupportedOnReadback = false,
+        bool defaultComicInfoReadResult = false
+    ) : IMetadataHandlingService
+    {
+        public int WriteCount { get; private set; }
+
+        public Task<ExtractedMetadata> GetSeriesAndTitleFromComicInfoAsync(string file) =>
+            Task.FromResult(store[file]);
+
+        public Task<ComicInfoReadResult> ReadComicInfoAsync(string file)
+        {
+            if (throwNotSupportedOnReadback)
+            {
+                throw new NotSupportedException("readback not supported");
+            }
+
+            if (defaultComicInfoReadResult)
+            {
+                return Task.FromResult(default(ComicInfoReadResult));
+            }
+
+            return Task.FromResult(
+                store.TryGetValue(file, out ExtractedMetadata? metadata)
+                    ? new ComicInfoReadResult(true, metadata)
+                    : default
+            );
+        }
+
+        public Task WriteComicInfoAsync(string file, ExtractedMetadata metadata)
+        {
+            WriteCount++;
+            store[file] = metadata;
+            return Task.CompletedTask;
+        }
 
         public Task WriteComicInfoAsync(ZipArchive archive, ExtractedMetadata metadata) =>
             Task.CompletedTask;

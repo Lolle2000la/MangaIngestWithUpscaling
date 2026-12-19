@@ -44,9 +44,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
         _metadataHandling
             .GetSeriesAndTitleFromComicInfoAsync(path)
             .Returns(Task.FromResult(new ExtractedMetadata("Old Series", "Chapter 5", "1")));
-        _metadataHandling
-            .When(m => m.WriteComicInfoAsync(path, Arg.Any<ExtractedMetadata>()))
-            .Do(_ => File.AppendAllText(path, "updated-metadata"));
+        ConfigureWriteWithConfirmedReadback(path);
 
         MetadataEnsureResult result = await UpscaledChapterFileHelper.EnsureSeriesMetadataAsync(
             _metadataHandling,
@@ -3032,9 +3030,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
         _metadataHandling
             .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
             .Returns(Task.FromResult(new ExtractedMetadata("Old Series", "Chapter 1", "1")));
-        _metadataHandling
-            .When(m => m.WriteComicInfoAsync(canonicalPath, Arg.Any<ExtractedMetadata>()))
-            .Do(_ => File.AppendAllText(canonicalPath, "updated-metadata"));
+        ConfigureWriteWithConfirmedReadback(canonicalPath);
 
         UpscaledFileReconciliationResult result =
             await UpscaledChapterFileHelper.ReconcileCommittedUpscaledOutputAsync(
@@ -3055,6 +3051,27 @@ public class UpscaledChapterFileHelperTests : IDisposable
             .WriteComicInfoAsync(
                 canonicalPath,
                 Arg.Is<ExtractedMetadata>(m => m.Series == "New Series")
+            );
+    }
+
+    private void ConfigureWriteWithConfirmedReadback(string path)
+    {
+        ExtractedMetadata? written = null;
+        _metadataHandling
+            .When(m => m.WriteComicInfoAsync(path, Arg.Any<ExtractedMetadata>()))
+            .Do(call =>
+            {
+                written = call.Arg<ExtractedMetadata>();
+                File.AppendAllText(path, "updated-metadata");
+            });
+        _metadataHandling
+            .ReadComicInfoAsync(path)
+            .Returns(_ =>
+                Task.FromResult(
+                    written is null
+                        ? default(ComicInfoReadResult)
+                        : new ComicInfoReadResult(true, written)
+                )
             );
     }
 

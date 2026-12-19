@@ -61,9 +61,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
         _metadata
             .GetSeriesAndTitleFromComicInfoAsync(path)
             .Returns(Task.FromResult(new ExtractedMetadata("Old Series", "Chapter 5", "5")));
-        _metadata
-            .When(m => m.WriteComicInfoAsync(path, Arg.Any<ExtractedMetadata>()))
-            .Do(_ => File.AppendAllText(path, "updated-metadata"));
+        ConfigureWriteWithConfirmedReadback(path);
 
         MetadataEnsureResult result = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
             _metadata,
@@ -220,9 +218,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
         _metadata
             .GetSeriesAndTitleFromComicInfoAsync(originalPath)
             .Returns(Task.FromResult(new ExtractedMetadata("Old", "Chapter 5", "5")));
-        _metadata
-            .When(m => m.WriteComicInfoAsync(originalPath, Arg.Any<ExtractedMetadata>()))
-            .Do(_ => File.AppendAllText(originalPath, "updated-metadata"));
+        ConfigureWriteWithConfirmedReadback(originalPath);
 
         MetadataEnsureResult result = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
             _metadata,
@@ -304,9 +300,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
         _metadata
             .GetSeriesAndTitleFromComicInfoAsync(path)
             .Returns(Task.FromResult(new ExtractedMetadata("Old", "Chapter 5", "5")));
-        _metadata
-            .When(m => m.WriteComicInfoAsync(path, Arg.Any<ExtractedMetadata>()))
-            .Do(_ => File.AppendAllText(path, "updated-metadata"));
+        ConfigureWriteWithConfirmedReadback(path);
 
         try
         {
@@ -1364,6 +1358,27 @@ public class ArchiveMutationBoundaryTests : IDisposable
         Assert.False(newIndex2.IsStale);
     }
 
+    private void ConfigureWriteWithConfirmedReadback(string path)
+    {
+        ExtractedMetadata? written = null;
+        _metadata
+            .When(m => m.WriteComicInfoAsync(path, Arg.Any<ExtractedMetadata>()))
+            .Do(call =>
+            {
+                written = call.Arg<ExtractedMetadata>();
+                File.AppendAllText(path, "updated-metadata");
+            });
+        _metadata
+            .ReadComicInfoAsync(path)
+            .Returns(_ =>
+                Task.FromResult(
+                    written is null
+                        ? default(ComicInfoReadResult)
+                        : new ComicInfoReadResult(true, written)
+                )
+            );
+    }
+
     private string CreateLibraryRoot(string name)
     {
         string root = Path.Combine(_tempDir, name);
@@ -1388,19 +1403,26 @@ public class ArchiveMutationBoundaryTests : IDisposable
 
     private sealed class GateAcquiringMetadataService : IMetadataHandlingService
     {
+        private ExtractedMetadata? _written;
+
         public bool WriteCalled { get; private set; }
 
         public Task<ExtractedMetadata> GetSeriesAndTitleFromComicInfoAsync(string file) =>
             Task.FromResult(new ExtractedMetadata("Old", "Chapter 5", "5"));
 
         public Task<ComicInfoReadResult> ReadComicInfoAsync(string file) =>
-            throw new NotSupportedException();
+            Task.FromResult(
+                _written is null
+                    ? default(ComicInfoReadResult)
+                    : new ComicInfoReadResult(true, _written)
+            );
 
         public async Task WriteComicInfoAsync(string file, ExtractedMetadata metadata)
         {
             WriteCalled = true;
             using IDisposable scope = await ChapterArchiveWriteGate.AcquireAsync(file);
             File.AppendAllText(file, "updated-metadata");
+            _written = metadata;
         }
 
         public Task WriteComicInfoAsync(ZipArchive archive, ExtractedMetadata metadata) =>
@@ -1423,6 +1445,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
         private readonly TaskCompletionSource _releaseWrite = new(
             TaskCreationOptions.RunContinuationsAsynchronously
         );
+        private ExtractedMetadata? _written;
         private int _activeWrites;
         private int _maxActiveWrites;
 
@@ -1434,7 +1457,11 @@ public class ArchiveMutationBoundaryTests : IDisposable
             Task.FromResult(new ExtractedMetadata("Old", "Chapter 5", "5"));
 
         public Task<ComicInfoReadResult> ReadComicInfoAsync(string file) =>
-            throw new NotSupportedException();
+            Task.FromResult(
+                _written is null
+                    ? default(ComicInfoReadResult)
+                    : new ComicInfoReadResult(true, _written)
+            );
 
         public async Task WriteComicInfoAsync(string file, ExtractedMetadata metadata)
         {
@@ -1453,6 +1480,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
             {
                 await _releaseWrite.Task.WaitAsync(TimeSpan.FromSeconds(10));
                 File.AppendAllText(file, "updated-metadata");
+                _written = metadata;
             }
             finally
             {

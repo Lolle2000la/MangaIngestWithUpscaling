@@ -821,6 +821,11 @@ public partial class IngestProcessor(
                     RelativePath = relativeDbPath,
                     IsUpscaled = false,
                 };
+                // Explicitly deferred residual publish path outside ArchiveMutationBoundary: this
+                // original-ingest placement into a fresh library location is validated by the
+                // target-absence/DB checks above and is intentionally not routed through the
+                // central boundary yet. The boundary currently owns upscale reconciliation (and,
+                // separately, integrity relocation).
                 fileSystem.Move(convertedChapterPath, targetPath);
 
                 // Apply image filters if configured
@@ -1750,7 +1755,9 @@ public partial class IngestProcessor(
             // this callback never authorises overwriting or adopting an existing target.
             fileSystem.Move(cbzPath, stagedPath);
 
-            if (!PathEntryExists(stagedPath) && !FileSystemEntryExists(fileSystem, stagedPath))
+            bool stagedEntryPresent =
+                PathEntryExists(stagedPath) || FileSystemEntryExists(fileSystem, stagedPath);
+            if (!stagedEntryPresent)
             {
                 logger.LogError(
                     "Refusing to publish ingest upscaled chapter {FileName}: the staging path '{StagedPath}' was not created by moving the ingest source. No chapter state was changed.",
@@ -1760,6 +1767,14 @@ public partial class IngestProcessor(
                 TryRestoreIngestStagedSource(stagedPath, cbzPath, null);
                 return null;
             }
+
+            // The normal move consumes the source, so a source that exists now must be a duplicate
+            // left by a non-consuming file system. Capture its exact state so the success path can
+            // only delete that proven duplicate, never a source re-delivered while publish waited.
+            SourceDuplicateSnapshot? sourceDuplicateSnapshot = CaptureSourceDuplicateSnapshot(
+                cbzPath,
+                stagedPath
+            );
 
             ArchivePublishRequest publishRequest = new(
                 stagedPath,
@@ -1797,25 +1812,16 @@ public partial class IngestProcessor(
                 && targetReadable
             )
             {
-                // The verified destination now holds the upscaled archive. Remove the original
-                // ingest source only if the staging move did not already consume it.
-                if (PathEntryExists(cbzPath) || FileSystemEntryExists(fileSystem, cbzPath))
-                {
-                    try
-                    {
-                        File.Delete(cbzPath);
-                    }
-                    catch (Exception ex)
-                    {
-                        logger.LogWarning(
-                            ex,
-                            "Published ingest upscaled chapter {FileName} to {TargetPath} but could not remove the original ingest source {SourcePath}.",
-                            renamedUpscaled.FileName,
-                            upscaleTargetPath,
-                            cbzPath
-                        );
-                    }
-                }
+                // The verified destination now holds the upscaled archive. Only a duplicate source
+                // that the staging move itself left behind, and that is still exactly that file,
+                // may be removed; a re-delivered source is preserved untouched.
+                RemoveVerifiedDuplicateIngestSource(
+                    cbzPath,
+                    upscaleTargetPath,
+                    stagedPath,
+                    sourceDuplicateSnapshot,
+                    renamedUpscaled.FileName
+                );
 
                 nonUpscaledChapter.IsUpscaled = true;
                 if (profileToUse != null)
@@ -1885,18 +1891,130 @@ public partial class IngestProcessor(
 
     private static bool PathEntryExists(string path)
     {
+        // Detects files, directories, and symlinks whose target is missing or loops, and fails
+        // closed when entry presence cannot be inspected.
+        return ArchiveFileSafety.IsExistingDirectoryEntryOrLink(path);
+    }
+
+    private static bool IsRegularFileWithoutLink(string path)
+    {
         try
         {
-            if (File.Exists(path) || Directory.Exists(path))
+            var info = new FileInfo(path);
+            if (!info.Exists || info.LinkTarget is not null)
             {
-                return true;
+                return false;
             }
 
-            return new FileInfo(path).LinkTarget is not null;
+            FileAttributes attributes = File.GetAttributes(path);
+            return (attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) == 0;
         }
         catch
         {
-            return true;
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Captures the file state of <paramref name="sourcePath"/> only when the staging move left a
+    /// byte-identical duplicate behind: both entries must be regular files, proven distinct
+    /// directory entries, and byte-identical. Any other state (including a non-identical or
+    /// symlinked source) returns null and is never treated as disposable.
+    /// </summary>
+    private static SourceDuplicateSnapshot? CaptureSourceDuplicateSnapshot(
+        string sourcePath,
+        string stagedPath
+    )
+    {
+        try
+        {
+            if (
+                !PathEntryExists(sourcePath)
+                || !PathEntryExists(stagedPath)
+                || !IsRegularFileWithoutLink(sourcePath)
+                || !IsRegularFileWithoutLink(stagedPath)
+                || ArchiveFileSafety.ClassifyPathIdentity(sourcePath, stagedPath)
+                    != PathIdentity.Different
+                || !ArchiveFileSafety.FilesAreByteIdentical(sourcePath, stagedPath)
+            )
+            {
+                return null;
+            }
+
+            var sourceInfo = new FileInfo(sourcePath);
+            return new SourceDuplicateSnapshot(
+                sourceInfo.Length,
+                sourceInfo.LastWriteTimeUtc,
+                sourceInfo.CreationTimeUtc
+            );
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Removes the source at <paramref name="sourcePath"/> after a verified publish only when it is
+    /// still the exact byte-identical duplicate captured immediately after the staging move. A
+    /// source that was recreated, replaced, or was never left behind by the move is preserved and
+    /// reported.
+    /// </summary>
+    private void RemoveVerifiedDuplicateIngestSource(
+        string sourcePath,
+        string targetPath,
+        string stagedPath,
+        SourceDuplicateSnapshot? snapshot,
+        string chapterFileName
+    )
+    {
+        if (!PathEntryExists(sourcePath) && !FileSystemEntryExists(fileSystem, sourcePath))
+        {
+            return;
+        }
+
+        if (snapshot is null)
+        {
+            logger.LogWarning(
+                "Published ingest upscaled chapter {FileName} to {TargetPath}, but a new ingest source appeared at {SourcePath} after the staging move consumed the original. Leaving the re-delivered source untouched and preserving both archives.",
+                chapterFileName,
+                targetPath,
+                sourcePath
+            );
+            return;
+        }
+
+        if (
+            !snapshot.MatchesCurrentState(sourcePath)
+            || ArchiveFileSafety.ClassifyPathIdentity(sourcePath, targetPath)
+                != PathIdentity.Different
+            || ArchiveFileSafety.ClassifyPathIdentity(sourcePath, stagedPath)
+                != PathIdentity.Different
+            || !ArchiveFileSafety.FilesAreByteIdentical(sourcePath, targetPath)
+        )
+        {
+            logger.LogWarning(
+                "Published ingest upscaled chapter {FileName} to {TargetPath}, but the ingest source at {SourcePath} no longer matches the verified duplicate left by the staging move (it may have been re-delivered or replaced). Leaving the source untouched and preserving both archives.",
+                chapterFileName,
+                targetPath,
+                sourcePath
+            );
+            return;
+        }
+
+        try
+        {
+            File.Delete(sourcePath);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(
+                ex,
+                "Published ingest upscaled chapter {FileName} to {TargetPath} but could not remove the verified duplicate ingest source {SourcePath}.",
+                chapterFileName,
+                targetPath,
+                sourcePath
+            );
         }
     }
 
@@ -1938,10 +2056,12 @@ public partial class IngestProcessor(
     }
 
     /// <summary>
-    /// Restores the ingest source after a refused/ambiguous publish: if the staging move consumed
-    /// the source, the still-present staging temp (or a durable <c>.miwu-staged-*</c> artifact the
-    /// boundary preserved) is moved back to the source path. A source that is still present is
-    /// left untouched and any transient staging temp is removed.
+    /// Restores the ingest source after a refused/ambiguous publish. When the source is absent, the
+    /// still-present staging temp or a durable <c>.miwu-staged-*</c> recovery artifact the boundary
+    /// preserved is moved back to the source path without overwriting. When the source exists
+    /// again (for example a watcher re-delivered it), both the new source and the previous staged
+    /// archive are preserved: a transient staging temp is durably staged next to the target and a
+    /// durable recovery artifact is left untouched. Nothing is deleted here.
     /// </summary>
     private void RestoreIngestSourceAfterRefusal(
         UpscaledFileReconciliationResult publishResult,
@@ -1951,29 +2071,162 @@ public partial class IngestProcessor(
     )
     {
         string? recoveryPath = publishResult.RecoveryPath;
+        bool sourcePresent =
+            PathEntryExists(sourcePath) || FileSystemEntryExists(fileSystem, sourcePath);
+        if (sourcePresent)
+        {
+            if (
+                !string.IsNullOrWhiteSpace(recoveryPath)
+                && !PathEntryEquals(recoveryPath, stagedPath)
+                && (
+                    PathEntryExists(recoveryPath) || FileSystemEntryExists(fileSystem, recoveryPath)
+                )
+            )
+            {
+                logger.LogWarning(
+                    "Preserved both the re-delivered ingest upscaled source {SourcePath} and the previous ingest archive at durable recovery path {RecoveryPath}; both are left in place.",
+                    sourcePath,
+                    recoveryPath
+                );
+            }
+
+            PreserveIngestSourceAfterRefusal(stagedPath, sourcePath, targetPath);
+            return;
+        }
+
         if (string.IsNullOrWhiteSpace(recoveryPath))
         {
             TryRestoreIngestStagedSource(stagedPath, sourcePath, targetPath);
             return;
         }
 
-        bool sourcePresent =
-            PathEntryExists(sourcePath) || FileSystemEntryExists(fileSystem, sourcePath);
-        if (sourcePresent)
+        bool recoveryIsUsable =
+            PathEntryEquals(recoveryPath, stagedPath) || IsDurableStagedRecovery(recoveryPath);
+        bool recoveryExists =
+            PathEntryExists(recoveryPath) || FileSystemEntryExists(fileSystem, recoveryPath);
+        if (recoveryIsUsable && recoveryExists)
         {
-            // Source is already preserved; remove only a transient staging temp, never a durable
-            // recovery artifact.
-            TryDeleteTransientStagingFile(stagedPath, targetPath);
+            TryRestoreIngestStagedSource(recoveryPath, sourcePath, targetPath);
+            if (!PathEntryEquals(recoveryPath, stagedPath))
+            {
+                PreserveIngestSourceAfterRefusal(stagedPath, sourcePath, targetPath);
+            }
+
             return;
         }
 
-        if (PathEntryEquals(recoveryPath, stagedPath) || IsDurableStagedRecovery(recoveryPath))
-        {
-            TryRestoreIngestStagedSource(recoveryPath, sourcePath, targetPath);
-        }
-        else if (PathEntryExists(stagedPath))
+        if (PathEntryExists(stagedPath) || FileSystemEntryExists(fileSystem, stagedPath))
         {
             TryRestoreIngestStagedSource(stagedPath, sourcePath, targetPath);
+        }
+    }
+
+    /// <summary>
+    /// Preserves a previous ingest archive still present in staging when the source path exists
+    /// again. A transient staging temp is moved (without overwriting) to a durable
+    /// <c>.miwu-staged-&lt;guid&gt;</c> sibling next to the target; an already durable artifact is
+    /// left in place. The source is never touched and nothing is deleted.
+    /// </summary>
+    private void PreserveIngestSourceAfterRefusal(
+        string? stagedPath,
+        string sourcePath,
+        string? targetPath
+    )
+    {
+        if (
+            string.IsNullOrWhiteSpace(stagedPath)
+            || (targetPath is not null && PathEntryEquals(stagedPath, targetPath))
+            || (!PathEntryExists(stagedPath) && !FileSystemEntryExists(fileSystem, stagedPath))
+        )
+        {
+            return;
+        }
+
+        if (IsDurableStagedRecovery(stagedPath))
+        {
+            logger.LogWarning(
+                "Preserved the ingest upscaled source {SourcePath} and the previous ingest archive at durable recovery path {RecoveryPath}; both are left in place.",
+                sourcePath,
+                stagedPath
+            );
+            return;
+        }
+
+        string? directory = targetPath is not null
+            ? Path.GetDirectoryName(targetPath)
+            : Path.GetDirectoryName(stagedPath);
+        if (string.IsNullOrWhiteSpace(directory))
+        {
+            logger.LogWarning(
+                "Preserved the ingest upscaled source {SourcePath} and the previous ingest archive at transient staging path {StagedPath}; no durable recovery directory could be resolved, so the staging file was left in place.",
+                sourcePath,
+                stagedPath
+            );
+            return;
+        }
+
+        string extension = targetPath is not null
+            ? Path.GetExtension(targetPath)
+            : Path.GetExtension(stagedPath);
+        if (string.IsNullOrEmpty(extension))
+        {
+            extension = ".cbz";
+        }
+
+        string durableStagedPath = Path.Combine(
+            directory,
+            $"{TempSiblingPath.StagedSafetyPrefix}{Guid.NewGuid():N}{extension}"
+        );
+        if (
+            PathEntryExists(durableStagedPath)
+            || FileSystemEntryExists(fileSystem, durableStagedPath)
+        )
+        {
+            logger.LogWarning(
+                "Preserved the ingest upscaled source {SourcePath} and the previous ingest archive at transient staging path {StagedPath}; durable recovery path {RecoveryPath} already exists, so the staging file was left in place.",
+                sourcePath,
+                stagedPath,
+                durableStagedPath
+            );
+            return;
+        }
+
+        try
+        {
+            fileSystem.Move(stagedPath, durableStagedPath, overwrite: false);
+            logger.LogWarning(
+                "Preserved the ingest upscaled source {SourcePath} and durably staged the previous ingest archive at {RecoveryPath}; both archives are left in place.",
+                sourcePath,
+                durableStagedPath
+            );
+        }
+        catch (Exception ex)
+        {
+            bool durablePresent =
+                PathEntryExists(durableStagedPath)
+                || FileSystemEntryExists(fileSystem, durableStagedPath);
+            bool stagedStillPresent =
+                PathEntryExists(stagedPath) || FileSystemEntryExists(fileSystem, stagedPath);
+            if (durablePresent && !stagedStillPresent)
+            {
+                logger.LogWarning(
+                    ex,
+                    "Preserved the ingest upscaled source {SourcePath}; the previous ingest archive was moved to durable recovery path {RecoveryPath} despite the move error and is left in place.",
+                    sourcePath,
+                    durableStagedPath
+                );
+                return;
+            }
+
+            logger.LogWarning(
+                ex,
+                "Preserved the ingest upscaled source {SourcePath}; could not move the previous ingest archive {StagedPath} to durable recovery path {RecoveryPath} (staged still exists: {StagedStillExists}, durable exists: {DurableExists}). Leaving the original staging path in place.",
+                sourcePath,
+                stagedPath,
+                durableStagedPath,
+                stagedStillPresent,
+                durablePresent
+            );
         }
     }
 
@@ -1985,7 +2238,7 @@ public partial class IngestProcessor(
     {
         if (PathEntryExists(sourcePath) || FileSystemEntryExists(fileSystem, sourcePath))
         {
-            TryDeleteTransientStagingFile(stagedPath, targetPath);
+            PreserveIngestSourceAfterRefusal(stagedPath, sourcePath, targetPath);
             return;
         }
 
@@ -2002,9 +2255,17 @@ public partial class IngestProcessor(
             return;
         }
 
+        // Re-check right before the no-overwrite move: a source that appeared since the check
+        // above must be preserved together with the staged archive instead of overwritten.
+        if (PathEntryExists(sourcePath) || FileSystemEntryExists(fileSystem, sourcePath))
+        {
+            PreserveIngestSourceAfterRefusal(stagedPath, sourcePath, targetPath);
+            return;
+        }
+
         try
         {
-            fileSystem.Move(stagedPath, sourcePath);
+            fileSystem.Move(stagedPath, sourcePath, overwrite: false);
             logger.LogInformation(
                 "Restored ingest upscaled source {SourcePath} from preserved staging path {StagedPath}.",
                 sourcePath,
@@ -2013,44 +2274,22 @@ public partial class IngestProcessor(
         }
         catch (Exception ex)
         {
+            if (PathEntryExists(sourcePath) || FileSystemEntryExists(fileSystem, sourcePath))
+            {
+                logger.LogWarning(
+                    ex,
+                    "Could not restore ingest upscaled source {SourcePath} from staging path {StagedPath} without overwriting a source present again; preserving both the source and the previous ingest archive.",
+                    sourcePath,
+                    stagedPath
+                );
+                PreserveIngestSourceAfterRefusal(stagedPath, sourcePath, targetPath);
+                return;
+            }
+
             logger.LogError(
                 ex,
                 "Could not restore ingest upscaled source {SourcePath} from staging path {StagedPath}; the staged archive is preserved for recovery.",
                 sourcePath,
-                stagedPath
-            );
-        }
-    }
-
-    private void TryDeleteTransientStagingFile(string? stagedPath, string? targetPath)
-    {
-        if (string.IsNullOrWhiteSpace(stagedPath))
-        {
-            return;
-        }
-
-        if (targetPath is not null && PathEntryEquals(stagedPath, targetPath))
-        {
-            return;
-        }
-
-        if (IsDurableStagedRecovery(stagedPath))
-        {
-            return;
-        }
-
-        try
-        {
-            if (File.Exists(stagedPath))
-            {
-                File.Delete(stagedPath);
-            }
-        }
-        catch (Exception ex)
-        {
-            logger.LogWarning(
-                ex,
-                "Could not remove transient ingest upscaled staging file {StagedPath}.",
                 stagedPath
             );
         }
@@ -2075,6 +2314,34 @@ public partial class IngestProcessor(
         catch
         {
             return string.Equals(first, second, StringComparison.Ordinal);
+        }
+    }
+
+    private sealed record SourceDuplicateSnapshot(
+        long Length,
+        DateTime LastWriteTimeUtc,
+        DateTime CreationTimeUtc
+    )
+    {
+        public bool MatchesCurrentState(string path)
+        {
+            try
+            {
+                if (!IsRegularFileWithoutLink(path))
+                {
+                    return false;
+                }
+
+                var info = new FileInfo(path);
+                return info.Exists
+                    && info.Length == Length
+                    && info.LastWriteTimeUtc == LastWriteTimeUtc
+                    && info.CreationTimeUtc == CreationTimeUtc;
+            }
+            catch
+            {
+                return false;
+            }
         }
     }
 
