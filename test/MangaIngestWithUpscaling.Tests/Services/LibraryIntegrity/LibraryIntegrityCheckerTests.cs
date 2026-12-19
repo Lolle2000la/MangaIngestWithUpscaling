@@ -12670,6 +12670,97 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
         }
     }
 
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task MutationEpochCreation_DoesNotForceScanRootFilenameMapRebuildUnderConcurrency()
+    {
+        // Regression guard: creating a mutation epoch used to dirty every scan-cache root
+        // filename map. When a parallel chapter worker migrated a stranded file first, another
+        // worker searching the same root afterwards rebuilt the map a second time, so the
+        // bounded per-root build count depended on chapter scheduling.
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using ApplicationDbContext ctx = _db.CreateContext();
+        string temp = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string notRoot = Path.Combine(temp, "orig");
+            string upscaledRoot = Path.Combine(temp, "up");
+            Directory.CreateDirectory(notRoot);
+            Directory.CreateDirectory(upscaledRoot);
+            string strandedPath = Path.Combine(notRoot, "Old Title", "Ch1.cbz");
+            Directory.CreateDirectory(Path.GetDirectoryName(strandedPath)!);
+            await File.WriteAllTextAsync(strandedPath, "original bytes", ct);
+
+            var library = new Library
+            {
+                Name = "Lib",
+                NotUpscaledLibraryPath = notRoot,
+                UpscaledLibraryPath = upscaledRoot,
+            };
+            var manga = new Manga { PrimaryTitle = "Series", Library = library };
+            var chapter = new Chapter
+            {
+                FileName = "Ch1.cbz",
+                RelativePath = Path.Combine("Series", "Ch1.cbz"),
+                Manga = manga,
+                IsUpscaled = false,
+            };
+            manga.Chapters.Add(chapter);
+            library.MangaSeries.Add(manga);
+            ctx.Libraries.Add(library);
+            await ctx.SaveChangesAsync(ct);
+
+            var counters = new LibraryIntegrityChecker.IntegrityCounters();
+            await using var scanCache = new LibraryIntegrityChecker.LibraryScanCache
+            {
+                Counters = counters,
+            };
+
+            LibraryIntegrityChecker.RootFilenameCandidateSnapshot initial =
+                scanCache.SearchRootByFileName(notRoot, "Ch1.cbz");
+            Assert.True(initial.Complete);
+            Assert.Equal([strandedPath], initial.Paths);
+            Assert.Equal(1, counters.GetFilenameMapBuildCount(notRoot));
+
+            LibraryMutationBatch batch = await LibraryArchiveMutationGate.AcquireBatchAsync(
+                [notRoot, upscaledRoot],
+                ct
+            );
+            try
+            {
+                (
+                    OriginalArchiveIndex? index,
+                    LibraryIntegrityChecker.LibraryScanCache.LibraryMutationCommitEpoch? epoch
+                ) = await scanCache.AcquireEpochUnderHeldBatchAsync(ctx, library, counters, ct);
+                Assert.NotNull(index);
+                Assert.NotNull(epoch);
+            }
+            finally
+            {
+                await batch.DisposeAsync();
+            }
+
+            Task<LibraryIntegrityChecker.RootFilenameCandidateSnapshot>[] searches = Enumerable
+                .Range(0, 8)
+                .Select(_ => Task.Run(() => scanCache.SearchRootByFileName(notRoot, "Ch1.cbz"), ct))
+                .ToArray();
+            LibraryIntegrityChecker.RootFilenameCandidateSnapshot[] snapshots = await Task.WhenAll(
+                searches
+            );
+
+            Assert.All(snapshots, snapshot =>
+            {
+                Assert.True(snapshot.Complete);
+                Assert.Equal([strandedPath], snapshot.Paths);
+            });
+            Assert.Equal(1, counters.GetFilenameMapBuildCount(notRoot));
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
     private static Task<bool> InvokeEnsureRootAllowsMutationAsync(
         LibraryIntegrityChecker checker,
         Library library,

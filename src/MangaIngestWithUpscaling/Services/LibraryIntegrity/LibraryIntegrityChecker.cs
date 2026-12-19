@@ -3220,11 +3220,6 @@ public partial class LibraryIntegrityChecker(
             }
         }
 
-        /// <summary>
-        /// Marks every cached original index and root filename index stale/invalidated and drops
-        /// the candidate-ownership title snapshot cache. Called when a destructive mutation epoch is
-        /// created so no cached authorization survives across the epoch boundary.
-        /// </summary>
         public void RefreshCachedOriginalIndexBaselineIfCurrent(
             int libraryId,
             IEnumerable<string?> libraryRoots
@@ -3236,19 +3231,24 @@ public partial class LibraryIntegrityChecker(
             }
         }
 
+        /// <summary>
+        /// Marks every cached original index stale and drops the candidate-ownership title
+        /// snapshot cache. Called when a destructive mutation epoch is created so no cached
+        /// authorization survives across the epoch boundary.
+        /// </summary>
+        /// <remarks>
+        /// Scan-wide root filename maps are deliberately not invalidated here. Guarded mutations
+        /// apply their exact move/delete delta to those maps and failure paths invalidate the
+        /// affected paths, so marking every root dirty forced a second recursive root enumeration
+        /// whenever a parallel chapter worker searched after the mutation epoch was opened. That
+        /// made the per-root build count depend on chapter scheduling; the epoch owns a separate
+        /// fresh all-root map for commit-time missing-chapter validation.
+        /// </remarks>
         public void InvalidateCachesForMutationEpoch()
         {
             foreach (CachedOriginalArchiveIndex cached in OriginalIndexes.Values)
             {
                 cached.Invalidate();
-            }
-
-            foreach (RootFilenameEntry entry in _rootFilenameIndexes.Values)
-            {
-                lock (entry.Sync)
-                {
-                    entry.Dirty = true;
-                }
             }
 
             _candidateOwnershipSnapshots.Clear();
