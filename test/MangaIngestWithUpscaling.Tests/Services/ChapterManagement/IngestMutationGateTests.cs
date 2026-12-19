@@ -1,4 +1,5 @@
 using System.IO.Compression;
+using System.Security.Cryptography;
 using System.Text.Json;
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
@@ -30,6 +31,7 @@ using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using NetVips;
 using NSubstitute;
 
 namespace MangaIngestWithUpscaling.Tests.Services.ChapterManagement;
@@ -627,6 +629,285 @@ public class IngestMutationGateTests : IAsyncDisposable
         Assert.StartsWith("Merged Chapter", cleaned.Metadata.ChapterTitle ?? string.Empty);
     }
 
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task OriginalPlacement_ImageFilter_SharesHeldSessionBatchWithoutDeadlockOrDoublePublication()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (Library library, Manga manga, string ingestRoot, string regularRoot) =
+            await SeedSingleOriginalLibraryAsync("placement-filter");
+        long versionsBefore = MutationGateTestSupport.Version(regularRoot);
+        string unit = Path.Combine("Series", "Chapter 1.cbz");
+        string sourcePath = Path.Combine(ingestRoot, unit);
+        string targetPath = Path.Combine(regularRoot, unit);
+        byte[] blocked = CreateValidImageBytes(2);
+        byte[] keep = CreateValidImageBytes(1);
+        await CreateArchiveWithEntriesAsync(
+            sourcePath,
+            [("blocked.jpg", blocked), ("keep.jpg", keep)],
+            ct
+        );
+        library.FilteredImages.Add(
+            new FilteredImage
+            {
+                Library = library,
+                OriginalFileName = "blocked.jpg",
+                ContentHash = Convert.ToHexString(MD5.HashData(blocked)).ToLowerInvariant(),
+            }
+        );
+        await _dbContext.SaveChangesAsync(ct);
+
+        var fileSystem = new HookedFileSystem();
+        var targetWrites = new List<(long Version, bool GateTracked, int GateReferences)>();
+        fileSystem.BeforeMove = (_, destination, _) =>
+        {
+            if (!PathEquals(destination, targetPath))
+            {
+                return;
+            }
+
+            lock (targetWrites)
+            {
+                targetWrites.Add(
+                    (
+                        MutationGateTestSupport.Version(regularRoot),
+                        LibraryArchiveMutationGate.IsTracked(regularRoot),
+                        LibraryArchiveMutationGate.ReferencesFor(regularRoot)
+                    )
+                );
+            }
+        };
+        var imageFilter = new ImageFilterService(
+            NullLogger<ImageFilterService>.Instance,
+            Substitute.For<IStringLocalizer<ImageFilterService>>(),
+            fileSystem
+        );
+        IngestSetup setup = BuildIngestProcessor(
+            _dbContext,
+            library,
+            manga,
+            ingestRoot,
+            upscaledRoot: null,
+            isUpscaled: false,
+            fileSystem,
+            imageFilterService: imageFilter
+        );
+
+        await setup.Processor.ProcessAsync(library, ct).WaitAsync(TimeSpan.FromSeconds(30), ct);
+
+        // Placement move and the filter rewrite both target the just-placed archive under the same
+        // held library session; neither re-acquires the library gate nor publishes a version early.
+        Assert.Equal(2, targetWrites.Count);
+        Assert.All(targetWrites, write =>
+        {
+            Assert.Equal(versionsBefore, write.Version);
+            Assert.True(write.GateTracked);
+            Assert.True(write.GateReferences >= 1);
+        });
+        Assert.True(File.Exists(targetPath));
+        Assert.False(File.Exists(sourcePath));
+        Assert.Equal(["ComicInfo.xml", "keep.jpg"], ReadArchiveEntryNames(targetPath));
+        // One version for the shared placement + filter session, one for the final chapter-graph save.
+        Assert.Equal(versionsBefore + 2, MutationGateTestSupport.Version(regularRoot));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(regularRoot));
+        Assert.Equal(1, await _dbContext.Chapters.CountAsync(c => c.MangaId == manga.Id, ct));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task UpscaledIngestFilter_WhenSourceIsInsideLibraryRoot_IsGatedUnderLibrarySession()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        const string name = "upscaled-filter-inside-root";
+        string regularRoot = Path.Combine(_tempRoot, name, "regular");
+        string upscaledRoot = Path.Combine(_tempRoot, name, "upscaled");
+        string upscaledIngestRoot = Path.Combine(regularRoot, "upscaled-ingest");
+        Directory.CreateDirectory(regularRoot);
+        Directory.CreateDirectory(upscaledRoot);
+        Directory.CreateDirectory(upscaledIngestRoot);
+        var library = new Library
+        {
+            Name = name,
+            IngestPaths = [new LibraryIngestPath { Path = upscaledIngestRoot, SortOrder = 0 }],
+            NotUpscaledLibraryPath = regularRoot,
+            UpscaledLibraryPath = upscaledRoot,
+            UpscaleOnIngest = false,
+            StripDetectionMode = StripDetectionMode.None,
+        };
+        var manga = new Manga { PrimaryTitle = "Series", Library = library };
+        var chapter = new Chapter
+        {
+            FileName = "Chapter 1.cbz",
+            RelativePath = Path.Combine("Series", "Chapter 1.cbz"),
+            Manga = manga,
+            IsUpscaled = false,
+        };
+        manga.Chapters.Add(chapter);
+        byte[] blocked = CreateValidImageBytes(2);
+        byte[] keep = CreateValidImageBytes(1);
+        library.FilteredImages.Add(
+            new FilteredImage
+            {
+                Library = library,
+                OriginalFileName = "blocked.jpg",
+                ContentHash = Convert.ToHexString(MD5.HashData(blocked)).ToLowerInvariant(),
+            }
+        );
+        _dbContext.Libraries.Add(library);
+        _dbContext.MangaSeries.Add(manga);
+        _dbContext.Chapters.Add(chapter);
+        await _dbContext.SaveChangesAsync(ct);
+
+        string relative = Path.Combine("Series", "Chapter 1.cbz");
+        await CreateArchiveAsync(Path.Combine(regularRoot, relative), 1, ct);
+        string upscaledSourcePath = Path.Combine(upscaledIngestRoot, relative);
+        string targetPath = Path.Combine(upscaledRoot, relative);
+        await CreateArchiveWithEntriesAsync(
+            upscaledSourcePath,
+            [("blocked.jpg", blocked), ("keep.jpg", keep)],
+            ct
+        );
+        long regularBefore = MutationGateTestSupport.Version(regularRoot);
+        long upscaledBefore = MutationGateTestSupport.Version(upscaledRoot);
+
+        var fileSystem = new HookedFileSystem();
+        var sourceFilterWrites = new List<(long RegularVersion, bool GateTracked)>();
+        fileSystem.BeforeMove = (_, destination, _) =>
+        {
+            if (!PathEquals(destination, upscaledSourcePath))
+            {
+                return;
+            }
+
+            lock (sourceFilterWrites)
+            {
+                sourceFilterWrites.Add(
+                    (
+                        MutationGateTestSupport.Version(regularRoot),
+                        LibraryArchiveMutationGate.IsTracked(regularRoot)
+                    )
+                );
+            }
+        };
+        var imageFilter = new ImageFilterService(
+            NullLogger<ImageFilterService>.Instance,
+            Substitute.For<IStringLocalizer<ImageFilterService>>(),
+            fileSystem
+        );
+        IngestSetup setup = BuildIngestProcessor(
+            _dbContext,
+            library,
+            manga,
+            ingestRoot: upscaledIngestRoot,
+            upscaledRoot: upscaledIngestRoot,
+            isUpscaled: true,
+            fileSystem,
+            imageFilterService: imageFilter
+        );
+
+        await setup.Processor.ProcessAsync(library, ct).WaitAsync(TimeSpan.FromSeconds(30), ct);
+
+        (long RegularVersion, bool GateTracked) filterWrite = Assert.Single(sourceFilterWrites);
+        Assert.Equal(regularBefore, filterWrite.RegularVersion);
+        Assert.True(filterWrite.GateTracked);
+        Assert.True(File.Exists(targetPath));
+        Assert.False(File.Exists(upscaledSourcePath));
+        Assert.Equal(["keep.jpg"], ReadArchiveEntryNames(targetPath));
+        Assert.True(MutationGateTestSupport.Version(regularRoot) > regularBefore);
+        Assert.True(MutationGateTestSupport.Version(upscaledRoot) > upscaledBefore);
+        Assert.False(LibraryArchiveMutationGate.IsTracked(regularRoot));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(upscaledRoot));
+        Chapter stored = await _dbContext
+            .Chapters.AsNoTracking()
+            .SingleAsync(c => c.MangaId == manga.Id, ct);
+        Assert.True(stored.IsUpscaled);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task UpscaledIngestFilter_WhenSourceIsOutsideLibraryRoots_RemainsUngatedIngestScratch()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (
+            Library library,
+            Manga manga,
+            string regularRoot,
+            string upscaledIngestRoot,
+            string upscaledRoot,
+            string upscaledSourcePath,
+            string targetPath
+        ) = await SeedUpscaledOnlyLibraryAsync("upscaled-filter-outside-root");
+        byte[] blocked = CreateValidImageBytes(2);
+        byte[] keep = CreateValidImageBytes(1);
+        File.Delete(upscaledSourcePath);
+        await CreateArchiveWithEntriesAsync(
+            upscaledSourcePath,
+            [("blocked.jpg", blocked), ("keep.jpg", keep)],
+            ct
+        );
+        library.FilteredImages.Add(
+            new FilteredImage
+            {
+                Library = library,
+                OriginalFileName = "blocked.jpg",
+                ContentHash = Convert.ToHexString(MD5.HashData(blocked)).ToLowerInvariant(),
+            }
+        );
+        await _dbContext.SaveChangesAsync(ct);
+
+        var fileSystem = new HookedFileSystem();
+        var sourceFilterWrites = new List<(bool RegularGateTracked, bool UpscaledGateTracked)>();
+        fileSystem.BeforeMove = (_, destination, _) =>
+        {
+            if (!PathEquals(destination, upscaledSourcePath))
+            {
+                return;
+            }
+
+            lock (sourceFilterWrites)
+            {
+                sourceFilterWrites.Add(
+                    (
+                        LibraryArchiveMutationGate.IsTracked(regularRoot),
+                        LibraryArchiveMutationGate.IsTracked(upscaledRoot)
+                    )
+                );
+            }
+        };
+        var imageFilter = new ImageFilterService(
+            NullLogger<ImageFilterService>.Instance,
+            Substitute.For<IStringLocalizer<ImageFilterService>>(),
+            fileSystem
+        );
+        IngestSetup setup = BuildIngestProcessor(
+            _dbContext,
+            library,
+            manga,
+            ingestRoot: upscaledIngestRoot,
+            upscaledRoot: upscaledIngestRoot,
+            isUpscaled: true,
+            fileSystem,
+            imageFilterService: imageFilter
+        );
+
+        await setup.Processor.ProcessAsync(library, ct).WaitAsync(TimeSpan.FromSeconds(30), ct);
+
+        (bool RegularGateTracked, bool UpscaledGateTracked) filterWrite = Assert.Single(
+            sourceFilterWrites
+        );
+        Assert.False(filterWrite.RegularGateTracked);
+        Assert.False(filterWrite.UpscaledGateTracked);
+        Assert.True(File.Exists(targetPath));
+        Assert.False(File.Exists(upscaledSourcePath));
+        Assert.Equal(["keep.jpg"], ReadArchiveEntryNames(targetPath));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(regularRoot));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(upscaledRoot));
+        Chapter stored = await _dbContext
+            .Chapters.AsNoTracking()
+            .SingleAsync(c => c.MangaId == manga.Id, ct);
+        Assert.True(stored.IsUpscaled);
+    }
+
     private async Task<(
         Library Library,
         Manga Manga,
@@ -719,7 +1000,8 @@ public class IngestMutationGateTests : IAsyncDisposable
         bool isUpscaled,
         IFileSystem fileSystem,
         IMetadataHandlingService? metadataHandling = null,
-        FoundChapter? foundChapter = null
+        FoundChapter? foundChapter = null,
+        IImageFilterService? imageFilterService = null
     )
     {
         var chapterRecognition = Substitute.For<IChapterInIngestRecognitionService>();
@@ -748,7 +1030,7 @@ public class IngestMutationGateTests : IAsyncDisposable
                 Arg.Any<CancellationToken>()
             )
             .Returns(Task.CompletedTask);
-        var imageFilter = Substitute.For<IImageFilterService>();
+        var imageFilter = imageFilterService ?? Substitute.For<IImageFilterService>();
         var chapterProcessingService = Substitute.For<IChapterProcessingService>();
         var splitCoordinator = Substitute.For<ISplitProcessingCoordinator>();
 
@@ -850,6 +1132,38 @@ public class IngestMutationGateTests : IAsyncDisposable
         await using Stream page = archive.CreateEntry("001.jpg").Open();
         page.Write([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, marker]);
         await page.FlushAsync(cancellationToken);
+    }
+
+    private static async Task CreateArchiveWithEntriesAsync(
+        string path,
+        (string Name, byte[] Data)[] entries,
+        CancellationToken cancellationToken
+    )
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        await using FileStream stream = new(path, FileMode.Create, FileAccess.Write);
+        using var archive = new ZipArchive(stream, ZipArchiveMode.Create);
+        foreach ((string name, byte[] data) in entries)
+        {
+            await using Stream page = archive.CreateEntry(name).Open();
+            await page.WriteAsync(data, cancellationToken);
+            await page.FlushAsync(cancellationToken);
+        }
+    }
+
+    private static byte[] CreateValidImageBytes(int variant)
+    {
+        using Image image = Image.Black(8, 8) + (variant == 0 ? 100 : 180 - variant * 10);
+        return image.JpegsaveBuffer();
+    }
+
+    private static string[] ReadArchiveEntryNames(string path)
+    {
+        using ZipArchive archive = ZipFile.OpenRead(path);
+        return archive
+            .Entries.Select(e => e.FullName)
+            .OrderBy(name => name, StringComparer.Ordinal)
+            .ToArray();
     }
 
     private static bool PathEquals(string first, string second)

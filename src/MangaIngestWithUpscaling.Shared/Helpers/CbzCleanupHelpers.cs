@@ -204,10 +204,12 @@ public static class CbzCleanupHelpers
     {
         using IDisposable chapterLock = await ChapterArchiveWriteGate.AcquireAsync(cbzPath);
         ILogger effectiveLogger = logger ?? NullLogger.Instance;
-        string scratchPath = Path.Combine(
+        string scratchDirectory = Path.Combine(
             Path.GetTempPath(),
-            $"miwu-cbz-cleanup-{Guid.NewGuid():N}.tmp"
+            $"miwu-cbz-cleanup-{Guid.NewGuid():N}"
         );
+        DirectoryPermissions.CreateDirectoryRestricted(scratchDirectory, effectiveLogger);
+        string scratchPath = Path.Combine(scratchDirectory, "chapter.tmp");
         try
         {
             File.Copy(cbzPath, scratchPath);
@@ -241,17 +243,17 @@ public static class CbzCleanupHelpers
         {
             try
             {
-                if (File.Exists(scratchPath))
+                if (Directory.Exists(scratchDirectory))
                 {
-                    File.Delete(scratchPath);
+                    Directory.Delete(scratchDirectory, recursive: true);
                 }
             }
             catch (Exception ex)
             {
                 effectiveLogger.LogWarning(
                     ex,
-                    "Failed to delete scratch cleanup copy {ScratchPath}.",
-                    scratchPath
+                    "Failed to delete scratch cleanup directory {ScratchDirectory}.",
+                    scratchDirectory
                 );
             }
         }

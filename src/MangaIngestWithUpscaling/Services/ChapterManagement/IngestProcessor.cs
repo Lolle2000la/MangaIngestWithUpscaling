@@ -949,7 +949,10 @@ public partial class IngestProcessor(
                         placedOriginal = true;
 
                         // Apply image filters if configured. This mutates the newly placed archive
-                        // and therefore remains inside the held library mutation session.
+                        // and therefore shares the held library mutation session/batch and
+                        // validated versioned index instead of re-acquiring the library gate. The
+                        // chapter row is not persisted yet, so the newly placed original is
+                        // evaluated as distinct from every recorded original archive.
                         if (library.FilteredImages.Any())
                         {
                             try
@@ -957,7 +960,16 @@ public partial class IngestProcessor(
                                 var filterResult =
                                     await imageFilterService.ApplyFiltersToChapterAsync(
                                         targetPath,
+                                        null,
                                         library.FilteredImages,
+                                        new ImageFilterLibraryMutationScope
+                                        {
+                                            LibraryRoots = placementSession.LibraryRoots,
+                                            Originals = placementSession.Index,
+                                            HeldLibraryMutationBatch = placementSession.Batch,
+                                            OwnerChapterId = chapterEntity.Id,
+                                            OriginalIsNewlyPlaced = true,
+                                        },
                                         cancellationToken
                                     );
                                 if (filterResult.FilteredCount > 0)
@@ -1816,12 +1828,63 @@ public partial class IngestProcessor(
             {
                 try
                 {
-                    // For upscaled chapters, we need to match by base filename since extensions might change
-                    var filterResult = await imageFilterService.ApplyFiltersToChapterAsync(
-                        cbzPath,
-                        library.FilteredImages,
-                        cancellationToken
-                    );
+                    string? owningLibraryRoot = LibraryMutationValidation
+                        .ConfiguredRoots(library)
+                        .FirstOrDefault(root =>
+                            ArchiveFileSafety.IsStrictlyUnderDirectory(cbzPath, root!)
+                        );
+                    ImageFilterResult filterResult;
+                    if (owningLibraryRoot is null)
+                    {
+                        // The ingest source is under an ingest root outside every configured
+                        // library root, so filtering it is ingest-scratch work rather than a
+                        // library archive mutation; publication into the library is gated later by
+                        // the staging session and publish boundary.
+                        // For upscaled chapters, we need to match by base filename since extensions might change
+                        filterResult = await imageFilterService.ApplyFiltersToChapterAsync(
+                            cbzPath,
+                            library.FilteredImages,
+                            cancellationToken
+                        );
+                    }
+                    else
+                    {
+                        LibraryMutationSession? filterSession =
+                            await AcquireLibraryMutationSessionAsync(
+                                library,
+                                $"filter ingest upscaled chapter '{renamedUpscaled.FileName}'",
+                                cancellationToken
+                            );
+                        if (filterSession is null)
+                        {
+                            logger.LogError(
+                                "Refusing to publish ingest upscaled chapter {FileName}: the ingest source '{CbzPath}' is inside library root '{Root}' and no current complete versioned original archive index could be loaded under the library mutation gate. The ingest file was left in place and no chapter state was changed.",
+                                renamedUpscaled.FileName,
+                                cbzPath,
+                                owningLibraryRoot
+                            );
+                            return null;
+                        }
+
+                        await using (filterSession)
+                        {
+                            filterResult = await imageFilterService.ApplyFiltersToChapterAsync(
+                                cbzPath,
+                                null,
+                                library.FilteredImages,
+                                new ImageFilterLibraryMutationScope
+                                {
+                                    LibraryRoots = filterSession.LibraryRoots,
+                                    Originals = filterSession.Index,
+                                    HeldLibraryMutationBatch = filterSession.Batch,
+                                    OwnerChapterId = nonUpscaledChapter.Id,
+                                    OriginalIsNewlyPlaced = true,
+                                },
+                                cancellationToken
+                            );
+                        }
+                    }
+
                     if (filterResult.FilteredCount > 0)
                     {
                         logger.LogInformation(

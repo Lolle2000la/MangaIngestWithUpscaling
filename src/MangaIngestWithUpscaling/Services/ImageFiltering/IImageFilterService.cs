@@ -44,11 +44,21 @@ public sealed class ImageFilterLibraryMutationScope
     public LibraryMutationBatch? HeldLibraryMutationBatch { get; init; }
 
     /// <summary>
-    /// Owner chapter id of the original archive being rewritten. Required when this scope is used;
-    /// the original path is evaluated as the chapter's own original and the upscaled path as
-    /// distinct from every recorded original archive.
+    /// Owner chapter id of the original archive being rewritten. Required (positive) when
+    /// <see cref="OriginalIsNewlyPlaced" /> is false; the original path is then evaluated as the
+    /// chapter's own original and the upscaled path as distinct from every recorded original
+    /// archive. May be 0 for a newly placed archive whose chapter row is not persisted yet.
     /// </summary>
     public int OwnerChapterId { get; init; }
+
+    /// <summary>
+    /// True when the original path is a newly placed or ingest archive that is not yet recorded in
+    /// the original archive index (for example original placement before the chapter row exists).
+    /// The original path is then evaluated as distinct from every recorded original archive instead
+    /// of requiring a matching owned-original entry, and mutating it keeps the held session's
+    /// snapshot of recorded originals valid for the rest of that session.
+    /// </summary>
+    public bool OriginalIsNewlyPlaced { get; init; }
 }
 
 /// <summary>

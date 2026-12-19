@@ -244,7 +244,7 @@ public class ImageFilterService : IImageFilterService
             return;
         }
 
-        if (scope.OwnerChapterId <= 0)
+        if (scope.OwnerChapterId < 0 || (!scope.OriginalIsNewlyPlaced && scope.OwnerChapterId <= 0))
         {
             RefuseFilterMutation(
                 result,
@@ -321,7 +321,7 @@ public class ImageFilterService : IImageFilterService
             if (
                 !EvaluateFilterTargets(
                     evaluationIndex!,
-                    scope.OwnerChapterId,
+                    scope,
                     originalCbzPath,
                     upscaledCbzPath,
                     result,
@@ -335,10 +335,10 @@ public class ImageFilterService : IImageFilterService
             string[] gatedPaths = string.IsNullOrEmpty(upscaledCbzPath)
                 ? [originalCbzPath]
                 : [originalCbzPath, upscaledCbzPath!];
-            chapterGate = await ChapterArchiveWriteGate.AcquireExclusiveAsync(
-                gatedPaths,
-                cancellationToken
-            );
+            // AcquireAsync honours an outer boundary's ArchiveMutationPermit (for example ingest
+            // placement already owning the placed archive's chapter gate); without a covering
+            // permit it takes the same real exclusive gate.
+            chapterGate = await ChapterArchiveWriteGate.AcquireAsync(gatedPaths, cancellationToken);
             try
             {
                 permit = ArchiveMutationPermit.CreateScope(gatedPaths);
@@ -353,7 +353,7 @@ public class ImageFilterService : IImageFilterService
             if (
                 !EvaluateFilterTargets(
                     evaluationIndex!,
-                    scope.OwnerChapterId,
+                    scope,
                     originalCbzPath,
                     upscaledCbzPath,
                     result,
@@ -365,13 +365,21 @@ public class ImageFilterService : IImageFilterService
             }
 
             // The replaceable archive is about to be touched: record the mutation before the
-            // sibling temp write / stale-temp sweep so any partial failure still invalidates
-            // snapshots and publishes the version while the held gate is active.
+            // sibling temp write / stale-temp sweep so any partial failure still publishes the
+            // version while the held gate is active. A recorded owner original also invalidates
+            // its snapshot; a newly placed target is not recorded, so the held session's snapshot
+            // of recorded originals stays valid for the rest of that session.
             effectiveBatch.MarkMutationStarting();
-            evaluationIndex!.Invalidate();
-            if (scope.Originals is not null && !ReferenceEquals(scope.Originals, evaluationIndex))
+            if (!scope.OriginalIsNewlyPlaced)
             {
-                scope.Originals.Invalidate();
+                evaluationIndex!.Invalidate();
+                if (
+                    scope.Originals is not null
+                    && !ReferenceEquals(scope.Originals, evaluationIndex)
+                )
+                {
+                    scope.Originals.Invalidate();
+                }
             }
 
             await ApplyFilterRemovalsAsync(
@@ -477,7 +485,7 @@ public class ImageFilterService : IImageFilterService
 
     private bool EvaluateFilterTargets(
         OriginalArchiveIndex index,
-        int ownerChapterId,
+        ImageFilterLibraryMutationScope scope,
         string originalCbzPath,
         string? upscaledCbzPath,
         ImageFilterResult result,
@@ -486,8 +494,8 @@ public class ImageFilterService : IImageFilterService
     {
         ArchiveDecision originalDecision = index.Evaluate(
             originalCbzPath,
-            ownerChapterId,
-            operationTargetsOwnOriginal: true,
+            scope.OwnerChapterId,
+            operationTargetsOwnOriginal: !scope.OriginalIsNewlyPlaced,
             _logger
         );
         if (originalDecision.Action != ArchiveMutationDecision.Proceed)
@@ -503,7 +511,7 @@ public class ImageFilterService : IImageFilterService
         {
             ArchiveDecision upscaledDecision = index.Evaluate(
                 upscaledCbzPath!,
-                ownerChapterId,
+                scope.OwnerChapterId,
                 operationTargetsOwnOriginal: false,
                 _logger
             );
