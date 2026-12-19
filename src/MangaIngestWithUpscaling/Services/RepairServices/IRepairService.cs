@@ -38,7 +38,9 @@ public interface IRepairService
         string finalUpscaledPath,
         ILogger logger,
         OriginalArchiveIndex? protectedOriginals = null,
-        int ownerChapterId = 0
+        int ownerChapterId = 0,
+        IReadOnlyCollection<string?>? libraryRoots = null,
+        Func<OriginalArchiveIndex?>? freshOriginalsLoader = null
     );
 
     /// <summary>

@@ -1415,12 +1415,24 @@ public class DistributedUpscaleTaskProcessor(
                         chapter.Manga!.Library,
                         serviceStoppingToken
                     );
+                Library library = chapter.Manga!.Library;
+                string?[] libraryRoots =
+                [
+                    library.NotUpscaledLibraryPath,
+                    library.UpscaledLibraryPath,
+                ];
                 repairService.MergeRepairResults(
                     repairContext,
                     upscaledPath,
                     logger,
                     mergeOriginals,
-                    chapter.Id
+                    chapter.Id,
+                    libraryRoots,
+                    () =>
+                        OriginalArchiveIndex
+                            .LoadForLibraryAsync(dbContext, library, CancellationToken.None)
+                            .GetAwaiter()
+                            .GetResult()
                 );
 
                 logger.LogInformation(
@@ -1964,12 +1976,24 @@ public class DistributedUpscaleTaskProcessor(
                         chapter.Manga!.Library,
                         serviceStoppingToken
                     );
+                Library library = chapter.Manga!.Library;
+                string?[] libraryRoots =
+                [
+                    library.NotUpscaledLibraryPath,
+                    library.UpscaledLibraryPath,
+                ];
                 repairService.MergeRepairResults(
                     repairContext,
                     upscaleTargetPath,
                     logger,
                     mergeOriginals,
-                    chapter.Id
+                    chapter.Id,
+                    libraryRoots,
+                    () =>
+                        OriginalArchiveIndex
+                            .LoadForLibraryAsync(dbContext, library, CancellationToken.None)
+                            .GetAwaiter()
+                            .GetResult()
                 );
                 repairContext.Dispose();
 

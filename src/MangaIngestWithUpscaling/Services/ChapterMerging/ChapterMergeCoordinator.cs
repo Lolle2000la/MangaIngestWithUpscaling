@@ -1139,6 +1139,24 @@ public class ChapterMergeCoordinator(
             return UpscaledMergeResult.NoUpscaledContent();
         }
 
+        if (protectedOriginals is not null)
+        {
+            protectedOriginals = await EnsureFreshProtectedOriginalsAsync(
+                protectedOriginals,
+                library,
+                "merge upscaled chapter parts",
+                cancellationToken
+            );
+            if (protectedOriginals is null)
+            {
+                logger.LogError(
+                    "Refusing to merge upscaled chapter parts for base number {BaseNumber}: no complete fresh original archive index is available. The upscaled parts and originals were preserved.",
+                    mergeInfo.BaseChapterNumber
+                );
+                return UpscaledMergeResult.NoUpscaledContent();
+            }
+        }
+
         // The merged upscaled archive is written where its row will record it; the parts are read
         // from their own rows, which are not necessarily in that directory.
         string upscaledSeriesPath = ChapterArchivePath.SeriesDirectory(
@@ -1435,8 +1453,10 @@ public class ChapterMergeCoordinator(
     }
 
     /// <summary>
-    ///     Returns <paramref name="index" /> when it is complete and fresh, otherwise reloads it from the
-    ///     database. Never manufactures a fresh index out of a stale snapshot.
+    ///     Returns <paramref name="index" /> when it is complete, current for the library mutation
+    ///     version, and covers the library roots; otherwise reloads a fresh index from the database
+    ///     while holding the library mutation gate. Never manufactures a fresh index out of a stale,
+    ///     pre-epoch or unversioned snapshot.
     /// </summary>
     private async Task<OriginalArchiveIndex?> EnsureFreshProtectedOriginalsAsync(
         OriginalArchiveIndex index,
@@ -1445,9 +1465,10 @@ public class ChapterMergeCoordinator(
         CancellationToken cancellationToken
     )
     {
-        if (index.IsStale)
+        string?[] roots = ChapterMergeLibraryMutation.Roots(library);
+        if (ChapterMergeLibraryMutation.IsVersionedAndCurrentCovering(index, roots))
         {
-            return await ReloadProtectedOriginalsAsync(library, operation, cancellationToken);
+            return index;
         }
 
         if (!index.IsComplete)
@@ -1460,7 +1481,102 @@ public class ChapterMergeCoordinator(
             return null;
         }
 
-        return index;
+        try
+        {
+            await using LibraryMutationSession? session =
+                await LibraryMutationSession.TryAcquireAsync(
+                    roots,
+                    snapshot: null,
+                    freshOriginalsLoader: ct =>
+                        OriginalArchiveIndex.LoadForLibraryAsync(dbContext, library, ct),
+                    logger,
+                    cancellationToken
+                );
+            if (session is null)
+            {
+                logger.LogError(
+                    "Refusing to {Operation}: no complete fresh original archive index is available under the library mutation gate. All files were preserved.",
+                    operation
+                );
+                return null;
+            }
+
+            return session.Index;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(
+                ex,
+                "Refusing to {Operation}: could not reload a fresh original archive index under the library mutation gate. All files were preserved.",
+                operation
+            );
+            return null;
+        }
+    }
+
+    /// <summary>
+    ///     Acquires a library mutation session for the owning library roots before any chapter gate is
+    ///     taken, supplying a conditional fresh loader that returns the current snapshot under the
+    ///     held gate when it is still valid and reloads from the database when it is stale or predates
+    ///     a completed library-wide mutation.
+    /// </summary>
+    private async Task<LibraryMutationSession?> TryAcquireMergeMutationSessionAsync(
+        OriginalArchiveIndex? snapshot,
+        Library library,
+        string operation,
+        CancellationToken cancellationToken
+    )
+    {
+        string?[] roots = ChapterMergeLibraryMutation.Roots(library);
+        return await LibraryMutationSession.TryAcquireAsync(
+            roots,
+            snapshot,
+            ct =>
+                ChapterMergeLibraryMutation.LoadFreshUnderHeldGateAsync(
+                    snapshot,
+                    roots,
+                    ct => ReloadProtectedOriginalsAsync(library, operation, ct),
+                    operation,
+                    logger,
+                    ct
+                ),
+            logger,
+            cancellationToken
+        );
+    }
+
+    /// <summary>
+    ///     Re-validates <paramref name="index" /> while the library mutation gate is already held.
+    ///     Returns a fresh versioned root-covering snapshot (reloaded from the database under the held
+    ///     gate if needed) or null when none is available.
+    /// </summary>
+    private async Task<OriginalArchiveIndex?> EnsureFreshUnderHeldLibraryGateAsync(
+        OriginalArchiveIndex index,
+        Library library,
+        string operation,
+        CancellationToken cancellationToken
+    )
+    {
+        string?[] roots = ChapterMergeLibraryMutation.Roots(library);
+        if (ChapterMergeLibraryMutation.IsVersionedAndCurrentCovering(index, roots))
+        {
+            return index;
+        }
+
+        OriginalArchiveIndex? reloaded = await ReloadProtectedOriginalsAsync(
+            library,
+            operation,
+            cancellationToken
+        );
+        return
+            reloaded is not null
+            && ChapterMergeLibraryMutation.IsVersionedAndCurrentCovering(reloaded, roots)
+            ? reloaded
+            : null;
     }
 
     private MergePublishGuard CreateMergePublishGuard(
@@ -1474,7 +1590,8 @@ public class ChapterMergeCoordinator(
             OwnerChapterId: 0,
             OperationTargetsOwnOriginal: false,
             ReloadProtectedOriginals: ct =>
-                OriginalArchiveIndex.LoadForLibraryAsync(dbContext, library, ct)
+                OriginalArchiveIndex.LoadForLibraryAsync(dbContext, library, ct),
+            LibraryRoots: ChapterMergeLibraryMutation.Roots(library)
         );
 
     /// <summary>
@@ -1646,6 +1763,42 @@ public class ChapterMergeCoordinator(
         CancellationToken cancellationToken
     )
     {
+        if (pendingDeletions.Count == 0)
+        {
+            return;
+        }
+
+        string?[] roots = ChapterMergeLibraryMutation.Roots(library);
+        await using LibraryMutationSession? session = await LibraryMutationSession.TryAcquireAsync(
+            roots,
+            protectedOriginals,
+            ct =>
+                ChapterMergeLibraryMutation.LoadFreshUnderHeldGateAsync(
+                    protectedOriginals,
+                    roots,
+                    async reloadCt =>
+                        await OriginalArchiveIndex.LoadForLibraryAsync(
+                            dbContext,
+                            library,
+                            reloadCt
+                        ),
+                    "delete consumed original chapter parts",
+                    logger,
+                    ct
+                ),
+            logger,
+            cancellationToken
+        );
+        if (session is null)
+        {
+            logger.LogError(
+                "Preserving {Count} pending original chapter part file deletion(s): no complete fresh original archive index is available under the library mutation gate.",
+                pendingDeletions.Count
+            );
+            return;
+        }
+
+        OriginalArchiveIndex currentOriginals = session.Index;
         foreach (PendingOriginalPartDeletion pending in pendingDeletions)
         {
             foreach (OriginalChapterPart originalPart in pending.MergeInfo.OriginalParts)
@@ -1696,32 +1849,40 @@ public class ChapterMergeCoordinator(
                     continue;
                 }
 
-                protectedOriginals = await EnsureFreshProtectedOriginalsAsync(
-                    protectedOriginals,
+                currentOriginals = await ReloadCurrentUnderHeldLibraryGateIfNeededAsync(
+                    currentOriginals,
                     library,
+                    roots,
                     "delete consumed original chapter parts",
                     cancellationToken
-                ) ?? protectedOriginals;
-                if (protectedOriginals.IsStale || !protectedOriginals.IsComplete)
+                ) ?? currentOriginals;
+                if (
+                    !ChapterMergeLibraryMutation.IsVersionedAndCurrentCovering(
+                        currentOriginals,
+                        roots
+                    )
+                )
                 {
                     logger.LogError(
-                        "Preserving original chapter part file {PartFileName}: no complete fresh original archive index is available.",
+                        "Preserving original chapter part file {PartFileName}: no complete fresh original archive index is available under the held library mutation gate.",
                         originalPart.FileName
                     );
                     continue;
                 }
 
-                ArchiveDecision decision = await ArchiveMutationBoundary.DeleteFileAsync(
-                    partFilePath,
-                    library.NotUpscaledLibraryPath,
-                    logger,
-                    protectedOriginals,
-                    ownerChapterId: ownerChapterId,
-                    // The part's row was rewritten/removed by the merge, so the part path is no longer a
-                    // recorded original; it must be proven distinct from every current original.
-                    operationTargetsOwnOriginal: false,
-                    cancellationToken: cancellationToken
-                );
+                ArchiveDecision decision =
+                    await ArchiveMutationBoundary.DeleteFileWithHeldLibraryGateAsync(
+                        session.Batch,
+                        partFilePath,
+                        library.NotUpscaledLibraryPath,
+                        logger,
+                        currentOriginals,
+                        ownerChapterId: ownerChapterId,
+                        // The part's row was rewritten/removed by the merge, so the part path is no longer a
+                        // recorded original; it must be proven distinct from every current original.
+                        operationTargetsOwnOriginal: false,
+                        cancellationToken: cancellationToken
+                    );
                 if (decision.Action == ArchiveMutationDecision.Proceed)
                 {
                     logger.LogInformation(
@@ -1762,32 +1923,66 @@ public class ChapterMergeCoordinator(
             return;
         }
 
+        string?[] roots = ChapterMergeLibraryMutation.Roots(library);
+        await using LibraryMutationSession? session = await LibraryMutationSession.TryAcquireAsync(
+            roots,
+            protectedOriginals,
+            ct =>
+                ChapterMergeLibraryMutation.LoadFreshUnderHeldGateAsync(
+                    protectedOriginals,
+                    roots,
+                    async reloadCt =>
+                        await OriginalArchiveIndex.LoadForLibraryAsync(
+                            dbContext,
+                            library,
+                            reloadCt
+                        ),
+                    "delete consumed upscaled chapter parts",
+                    logger,
+                    ct
+                ),
+            logger,
+            cancellationToken
+        );
+        if (session is null)
+        {
+            logger.LogError(
+                "Preserving {Count} consumed upscaled chapter part file(s): no complete fresh original archive index is available under the library mutation gate.",
+                pendingDeletions.Count
+            );
+            return;
+        }
+
+        OriginalArchiveIndex currentOriginals = session.Index;
         foreach (string upscaledPartFilePath in pendingDeletions)
         {
-            protectedOriginals = await EnsureFreshProtectedOriginalsAsync(
-                protectedOriginals,
+            currentOriginals = await ReloadCurrentUnderHeldLibraryGateIfNeededAsync(
+                currentOriginals,
                 library,
+                roots,
                 "delete consumed upscaled chapter parts",
                 cancellationToken
-            ) ?? protectedOriginals;
-            if (protectedOriginals.IsStale || !protectedOriginals.IsComplete)
+            ) ?? currentOriginals;
+            if (!ChapterMergeLibraryMutation.IsVersionedAndCurrentCovering(currentOriginals, roots))
             {
                 logger.LogError(
-                    "Preserving upscaled chapter part file {FilePath}: no complete fresh original archive index is available.",
+                    "Preserving upscaled chapter part file {FilePath}: no complete fresh original archive index is available under the held library mutation gate.",
                     upscaledPartFilePath
                 );
                 continue;
             }
 
-            ArchiveDecision decision = await ArchiveMutationBoundary.DeleteFileAsync(
-                upscaledPartFilePath,
-                library.UpscaledLibraryPath,
-                logger,
-                protectedOriginals,
-                ownerChapterId: 0,
-                operationTargetsOwnOriginal: false,
-                cancellationToken: cancellationToken
-            );
+            ArchiveDecision decision =
+                await ArchiveMutationBoundary.DeleteFileWithHeldLibraryGateAsync(
+                    session.Batch,
+                    upscaledPartFilePath,
+                    library.UpscaledLibraryPath,
+                    logger,
+                    currentOriginals,
+                    ownerChapterId: 0,
+                    operationTargetsOwnOriginal: false,
+                    cancellationToken: cancellationToken
+                );
             if (decision.Action == ArchiveMutationDecision.Proceed)
             {
                 logger.LogInformation(
@@ -1804,6 +1999,47 @@ public class ChapterMergeCoordinator(
                 );
             }
         }
+    }
+
+    private async Task<OriginalArchiveIndex?> ReloadCurrentUnderHeldLibraryGateIfNeededAsync(
+        OriginalArchiveIndex index,
+        Library library,
+        string?[] roots,
+        string operation,
+        CancellationToken cancellationToken
+    )
+    {
+        if (ChapterMergeLibraryMutation.IsVersionedAndCurrentCovering(index, roots))
+        {
+            return index;
+        }
+
+        try
+        {
+            OriginalArchiveIndex reloaded = await OriginalArchiveIndex.LoadForLibraryAsync(
+                dbContext,
+                library,
+                cancellationToken
+            );
+            if (ChapterMergeLibraryMutation.IsVersionedAndCurrentCovering(reloaded, roots))
+            {
+                return reloaded;
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(
+                ex,
+                "Refusing to {Operation}: could not reload a fresh original archive index under the held library mutation gate.",
+                operation
+            );
+        }
+
+        return null;
     }
 
     /// <summary>
@@ -2050,18 +2286,26 @@ public class ChapterMergeCoordinator(
             ? "update existing upscaled merged chapter"
             : "update existing merged chapter";
 
-        OriginalArchiveIndex? freshOriginals = await EnsureFreshProtectedOriginalsAsync(
-            protectedOriginals,
-            library,
-            operation,
-            cancellationToken
-        );
-        if (freshOriginals is null)
+        // Canonical lock order: acquire the library mutation session for all owning roots first,
+        // then the chapter paths + permit. The session validates a versioned, current, root-covering
+        // snapshot under the held library gate (reloading through a fresh loader when stale or
+        // pre-epoch) and publishes the mutation version while the library gate is still held on
+        // completion or partial failure.
+        await using LibraryMutationSession? mergeLibrarySession =
+            await TryAcquireMergeMutationSessionAsync(
+                protectedOriginals,
+                library,
+                operation,
+                cancellationToken
+            );
+        if (mergeLibrarySession is null)
         {
             throw new InvalidOperationException(
-                $"Refusing to update existing merged chapter at '{existingMergedFilePath}': no complete fresh original archive index is available."
+                $"Refusing to update existing merged chapter at '{existingMergedFilePath}': no complete fresh original archive index is available under the library mutation gate."
             );
         }
+
+        OriginalArchiveIndex freshOriginals = mergeLibrarySession.Index;
 
         // Modifying the non-upscaled merged archive mutates that chapter's own original; modifying
         // the upscaled archive must stay distinct from every recorded original.
@@ -2098,22 +2342,23 @@ public class ChapterMergeCoordinator(
             tempPath,
         ]);
 
-        // Inside the lock: reload a stale index from the database (or refuse), then re-evaluate the
-        // protected originals before touching the destination.
-        freshOriginals = await EnsureFreshProtectedOriginalsAsync(
+        // Inside the chapter lock (but with the library gate still held): reload the index under the
+        // held library gate if it became stale while waiting, then re-evaluate the protected originals
+        // before touching the destination.
+        OriginalArchiveIndex? lockedOriginals = await EnsureFreshUnderHeldLibraryGateAsync(
             freshOriginals,
             library,
             operation,
             cancellationToken
         );
-        if (freshOriginals is null)
+        if (lockedOriginals is null)
         {
             throw new InvalidOperationException(
                 $"Refusing to update existing merged chapter at '{existingMergedFilePath}' after acquiring its gate: no complete fresh original archive index is available."
             );
         }
 
-        ArchiveDecision lockedDecision = freshOriginals.Evaluate(
+        ArchiveDecision lockedDecision = lockedOriginals.Evaluate(
             existingMergedFilePath,
             existingMergedChapter.Id,
             operationTargetsOwnOriginal: !upscaled,
@@ -2142,6 +2387,14 @@ public class ChapterMergeCoordinator(
                 $"Refusing to update existing merged chapter at '{existingMergedFilePath}': the destination and its staging temp could not be proven distinct."
             );
         }
+
+        // First destructive write is the sibling staging temp sweep/copy below; mark before it so a
+        // partial failure still invalidates snapshots while the held library gate releases.
+        mergeLibrarySession.MarkMutationStarting();
+        // No evaluation follows this point in the update flow; invalidate both snapshots so a later
+        // destructive operation cannot reuse them even if the publish fails after this write.
+        mergeLibrarySession.Index.Invalidate();
+        protectedOriginals?.Invalidate();
 
         using AtomicFileReplacement replacement = AtomicFileReplacement.BeginWithTempPath(
             existingMergedFilePath,
@@ -2928,4 +3181,80 @@ public class ChapterMergeCoordinator(
     }
 
     #endregion
+}
+
+/// <summary>
+///     Shared library-gate/version helpers for the chapter-merge mutation flows. Files owned by the
+///     merge flow use these so every destructive write goes through the shared library mutation gate
+///     and validates a versioned, current, root-covering original archive index under that gate.
+/// </summary>
+internal static class ChapterMergeLibraryMutation
+{
+    public static string?[] Roots(Library library) =>
+        [library.NotUpscaledLibraryPath, library.UpscaledLibraryPath];
+
+    public static string?[] Roots(params string?[] roots) =>
+        roots.Where(root => !string.IsNullOrWhiteSpace(root)).ToArray();
+
+    public static bool IsVersionedAndCurrentCovering(
+        OriginalArchiveIndex? index,
+        IEnumerable<string?> roots
+    )
+    {
+        if (index is null || index.IsStale || !index.IsComplete)
+        {
+            return false;
+        }
+
+        if (index.GetMutationStaleReason() is not null)
+        {
+            return false;
+        }
+
+        if (index.LibraryMutationVersions.Count == 0)
+        {
+            return false;
+        }
+
+        return LibraryArchiveMutationGate.MutationVersionsCoverRoots(
+            index.LibraryMutationVersions,
+            roots
+        );
+    }
+
+    /// <summary>
+    ///     Fresh-loader body that runs while the library mutation gate is held: returns
+    ///     <paramref name="snapshot" /> only when it is complete, current for the library mutation
+    ///     version and covers every required root; otherwise reloads through
+    ///     <paramref name="reload" /> and fails closed when no fresh index is available.
+    /// </summary>
+    public static async Task<OriginalArchiveIndex> LoadFreshUnderHeldGateAsync(
+        OriginalArchiveIndex? snapshot,
+        IEnumerable<string?> roots,
+        Func<CancellationToken, Task<OriginalArchiveIndex?>> reload,
+        string operation,
+        ILogger logger,
+        CancellationToken cancellationToken
+    )
+    {
+        string?[] rootArray = roots.ToArray();
+        if (IsVersionedAndCurrentCovering(snapshot, rootArray))
+        {
+            return snapshot!;
+        }
+
+        OriginalArchiveIndex? reloaded = await reload(cancellationToken);
+        if (reloaded is null)
+        {
+            logger.LogError(
+                "Refusing to {Operation}: no complete fresh original archive index is available under the held library mutation gate. All files were preserved.",
+                operation
+            );
+            throw new InvalidOperationException(
+                $"Refusing to {operation}: no complete fresh original archive index is available under the held library mutation gate."
+            );
+        }
+
+        return reloaded;
+    }
 }

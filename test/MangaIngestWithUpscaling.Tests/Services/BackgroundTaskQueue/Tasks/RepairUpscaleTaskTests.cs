@@ -9,6 +9,7 @@ using MangaIngestWithUpscaling.Services.Integrations;
 using MangaIngestWithUpscaling.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Services.RepairServices;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
@@ -454,9 +455,14 @@ public class RepairUpscaleTaskTests : IAsyncDisposable
                 ChapterId = chapterId,
                 UpscalerProfileId = profileId,
             };
+            string?[] roots = [notUpscaledRoot, upscaledRoot];
+            long versionBefore = LibraryArchiveMutationGate.GetMutationVersion(roots);
 
             await task.ProcessAsync(_provider, ct);
 
+            // The task routed the repair through the library mutation gate/session with roots.
+            Assert.True(LibraryArchiveMutationGate.GetMutationVersion(roots) > versionBefore);
+            Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(notUpscaledRoot));
             Assert.True(File.Exists(originalPath));
             Assert.True(File.Exists(upscaledPath));
             using (ZipArchive repaired = ZipFile.OpenRead(upscaledPath))

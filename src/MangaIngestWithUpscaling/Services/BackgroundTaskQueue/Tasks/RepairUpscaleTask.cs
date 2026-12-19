@@ -226,6 +226,13 @@ public class RepairUpscaleTask : BaseTask, IChapterTask
         );
         try
         {
+            Library library = chapter.Manga!.Library;
+            string?[] libraryRoots = [library.NotUpscaledLibraryPath, library.UpscaledLibraryPath];
+            Func<OriginalArchiveIndex?> freshOriginalsLoader = () =>
+                OriginalArchiveIndex
+                    .LoadForLibraryAsync(dbContext, library, CancellationToken.None)
+                    .GetAwaiter()
+                    .GetResult();
             await PerformRepair(
                 upscaler,
                 repairService,
@@ -236,7 +243,9 @@ public class RepairUpscaleTask : BaseTask, IChapterTask
                 logger,
                 cancellationToken,
                 freshOriginals,
-                chapter.Id
+                chapter.Id,
+                libraryRoots,
+                freshOriginalsLoader
             );
             _ = chapterChangedNotifier.Notify(chapter, true);
         }
@@ -310,7 +319,9 @@ public class RepairUpscaleTask : BaseTask, IChapterTask
         ILogger logger,
         CancellationToken cancellationToken,
         OriginalArchiveIndex protectedOriginals,
-        int ownerChapterId
+        int ownerChapterId,
+        IReadOnlyCollection<string?> libraryRoots,
+        Func<OriginalArchiveIndex?> freshOriginalsLoader
     )
     {
         var repairContext = repairService.PrepareRepairContext(
@@ -365,7 +376,9 @@ public class RepairUpscaleTask : BaseTask, IChapterTask
                 upscaledPath,
                 logger,
                 protectedOriginals,
-                ownerChapterId
+                ownerChapterId,
+                libraryRoots,
+                freshOriginalsLoader
             );
 
             logger.LogInformation(

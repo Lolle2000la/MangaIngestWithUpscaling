@@ -4,6 +4,7 @@ using MangaIngestWithUpscaling.Services.RepairServices;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
+using MangaIngestWithUpscaling.Tests.Services.ChapterMerging;
 using Microsoft.Extensions.Logging;
 using NSubstitute;
 
@@ -334,6 +335,295 @@ public class RepairServiceTests
         {
             Directory.Delete(workDir, recursive: true);
             Directory.Delete(upscaledDir, recursive: true);
+            Directory.Delete(destDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task MergeRepairResults_WhileAnotherLibraryMutationHoldsTheGate_WaitsAndAdvancesVersionOnCompletion()
+    {
+        string workDir = Directory.CreateTempSubdirectory("repair-libgate-work-").FullName;
+        string sourceDir = Directory.CreateTempSubdirectory("repair-libgate-source-").FullName;
+        string upscaledRoot = Directory
+            .CreateTempSubdirectory("repair-libgate-a-upscaled-")
+            .FullName;
+        string notUpscaledRoot = Directory
+            .CreateTempSubdirectory("repair-libgate-b-original-")
+            .FullName;
+        try
+        {
+            string destination = Path.Combine(upscaledRoot, "Chapter 1.cbz");
+            File.WriteAllText(destination, "stale");
+            File.WriteAllBytes(Path.Combine(sourceDir, "001.png"), [1, 2, 3]);
+            var context = new RepairContext
+            {
+                WorkDirectory = workDir,
+                UpscaledDirectory = sourceDir,
+                HasMissingPages = false,
+            };
+            string?[] roots = [notUpscaledRoot, upscaledRoot];
+            OriginalArchiveIndex index = ChapterMergeMutationTestSupport.VersionedIndex(
+                [new OriginalArchiveEntry(1, Path.Combine(notUpscaledRoot, "Other.cbz"))],
+                roots
+            );
+            long versionBefore = LibraryArchiveMutationGate.GetMutationVersion(roots);
+            var service = new RepairService(new GenericFileSystem());
+
+            using LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
+                roots,
+                TestContext.Current.CancellationToken
+            );
+            Task merge = Task.Run(
+                () =>
+                    service.MergeRepairResults(
+                        context,
+                        destination,
+                        Substitute.For<ILogger>(),
+                        index,
+                        ownerChapterId: 7,
+                        libraryRoots: roots
+                    ),
+                TestContext.Current.CancellationToken
+            );
+            string firstSortingRoot = roots
+                .OrderBy(r => r, StringComparer.OrdinalIgnoreCase)
+                .First()!;
+            await LibraryArchiveMutationGate.WaitForReferencesAtLeastAsync(
+                firstSortingRoot,
+                expected: 2,
+                TestContext.Current.CancellationToken
+            );
+
+            Assert.False(merge.IsCompleted);
+            Assert.Equal("stale", File.ReadAllText(destination));
+
+            held.Dispose();
+            await merge.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+
+            Assert.Equal(
+                versionBefore + ChapterMergeMutationTestSupport.VersionIncrement(roots),
+                LibraryArchiveMutationGate.GetMutationVersion(roots)
+            );
+            Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(upscaledRoot));
+            using var archive = ZipFile.OpenRead(destination);
+            Assert.Contains(archive.Entries, e => e.Name == "001.png");
+        }
+        finally
+        {
+            Directory.Delete(workDir, recursive: true);
+            Directory.Delete(sourceDir, recursive: true);
+            Directory.Delete(upscaledRoot, recursive: true);
+            Directory.Delete(notUpscaledRoot, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void MergeRepairResults_WhenIndexPredatesCompletedEpoch_RefusesPreservesDestinationAndDoesNotBump()
+    {
+        string workDir = Directory.CreateTempSubdirectory("repair-stale-work-").FullName;
+        string notUpscaledRoot = Directory
+            .CreateTempSubdirectory("repair-stale-original-")
+            .FullName;
+        string upscaledRoot = Directory.CreateTempSubdirectory("repair-stale-upscaled-").FullName;
+        string destDir = Directory.CreateTempSubdirectory("repair-stale-dest-").FullName;
+        try
+        {
+            string destination = Path.Combine(destDir, "Chapter 1.cbz");
+            byte[] before = "stale bytes"u8.ToArray();
+            File.WriteAllBytes(destination, before);
+            File.WriteAllBytes(Path.Combine(upscaledRoot, "001.png"), [1, 2, 3]);
+            var context = new RepairContext
+            {
+                WorkDirectory = workDir,
+                UpscaledDirectory = upscaledRoot,
+                HasMissingPages = false,
+            };
+            string?[] roots = [notUpscaledRoot, upscaledRoot, destDir];
+            OriginalArchiveIndex index = ChapterMergeMutationTestSupport.VersionedIndex(
+                [new OriginalArchiveEntry(1, Path.Combine(notUpscaledRoot, "Other.cbz"))],
+                roots
+            );
+            using (LibraryMutationBatch epoch = LibraryArchiveMutationGate.AcquireBatch(roots))
+            {
+                epoch.MarkMutationStarting();
+            }
+
+            long versionBefore = LibraryArchiveMutationGate.GetMutationVersion(roots);
+            var service = new RepairService(new GenericFileSystem());
+
+            Assert.Throws<InvalidOperationException>(() =>
+                service.MergeRepairResults(
+                    context,
+                    destination,
+                    Substitute.For<ILogger>(),
+                    index,
+                    ownerChapterId: 7,
+                    libraryRoots: roots
+                )
+            );
+
+            Assert.Equal(versionBefore, LibraryArchiveMutationGate.GetMutationVersion(roots));
+            Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(upscaledRoot));
+            Assert.Equal(before, File.ReadAllBytes(destination));
+            Assert.Empty(Directory.GetFiles(destDir, ".miwu-backup-*"));
+            Assert.Empty(Directory.GetFiles(destDir, ".miwu-staged-*"));
+            Assert.Empty(Directory.GetFiles(destDir, "*.tmp"));
+            Assert.Empty(Directory.GetDirectories(destDir));
+        }
+        finally
+        {
+            Directory.Delete(workDir, recursive: true);
+            Directory.Delete(notUpscaledRoot, recursive: true);
+            Directory.Delete(upscaledRoot, recursive: true);
+            Directory.Delete(destDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void MergeRepairResults_WithStaleIndex_ReloadsFreshIndexUnderHeldLibraryGate()
+    {
+        string workDir = Directory.CreateTempSubdirectory("repair-reload-work-").FullName;
+        string notUpscaledRoot = Directory
+            .CreateTempSubdirectory("repair-reload-original-")
+            .FullName;
+        string upscaledRoot = Directory.CreateTempSubdirectory("repair-reload-upscaled-").FullName;
+        string destDir = Directory.CreateTempSubdirectory("repair-reload-dest-").FullName;
+        try
+        {
+            string destination = Path.Combine(destDir, "Chapter 1.cbz");
+            File.WriteAllText(destination, "stale");
+            File.WriteAllBytes(Path.Combine(upscaledRoot, "001.png"), [1, 2, 3]);
+            var context = new RepairContext
+            {
+                WorkDirectory = workDir,
+                UpscaledDirectory = upscaledRoot,
+                HasMissingPages = false,
+            };
+            string?[] roots = [notUpscaledRoot, upscaledRoot, destDir];
+            OriginalArchiveIndex stale = ChapterMergeMutationTestSupport.VersionedIndex(
+                [new OriginalArchiveEntry(1, Path.Combine(notUpscaledRoot, "Other.cbz"))],
+                roots
+            );
+            using (LibraryMutationBatch epoch = LibraryArchiveMutationGate.AcquireBatch(roots))
+            {
+                epoch.MarkMutationStarting();
+            }
+
+            bool loaderCalledUnderGate = false;
+            Func<OriginalArchiveIndex?> freshLoader = () =>
+            {
+                loaderCalledUnderGate =
+                    LibraryArchiveMutationGate.ReferencesFor(notUpscaledRoot) >= 1
+                    && LibraryArchiveMutationGate.ReferencesFor(upscaledRoot) >= 1
+                    && LibraryArchiveMutationGate.ReferencesFor(destDir) >= 1;
+                return ChapterMergeMutationTestSupport.VersionedIndex(
+                    [new OriginalArchiveEntry(1, Path.Combine(notUpscaledRoot, "Other.cbz"))],
+                    roots
+                );
+            };
+            long versionBefore = LibraryArchiveMutationGate.GetMutationVersion(roots);
+
+            new RepairService(new GenericFileSystem()).MergeRepairResults(
+                context,
+                destination,
+                Substitute.For<ILogger>(),
+                stale,
+                ownerChapterId: 7,
+                libraryRoots: roots,
+                freshOriginalsLoader: freshLoader
+            );
+
+            Assert.True(loaderCalledUnderGate);
+            Assert.Equal(
+                versionBefore + ChapterMergeMutationTestSupport.VersionIncrement(roots),
+                LibraryArchiveMutationGate.GetMutationVersion(roots)
+            );
+            Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(upscaledRoot));
+            using var archive = ZipFile.OpenRead(destination);
+            Assert.Contains(archive.Entries, e => e.Name == "001.png");
+        }
+        finally
+        {
+            Directory.Delete(workDir, recursive: true);
+            Directory.Delete(notUpscaledRoot, recursive: true);
+            Directory.Delete(upscaledRoot, recursive: true);
+            Directory.Delete(destDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void MergeRepairResults_WhenPublishFailsAfterFirstWrite_AdvancesVersionWhileReleasingGate()
+    {
+        string workDir = Directory.CreateTempSubdirectory("repair-partial-work-").FullName;
+        string notUpscaledRoot = Directory
+            .CreateTempSubdirectory("repair-partial-original-")
+            .FullName;
+        string upscaledRoot = Directory.CreateTempSubdirectory("repair-partial-upscaled-").FullName;
+        string destDir = Directory.CreateTempSubdirectory("repair-partial-dest-").FullName;
+        try
+        {
+            string destination = Path.Combine(destDir, "Chapter 1.cbz");
+            byte[] previousBytes = "previous upscaled archive"u8.ToArray();
+            File.WriteAllBytes(destination, previousBytes);
+            File.WriteAllBytes(Path.Combine(upscaledRoot, "001.png"), [1, 2, 3]);
+            var context = new RepairContext
+            {
+                WorkDirectory = workDir,
+                UpscaledDirectory = upscaledRoot,
+                HasMissingPages = false,
+            };
+            string?[] roots = [notUpscaledRoot, upscaledRoot, destDir];
+            OriginalArchiveIndex index = ChapterMergeMutationTestSupport.VersionedIndex(
+                [new OriginalArchiveEntry(1, Path.Combine(notUpscaledRoot, "Other.cbz"))],
+                roots
+            );
+            var fileSystem = new HookedFileSystem
+            {
+                OnMove = (source, dest, _) =>
+                {
+                    if (
+                        source.Contains(".repair.", StringComparison.Ordinal)
+                        && string.Equals(dest, destination, StringComparison.Ordinal)
+                    )
+                    {
+                        File.WriteAllBytes(dest, [9, 9, 9]);
+                        File.Delete(source);
+                        return true;
+                    }
+
+                    return false;
+                },
+            };
+            long versionBefore = LibraryArchiveMutationGate.GetMutationVersion(roots);
+
+            Assert.Throws<IOException>(() =>
+                new RepairService(fileSystem).MergeRepairResults(
+                    context,
+                    destination,
+                    Substitute.For<ILogger>(),
+                    index,
+                    ownerChapterId: 7,
+                    libraryRoots: roots
+                )
+            );
+
+            Assert.Equal(
+                versionBefore + ChapterMergeMutationTestSupport.VersionIncrement(roots),
+                LibraryArchiveMutationGate.GetMutationVersion(roots)
+            );
+            Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(upscaledRoot));
+            Assert.Equal(previousBytes, File.ReadAllBytes(destination));
+            Assert.Empty(Directory.GetFiles(destDir, ".miwu-backup-*"));
+        }
+        finally
+        {
+            Directory.Delete(workDir, recursive: true);
+            Directory.Delete(notUpscaledRoot, recursive: true);
+            Directory.Delete(upscaledRoot, recursive: true);
             Directory.Delete(destDir, recursive: true);
         }
     }
