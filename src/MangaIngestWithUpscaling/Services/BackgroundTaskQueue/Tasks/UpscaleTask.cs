@@ -411,12 +411,16 @@ public class UpscaleTask : BaseTask, IChapterTask
 
             // Cleanup only the run-owned staging path; never delete the destination, even when it
             // did not exist before this run (another writer may have created it while the upscale
-            // was in progress).
-            CleanupRunStagingFile(runStagingPath, logger);
-            if (createdStagingDirectory)
-            {
-                FileSystemHelpers.DeleteIfEmpty(stagingDirectory, logger);
-            }
+            // was in progress). The staging artifact and created staging directory live under the
+            // library root, so the held staging batch is marked before removing them.
+            CleanupFailedStagingArtifacts(
+                runStagingPath,
+                stagingDirectory,
+                createdStagingDirectory,
+                stagingLibraryRoots,
+                stagingBatch,
+                logger
+            );
 
             throw;
         }
@@ -593,9 +597,14 @@ public class UpscaleTask : BaseTask, IChapterTask
             }
             catch (Exception ex)
             {
-                if (createdPublishDirectory && !string.IsNullOrEmpty(publishDirectory))
+                if (createdPublishDirectory)
                 {
-                    FileSystemHelpers.DeleteIfEmpty(publishDirectory, logger);
+                    await CleanupCreatedLibraryDirectoryAsync(
+                        publishLibrary,
+                        publishDirectory,
+                        logger,
+                        cancellationToken
+                    );
                 }
 
                 logger.LogError(
@@ -609,9 +618,14 @@ public class UpscaleTask : BaseTask, IChapterTask
 
             if (!publishResult.IsSatisfied)
             {
-                if (createdPublishDirectory && !string.IsNullOrEmpty(publishDirectory))
+                if (createdPublishDirectory)
                 {
-                    FileSystemHelpers.DeleteIfEmpty(publishDirectory, logger);
+                    await CleanupCreatedLibraryDirectoryAsync(
+                        publishLibrary,
+                        publishDirectory,
+                        logger,
+                        cancellationToken
+                    );
                 }
 
                 if (
@@ -666,7 +680,12 @@ public class UpscaleTask : BaseTask, IChapterTask
             }
 
             string committedPath = publishResult.FinalPath ?? publishTarget;
-            UpscaledChapterFileHelper.CleanupEmptySourceDirectory(chapter, runStagingPath, logger);
+            await CleanupEmptySourceDirectoryUnderGateAsync(
+                chapter,
+                runStagingPath,
+                publishLibrary,
+                logger
+            );
 
             // Reconcile the committed/adopted archive with the chapter's current row path/series;
             // a rename may commit while the publish/reconciliation is finishing.
@@ -743,8 +762,15 @@ public class UpscaleTask : BaseTask, IChapterTask
         {
             // On success the staging artifact was moved away (by the boundary or to a durable
             // staged/backup path) so this only removes the run-owned staging file when it is still
-            // present; it never touches the destination or any durable recovery artifact.
-            CleanupRunStagingFile(runStagingPath, logger);
+            // present; it never touches the destination or any durable recovery artifact. The
+            // run-owned artifact lives under the upscaled library root, so removal is performed
+            // under a held, marked library mutation batch; a path outside every configured library
+            // root is pure scratch and can only ever be the run-owned ".miwu-upscale-" file.
+            await CleanupRunStagingFileUnderLibraryGateAsync(
+                runStagingPath,
+                originalLibrary,
+                logger
+            );
         }
     }
 
@@ -813,15 +839,295 @@ public class UpscaleTask : BaseTask, IChapterTask
         }
     }
 
+    private static bool IsRunOwnedStagingFile(string runStagingPath) =>
+        !string.IsNullOrWhiteSpace(runStagingPath)
+        && Path.GetFileName(runStagingPath).StartsWith(".miwu-upscale-", StringComparison.Ordinal)
+        && File.Exists(runStagingPath);
+
+    private static bool IsStrictlyUnderAnyRoot(string? path, string[] roots)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return false;
+        }
+
+        foreach (string root in roots)
+        {
+            if (
+                !string.IsNullOrWhiteSpace(root)
+                && ArchiveFileSafety.IsStrictlyUnderDirectory(path, root)
+            )
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool DirectoryIsEmptyWithoutSafetyArtifacts(string directory)
+    {
+        try
+        {
+            return Directory.Exists(directory)
+                && !TempSiblingPath.ContainsSafetyArtifact(directory)
+                && !Directory.EnumerateFileSystemEntries(directory).Any();
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    ///     Cleans the run-owned staging file and optionally the staging directory created by this
+    ///     run after a failure while the staging <see cref="LibraryMutationBatch" /> is still held.
+    ///     Library-root artifacts are only removed after the batch is marked (so the mutation version
+    ///     is published while the library gate is still held); a staging path outside every library
+    ///     root is pure scratch.
+    /// </summary>
+    private static void CleanupFailedStagingArtifacts(
+        string runStagingPath,
+        string stagingDirectory,
+        bool createdStagingDirectory,
+        string[] stagingLibraryRoots,
+        LibraryMutationBatch? stagingBatch,
+        ILogger logger
+    )
+    {
+        bool fileWillBeRemoved = IsRunOwnedStagingFile(runStagingPath);
+        bool directoryWillBeRemoved =
+            createdStagingDirectory
+            && IsStrictlyUnderAnyRoot(stagingDirectory, stagingLibraryRoots)
+            && DirectoryIsEmptyWithoutSafetyArtifacts(stagingDirectory);
+        if (!fileWillBeRemoved && !directoryWillBeRemoved)
+        {
+            return;
+        }
+
+        bool touchesLibrary =
+            (fileWillBeRemoved && IsStrictlyUnderAnyRoot(runStagingPath, stagingLibraryRoots))
+            || directoryWillBeRemoved;
+        if (touchesLibrary && stagingBatch is null)
+        {
+            logger.LogWarning(
+                "Skipping cleanup of failed upscale staging artifacts '{StagingPath}' and '{StagingDirectory}' because no library mutation batch is held for their library root.",
+                runStagingPath,
+                stagingDirectory
+            );
+            return;
+        }
+
+        if (touchesLibrary)
+        {
+            stagingBatch!.MarkMutationStarting();
+        }
+
+        if (
+            fileWillBeRemoved
+            && (
+                !IsStrictlyUnderAnyRoot(runStagingPath, stagingLibraryRoots)
+                || stagingBatch is not null
+            )
+        )
+        {
+            CleanupRunStagingFile(runStagingPath, logger);
+        }
+
+        if (directoryWillBeRemoved && stagingBatch is not null)
+        {
+            FileSystemHelpers.DeleteIfEmpty(stagingDirectory, logger);
+        }
+    }
+
+    /// <summary>
+    ///     Removes the run-owned staging file when it is still present, holding and marking a library
+    ///     mutation batch when the path is inside a configured library root. A path outside every
+    ///     configured library root is scratch and can only ever be the run-owned ".miwu-upscale-"
+    ///     file.
+    /// </summary>
+    private static async Task CleanupRunStagingFileUnderLibraryGateAsync(
+        string runStagingPath,
+        Library library,
+        ILogger logger
+    )
+    {
+        if (!IsRunOwnedStagingFile(runStagingPath))
+        {
+            return;
+        }
+
+        string[] roots = BuildLibraryRoots(
+            library.NotUpscaledLibraryPath,
+            library.UpscaledLibraryPath
+        );
+        if (!IsStrictlyUnderAnyRoot(runStagingPath, roots))
+        {
+            CleanupRunStagingFile(runStagingPath, logger);
+            return;
+        }
+
+        LibraryMutationBatch? batch = null;
+        try
+        {
+            batch = await LibraryArchiveMutationGate.AcquireBatchAsync(
+                roots,
+                CancellationToken.None
+            );
+            if (!IsRunOwnedStagingFile(runStagingPath))
+            {
+                return;
+            }
+
+            batch.MarkMutationStarting();
+            CleanupRunStagingFile(runStagingPath, logger);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(
+                ex,
+                "Could not remove this run's staging artifact {StagingPath} under the library mutation gate; leaving it in place.",
+                runStagingPath
+            );
+        }
+        finally
+        {
+            if (batch is not null)
+            {
+                await batch.DisposeAsync();
+            }
+        }
+    }
+
+    /// <summary>
+    ///     Removes a publish directory created by this run when it is still empty. The directory is
+    ///     inside the upscaled library root, so removal is serialized under a library mutation batch
+    ///     and marked before the delete (and the emptiness re-checked under the gate so a concurrent
+    ///     writer's content is never deleted).
+    /// </summary>
+    private static async Task CleanupCreatedLibraryDirectoryAsync(
+        Library library,
+        string? directory,
+        ILogger logger,
+        CancellationToken cancellationToken
+    )
+    {
+        if (string.IsNullOrEmpty(directory) || !DirectoryIsEmptyWithoutSafetyArtifacts(directory))
+        {
+            return;
+        }
+
+        string[] roots = BuildLibraryRoots(
+            library.NotUpscaledLibraryPath,
+            library.UpscaledLibraryPath
+        );
+        if (!IsStrictlyUnderAnyRoot(directory, roots))
+        {
+            // Outside every configured library root: scratch directory, only removed when empty.
+            FileSystemHelpers.DeleteIfEmpty(directory, logger);
+            return;
+        }
+
+        LibraryMutationBatch? batch = null;
+        try
+        {
+            batch = await LibraryArchiveMutationGate.AcquireBatchAsync(roots, cancellationToken);
+            if (!DirectoryIsEmptyWithoutSafetyArtifacts(directory))
+            {
+                return;
+            }
+
+            batch.MarkMutationStarting();
+            FileSystemHelpers.DeleteIfEmpty(directory, logger);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            logger.LogWarning(
+                "Skipped cleanup of created publish directory {Directory} because the operation was cancelled before its library mutation gate could be acquired.",
+                directory
+            );
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(
+                ex,
+                "Could not clean up created publish directory {Directory} under the library mutation gate; leaving it in place.",
+                directory
+            );
+        }
+        finally
+        {
+            if (batch is not null)
+            {
+                await batch.DisposeAsync();
+            }
+        }
+    }
+
+    private static async Task CleanupEmptySourceDirectoryUnderGateAsync(
+        Chapter chapter,
+        string sourcePath,
+        Library library,
+        ILogger logger
+    )
+    {
+        string? directory = Path.GetDirectoryName(sourcePath);
+        if (string.IsNullOrEmpty(directory) || !Directory.Exists(directory))
+        {
+            return;
+        }
+
+        if (!DirectoryIsEmptyWithoutSafetyArtifacts(directory))
+        {
+            return;
+        }
+
+        string[] roots = BuildLibraryRoots(
+            library.NotUpscaledLibraryPath,
+            library.UpscaledLibraryPath
+        );
+        if (!IsStrictlyUnderAnyRoot(directory, roots))
+        {
+            UpscaledChapterFileHelper.CleanupEmptySourceDirectory(chapter, sourcePath, logger);
+            return;
+        }
+
+        LibraryMutationBatch? batch = null;
+        try
+        {
+            batch = await LibraryArchiveMutationGate.AcquireBatchAsync(
+                roots,
+                CancellationToken.None
+            );
+            UpscaledChapterFileHelper.CleanupEmptySourceDirectory(
+                chapter,
+                sourcePath,
+                logger,
+                batch
+            );
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(
+                ex,
+                "Could not clean up empty source directory for '{SourcePath}' under the library mutation gate; leaving it in place.",
+                sourcePath
+            );
+        }
+        finally
+        {
+            if (batch is not null)
+            {
+                await batch.DisposeAsync();
+            }
+        }
+    }
+
     private static void CleanupRunStagingFile(string runStagingPath, ILogger logger)
     {
         try
         {
-            if (
-                Path.GetFileName(runStagingPath)
-                    .StartsWith(".miwu-upscale-", StringComparison.Ordinal)
-                && File.Exists(runStagingPath)
-            )
+            if (IsRunOwnedStagingFile(runStagingPath))
             {
                 File.Delete(runStagingPath);
             }

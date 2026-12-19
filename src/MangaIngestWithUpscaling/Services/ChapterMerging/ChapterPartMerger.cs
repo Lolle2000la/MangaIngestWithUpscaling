@@ -1610,13 +1610,11 @@ public partial class ChapterPartMerger(
 
                 // Build the restored part in a sibling staging temp and publish it exclusively;
                 // the live path is never opened for writing, so an existing part is preserved and
-                // a failure cannot leave a truncated/partial live archive.
-                using AtomicFileReplacement replacement = AtomicFileReplacement.Begin(
-                    partPath,
-                    "restore",
-                    logger
-                );
-                string stagedPartPath = replacement.TempPath;
+                // a failure cannot leave a truncated/partial live archive. The staging temp name is
+                // fixed before the gate so the gate covers both paths, while the stale-temp sweep
+                // (a destructive write in the library directory) happens only after the chapter gate
+                // is held and the library mutation batch is marked.
+                string stagedPartPath = TempSiblingPath.For(partPath, "restore");
 
                 using IDisposable gate = await ChapterArchiveWriteGate.AcquireExclusiveAsync(
                     [partPath, stagedPartPath],
@@ -1681,10 +1679,16 @@ public partial class ChapterPartMerger(
                             $"Refusing to restore chapter part '{partPath}': {lockedRestoreDecision.Reason}. No files were changed."
                         );
                     }
-
-                    // The staging write below is the first destructive library write for this part.
-                    activeLibraryBatch?.MarkMutationStarting();
                 }
+
+                // Everything below (stale-temp sweep, staged write, exclusive publish) is a
+                // destructive library write for this part, so the held batch must be marked first.
+                activeLibraryBatch?.MarkMutationStarting();
+                using AtomicFileReplacement replacement = AtomicFileReplacement.BeginWithTempPath(
+                    partPath,
+                    stagedPartPath,
+                    logger
+                );
 
                 // Create the individual part CBZ in the staging temp.
                 await using (

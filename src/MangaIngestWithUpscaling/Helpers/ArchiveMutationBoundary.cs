@@ -502,16 +502,19 @@ public static class ArchiveMutationBoundary
     /// logs it.
     /// </summary>
     /// <remarks>
-    ///     Library-wide coordination with integrity mutation epochs requires passing
-    ///     <paramref name="libraryRoot" /> so a <see cref="LibraryMutationBatch" /> is acquired before
-    ///     the chapter path gate (or a matching <paramref name="heldLibraryBatch" /> is used); when
-    ///     omitted only the chapter path gate is taken and cooperating callers must otherwise
-    ///     hold/serialise the same library gate. This blocking variant uses non-blocking
+    ///     Library-wide coordination with integrity mutation epochs requires a non-empty
+    ///     <paramref name="libraryRoot" /> and fails closed without one: a
+    ///     <see cref="LibraryMutationBatch" /> is acquired before the chapter path gate (or a matching
+    ///     <paramref name="heldLibraryBatch" /> is used). The delete also requires either a complete,
+    ///     versioned <paramref name="protectedOriginals" /> snapshot covering
+    ///     <paramref name="libraryRoot" /> or a <paramref name="freshOriginalsLoader" />; when neither
+    ///     is supplied the call refuses before touching any file. A fresh loader runs under the held
+    ///     library batch and chapter gate and its result must be complete, current, versioned and
+    ///     root-covering; a stale, incomplete, unversioned or wrong-root snapshot/batch is refused and
+    ///     a stale snapshot is invalidated. This blocking variant uses non-blocking
     ///     <see cref="LibraryArchiveMutationGate.TryAcquireBatch" /> and returns false without
     ///     mutating when a library-wide mutation is already in progress (it never waits synchronously
-    ///     for the library gate). A passed snapshot must be a versioned complete index covering
-    ///     <paramref name="libraryRoot" /> unless <paramref name="freshOriginalsLoader" /> supplies a
-    ///     fresh one under the gates; a stale snapshot is invalidated and refused.
+    ///     for the library gate).
     /// </remarks>
     public static bool TryDeleteDuplicateFile(
         string sourcePath,
@@ -532,32 +535,21 @@ public static class ArchiveMutationBoundary
         ILogger effectiveLogger = logger ?? NullLogger.Instance;
         Action<string, string, bool> moveFile = fileSystem is null ? File.Move : fileSystem.Move;
 
-        if (
-            string.IsNullOrWhiteSpace(sourcePath)
-            || string.IsNullOrWhiteSpace(preservedTargetPath)
-            || !PhysicalPathResolver.TryNormalizeFullPath(sourcePath, out string normalizedSource)
-            || !PhysicalPathResolver.TryNormalizeFullPath(
-                preservedTargetPath,
-                out string normalizedTarget
-            )
-        )
+        // A library-gated destructive delete is never allowed to fall back to a chapter-gate-only
+        // path: without a root there is no library mutation batch/version to hold, so fail closed.
+        if (string.IsNullOrWhiteSpace(libraryRoot))
         {
-            return ArchiveFileSafety.TryDeleteDuplicateFileCore(
+            const string missingLibraryRootReason =
+                "a library root is required for a duplicate archive deletion so the library mutation gate and version are enforced";
+            effectiveLogger.LogWarning(
+                "Refusing to delete duplicate archive {SourcePath}: {Reason}",
                 sourcePath,
-                preservedTargetPath,
-                effectiveLogger,
-                moveFile,
-                File.Delete,
-                File.Exists,
-                ArchiveFileSafety.FilesAreByteIdentical
+                missingLibraryRootReason
             );
+            return false;
         }
 
-        int owner = ownerChapterId ?? 0;
-        bool targetTargetsOwnOriginal = preservedTargetTargetsOwnOriginal
-            ?? operationTargetsOwnOriginal;
-        bool hasLibraryRoot = !string.IsNullOrWhiteSpace(libraryRoot);
-        if (heldLibraryBatch is not null && hasLibraryRoot)
+        if (heldLibraryBatch is not null)
         {
             if (
                 !BatchCoversRoots(
@@ -570,23 +562,48 @@ public static class ArchiveMutationBoundary
             {
                 effectiveLogger.LogWarning(
                     "Refusing to delete duplicate archive {SourcePath}: {Reason}",
-                    normalizedSource,
+                    sourcePath,
                     batchFailure
                 );
                 return false;
             }
         }
-        else if (heldLibraryBatch is not null)
+
+        if (protectedOriginals is null && freshOriginalsLoader is null)
         {
-            const string missingRootReason =
-                "a library root is required when a held library mutation batch is supplied";
+            const string missingIndexReason =
+                "a complete versioned original archive snapshot covering the library root or a fresh loader is required for a duplicate archive deletion";
             effectiveLogger.LogWarning(
                 "Refusing to delete duplicate archive {SourcePath}: {Reason}",
-                normalizedSource,
-                missingRootReason
+                sourcePath,
+                missingIndexReason
             );
             return false;
         }
+
+        if (
+            string.IsNullOrWhiteSpace(sourcePath)
+            || string.IsNullOrWhiteSpace(preservedTargetPath)
+            || !PhysicalPathResolver.TryNormalizeFullPath(sourcePath, out string normalizedSource)
+            || !PhysicalPathResolver.TryNormalizeFullPath(
+                preservedTargetPath,
+                out string normalizedTarget
+            )
+        )
+        {
+            const string invalidPathReason =
+                "the duplicate source or preserved target path is empty or invalid";
+            effectiveLogger.LogWarning(
+                "Refusing to delete duplicate archive {SourcePath}: {Reason}",
+                sourcePath,
+                invalidPathReason
+            );
+            return false;
+        }
+
+        int owner = ownerChapterId ?? 0;
+        bool targetTargetsOwnOriginal = preservedTargetTargetsOwnOriginal
+            ?? operationTargetsOwnOriginal;
 
         if (protectedOriginals is not null && freshOriginalsLoader is null)
         {
@@ -626,7 +643,7 @@ public static class ArchiveMutationBoundary
 
         LibraryMutationBatch? ownedBatch = null;
         LibraryMutationBatch? effectiveBatch = heldLibraryBatch;
-        if (hasLibraryRoot && effectiveBatch is null)
+        if (effectiveBatch is null)
         {
             ownedBatch = LibraryArchiveMutationGate.TryAcquireBatch([libraryRoot]);
             if (ownedBatch is null)
@@ -648,76 +665,88 @@ public static class ArchiveMutationBoundary
         {
             using ArchiveMutationLease lease = AcquireLease([normalizedSource, normalizedTarget]);
 
-            OriginalArchiveIndex? evaluationIndex = protectedOriginals;
-            if (hasLibraryRoot)
+            OriginalArchiveIndex evaluationIndex;
+            if (freshOriginalsLoader is not null)
             {
-                if (freshOriginalsLoader is not null)
+                OriginalArchiveIndex? fresh;
+                try
                 {
-                    OriginalArchiveIndex? fresh;
-                    try
-                    {
-                        fresh = freshOriginalsLoader();
-                    }
-                    catch (Exception ex)
-                    {
-                        effectiveLogger.LogWarning(
-                            ex,
-                            "Refusing to delete duplicate archive {SourcePath}: the fresh original archive index loader failed.",
-                            normalizedSource
-                        );
-                        return false;
-                    }
-
-                    if (fresh is null)
-                    {
-                        effectiveLogger.LogWarning(
-                            "Refusing to delete duplicate archive {SourcePath}: the fresh original archive index loader returned null.",
-                            normalizedSource
-                        );
-                        return false;
-                    }
-
-                    if (
-                        !ValidateBoundarySnapshot(
-                            fresh,
-                            effectiveLogger,
-                            [libraryRoot],
-                            out string? freshFailure
-                        )
-                    )
-                    {
-                        effectiveLogger.LogWarning(
-                            "Refusing to delete duplicate archive {SourcePath}: {Reason}",
-                            normalizedSource,
-                            freshFailure
-                        );
-                        return false;
-                    }
-
-                    evaluationIndex = fresh;
+                    fresh = freshOriginalsLoader();
                 }
-                else if (evaluationIndex is not null)
+                catch (Exception ex)
                 {
-                    if (
-                        !ValidateBoundarySnapshot(
-                            evaluationIndex,
-                            effectiveLogger,
-                            [libraryRoot],
-                            out string? staleLibraryMutationReason
-                        )
-                    )
-                    {
-                        effectiveLogger.LogWarning(
-                            "Refusing to delete duplicate archive {SourcePath}: {Reason}",
-                            normalizedSource,
-                            staleLibraryMutationReason
-                        );
-                        return false;
-                    }
+                    effectiveLogger.LogWarning(
+                        ex,
+                        "Refusing to delete duplicate archive {SourcePath}: the fresh original archive index loader failed.",
+                        normalizedSource
+                    );
+                    return false;
                 }
+
+                if (fresh is null)
+                {
+                    effectiveLogger.LogWarning(
+                        "Refusing to delete duplicate archive {SourcePath}: the fresh original archive index loader returned null.",
+                        normalizedSource
+                    );
+                    return false;
+                }
+
+                if (
+                    !ValidateBoundarySnapshot(
+                        fresh,
+                        effectiveLogger,
+                        [libraryRoot],
+                        out string? freshFailure
+                    )
+                )
+                {
+                    effectiveLogger.LogWarning(
+                        "Refusing to delete duplicate archive {SourcePath}: {Reason}",
+                        normalizedSource,
+                        freshFailure
+                    );
+                    return false;
+                }
+
+                evaluationIndex = fresh;
+            }
+            else
+            {
+                if (protectedOriginals is null)
+                {
+                    // Defensive: the early check above already refuses this; never fall through to a
+                    // delete without an evaluated snapshot while holding the gates.
+                    const string missingIndexReason =
+                        "a complete versioned original archive snapshot covering the library root is required for a duplicate archive deletion";
+                    effectiveLogger.LogWarning(
+                        "Refusing to delete duplicate archive {SourcePath}: {Reason}",
+                        normalizedSource,
+                        missingIndexReason
+                    );
+                    return false;
+                }
+
+                if (
+                    !ValidateBoundarySnapshot(
+                        protectedOriginals,
+                        effectiveLogger,
+                        [libraryRoot],
+                        out string? staleLibraryMutationReason
+                    )
+                )
+                {
+                    effectiveLogger.LogWarning(
+                        "Refusing to delete duplicate archive {SourcePath}: {Reason}",
+                        normalizedSource,
+                        staleLibraryMutationReason
+                    );
+                    return false;
+                }
+
+                evaluationIndex = protectedOriginals;
             }
 
-            if (evaluationIndex is not null)
             {
                 ArchiveDecision sourceLocked = evaluationIndex.Evaluate(
                     normalizedSource,
@@ -761,11 +790,11 @@ public static class ArchiveMutationBoundary
                 File.Delete,
                 File.Exists,
                 ArchiveFileSafety.FilesAreByteIdentical,
-                hasLibraryRoot ? () => effectiveBatch?.MarkMutationStarting() : null
+                () => effectiveBatch?.MarkMutationStarting()
             );
             if (deleted || !File.Exists(normalizedSource))
             {
-                evaluationIndex?.Invalidate();
+                evaluationIndex.Invalidate();
                 if (
                     protectedOriginals is not null
                     && !ReferenceEquals(protectedOriginals, evaluationIndex)

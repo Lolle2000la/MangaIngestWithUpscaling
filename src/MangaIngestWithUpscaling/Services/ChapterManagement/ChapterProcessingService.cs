@@ -200,7 +200,9 @@ public partial class ChapterProcessingService(
     /// mutation gate and publication; the batch is validated to cover the library roots, the
     /// supplied <paramref name="protectedOriginals" /> must be a current complete versioned snapshot
     /// covering them, and the batch is marked before the first write without acquiring or releasing
-    /// the gate or publishing. Without a held batch this acquires a
+    /// the gate or publishing. The source and target chapter archive write gate plus a mutation
+    /// permit are still acquired for the move (permit-aware, so an outer gate/permit covering both
+    /// paths does not deadlock). Without a held batch this acquires a
     /// <see cref="LibraryMutationSession" /> for the library roots, loads and validates a fresh
     /// versioned index under the gate, marks before the first write, and publishes on dispose.
     /// </summary>
@@ -258,6 +260,19 @@ public partial class ChapterProcessingService(
                     );
                 }
 
+                // Canonical lock order: the caller already holds the library batch, so acquire the
+                // chapter gate and permit here. The gate acquisition is permit-aware: a caller that
+                // already holds the real gate for both paths (and a covering permit, as the
+                // integrity checker does) gets a no-op scope instead of deadlocking, while any other
+                // caller is serialized against concurrent chapter writers.
+                using IDisposable chapterGate = ChapterArchiveWriteGate.Acquire([
+                    sourcePath,
+                    targetPath,
+                ]);
+                using IDisposable permit = ArchiveMutationPermit.CreateScope([
+                    sourcePath,
+                    targetPath,
+                ]);
                 ValidateMovePaths(sourcePath, targetPath, protectedOriginals!);
                 heldLibraryMutationBatch.MarkMutationStarting();
                 CreateDirectoryAndMove(sourcePath, targetPath, targetDirectory);

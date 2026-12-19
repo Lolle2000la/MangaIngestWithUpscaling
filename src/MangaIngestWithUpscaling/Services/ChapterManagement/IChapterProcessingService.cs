@@ -69,7 +69,11 @@ public interface IChapterProcessingService
     /// a library mutation batch covering the library's roots (for example the integrity checker's
     /// mutation epoch) and has a fresh versioned original archive index loaded under that gate.
     /// The supplied batch is marked before the first write and its owner publishes the mutation
-    /// version; this overload never acquires or releases the library gate itself.
+    /// version; this overload never acquires or releases the library gate itself. It always acquires
+    /// the chapter archive write gate and a mutation permit for the source and target paths; the
+    /// acquisition is permit-aware, so a caller that already holds the real chapter gate for both
+    /// paths must also hold a covering <see cref="ArchiveMutationPermit" /> (as the integrity
+    /// checker does) or this method will wait on that gate.
     /// </summary>
     void MoveUpscaledFileToLibrary(
         string sourcePath,

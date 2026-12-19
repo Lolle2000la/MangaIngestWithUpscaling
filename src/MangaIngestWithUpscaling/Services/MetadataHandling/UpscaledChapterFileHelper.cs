@@ -142,6 +142,8 @@ public static class UpscaledChapterFileHelper
         OriginalArchiveIndex? previousOriginals = null;
         OriginalArchiveIndex? originals = null;
         LibraryMutationBatch effectiveBatch;
+        string? targetDirectory = null;
+        bool createdTargetDirectory = false;
         try
         {
             (MutationIndexResolution? resolution, string? resolutionRefusal) =
@@ -449,8 +451,13 @@ public static class UpscaledChapterFileHelper
                     effectiveBatch
                 );
 
-                string? targetDirectory = Path.GetDirectoryName(targetPath);
-                bool createdTargetDirectory = EnsureTargetDirectory(fileSystem, targetPath, logger);
+                targetDirectory = Path.GetDirectoryName(targetPath);
+                // The directory creation is the first library write when the target directory is
+                // missing: mark the held batch before CreateDirectory so the mutation version is
+                // published while the library gate is held even if the subsequent move fails.
+                createdTargetDirectory = EnsureTargetDirectory(fileSystem, targetPath, logger, () =>
+                    effectiveBatch.MarkMutationStarting()
+                );
 
                 string? moveLibraryRoot = null;
                 if (
@@ -693,6 +700,10 @@ public static class UpscaledChapterFileHelper
         }
         finally
         {
+            // If this call created the target directory, remove it again when it is still empty
+            // (refusal, failure, or cancellation after creation). A pre-existing directory is never
+            // touched and a directory holding a created/preserved archive is non-empty so kept.
+            CleanupCreatedTargetDirectory(targetDirectory, createdTargetDirectory, logger);
             chapterLease?.Dispose();
             if (ownedSession is not null)
             {
@@ -1929,7 +1940,8 @@ public static class UpscaledChapterFileHelper
     private static bool EnsureTargetDirectory(
         IFileSystem fileSystem,
         string targetPath,
-        ILogger logger
+        ILogger logger,
+        Action? beforeCreate = null
     )
     {
         string? targetDirectory = Path.GetDirectoryName(targetPath);
@@ -1938,6 +1950,7 @@ public static class UpscaledChapterFileHelper
             return false;
         }
 
+        beforeCreate?.Invoke();
         fileSystem.CreateDirectory(targetDirectory);
         return true;
     }
@@ -1976,7 +1989,8 @@ public static class UpscaledChapterFileHelper
     internal static void CleanupEmptySourceDirectory(
         Chapter chapter,
         string sourcePath,
-        ILogger logger
+        ILogger logger,
+        LibraryMutationBatch? heldLibraryBatch = null
     )
     {
         string? directory = Path.GetDirectoryName(sourcePath);
@@ -2001,7 +2015,26 @@ public static class UpscaledChapterFileHelper
             return;
         }
 
+        if (heldLibraryBatch is not null && WillDeleteEmptyDirectory(directory))
+        {
+            heldLibraryBatch.MarkMutationStarting();
+        }
+
         FileSystemHelpers.DeleteIfEmpty(directory, logger);
+    }
+
+    private static bool WillDeleteEmptyDirectory(string directory)
+    {
+        try
+        {
+            return Directory.Exists(directory)
+                && !TempSiblingPath.ContainsSafetyArtifact(directory)
+                && !Directory.EnumerateFileSystemEntries(directory).Any();
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private static string? TryGetOriginalPath(Chapter chapter)
