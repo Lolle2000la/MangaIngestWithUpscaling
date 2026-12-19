@@ -154,6 +154,7 @@ public class IngestProcessorMultipleIngestPathsTests : IAsyncDisposable
             StripDetectionMode = StripDetectionMode.None,
         };
         Directory.CreateDirectory(library.NotUpscaledLibraryPath);
+        Directory.CreateDirectory(library.UpscaledLibraryPath!);
         db.Libraries.Add(library);
 
         var manga = new Manga { PrimaryTitle = seriesTitle, Library = library };
@@ -513,6 +514,90 @@ public class IngestProcessorMultipleIngestPathsTests : IAsyncDisposable
                     target.StartsWith(lib.UpscaledLibraryPath!, StringComparison.Ordinal)
                 )
             );
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task Ingest_WhenUpscaledLibraryRootIsUnavailable_RefusesMoveAndPreservesSource()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using ApplicationDbContext db = _testDb.Context;
+        IngestSetup setup = BuildIngestProcessor(db);
+
+        string originalRoot = Path.Combine(_tempRoot, "originalRootMissingUpscaled");
+        string upscaledIngestRoot = Path.Combine(_tempRoot, "upscaledIngestMissingUpscaled");
+        Directory.CreateDirectory(originalRoot);
+        Directory.CreateDirectory(upscaledIngestRoot);
+
+        (Library lib, Manga manga) = await CreateLibraryAsync(
+            db,
+            "Missing Destination Series",
+            originalRoot,
+            upscaledIngestRoot
+        );
+        // A missing destination root makes EvaluateLibraryRootAliasesAsync report Unavailable,
+        // which must refuse the move just like an equal/aliased/refused root.
+        string missingUpscaledRoot = Path.Combine(_tempRoot, "missing_upscaled_destination");
+        Assert.False(Directory.Exists(missingUpscaledRoot));
+        lib.UpscaledLibraryPath = missingUpscaledRoot;
+        await db.SaveChangesAsync(ct);
+        StubCommonDependencies(setup, lib, manga);
+
+        string relative = Path.Combine("Missing Destination Series", "Chapter 1.cbz");
+        FoundChapter chapter = Chapter(
+            "Missing Destination Series",
+            "Chapter 1.cbz",
+            "Chapter 1",
+            "1"
+        );
+
+        string upscaledFullPath = Path.Combine(upscaledIngestRoot, relative);
+        Directory.CreateDirectory(Path.GetDirectoryName(upscaledFullPath)!);
+        await File.WriteAllTextAsync(upscaledFullPath, "upscaled-source", ct);
+
+        setup
+            .ChapterProcessing.DetectUpscaledFileAsync(
+                upscaledFullPath,
+                Arg.Any<string>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(Task.FromResult((true, (UpscalerProfileJsonDto?)null)));
+
+        setup
+            .ChapterRecognition.FindAllChaptersAt(
+                originalRoot,
+                lib.FilterRules,
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(new List<FoundChapter> { chapter }.ToAsyncEnumerable());
+        setup
+            .ChapterRecognition.FindAllChaptersAt(
+                upscaledIngestRoot,
+                lib.FilterRules,
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(new List<FoundChapter> { chapter }.ToAsyncEnumerable());
+
+        await setup.Processor.ProcessAsync(lib, ct);
+
+        Assert.True(File.Exists(upscaledFullPath));
+        Assert.Equal("upscaled-source", await File.ReadAllTextAsync(upscaledFullPath, ct));
+        Assert.False(Directory.Exists(missingUpscaledRoot));
+        setup.FileSystem.DidNotReceive().Move(upscaledFullPath, Arg.Any<string>());
+        setup
+            .FileSystem.DidNotReceive()
+            .CreateDirectory(
+                Arg.Is<string>(path =>
+                    path.StartsWith(missingUpscaledRoot, StringComparison.Ordinal)
+                )
+            );
+
+        Chapter? stored = await db.Chapters.SingleOrDefaultAsync(
+            c => c.FileName == "Chapter 1.cbz",
+            ct
+        );
+        Assert.NotNull(stored);
+        Assert.False(stored.IsUpscaled);
     }
 
     private sealed class ThrowingAsyncEnumerable : IAsyncEnumerable<FoundChapter>

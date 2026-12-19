@@ -1,4 +1,6 @@
-﻿namespace MangaIngestWithUpscaling.Helpers;
+﻿using MangaIngestWithUpscaling.Shared.Helpers;
+
+namespace MangaIngestWithUpscaling.Helpers;
 
 public class FileSystemHelpers
 {
@@ -34,6 +36,10 @@ public class FileSystemHelpers
             return false;
         try
         {
+            // Safety artifacts (quarantined duplicates, staged/backup archives, probe markers) are
+            // recovery or in-progress state, never throwaway content of an "empty" chapter folder.
+            if (TempSiblingPath.ContainsSafetyArtifact(path))
+                return false;
             if (!Directory.EnumerateFileSystemEntries(path).Any())
             {
                 var directoryInfo = new DirectoryInfo(path);

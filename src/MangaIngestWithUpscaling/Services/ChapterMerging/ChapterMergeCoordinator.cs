@@ -52,6 +52,33 @@ public class ChapterMergeCoordinator(
                 return;
             }
 
+            if (
+                !await TryValidateLibraryRootsForMutationAsync(
+                    library,
+                    "merge existing chapter parts",
+                    cancellationToken
+                )
+            )
+            {
+                return;
+            }
+
+            OriginalArchiveIndex protectedOriginals =
+                await OriginalArchiveIndex.LoadForLibraryAsync(
+                    dbContext,
+                    library,
+                    cancellationToken
+                );
+            if (!protectedOriginals.IsComplete)
+            {
+                logger.LogError(
+                    "Refusing to merge existing chapter parts for series {SeriesTitle}: the original archive index is incomplete ({Reason}). No files or database rows were changed.",
+                    manga.PrimaryTitle,
+                    protectedOriginals.FailureReason
+                );
+                return;
+            }
+
             // Extract chapter numbers from all existing chapters in this manga
             HashSet<string> allChapterNumbers = manga
                 .Chapters.Select(c => ChapterNumberHelper.ExtractChapterNumber(c.FileName))
@@ -89,8 +116,25 @@ public class ChapterMergeCoordinator(
                 );
 
             // Process existing chapters to identify and merge eligible chapter parts
-            ChapterMergeResult mergeResult =
-                await chapterPartMerger.ProcessExistingChapterPartsAsync(
+            MergePublishGuard mergePublishGuard = CreateMergePublishGuard(
+                library,
+                library.NotUpscaledLibraryPath,
+                protectedOriginals
+            );
+            ChapterMergeResult mergeResult = chapterPartMerger
+                is IChapterPartMergerGuarded guardedMerger
+                ? await guardedMerger.ProcessExistingChapterPartsAsync(
+                    manga.Chapters.ToList(),
+                    library.NotUpscaledLibraryPath,
+                    manga.PrimaryTitle!,
+                    allChapterNumbers,
+                    mergedChapterIds,
+                    existingMergedBaseNumbers,
+                    existingMergedParts,
+                    cancellationToken,
+                    mergePublishGuard
+                )
+                : await chapterPartMerger.ProcessExistingChapterPartsAsync(
                     manga.Chapters.ToList(),
                     library.NotUpscaledLibraryPath,
                     manga.PrimaryTitle!,
@@ -132,10 +176,13 @@ public class ChapterMergeCoordinator(
             );
 
             // Calculate series library path for upscaled chapter handling
-            string seriesLibraryPath = Path.Combine(
+            string seriesLibraryPath = ChapterArchivePath.SeriesDirectory(
                 library.NotUpscaledLibraryPath,
-                PathEscaper.EscapeFileName(manga.PrimaryTitle!)
+                manga.PrimaryTitle!
             );
+
+            var pendingOriginalPartDeletions = new List<PendingOriginalPartDeletion>();
+            var pendingUpscaledPartDeletions = new List<string>();
 
             // Process new merge groups first
             foreach (MergeInfo mergeInfo in newMergeInfos)
@@ -152,6 +199,9 @@ public class ChapterMergeCoordinator(
                         dbChaptersToUpdate,
                         library,
                         seriesLibraryPath,
+                        protectedOriginals,
+                        pendingOriginalPartDeletions,
+                        pendingUpscaledPartDeletions,
                         cancellationToken
                     );
 
@@ -184,11 +234,40 @@ public class ChapterMergeCoordinator(
                     manga,
                     library,
                     seriesLibraryPath,
+                    protectedOriginals,
+                    pendingOriginalPartDeletions,
+                    pendingUpscaledPartDeletions,
                     cancellationToken
                 );
             }
 
             await dbContext.SaveChangesAsync(cancellationToken);
+
+            // Ownership changed: reload the original index from the database before validating and
+            // deleting any consumed input files. If the reload fails, preserve every file.
+            OriginalArchiveIndex? reloadedOriginals = await ReloadProtectedOriginalsAsync(
+                library,
+                "merge existing chapter parts",
+                cancellationToken
+            );
+            if (reloadedOriginals is null)
+            {
+                return;
+            }
+
+            // Only after the database changes persisted may the consumed input parts be deleted.
+            await DeletePendingOriginalPartFilesAsync(
+                pendingOriginalPartDeletions,
+                library,
+                reloadedOriginals,
+                cancellationToken
+            );
+            await DeletePendingUpscaledPartFilesAsync(
+                pendingUpscaledPartDeletions,
+                library,
+                reloadedOriginals,
+                cancellationToken
+            );
         }
         catch (Exception ex)
         {
@@ -263,6 +342,32 @@ public class ChapterMergeCoordinator(
         Manga manga = chapters.First().Manga;
         string seriesLibraryPath = BuildSeriesLibraryPath(library, manga.PrimaryTitle!);
 
+        if (
+            !await TryValidateLibraryRootsForMutationAsync(
+                library,
+                "merge chapter parts",
+                cancellationToken
+            )
+        )
+        {
+            return;
+        }
+
+        OriginalArchiveIndex protectedOriginals = await OriginalArchiveIndex.LoadForLibraryAsync(
+            dbContext,
+            library,
+            cancellationToken
+        );
+        if (!protectedOriginals.IsComplete)
+        {
+            logger.LogError(
+                "Refusing to merge chapter parts for series {SeriesTitle}: the original archive index is incomplete ({Reason}). No files or database rows were changed.",
+                manga.PrimaryTitle,
+                protectedOriginals.FailureReason
+            );
+            return;
+        }
+
         // Get all chapter numbers for processing
         HashSet<string> allChapterNumbers = manga
             .Chapters.Select(c => ChapterNumberHelper.ExtractChapterNumber(c.FileName))
@@ -271,16 +376,34 @@ public class ChapterMergeCoordinator(
             .ToHashSet();
 
         // Perform the merge using ChapterPartMerger
-        ChapterMergeResult mergeResult = await chapterPartMerger.ProcessExistingChapterPartsAsync(
-            chapters,
+        MergePublishGuard mergePublishGuard = CreateMergePublishGuard(
+            library,
             library.NotUpscaledLibraryPath,
-            manga.PrimaryTitle!,
-            allChapterNumbers,
-            new HashSet<int>(), // No excluded chapters for explicit merges
-            new HashSet<string>(), // No existing merged chapters for explicit merges
-            new Dictionary<string, List<string>>(), // No existing merged parts for explicit merges
-            cancellationToken
+            protectedOriginals
         );
+        ChapterMergeResult mergeResult = chapterPartMerger
+            is IChapterPartMergerGuarded guardedMerger
+            ? await guardedMerger.ProcessExistingChapterPartsAsync(
+                chapters,
+                library.NotUpscaledLibraryPath,
+                manga.PrimaryTitle!,
+                allChapterNumbers,
+                new HashSet<int>(), // No excluded chapters for explicit merges
+                new HashSet<string>(), // No existing merged chapters for explicit merges
+                new Dictionary<string, List<string>>(), // No existing merged parts for explicit merges
+                cancellationToken,
+                mergePublishGuard
+            )
+            : await chapterPartMerger.ProcessExistingChapterPartsAsync(
+                chapters,
+                library.NotUpscaledLibraryPath,
+                manga.PrimaryTitle!,
+                allChapterNumbers,
+                new HashSet<int>(), // No excluded chapters for explicit merges
+                new HashSet<string>(), // No existing merged chapters for explicit merges
+                new Dictionary<string, List<string>>(), // No existing merged parts for explicit merges
+                cancellationToken
+            );
 
         if (mergeResult.MergeInformation.Any())
         {
@@ -300,8 +423,25 @@ public class ChapterMergeCoordinator(
                 );
             }
 
-            // Snapshot the parts' stored paths before the merge rewrites the primary row.
+            // Snapshot the parts' stored paths and owner identities before the merge rewrites the
+            // primary row (FileName/RelativePath are mutated by UpdateDatabaseForMergeAsync).
             Dictionary<string, string> partRelativePaths = CapturePartRelativePaths(chapters);
+            IReadOnlyDictionary<string, int> ownerChapterIds = BuildOwnerChapterIds(chapters);
+
+            if (
+                !ValidateOriginalPartsAgainstIndex(
+                    chapters,
+                    partRelativePaths,
+                    library,
+                    protectedOriginals,
+                    "merge chapter parts"
+                )
+            )
+            {
+                return;
+            }
+
+            var pendingUpscaledPartDeletions = new List<string>();
 
             // Handle merging of upscaled versions if they exist
             UpscaledMergeResult upscaledMergeResult = await HandleUpscaledChapterMergingAsync(
@@ -310,6 +450,8 @@ public class ChapterMergeCoordinator(
                 library,
                 seriesLibraryPath,
                 partRelativePaths,
+                pendingUpscaledPartDeletions,
+                protectedOriginals,
                 cancellationToken
             );
 
@@ -317,24 +459,46 @@ public class ChapterMergeCoordinator(
             await UpdateDatabaseForMergeAsync(mergeInfo, chapters, cancellationToken);
 
             // Handle upscale task management with information about partial merging. Run it before
-            // the part files are deleted so a cancelled apply cannot recreate them; delete in a
-            // finally so a failure after the rows are dropped still removes them.
-            try
-            {
-                await upscaleTaskManager.HandleUpscaleTaskManagementAsync(
-                    chapters,
-                    mergeInfo,
-                    library,
-                    upscaledMergeResult,
-                    cancellationToken
-                );
-            }
-            finally
-            {
-                DeleteOriginalChapterPartFiles(mergeInfo, partRelativePaths, library);
-            }
+            // the part files are deleted so a cancelled apply cannot recreate them; the deletes only
+            // run after the database changes are persisted (a failed save preserves every input).
+            await upscaleTaskManager.HandleUpscaleTaskManagementAsync(
+                chapters,
+                mergeInfo,
+                library,
+                upscaledMergeResult,
+                cancellationToken
+            );
 
             await dbContext.SaveChangesAsync(cancellationToken);
+
+            // Ownership changed: reload the original index from the database before validating and
+            // deleting any consumed input files (the new merged row is now an original to protect).
+            OriginalArchiveIndex? reloadedOriginals = await ReloadProtectedOriginalsAsync(
+                library,
+                "merge chapter parts",
+                cancellationToken
+            );
+            if (reloadedOriginals is null)
+            {
+                return;
+            }
+
+            var pendingOriginalPartDeletions = new List<PendingOriginalPartDeletion>
+            {
+                new(mergeInfo, partRelativePaths, ownerChapterIds),
+            };
+            await DeletePendingOriginalPartFilesAsync(
+                pendingOriginalPartDeletions,
+                library,
+                reloadedOriginals,
+                cancellationToken
+            );
+            await DeletePendingUpscaledPartFilesAsync(
+                pendingUpscaledPartDeletions,
+                library,
+                reloadedOriginals,
+                cancellationToken
+            );
 
             logger.LogInformation(
                 "Successfully merged {PartCount} chapter parts into {MergedFileName}",
@@ -360,6 +524,35 @@ public class ChapterMergeCoordinator(
 
         Manga manga = selectedChapters.First().Manga;
         Library library = manga.Library;
+
+        if (
+            !await TryValidateLibraryRootsForMutationAsync(
+                library,
+                "merge selected chapters",
+                cancellationToken
+            )
+        )
+        {
+            return new List<MergeInfo>();
+        }
+
+        OriginalArchiveIndex protectedOriginals = await OriginalArchiveIndex.LoadForLibraryAsync(
+            dbContext,
+            library,
+            cancellationToken
+        );
+        if (!protectedOriginals.IsComplete)
+        {
+            logger.LogError(
+                "Refusing to merge selected chapters for series {SeriesTitle}: the original archive index is incomplete ({Reason}). No files or database rows were changed.",
+                manga.PrimaryTitle,
+                protectedOriginals.FailureReason
+            );
+            return new List<MergeInfo>();
+        }
+
+        var pendingOriginalPartDeletions = new List<PendingOriginalPartDeletion>();
+        var pendingUpscaledPartDeletions = new List<string>();
 
         // Get all existing chapter numbers for latest chapter detection
         HashSet<string> allChapterNumbers = manga
@@ -412,15 +605,32 @@ public class ChapterMergeCoordinator(
                 );
 
                 // Perform the merge
-                var (mergedChapter, originalParts) = await chapterPartMerger.MergeChapterPartsAsync(
-                    chapterParts,
-                    seriesLibraryPath,
-                    seriesLibraryPath,
-                    baseNumber,
-                    targetMetadata,
-                    null,
-                    cancellationToken
+                MergePublishGuard mergePublishGuard = CreateMergePublishGuard(
+                    library,
+                    library.NotUpscaledLibraryPath,
+                    protectedOriginals
                 );
+                var (mergedChapter, originalParts) = chapterPartMerger
+                    is IChapterPartMergerGuarded guardedMerger
+                    ? await guardedMerger.MergeChapterPartsAsync(
+                        chapterParts,
+                        seriesLibraryPath,
+                        seriesLibraryPath,
+                        baseNumber,
+                        targetMetadata,
+                        null,
+                        cancellationToken,
+                        mergePublishGuard
+                    )
+                    : await chapterPartMerger.MergeChapterPartsAsync(
+                        chapterParts,
+                        seriesLibraryPath,
+                        seriesLibraryPath,
+                        baseNumber,
+                        targetMetadata,
+                        null,
+                        cancellationToken
+                    );
 
                 // Create MergeInfo with corrected relative path
                 var correctedMergedChapter = new FoundChapter(
@@ -456,45 +666,59 @@ public class ChapterMergeCoordinator(
                 Dictionary<string, string> partRelativePaths = CapturePartRelativePaths(
                     originalChapters
                 );
+                IReadOnlyDictionary<string, int> groupOwnerChapterIds = BuildOwnerChapterIds(
+                    originalChapters
+                );
+                if (
+                    !ValidateOriginalPartsAgainstIndex(
+                        originalChapters,
+                        partRelativePaths,
+                        library,
+                        protectedOriginals,
+                        "merge selected chapters"
+                    )
+                )
+                {
+                    continue;
+                }
+
                 await UpdateDatabaseForMergeAsync(mergeInfo, originalChapters, cancellationToken);
 
-                // Once the database rows are gone the original part files must not survive, or the
-                // integrity checker can re-import them as new chapters. Delete them in a finally so a
-                // failure in either async step below still removes them. The success path still runs
-                // the delete after HandleUpscaleTaskManagementAsync, which cancels in-flight applies
-                // that would otherwise recreate the files.
-                try
-                {
-                    // Handle merging of upscaled versions if they exist
-                    UpscaledMergeResult upscaledMergeResult =
-                        await HandleUpscaledChapterMergingAsync(
-                            originalChapters,
-                            mergeInfo,
-                            library,
-                            seriesLibraryPath,
-                            partRelativePaths,
-                            cancellationToken
-                        );
+                // The original part files are only deleted after the database changes persist;
+                // until then a failure preserves every input for recovery.
+                var groupUpscaledPartDeletions = new List<string>();
+                UpscaledMergeResult upscaledMergeResult = await HandleUpscaledChapterMergingAsync(
+                    originalChapters,
+                    mergeInfo,
+                    library,
+                    seriesLibraryPath,
+                    partRelativePaths,
+                    groupUpscaledPartDeletions,
+                    protectedOriginals,
+                    cancellationToken
+                );
 
-                    // Handle upscale task management with information about partial merging. This
-                    // cancels any in-flight apply for a part, so it must run before the part files are
-                    // deleted: a cancelled apply observes its token before swapping its replacement in
-                    // (see SplitApplicationService), and deleting first would let a still-running apply
-                    // recreate the file the merge just removed.
-                    await upscaleTaskManager.HandleUpscaleTaskManagementAsync(
-                        originalChapters,
+                // Handle upscale task management with information about partial merging. This
+                // cancels any in-flight apply for a part, so it must run before the part files are
+                // deleted: a cancelled apply observes its token before swapping its replacement in
+                // (see SplitApplicationService), and deleting first would let a still-running apply
+                // recreate the file the merge just removed.
+                await upscaleTaskManager.HandleUpscaleTaskManagementAsync(
+                    originalChapters,
+                    mergeInfo,
+                    library,
+                    upscaledMergeResult,
+                    cancellationToken
+                );
+
+                pendingOriginalPartDeletions.Add(
+                    new PendingOriginalPartDeletion(
                         mergeInfo,
-                        library,
-                        upscaledMergeResult,
-                        cancellationToken
-                    );
-                }
-                finally
-                {
-                    // Delete original chapter part files now that the tasks that rewrite them are
-                    // cancelled (or the steps failed after the rows were already dropped).
-                    DeleteOriginalChapterPartFiles(mergeInfo, partRelativePaths, library);
-                }
+                        partRelativePaths,
+                        groupOwnerChapterIds
+                    )
+                );
+                pendingUpscaledPartDeletions.AddRange(groupUpscaledPartDeletions);
 
                 completedMerges.Add(mergeInfo);
 
@@ -517,6 +741,31 @@ public class ChapterMergeCoordinator(
 
         // Save all database changes
         await dbContext.SaveChangesAsync(cancellationToken);
+
+        // Ownership changed: reload the original index from the database before validating and
+        // deleting any consumed input files.
+        OriginalArchiveIndex? reloadedOriginals = await ReloadProtectedOriginalsAsync(
+            library,
+            "merge selected chapters",
+            cancellationToken
+        );
+        if (reloadedOriginals is null)
+        {
+            return completedMerges;
+        }
+
+        await DeletePendingOriginalPartFilesAsync(
+            pendingOriginalPartDeletions,
+            library,
+            reloadedOriginals,
+            cancellationToken
+        );
+        await DeletePendingUpscaledPartFilesAsync(
+            pendingUpscaledPartDeletions,
+            library,
+            reloadedOriginals,
+            cancellationToken
+        );
 
         return completedMerges;
     }
@@ -863,6 +1112,8 @@ public class ChapterMergeCoordinator(
         Library library,
         string seriesLibraryPath,
         IReadOnlyDictionary<string, string> partRelativePaths,
+        List<string> deferredUpscaledPartDeletions,
+        OriginalArchiveIndex? protectedOriginals,
         CancellationToken cancellationToken
     )
     {
@@ -877,7 +1128,7 @@ public class ChapterMergeCoordinator(
             logger,
             cancellationToken
         );
-        if (rootDecision.Action == ArchiveMutationDecision.Refuse)
+        if (rootDecision.Action != ArchiveMutationDecision.Proceed)
         {
             logger.LogError(
                 "Refusing to merge upscaled chapter parts for base number {BaseNumber} in library {LibraryId}: {Reason}. The upscaled parts and originals were preserved.",
@@ -910,6 +1161,26 @@ public class ChapterMergeCoordinator(
 
             if (File.Exists(upscaledFilePath))
             {
+                if (
+                    protectedOriginals is not null
+                    && protectedOriginals
+                        .Evaluate(
+                            upscaledFilePath,
+                            ownerChapterId: 0,
+                            operationTargetsOwnOriginal: false,
+                            logger
+                        )
+                        .Action != ArchiveMutationDecision.Proceed
+                )
+                {
+                    logger.LogError(
+                        "Refusing to merge upscaled chapter parts for base number {BaseNumber}: upscaled part {PartPath} aliases a protected original archive. No upscaled part was deleted and the originals were preserved.",
+                        mergeInfo.BaseChapterNumber,
+                        upscaledFilePath
+                    );
+                    return UpscaledMergeResult.NoUpscaledContent();
+                }
+
                 upscaledParts.Add(
                     new FoundChapter(
                         originalPart.FileName,
@@ -943,6 +1214,8 @@ public class ChapterMergeCoordinator(
                 mergeInfo,
                 library,
                 upscaledSeriesPath,
+                deferredUpscaledPartDeletions,
+                protectedOriginals,
                 cancellationToken
             );
             return UpscaledMergeResult.CompleteMerge(upscaledParts.Count);
@@ -964,6 +1237,8 @@ public class ChapterMergeCoordinator(
             library,
             upscaledSeriesPath,
             originalChapters,
+            deferredUpscaledPartDeletions,
+            protectedOriginals,
             cancellationToken
         );
 
@@ -975,13 +1250,33 @@ public class ChapterMergeCoordinator(
         MergeInfo mergeInfo,
         Library library,
         string upscaledSeriesPath,
+        List<string> deferredUpscaledPartDeletions,
+        OriginalArchiveIndex? protectedOriginals,
         CancellationToken cancellationToken
     )
     {
         try
         {
-            var (upscaledMergedChapter, upscaledOriginalParts) =
-                await chapterPartMerger.MergeChapterPartsAsync(
+            MergePublishGuard? mergePublishGuard = protectedOriginals is null
+                ? null
+                : CreateMergePublishGuard(
+                    library,
+                    library.UpscaledLibraryPath!,
+                    protectedOriginals
+                );
+            var (upscaledMergedChapter, upscaledOriginalParts) = chapterPartMerger
+                is IChapterPartMergerGuarded guardedMerger
+                ? await guardedMerger.MergeChapterPartsAsync(
+                    upscaledParts,
+                    library.UpscaledLibraryPath!, // Base library path for resolving relative paths
+                    upscaledSeriesPath, // Target directory for the merged chapter file
+                    mergeInfo.BaseChapterNumber,
+                    mergeInfo.MergedChapter.Metadata,
+                    null,
+                    cancellationToken,
+                    mergePublishGuard
+                )
+                : await chapterPartMerger.MergeChapterPartsAsync(
                     upscaledParts,
                     library.UpscaledLibraryPath!, // Base library path for resolving relative paths
                     upscaledSeriesPath, // Target directory for the merged chapter file
@@ -991,33 +1286,13 @@ public class ChapterMergeCoordinator(
                     cancellationToken
                 );
 
-            // Clean up original upscaled chapter part files after successful merging
-            foreach (FoundChapter upscaledPart in upscaledParts)
-            {
-                try
-                {
-                    string upscaledPartFilePath = ChapterArchivePath.In(
-                        library.UpscaledLibraryPath!,
-                        upscaledPart.RelativePath
-                    );
-                    if (File.Exists(upscaledPartFilePath))
-                    {
-                        File.Delete(upscaledPartFilePath);
-                        logger.LogInformation(
-                            "Deleted original upscaled chapter part file: {FilePath}",
-                            upscaledPartFilePath
-                        );
-                    }
-                }
-                catch (Exception deleteEx)
-                {
-                    logger.LogError(
-                        deleteEx,
-                        "Failed to delete original upscaled chapter part file: {PartFileName}",
-                        upscaledPart.FileName
-                    );
-                }
-            }
+            // Defer deleting the original upscaled part files until the database changes persist.
+            CollectUpscaledPartDeletions(
+                upscaledParts,
+                library,
+                deferredUpscaledPartDeletions,
+                "merge upscaled chapter parts"
+            );
 
             logger.LogInformation(
                 "Successfully merged {PartCount} upscaled chapter parts into {MergedFileName}",
@@ -1043,49 +1318,50 @@ public class ChapterMergeCoordinator(
         Library library,
         string upscaledSeriesPath,
         List<Chapter> originalChapters,
+        List<string> deferredUpscaledPartDeletions,
+        OriginalArchiveIndex? protectedOriginals,
         CancellationToken cancellationToken
     )
     {
         try
         {
             // Create partial merged upscaled chapter from existing parts
-            var (partialUpscaledChapter, _) = await chapterPartMerger.MergeChapterPartsAsync(
-                existingUpscaledParts,
-                library.UpscaledLibraryPath!,
-                upscaledSeriesPath,
-                mergeInfo.BaseChapterNumber,
-                mergeInfo.MergedChapter.Metadata,
-                null,
-                cancellationToken
-            );
+            MergePublishGuard? mergePublishGuard = protectedOriginals is null
+                ? null
+                : CreateMergePublishGuard(
+                    library,
+                    library.UpscaledLibraryPath!,
+                    protectedOriginals
+                );
+            var (partialUpscaledChapter, _) = chapterPartMerger
+                is IChapterPartMergerGuarded guardedMerger
+                ? await guardedMerger.MergeChapterPartsAsync(
+                    existingUpscaledParts,
+                    library.UpscaledLibraryPath!,
+                    upscaledSeriesPath,
+                    mergeInfo.BaseChapterNumber,
+                    mergeInfo.MergedChapter.Metadata,
+                    null,
+                    cancellationToken,
+                    mergePublishGuard
+                )
+                : await chapterPartMerger.MergeChapterPartsAsync(
+                    existingUpscaledParts,
+                    library.UpscaledLibraryPath!,
+                    upscaledSeriesPath,
+                    mergeInfo.BaseChapterNumber,
+                    mergeInfo.MergedChapter.Metadata,
+                    null,
+                    cancellationToken
+                );
 
-            // Clean up the individual upscaled part files that were merged
-            foreach (FoundChapter upscaledPart in existingUpscaledParts)
-            {
-                try
-                {
-                    string upscaledPartFilePath = ChapterArchivePath.In(
-                        library.UpscaledLibraryPath!,
-                        upscaledPart.RelativePath
-                    );
-                    if (File.Exists(upscaledPartFilePath))
-                    {
-                        File.Delete(upscaledPartFilePath);
-                        logger.LogDebug(
-                            "Deleted merged upscaled chapter part file: {FilePath}",
-                            upscaledPartFilePath
-                        );
-                    }
-                }
-                catch (Exception deleteEx)
-                {
-                    logger.LogError(
-                        deleteEx,
-                        "Failed to delete upscaled chapter part file: {PartFileName}",
-                        upscaledPart.FileName
-                    );
-                }
-            }
+            // Defer deleting the merged upscaled part files until the database changes persist.
+            CollectUpscaledPartDeletions(
+                existingUpscaledParts,
+                library,
+                deferredUpscaledPartDeletions,
+                "create partial merged upscaled chapter"
+            );
 
             logger.LogInformation(
                 "Successfully created partial merged upscaled chapter {MergedFileName} from {ExistingCount} existing parts. "
@@ -1107,40 +1383,347 @@ public class ChapterMergeCoordinator(
         }
     }
 
-    /// <summary>
-    /// Deletes the part archives a merge consumed, at the paths their own rows recorded.
-    /// </summary>
-    /// <remarks>
-    /// The stored path is the only evidence of where a part file is; a series directory rebuilt
-    /// from the title can point at an unrelated file when the row was written with another spelling.
-    /// </remarks>
-    private void DeleteOriginalChapterPartFiles(
-        MergeInfo mergeInfo,
-        IReadOnlyDictionary<string, string> partRelativePaths,
-        Library library
+    private sealed record PendingOriginalPartDeletion(
+        MergeInfo MergeInfo,
+        IReadOnlyDictionary<string, string> PartRelativePaths,
+        IReadOnlyDictionary<string, int> OwnerChapterIds
+    );
+
+    private static IReadOnlyDictionary<string, int> BuildOwnerChapterIds(
+        IEnumerable<Chapter> chapters
     )
     {
-        // Delete original chapter part files from filesystem
-        foreach (OriginalChapterPart originalPart in mergeInfo.OriginalParts)
+        var ownerIds = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (Chapter chapter in chapters)
         {
-            if (!partRelativePaths.TryGetValue(originalPart.FileName, out string? partRelativePath))
+            if (!string.IsNullOrEmpty(chapter.FileName))
             {
-                logger.LogWarning(
-                    "Skipping deletion of original chapter part file {PartFileName}: no stored path known",
-                    originalPart.FileName
+                ownerIds.TryAdd(chapter.FileName, chapter.Id);
+            }
+        }
+
+        return ownerIds;
+    }
+
+    /// <summary>
+    ///     Loads a fresh original-archive index from the database after the library's chapter rows or
+    ///     ownership changed. Returns null when the reload is incomplete or stale so callers preserve
+    ///     every file instead of validating against a stale snapshot.
+    /// </summary>
+    private async Task<OriginalArchiveIndex?> ReloadProtectedOriginalsAsync(
+        Library library,
+        string operation,
+        CancellationToken cancellationToken
+    )
+    {
+        OriginalArchiveIndex reloaded = await OriginalArchiveIndex.LoadForLibraryAsync(
+            dbContext,
+            library,
+            cancellationToken
+        );
+        if (!reloaded.IsComplete || reloaded.IsStale)
+        {
+            logger.LogError(
+                "Refusing to {Operation}: could not reload a complete original archive index ({Reason}). All files were preserved.",
+                operation,
+                reloaded.IsStale ? "the reloaded index is stale" : reloaded.FailureReason
+            );
+            return null;
+        }
+
+        return reloaded;
+    }
+
+    /// <summary>
+    ///     Returns <paramref name="index" /> when it is complete and fresh, otherwise reloads it from the
+    ///     database. Never manufactures a fresh index out of a stale snapshot.
+    /// </summary>
+    private async Task<OriginalArchiveIndex?> EnsureFreshProtectedOriginalsAsync(
+        OriginalArchiveIndex index,
+        Library library,
+        string operation,
+        CancellationToken cancellationToken
+    )
+    {
+        if (index.IsStale)
+        {
+            return await ReloadProtectedOriginalsAsync(library, operation, cancellationToken);
+        }
+
+        if (!index.IsComplete)
+        {
+            logger.LogError(
+                "Refusing to {Operation}: the original archive index is incomplete ({Reason}). All files were preserved.",
+                operation,
+                index.FailureReason
+            );
+            return null;
+        }
+
+        return index;
+    }
+
+    private MergePublishGuard CreateMergePublishGuard(
+        Library library,
+        string libraryRoot,
+        OriginalArchiveIndex protectedOriginals
+    ) =>
+        new(
+            libraryRoot,
+            protectedOriginals,
+            OwnerChapterId: 0,
+            OperationTargetsOwnOriginal: false,
+            ReloadProtectedOriginals: ct =>
+                OriginalArchiveIndex.LoadForLibraryAsync(dbContext, library, ct)
+        );
+
+    /// <summary>
+    /// Validates every original part about to be consumed still resolves to its own recorded
+    /// original archive and is distinct from every other chapter's original. Fails before any
+    /// database or file mutation when a stored path escapes the root or aliases another original.
+    /// </summary>
+    private bool ValidateOriginalPartsAgainstIndex(
+        IEnumerable<Chapter> chapters,
+        IReadOnlyDictionary<string, string> partRelativePaths,
+        Library library,
+        OriginalArchiveIndex protectedOriginals,
+        string operation
+    )
+    {
+        foreach (Chapter chapter in chapters)
+        {
+            if (
+                string.IsNullOrWhiteSpace(chapter.FileName)
+                || !partRelativePaths.TryGetValue(chapter.FileName, out string? relativePath)
+            )
+            {
+                continue;
+            }
+
+            if (
+                !ChapterArchivePath.TryResolveForMutation(
+                    library.NotUpscaledLibraryPath,
+                    relativePath,
+                    out string fullPath,
+                    out string error
+                )
+            )
+            {
+                logger.LogError(
+                    "Refusing to {Operation} for series chapter {FileName}: {Error}. No files or database rows were changed.",
+                    operation,
+                    chapter.FileName,
+                    error
+                );
+                return false;
+            }
+
+            ArchiveDecision decision = protectedOriginals.Evaluate(
+                fullPath,
+                chapter.Id,
+                operationTargetsOwnOriginal: true,
+                logger
+            );
+            if (decision.Action != ArchiveMutationDecision.Proceed)
+            {
+                logger.LogError(
+                    "Refusing to {Operation} for chapter {FileName} ({ChapterId}) at {Path}: {Reason}. No files or database rows were changed.",
+                    operation,
+                    chapter.FileName,
+                    chapter.Id,
+                    fullPath,
+                    decision.Reason
+                );
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private async Task<bool> TryValidateLibraryRootsForMutationAsync(
+        Library library,
+        string operation,
+        CancellationToken cancellationToken
+    )
+    {
+        if (library is null)
+        {
+            logger.LogError(
+                "Refusing to {Operation}: the library is unavailable. No files or database rows were changed.",
+                operation
+            );
+            return false;
+        }
+
+        if (!string.IsNullOrWhiteSpace(library.UpscaledLibraryPath))
+        {
+            ArchiveDecision decision = await ArchiveFileSafety.EvaluateLibraryRootAliasesAsync(
+                library.NotUpscaledLibraryPath,
+                library.UpscaledLibraryPath,
+                logger,
+                cancellationToken
+            );
+            if (decision.Action != ArchiveMutationDecision.Proceed)
+            {
+                logger.LogError(
+                    "Refusing to {Operation}: library {LibraryId} roots are equal, aliased or unavailable: {Reason}. No files or database rows were changed.",
+                    operation,
+                    library.Id,
+                    decision.Reason
+                );
+                return false;
+            }
+
+            return true;
+        }
+
+        if (
+            string.IsNullOrWhiteSpace(library.NotUpscaledLibraryPath)
+            || !Directory.Exists(library.NotUpscaledLibraryPath)
+        )
+        {
+            logger.LogError(
+                "Refusing to {Operation}: library {LibraryId} not-upscaled root '{Root}' is not configured or unavailable. No files or database rows were changed.",
+                operation,
+                library.Id,
+                library.NotUpscaledLibraryPath
+            );
+            return false;
+        }
+
+        return true;
+    }
+
+    private void CollectUpscaledPartDeletions(
+        IEnumerable<FoundChapter> upscaledParts,
+        Library library,
+        List<string> deferredUpscaledPartDeletions,
+        string operation
+    )
+    {
+        if (string.IsNullOrWhiteSpace(library.UpscaledLibraryPath))
+        {
+            return;
+        }
+
+        foreach (FoundChapter upscaledPart in upscaledParts)
+        {
+            if (
+                !ChapterArchivePath.TryResolveForMutation(
+                    library.UpscaledLibraryPath,
+                    upscaledPart.RelativePath,
+                    out string upscaledPartFilePath,
+                    out string error
+                )
+            )
+            {
+                logger.LogError(
+                    "Refusing to queue deletion of upscaled chapter part file {PartFileName} while attempting to {Operation}: {Error}. The file was preserved.",
+                    upscaledPart.FileName,
+                    operation,
+                    error
                 );
                 continue;
             }
 
-            try
+            if (File.Exists(upscaledPartFilePath))
             {
-                string partFilePath = ChapterArchivePath.In(
-                    library.NotUpscaledLibraryPath,
-                    partRelativePath
-                );
-                if (File.Exists(partFilePath))
+                deferredUpscaledPartDeletions.Add(upscaledPartFilePath);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Deletes the original part archives a merge consumed, at the paths their own rows recorded,
+    /// only after the database changes persisted. Each delete runs through the mutation boundary
+    /// against the protected original index as the owning chapter's own original.
+    /// </summary>
+    private async Task DeletePendingOriginalPartFilesAsync(
+        List<PendingOriginalPartDeletion> pendingDeletions,
+        Library library,
+        OriginalArchiveIndex protectedOriginals,
+        CancellationToken cancellationToken
+    )
+    {
+        foreach (PendingOriginalPartDeletion pending in pendingDeletions)
+        {
+            foreach (OriginalChapterPart originalPart in pending.MergeInfo.OriginalParts)
+            {
+                if (
+                    !pending.PartRelativePaths.TryGetValue(
+                        originalPart.FileName,
+                        out string? partRelativePath
+                    )
+                )
                 {
-                    File.Delete(partFilePath);
+                    logger.LogWarning(
+                        "Skipping deletion of original chapter part file {PartFileName}: no stored path known",
+                        originalPart.FileName
+                    );
+                    continue;
+                }
+
+                if (
+                    !pending.OwnerChapterIds.TryGetValue(
+                        originalPart.FileName,
+                        out int ownerChapterId
+                    )
+                )
+                {
+                    logger.LogWarning(
+                        "Preserving original chapter part file {PartFileName} at {RelativePath}: no owning chapter identity is known",
+                        originalPart.FileName,
+                        partRelativePath
+                    );
+                    continue;
+                }
+
+                if (
+                    !ChapterArchivePath.TryResolveForMutation(
+                        library.NotUpscaledLibraryPath,
+                        partRelativePath,
+                        out string partFilePath,
+                        out string error
+                    )
+                )
+                {
+                    logger.LogError(
+                        "Refusing to delete original chapter part file {PartFileName}: {Error}. The file was preserved.",
+                        originalPart.FileName,
+                        error
+                    );
+                    continue;
+                }
+
+                protectedOriginals = await EnsureFreshProtectedOriginalsAsync(
+                    protectedOriginals,
+                    library,
+                    "delete consumed original chapter parts",
+                    cancellationToken
+                ) ?? protectedOriginals;
+                if (protectedOriginals.IsStale || !protectedOriginals.IsComplete)
+                {
+                    logger.LogError(
+                        "Preserving original chapter part file {PartFileName}: no complete fresh original archive index is available.",
+                        originalPart.FileName
+                    );
+                    continue;
+                }
+
+                ArchiveDecision decision = await ArchiveMutationBoundary.DeleteFileAsync(
+                    partFilePath,
+                    library.NotUpscaledLibraryPath,
+                    logger,
+                    protectedOriginals,
+                    ownerChapterId: ownerChapterId,
+                    // The part's row was rewritten/removed by the merge, so the part path is no longer a
+                    // recorded original; it must be proven distinct from every current original.
+                    operationTargetsOwnOriginal: false,
+                    cancellationToken: cancellationToken
+                );
+                if (decision.Action == ArchiveMutationDecision.Proceed)
+                {
                     logger.LogInformation(
                         "Deleted original chapter part file: {FilePath}",
                         partFilePath
@@ -1148,18 +1731,76 @@ public class ChapterMergeCoordinator(
                 }
                 else
                 {
-                    logger.LogWarning(
-                        "Original chapter part file not found for deletion: {FilePath}",
-                        partFilePath
+                    logger.LogError(
+                        "Original chapter part file {PartFileName} was preserved: {Reason}",
+                        originalPart.FileName,
+                        decision.Reason
                     );
                 }
             }
-            catch (Exception deleteEx)
+        }
+    }
+
+    private async Task DeletePendingUpscaledPartFilesAsync(
+        List<string> pendingDeletions,
+        Library library,
+        OriginalArchiveIndex protectedOriginals,
+        CancellationToken cancellationToken
+    )
+    {
+        if (pendingDeletions.Count == 0)
+        {
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(library.UpscaledLibraryPath))
+        {
+            logger.LogWarning(
+                "Preserving {Count} consumed upscaled chapter part files because the library has no upscaled root configured.",
+                pendingDeletions.Count
+            );
+            return;
+        }
+
+        foreach (string upscaledPartFilePath in pendingDeletions)
+        {
+            protectedOriginals = await EnsureFreshProtectedOriginalsAsync(
+                protectedOriginals,
+                library,
+                "delete consumed upscaled chapter parts",
+                cancellationToken
+            ) ?? protectedOriginals;
+            if (protectedOriginals.IsStale || !protectedOriginals.IsComplete)
             {
                 logger.LogError(
-                    deleteEx,
-                    "Failed to delete original chapter part file: {PartFileName}",
-                    originalPart.FileName
+                    "Preserving upscaled chapter part file {FilePath}: no complete fresh original archive index is available.",
+                    upscaledPartFilePath
+                );
+                continue;
+            }
+
+            ArchiveDecision decision = await ArchiveMutationBoundary.DeleteFileAsync(
+                upscaledPartFilePath,
+                library.UpscaledLibraryPath,
+                logger,
+                protectedOriginals,
+                ownerChapterId: 0,
+                operationTargetsOwnOriginal: false,
+                cancellationToken: cancellationToken
+            );
+            if (decision.Action == ArchiveMutationDecision.Proceed)
+            {
+                logger.LogInformation(
+                    "Deleted original upscaled chapter part file: {FilePath}",
+                    upscaledPartFilePath
+                );
+            }
+            else
+            {
+                logger.LogError(
+                    "Upscaled chapter part file {FilePath} was preserved: {Reason}",
+                    upscaledPartFilePath,
+                    decision.Reason
                 );
             }
         }
@@ -1195,6 +1836,9 @@ public class ChapterMergeCoordinator(
         Manga manga,
         Library library,
         string seriesLibraryPath,
+        OriginalArchiveIndex protectedOriginals,
+        List<PendingOriginalPartDeletion> pendingOriginalPartDeletions,
+        List<string> pendingUpscaledPartDeletions,
         CancellationToken cancellationToken
     )
     {
@@ -1255,13 +1899,15 @@ public class ChapterMergeCoordinator(
                 return;
             }
 
-            // Add the new parts to the existing merged chapter file
-            await AddPartsToExistingMergedChapterAsync(
+            // Add the new parts to the existing merged chapter file. Consumed part files are only
+            // deleted after the outer SaveChangesAsync succeeds.
+            List<string> consumedPartPaths = await AddPartsToExistingMergedChapterAsync(
                 existingMergedChapter,
                 mergeInfo.OriginalParts,
                 library,
                 upscaled: false,
                 seriesLibraryPath,
+                protectedOriginals,
                 cancellationToken
             );
 
@@ -1272,6 +1918,8 @@ public class ChapterMergeCoordinator(
                 library,
                 seriesLibraryPath,
                 existingMergedChapter,
+                protectedOriginals,
+                pendingUpscaledPartDeletions,
                 cancellationToken
             );
 
@@ -1297,8 +1945,51 @@ public class ChapterMergeCoordinator(
             await HandleExistingMergedChapterUpscalingAsync(
                 existingMergedChapter,
                 library,
+                pendingUpscaledPartDeletions,
                 cancellationToken
             );
+
+            if (consumedPartPaths.Count > 0)
+            {
+                var consumedRelativePaths = new Dictionary<string, string>(StringComparer.Ordinal);
+                Dictionary<string, int> ownerIds = new(StringComparer.Ordinal);
+                foreach (Chapter partChapter in newChapterParts)
+                {
+                    if (!string.IsNullOrEmpty(partChapter.FileName))
+                    {
+                        ownerIds.TryAdd(partChapter.FileName, partChapter.Id);
+                    }
+                }
+
+                foreach (string consumedPath in consumedPartPaths)
+                {
+                    string fileName = Path.GetFileName(consumedPath);
+                    if (!consumedRelativePaths.ContainsKey(fileName))
+                    {
+                        consumedRelativePaths[fileName] = Path.GetRelativePath(
+                            library.NotUpscaledLibraryPath,
+                            consumedPath
+                        );
+                    }
+                }
+
+                pendingOriginalPartDeletions.Add(
+                    new PendingOriginalPartDeletion(
+                        new MergeInfo(
+                            mergeInfo.MergedChapter,
+                            consumedPartPaths
+                                .Select(path => new OriginalChapterPart
+                                {
+                                    FileName = Path.GetFileName(path),
+                                })
+                                .ToList(),
+                            mergeInfo.BaseChapterNumber
+                        ),
+                        consumedRelativePaths,
+                        ownerIds
+                    )
+                );
+            }
 
             logger.LogInformation(
                 "Successfully added {PartCount} new chapter parts to existing merged chapter {BaseNumber} for series {SeriesTitle}",
@@ -1318,44 +2009,153 @@ public class ChapterMergeCoordinator(
         }
     }
 
-    private async Task AddPartsToExistingMergedChapterAsync(
+    private async Task<List<string>> AddPartsToExistingMergedChapterAsync(
         Chapter existingMergedChapter,
         List<OriginalChapterPart> newParts,
         Library library,
         bool upscaled,
         string seriesLibraryPath,
+        OriginalArchiveIndex protectedOriginals,
         CancellationToken cancellationToken
     )
     {
+        string libraryRoot = upscaled
+            ? (library.UpscaledLibraryPath ?? string.Empty)
+            : library.NotUpscaledLibraryPath;
+
         // The chapter's stored path, not one recomputed from the title: the revert gates on the same
         // string, and a title-derived path can differ from it.
-        string existingMergedFilePath = ChapterArchivePath.In(
-            existingMergedChapter,
-            upscaled ? library.UpscaledLibraryPath! : library.NotUpscaledLibraryPath
-        );
+        if (
+            !ChapterArchivePath.TryResolveForMutation(
+                existingMergedChapter,
+                libraryRoot,
+                out string existingMergedFilePath,
+                out string existingPathError
+            )
+        )
+        {
+            throw new InvalidOperationException(
+                $"Refusing to update existing merged chapter: {existingPathError}"
+            );
+        }
 
-        if (!File.Exists(existingMergedFilePath))
+        if (!ArchiveFileSafety.IsStrictlyUnderDirectory(existingMergedFilePath, libraryRoot))
+        {
+            throw new InvalidOperationException(
+                $"Refusing to update existing merged chapter at '{existingMergedFilePath}': it is not strictly inside the library root '{libraryRoot}'."
+            );
+        }
+
+        string operation = upscaled
+            ? "update existing upscaled merged chapter"
+            : "update existing merged chapter";
+
+        OriginalArchiveIndex? freshOriginals = await EnsureFreshProtectedOriginalsAsync(
+            protectedOriginals,
+            library,
+            operation,
+            cancellationToken
+        );
+        if (freshOriginals is null)
+        {
+            throw new InvalidOperationException(
+                $"Refusing to update existing merged chapter at '{existingMergedFilePath}': no complete fresh original archive index is available."
+            );
+        }
+
+        // Modifying the non-upscaled merged archive mutates that chapter's own original; modifying
+        // the upscaled archive must stay distinct from every recorded original.
+        ArchiveDecision mergedDecision = freshOriginals.Evaluate(
+            existingMergedFilePath,
+            existingMergedChapter.Id,
+            operationTargetsOwnOriginal: !upscaled,
+            logger
+        );
+        if (mergedDecision.Action != ArchiveMutationDecision.Proceed)
+        {
+            throw new InvalidOperationException(
+                $"Refusing to update existing merged chapter at '{existingMergedFilePath}': {mergedDecision.Reason}"
+            );
+        }
+
+        if (!IsEntryPresent(existingMergedFilePath))
         {
             throw new InvalidOperationException(
                 localizer["Error_ExistingMergedChapterFileNotFound", existingMergedFilePath]
             );
         }
 
-        // The updated chapter is built beside the merged chapter, not under the system temp directory:
-        // staging there made the publish a cross-device copy that rewrote the chapter in place. The
-        // gate keeps a merge and any other rewrite of this chapter from publishing over each other.
-        using IDisposable chapterLock = await ChapterArchiveWriteGate.AcquireAsync(
-            existingMergedFilePath,
+        // The updated chapter is built beside the merged chapter, not under the system temp directory.
+        // The exclusive gate + permit cover the whole compare -> copy -> edit -> publish sequence, so a
+        // merge and any other rewrite of this chapter cannot publish over each other.
+        string tempPath = TempSiblingPath.For(existingMergedFilePath, "merge");
+        using IDisposable chapterLock = await ChapterArchiveWriteGate.AcquireExclusiveAsync(
+            [existingMergedFilePath, tempPath],
             cancellationToken
         );
-        using AtomicFileReplacement replacement = AtomicFileReplacement.Begin(
+        using IDisposable mutationPermit = ArchiveMutationPermit.CreateScope([
             existingMergedFilePath,
-            "merge",
+            tempPath,
+        ]);
+
+        // Inside the lock: reload a stale index from the database (or refuse), then re-evaluate the
+        // protected originals before touching the destination.
+        freshOriginals = await EnsureFreshProtectedOriginalsAsync(
+            freshOriginals,
+            library,
+            operation,
+            cancellationToken
+        );
+        if (freshOriginals is null)
+        {
+            throw new InvalidOperationException(
+                $"Refusing to update existing merged chapter at '{existingMergedFilePath}' after acquiring its gate: no complete fresh original archive index is available."
+            );
+        }
+
+        ArchiveDecision lockedDecision = freshOriginals.Evaluate(
+            existingMergedFilePath,
+            existingMergedChapter.Id,
+            operationTargetsOwnOriginal: !upscaled,
+            logger
+        );
+        if (lockedDecision.Action != ArchiveMutationDecision.Proceed)
+        {
+            throw new InvalidOperationException(
+                $"Refusing to update existing merged chapter at '{existingMergedFilePath}' after acquiring its gate: {lockedDecision.Reason}"
+            );
+        }
+
+        if (!IsEntryPresent(existingMergedFilePath))
+        {
+            throw new InvalidOperationException(
+                localizer["Error_ExistingMergedChapterFileNotFound", existingMergedFilePath]
+            );
+        }
+
+        if (
+            ArchiveFileSafety.ClassifyPathIdentity(existingMergedFilePath, tempPath)
+            != PathIdentity.Different
+        )
+        {
+            throw new InvalidOperationException(
+                $"Refusing to update existing merged chapter at '{existingMergedFilePath}': the destination and its staging temp could not be proven distinct."
+            );
+        }
+
+        using AtomicFileReplacement replacement = AtomicFileReplacement.BeginWithTempPath(
+            existingMergedFilePath,
+            tempPath,
             logger
         );
 
+        // Re-verify the current target state/identity before copying it as the base of the replacement.
+        byte[] snapshotHash = ComputeFileHash(existingMergedFilePath);
+
         // Copy the existing merged chapter to temp location for modification
         File.Copy(existingMergedFilePath, replacement.TempPath);
+
+        var consumedPartPaths = new List<string>();
 
         // Add the new parts to the merged chapter
         await using (
@@ -1386,6 +2186,12 @@ public class ChapterMergeCoordinator(
             foreach (OriginalChapterPart newPart in newParts)
             {
                 string newPartFilePath = Path.Combine(seriesLibraryPath, newPart.FileName);
+                if (!ArchiveFileSafety.IsStrictlyUnderDirectory(newPartFilePath, libraryRoot))
+                {
+                    throw new InvalidOperationException(
+                        $"Refusing to read new chapter part '{newPartFilePath}' because it is not strictly inside the library root '{libraryRoot}'."
+                    );
+                }
 
                 if (!File.Exists(newPartFilePath))
                 {
@@ -1428,30 +2234,210 @@ public class ChapterMergeCoordinator(
                 }
 
                 newPart.EndPageIndex = pageCounter - 1;
-
-                // Delete the original new part file
-                try
-                {
-                    File.Delete(newPartFilePath);
-                    logger.LogInformation(
-                        "Deleted original new part file: {FilePath}",
-                        newPartFilePath
-                    );
-                }
-                catch (Exception deleteEx)
-                {
-                    logger.LogError(
-                        deleteEx,
-                        "Failed to delete original new part file: {FilePath}",
-                        newPartFilePath
-                    );
-                }
+                consumedPartPaths.Add(newPartFilePath);
             }
         }
 
-        // Publish the updated merged file; Dispose removes the copy if anything above threw.
-        replacement.Commit(fileSystem);
-        logger.LogDebug("Updated existing merged file: {FilePath}", existingMergedFilePath);
+        if (
+            !IsEntryPresent(existingMergedFilePath)
+            || !ComputeFileHash(existingMergedFilePath).AsSpan().SequenceEqual(snapshotHash)
+        )
+        {
+            throw new InvalidOperationException(
+                $"Refusing to publish updated merged chapter at '{existingMergedFilePath}': the destination changed before publish. The existing archive was preserved."
+            );
+        }
+
+        string directory = Path.GetDirectoryName(existingMergedFilePath)!;
+        string extension = Path.GetExtension(existingMergedFilePath);
+        string backupPath = Path.Combine(
+            directory,
+            $"{TempSiblingPath.BackupSafetyPrefix}{Guid.NewGuid():N}{extension}"
+        );
+        if (IsEntryPresent(backupPath))
+        {
+            throw new InvalidOperationException(
+                $"Refusing to update existing merged chapter at '{existingMergedFilePath}': backup path '{backupPath}' already exists."
+            );
+        }
+
+        try
+        {
+            fileSystem.Move(existingMergedFilePath, backupPath, overwrite: false);
+        }
+        catch (Exception ex)
+        {
+            bool destinationStill = IsEntryPresent(existingMergedFilePath);
+            bool backupExists = IsEntryPresent(backupPath);
+            if (destinationStill && !backupExists)
+            {
+                throw new InvalidOperationException(
+                    $"Refusing to replace existing merged chapter '{existingMergedFilePath}': could not back it up to '{backupPath}': {ex.Message}. The existing archive was preserved."
+                );
+            }
+
+            if (!destinationStill && backupExists)
+            {
+                bool restored = TryRestoreBackup(backupPath, existingMergedFilePath);
+                throw new InvalidOperationException(
+                    restored
+                        ? $"Could not update existing merged chapter '{existingMergedFilePath}': {ex.Message}; the previous archive was restored from backup."
+                        : $"Could not update existing merged chapter '{existingMergedFilePath}': {ex.Message}; restoring the previous archive from backup '{backupPath}' also failed and needs recovery."
+                );
+            }
+
+            throw new InvalidOperationException(
+                $"Could not back up existing merged chapter '{existingMergedFilePath}' to '{backupPath}' ({ex.Message}); ambiguous state requires recovery: destination exists: {destinationStill}, backup exists: {backupExists}."
+            );
+        }
+
+        bool backupPresent = IsEntryPresent(backupPath);
+        bool destinationAfterBackup = IsEntryPresent(existingMergedFilePath);
+        if (!backupPresent || destinationAfterBackup)
+        {
+            bool restored = !destinationAfterBackup
+                ? TryRestoreBackup(backupPath, existingMergedFilePath)
+                : false;
+            throw new InvalidOperationException(
+                $"Backup verification failed for existing merged chapter '{existingMergedFilePath}' (backup exists: {backupPresent}, destination still exists: {destinationAfterBackup}); "
+                    + (
+                        restored
+                            ? "the previous archive was restored from backup."
+                            : $"needs recovery; backup is at '{backupPath}'."
+                    )
+            );
+        }
+
+        try
+        {
+            replacement.CommitExclusive(fileSystem);
+        }
+        catch (Exception ex)
+        {
+            bool destinationNow = IsEntryPresent(existingMergedFilePath);
+            bool tempStill = File.Exists(tempPath);
+            if (!destinationNow)
+            {
+                bool restored = TryRestoreBackup(backupPath, existingMergedFilePath);
+                throw new InvalidOperationException(
+                    restored
+                        ? $"Could not publish updated merged chapter to '{existingMergedFilePath}': {ex.Message}; the previous archive was restored from backup and the staging temp was discarded."
+                        : $"Could not publish updated merged chapter to '{existingMergedFilePath}': {ex.Message}; restoring the previous archive from backup '{backupPath}' also failed and needs recovery (staging temp present: {tempStill})."
+                );
+            }
+
+            if (tempStill)
+            {
+                throw new InvalidOperationException(
+                    $"Publishing updated merged chapter to '{existingMergedFilePath}' failed with ambiguous state ({ex.Message}); backup is at '{backupPath}' and staging temp remains at '{tempPath}', recovery is required."
+                );
+            }
+        }
+
+        bool publishedExists = IsEntryPresent(existingMergedFilePath);
+        bool sourceTempRemains = File.Exists(tempPath);
+        bool publishedReadable = IsReadableArchiveFile(existingMergedFilePath);
+        if (!publishedExists || !publishedReadable || sourceTempRemains)
+        {
+            bool restored = !publishedExists
+                ? TryRestoreBackup(backupPath, existingMergedFilePath)
+                : false;
+            throw new InvalidOperationException(
+                $"Post-publish verification failed for updated merged chapter '{existingMergedFilePath}' (exists: {publishedExists}, readable: {publishedReadable}, source temp remains: {sourceTempRemains}); "
+                    + (
+                        restored
+                            ? "the previous archive was restored from backup."
+                            : $"backup is at '{backupPath}' and recovery is required."
+                    )
+            );
+        }
+
+        logger.LogDebug(
+            "Updated existing merged file: {FilePath} (previous archive preserved at {BackupPath})",
+            existingMergedFilePath,
+            backupPath
+        );
+        return consumedPartPaths;
+    }
+
+    private static bool IsEntryPresent(string path)
+    {
+        try
+        {
+            return File.Exists(path) || new FileInfo(path).LinkTarget is not null;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static byte[] ComputeFileHash(string path)
+    {
+        using FileStream stream = File.OpenRead(path);
+        return System.Security.Cryptography.SHA256.HashData(stream);
+    }
+
+    private static bool IsReadableArchiveFile(string path)
+    {
+        try
+        {
+            using FileStream probe = File.OpenRead(path);
+            _ = probe.Length;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private bool TryRestoreBackup(string backupPath, string destinationPath)
+    {
+        try
+        {
+            if (IsEntryPresent(destinationPath))
+            {
+                logger.LogWarning(
+                    "Could not restore previous merged archive from '{BackupPath}' to '{DestinationPath}' because the destination path already exists; leaving the backup in place.",
+                    backupPath,
+                    destinationPath
+                );
+                return false;
+            }
+
+            if (!IsEntryPresent(backupPath))
+            {
+                logger.LogWarning(
+                    "Could not restore previous merged archive because backup '{BackupPath}' is missing.",
+                    backupPath
+                );
+                return false;
+            }
+
+            fileSystem.Move(backupPath, destinationPath, overwrite: false);
+            bool restored = IsEntryPresent(destinationPath) && !IsEntryPresent(backupPath);
+            if (!restored)
+            {
+                logger.LogWarning(
+                    "Restoring previous merged archive from backup '{BackupPath}' to '{DestinationPath}' could not be verified; backup remains for recovery.",
+                    backupPath,
+                    destinationPath
+                );
+            }
+
+            return restored;
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(
+                ex,
+                "Could not restore previous merged archive from backup '{BackupPath}' to '{DestinationPath}'; backup remains for recovery.",
+                backupPath,
+                destinationPath
+            );
+            return false;
+        }
     }
 
     private async Task HandleUpscaledChapterAdditionAsync(
@@ -1460,6 +2446,8 @@ public class ChapterMergeCoordinator(
         Library library,
         string seriesLibraryPath,
         Chapter existingMergedChapter,
+        OriginalArchiveIndex protectedOriginals,
+        List<string> deferredUpscaledPartDeletions,
         CancellationToken cancellationToken
     )
     {
@@ -1474,7 +2462,7 @@ public class ChapterMergeCoordinator(
             logger,
             cancellationToken
         );
-        if (rootDecision.Action == ArchiveMutationDecision.Refuse)
+        if (rootDecision.Action != ArchiveMutationDecision.Proceed)
         {
             logger.LogError(
                 "Refusing to add upscaled chapter parts for base number {BaseNumber} in library {LibraryId}: {Reason}. The upscaled parts and originals were preserved.",
@@ -1550,14 +2538,36 @@ public class ChapterMergeCoordinator(
         try
         {
             // Add the upscaled parts to the existing upscaled merged file
-            await AddPartsToExistingMergedChapterAsync(
+            List<string> consumedUpscaledPartPaths = await AddPartsToExistingMergedChapterAsync(
                 existingMergedChapter,
                 mergeInfo.OriginalParts,
                 library,
                 upscaled: true,
                 upscaledSeriesPath,
+                protectedOriginals,
                 cancellationToken
             );
+
+            if (library.UpscaledLibraryPath is not null)
+            {
+                foreach (string consumedUpscaledPartPath in consumedUpscaledPartPaths)
+                {
+                    if (
+                        ChapterArchivePath.TryResolveForMutation(
+                            library.UpscaledLibraryPath,
+                            Path.GetRelativePath(
+                                library.UpscaledLibraryPath,
+                                consumedUpscaledPartPath
+                            ),
+                            out string validatedPath,
+                            out _
+                        )
+                    )
+                    {
+                        deferredUpscaledPartDeletions.Add(validatedPath);
+                    }
+                }
+            }
 
             logger.LogInformation(
                 "Successfully added {PartCount} new upscaled parts to existing upscaled merged chapter {BaseNumber}",
@@ -1582,6 +2592,7 @@ public class ChapterMergeCoordinator(
     private async Task HandleExistingMergedChapterUpscalingAsync(
         Chapter existingMergedChapter,
         Library library,
+        List<string> deferredUpscaledPartDeletions,
         CancellationToken cancellationToken
     )
     {
@@ -1596,7 +2607,7 @@ public class ChapterMergeCoordinator(
             logger,
             cancellationToken
         );
-        if (rootDecision.Action == ArchiveMutationDecision.Refuse)
+        if (rootDecision.Action != ArchiveMutationDecision.Proceed)
         {
             logger.LogError(
                 "Refusing to update upscaled merging state for chapter {ChapterId}: {Reason}. No upscaled file was deleted and no task state was changed.",
@@ -1662,20 +2673,30 @@ public class ChapterMergeCoordinator(
 
         if (File.Exists(upscaledChapterPath))
         {
-            try
+            if (
+                ChapterArchivePath.TryResolveForMutation(
+                    existingMergedChapter,
+                    library.UpscaledLibraryPath,
+                    out string validatedUpscaledPath,
+                    out string upscaledPathError
+                )
+            )
             {
-                File.Delete(upscaledChapterPath);
+                // Delete only after the outer SaveChangesAsync succeeds; a failed save leaves the
+                // outdated upscaled version intact and recoverable.
+                deferredUpscaledPartDeletions.Add(validatedUpscaledPath);
                 logger.LogInformation(
-                    "Removed outdated upscaled version of merged chapter {FileName} due to new parts addition",
+                    "Queued removal of outdated upscaled version of merged chapter {FileName} due to new parts addition",
                     existingMergedChapter.FileName
                 );
             }
-            catch (Exception ex)
+            else
             {
                 logger.LogWarning(
-                    ex,
-                    "Failed to remove outdated upscaled version of merged chapter {FileName}",
-                    existingMergedChapter.FileName
+                    "Preserved outdated upscaled version of merged chapter {FileName} at {UpscaledPath}: {Error}",
+                    existingMergedChapter.FileName,
+                    upscaledChapterPath,
+                    upscaledPathError
                 );
             }
         }
@@ -1832,6 +2853,9 @@ public class ChapterMergeCoordinator(
         List<Chapter> originalChapters,
         Library library,
         string seriesLibraryPath,
+        OriginalArchiveIndex protectedOriginals,
+        List<PendingOriginalPartDeletion> pendingOriginalPartDeletions,
+        List<string> pendingUpscaledPartDeletions,
         CancellationToken cancellationToken
     )
     {
@@ -1852,8 +2876,23 @@ public class ChapterMergeCoordinator(
             return;
         }
 
-        // Snapshot the parts' stored paths before the merge rewrites the primary row.
+        // Snapshot the parts' stored paths and owner identities before the merge rewrites the
+        // primary row (FileName/RelativePath are mutated by UpdateDatabaseForMergeAsync).
         Dictionary<string, string> partRelativePaths = CapturePartRelativePaths(originalChapters);
+        IReadOnlyDictionary<string, int> ownerChapterIds = BuildOwnerChapterIds(originalChapters);
+
+        if (
+            !ValidateOriginalPartsAgainstIndex(
+                originalChapters,
+                partRelativePaths,
+                library,
+                protectedOriginals,
+                "merge chapter parts"
+            )
+        )
+        {
+            return;
+        }
 
         // Handle merging of upscaled versions if they exist
         UpscaledMergeResult upscaledMergeResult = await HandleUpscaledChapterMergingAsync(
@@ -1862,6 +2901,8 @@ public class ChapterMergeCoordinator(
             library,
             seriesLibraryPath,
             partRelativePaths,
+            pendingUpscaledPartDeletions,
+            protectedOriginals,
             cancellationToken
         );
 
@@ -1872,22 +2913,18 @@ public class ChapterMergeCoordinator(
         // in-flight apply for a part, so it must run before the part files are deleted: a cancelled
         // apply observes its token before swapping its replacement in (see SplitApplicationService),
         // and deleting first would let a still-running apply recreate the file the merge just removed.
-        // Delete in a finally so a failure in the async step still removes the files once the rows are
-        // already dropped, leaving no orphaned part files behind.
-        try
-        {
-            await upscaleTaskManager.HandleUpscaleTaskManagementAsync(
-                originalChapters,
-                mergeInfo,
-                library,
-                upscaledMergeResult,
-                cancellationToken
-            );
-        }
-        finally
-        {
-            DeleteOriginalChapterPartFiles(mergeInfo, partRelativePaths, library);
-        }
+        // The deletes themselves are deferred until the caller's SaveChangesAsync succeeds.
+        await upscaleTaskManager.HandleUpscaleTaskManagementAsync(
+            originalChapters,
+            mergeInfo,
+            library,
+            upscaledMergeResult,
+            cancellationToken
+        );
+
+        pendingOriginalPartDeletions.Add(
+            new PendingOriginalPartDeletion(mergeInfo, partRelativePaths, ownerChapterIds)
+        );
     }
 
     #endregion

@@ -1,10 +1,12 @@
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.MangaManagement;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using NSubstitute;
 
@@ -19,6 +21,7 @@ public class MangaLibraryMoverTests : IAsyncDisposable
     private readonly ITaskQueue _mockTaskQueue;
     private readonly string _tempDir;
     private readonly TestDatabaseHelper.TestDbContext _testDb;
+    private Func<string, string, bool>? _failMove;
 
     public MangaLibraryMoverTests()
     {
@@ -26,10 +29,46 @@ public class MangaLibraryMoverTests : IAsyncDisposable
         _testDb = TestDatabaseHelper.CreateDatabase();
         _dbContext = _testDb.Context;
 
-        // Create mocks
+        // Create mocks. The mover now moves originals through the guarded boundary, which verifies
+        // the target exists and the source is gone afterwards, so let mock calls perform real file
+        // moves while still recording them for the assertions below (and route the boundary's
+        // no-overwrite 3-argument overload through the recorded 2-argument call).
         _mockLogger = Substitute.For<ILogger<MangaLibraryMover>>();
         _mockTaskQueue = Substitute.For<ITaskQueue>();
         _mockFileSystem = Substitute.For<IFileSystem>();
+        var realFileSystem = new GenericFileSystem();
+        _mockFileSystem
+            .When(x => x.CreateDirectory(Arg.Any<string>()))
+            .Do(call => realFileSystem.CreateDirectory(call.ArgAt<string>(0)));
+        _mockFileSystem
+            .When(x => x.Move(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<bool>()))
+            .Do(call =>
+            {
+                if (call.ArgAt<bool>(2))
+                {
+                    throw new InvalidOperationException(
+                        "The guarded boundary must never move with overwrite enabled."
+                    );
+                }
+
+                if (_failMove?.Invoke(call.ArgAt<string>(0), call.ArgAt<string>(1)) == true)
+                {
+                    throw new IOException("File in use");
+                }
+
+                _mockFileSystem.Move(call.ArgAt<string>(0), call.ArgAt<string>(1));
+            });
+        _mockFileSystem
+            .When(x => x.Move(Arg.Any<string>(), Arg.Any<string>()))
+            .Do(call =>
+            {
+                if (_failMove?.Invoke(call.ArgAt<string>(0), call.ArgAt<string>(1)) == true)
+                {
+                    throw new IOException("File in use");
+                }
+
+                realFileSystem.Move(call.ArgAt<string>(0), call.ArgAt<string>(1));
+            });
 
         _tempDir = Path.Combine(Path.GetTempPath(), $"library_mover_test_{Guid.NewGuid()}");
         Directory.CreateDirectory(_tempDir);
@@ -316,7 +355,7 @@ public class MangaLibraryMoverTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Unit")]
-    public async Task MoveMangaAsync_WithFileOperationFailure_ShouldLogErrorAndContinue()
+    public async Task MoveMangaAsync_WithFileOperationFailure_ShouldLogErrorAndPreserveSourceFilesAndRow()
     {
         // Arrange
         var sourceLibrary = CreateTestLibrary("Source Library");
@@ -345,11 +384,11 @@ public class MangaLibraryMoverTests : IAsyncDisposable
             "chapter2 content",
             TestContext.Current.CancellationToken
         );
+        string chapter1Relative = chapter1.RelativePath;
+        string chapter2Relative = chapter2.RelativePath;
 
-        // Mock file system to throw on first move but succeed on second
-        _mockFileSystem
-            .When(x => x.Move(sourcePath1, Arg.Any<string>()))
-            .Do(x => throw new IOException("File in use"));
+        // Fail the first guarded move.
+        _failMove = (source, _) => string.Equals(source, sourcePath1, StringComparison.Ordinal);
 
         // Act
         await _libraryMover.MoveMangaAsync(
@@ -358,15 +397,142 @@ public class MangaLibraryMoverTests : IAsyncDisposable
             TestContext.Current.CancellationToken
         );
 
-        // Assert
-        // Verify error was logged for failed move
+        // Assert: the failed move aborts the whole library change, leaving every source file and
+        // every database row at its source location (no row aimed at a missing target).
         _mockLogger.ReceivedWithAnyArgs().LogError(default(Exception)!, default!);
+        _mockFileSystem.DidNotReceive().Move(sourcePath2, Arg.Any<string>());
+        Assert.Equal(sourceLibrary.Id, manga.LibraryId);
+        Assert.Equal(sourceLibrary, manga.Library);
+        Assert.Equal(chapter1Relative, chapter1.RelativePath);
+        Assert.Equal(chapter2Relative, chapter2.RelativePath);
+        Assert.Equal(
+            "chapter1 content",
+            await File.ReadAllTextAsync(sourcePath1, TestContext.Current.CancellationToken)
+        );
+        Assert.Equal(
+            "chapter2 content",
+            await File.ReadAllTextAsync(sourcePath2, TestContext.Current.CancellationToken)
+        );
+        await _mockTaskQueue
+            .DidNotReceive()
+            .EnqueueAsync(Arg.Any<RenameUpscaledChaptersSeriesTask>());
 
-        // Verify second file was still processed
-        _mockFileSystem.Received(1).Move(sourcePath2, Arg.Any<string>());
+        _dbContext.ChangeTracker.Clear();
+        Manga? reloaded = await _dbContext.MangaSeries.FirstOrDefaultAsync(
+            m => m.Id == manga.Id,
+            TestContext.Current.CancellationToken
+        );
+        Assert.Equal(sourceLibrary.Id, reloaded!.LibraryId);
+    }
 
-        // Verify database was still updated
-        Assert.Equal(targetLibrary.Id, manga.LibraryId);
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task MoveMangaAsync_WhenTargetUpscaledRootIsUnavailable_RefusesWithoutDatabaseOrFileChanges()
+    {
+        var sourceLibrary = CreateTestLibrary("Source Library");
+        var targetLibrary = CreateTestLibrary("Target Library");
+        targetLibrary.UpscaledLibraryPath = Path.Combine(_tempDir, "missing_upscaled_root");
+        var manga = CreateTestManga(sourceLibrary, "Test Manga");
+        var chapter = CreateTestChapter(manga, "chapter1.cbz");
+
+        await _dbContext.Libraries.AddRangeAsync(sourceLibrary, targetLibrary);
+        await _dbContext.MangaSeries.AddAsync(manga, TestContext.Current.CancellationToken);
+        await _dbContext.Chapters.AddAsync(chapter, TestContext.Current.CancellationToken);
+        await _dbContext.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        string sourcePath = Path.Combine(
+            sourceLibrary.NotUpscaledLibraryPath,
+            chapter.RelativePath
+        );
+        Directory.CreateDirectory(Path.GetDirectoryName(sourcePath)!);
+        await File.WriteAllTextAsync(
+            sourcePath,
+            "chapter content",
+            TestContext.Current.CancellationToken
+        );
+        string originalRelative = chapter.RelativePath;
+
+        await _libraryMover.MoveMangaAsync(
+            manga,
+            targetLibrary,
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.Equal(sourceLibrary.Id, manga.LibraryId);
+        Assert.Equal(originalRelative, chapter.RelativePath);
+        Assert.True(File.Exists(sourcePath));
+        _mockFileSystem.DidNotReceive().Move(Arg.Any<string>(), Arg.Any<string>());
+        _mockFileSystem.DidNotReceive().CreateDirectory(Arg.Any<string>());
+        await _mockTaskQueue
+            .DidNotReceive()
+            .EnqueueAsync(Arg.Any<RenameUpscaledChaptersSeriesTask>());
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task MoveMangaAsync_WhenSourcePathIsInternalSymlinkToAnotherChapterOriginal_RefusesAndPreservesOriginal()
+    {
+        Assert.SkipWhen(
+            OperatingSystem.IsWindows(),
+            "Symbolic links require elevated privileges on Windows."
+        );
+
+        var sourceLibrary = CreateTestLibrary("Source Library");
+        var targetLibrary = CreateTestLibrary("Target Library");
+        var manga = CreateTestManga(sourceLibrary, "Test Manga");
+        var chapter = CreateTestChapter(manga, "chapter1.cbz");
+        var otherChapter = CreateTestChapter(manga, "other.cbz");
+
+        await _dbContext.Libraries.AddRangeAsync(sourceLibrary, targetLibrary);
+        await _dbContext.MangaSeries.AddAsync(manga, TestContext.Current.CancellationToken);
+        await _dbContext.Chapters.AddRangeAsync(chapter, otherChapter);
+        await _dbContext.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        string otherOriginalPath = Path.Combine(
+            sourceLibrary.NotUpscaledLibraryPath,
+            otherChapter.RelativePath
+        );
+        Directory.CreateDirectory(Path.GetDirectoryName(otherOriginalPath)!);
+        await File.WriteAllTextAsync(
+            otherOriginalPath,
+            "other-chapter-original",
+            TestContext.Current.CancellationToken
+        );
+
+        string sourcePath = Path.Combine(
+            sourceLibrary.NotUpscaledLibraryPath,
+            chapter.RelativePath
+        );
+        Directory.CreateDirectory(Path.GetDirectoryName(sourcePath)!);
+        try
+        {
+            File.CreateSymbolicLink(sourcePath, otherOriginalPath);
+        }
+        catch (Exception ex)
+            when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            Assert.Skip("Symbolic links are not supported in this environment.");
+        }
+
+        string originalRelative = chapter.RelativePath;
+
+        await _libraryMover.MoveMangaAsync(
+            manga,
+            targetLibrary,
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.Equal(sourceLibrary.Id, manga.LibraryId);
+        Assert.Equal(originalRelative, chapter.RelativePath);
+        Assert.Equal(
+            "other-chapter-original",
+            await File.ReadAllTextAsync(otherOriginalPath, TestContext.Current.CancellationToken)
+        );
+        _mockFileSystem.DidNotReceive().Move(Arg.Any<string>(), Arg.Any<string>());
+        _mockFileSystem.DidNotReceive().CreateDirectory(Arg.Any<string>());
+        await _mockTaskQueue
+            .DidNotReceive()
+            .EnqueueAsync(Arg.Any<RenameUpscaledChaptersSeriesTask>());
     }
 
     [Fact]
@@ -456,6 +622,176 @@ public class MangaLibraryMoverTests : IAsyncDisposable
         _mockFileSystem.Received(1).Move(Arg.Any<string>(), Arg.Any<string>());
     }
 
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task MoveMangaAsync_WhenTargetPathIsInternalSymlinkToAnotherChapterOriginal_RefusesAndPreservesFiles()
+    {
+        Assert.SkipWhen(
+            OperatingSystem.IsWindows(),
+            "Symbolic links require elevated privileges on Windows."
+        );
+
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var sourceLibrary = CreateTestLibrary("Source Library");
+        var targetLibrary = CreateTestLibrary("Target Library");
+        var manga = CreateTestManga(sourceLibrary, "Test Manga");
+        var chapter = CreateTestChapter(manga, "chapter1.cbz");
+        var targetManga = CreateTestManga(targetLibrary, "Other Manga");
+        var otherChapter = CreateTestChapter(targetManga, "other.cbz");
+        manga.Chapters.Add(chapter);
+        targetManga.Chapters.Add(otherChapter);
+
+        await _dbContext.Libraries.AddRangeAsync([sourceLibrary, targetLibrary], ct);
+        await _dbContext.MangaSeries.AddRangeAsync([manga, targetManga], ct);
+        await _dbContext.SaveChangesAsync(ct);
+
+        string sourcePath = Path.Combine(
+            sourceLibrary.NotUpscaledLibraryPath,
+            chapter.RelativePath
+        );
+        Directory.CreateDirectory(Path.GetDirectoryName(sourcePath)!);
+        await File.WriteAllTextAsync(sourcePath, "chapter-content", ct);
+        string otherOriginalPath = Path.Combine(
+            targetLibrary.NotUpscaledLibraryPath,
+            otherChapter.RelativePath
+        );
+        Directory.CreateDirectory(Path.GetDirectoryName(otherOriginalPath)!);
+        await File.WriteAllTextAsync(otherOriginalPath, "other-original", ct);
+
+        string targetPath = Path.Combine(
+            targetLibrary.NotUpscaledLibraryPath,
+            ChapterArchivePath.Relative("Test Manga", chapter.FileName)
+        );
+        Directory.CreateDirectory(Path.GetDirectoryName(targetPath)!);
+        try
+        {
+            File.CreateSymbolicLink(targetPath, otherOriginalPath);
+        }
+        catch (Exception ex)
+            when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            Assert.Skip("Symbolic links are not supported in this environment.");
+        }
+
+        string originalRelative = chapter.RelativePath;
+        await _libraryMover.MoveMangaAsync(manga, targetLibrary, ct);
+
+        Assert.Equal(sourceLibrary.Id, manga.LibraryId);
+        Assert.Equal(originalRelative, chapter.RelativePath);
+        Assert.Equal("chapter-content", await File.ReadAllTextAsync(sourcePath, ct));
+        Assert.Equal("other-original", await File.ReadAllTextAsync(otherOriginalPath, ct));
+        Assert.NotNull(new FileInfo(targetPath).LinkTarget);
+        _mockFileSystem.DidNotReceive().Move(Arg.Any<string>(), Arg.Any<string>());
+        await _mockTaskQueue
+            .DidNotReceive()
+            .EnqueueAsync(Arg.Any<RenameUpscaledChaptersSeriesTask>());
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task MoveMangaAsync_WhenTargetFileAlreadyExists_RefusesAndPreservesBothFiles()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var sourceLibrary = CreateTestLibrary("Source Library");
+        var targetLibrary = CreateTestLibrary("Target Library");
+        var manga = CreateTestManga(sourceLibrary, "Test Manga");
+        var chapter = CreateTestChapter(manga, "chapter1.cbz");
+        manga.Chapters.Add(chapter);
+
+        await _dbContext.Libraries.AddRangeAsync([sourceLibrary, targetLibrary], ct);
+        await _dbContext.MangaSeries.AddAsync(manga, ct);
+        await _dbContext.SaveChangesAsync(ct);
+
+        string sourcePath = Path.Combine(
+            sourceLibrary.NotUpscaledLibraryPath,
+            chapter.RelativePath
+        );
+        Directory.CreateDirectory(Path.GetDirectoryName(sourcePath)!);
+        await File.WriteAllTextAsync(sourcePath, "source-content", ct);
+        string targetPath = Path.Combine(
+            targetLibrary.NotUpscaledLibraryPath,
+            ChapterArchivePath.Relative("Test Manga", chapter.FileName)
+        );
+        Directory.CreateDirectory(Path.GetDirectoryName(targetPath)!);
+        await File.WriteAllTextAsync(targetPath, "existing-target-content", ct);
+
+        string originalRelative = chapter.RelativePath;
+        await _libraryMover.MoveMangaAsync(manga, targetLibrary, ct);
+
+        Assert.Equal(sourceLibrary.Id, manga.LibraryId);
+        Assert.Equal(originalRelative, chapter.RelativePath);
+        Assert.Equal("source-content", await File.ReadAllTextAsync(sourcePath, ct));
+        Assert.Equal("existing-target-content", await File.ReadAllTextAsync(targetPath, ct));
+        _mockFileSystem.DidNotReceive().Move(Arg.Any<string>(), Arg.Any<string>());
+        _mockFileSystem.DidNotReceive().Move(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<bool>());
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task MoveMangaAsync_WhenSecondMoveFails_RestoresFirstMovedFileAndLeavesDatabaseUnchanged()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var sourceLibrary = CreateTestLibrary("Source Library");
+        var targetLibrary = CreateTestLibrary("Target Library");
+        var manga = CreateTestManga(sourceLibrary, "Test Manga");
+        var chapter1 = CreateTestChapter(manga, "chapter1.cbz");
+        var chapter2 = CreateTestChapter(manga, "chapter2.cbz");
+        manga.Chapters.Add(chapter1);
+        manga.Chapters.Add(chapter2);
+
+        await _dbContext.Libraries.AddRangeAsync([sourceLibrary, targetLibrary], ct);
+        await _dbContext.MangaSeries.AddAsync(manga, ct);
+        await _dbContext.SaveChangesAsync(ct);
+
+        string sourcePath1 = Path.Combine(
+            sourceLibrary.NotUpscaledLibraryPath,
+            chapter1.RelativePath
+        );
+        string sourcePath2 = Path.Combine(
+            sourceLibrary.NotUpscaledLibraryPath,
+            chapter2.RelativePath
+        );
+        Directory.CreateDirectory(Path.GetDirectoryName(sourcePath1)!);
+        Directory.CreateDirectory(Path.GetDirectoryName(sourcePath2)!);
+        await File.WriteAllTextAsync(sourcePath1, "chapter1-content", ct);
+        await File.WriteAllTextAsync(sourcePath2, "chapter2-content", ct);
+        string targetPath1 = Path.Combine(
+            targetLibrary.NotUpscaledLibraryPath,
+            ChapterArchivePath.Relative("Test Manga", chapter1.FileName)
+        );
+        string targetPath2 = Path.Combine(
+            targetLibrary.NotUpscaledLibraryPath,
+            ChapterArchivePath.Relative("Test Manga", chapter2.FileName)
+        );
+
+        var failingFileSystem = new FailingMoveFileSystem(new GenericFileSystem(), sourcePath2);
+        var mover = new MangaLibraryMover(
+            Substitute.For<ILogger<MangaLibraryMover>>(),
+            _dbContext,
+            Substitute.For<ITaskQueue>(),
+            failingFileSystem
+        );
+
+        await mover.MoveMangaAsync(manga, targetLibrary, ct);
+
+        Assert.Equal(sourceLibrary.Id, manga.LibraryId);
+        Assert.Equal(Path.Combine("Test Manga", "chapter1.cbz"), chapter1.RelativePath);
+        Assert.Equal(Path.Combine("Test Manga", "chapter2.cbz"), chapter2.RelativePath);
+        Assert.True(File.Exists(sourcePath1));
+        Assert.Equal("chapter1-content", await File.ReadAllTextAsync(sourcePath1, ct));
+        Assert.False(File.Exists(targetPath1));
+        Assert.True(File.Exists(sourcePath2));
+        Assert.Equal("chapter2-content", await File.ReadAllTextAsync(sourcePath2, ct));
+        Assert.False(File.Exists(targetPath2));
+        _dbContext.ChangeTracker.Clear();
+        Manga? reloaded = await _dbContext
+            .MangaSeries.Include(m => m.Chapters)
+            .FirstOrDefaultAsync(m => m.Id == manga.Id, ct);
+        Assert.NotNull(reloaded);
+        Assert.Equal(sourceLibrary.Id, reloaded!.LibraryId);
+        Assert.All(reloaded.Chapters, c => Assert.StartsWith("Test Manga", c.RelativePath));
+    }
+
     private Library CreateTestLibrary(string name, bool hasUpscaledPath = true)
     {
         var notUpscaledPath = Path.Combine(_tempDir, $"{name}_not_upscaled");
@@ -500,5 +836,35 @@ public class MangaLibraryMoverTests : IAsyncDisposable
             MangaId = manga.Id,
             IsUpscaled = isUpscaled,
         };
+    }
+
+    private sealed class FailingMoveFileSystem(IFileSystem inner, string failingSourcePath)
+        : IFileSystem
+    {
+        public void Move(string sourceFileName, string destFileName)
+        {
+            if (string.Equals(sourceFileName, failingSourcePath, StringComparison.Ordinal))
+            {
+                throw new IOException("injected move failure");
+            }
+
+            inner.Move(sourceFileName, destFileName);
+        }
+
+        public void Move(string sourceFileName, string destFileName, bool overwrite)
+        {
+            if (string.Equals(sourceFileName, failingSourcePath, StringComparison.Ordinal))
+            {
+                throw new IOException("injected move failure");
+            }
+
+            inner.Move(sourceFileName, destFileName, overwrite);
+        }
+
+        public void CreateDirectory(string path) => inner.CreateDirectory(path);
+
+        public void ApplyPermissions(string path) => inner.ApplyPermissions(path);
+
+        public bool FileExists(string path) => inner.FileExists(path);
     }
 }

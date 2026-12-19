@@ -1,4 +1,5 @@
 using System.Net;
+using MangaIngestWithUpscaling.Services.ChapterMerging;
 using MangaIngestWithUpscaling.Shared.Services.QuietHours;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.DependencyInjection;
@@ -72,6 +73,34 @@ public class SqliteApplicationStartupTests
             // No QuietHours section in the test environment, so the feature is off and nothing pauses.
             Assert.False(gate.Current.IsQuiet);
             Assert.Same(TimeProvider.System, factory.Services.GetRequiredService<TimeProvider>());
+        }
+        finally
+        {
+            RestoreEnvironment(previous);
+            DeleteDataDirectory(dataDirectory);
+        }
+    }
+
+    [Fact]
+    public async Task Application_ResolvesChapterPartMergerThroughBothInterfaces_AsSameScopedInstance()
+    {
+        string dataDirectory = CreateDataDirectory();
+        Dictionary<string, string?> previous = CaptureEnvironment();
+
+        try
+        {
+            ConfigureSqliteEnvironment(dataDirectory);
+
+            await using var factory = new WebApplicationFactory<Program>();
+            using HttpClient client = factory.CreateClient();
+            using IServiceScope scope = factory.Services.CreateScope();
+
+            var concrete = scope.ServiceProvider.GetRequiredService<IChapterPartMergerGuarded>();
+            var plain = scope.ServiceProvider.GetRequiredService<IChapterPartMerger>();
+
+            Assert.IsType<ChapterPartMerger>(plain);
+            Assert.Same(concrete, plain);
+            Assert.IsAssignableFrom<IChapterPartMergerGuarded>(plain);
         }
         finally
         {

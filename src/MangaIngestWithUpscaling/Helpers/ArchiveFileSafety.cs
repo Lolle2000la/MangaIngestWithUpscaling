@@ -1,4 +1,3 @@
-using System.Security;
 using System.Text;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using Microsoft.Extensions.Logging;
@@ -6,15 +5,42 @@ using Microsoft.Extensions.Logging;
 namespace MangaIngestWithUpscaling.Helpers;
 
 /// <summary>
-/// Three-state result of comparing two paths conservatively. Only <see cref="Different"/> proves
-/// that two paths cannot refer to the same file/directory; callers that delete or overwrite must
-/// treat <see cref="Same"/> and <see cref="Unknown"/> as unsafe.
+/// Four-state result of comparing two directory-entry paths. Only <see cref="Different" /> proves
+/// that two paths cannot refer to the same directory entry; callers that delete or overwrite must
+/// treat <see cref="Same" />, <see cref="PossibleAlias" /> and <see cref="Unknown" /> as unsafe.
+/// <see cref="Same" /> and <see cref="Different" /> classify directory entries, not inode identity:
+/// hardlinks are not detected, and two hardlinked names are reported as <see cref="Different" />.
+/// Metadata and archive writes must therefore use temp+rename replacement (never in-place writes),
+/// so rewriting the entry one name points at cannot mutate a hardlinked original's other name.
 /// </summary>
 public enum PathIdentity
 {
-    Same,
+    /// <summary>
+    /// The two paths are proven to name distinct directory entries (including two existing
+    /// case-variant entries in one directory). Hardlinks are not detected.
+    /// </summary>
     Different,
+
+    /// <summary>
+    /// Accessible evidence suggests the paths could name the same entry (for example a case-only
+    /// difference whose spelling cannot be disambiguated), but it cannot be proven either way. Only
+    /// used to refuse destructive operations (fail closed).
+    /// </summary>
+    PossibleAlias,
+
+    /// <summary>
+    /// Identity could not be inspected: null/whitespace/invalid path, broken or looping symlink,
+    /// inaccessible component, enumeration/stat failure, or inconsistent observation.
+    /// </summary>
     Unknown,
+
+    /// <summary>
+    /// The paths are proven to name the same logical directory entry: exact normalized full-path
+    /// <see cref="StringComparison.Ordinal" /> equality, symlink-resolved physical path equality, or
+    /// a case-variant paths that provably land on the same existing entry through directory lookup.
+    /// Hardlinks are not detected.
+    /// </summary>
+    Same,
 }
 
 /// <summary>
@@ -36,6 +62,12 @@ public enum ArchiveMutationDecision
 
     /// <summary>The operation is refused because a policy guard failed (for example aliased roots).</summary>
     Refuse,
+
+    /// <summary>
+    /// A configured root directory is missing or cannot be inspected/enumerated, so the safety
+    /// policy could not be evaluated. Callers must never treat this as permission to mutate.
+    /// </summary>
+    Unavailable,
 }
 
 /// <summary>
@@ -46,24 +78,19 @@ public readonly record struct ArchiveDecision(ArchiveMutationDecision Action, st
 
 /// <summary>
 /// Conservative path and byte-identity safety checks shared by rename, integrity recovery and
-/// upscale reconciliation. Every helper refuses to treat two paths as distinct files when they may
-/// be the same physical file through a symlinked directory or file, and no deletion decision is
-/// made on unverifiable bytes.
+/// upscale reconciliation. Path normalisation and symlink resolution are delegated to
+/// <see cref="PhysicalPathResolver" />; every helper refuses to treat two paths as distinct entries
+/// when they may be the same physical file through a symlinked directory or file, and no deletion
+/// decision is made on unverifiable bytes.
 /// </summary>
 public static class ArchiveFileSafety
 {
-    private const string RootAliasProbePrefix =
-        $"{TempSiblingPath.SafetyTempPrefix}root-alias-probe-";
-    private const string RootAliasProbeSuffix = ".tmp";
-    private const int MaxLinkResolutionSteps = 64;
-
     /// <summary>
-    /// Lexical-only path comparison: normalizes both paths to full paths (trimming trailing
-    /// directory separators) and compares case-insensitively on every OS so an uncertain pair is
-    /// never treated as distinct. Symlinks are not resolved; use <see cref="PathsEqual"/> for the
-    /// conservative resolved comparison. Never throws.
+    /// Exact normalized full-path comparison: normalizes both paths to full paths (trimming trailing
+    /// directory separators) and compares them with <see cref="StringComparison.Ordinal" />. Null
+    /// both returns true, one null or an invalid path returns false. Never throws.
     /// </summary>
-    public static bool PathsAreLexicallyEqual(string? left, string? right)
+    public static bool PathsAreExactlyEqual(string? left, string? right)
     {
         if (left is null || right is null)
         {
@@ -73,18 +100,14 @@ public static class ArchiveFileSafety
         try
         {
             if (
-                !TryNormalizeFullPath(left, out string normalizedLeft)
-                || !TryNormalizeFullPath(right, out string normalizedRight)
+                !PhysicalPathResolver.TryNormalizeFullPath(left, out string normalizedLeft)
+                || !PhysicalPathResolver.TryNormalizeFullPath(right, out string normalizedRight)
             )
             {
                 return false;
             }
 
-            return string.Equals(
-                normalizedLeft,
-                normalizedRight,
-                StringComparison.OrdinalIgnoreCase
-            );
+            return string.Equals(normalizedLeft, normalizedRight, StringComparison.Ordinal);
         }
         catch
         {
@@ -93,10 +116,26 @@ public static class ArchiveFileSafety
     }
 
     /// <summary>
-    /// Conservative path comparison: normalizes both paths and resolves symlinks in every existing
-    /// path component, then compares case-insensitively on every OS (so a false positive preserves
-    /// files rather than risking a deletion). Never throws; invalid paths compare false.
+    /// Legacy name retained for callers: lexical path equality is now exact
+    /// <see cref="StringComparison.Ordinal" /> equality after normalization (see
+    /// <see cref="PathsAreExactlyEqual" />). A case-only difference is not lexical equality; use
+    /// <see cref="ClassifyPathIdentity" /> or <see cref="PathsEqual" /> when alias awareness is
+    /// required.
     /// </summary>
+    public static bool PathsAreLexicallyEqual(string? left, string? right) =>
+        PathsAreExactlyEqual(left, right);
+
+    /// <summary>
+    /// Legacy, ambiguous path comparison: returns true when the paths could name the same directory
+    /// entry (<see cref="PathIdentity.Same" /> or <see cref="PathIdentity.PossibleAlias" />). Null
+    /// both returns true; one null or an invalid path returns false. Never throws.
+    /// </summary>
+    /// <remarks>
+    /// Do not use this for adoption or expected-path checks that must require a proven match, nor
+    /// for destructive checks that must require proven distinctness: use
+    /// <see cref="IsProvenSameEntry" /> or <see cref="PathsAreExactlyEqual" /> for the former and
+    /// <see cref="IsDefinitelyDistinctEntry" /> for the latter.
+    /// </remarks>
     public static bool PathsEqual(string? left, string? right)
     {
         if (left is null || right is null)
@@ -104,48 +143,44 @@ public static class ArchiveFileSafety
             return left is null && right is null;
         }
 
-        if (PathsAreLexicallyEqual(left, right))
-        {
-            return true;
-        }
-
-        try
-        {
-            if (
-                !TryResolvePhysicalPath(left, out string resolvedLeft)
-                || !TryResolvePhysicalPath(right, out string resolvedRight)
-            )
-            {
-                return false;
-            }
-
-            if (
-                !TryNormalizeFullPath(resolvedLeft, out string normalizedLeft)
-                || !TryNormalizeFullPath(resolvedRight, out string normalizedRight)
-            )
-            {
-                return false;
-            }
-
-            return string.Equals(
-                normalizedLeft,
-                normalizedRight,
-                StringComparison.OrdinalIgnoreCase
-            );
-        }
-        catch
+        if (
+            !PhysicalPathResolver.TryNormalizeFullPath(left, out _)
+            || !PhysicalPathResolver.TryNormalizeFullPath(right, out _)
+        )
         {
             return false;
         }
+
+        PathIdentity identity = ClassifyPathIdentity(left, right);
+        return identity is PathIdentity.Same or PathIdentity.PossibleAlias;
     }
 
     /// <summary>
-    /// Classifies two paths as <see cref="PathIdentity.Same"/> when their conservative normalized
-    /// and link-resolved paths are equal, <see cref="PathIdentity.Different"/> only when both paths
-    /// resolve successfully and are conservatively unequal, and <see cref="PathIdentity.Unknown"/>
-    /// for null/empty/invalid paths or any resolution failure (broken symlink, loop, inaccessible
-    /// component). Never throws.
+    /// Classifies two paths as the same directory entry (<see cref="PathIdentity.Same" />),
+    /// possibly the same entry (<see cref="PathIdentity.PossibleAlias" />), proven distinct
+    /// (<see cref="PathIdentity.Different" />), or unverifiable (<see cref="PathIdentity.Unknown" />).
+    /// Never throws.
     /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The comparison is deliberately conservative for case-only differences. Exact normalized
+    /// equality and symlink-resolved equality prove <see cref="PathIdentity.Same" />. Paths that
+    /// differ beyond case after resolution are <see cref="PathIdentity.Different" />. For a
+    /// case-only difference, the parent directory of the first differing component is enumerated
+    /// with exact ordinal names: two exact entries prove <see cref="PathIdentity.Different" />;
+    /// neither exact entry yields <see cref="PathIdentity.PossibleAlias" /> when the parent is
+    /// accessible; one exact entry is never turned into <see cref="PathIdentity.Different" /> —
+    /// it only converges to <see cref="PathIdentity.Same" /> when both spellings resolve to the
+    /// same existing entry and every later component also converges, otherwise it remains
+    /// <see cref="PathIdentity.PossibleAlias" />. Enumeration/inspection failures are
+    /// <see cref="PathIdentity.Unknown" />.
+    /// </para>
+    /// <para>
+    /// Same and Different classify directory entries, not inode identity: hardlinks are not
+    /// detected. Writers must replace archives via temp+rename so a hardlinked original's other
+    /// name is not mutated in place.
+    /// </para>
+    /// </remarks>
     public static PathIdentity ClassifyPathIdentity(string? left, string? right)
     {
         if (string.IsNullOrWhiteSpace(left) || string.IsNullOrWhiteSpace(right))
@@ -155,7 +190,15 @@ public static class ArchiveFileSafety
 
         try
         {
-            if (PathsAreLexicallyEqual(left, right))
+            if (
+                !PhysicalPathResolver.TryNormalizeFullPath(left, out string normalizedLeft)
+                || !PhysicalPathResolver.TryNormalizeFullPath(right, out string normalizedRight)
+            )
+            {
+                return PathIdentity.Unknown;
+            }
+
+            if (string.Equals(normalizedLeft, normalizedRight, StringComparison.Ordinal))
             {
                 return PathIdentity.Same;
             }
@@ -168,21 +211,17 @@ public static class ArchiveFileSafety
                 return PathIdentity.Unknown;
             }
 
-            if (
-                !TryNormalizeFullPath(resolvedLeft, out string normalizedLeft)
-                || !TryNormalizeFullPath(resolvedRight, out string normalizedRight)
-            )
+            if (string.Equals(resolvedLeft, resolvedRight, StringComparison.Ordinal))
             {
-                return PathIdentity.Unknown;
+                return PathIdentity.Same;
             }
 
-            return string.Equals(
-                normalizedLeft,
-                normalizedRight,
-                StringComparison.OrdinalIgnoreCase
-            )
-                ? PathIdentity.Same
-                : PathIdentity.Different;
+            if (!string.Equals(resolvedLeft, resolvedRight, StringComparison.OrdinalIgnoreCase))
+            {
+                return PathIdentity.Different;
+            }
+
+            return ClassifyCaseOnlyDifference(resolvedLeft, resolvedRight);
         }
         catch
         {
@@ -190,14 +229,28 @@ public static class ArchiveFileSafety
         }
     }
 
+    /// <summary>True only when both paths are proven to name the same directory entry.</summary>
+    public static bool IsProvenSameEntry(string? left, string? right) =>
+        ClassifyPathIdentity(left, right) == PathIdentity.Same;
+
     /// <summary>
-    /// Returns true only when both paths resolve successfully and are conservatively proven to be
-    /// different physical entries. This is the affirmative form of
-    /// <see cref="ClassifyPathIdentity"/> for callers that need "definitely distinct" rather than
-    /// "possibly the same".
+    /// Fail-closed "may be the same" check: true unless the paths are proven distinct directory
+    /// entries. Null, invalid and unverifiable paths report true so callers never act destructively
+    /// on an unverified identity.
+    /// </summary>
+    public static bool MayReferToSamePath(string? left, string? right) =>
+        ClassifyPathIdentity(left, right) != PathIdentity.Different;
+
+    /// <summary>True only when both paths are proven to name distinct directory entries.</summary>
+    public static bool IsDefinitelyDistinctEntry(string? left, string? right) =>
+        ClassifyPathIdentity(left, right) == PathIdentity.Different;
+
+    /// <summary>
+    /// Affirmative form of <see cref="ClassifyPathIdentity" /> for callers that need "definitely
+    /// distinct" rather than "possibly the same". Hardlinks are not detected.
     /// </summary>
     public static bool IsDefinitelyDistinctPhysicalFile(string? left, string? right) =>
-        ClassifyPathIdentity(left, right) == PathIdentity.Different;
+        IsDefinitelyDistinctEntry(left, right);
 
     /// <summary>
     /// Compares two files byte-for-byte using streaming reads. Any missing file or read error is
@@ -247,121 +300,74 @@ public static class ArchiveFileSafety
     }
 
     /// <summary>
-    /// Resolves symlinks in any component of <paramref name="path"/> (including symlinked parent
-    /// directories and a symlink as the final file/directory) to a physical path. When the path or
-    /// part of it cannot be resolved, the lexically normalised full path is returned instead; this
-    /// helper never throws.
+    /// Resolves symlinks in any component of <paramref name="path" /> to a physical path. Delegates
+    /// to <see cref="PhysicalPathResolver.ResolvePhysicalPath" />, which falls back to the
+    /// lexically normalised full path when resolution fails and never throws.
     /// </summary>
-    public static string ResolvePhysicalPath(string path)
-    {
-        if (string.IsNullOrWhiteSpace(path))
-        {
-            return path;
-        }
-
-        string fallback;
-        try
-        {
-            fallback = TryNormalizeFullPath(path, out string normalized) ? normalized : path;
-        }
-        catch
-        {
-            return path;
-        }
-
-        try
-        {
-            return TryResolvePhysicalPath(path, out string resolved)
-                ? TrimPath(resolved)
-                : fallback;
-        }
-        catch
-        {
-            return fallback;
-        }
-    }
+    public static string ResolvePhysicalPath(string path) =>
+        PhysicalPathResolver.ResolvePhysicalPath(path);
 
     /// <summary>
-    /// Attempts to resolve symlinks in every existing component of <paramref name="path"/> to a
-    /// normalized physical path. Returns false when the path is empty/invalid, a component cannot
-    /// be inspected, or a symlink is broken or loops. Never throws.
+    /// Attempts to resolve symlinks in every existing component of <paramref name="path" /> to a
+    /// normalized physical path. Delegates to
+    /// <see cref="PhysicalPathResolver.TryResolvePhysicalPath" />.
     /// </summary>
-    public static bool TryResolvePhysicalPath(string? path, out string resolved)
-    {
-        resolved = string.Empty;
-        if (string.IsNullOrWhiteSpace(path))
-        {
-            return false;
-        }
-
-        try
-        {
-            if (!TryNormalizeFullPath(path, out string current))
-            {
-                return false;
-            }
-
-            var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            for (int step = 0; step < MaxLinkResolutionSteps; step++)
-            {
-                if (!visited.Add(current))
-                {
-                    // A symlink chain revisited the same path: a loop cannot be resolved safely.
-                    return false;
-                }
-
-                if (!TryResolveFirstLink(current, out string next, out bool foundLink))
-                {
-                    return false;
-                }
-
-                if (!foundLink)
-                {
-                    resolved = TrimPath(current);
-                    return true;
-                }
-
-                if (!TryNormalizeFullPath(next, out string normalizedNext))
-                {
-                    return false;
-                }
-
-                current = normalizedNext;
-            }
-
-            return false;
-        }
-        catch
-        {
-            resolved = string.Empty;
-            return false;
-        }
-    }
+    public static bool TryResolvePhysicalPath(string? path, out string resolved) =>
+        PhysicalPathResolver.TryResolvePhysicalPath(path, out resolved);
 
     /// <summary>
-    /// Returns true when both paths are lexically equal or resolve to the same physical path
-    /// through symlinked directories or files. Fails closed: <see cref="PathIdentity.Same"/> and
-    /// <see cref="PathIdentity.Unknown"/> both report true so deletion/overwrite callers never act
-    /// on an unverifiable identity. Never throws.
+    /// True when <paramref name="path" /> is the same as, or lies under,
+    /// <paramref name="directory" /> after resolving symlinks on both. Refuses (returns false) when
+    /// either path cannot be resolved. Comparison uses a separator boundary and is ordinal on
+    /// Unix-like platforms.
     /// </summary>
-    public static bool AreSamePhysicalFile(string? left, string? right) =>
-        ClassifyPathIdentity(left, right) != PathIdentity.Different;
+    public static bool IsSameOrUnderDirectory(string path, string directory) =>
+        IsUnderDirectoryCore(path, directory, allowEqual: true);
 
     /// <summary>
-    /// Deletes <paramref name="sourcePath"/> only when its physical identity is proven distinct
-    /// from <paramref name="preservedTargetPath"/>, both files exist, and the bytes are identical.
-    /// The source is first moved to a fresh unique temporary name in the same directory without
-    /// overwriting; the preserved target is then re-verified against that temporary copy before
-    /// the temporary entry is deleted. If the target disappeared/changed after the move the source
-    /// is restored when possible, otherwise the temporary copy is left in place and logged.
+    /// True when <paramref name="path" /> lies strictly under <paramref name="root" /> after
+    /// resolving symlinks on both (not equal to the root). Refuses (returns false) when either path
+    /// cannot be resolved.
+    /// </summary>
+    public static bool IsStrictlyUnderDirectory(string path, string root) =>
+        IsUnderDirectoryCore(path, root, allowEqual: false);
+
+    /// <summary>
+    /// Deletes <paramref name="sourcePath" /> only when its directory-entry identity is proven
+    /// distinct from <paramref name="preservedTargetPath" />, both files exist, and the bytes are
+    /// identical. The source is first moved to a fresh unique temporary name in the same directory
+    /// without overwriting; the preserved target is then re-verified against that temporary copy
+    /// before the temporary entry is deleted. If the target disappeared/changed after the move the
+    /// source is restored when possible, otherwise the temporary copy is left in place and logged.
     /// Any refusal or IO error preserves the bytes and returns false.
     /// </summary>
+    /// <remarks>
+    /// The operation runs inside the alias-aware chapter write gate for the source and target, so a
+    /// concurrent writer cannot move the target between classification, byte comparison and delete.
+    /// Refuses (<see cref="PathIdentity.Same" />, <see cref="PathIdentity.PossibleAlias" /> or
+    /// <see cref="PathIdentity.Unknown" />) without mutating either entry.
+    /// </remarks>
     public static bool TryDeleteDuplicateFile(
         string sourcePath,
         string preservedTargetPath,
         ILogger logger
-    ) =>
-        TryDeleteDuplicateFile(
+    )
+    {
+        if (!CanAcquireGateFor(sourcePath, preservedTargetPath))
+        {
+            return TryDeleteDuplicateFileCore(
+                sourcePath,
+                preservedTargetPath,
+                logger,
+                File.Move,
+                File.Delete,
+                File.Exists,
+                FilesAreByteIdentical
+            );
+        }
+
+        using IDisposable gate = ChapterArchiveWriteGate.Acquire([sourcePath, preservedTargetPath]);
+        return TryDeleteDuplicateFileCore(
             sourcePath,
             preservedTargetPath,
             logger,
@@ -370,8 +376,49 @@ public static class ArchiveFileSafety
             File.Exists,
             FilesAreByteIdentical
         );
+    }
 
     internal static bool TryDeleteDuplicateFile(
+        string sourcePath,
+        string preservedTargetPath,
+        ILogger logger,
+        Action<string, string, bool> moveFile,
+        Action<string> deleteFile,
+        Func<string, bool> fileExists,
+        Func<string, string, bool> filesAreByteIdentical
+    )
+    {
+        if (!CanAcquireGateFor(sourcePath, preservedTargetPath))
+        {
+            return TryDeleteDuplicateFileCore(
+                sourcePath,
+                preservedTargetPath,
+                logger,
+                moveFile,
+                deleteFile,
+                fileExists,
+                filesAreByteIdentical
+            );
+        }
+
+        using IDisposable gate = ChapterArchiveWriteGate.Acquire([sourcePath, preservedTargetPath]);
+        return TryDeleteDuplicateFileCore(
+            sourcePath,
+            preservedTargetPath,
+            logger,
+            moveFile,
+            deleteFile,
+            fileExists,
+            filesAreByteIdentical
+        );
+    }
+
+    /// <summary>
+    /// Protocol core for <see cref="TryDeleteDuplicateFile(string, string, ILogger)" />; the caller
+    /// must already hold the chapter write gate for both paths (or a covering
+    /// <see cref="ArchiveMutationPermit" />).
+    /// </summary>
+    internal static bool TryDeleteDuplicateFileCore(
         string sourcePath,
         string preservedTargetPath,
         ILogger logger,
@@ -402,6 +449,14 @@ public static class ArchiveFileSafety
                 {
                     logger.LogWarning(
                         "Refusing to delete source {SourcePath} because it is the same path as the preserved target {TargetPath} or resolves to the same physical file (for example through a symlinked directory or file alias). Preserving both paths.",
+                        sourcePath,
+                        preservedTargetPath
+                    );
+                }
+                else if (identity == PathIdentity.PossibleAlias)
+                {
+                    logger.LogWarning(
+                        "Refusing to delete source {SourcePath} because it could not be proven distinct from the preserved target {TargetPath} (possible alias through a case-only path difference). Preserving both paths.",
                         sourcePath,
                         preservedTargetPath
                     );
@@ -461,7 +516,7 @@ public static class ArchiveFileSafety
 
             string candidateTempPath = Path.Combine(
                 sourceDirectory,
-                $"{TempSiblingPath.SafetyTempPrefix}delete-{Guid.NewGuid():N}.tmp"
+                $"{TempSiblingPath.DeleteQuarantinePrefix}{Guid.NewGuid():N}.tmp"
             );
             moveFile(sourcePath, candidateTempPath, false);
             tempPath = candidateTempPath;
@@ -548,18 +603,18 @@ public static class ArchiveFileSafety
     }
 
     /// <summary>
-    /// Central policy check for destructive/output operations that write into a library's
-    /// upscaled root: decides whether the not-upscaled and upscaled roots are distinct enough to
-    /// proceed. Returns <see cref="ArchiveMutationDecision.Refuse" /> when either root is not
-    /// configured, the roots are equal, resolve through symlinks to the same location or the same
-    /// physical file, their identity cannot be verified, or a bind-mount probe fails (fail closed).
-    /// When both directories exist, a unique hidden marker is created in
-    /// <paramref name="notUpscaledRoot"/> and checked for visibility in
-    /// <paramref name="upscaledRoot"/>; the marker uses the reserved
-    /// <see cref="TempSiblingPath.SafetyTempPrefix" /> and ends in <c>.tmp</c> so recognition and
-    /// the stale-temp sweep ignore it, and it is removed from both roots in a finally block.
+    /// Non-mutating policy check used by scans: decides whether a library's not-upscaled and
+    /// upscaled roots are configured, both present and enumerable, and proven to be distinct
+    /// directory roots. Never creates, modifies or deletes any file (no bind-mount probe marker).
     /// </summary>
-    public static async Task<ArchiveDecision> EvaluateLibraryRootAliasesAsync(
+    /// <remarks>
+    /// Blank roots return <see cref="ArchiveMutationDecision.Refuse" />; an invalid or unverifiable
+    /// path identity returns <see cref="ArchiveMutationDecision.Refuse" />; a missing or unreadable
+    /// root returns <see cref="ArchiveMutationDecision.Unavailable" />; only a proven
+    /// <see cref="PathIdentity.Different" /> pair with both roots readable returns
+    /// <see cref="ArchiveMutationDecision.Proceed" />.
+    /// </remarks>
+    public static async Task<ArchiveDecision> EvaluateLibraryRootAliasesForScanAsync(
         string? notUpscaledRoot,
         string? upscaledRoot,
         ILogger logger,
@@ -567,6 +622,167 @@ public static class ArchiveFileSafety
     )
     {
         cancellationToken.ThrowIfCancellationRequested();
+
+        ArchiveDecision? precheck = ValidateRootsBeforeIdentity(
+            notUpscaledRoot,
+            upscaledRoot,
+            logger,
+            out string validNotRoot,
+            out string validUpscaledRoot
+        );
+        if (precheck is ArchiveDecision early)
+        {
+            return early;
+        }
+
+        ArchiveDecision? identityDecision = EvaluateRootIdentityPolicy(
+            validNotRoot,
+            validUpscaledRoot,
+            logger
+        );
+        if (identityDecision is ArchiveDecision refused)
+        {
+            return refused;
+        }
+
+        await Task.CompletedTask;
+        return new ArchiveDecision(
+            ArchiveMutationDecision.Proceed,
+            $"the not-upscaled root '{notUpscaledRoot}' and upscaled root '{upscaledRoot}' resolve to distinct, readable locations"
+        );
+    }
+
+    /// <summary>
+    /// Mutation policy check: validates the configured roots, requires both directories to exist and
+    /// be readable/enumerable, refuses any identity other than <see cref="PathIdentity.Different" />,
+    /// and verifies with a reversible bind-mount probe that a marker written into
+    /// <paramref name="notUpscaledRoot" /> is not visible in <paramref name="upscaledRoot" />.
+    /// Missing/inaccessible roots return <see cref="ArchiveMutationDecision.Unavailable" />; any
+    /// probe failure refuses (fail closed). The probe marker uses the reserved
+    /// <see cref="TempSiblingPath.RootAliasProbePrefix" /> name and is only removed when this probe
+    /// created it (or, on the right root, when it holds this probe's exact content).
+    /// </summary>
+    public static Task<ArchiveDecision> EvaluateLibraryRootAliasesForMutationAsync(
+        string? notUpscaledRoot,
+        string? upscaledRoot,
+        ILogger logger,
+        CancellationToken cancellationToken = default
+    )
+    {
+        string markerName =
+            $"{TempSiblingPath.RootAliasProbePrefix}{Guid.NewGuid():N}{RootAliasProbeSuffix}";
+        byte[] markerContent = Encoding.UTF8.GetBytes($"miwu-root-alias-probe:{Guid.NewGuid():N}");
+        return EvaluateLibraryRootAliasesForMutationAsync(
+            notUpscaledRoot,
+            upscaledRoot,
+            logger,
+            markerName,
+            markerContent,
+            cancellationToken
+        );
+    }
+
+    /// <summary>
+    /// Test seam for <see cref="EvaluateLibraryRootAliasesForMutationAsync(string?, string?, ILogger, CancellationToken)" />
+    /// with an explicit probe marker name/content, so probe cleanup ownership can be exercised
+    /// with a pre-existing right-root marker.
+    /// </summary>
+    internal static async Task<ArchiveDecision> EvaluateLibraryRootAliasesForMutationAsync(
+        string? notUpscaledRoot,
+        string? upscaledRoot,
+        ILogger logger,
+        string markerName,
+        byte[] markerContent,
+        CancellationToken cancellationToken = default
+    )
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        ArchiveDecision? precheck = ValidateRootsBeforeIdentity(
+            notUpscaledRoot,
+            upscaledRoot,
+            logger,
+            out string validNotRoot,
+            out string validUpscaledRoot
+        );
+        if (precheck is ArchiveDecision early)
+        {
+            return early;
+        }
+
+        ArchiveDecision? identityDecision = EvaluateRootIdentityPolicy(
+            validNotRoot,
+            validUpscaledRoot,
+            logger
+        );
+        if (identityDecision is ArchiveDecision refused)
+        {
+            return refused;
+        }
+
+        // Mutation-time only: reclaim stale root probe markers a crash left directly in either
+        // root before creating this probe. A read-only/unreadable root fails the sweep quietly and
+        // then fails closed in the probe below, so the sweep can never weaken the decision.
+        TrySweepStaleRootAliasProbes(validNotRoot, logger);
+        TrySweepStaleRootAliasProbes(validUpscaledRoot, logger);
+
+        return await ProbeRootAliasAsync(
+            validNotRoot,
+            validUpscaledRoot,
+            markerName,
+            markerContent,
+            logger,
+            cancellationToken
+        );
+    }
+
+    private static void TrySweepStaleRootAliasProbes(string root, ILogger logger)
+    {
+        try
+        {
+            TempSiblingPath.SweepStaleRootAliasProbes(root, logger);
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "Could not sweep stale root alias probe markers in {Root}; continuing with the root alias probe.",
+                root
+            );
+        }
+    }
+
+    /// <summary>
+    /// Existing entry-point policy check used by mutation callers; delegates to
+    /// <see cref="EvaluateLibraryRootAliasesForMutationAsync(string?, string?, ILogger, CancellationToken)" />.
+    /// Missing directories now report <see cref="ArchiveMutationDecision.Unavailable" /> instead of
+    /// <see cref="ArchiveMutationDecision.Proceed" />.
+    /// </summary>
+    public static Task<ArchiveDecision> EvaluateLibraryRootAliasesAsync(
+        string? notUpscaledRoot,
+        string? upscaledRoot,
+        ILogger logger,
+        CancellationToken cancellationToken = default
+    ) =>
+        EvaluateLibraryRootAliasesForMutationAsync(
+            notUpscaledRoot,
+            upscaledRoot,
+            logger,
+            cancellationToken
+        );
+
+    private const string RootAliasProbeSuffix = ".tmp";
+
+    private static ArchiveDecision? ValidateRootsBeforeIdentity(
+        string? notUpscaledRoot,
+        string? upscaledRoot,
+        ILogger logger,
+        out string validNotUpscaledRoot,
+        out string validUpscaledRoot
+    )
+    {
+        validNotUpscaledRoot = string.Empty;
+        validUpscaledRoot = string.Empty;
 
         if (string.IsNullOrWhiteSpace(notUpscaledRoot))
         {
@@ -590,11 +806,89 @@ public static class ArchiveFileSafety
             return new ArchiveDecision(ArchiveMutationDecision.Refuse, reason);
         }
 
+        if (
+            !PhysicalPathResolver.TryNormalizeFullPath(notUpscaledRoot, out validNotUpscaledRoot)
+            || !PhysicalPathResolver.TryNormalizeFullPath(upscaledRoot, out validUpscaledRoot)
+        )
+        {
+            string reason =
+                $"could not verify whether the not-upscaled root '{notUpscaledRoot}' and upscaled root '{upscaledRoot}' are distinct and do not resolve to the same physical file (invalid path); failing closed as aliased";
+            logger.LogWarning("Refusing library output operation: {Reason}.", reason);
+            return new ArchiveDecision(ArchiveMutationDecision.Refuse, reason);
+        }
+
+        if (!Directory.Exists(validNotUpscaledRoot))
+        {
+            string reason =
+                $"the not-upscaled library root '{notUpscaledRoot}' is unavailable: the directory does not exist or cannot be accessed";
+            logger.LogWarning("Refusing library output operation: {Reason}.", reason);
+            return new ArchiveDecision(ArchiveMutationDecision.Unavailable, reason);
+        }
+
+        if (!Directory.Exists(validUpscaledRoot))
+        {
+            string reason =
+                $"the upscaled library root '{upscaledRoot}' is unavailable: the directory does not exist or cannot be accessed";
+            logger.LogWarning("Refusing library output operation: {Reason}.", reason);
+            return new ArchiveDecision(ArchiveMutationDecision.Unavailable, reason);
+        }
+
+        if (!TryEnumerateTopLevel(validNotUpscaledRoot, out string notRootError))
+        {
+            string reason =
+                $"the not-upscaled library root '{notUpscaledRoot}' is unavailable: the directory could not be enumerated ({notRootError})";
+            logger.LogWarning("Refusing library output operation: {Reason}.", reason);
+            return new ArchiveDecision(ArchiveMutationDecision.Unavailable, reason);
+        }
+
+        if (!TryEnumerateTopLevel(validUpscaledRoot, out string upscaledRootError))
+        {
+            string reason =
+                $"the upscaled library root '{upscaledRoot}' is unavailable: the directory could not be enumerated ({upscaledRootError})";
+            logger.LogWarning("Refusing library output operation: {Reason}.", reason);
+            return new ArchiveDecision(ArchiveMutationDecision.Unavailable, reason);
+        }
+
+        return null;
+    }
+
+    private static bool TryEnumerateTopLevel(string root, out string error)
+    {
+        error = string.Empty;
+        try
+        {
+            using IEnumerator<string> enumerator = Directory
+                .EnumerateFileSystemEntries(root)
+                .GetEnumerator();
+            _ = enumerator.MoveNext();
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = $"{ex.GetType().Name}: {ex.Message}";
+            return false;
+        }
+    }
+
+    private static ArchiveDecision? EvaluateRootIdentityPolicy(
+        string notUpscaledRoot,
+        string upscaledRoot,
+        ILogger logger
+    )
+    {
         PathIdentity identity = ClassifyPathIdentity(notUpscaledRoot, upscaledRoot);
         if (identity == PathIdentity.Same)
         {
             string reason =
                 $"the not-upscaled root '{notUpscaledRoot}' and upscaled root '{upscaledRoot}' are the same path or aliased and resolve to the same physical file";
+            logger.LogWarning("Refusing library output operation: {Reason}.", reason);
+            return new ArchiveDecision(ArchiveMutationDecision.Refuse, reason);
+        }
+
+        if (identity == PathIdentity.PossibleAlias)
+        {
+            string reason =
+                $"the not-upscaled root '{notUpscaledRoot}' and upscaled root '{upscaledRoot}' could be aliases (case-only path difference that could not be disproved); failing closed as aliased";
             logger.LogWarning("Refusing library output operation: {Reason}.", reason);
             return new ArchiveDecision(ArchiveMutationDecision.Refuse, reason);
         }
@@ -607,19 +901,22 @@ public static class ArchiveFileSafety
             return new ArchiveDecision(ArchiveMutationDecision.Refuse, reason);
         }
 
-        if (!Directory.Exists(notUpscaledRoot) || !Directory.Exists(upscaledRoot))
-        {
-            return new ArchiveDecision(
-                ArchiveMutationDecision.Proceed,
-                $"the not-upscaled root '{notUpscaledRoot}' and upscaled root '{upscaledRoot}' resolve to distinct locations"
-            );
-        }
+        return null;
+    }
 
-        string markerName = $"{RootAliasProbePrefix}{Guid.NewGuid():N}{RootAliasProbeSuffix}";
+    private static async Task<ArchiveDecision> ProbeRootAliasAsync(
+        string notUpscaledRoot,
+        string upscaledRoot,
+        string markerName,
+        byte[] markerContent,
+        ILogger logger,
+        CancellationToken cancellationToken
+    )
+    {
         string leftMarker = Path.Combine(notUpscaledRoot, markerName);
         string rightMarker = Path.Combine(upscaledRoot, markerName);
-        byte[] markerContent = Encoding.UTF8.GetBytes($"miwu-root-alias-probe:{Guid.NewGuid():N}");
         bool leftMarkerCreated = false;
+        bool rightMarkerIsOurProbe = false;
         try
         {
             try
@@ -657,6 +954,7 @@ public static class ArchiveFileSafety
                     );
                     if (rightContent.AsSpan().SequenceEqual(markerContent))
                     {
+                        rightMarkerIsOurProbe = true;
                         string reason =
                             $"the not-upscaled root '{notUpscaledRoot}' and upscaled root '{upscaledRoot}' are aliased: probe marker '{markerName}' written in one root is visible with the same content in the other";
                         logger.LogWarning("Refusing library output operation: {Reason}.", reason);
@@ -691,45 +989,204 @@ public static class ArchiveFileSafety
         }
         finally
         {
-            if (leftMarkerCreated || File.Exists(leftMarker))
+            bool sameMarkerPath = string.Equals(leftMarker, rightMarker, StringComparison.Ordinal);
+            if (leftMarkerCreated)
             {
                 TryDeleteMarker(leftMarker, logger);
             }
 
-            if (File.Exists(rightMarker))
+            if (rightMarkerIsOurProbe && !sameMarkerPath && File.Exists(rightMarker))
             {
                 TryDeleteMarker(rightMarker, logger);
             }
         }
     }
 
-    /// <summary>
-    /// Boolean wrapper over <see cref="EvaluateLibraryRootAliasesAsync" />. Returns false when
-    /// either path is null/empty/whitespace (callers handle invalid configuration) or when both
-    /// roots resolve distinctly and at least one directory is missing. Fails closed otherwise:
-    /// Same/Unknown identity or any probe failure returns true.
-    /// </summary>
-    public static async Task<bool> AreLibraryRootsSameOrAliasedAsync(
-        string? leftRoot,
-        string? rightRoot,
-        ILogger logger,
-        CancellationToken cancellationToken = default
-    )
+    private static bool CanAcquireGateFor(string sourcePath, string preservedTargetPath)
     {
-        cancellationToken.ThrowIfCancellationRequested();
-
-        if (string.IsNullOrWhiteSpace(leftRoot) || string.IsNullOrWhiteSpace(rightRoot))
+        if (string.IsNullOrWhiteSpace(sourcePath) || string.IsNullOrWhiteSpace(preservedTargetPath))
         {
             return false;
         }
 
-        ArchiveDecision decision = await EvaluateLibraryRootAliasesAsync(
-            leftRoot,
-            rightRoot,
-            logger,
-            cancellationToken
-        );
-        return decision.Action == ArchiveMutationDecision.Refuse;
+        return PhysicalPathResolver.TryNormalizeFullPath(sourcePath, out _)
+            && PhysicalPathResolver.TryNormalizeFullPath(preservedTargetPath, out _);
+    }
+
+    private static bool IsUnderDirectoryCore(string path, string directory, bool allowEqual)
+    {
+        if (string.IsNullOrWhiteSpace(path) || string.IsNullOrWhiteSpace(directory))
+        {
+            return false;
+        }
+
+        try
+        {
+            if (
+                !TryResolvePhysicalPath(path, out string resolvedPath)
+                || !TryResolvePhysicalPath(directory, out string resolvedDirectory)
+            )
+            {
+                return false;
+            }
+
+            if (
+                !PhysicalPathResolver.TryNormalizeFullPath(resolvedPath, out string fullPath)
+                || !PhysicalPathResolver.TryNormalizeFullPath(
+                    resolvedDirectory,
+                    out string fullDirectory
+                )
+            )
+            {
+                return false;
+            }
+
+            StringComparison comparison = OperatingSystem.IsWindows()
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+            if (string.Equals(fullPath, fullDirectory, comparison))
+            {
+                return allowEqual;
+            }
+
+            string prefix = fullDirectory.EndsWith(Path.DirectorySeparatorChar)
+                ? fullDirectory
+                : fullDirectory + Path.DirectorySeparatorChar;
+            return fullPath.Length > prefix.Length && fullPath.StartsWith(prefix, comparison);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static PathIdentity ClassifyCaseOnlyDifference(
+        string resolvedLeft,
+        string resolvedRight
+    )
+    {
+        if (
+            !TrySplitPath(resolvedLeft, out string rootLeft, out string[] leftSegments)
+            || !TrySplitPath(resolvedRight, out string rootRight, out string[] rightSegments)
+            || leftSegments.Length != rightSegments.Length
+            || !string.Equals(rootLeft, rootRight, StringComparison.OrdinalIgnoreCase)
+        )
+        {
+            return PathIdentity.Unknown;
+        }
+
+        for (int i = 0; i < leftSegments.Length; i++)
+        {
+            if (string.Equals(leftSegments[i], rightSegments[i], StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (
+                !string.Equals(
+                    leftSegments[i],
+                    rightSegments[i],
+                    StringComparison.OrdinalIgnoreCase
+                )
+            )
+            {
+                // The caller only invokes this for an ordinal-ignore-case equal pair; anything
+                // else is an inconsistent observation and must fail closed.
+                return PathIdentity.Unknown;
+            }
+
+            string parentPath = CombineSegments(rootLeft, leftSegments, i);
+            bool hasLeftEntry;
+            bool hasRightEntry;
+            try
+            {
+                if (!Directory.Exists(parentPath))
+                {
+                    return PathIdentity.Unknown;
+                }
+
+                hasLeftEntry = false;
+                hasRightEntry = false;
+                foreach (string entry in Directory.EnumerateFileSystemEntries(parentPath))
+                {
+                    string name = Path.GetFileName(entry);
+                    if (string.Equals(name, leftSegments[i], StringComparison.Ordinal))
+                    {
+                        hasLeftEntry = true;
+                    }
+
+                    if (string.Equals(name, rightSegments[i], StringComparison.Ordinal))
+                    {
+                        hasRightEntry = true;
+                    }
+                }
+            }
+            catch
+            {
+                return PathIdentity.Unknown;
+            }
+
+            if (hasLeftEntry && hasRightEntry)
+            {
+                // Both exact spellings exist as separate directory entries in one accessible
+                // directory: two distinct files/directories, never an alias.
+                return PathIdentity.Different;
+            }
+
+            if (!hasLeftEntry && !hasRightEntry)
+            {
+                // Case-only difference in an unresolved/absent tail under an accessible parent.
+                return PathIdentity.PossibleAlias;
+            }
+
+            // Exactly one exact entry exists. Never infer Different from existence disagreement: it
+            // is only the same entry when the other spelling also resolves to an existing path (a
+            // case-insensitive filesystem); then later components must converge as well.
+            string prefixLeft = CombineSegments(rootLeft, leftSegments, i + 1);
+            string prefixRight = CombineSegments(rootRight, rightSegments, i + 1);
+            bool leftExists = PathExists(prefixLeft);
+            bool rightExists = PathExists(prefixRight);
+            if (!leftExists || !rightExists)
+            {
+                return PathIdentity.PossibleAlias;
+            }
+        }
+
+        return PathIdentity.Same;
+    }
+
+    private static bool TrySplitPath(string fullPath, out string root, out string[] segments)
+    {
+        root = Path.GetPathRoot(fullPath) ?? string.Empty;
+        segments = fullPath[root.Length..]
+            .Split(
+                [Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar],
+                StringSplitOptions.RemoveEmptyEntries
+            );
+        return segments.Length > 0;
+    }
+
+    private static string CombineSegments(string root, string[] segments, int count)
+    {
+        string path = root;
+        for (int i = 0; i < count; i++)
+        {
+            path = Path.Combine(path, segments[i]);
+        }
+
+        return path.Length == 0 ? Path.DirectorySeparatorChar.ToString() : path;
+    }
+
+    private static bool PathExists(string path)
+    {
+        try
+        {
+            return File.Exists(path) || Directory.Exists(path);
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private static bool RestoreSourceAfterTargetFailure(
@@ -797,191 +1254,4 @@ public static class ArchiveFileSafety
             );
         }
     }
-
-    private static bool TryResolveFirstLink(
-        string fullPath,
-        out string resolved,
-        out bool foundLink
-    )
-    {
-        resolved = fullPath;
-        foundLink = false;
-        string? root = Path.GetPathRoot(fullPath);
-        if (string.IsNullOrEmpty(root))
-        {
-            return false;
-        }
-
-        string[] segments = fullPath[root.Length..]
-            .Split(
-                [Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar],
-                StringSplitOptions.RemoveEmptyEntries
-            );
-        string prefix = root;
-        for (int i = 0; i < segments.Length; i++)
-        {
-            string candidate = Path.Combine(prefix, segments[i]);
-            if (!TryGetLinkTarget(candidate, out string? linkTarget))
-            {
-                return false;
-            }
-
-            if (linkTarget is null)
-            {
-                if (
-                    i < segments.Length - 1
-                    && File.Exists(candidate)
-                    && !Directory.Exists(candidate)
-                )
-                {
-                    // A regular file used as a directory cannot be resolved.
-                    return false;
-                }
-
-                prefix = candidate;
-                continue;
-            }
-
-            if (string.IsNullOrWhiteSpace(linkTarget))
-            {
-                return false;
-            }
-
-            string targetFull;
-            try
-            {
-                string linkDirectory = Path.GetDirectoryName(candidate) ?? prefix;
-                targetFull = Path.GetFullPath(
-                    Path.IsPathRooted(linkTarget)
-                        ? linkTarget
-                        : Path.Combine(linkDirectory, linkTarget)
-                );
-            }
-            catch
-            {
-                return false;
-            }
-
-            if (!File.Exists(targetFull) && !Directory.Exists(targetFull))
-            {
-                // A broken symlink cannot be resolved reliably.
-                return false;
-            }
-
-            if (i < segments.Length - 1 && File.Exists(targetFull) && !Directory.Exists(targetFull))
-            {
-                return false;
-            }
-
-            string combined = targetFull;
-            for (int remaining = i + 1; remaining < segments.Length; remaining++)
-            {
-                combined = Path.Combine(combined, segments[remaining]);
-            }
-
-            try
-            {
-                resolved = Path.GetFullPath(combined);
-            }
-            catch
-            {
-                return false;
-            }
-
-            foundLink = true;
-            return true;
-        }
-
-        return true;
-    }
-
-    /// <summary>
-    /// Reads the target of a symlink at <paramref name="path"/> without following it. Returns
-    /// false when the component cannot be inspected (permissions, IO error or symlink loop);
-    /// missing components are reported as "not a link".
-    /// </summary>
-    private static bool TryGetLinkTarget(string path, out string? linkTarget)
-    {
-        linkTarget = null;
-        try
-        {
-            var fileInfo = new FileInfo(path);
-            string? target = fileInfo.LinkTarget;
-            if (target is not null)
-            {
-                linkTarget = target;
-                return true;
-            }
-        }
-        catch (FileNotFoundException)
-        {
-            // Missing component: not a link.
-        }
-        catch (DirectoryNotFoundException)
-        {
-            // Missing component: not a link.
-        }
-        catch (Exception ex)
-            when (ex is IOException or UnauthorizedAccessException or SecurityException)
-        {
-            return false;
-        }
-        catch
-        {
-            return false;
-        }
-
-        try
-        {
-            var directoryInfo = new DirectoryInfo(path);
-            string? target = directoryInfo.LinkTarget;
-            if (target is not null)
-            {
-                linkTarget = target;
-                return true;
-            }
-
-            return true;
-        }
-        catch (FileNotFoundException)
-        {
-            return true;
-        }
-        catch (DirectoryNotFoundException)
-        {
-            return true;
-        }
-        catch (Exception ex)
-            when (ex is IOException or UnauthorizedAccessException or SecurityException)
-        {
-            return false;
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
-    private static bool TryNormalizeFullPath(string path, out string normalized)
-    {
-        normalized = string.Empty;
-        if (string.IsNullOrWhiteSpace(path))
-        {
-            return false;
-        }
-
-        try
-        {
-            normalized = TrimPath(Path.GetFullPath(path));
-            return normalized.Length > 0;
-        }
-        catch
-        {
-            normalized = string.Empty;
-            return false;
-        }
-    }
-
-    private static string TrimPath(string path) =>
-        string.IsNullOrEmpty(path) ? path : Path.TrimEndingDirectorySeparator(path);
 }

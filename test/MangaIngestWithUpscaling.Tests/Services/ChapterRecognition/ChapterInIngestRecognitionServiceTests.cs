@@ -2,6 +2,7 @@ using System.IO.Compression;
 using System.Text;
 using MangaIngestWithUpscaling.Services.ChapterRecognition;
 using MangaIngestWithUpscaling.Services.LibraryFiltering;
+using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.ChapterRecognition;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
@@ -376,6 +377,91 @@ public class ChapterInIngestRecognitionServiceTests : IDisposable
                 Arg.Any<Exception>(),
                 Arg.Any<Func<object, Exception?, string>>()
             );
+    }
+
+    [Fact]
+    public async Task FindAllChaptersAt_WhenSafetyArtifactsAndReplacementTempsExist_IgnoresThem()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string seriesFolder = Path.Combine(_ingestRoot, "Series");
+        string normalPath = Path.Combine(seriesFolder, "Chapter 5.cbz");
+        await CreateArchiveAsync(normalPath, ("001.jpg", [1, 2, 3]));
+
+        string backupPath = Path.Combine(
+            seriesFolder,
+            $"{TempSiblingPath.BackupSafetyPrefix}{Guid.NewGuid():N}.cbz"
+        );
+        string stagedPath = Path.Combine(
+            seriesFolder,
+            $"{TempSiblingPath.StagedSafetyPrefix}{Guid.NewGuid():N}.cbz"
+        );
+        byte[] artifactComicInfo = Encoding.UTF8.GetBytes(
+            "<ComicInfo><Series>Series</Series><Title>Artifact</Title><Number>9</Number></ComicInfo>"
+        );
+        await CreateArchiveAsync(
+            backupPath,
+            ("ComicInfo.xml", artifactComicInfo),
+            ("001.jpg", [4, 5, 6])
+        );
+        await CreateArchiveAsync(
+            stagedPath,
+            ("ComicInfo.xml", artifactComicInfo),
+            ("001.jpg", [7, 8, 9])
+        );
+
+        string quarantinePath = Path.Combine(
+            seriesFolder,
+            $"{TempSiblingPath.DeleteQuarantinePrefix}{Guid.NewGuid():N}.tmp"
+        );
+        await File.WriteAllTextAsync(quarantinePath, "quarantined bytes", ct);
+        string replacementPath = TempSiblingPath.For(normalPath, "merge");
+        await File.WriteAllTextAsync(replacementPath, "stale replacement", ct);
+
+        string safetyFolder = Path.Combine(
+            seriesFolder,
+            $"{TempSiblingPath.BackupSafetyPrefix}{Guid.NewGuid():N}"
+        );
+        Directory.CreateDirectory(safetyFolder);
+        await File.WriteAllBytesAsync(
+            Path.Combine(safetyFolder, "001.jpg"),
+            [0xFF, 0xD8, 0xFF, 0xE0],
+            ct
+        );
+        await File.WriteAllTextAsync(
+            Path.Combine(safetyFolder, "ComicInfo.xml"),
+            "<ComicInfo><Series>Series</Series><Title>Folder artifact</Title><Number>10</Number></ComicInfo>",
+            ct
+        );
+
+        string replacementFolder = Path.Combine(
+            seriesFolder,
+            Path.GetFileName(
+                TempSiblingPath.For(Path.Combine(seriesFolder, "Chapter 6.cbz"), "merge")
+            )
+        );
+        Directory.CreateDirectory(replacementFolder);
+        await File.WriteAllBytesAsync(
+            Path.Combine(replacementFolder, "001.jpg"),
+            [0xFF, 0xD8, 0xFF, 0xE0],
+            ct
+        );
+
+        List<FoundChapter> found = await CollectAsync(
+            _service.FindAllChaptersAt(_ingestRoot, null, ct)
+        );
+
+        FoundChapter chapter = Assert.Single(found);
+        Assert.Equal(Path.Combine("Series", "Chapter 5.cbz"), chapter.RelativePath);
+        Assert.Equal(ChapterStorageType.Cbz, chapter.StorageType);
+        Assert.Equal(new ExtractedMetadata("Series", "Chapter 5", null), chapter.Metadata);
+        Assert.True(File.Exists(backupPath));
+        Assert.True(File.Exists(stagedPath));
+        Assert.True(File.Exists(quarantinePath));
+        Assert.True(File.Exists(replacementPath));
+        Assert.True(Directory.Exists(safetyFolder));
+        Assert.True(Directory.Exists(replacementFolder));
+        Assert.Equal("quarantined bytes", await File.ReadAllTextAsync(quarantinePath, ct));
+        Assert.Equal("stale replacement", await File.ReadAllTextAsync(replacementPath, ct));
     }
 
     private static async Task<List<FoundChapter>> CollectAsync(

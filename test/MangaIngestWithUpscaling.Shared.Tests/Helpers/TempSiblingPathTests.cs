@@ -110,28 +110,178 @@ public class TempSiblingPathTests : IDisposable
     }
 
     [Fact]
-    public void DeleteStaleSiblings_NeverReclaimsSafetyTempAndProbeFiles()
+    public void DeleteStaleSiblings_ReclaimsStaleProbeAndKeepsFreshProbe()
     {
         string directory = Path.Combine(_tempRoot, "library");
         Directory.CreateDirectory(directory);
-        string deleteTemp = Path.Combine(directory, ".miwu-delete-0123456789abcdef.tmp");
-        string probeTemp = Path.Combine(directory, ".miwu-root-alias-probe-0123456789abcdef.tmp");
+        string staleProbe = Path.Combine(directory, ".miwu-root-alias-probe-0123456789abcdef.tmp");
+        string freshProbe = Path.Combine(directory, ".miwu-root-alias-probe-fedcba9876543210.tmp");
         string replacement = Path.Combine(directory, ".chapter1.cbz.splits.abcd.tmp");
-        File.WriteAllText(deleteTemp, "duplicate bytes awaiting recovery");
-        File.WriteAllText(probeTemp, "root probe marker");
+        File.WriteAllText(staleProbe, "stale root probe marker");
+        File.WriteAllText(freshProbe, "fresh root probe marker");
         File.WriteAllText(replacement, "stale replacement");
         DateTime old = DateTime.UtcNow - TimeSpan.FromDays(2);
-        File.SetLastWriteTimeUtc(deleteTemp, old);
-        File.SetLastWriteTimeUtc(probeTemp, old);
+        File.SetLastWriteTimeUtc(staleProbe, old);
         File.SetLastWriteTimeUtc(replacement, old);
 
         TempSiblingPath.DeleteStaleSiblings(directory, _logger);
 
-        Assert.True(File.Exists(deleteTemp));
-        Assert.True(File.Exists(probeTemp));
+        // Root probe markers hold no chapter bytes, so a stale one is reclaimed; an in-progress
+        // probe is left alone.
+        Assert.False(File.Exists(staleProbe));
+        Assert.True(File.Exists(freshProbe));
         Assert.False(File.Exists(replacement));
+        Assert.False(TempSiblingPath.IsReplacementName(Path.GetFileName(staleProbe)));
+        Assert.False(TempSiblingPath.IsReplacementName(Path.GetFileName(freshProbe)));
+        Assert.True(TempSiblingPath.IsRootAliasProbeName(Path.GetFileName(staleProbe)));
+    }
+
+    [Fact]
+    public void DeleteStaleSiblings_NeverReclaimsDeleteQuarantineAndLogsAWarning()
+    {
+        string directory = Path.Combine(_tempRoot, "library");
+        Directory.CreateDirectory(directory);
+        string deleteTemp = Path.Combine(directory, ".miwu-delete-0123456789abcdef.tmp");
+        File.WriteAllText(deleteTemp, "duplicate bytes awaiting recovery");
+        File.SetLastWriteTimeUtc(deleteTemp, DateTime.UtcNow - TimeSpan.FromDays(2));
+        var logger = new CapturingLogger();
+
+        TempSiblingPath.DeleteStaleSiblings(directory, logger);
+
+        Assert.True(File.Exists(deleteTemp));
+        Assert.True(TempSiblingPath.IsSafetyQuarantineName(Path.GetFileName(deleteTemp)));
         Assert.False(TempSiblingPath.IsReplacementName(Path.GetFileName(deleteTemp)));
-        Assert.False(TempSiblingPath.IsReplacementName(Path.GetFileName(probeTemp)));
+        Assert.Contains(logger.Entries, e =>
+            e.Level == LogLevel.Warning && e.Message.Contains(deleteTemp, StringComparison.Ordinal)
+        );
+    }
+
+    [Fact]
+    public void DeleteStaleSiblings_NeverReclaimsStagedOrBackupArtifacts()
+    {
+        string directory = Path.Combine(_tempRoot, "library");
+        Directory.CreateDirectory(directory);
+        string staged = Path.Combine(directory, ".miwu-staged-0123456789abcdef.cbz");
+        string backup = Path.Combine(directory, ".miwu-backup-0123456789abcdef.cbz");
+        File.WriteAllText(staged, "staged publish bytes");
+        File.WriteAllText(backup, "backup chapter bytes");
+        File.SetLastWriteTimeUtc(staged, DateTime.UtcNow - TimeSpan.FromDays(2));
+        File.SetLastWriteTimeUtc(backup, DateTime.UtcNow - TimeSpan.FromDays(2));
+        var logger = new CapturingLogger();
+
+        TempSiblingPath.DeleteStaleSiblings(directory, logger);
+
+        Assert.True(File.Exists(staged));
+        Assert.True(File.Exists(backup));
+        Assert.True(TempSiblingPath.IsStagedSafetyName(Path.GetFileName(staged)));
+        Assert.True(TempSiblingPath.IsBackupSafetyName(Path.GetFileName(backup)));
+        Assert.False(TempSiblingPath.IsReplacementName(Path.GetFileName(staged)));
+        Assert.False(TempSiblingPath.IsReplacementName(Path.GetFileName(backup)));
+        Assert.Contains(logger.Entries, e =>
+            e.Level == LogLevel.Warning && e.Message.Contains(staged, StringComparison.Ordinal)
+        );
+        Assert.Contains(logger.Entries, e =>
+            e.Level == LogLevel.Warning && e.Message.Contains(backup, StringComparison.Ordinal)
+        );
+    }
+
+    [Fact]
+    public void SweepStaleRootAliasProbes_ReclaimsOnlyStaleProbesAndSurfacesPreservedArtifacts()
+    {
+        string directory = Path.Combine(_tempRoot, "root");
+        Directory.CreateDirectory(directory);
+        string staleProbe = Path.Combine(directory, ".miwu-root-alias-probe-0123456789abcdef.tmp");
+        string freshProbe = Path.Combine(directory, ".miwu-root-alias-probe-fedcba9876543210.tmp");
+        string deleteTemp = Path.Combine(directory, ".miwu-delete-0123456789abcdef.tmp");
+        string staged = Path.Combine(directory, ".miwu-staged-0123456789abcdef.cbz");
+        string backup = Path.Combine(directory, ".miwu-backup-0123456789abcdef.cbz");
+        string replacement = Path.Combine(directory, ".chapter.cbz.splits.abcd.tmp");
+        string chapter = Path.Combine(directory, "chapter.cbz");
+        File.WriteAllText(staleProbe, "stale root probe marker");
+        File.WriteAllText(freshProbe, "fresh root probe marker");
+        File.WriteAllText(deleteTemp, "quarantined bytes");
+        File.WriteAllText(staged, "staged bytes");
+        File.WriteAllText(backup, "backup bytes");
+        File.WriteAllText(replacement, "stale replacement");
+        File.WriteAllText(chapter, "chapter");
+        DateTime old = DateTime.UtcNow - TimeSpan.FromDays(2);
+        foreach (
+            string aged in new[] { staleProbe, deleteTemp, staged, backup, replacement, chapter }
+        )
+        {
+            File.SetLastWriteTimeUtc(aged, old);
+        }
+
+        var logger = new CapturingLogger();
+        TempSiblingPath.SweepStaleRootAliasProbes(directory, logger);
+
+        Assert.False(File.Exists(staleProbe));
+        Assert.True(File.Exists(freshProbe));
+        Assert.Equal("fresh root probe marker", File.ReadAllText(freshProbe));
+        Assert.Equal("quarantined bytes", File.ReadAllText(deleteTemp));
+        Assert.Equal("staged bytes", File.ReadAllText(staged));
+        Assert.Equal("backup bytes", File.ReadAllText(backup));
+        Assert.Equal("stale replacement", File.ReadAllText(replacement));
+        Assert.Equal("chapter", File.ReadAllText(chapter));
+        Assert.Contains(logger.Entries, e =>
+            e.Level == LogLevel.Information
+            && e.Message.Contains(staleProbe, StringComparison.Ordinal)
+        );
+        Assert.Contains(logger.Entries, e =>
+            e.Level == LogLevel.Warning && e.Message.Contains(deleteTemp, StringComparison.Ordinal)
+        );
+    }
+
+    [Fact]
+    public void SweepStaleRootAliasProbes_WithMissingDirectory_DoesNotThrow()
+    {
+        Exception? exception = Record.Exception(() =>
+            TempSiblingPath.SweepStaleRootAliasProbes(
+                Path.Combine(_tempRoot, "missing-root"),
+                _logger
+            )
+        );
+
+        Assert.Null(exception);
+    }
+
+    [Fact]
+    public void ContainsSafetyArtifact_IsTrueForAnyMiwuEntryOnly()
+    {
+        string withArtifact = Path.Combine(_tempRoot, "with_artifact");
+        string withoutArtifact = Path.Combine(_tempRoot, "without_artifact");
+        Directory.CreateDirectory(withArtifact);
+        Directory.CreateDirectory(withoutArtifact);
+        File.WriteAllText(
+            Path.Combine(withArtifact, ".miwu-backup-0123456789abcdef.cbz"),
+            "backup"
+        );
+        File.WriteAllText(Path.Combine(withoutArtifact, "chapter.cbz"), "chapter");
+        File.WriteAllText(Path.Combine(withoutArtifact, ".chapter.cbz.tmp"), "replacement");
+
+        Assert.True(TempSiblingPath.ContainsSafetyArtifact(withArtifact));
+        Assert.False(TempSiblingPath.ContainsSafetyArtifact(withoutArtifact));
+    }
+
+    private sealed class CapturingLogger : ILogger
+    {
+        public List<(LogLevel Level, string Message)> Entries { get; } = [];
+
+        public IDisposable? BeginScope<TState>(TState state)
+            where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(
+            LogLevel logLevel,
+            EventId eventId,
+            TState state,
+            Exception? exception,
+            Func<TState, Exception?, string> formatter
+        )
+        {
+            Entries.Add((logLevel, formatter(state, exception)));
+        }
     }
 
     [Fact]

@@ -1,31 +1,23 @@
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
+using MangaIngestWithUpscaling.Shared.Helpers;
 using Microsoft.Extensions.Logging;
 
 namespace MangaIngestWithUpscaling.Services.LibraryIntegrity;
 
 /// <summary>
-/// Filesystem and path helpers used by the library integrity checker when reconciling chapter
-/// archives. Every helper here is conservative: it never overwrites another archive and only
-/// deletes directories that are completely empty.
+/// Path helpers used by the library integrity checker when reconciling chapter archives. Every
+/// helper here is conservative: containment resolves symlinks through
+/// <see cref="ArchiveFileSafety" /> and directory cleanup only removes directories that are
+/// completely empty, preserving every durable safety artifact.
 /// </summary>
 internal static class LibraryIntegrityFileOperations
 {
     internal static bool PathsEqual(string? left, string? right) =>
         ArchiveFileSafety.PathsEqual(left, right);
 
-    internal static bool IsUnderDirectory(string path, string directory)
-    {
-        string fullPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
-        string fullDirectory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory));
-        if (string.Equals(fullPath, fullDirectory, PathComparison))
-        {
-            return true;
-        }
-
-        string prefix = fullDirectory + Path.DirectorySeparatorChar;
-        return fullPath.StartsWith(prefix, PathComparison);
-    }
+    internal static bool IsUnderDirectory(string path, string directory) =>
+        ArchiveFileSafety.IsSameOrUnderDirectory(path, directory);
 
     internal static string? GetFirstDirectorySegment(string relativePath)
     {
@@ -61,73 +53,11 @@ internal static class LibraryIntegrityFileOperations
     internal static bool FilesAreByteIdentical(string leftPath, string rightPath) =>
         ArchiveFileSafety.FilesAreByteIdentical(leftPath, rightPath);
 
-    internal static bool TryDeleteFile(string path, ILogger logger)
-    {
-        try
-        {
-            if (!File.Exists(path))
-            {
-                return false;
-            }
-
-            File.Delete(path);
-            return true;
-        }
-        catch (Exception ex)
-        {
-            logger.LogError(ex, "Failed to delete file {Path}.", path);
-            return false;
-        }
-    }
-
-    internal static bool MoveFile(
-        string sourcePath,
-        string targetPath,
-        ILogger logger,
-        bool overwrite
-    )
-    {
-        if (PathsEqual(sourcePath, targetPath))
-        {
-            return File.Exists(targetPath);
-        }
-
-        try
-        {
-            if (!File.Exists(sourcePath))
-            {
-                return File.Exists(targetPath);
-            }
-
-            if (!overwrite && File.Exists(targetPath))
-            {
-                return false;
-            }
-
-            string? targetDirectory = Path.GetDirectoryName(targetPath);
-            if (!string.IsNullOrEmpty(targetDirectory) && !Directory.Exists(targetDirectory))
-            {
-                Directory.CreateDirectory(targetDirectory);
-            }
-
-            File.Move(sourcePath, targetPath, overwrite);
-            return File.Exists(targetPath);
-        }
-        catch (Exception ex)
-        {
-            logger.LogError(
-                ex,
-                "Failed to move file from {SourcePath} to {TargetPath}.",
-                sourcePath,
-                targetPath
-            );
-            return false;
-        }
-    }
-
     /// <summary>
     /// Removes now-empty directories from the parent of a moved/deleted file upward while still
     /// inside the library root. The root itself and any directory containing entries are preserved.
+    /// Durable <c>.miwu-*</c> safety artifacts are never treated as throwaway content: a directory
+    /// that holds one is preserved and the quarantined duplicate is surfaced in the log.
     /// </summary>
     internal static void CleanupEmptyDirectoriesUpward(
         string sourceFilePath,
@@ -184,8 +114,26 @@ internal static class LibraryIntegrityFileOperations
                     continue;
                 }
 
-                if (Directory.EnumerateFileSystemEntries(directory).Any())
+                string[] entries = Directory.GetFileSystemEntries(directory);
+                if (entries.Length > 0)
                 {
+                    foreach (string entry in entries)
+                    {
+                        string name = Path.GetFileName(entry);
+                        if (
+                            name.StartsWith(
+                                TempSiblingPath.DeleteQuarantinePrefix,
+                                StringComparison.Ordinal
+                            )
+                        )
+                        {
+                            logger.LogWarning(
+                                "Preserving quarantined duplicate artifact {QuarantinePath}; it was not deleted automatically and remains for operator recovery.",
+                                entry
+                            );
+                        }
+                    }
+
                     break;
                 }
 
@@ -207,7 +155,4 @@ internal static class LibraryIntegrityFileOperations
             directory = Path.TrimEndingDirectorySeparator(next);
         }
     }
-
-    private static StringComparison PathComparison =>
-        OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
 }

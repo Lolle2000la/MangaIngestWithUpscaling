@@ -111,7 +111,7 @@ public class RepairUpscaleTask : BaseTask, IChapterTask
             logger,
             cancellationToken
         );
-        if (rootDecision.Action == ArchiveMutationDecision.Refuse)
+        if (rootDecision.Action != ArchiveMutationDecision.Proceed)
         {
             string message =
                 $"Refusing to repair chapter \"{chapter.FileName}\" of {chapter.Manga!.PrimaryTitle}: {rootDecision.Reason}. No files were modified.";
@@ -129,6 +129,41 @@ public class RepairUpscaleTask : BaseTask, IChapterTask
         {
             string message =
                 $"Refusing to repair chapter \"{chapter.FileName}\" of {chapter.Manga!.PrimaryTitle}: the upscaled path '{upscaleTargetPath}' is not verified as physically distinct from the original archive '{currentStoragePath}' ({chapterIdentity}). No files were modified.";
+            logger.LogError(message);
+            throw new InvalidOperationException(message);
+        }
+
+        OriginalArchiveIndex protectedOriginals = await OriginalArchiveIndex.LoadForLibraryAsync(
+            dbContext,
+            chapter.Manga!.Library,
+            cancellationToken
+        );
+        ArchiveDecision sourceProtection = protectedOriginals.Evaluate(
+            currentStoragePath,
+            chapter.Id,
+            operationTargetsOwnOriginal: true,
+            logger
+        );
+        ArchiveDecision targetProtection =
+            sourceProtection.Action == ArchiveMutationDecision.Proceed
+                ? protectedOriginals.Evaluate(
+                    upscaleTargetPath,
+                    chapter.Id,
+                    operationTargetsOwnOriginal: false,
+                    logger
+                )
+                : sourceProtection;
+        if (
+            sourceProtection.Action != ArchiveMutationDecision.Proceed
+            || targetProtection.Action != ArchiveMutationDecision.Proceed
+        )
+        {
+            string refusalReason =
+                sourceProtection.Action != ArchiveMutationDecision.Proceed
+                    ? sourceProtection.Reason
+                    : targetProtection.Reason;
+            string message =
+                $"Refusing to repair chapter \"{chapter.FileName}\" of {chapter.Manga!.PrimaryTitle}: original archive protection refused the source or upscaled path: {refusalReason}. No files were modified.";
             logger.LogError(message);
             throw new InvalidOperationException(message);
         }
@@ -184,6 +219,11 @@ public class RepairUpscaleTask : BaseTask, IChapterTask
 
         var upscaler = services.GetRequiredService<IUpscaler>();
         var repairService = services.GetRequiredService<IRepairService>();
+        OriginalArchiveIndex freshOriginals = await OriginalArchiveIndex.LoadForLibraryAsync(
+            dbContext,
+            chapter.Manga!.Library,
+            cancellationToken
+        );
         try
         {
             await PerformRepair(
@@ -194,7 +234,9 @@ public class RepairUpscaleTask : BaseTask, IChapterTask
                 upscalerProfile,
                 differences,
                 logger,
-                cancellationToken
+                cancellationToken,
+                freshOriginals,
+                chapter.Id
             );
             _ = chapterChangedNotifier.Notify(chapter, true);
         }
@@ -266,7 +308,9 @@ public class RepairUpscaleTask : BaseTask, IChapterTask
         UpscalerProfile profile,
         PageDifferenceResult differences,
         ILogger logger,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        OriginalArchiveIndex protectedOriginals,
+        int ownerChapterId
     )
     {
         var repairContext = repairService.PrepareRepairContext(
@@ -316,7 +360,13 @@ public class RepairUpscaleTask : BaseTask, IChapterTask
             // Progress.StatusMessage = "Packaging repaired CBZ";
 
             // Use the repair service to merge results
-            repairService.MergeRepairResults(repairContext, upscaledPath, logger);
+            repairService.MergeRepairResults(
+                repairContext,
+                upscaledPath,
+                logger,
+                protectedOriginals,
+                ownerChapterId
+            );
 
             logger.LogInformation(
                 "Successfully repaired chapter with {missingCount} missing pages and {extraCount} extra pages removed",

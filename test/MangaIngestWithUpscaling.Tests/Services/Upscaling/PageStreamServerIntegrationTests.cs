@@ -22,6 +22,7 @@ using MangaIngestWithUpscaling.Services.RepairServices;
 using MangaIngestWithUpscaling.Services.Upscaling;
 using MangaIngestWithUpscaling.Shared.Configuration;
 using MangaIngestWithUpscaling.Shared.Data.Analysis;
+using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.Analysis;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.ImageProcessing;
@@ -83,6 +84,7 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
     private SharedUpscalerProfile _profile = null!;
     private ISplitProcessingService _splitProcessing = null!;
     private IMetadataHandlingService _metadata = null!;
+    private MutableFileSystem _fileSystem = null!;
 
     // Fixed engine identities so the raw-RPC manifest requests, the manual spool seeding and the
     // real PageStreamClient all agree on the engine.
@@ -178,7 +180,8 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
             sp.GetRequiredService<PageStreamSpool>()
         ));
         builder.Services.AddSingleton<PageContextCache>();
-        var fileSystem = new GenericFileSystem();
+        _fileSystem = new MutableFileSystem();
+        IFileSystem fileSystem = _fileSystem;
         builder.Services.AddSingleton<IUpscalerJsonHandlingService>(
             new UpscalerJsonHandlingService(
                 Substitute.For<ILogger<UpscalerJsonHandlingService>>(),
@@ -187,6 +190,16 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
         );
         builder.Services.AddSingleton<IFileSystem>(fileSystem);
         _metadata = Substitute.For<IMetadataHandlingService>();
+        _metadata
+            .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
+            .Returns(Task.FromResult(new ExtractedMetadata("Series", "Chapter 1", "1")));
+        var readMetadata = new MetadataHandlingService(
+            Substitute.For<ILogger<MetadataHandlingService>>(),
+            fileSystem
+        );
+        _metadata
+            .ReadComicInfoAsync(Arg.Any<string>())
+            .Returns(ci => readMetadata.ReadComicInfoAsync(ci.Arg<string>()));
         builder.Services.AddSingleton(_metadata);
         builder.Services.AddSingleton(Substitute.For<IImageResizeService>());
         builder.Services.AddScoped<IRepairService, RepairService>();
@@ -269,6 +282,64 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
 
     [Fact]
     [Trait("Category", "Integration")]
+    public async Task StagingFailure_PreservesExistingDestination_KeepsSpoolAndDoesNotCompleteTask()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Directory.CreateDirectory(Path.GetDirectoryName(_upscaledPath)!);
+        using (ZipArchive existing = ZipFile.Open(_upscaledPath, ZipArchiveMode.Create))
+        {
+            WriteEntry(existing, "001.webp", new byte[] { 9, 9, 9 });
+            WriteEntry(existing, "002.webp", new byte[] { 8, 8, 8 });
+        }
+
+        byte[] existingBytes = await File.ReadAllBytesAsync(_upscaledPath, ct);
+        _fileSystem.OnMove = (_, destination, _) =>
+            Path.GetFileName(destination)
+                .StartsWith(TempSiblingPath.StagedSafetyPrefix, StringComparison.Ordinal)
+                ? new IOException("simulated staging storage failure")
+                : null;
+
+        var client = new RemoteUpscalingServiceClient(_channel);
+        var worker = new FakeWorkerClient();
+        var sut = CreatePageStreamClient(worker);
+        try
+        {
+            await sut.RunAsync(client, _taskId, _profile, ct);
+        }
+        catch (Exception)
+        {
+            // The worker surfaces the failed finalize; server-side state is what this asserts.
+        }
+
+        // The existing destination is preserved byte-for-byte and no durable staged artifact or
+        // transient build temp was silently left as the only copy with a completed task.
+        Assert.Equal(existingBytes, await File.ReadAllBytesAsync(_upscaledPath, ct));
+        Assert.Empty(
+            Directory.GetFiles(
+                Path.GetDirectoryName(_upscaledPath)!,
+                TempSiblingPath.StagedSafetyPrefix + "*"
+            )
+        );
+        Assert.Empty(Directory.GetFiles(Path.GetDirectoryName(_upscaledPath)!, ".upscaled_*.tmp"));
+
+        PageStreamSpool spool = _app.Services.GetRequiredService<PageStreamSpool>();
+        PageStreamSession? session = spool.TryGetSession(_taskId);
+        Assert.NotNull(session);
+        Assert.Equal(
+            new[] { 0, 1 },
+            spool.GetCompletedPages(session!).OrderBy(index => index).ToArray()
+        );
+
+        await using ApplicationDbContext context = await _database.CreateContextAsync(ct);
+        PersistedTask task = await context.PersistedTasks.FirstAsync(t => t.Id == _taskId, ct);
+        Assert.NotEqual(PersistedTaskStatus.Completed, task.Status);
+        Assert.NotEqual(PersistedTaskStatus.Failed, task.Status);
+        Chapter chapter = await context.Chapters.FirstAsync(c => c.Id == _chapterId, ct);
+        Assert.False(chapter.IsUpscaled);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
     public async Task StreamsAChapterOverRealGrpcAndMarksItUpscaled()
     {
         var client = new RemoteUpscalingServiceClient(_channel);
@@ -311,7 +382,7 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
 
     [Fact]
     [Trait("Category", "Integration")]
-    public async Task ExistingDestinationWithDifferentPages_IsReplacedByUpscaledOutput()
+    public async Task ExistingDestinationWithDifferentPages_IsPreservedAndNewOutputStagedForRecovery()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         Directory.CreateDirectory(Path.GetDirectoryName(_upscaledPath)!);
@@ -321,7 +392,16 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
             WriteEntry(stale, "002.webp", new byte[] { 8, 8, 8 });
         }
 
-        _metadata.PagesEqualAsync(_sourcePath, _upscaledPath).Returns(false);
+        int libraryId;
+        await using (ApplicationDbContext context = await _database.CreateContextAsync(ct))
+        {
+            libraryId = await context
+                .Libraries.Where(l =>
+                    l.MangaSeries.Any(m => m.Chapters.Any(c => c.Id == _chapterId))
+                )
+                .Select(l => l.Id)
+                .FirstAsync(ct);
+        }
 
         var client = new RemoteUpscalingServiceClient(_channel);
         var worker = new FakeWorkerClient();
@@ -329,38 +409,110 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
 
         await sut.RunAsync(client, _taskId, _profile, ct);
 
-        // The existing destination does not match the source page set, so the guard must not adopt
-        // it; the worker's assembled output replaces it.
         Assert.Equal(2, worker.ProcessedPages);
-        using ZipArchive result = ZipFile.OpenRead(_upscaledPath);
-        Assert.Equal(new byte[] { 3, 2, 1 }, ReadEntry(result, "001.webp"));
-        Assert.Equal(new byte[] { 6, 5, 4 }, ReadEntry(result, "002.webp"));
-        await _metadata.Received(1).PagesEqualAsync(_sourcePath, _upscaledPath);
+        // The unverified existing destination is preserved byte-for-byte.
+        using (ZipArchive existing = ZipFile.OpenRead(_upscaledPath))
+        {
+            Assert.Equal(new byte[] { 9, 9, 9 }, ReadEntry(existing, "001.webp"));
+            Assert.Equal(new byte[] { 8, 8, 8 }, ReadEntry(existing, "002.webp"));
+        }
+
+        // The worker's assembled output is preserved at a durable staged sibling.
+        string[] staged = Directory.GetFiles(
+            Path.GetDirectoryName(_upscaledPath)!,
+            ".miwu-staged-*"
+        );
+        string stagedPath = Assert.Single(staged);
+        using (ZipArchive stagedZip = ZipFile.OpenRead(stagedPath))
+        {
+            Assert.Equal(new byte[] { 3, 2, 1 }, ReadEntry(stagedZip, "001.webp"));
+            Assert.Equal(new byte[] { 6, 5, 4 }, ReadEntry(stagedZip, "002.webp"));
+            Assert.Contains(stagedZip.Entries, e => e.FullName == "upscaler.json");
+        }
+
+        await _metadata
+            .DidNotReceive()
+            .WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>());
 
         await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
         Chapter verified = await verify
             .Chapters.Include(c => c.Manga)
             .FirstAsync(c => c.Id == _chapterId, ct);
-        Assert.True(verified.IsUpscaled);
+        Assert.False(verified.IsUpscaled);
         PersistedTask task = await verify.PersistedTasks.FirstAsync(t => t.Id == _taskId, ct);
         Assert.Equal(PersistedTaskStatus.Completed, task.Status);
+        List<PersistedTask> allTasks = await verify.PersistedTasks.AsNoTracking().ToListAsync(ct);
+        Assert.Contains(allTasks, t =>
+            t.Data is LibraryIntegrityCheckTask check
+            && check.LibraryId == libraryId
+            && t.Status == PersistedTaskStatus.Pending
+        );
     }
 
     [Fact]
     [Trait("Category", "Integration")]
-    public async Task IntentionalReupscale_WithNewProfile_OverwritesExistingDestinationInsteadOfAdoptingIt()
+    public async Task ExistingEqualButUnverifiedDestination_IsPreservedAndNewOutputStaged()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         Directory.CreateDirectory(Path.GetDirectoryName(_upscaledPath)!);
+        // Same page stems (so the old page-name equality guard would have adopted/replaced it) but
+        // no valid upscaler marker or matching chapter metadata.
         using (ZipArchive stale = ZipFile.Open(_upscaledPath, ZipArchiveMode.Create))
         {
             WriteEntry(stale, "001.webp", new byte[] { 9, 9, 9 });
             WriteEntry(stale, "002.webp", new byte[] { 8, 8, 8 });
         }
 
-        // Page names match the source, so an unconditional adopted-target guard would keep the
-        // stale bytes while claiming the new profile.
         _metadata.PagesEqualAsync(_sourcePath, _upscaledPath).Returns(true);
+
+        var client = new RemoteUpscalingServiceClient(_channel);
+        var worker = new FakeWorkerClient();
+        var sut = CreatePageStreamClient(worker);
+
+        await sut.RunAsync(client, _taskId, _profile, ct);
+
+        using (ZipArchive existing = ZipFile.OpenRead(_upscaledPath))
+        {
+            Assert.Equal(new byte[] { 9, 9, 9 }, ReadEntry(existing, "001.webp"));
+            Assert.Equal(new byte[] { 8, 8, 8 }, ReadEntry(existing, "002.webp"));
+        }
+
+        string[] staged = Directory.GetFiles(
+            Path.GetDirectoryName(_upscaledPath)!,
+            ".miwu-staged-*"
+        );
+        string stagedPath = Assert.Single(staged);
+        using (ZipArchive stagedZip = ZipFile.OpenRead(stagedPath))
+        {
+            Assert.Equal(new byte[] { 3, 2, 1 }, ReadEntry(stagedZip, "001.webp"));
+            Assert.Equal(new byte[] { 6, 5, 4 }, ReadEntry(stagedZip, "002.webp"));
+        }
+
+        await _metadata
+            .DidNotReceive()
+            .WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>());
+
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Chapter verified = await verify
+            .Chapters.Include(c => c.Manga)
+            .FirstAsync(c => c.Id == _chapterId, ct);
+        Assert.False(verified.IsUpscaled);
+        PersistedTask task = await verify.PersistedTasks.FirstAsync(t => t.Id == _taskId, ct);
+        Assert.Equal(PersistedTaskStatus.Completed, task.Status);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task IntentionalReupscale_WithNewProfile_ReplacesVerifiedPreviousArchiveWithRecoverableBackup()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Directory.CreateDirectory(Path.GetDirectoryName(_upscaledPath)!);
+        WriteCbz(
+            _upscaledPath,
+            new[] { ("001.webp", new byte[] { 9, 9, 9 }), ("002.webp", new byte[] { 8, 8, 8 }) },
+            ComicInfoXml("Series", "Chapter 1", "1"),
+            ValidUpscalerJson
+        );
 
         var newProfile = new SharedUpscalerProfile
         {
@@ -400,9 +552,23 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
         await sut.RunAsync(client, reupscaleTaskId, newProfile, ct);
 
         Assert.Equal(2, worker.ProcessedPages);
-        using ZipArchive result = ZipFile.OpenRead(_upscaledPath);
-        Assert.Equal(new byte[] { 3, 2, 1 }, ReadEntry(result, "001.webp"));
-        Assert.Equal(new byte[] { 6, 5, 4 }, ReadEntry(result, "002.webp"));
+        using (ZipArchive result = ZipFile.OpenRead(_upscaledPath))
+        {
+            Assert.Equal(new byte[] { 3, 2, 1 }, ReadEntry(result, "001.webp"));
+            Assert.Equal(new byte[] { 6, 5, 4 }, ReadEntry(result, "002.webp"));
+        }
+
+        // The previous verified upscale is preserved in a durable backup sibling.
+        string[] backups = Directory.GetFiles(
+            Path.GetDirectoryName(_upscaledPath)!,
+            ".miwu-backup-*"
+        );
+        string backupPath = Assert.Single(backups);
+        using (ZipArchive backup = ZipFile.OpenRead(backupPath))
+        {
+            Assert.Equal(new byte[] { 9, 9, 9 }, ReadEntry(backup, "001.webp"));
+            Assert.Equal(new byte[] { 8, 8, 8 }, ReadEntry(backup, "002.webp"));
+        }
 
         await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
         Chapter verified = await verify
@@ -410,6 +576,80 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
             .FirstAsync(c => c.Id == _chapterId, ct);
         Assert.True(verified.IsUpscaled);
         Assert.Equal(newProfile.Id, verified.UpscalerProfileId);
+        PersistedTask persistedTask = await verify.PersistedTasks.FirstAsync(
+            t => t.Id == reupscaleTaskId,
+            ct
+        );
+        Assert.Equal(PersistedTaskStatus.Completed, persistedTask.Status);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task IntentionalReupscale_WithUnverifiedExistingDestination_PreservesItAndStagesNewOutput()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Directory.CreateDirectory(Path.GetDirectoryName(_upscaledPath)!);
+        using (ZipArchive stale = ZipFile.Open(_upscaledPath, ZipArchiveMode.Create))
+        {
+            WriteEntry(stale, "001.webp", new byte[] { 9, 9, 9 });
+            WriteEntry(stale, "002.webp", new byte[] { 8, 8, 8 });
+        }
+
+        var newProfile = new SharedUpscalerProfile
+        {
+            Name = "Updated profile",
+            CompressionFormat = SharedCompressionFormat.Webp,
+            ScalingFactor = SharedScaleFactor.TwoX,
+            Quality = 75,
+        };
+        int reupscaleTaskId;
+        await using (ApplicationDbContext context = await _database.CreateContextAsync(ct))
+        {
+            context.UpscalerProfiles.Add(newProfile);
+            await context.SaveChangesAsync(ct);
+            var task = new PersistedTask
+            {
+                Data = new UpscaleTask
+                {
+                    ChapterId = _chapterId,
+                    UpscalerProfileId = newProfile.Id,
+                    UpdateIfProfileNew = true,
+                },
+                Status = PersistedTaskStatus.Pending,
+            };
+            context.PersistedTasks.Add(task);
+            await context.SaveChangesAsync(ct);
+            reupscaleTaskId = task.Id;
+        }
+
+        var client = new RemoteUpscalingServiceClient(_channel);
+        var worker = new FakeWorkerClient();
+        var sut = CreatePageStreamClient(worker);
+
+        await sut.RunAsync(client, reupscaleTaskId, newProfile, ct);
+
+        using (ZipArchive existing = ZipFile.OpenRead(_upscaledPath))
+        {
+            Assert.Equal(new byte[] { 9, 9, 9 }, ReadEntry(existing, "001.webp"));
+            Assert.Equal(new byte[] { 8, 8, 8 }, ReadEntry(existing, "002.webp"));
+        }
+
+        string[] staged = Directory.GetFiles(
+            Path.GetDirectoryName(_upscaledPath)!,
+            ".miwu-staged-*"
+        );
+        string stagedPath = Assert.Single(staged);
+        using (ZipArchive stagedZip = ZipFile.OpenRead(stagedPath))
+        {
+            Assert.Equal(new byte[] { 3, 2, 1 }, ReadEntry(stagedZip, "001.webp"));
+            Assert.Equal(new byte[] { 6, 5, 4 }, ReadEntry(stagedZip, "002.webp"));
+        }
+
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Chapter verified = await verify
+            .Chapters.Include(c => c.Manga)
+            .FirstAsync(c => c.Id == _chapterId, ct);
+        Assert.False(verified.IsUpscaled);
         PersistedTask persistedTask = await verify.PersistedTasks.FirstAsync(
             t => t.Id == reupscaleTaskId,
             ct
@@ -438,8 +678,9 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
             WriteEntry(
                 zip,
                 "ComicInfo.xml",
-                "<ComicInfo><Title>Chapter 1</Title><Series>Old Series</Series><Number>1</Number></ComicInfo>"u8.ToArray()
+                Encoding.UTF8.GetBytes(ComicInfoXml(newSeries, "Chapter 1", "1"))
             );
+            WriteEntry(zip, "upscaler.json", Encoding.UTF8.GetBytes(ValidUpscalerJson));
         }
 
         await using (ApplicationDbContext context = await _database.CreateContextAsync(ct))
@@ -586,8 +827,9 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
             WriteEntry(
                 zip,
                 "ComicInfo.xml",
-                "<ComicInfo><Title>Chapter 1</Title><Series>Old Series</Series><Number>1</Number></ComicInfo>"u8.ToArray()
+                Encoding.UTF8.GetBytes(ComicInfoXml(newSeries, "Chapter 1", "1"))
             );
+            WriteEntry(zip, "upscaler.json", Encoding.UTF8.GetBytes(ValidUpscalerJson));
         }
 
         // Production rename order commits the DB row before moving the original. During the final
@@ -633,7 +875,6 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
         using ZipArchive result = ZipFile.OpenRead(newDestination);
         Assert.Equal(new byte[] { 9, 9, 9 }, ReadEntry(result, "001.webp"));
         Assert.Equal(new byte[] { 8, 8, 8 }, ReadEntry(result, "002.webp"));
-        await _metadata.Received(1).PagesEqualAsync(_sourcePath, newDestination);
         await _metadata
             .Received(1)
             .WriteComicInfoAsync(
@@ -895,6 +1136,82 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
         );
     }
 
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CrossChapterInternalSymlink_IsRefusedAndPreservesBothOriginalsWithoutMetadata()
+    {
+        Assert.SkipWhen(
+            OperatingSystem.IsWindows(),
+            "Symbolic links require elevated privileges on Windows."
+        );
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string otherOriginal = Path.Combine(_root, "not_upscaled", "Series", "Other.cbz");
+        Directory.CreateDirectory(Path.GetDirectoryName(otherOriginal)!);
+        CreateSourceCbz(otherOriginal);
+        byte[] otherOriginalBytes = await File.ReadAllBytesAsync(otherOriginal, ct);
+
+        int otherChapterId;
+        await using (ApplicationDbContext seed = await _database.CreateContextAsync(ct))
+        {
+            Library library = await seed
+                .Libraries.Include(l => l.MangaSeries)
+                    .ThenInclude(m => m.Chapters)
+                .FirstAsync(
+                    l => l.MangaSeries.Any(m => m.Chapters.Any(c => c.Id == _chapterId)),
+                    ct
+                );
+            Manga manga = library.MangaSeries.First(m => m.Chapters.Any(c => c.Id == _chapterId));
+            var other = new Chapter
+            {
+                Manga = manga,
+                FileName = "Other.cbz",
+                RelativePath = Path.Combine("Series", "Other.cbz"),
+            };
+            seed.Chapters.Add(other);
+            await seed.SaveChangesAsync(ct);
+            otherChapterId = other.Id;
+        }
+
+        Directory.CreateDirectory(Path.GetDirectoryName(_upscaledPath)!);
+        bool linked = TryCreateFileLink(_upscaledPath, otherOriginal);
+        Assert.SkipWhen(!linked, "Symbolic links are not supported in this environment.");
+        Assert.NotNull(new FileInfo(_upscaledPath).LinkTarget);
+
+        var client = new RemoteUpscalingServiceClient(_channel);
+        var worker = new FakeWorkerClient();
+        var sut = CreatePageStreamClient(worker);
+
+        try
+        {
+            await sut.RunAsync(client, _taskId, _profile, ct);
+        }
+        catch (Exception)
+        {
+            // The worker may surface the server-side task failure; persisted/untouched files are
+            // what this test asserts.
+        }
+
+        Assert.True(File.Exists(_upscaledPath));
+        Assert.NotNull(new FileInfo(_upscaledPath).LinkTarget);
+        Assert.Equal(otherOriginalBytes, await File.ReadAllBytesAsync(otherOriginal, ct));
+        await _metadata
+            .DidNotReceive()
+            .WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>());
+        await _metadata.DidNotReceive().GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>());
+
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Chapter verified = await verify
+            .Chapters.Include(c => c.Manga)
+            .FirstAsync(c => c.Id == _chapterId, ct);
+        Assert.False(verified.IsUpscaled);
+        Chapter verifiedOther = await verify
+            .Chapters.Include(c => c.Manga)
+            .FirstAsync(c => c.Id == otherChapterId, ct);
+        Assert.Equal("Series/Other.cbz", verifiedOther.RelativePath.Replace('\\', '/'));
+        PersistedTask task = await verify.PersistedTasks.FirstAsync(t => t.Id == _taskId, ct);
+        Assert.Equal(PersistedTaskStatus.Failed, task.Status);
+    }
+
     private static bool TryCreateDirectoryLink(string linkPath, string targetPath)
     {
         try
@@ -911,6 +1228,60 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
             )
         {
             return false;
+        }
+    }
+
+    private static bool TryCreateFileLink(string linkPath, string targetPath)
+    {
+        try
+        {
+            File.CreateSymbolicLink(linkPath, targetPath);
+            return true;
+        }
+        catch (Exception ex)
+            when (ex
+                    is IOException
+                        or UnauthorizedAccessException
+                        or PlatformNotSupportedException
+                        or System.Security.SecurityException
+            )
+        {
+            return false;
+        }
+    }
+
+    private const string ValidUpscalerJson =
+        "{\"name\":\"test\",\"upscalerMethod\":0,\"scalingFactor\":2,\"compressionFormat\":1,\"quality\":80}";
+
+    private static string ComicInfoXml(string series, string title, string number) =>
+        $"<ComicInfo><Title>{title}</Title><Series>{series}</Series><Number>{number}</Number></ComicInfo>";
+
+    private static void WriteCbz(
+        string path,
+        IEnumerable<(string Name, byte[] Data)> pages,
+        string? comicInfoXml = null,
+        string? upscalerJson = null
+    )
+    {
+        if (File.Exists(path))
+        {
+            File.Delete(path);
+        }
+
+        using ZipArchive zip = ZipFile.Open(path, ZipArchiveMode.Create);
+        foreach ((string name, byte[] data) in pages)
+        {
+            WriteEntry(zip, name, data);
+        }
+
+        if (comicInfoXml is not null)
+        {
+            WriteEntry(zip, "ComicInfo.xml", Encoding.UTF8.GetBytes(comicInfoXml));
+        }
+
+        if (upscalerJson is not null)
+        {
+            WriteEntry(zip, "upscaler.json", Encoding.UTF8.GetBytes(upscalerJson));
         }
     }
 
@@ -2467,6 +2838,36 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
         );
         await call.RequestStream.CompleteAsync();
         return await call.ResponseAsync;
+    }
+
+    /// <summary>
+    /// Real filesystem with an optional per-move failure injection for storage-failure tests.
+    /// </summary>
+    private sealed class MutableFileSystem : IFileSystem
+    {
+        private readonly GenericFileSystem _inner = new();
+
+        public Func<string, string, bool, Exception?>? OnMove { get; set; }
+
+        public void ApplyPermissions(string path) => _inner.ApplyPermissions(path);
+
+        public void CreateDirectory(string path) => _inner.CreateDirectory(path);
+
+        public void Move(string sourceFileName, string destFileName) =>
+            Move(sourceFileName, destFileName, overwrite: false);
+
+        public void Move(string sourceFileName, string destFileName, bool overwrite)
+        {
+            Exception? exception = OnMove?.Invoke(sourceFileName, destFileName, overwrite);
+            if (exception is not null)
+            {
+                throw exception;
+            }
+
+            _inner.Move(sourceFileName, destFileName, overwrite);
+        }
+
+        public bool FileExists(string path) => _inner.FileExists(path);
     }
 
     /// <summary>

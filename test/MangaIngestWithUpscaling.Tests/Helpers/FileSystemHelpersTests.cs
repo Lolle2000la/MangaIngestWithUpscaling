@@ -53,4 +53,33 @@ public class FileSystemHelpersTests : IDisposable
         Assert.False(Directory.Exists(emptyNested));
         Assert.True(Directory.Exists(keep));
     }
+
+    [Fact]
+    public void DeleteIfEmpty_DeletesAnEmptyDirectory()
+    {
+        string empty = Path.Combine(_tempRoot, "empty");
+        Directory.CreateDirectory(empty);
+
+        bool deleted = FileSystemHelpers.DeleteIfEmpty(empty, _logger);
+
+        Assert.True(deleted);
+        Assert.False(Directory.Exists(empty));
+    }
+
+    [Fact]
+    public void DeleteIfEmpty_PreservesADirectoryContainingSafetyArtifacts()
+    {
+        string quarantine = Path.Combine(_tempRoot, "quarantine");
+        Directory.CreateDirectory(quarantine);
+        string deleteTemp = Path.Combine(quarantine, ".miwu-delete-0123456789abcdef.tmp");
+        File.WriteAllText(deleteTemp, "duplicate chapter bytes awaiting recovery");
+        string staged = Path.Combine(_tempRoot, "staged");
+        Directory.CreateDirectory(staged);
+        File.WriteAllText(Path.Combine(staged, ".miwu-staged-0123456789abcdef.cbz"), "staged");
+
+        Assert.False(FileSystemHelpers.DeleteIfEmpty(quarantine, _logger));
+        Assert.False(FileSystemHelpers.DeleteIfEmpty(staged, _logger));
+        Assert.True(File.Exists(deleteTemp));
+        Assert.True(Directory.Exists(staged));
+    }
 }

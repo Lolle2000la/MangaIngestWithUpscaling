@@ -56,10 +56,10 @@ public class MangaLibraryMover(
             logger,
             cancellationToken
         );
-        if (rootDecision.Action == ArchiveMutationDecision.Refuse)
+        if (rootDecision.Action != ArchiveMutationDecision.Proceed)
         {
             logger.LogError(
-                "Refusing to move manga {MangaId} ({PrimaryTitle}) from library {SourceLibraryId} to library {TargetLibraryId}: the source and target not-upscaled roots are the same or aliased: {Reason}. No files or database rows were changed.",
+                "Refusing to move manga {MangaId} ({PrimaryTitle}) from library {SourceLibraryId} to library {TargetLibraryId}: the source and target not-upscaled roots are the same, aliased or unavailable: {Reason}. No files or database rows were changed.",
                 manga.Id,
                 manga.PrimaryTitle,
                 oldLibrary.Id,
@@ -78,10 +78,10 @@ public class MangaLibraryMover(
                     logger,
                     cancellationToken
                 );
-            if (oldRootsDecision.Action == ArchiveMutationDecision.Refuse)
+            if (oldRootsDecision.Action != ArchiveMutationDecision.Proceed)
             {
                 logger.LogError(
-                    "Refusing to move manga {MangaId} ({PrimaryTitle}): source library {SourceLibraryId} has equal or aliased roots: {Reason}. No files or database rows were changed.",
+                    "Refusing to move manga {MangaId} ({PrimaryTitle}): source library {SourceLibraryId} has equal, aliased or unavailable roots: {Reason}. No files or database rows were changed.",
                     manga.Id,
                     manga.PrimaryTitle,
                     oldLibrary.Id,
@@ -100,10 +100,10 @@ public class MangaLibraryMover(
                     logger,
                     cancellationToken
                 );
-            if (targetRootsDecision.Action == ArchiveMutationDecision.Refuse)
+            if (targetRootsDecision.Action != ArchiveMutationDecision.Proceed)
             {
                 logger.LogError(
-                    "Refusing to move manga {MangaId} ({PrimaryTitle}): target library {TargetLibraryId} has equal or aliased roots: {Reason}. No files or database rows were changed.",
+                    "Refusing to move manga {MangaId} ({PrimaryTitle}): target library {TargetLibraryId} has equal, aliased or unavailable roots: {Reason}. No files or database rows were changed.",
                     manga.Id,
                     manga.PrimaryTitle,
                     targetLibrary.Id,
@@ -113,11 +113,29 @@ public class MangaLibraryMover(
             }
         }
 
-        // Now we can change the library references on the manga entity.
-        manga.Library = targetLibrary;
-        manga.LibraryId = targetLibrary.Id;
-
-        await dbContext.SaveChangesAsync(cancellationToken);
+        OriginalArchiveIndex sourceOriginals = await OriginalArchiveIndex.LoadForLibraryAsync(
+            dbContext,
+            oldLibrary,
+            cancellationToken
+        );
+        OriginalArchiveIndex targetOriginals = await OriginalArchiveIndex.LoadForLibraryAsync(
+            dbContext,
+            targetLibrary,
+            cancellationToken
+        );
+        if (!sourceOriginals.IsComplete || !targetOriginals.IsComplete)
+        {
+            logger.LogError(
+                "Refusing to move manga {MangaId} ({PrimaryTitle}) from library {SourceLibraryId} to library {TargetLibraryId}: the original archive index is incomplete (source: {SourceReason}, target: {TargetReason}). No files or database rows were changed.",
+                manga.Id,
+                manga.PrimaryTitle,
+                oldLibrary.Id,
+                targetLibrary.Id,
+                sourceOriginals.FailureReason ?? "none",
+                targetOriginals.FailureReason ?? "none"
+            );
+            return;
+        }
 
         // Let's get all the target paths we need and ensure they exist.
         // This is where we will move the chapters to.
@@ -125,10 +143,6 @@ public class MangaLibraryMover(
             targetLibrary.NotUpscaledLibraryPath,
             manga.PrimaryTitle
         );
-        if (!Directory.Exists(targetNotUpscaledLibraryPath))
-        {
-            fileSystem.CreateDirectory(targetNotUpscaledLibraryPath);
-        }
 
         var targetUpscaledLibraryPath =
             targetLibrary.UpscaledLibraryPath == null
@@ -137,46 +151,265 @@ public class MangaLibraryMover(
                     targetLibrary.UpscaledLibraryPath,
                     manga.PrimaryTitle
                 );
+
+        // Pre-flight: validate every original move path and protected-original identity before any
+        // file or database mutation. A source must be the chapter's own original in the source
+        // library and the target must be distinct from every original in the target library; an
+        // existing target is never overwritten.
+        var movePlan = new List<ChapterMovePlan>();
+        foreach (var chapter in manga.Chapters)
+        {
+            if (
+                !ChapterArchivePath.TryResolveForMutation(
+                    chapter,
+                    oldLibrary.NotUpscaledLibraryPath,
+                    out string sourcePath,
+                    out string sourcePathError
+                )
+            )
+            {
+                logger.LogError(
+                    "Refusing to move chapter {FileName} from library {SourceLibraryId}: {Error}. No files or database rows were changed.",
+                    chapter.FileName,
+                    oldLibrary.Id,
+                    sourcePathError
+                );
+                return;
+            }
+
+            string targetRelativePath = ChapterArchivePath.Relative(
+                manga.PrimaryTitle,
+                chapter.FileName
+            );
+            if (
+                !ChapterArchivePath.TryResolveForMutation(
+                    targetLibrary.NotUpscaledLibraryPath,
+                    targetRelativePath,
+                    out string targetPath,
+                    out string targetPathError
+                )
+            )
+            {
+                logger.LogError(
+                    "Refusing to move chapter {FileName} to library {TargetLibraryId}: {Error}. No files or database rows were changed.",
+                    chapter.FileName,
+                    targetLibrary.Id,
+                    targetPathError
+                );
+                return;
+            }
+
+            ArchiveDecision sourceDecision = sourceOriginals.Evaluate(
+                sourcePath,
+                chapter.Id,
+                operationTargetsOwnOriginal: true,
+                logger
+            );
+            if (sourceDecision.Action != ArchiveMutationDecision.Proceed)
+            {
+                logger.LogError(
+                    "Refusing to move chapter {FileName} ({ChapterId}) from {SourcePath}: {Reason}. No files or database rows were changed.",
+                    chapter.FileName,
+                    chapter.Id,
+                    sourcePath,
+                    sourceDecision.Reason
+                );
+                return;
+            }
+
+            ArchiveDecision targetDecision = targetOriginals.Evaluate(
+                targetPath,
+                chapter.Id,
+                operationTargetsOwnOriginal: false,
+                logger
+            );
+            if (targetDecision.Action != ArchiveMutationDecision.Proceed)
+            {
+                logger.LogError(
+                    "Refusing to move chapter {FileName} ({ChapterId}) to {TargetPath}: {Reason}. No files or database rows were changed.",
+                    chapter.FileName,
+                    chapter.Id,
+                    targetPath,
+                    targetDecision.Reason
+                );
+                return;
+            }
+
+            if (File.Exists(targetPath) || fileSystem.FileExists(targetPath))
+            {
+                logger.LogError(
+                    "Refusing to move chapter {FileName} to {TargetPath}: the target already exists and would be overwritten. No files or database rows were changed.",
+                    chapter.FileName,
+                    targetPath
+                );
+                return;
+            }
+
+            if (!(File.Exists(sourcePath) || fileSystem.FileExists(sourcePath)))
+            {
+                logger.LogError(
+                    "Refusing to move chapter {FileName}: the source archive {SourcePath} does not exist. No files or database rows were changed.",
+                    chapter.FileName,
+                    sourcePath
+                );
+                return;
+            }
+
+            movePlan.Add(new ChapterMovePlan(chapter, sourcePath, targetPath, targetRelativePath));
+        }
+
+        if (!Directory.Exists(targetNotUpscaledLibraryPath))
+        {
+            fileSystem.CreateDirectory(targetNotUpscaledLibraryPath);
+        }
+
         if (targetUpscaledLibraryPath != null && !Directory.Exists(targetUpscaledLibraryPath))
         {
             fileSystem.CreateDirectory(targetUpscaledLibraryPath);
         }
 
-        // Now we can move the chapters that are not upscaled.
+        // Perform every file move before touching the database. Each move runs through the guarded
+        // cross-root original boundary (source proven this chapter's own original under the source
+        // library root, target proven distinct from every original under the target library root,
+        // never overwriting, verified after the move). The boundary invalidates the indexes after
+        // a move, so reload the complete indexes from the still-unchanged database before the next
+        // move and fold in the targets already moved. On any failure attempt to move already-moved
+        // files back to their source paths and abort, preserving both sides.
+        var completedMoves = new List<ChapterMovePlan>();
+        var movedTargetEntries = new List<OriginalArchiveEntry>();
+        var sourceDirectoriesToClean = new List<string>();
+        try
+        {
+            foreach (ChapterMovePlan plan in movePlan)
+            {
+                if (sourceOriginals.IsStale)
+                {
+                    sourceOriginals = await OriginalArchiveIndex.LoadForLibraryAsync(
+                        dbContext,
+                        oldLibrary,
+                        cancellationToken
+                    );
+                    if (!sourceOriginals.IsComplete)
+                    {
+                        throw new InvalidOperationException(
+                            $"Could not reload the source library original archive index before moving chapter '{plan.Chapter.FileName}': {sourceOriginals.FailureReason ?? "incomplete index"}"
+                        );
+                    }
+                }
+
+                if (targetOriginals.IsStale)
+                {
+                    OriginalArchiveIndex reloadedTargetOriginals =
+                        await OriginalArchiveIndex.LoadForLibraryAsync(
+                            dbContext,
+                            targetLibrary,
+                            cancellationToken
+                        );
+                    if (!reloadedTargetOriginals.IsComplete)
+                    {
+                        throw new InvalidOperationException(
+                            $"Could not reload the target library original archive index before moving chapter '{plan.Chapter.FileName}': {reloadedTargetOriginals.FailureReason ?? "incomplete index"}"
+                        );
+                    }
+
+                    targetOriginals =
+                        movedTargetEntries.Count == 0
+                            ? reloadedTargetOriginals
+                            : OriginalArchiveIndex.FromEntries(
+                                reloadedTargetOriginals.Entries.Concat(movedTargetEntries)
+                            );
+                }
+
+                ArchiveDecision moveDecision =
+                    await ArchiveMutationBoundary.MoveOwnedOriginalFileAsync(
+                        fileSystem,
+                        plan.SourcePath,
+                        plan.TargetPath,
+                        oldLibrary.NotUpscaledLibraryPath,
+                        targetLibrary.NotUpscaledLibraryPath,
+                        logger,
+                        sourceOriginals,
+                        targetOriginals,
+                        plan.Chapter.Id,
+                        cancellationToken
+                    );
+                if (moveDecision.Action != ArchiveMutationDecision.Proceed)
+                {
+                    throw new InvalidOperationException(
+                        $"Could not move chapter '{plan.Chapter.FileName}' from '{plan.SourcePath}' to '{plan.TargetPath}': {moveDecision.Reason}"
+                    );
+                }
+
+                completedMoves.Add(plan);
+                movedTargetEntries.Add(new OriginalArchiveEntry(plan.Chapter.Id, plan.TargetPath));
+                sourceDirectoriesToClean.Add(Path.GetDirectoryName(plan.SourcePath)!);
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(
+                ex,
+                "Failed to move manga {MangaId} ({PrimaryTitle}) to library {TargetLibraryId}. Restoring {MovedCount} already-moved chapter file(s) and leaving the database unchanged.",
+                manga.Id,
+                manga.PrimaryTitle,
+                targetLibrary.Id,
+                completedMoves.Count
+            );
+            await RollBackMovesAsync(completedMoves, oldLibrary, targetLibrary);
+            return;
+        }
+
+        // All file moves succeeded; now update the database and save once. A save failure moves the
+        // files back and restores the entity values so the row is never aimed at a missing target.
+        var previousLibrary = oldLibrary;
+        int previousLibraryId = manga.LibraryId;
+        var previousRelativePaths = movePlan.ToDictionary(
+            plan => plan.Chapter,
+            plan => plan.Chapter.RelativePath
+        );
+
+        try
+        {
+            manga.Library = targetLibrary;
+            manga.LibraryId = targetLibrary.Id;
+            foreach (ChapterMovePlan plan in movePlan)
+            {
+                plan.Chapter.RelativePath = plan.TargetRelativePath;
+            }
+
+            await dbContext.SaveChangesAsync(cancellationToken);
+        }
+        catch (Exception ex)
+        {
+            manga.Library = previousLibrary;
+            manga.LibraryId = previousLibraryId;
+            foreach (ChapterMovePlan plan in movePlan)
+            {
+                plan.Chapter.RelativePath = previousRelativePaths[plan.Chapter];
+            }
+
+            logger.LogError(
+                ex,
+                "Failed to save the database changes for moving manga {MangaId} ({PrimaryTitle}) to library {TargetLibraryId}. Restoring {MovedCount} moved chapter file(s) and leaving the row in source library {SourceLibraryId}.",
+                manga.Id,
+                manga.PrimaryTitle,
+                targetLibrary.Id,
+                completedMoves.Count,
+                oldLibrary.Id
+            );
+            await RollBackMovesAsync(completedMoves, oldLibrary, targetLibrary);
+            return;
+        }
+
+        // Only after both the files moved and the database persisted may the old empty directories
+        // be cleaned up and upscaled rename tasks enqueued.
+        foreach (string sourceDirectory in sourceDirectoriesToClean)
+        {
+            FileSystemHelpers.DeleteIfEmpty(sourceDirectory, logger);
+        }
+
         foreach (var chapter in manga.Chapters)
         {
-            // The simple part is moving the not-upscaled mangas.
-            // for that we should first create the target directory if it doesn't exist.
-            var sourcePath = Path.Combine(oldLibrary.NotUpscaledLibraryPath, chapter.RelativePath);
-            var targetPath = Path.Combine(
-                targetNotUpscaledLibraryPath,
-                PathEscaper.EscapeFileName(chapter.FileName)
-            );
-            try
-            {
-                fileSystem.Move(sourcePath, targetPath);
-            }
-            catch (Exception ex)
-            {
-                // We should log the error and continue with the next chapter.
-                logger.LogError(
-                    ex,
-                    "Failed to move chapter {fileName} from {sourcePath} to {targetPath}.",
-                    chapter.FileName,
-                    sourcePath,
-                    targetPath
-                );
-                continue;
-            }
-
-            // We should update the chapter's relative path to reflect the new location.
-            chapter.RelativePath = Path.GetRelativePath(
-                targetLibrary.NotUpscaledLibraryPath,
-                targetPath
-            );
-            // we can also check if we can delete the old directory if empty.
-            FileSystemHelpers.DeleteIfEmpty(Path.GetDirectoryName(sourcePath)!, logger);
-
             // Now we should move the upscaled chapters. Here we have this quite annoying problem that we can't just move the files.
             // They may still be upscaling or have other tasks pending. So what we will do is to enqueue a task to "rename" the chapters.
             // "Renaming" here means to change the metadata to reflect the new title and move the file to the new location, though there is
@@ -199,16 +432,6 @@ public class MangaLibraryMover(
                 oldLibrary.UpscaledLibraryPath,
                 chapter.RelativePath
             ); // this is again only a calculated property.
-
-            // Let's make sure we have all the paths we need. If not, we should log a warning and continue with the next chapter.
-            if (sourceUpscaledPath == null)
-            {
-                logger.LogWarning(
-                    "Upscaled path for chapter {chapterId} is null. Skipping.",
-                    chapter.Id
-                );
-                continue;
-            }
 
             if (targetUpscaledLibraryPath == null)
             {
@@ -237,9 +460,83 @@ public class MangaLibraryMover(
                 )
             );
         }
-
-        // Now we can save the changes to the database.
-        await dbContext.SaveChangesAsync(cancellationToken);
-        // And we are done. The chapters are moved and the database is updated.
     }
+
+    private async Task RollBackMovesAsync(
+        IReadOnlyList<ChapterMovePlan> completedMoves,
+        Library oldLibrary,
+        Library targetLibrary
+    )
+    {
+        for (int i = completedMoves.Count - 1; i >= 0; i--)
+        {
+            ChapterMovePlan plan = completedMoves[i];
+            try
+            {
+                // Rollback must complete even if the caller was cancelled, so it uses no token.
+                OriginalArchiveIndex sourceOriginals =
+                    await OriginalArchiveIndex.LoadForLibraryAsync(
+                        dbContext,
+                        oldLibrary,
+                        CancellationToken.None
+                    );
+                OriginalArchiveIndex targetOriginals =
+                    await OriginalArchiveIndex.LoadForLibraryAsync(
+                        dbContext,
+                        targetLibrary,
+                        CancellationToken.None
+                    );
+                if (!sourceOriginals.IsComplete || !targetOriginals.IsComplete)
+                {
+                    logger.LogError(
+                        "Could not move chapter file {TargetPath} back to {SourcePath} after a failed library move because the original archive index could not be loaded completely (source: {SourceReason}, target: {TargetReason}); both paths were preserved for manual/integrity recovery.",
+                        plan.TargetPath,
+                        plan.SourcePath,
+                        sourceOriginals.FailureReason ?? "complete",
+                        targetOriginals.FailureReason ?? "complete"
+                    );
+                    continue;
+                }
+
+                ArchiveDecision restoreDecision =
+                    await ArchiveMutationBoundary.RestoreMovedOriginalFileAsync(
+                        fileSystem,
+                        plan.TargetPath,
+                        plan.SourcePath,
+                        targetLibrary.NotUpscaledLibraryPath,
+                        oldLibrary.NotUpscaledLibraryPath,
+                        logger,
+                        sourceOriginals,
+                        targetOriginals,
+                        plan.Chapter.Id,
+                        CancellationToken.None
+                    );
+                if (restoreDecision.Action != ArchiveMutationDecision.Proceed)
+                {
+                    logger.LogError(
+                        "Could not move chapter file {TargetPath} back to {SourcePath} after a failed library move: {Reason}. Both paths were preserved for manual/integrity recovery.",
+                        plan.TargetPath,
+                        plan.SourcePath,
+                        restoreDecision.Reason
+                    );
+                }
+            }
+            catch (Exception rollbackEx)
+            {
+                logger.LogError(
+                    rollbackEx,
+                    "Could not move chapter file {TargetPath} back to {SourcePath} after a failed library move; both paths were preserved for manual/integrity recovery.",
+                    plan.TargetPath,
+                    plan.SourcePath
+                );
+            }
+        }
+    }
+
+    private sealed record ChapterMovePlan(
+        Chapter Chapter,
+        string SourcePath,
+        string TargetPath,
+        string TargetRelativePath
+    );
 }

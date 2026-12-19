@@ -4,6 +4,7 @@ using AutoRegisterInject;
 using MangaIngestWithUpscaling.Shared.Configuration;
 using MangaIngestWithUpscaling.Shared.Constants;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.Inference;
 using Microsoft.Extensions.Logging;
@@ -375,7 +376,7 @@ public class OnnxUpscaleEngine(
         // Encoding is CPU-only (and takes seconds for a 4x page). Handing it back as a separate
         // task lets the caller start the next page's inference instead of leaving the GPU idle.
         return Task.Run(
-            () =>
+            async () =>
             {
                 cancellationToken.ThrowIfCancellationRequested();
 
@@ -387,6 +388,10 @@ public class OnnxUpscaleEngine(
                 try
                 {
                     WriteUpscaledPage(upscaled, partial, format, quality);
+                    // Acquire only for the publish move: encoding must not hold the chapter gate.
+                    using IDisposable publishGate = await ChapterArchiveWriteGate
+                        .AcquireAsync(outputPath, cancellationToken)
+                        .ConfigureAwait(false);
                     File.Move(partial, outputPath, overwrite: true);
                 }
                 finally
@@ -769,8 +774,15 @@ public class OnnxUpscaleEngine(
 
             // Overwrite in one step: deleting the destination first would leave a window in which the
             // chapter does not exist at all, and the move itself is atomic because the staged archive
-            // is a sibling on the same volume.
-            File.Move(tempOutCbz, outputCbzPath, overwrite: true);
+            // is a sibling on the same volume. The gate covers only the publish move, not the encoding.
+            using (
+                IDisposable publishGate = await ChapterArchiveWriteGate
+                    .AcquireAsync(outputCbzPath, cancellationToken)
+                    .ConfigureAwait(false)
+            )
+            {
+                File.Move(tempOutCbz, outputCbzPath, overwrite: true);
+            }
         }
         finally
         {

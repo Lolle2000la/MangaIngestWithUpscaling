@@ -1,4 +1,5 @@
 using MangaIngestWithUpscaling.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Shared.Helpers;
 
 namespace MangaIngestWithUpscaling.Helpers;
 
@@ -21,6 +22,9 @@ public static class ChapterArchivePath
     /// <summary>
     /// Absolute path of an existing chapter: its stored relative path resolved against a library
     /// root. Works for both the original and the upscaled library, which share relative paths.
+    /// Read-side only: this does not validate containment — use
+    /// <see cref="TryResolveForMutation(string, string, out string, out string)" /> before any
+    /// mutation.
     /// </summary>
     public static string In(Chapter chapter, string libraryRoot)
     {
@@ -29,7 +33,8 @@ public static class ChapterArchivePath
 
     /// <summary>
     /// Absolute path of a file the library scan located, before it has a chapter row. The scan's
-    /// relative path is the only record of where the file is, so it is resolved as-is.
+    /// relative path is the only record of where the file is, so it is resolved as-is. Read-side
+    /// only; see <see cref="TryResolveForMutation(string, string, out string, out string)" />.
     /// </summary>
     public static string In(string libraryRoot, string relativePath)
     {
@@ -75,6 +80,150 @@ public static class ChapterArchivePath
     public static string RelativeKeepingFileName(string seriesTitle, string fileName)
     {
         return Path.Combine(SeriesDirectoryName(seriesTitle), fileName);
+    }
+
+    /// <summary>
+    /// Validated mutation resolution of a stored relative path under <paramref name="libraryRoot" />.
+    /// Rejects an empty/whitespace root or relative path, rooted/UNC/drive-qualified relative paths,
+    /// any <c>.</c> or <c>..</c> segment, and any normalized full path that is not strictly inside
+    /// the normalized root (at or below the root is not enough: the root itself is rejected, and a
+    /// symlink that resolves outside the root fails containment).
+    /// </summary>
+    public static bool TryResolveForMutation(
+        string libraryRoot,
+        string relativePath,
+        out string fullPath,
+        out string error
+    )
+    {
+        fullPath = string.Empty;
+        error = string.Empty;
+
+        if (string.IsNullOrWhiteSpace(libraryRoot))
+        {
+            error = "the library root is empty or whitespace";
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(relativePath))
+        {
+            error = "the relative path is empty or whitespace";
+            return false;
+        }
+
+        if (IsRootedOrDriveQualified(relativePath))
+        {
+            error =
+                $"the relative path '{relativePath}' is rooted, UNC-qualified or drive-qualified";
+            return false;
+        }
+
+        string[] segments = relativePath.Split(
+            [Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar, '\\', '/'],
+            StringSplitOptions.RemoveEmptyEntries
+        );
+        if (segments.Any(segment => segment is "." or ".."))
+        {
+            error = $"the relative path '{relativePath}' contains a '.' or '..' segment";
+            return false;
+        }
+
+        try
+        {
+            if (!PhysicalPathResolver.TryNormalizeFullPath(libraryRoot, out string fullRoot))
+            {
+                error = $"the library root '{libraryRoot}' is not a valid file system path";
+                return false;
+            }
+
+            string combined = Path.Combine(fullRoot, relativePath);
+            if (!PhysicalPathResolver.TryNormalizeFullPath(combined, out string normalizedFullPath))
+            {
+                error = $"the relative path '{relativePath}' does not resolve to a valid full path";
+                return false;
+            }
+
+            if (!ArchiveFileSafety.IsStrictlyUnderDirectory(normalizedFullPath, fullRoot))
+            {
+                error =
+                    $"the path '{normalizedFullPath}' is not strictly inside the library root '{fullRoot}'";
+                return false;
+            }
+
+            fullPath = normalizedFullPath;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error =
+                $"could not resolve relative path '{relativePath}' under '{libraryRoot}': {ex.Message}";
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Validated mutation resolution of a chapter's stored relative path; see
+    /// <see cref="TryResolveForMutation(string, string, out string, out string)" />.
+    /// </summary>
+    public static bool TryResolveForMutation(
+        Chapter chapter,
+        string libraryRoot,
+        out string fullPath,
+        out string error
+    )
+    {
+        if (chapter is null)
+        {
+            fullPath = string.Empty;
+            error = "the chapter is null";
+            return false;
+        }
+
+        return TryResolveForMutation(libraryRoot, chapter.RelativePath, out fullPath, out error);
+    }
+
+    /// <summary>
+    /// Throwing mutation resolution companion to
+    /// <see cref="TryResolveForMutation(string, string, out string, out string)" />. Throws
+    /// <see cref="InvalidOperationException" /> carrying the validation error when the path is
+    /// rejected.
+    /// </summary>
+    public static string ResolveForMutation(string libraryRoot, string relativePath)
+    {
+        if (
+            !TryResolveForMutation(libraryRoot, relativePath, out string fullPath, out string error)
+        )
+        {
+            throw new InvalidOperationException(error);
+        }
+
+        return fullPath;
+    }
+
+    /// <summary>Throwing mutation resolution companion for a chapter row.</summary>
+    public static string ResolveForMutation(Chapter chapter, string libraryRoot)
+    {
+        if (!TryResolveForMutation(chapter, libraryRoot, out string fullPath, out string error))
+        {
+            throw new InvalidOperationException(error);
+        }
+
+        return fullPath;
+    }
+
+    private static bool IsRootedOrDriveQualified(string relativePath)
+    {
+        if (Path.IsPathRooted(relativePath))
+        {
+            return true;
+        }
+
+        if (relativePath.StartsWith('/') || relativePath.StartsWith('\\'))
+        {
+            return true;
+        }
+
+        return relativePath.Length >= 2 && char.IsLetter(relativePath[0]) && relativePath[1] == ':';
     }
 
     /// <summary>

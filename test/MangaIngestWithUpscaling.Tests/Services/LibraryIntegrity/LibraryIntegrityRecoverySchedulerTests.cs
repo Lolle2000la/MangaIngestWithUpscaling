@@ -45,20 +45,16 @@ public class LibraryIntegrityRecoverySchedulerTests : IAsyncDisposable
             .EnqueueAsync(Arg.Is<LibraryIntegrityCheckTask>(t => t.LibraryId == 42));
     }
 
-    [Theory]
+    [Fact]
     [Trait("Category", "Unit")]
-    [InlineData(PersistedTaskStatus.Pending)]
-    [InlineData(PersistedTaskStatus.Processing)]
-    public async Task TryEnqueueAsync_WhenCheckAlreadyPendingOrProcessing_SkipsWithoutEnqueueing(
-        PersistedTaskStatus existingStatus
-    )
+    public async Task TryEnqueueAsync_WhenCheckAlreadyPending_SkipsWithoutEnqueueing()
     {
         var library = new Library { Id = 42, Name = "Library" };
         _testDb.Context.PersistedTasks.Add(
             new PersistedTask
             {
                 Data = new LibraryIntegrityCheckTask(library),
-                Status = existingStatus,
+                Status = PersistedTaskStatus.Pending,
                 Order = 1,
             }
         );
@@ -74,6 +70,35 @@ public class LibraryIntegrityRecoverySchedulerTests : IAsyncDisposable
 
         Assert.False(enqueued);
         await _taskQueue.DidNotReceive().EnqueueAsync(Arg.Any<LibraryIntegrityCheckTask>());
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task TryEnqueueAsync_WhenCheckIsProcessing_EnqueuesPendingFollowUp()
+    {
+        var library = new Library { Id = 42, Name = "Library" };
+        _testDb.Context.PersistedTasks.Add(
+            new PersistedTask
+            {
+                Data = new LibraryIntegrityCheckTask(library),
+                Status = PersistedTaskStatus.Processing,
+                Order = 1,
+            }
+        );
+        await _testDb.Context.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        bool enqueued = await LibraryIntegrityRecoveryScheduler.TryEnqueueAsync(
+            _testDb.Context,
+            _taskQueue,
+            library,
+            _logger,
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.True(enqueued);
+        await _taskQueue
+            .Received(1)
+            .EnqueueAsync(Arg.Is<LibraryIntegrityCheckTask>(t => t.LibraryId == 42));
     }
 
     [Theory]

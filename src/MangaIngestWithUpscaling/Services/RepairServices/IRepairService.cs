@@ -1,3 +1,4 @@
+using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
@@ -27,8 +28,18 @@ public interface IRepairService
 
     /// <summary>
     /// Merges upscaled missing pages back into the upscaled directory and creates the final CBZ.
+    /// When <paramref name="protectedOriginals" /> is provided it is re-evaluated inside the
+    /// exclusive chapter gate immediately before building/publishing; a refusal or stale/incomplete
+    /// index throws without overwriting anything. The previous destination is backed up to a durable
+    /// <c>.miwu-backup-*</c> sibling and the published archive is verified after the commit.
     /// </summary>
-    void MergeRepairResults(RepairContext context, string finalUpscaledPath, ILogger logger);
+    void MergeRepairResults(
+        RepairContext context,
+        string finalUpscaledPath,
+        ILogger logger,
+        OriginalArchiveIndex? protectedOriginals = null,
+        int ownerChapterId = 0
+    );
 
     /// <summary>
     /// Creates a CBZ file containing all missing pages for batch upscaling.

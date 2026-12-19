@@ -238,9 +238,39 @@ public partial class IngestProcessor(
 
             List<ProcessedChapterInfo> finalProcessedItems = processedItems;
             ChapterMergeResult? mergeResult = null;
+            var pendingIngestPartDeletions = new List<PendingIngestPartDeletion>();
+            OriginalArchiveIndex? ingestMergeOriginals = null;
+
+            if (shouldMergeChapterParts && chapterPartMerger != null)
+            {
+                if (await TryValidateIngestMergeRootsAsync(library, cancellationToken))
+                {
+                    OriginalArchiveIndex candidate = await OriginalArchiveIndex.LoadForLibraryAsync(
+                        dbContext,
+                        library,
+                        cancellationToken
+                    );
+                    if (!candidate.IsComplete || candidate.IsStale)
+                    {
+                        logger.LogError(
+                            "Refusing to merge ingested chapter parts for series {SeriesTitle}: the original archive index is incomplete ({Reason}). All input parts were preserved.",
+                            seriesEntity.PrimaryTitle,
+                            candidate.FailureReason ?? "index is stale"
+                        );
+                    }
+                    else
+                    {
+                        ingestMergeOriginals = candidate;
+                    }
+                }
+            }
 
             // Apply chapter part merging if enabled
-            if (shouldMergeChapterParts && chapterPartMerger != null)
+            if (
+                shouldMergeChapterParts
+                && chapterPartMerger != null
+                && ingestMergeOriginals is not null
+            )
             {
                 // Get all chapter numbers including existing ones and new ones
                 HashSet<string> existingChapterNumbers = seriesEntity
@@ -306,15 +336,38 @@ public partial class IngestProcessor(
                 fileSystem.CreateDirectory(seriesDirectoryPath);
 
                 // Process chapter merging using the new simplified approach
-                mergeResult = await chapterPartMerger.ProcessChapterMergingAsync(
-                    processedItems.Where(p => !p.IsUpscaled).Select(p => p.Renamed).ToList(),
-                    firstItem.IngestRootPath,
-                    seriesDirectoryPath, // Use series directory for merged chapter output
-                    seriesEntity.PrimaryTitle!,
-                    allChapterNumbers,
-                    getActualFilePath,
-                    cancellationToken
+                MergePublishGuard ingestMergePublishGuard = new(
+                    library.NotUpscaledLibraryPath,
+                    ingestMergeOriginals!,
+                    OwnerChapterId: 0,
+                    OperationTargetsOwnOriginal: false,
+                    ReloadProtectedOriginals: ct =>
+                        OriginalArchiveIndex.LoadForLibraryAsync(dbContext, library, ct)
                 );
+                List<FoundChapter> chaptersToMerge = processedItems
+                    .Where(p => !p.IsUpscaled)
+                    .Select(p => p.Renamed)
+                    .ToList();
+                mergeResult = chapterPartMerger is IChapterPartMergerGuarded guardedMerger
+                    ? await guardedMerger.ProcessChapterMergingAsync(
+                        chaptersToMerge,
+                        firstItem.IngestRootPath,
+                        seriesDirectoryPath, // Use series directory for merged chapter output
+                        seriesEntity.PrimaryTitle!,
+                        allChapterNumbers,
+                        getActualFilePath,
+                        cancellationToken,
+                        ingestMergePublishGuard
+                    )
+                    : await chapterPartMerger.ProcessChapterMergingAsync(
+                        chaptersToMerge,
+                        firstItem.IngestRootPath,
+                        seriesDirectoryPath, // Use series directory for merged chapter output
+                        seriesEntity.PrimaryTitle!,
+                        allChapterNumbers,
+                        getActualFilePath,
+                        cancellationToken
+                    );
 
                 // Filter out merge results that would conflict with existing merged chapters
                 if (mergeResult.MergeInformation.Any())
@@ -343,31 +396,85 @@ public partial class IngestProcessor(
                             )
                         );
 
-                        // Clean up any files that were created for the conflicting merges
+                        // Clean up any files that were created for the conflicting merges, through the
+                        // guarded mutation boundary (never raw File.Delete).
+                        OriginalArchiveIndex conflictIndex = ingestMergeOriginals!;
                         foreach (MergeInfo conflictingMerge in conflictingMergeInfos)
                         {
                             string conflictingMergedFile = Path.Combine(
                                 seriesDirectoryPath,
                                 conflictingMerge.MergedChapter.FileName
                             );
-                            if (File.Exists(conflictingMergedFile))
+                            if (!File.Exists(conflictingMergedFile))
                             {
-                                try
-                                {
-                                    File.Delete(conflictingMergedFile);
-                                    logger.LogInformation(
-                                        "Deleted conflicting merged file: {FileName}",
-                                        conflictingMergedFile
+                                continue;
+                            }
+
+                            if (conflictIndex.IsStale)
+                            {
+                                OriginalArchiveIndex? reloaded =
+                                    await OriginalArchiveIndex.LoadForLibraryAsync(
+                                        dbContext,
+                                        library,
+                                        cancellationToken
                                     );
-                                }
-                                catch (Exception ex)
+                                if (!reloaded.IsComplete || reloaded.IsStale)
                                 {
                                     logger.LogError(
-                                        ex,
-                                        "Failed to delete conflicting merged file: {FileName}",
+                                        "Preserving conflicting merged file {FileName}: original archive index reload failed.",
                                         conflictingMergedFile
                                     );
+                                    continue;
                                 }
+
+                                conflictIndex = reloaded;
+                            }
+
+                            string relativeConflictPath = Path.GetRelativePath(
+                                library.NotUpscaledLibraryPath,
+                                conflictingMergedFile
+                            );
+                            if (
+                                !ChapterArchivePath.TryResolveForMutation(
+                                    library.NotUpscaledLibraryPath,
+                                    relativeConflictPath,
+                                    out string validatedConflictPath,
+                                    out string conflictPathError
+                                )
+                            )
+                            {
+                                logger.LogError(
+                                    "Preserving conflicting merged file {FileName}: {Error}",
+                                    conflictingMergedFile,
+                                    conflictPathError
+                                );
+                                continue;
+                            }
+
+                            ArchiveDecision conflictDelete =
+                                await ArchiveMutationBoundary.DeleteFileAsync(
+                                    validatedConflictPath,
+                                    library.NotUpscaledLibraryPath,
+                                    logger,
+                                    conflictIndex,
+                                    ownerChapterId: 0,
+                                    operationTargetsOwnOriginal: false,
+                                    cancellationToken: cancellationToken
+                                );
+                            if (conflictDelete.Action == ArchiveMutationDecision.Proceed)
+                            {
+                                logger.LogInformation(
+                                    "Deleted conflicting merged file: {FileName}",
+                                    conflictingMergedFile
+                                );
+                            }
+                            else
+                            {
+                                logger.LogError(
+                                    "Conflicting merged file {FileName} was preserved: {Reason}",
+                                    conflictingMergedFile,
+                                    conflictDelete.Reason
+                                );
                             }
                         }
                     }
@@ -377,6 +484,30 @@ public partial class IngestProcessor(
                         mergeResult.ProcessedChapters,
                         validMergeInfos
                     );
+
+                    // Schedule the consumed ingest input parts for deletion only after the DB save
+                    // below succeeds. The merger itself no longer deletes input files.
+                    foreach (MergeInfo validMerge in validMergeInfos)
+                    {
+                        foreach (OriginalChapterPart originalPart in validMerge.OriginalParts)
+                        {
+                            ProcessedChapterInfo? sourceItem = processedItems.FirstOrDefault(p =>
+                                !p.IsUpscaled && p.Renamed.FileName == originalPart.FileName
+                            );
+                            if (sourceItem is null)
+                            {
+                                continue;
+                            }
+
+                            pendingIngestPartDeletions.Add(
+                                new PendingIngestPartDeletion(
+                                    sourceItem.IngestRootPath,
+                                    sourceItem.Original.RelativePath,
+                                    originalPart.FileName
+                                )
+                            );
+                        }
+                    }
                 }
 
                 // Convert merged chapters back to ProcessedChapterInfo format and add merge info
@@ -868,6 +999,13 @@ public partial class IngestProcessor(
             }
 
             await dbContext.SaveChangesAsync(cancellationToken);
+
+            // Only after the database changes persist may the merged ingest input parts be deleted.
+            await DeletePendingIngestPartFilesAsync(
+                pendingIngestPartDeletions,
+                library,
+                cancellationToken
+            );
         }
 
         var chaptersDeferredForSplit = new HashSet<int>();
@@ -929,6 +1067,163 @@ public partial class IngestProcessor(
         foreach (string ingestPath in ingestPaths)
         {
             FileSystemHelpers.DeleteEmptySubfolders(ingestPath, logger);
+        }
+    }
+
+    private sealed record PendingIngestPartDeletion(
+        string IngestRootPath,
+        string RelativePath,
+        string FileName
+    );
+
+    /// <summary>
+    ///     Root availability/alias policy for the ingest-merge path: refuses when the library's roots
+    ///     are missing, equal or aliased, or cannot be verified, before any merge mutation runs.
+    /// </summary>
+    private async Task<bool> TryValidateIngestMergeRootsAsync(
+        Library library,
+        CancellationToken cancellationToken
+    )
+    {
+        if (library is null)
+        {
+            logger.LogError(
+                "Refusing to merge ingested chapter parts: the library is unavailable. All input parts were preserved."
+            );
+            return false;
+        }
+
+        if (!string.IsNullOrWhiteSpace(library.UpscaledLibraryPath))
+        {
+            ArchiveDecision decision = await ArchiveFileSafety.EvaluateLibraryRootAliasesAsync(
+                library.NotUpscaledLibraryPath,
+                library.UpscaledLibraryPath,
+                logger,
+                cancellationToken
+            );
+            if (decision.Action != ArchiveMutationDecision.Proceed)
+            {
+                logger.LogError(
+                    "Refusing to merge ingested chapter parts for library {LibraryId}: roots are equal, aliased or unavailable: {Reason}. All input parts were preserved.",
+                    library.Id,
+                    decision.Reason
+                );
+                return false;
+            }
+
+            return true;
+        }
+
+        if (
+            string.IsNullOrWhiteSpace(library.NotUpscaledLibraryPath)
+            || !Directory.Exists(library.NotUpscaledLibraryPath)
+        )
+        {
+            logger.LogError(
+                "Refusing to merge ingested chapter parts for library {LibraryId}: not-upscaled root '{Root}' is not configured or unavailable. All input parts were preserved.",
+                library.Id,
+                library.NotUpscaledLibraryPath
+            );
+            return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    ///     Deletes the ingest input parts consumed by a merge, after the database save succeeded. Each
+    ///     delete is validated under its own ingest root against a freshly reloaded protected-original
+    ///     index, so an internal symlink resolving to any recorded library original is refused and
+    ///     preserved. Failures are logged and leave the part recoverable.
+    /// </summary>
+    private async Task DeletePendingIngestPartFilesAsync(
+        List<PendingIngestPartDeletion> pendingDeletions,
+        Library library,
+        CancellationToken cancellationToken
+    )
+    {
+        if (pendingDeletions.Count == 0)
+        {
+            return;
+        }
+
+        OriginalArchiveIndex index = await OriginalArchiveIndex.LoadForLibraryAsync(
+            dbContext,
+            library,
+            cancellationToken
+        );
+        if (!index.IsComplete || index.IsStale)
+        {
+            logger.LogError(
+                "Preserving {Count} consumed ingest chapter part file(s): could not load a complete fresh original archive index ({Reason}).",
+                pendingDeletions.Count,
+                index.FailureReason ?? "index is stale"
+            );
+            return;
+        }
+
+        foreach (PendingIngestPartDeletion pending in pendingDeletions)
+        {
+            if (index.IsStale)
+            {
+                OriginalArchiveIndex reloaded = await OriginalArchiveIndex.LoadForLibraryAsync(
+                    dbContext,
+                    library,
+                    cancellationToken
+                );
+                if (!reloaded.IsComplete || reloaded.IsStale)
+                {
+                    logger.LogError(
+                        "Preserving remaining consumed ingest chapter part files: original archive index reload failed ({Reason}).",
+                        reloaded.FailureReason ?? "index is stale"
+                    );
+                    return;
+                }
+
+                index = reloaded;
+            }
+
+            if (
+                !ChapterArchivePath.TryResolveForMutation(
+                    pending.IngestRootPath,
+                    pending.RelativePath,
+                    out string partFilePath,
+                    out string error
+                )
+            )
+            {
+                logger.LogError(
+                    "Preserving ingest chapter part file {FileName}: {Error}",
+                    pending.FileName,
+                    error
+                );
+                continue;
+            }
+
+            ArchiveDecision decision = await ArchiveMutationBoundary.DeleteFileAsync(
+                partFilePath,
+                pending.IngestRootPath,
+                logger,
+                index,
+                ownerChapterId: 0,
+                operationTargetsOwnOriginal: false,
+                cancellationToken: cancellationToken
+            );
+            if (decision.Action == ArchiveMutationDecision.Proceed)
+            {
+                logger.LogInformation(
+                    "Deleted consumed ingest chapter part file: {FilePath}",
+                    partFilePath
+                );
+            }
+            else
+            {
+                logger.LogError(
+                    "Ingest chapter part file {FilePath} was preserved: {Reason}",
+                    partFilePath,
+                    decision.Reason
+                );
+            }
         }
     }
 
@@ -1310,7 +1605,7 @@ public partial class IngestProcessor(
             logger,
             cancellationToken
         );
-        if (rootDecision.Action == ArchiveMutationDecision.Refuse)
+        if (rootDecision.Action != ArchiveMutationDecision.Proceed)
         {
             logger.LogError(
                 "Refusing to move ingest upscaled chapter {FileName} into library {LibraryName}: {Reason}. The ingest file was left in place and no chapter state was changed.",

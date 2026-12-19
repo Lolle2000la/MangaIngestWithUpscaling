@@ -170,7 +170,7 @@ public class DistributedUpscaleTaskProcessorPersistenceTests : IAsyncDisposable
         var manga = new Manga { PrimaryTitle = "Series", Library = lib };
         var chapter = new Chapter
         {
-            FileName = "ch1.cbz",
+            FileName = "Ch1.cbz",
             RelativePath = "Series/Ch1.cbz",
             Manga = manga,
             IsUpscaled = true,
@@ -363,10 +363,11 @@ public class DistributedUpscaleTaskProcessorPersistenceTests : IAsyncDisposable
 
     [Theory]
     [Trait("Category", "Unit")]
-    [InlineData(PersistedTaskStatus.Pending)]
-    [InlineData(PersistedTaskStatus.Processing)]
-    public async Task EnqueueIntegrityRecoveryAsync_WhenCheckAlreadyPendingOrProcessing_DoesNotEnqueueDuplicate(
-        PersistedTaskStatus existingStatus
+    [InlineData(PersistedTaskStatus.Pending, false)]
+    [InlineData(PersistedTaskStatus.Processing, true)]
+    public async Task EnqueueIntegrityRecoveryAsync_SkipsPendingDuplicateButSchedulesFollowUpBehindProcessing(
+        PersistedTaskStatus existingStatus,
+        bool shouldEnqueueFollowUp
     )
     {
         Library library = await SeedLibraryAsync();
@@ -403,9 +404,44 @@ public class DistributedUpscaleTaskProcessorPersistenceTests : IAsyncDisposable
         )
             .Where(t => t.Data is LibraryIntegrityCheckTask check && check.LibraryId == library.Id)
             .ToList();
-        PersistedTask preserved = Assert.Single(checks);
-        Assert.Equal(existingTaskId, preserved.Id);
-        Assert.Equal(existingStatus, preserved.Status);
+        PersistedTask existingPreserved = Assert.Single(checks, t => t.Id == existingTaskId);
+        Assert.Equal(existingStatus, existingPreserved.Status);
+        if (shouldEnqueueFollowUp)
+        {
+            PersistedTask followUp = Assert.Single(checks, t => t.Id != existingTaskId);
+            Assert.Equal(PersistedTaskStatus.Pending, followUp.Status);
+        }
+        else
+        {
+            Assert.Single(checks);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task EnqueueIntegrityRecoveryAsync_WhenScopeProviderFails_DoesNotThrow()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Library library = await SeedLibraryAsync();
+        var throwingScopeFactory = Substitute.For<IServiceScopeFactory>();
+        var badScope = Substitute.For<IServiceScope>();
+        badScope.ServiceProvider.Returns<IServiceProvider>(_ =>
+            throw new InvalidOperationException("scope unavailable")
+        );
+        throwingScopeFactory.CreateScope().Returns(badScope);
+        var processor = new DistributedUpscaleTaskProcessor(
+            _taskQueue,
+            throwingScopeFactory,
+            _provider.GetRequiredService<IOptions<UpscalerConfig>>(),
+            _provider.GetRequiredService<ILogger<DistributedUpscaleTaskProcessor>>(),
+            new TaskPersistenceService(throwingScopeFactory)
+        );
+
+        Exception? exception = await Record.ExceptionAsync(() =>
+            processor.EnqueueIntegrityRecoveryAsync(library)
+        );
+
+        Assert.Null(exception);
     }
 
     [Fact]
@@ -614,7 +650,7 @@ public class DistributedUpscaleTaskProcessorPersistenceTests : IAsyncDisposable
             }
 
             Assert.SkipWhen(!linked, "Symbolic links are not supported in this environment.");
-            Assert.True(ArchiveFileSafety.AreSamePhysicalFile(originalPath, targetPath));
+            Assert.True(ArchiveFileSafety.IsProvenSameEntry(originalPath, targetPath));
 
             (int chapterId, int profileId) = await SeedUpscaleChapterAsync(
                 originalRoot,
@@ -675,6 +711,228 @@ public class DistributedUpscaleTaskProcessorPersistenceTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Unit")]
+    public async Task GetTask_WhenUpscaledRootIsUnavailable_FailsUpscaleTaskWithoutHandoff()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string originalRoot = Directory
+            .CreateTempSubdirectory("dist-unavailable-original-")
+            .FullName;
+        string missingUpscaledRoot = Path.Combine(
+            Path.GetTempPath(),
+            "dist-missing-upscaled-" + Guid.NewGuid().ToString("N")
+        );
+        try
+        {
+            string relativePath = "Series/Ch1.cbz";
+            string sourcePath = Path.Combine(originalRoot, relativePath);
+            Directory.CreateDirectory(Path.GetDirectoryName(sourcePath)!);
+            byte[] originalBytes = [1, 2, 3];
+            await File.WriteAllBytesAsync(sourcePath, originalBytes, ct);
+            (int chapterId, int profileId) = await SeedUpscaleChapterAsync(
+                originalRoot,
+                missingUpscaledRoot,
+                relativePath,
+                ct
+            );
+
+            await _taskQueue.EnqueueAsync(
+                new UpscaleTask { ChapterId = chapterId, UpscalerProfileId = profileId }
+            );
+            int taskId = _taskQueue.GetUpscaleSnapshot().Single().Id;
+            await _taskQueue.EnqueueAsync(new DetectSplitCandidatesTask(999_996, 1));
+
+            var serviceCts = new CancellationTokenSource();
+            await _processor.StartAsync(serviceCts.Token);
+            try
+            {
+                PersistedTask? handedOff = await _processor.GetTask(ct);
+                Assert.NotNull(handedOff);
+                Assert.IsType<DetectSplitCandidatesTask>(handedOff!.Data);
+            }
+            finally
+            {
+                await serviceCts.CancelAsync();
+                await _processor.StopAsync(CancellationToken.None);
+            }
+
+            Assert.Equal(PersistedTaskStatus.Failed, await GetStatusAsync(taskId));
+            Assert.Equal(originalBytes, await File.ReadAllBytesAsync(sourcePath, ct));
+            await _metadata.DidNotReceive().PagesEqualAsync(Arg.Any<string?>(), Arg.Any<string?>());
+        }
+        finally
+        {
+            Directory.Delete(originalRoot, recursive: true);
+            if (Directory.Exists(missingUpscaledRoot))
+            {
+                Directory.Delete(missingUpscaledRoot, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task GetTask_WhenTargetIsCrossChapterOriginalSymlink_FailsUpscaleTaskWithoutHandoff()
+    {
+        Assert.SkipWhen(
+            OperatingSystem.IsWindows(),
+            "Symbolic links require elevated privileges on Windows."
+        );
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string originalRoot = Directory.CreateTempSubdirectory("dist-cross-original-").FullName;
+        string upscaledRoot = Directory.CreateTempSubdirectory("dist-cross-upscaled-").FullName;
+        string? targetPath = null;
+        try
+        {
+            const string relativePath = "Series/Ch1.cbz";
+            const string otherRelative = "Series/Other.cbz";
+            string originalPath = Path.Combine(originalRoot, relativePath);
+            string otherOriginalPath = Path.Combine(originalRoot, otherRelative);
+            targetPath = Path.Combine(upscaledRoot, relativePath);
+            Directory.CreateDirectory(Path.GetDirectoryName(originalPath)!);
+            Directory.CreateDirectory(Path.GetDirectoryName(targetPath)!);
+            byte[] originalBytes = [1, 2, 3];
+            byte[] otherBytes = [9, 9, 9];
+            await File.WriteAllBytesAsync(originalPath, originalBytes, ct);
+            await File.WriteAllBytesAsync(otherOriginalPath, otherBytes, ct);
+            Assert.SkipWhen(
+                !TryCreateFileLink(targetPath, otherOriginalPath),
+                "Symbolic links are not supported in this environment."
+            );
+
+            (int chapterId, int profileId) = await SeedUpscaleChapterAsync(
+                originalRoot,
+                upscaledRoot,
+                relativePath,
+                ct
+            );
+            await using (ApplicationDbContext seed = await _database.CreateContextAsync(ct))
+            {
+                var chapter = await seed
+                    .Chapters.Include(c => c.Manga)
+                    .FirstAsync(c => c.Id == chapterId, ct);
+                seed.Chapters.Add(
+                    new Chapter
+                    {
+                        Manga = chapter.Manga,
+                        FileName = "Other.cbz",
+                        RelativePath = otherRelative,
+                    }
+                );
+                await seed.SaveChangesAsync(ct);
+            }
+
+            await _taskQueue.EnqueueAsync(
+                new UpscaleTask { ChapterId = chapterId, UpscalerProfileId = profileId }
+            );
+            int taskId = _taskQueue.GetUpscaleSnapshot().Single().Id;
+            await _taskQueue.EnqueueAsync(new DetectSplitCandidatesTask(999_995, 1));
+
+            var serviceCts = new CancellationTokenSource();
+            await _processor.StartAsync(serviceCts.Token);
+            try
+            {
+                PersistedTask? handedOff = await _processor.GetTask(ct);
+                Assert.NotNull(handedOff);
+                Assert.IsType<DetectSplitCandidatesTask>(handedOff!.Data);
+            }
+            finally
+            {
+                await serviceCts.CancelAsync();
+                await _processor.StopAsync(CancellationToken.None);
+            }
+
+            Assert.Equal(PersistedTaskStatus.Failed, await GetStatusAsync(taskId));
+            Assert.Equal(originalBytes, await File.ReadAllBytesAsync(originalPath, ct));
+            Assert.Equal(otherBytes, await File.ReadAllBytesAsync(otherOriginalPath, ct));
+            Assert.NotNull(new FileInfo(targetPath).LinkTarget);
+            await _metadata.DidNotReceive().PagesEqualAsync(Arg.Any<string?>(), Arg.Any<string?>());
+            await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+            Chapter verified = await verify
+                .Chapters.Include(c => c.Manga)
+                .FirstAsync(c => c.Id == chapterId, ct);
+            Assert.False(verified.IsUpscaled);
+        }
+        finally
+        {
+            if (targetPath is not null && File.Exists(targetPath))
+            {
+                File.Delete(targetPath);
+            }
+
+            Directory.Delete(originalRoot, recursive: true);
+            Directory.Delete(upscaledRoot, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task GetTask_WhenExistingTargetIsUnverified_FailsWithoutMarkingUpscaled()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string originalRoot = Directory
+            .CreateTempSubdirectory("dist-unverified-original-")
+            .FullName;
+        string upscaledRoot = Directory
+            .CreateTempSubdirectory("dist-unverified-upscaled-")
+            .FullName;
+        try
+        {
+            string relativePath = "Series/Ch1.cbz";
+            string originalPath = Path.Combine(originalRoot, relativePath);
+            string targetPath = Path.Combine(upscaledRoot, relativePath);
+            Directory.CreateDirectory(Path.GetDirectoryName(originalPath)!);
+            Directory.CreateDirectory(Path.GetDirectoryName(targetPath)!);
+            await File.WriteAllBytesAsync(originalPath, [1, 2, 3], ct);
+            await File.WriteAllBytesAsync(targetPath, "unrelated archive"u8.ToArray(), ct);
+            byte[] targetBytes = await File.ReadAllBytesAsync(targetPath, ct);
+
+            (int chapterId, int profileId) = await SeedUpscaleChapterAsync(
+                originalRoot,
+                upscaledRoot,
+                relativePath,
+                ct
+            );
+            _metadata
+                .PagesEqualAsync(Arg.Any<string?>(), Arg.Any<string?>())
+                .Returns(Task.FromResult(true));
+
+            await _taskQueue.EnqueueAsync(
+                new UpscaleTask { ChapterId = chapterId, UpscalerProfileId = profileId }
+            );
+            int taskId = _taskQueue.GetUpscaleSnapshot().Single().Id;
+            await _taskQueue.EnqueueAsync(new DetectSplitCandidatesTask(999_994, 1));
+
+            var serviceCts = new CancellationTokenSource();
+            await _processor.StartAsync(serviceCts.Token);
+            try
+            {
+                PersistedTask? handedOff = await _processor.GetTask(ct);
+                Assert.NotNull(handedOff);
+                Assert.IsType<DetectSplitCandidatesTask>(handedOff!.Data);
+            }
+            finally
+            {
+                await serviceCts.CancelAsync();
+                await _processor.StopAsync(CancellationToken.None);
+            }
+
+            Assert.Equal(PersistedTaskStatus.Failed, await GetStatusAsync(taskId));
+            Assert.Equal(targetBytes, await File.ReadAllBytesAsync(targetPath, ct));
+            await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+            Chapter verified = await verify
+                .Chapters.Include(c => c.Manga)
+                .FirstAsync(c => c.Id == chapterId, ct);
+            Assert.False(verified.IsUpscaled);
+        }
+        finally
+        {
+            Directory.Delete(originalRoot, recursive: true);
+            Directory.Delete(upscaledRoot, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public async Task PrepareRepairTaskForRemote_WhenUpscaledTargetSymlinkAliasesOriginal_FailsWithoutAnalysis()
     {
         Assert.SkipWhen(
@@ -699,7 +957,7 @@ public class DistributedUpscaleTaskProcessorPersistenceTests : IAsyncDisposable
                 !TryCreateFileLink(targetPath, originalPath),
                 "Symbolic links are not supported in this environment."
             );
-            Assert.True(ArchiveFileSafety.AreSamePhysicalFile(originalPath, targetPath));
+            Assert.True(ArchiveFileSafety.IsProvenSameEntry(originalPath, targetPath));
 
             (_, int chapterId, int profileId) = await SeedChapterForRepairAsync(
                 originalRoot,
@@ -719,6 +977,95 @@ public class DistributedUpscaleTaskProcessorPersistenceTests : IAsyncDisposable
             Assert.Equal(PersistedTaskStatus.Failed, await GetStatusAsync(taskId));
             Assert.Equal(originalBytes, await File.ReadAllBytesAsync(originalPath, ct));
             Assert.True(File.Exists(targetPath));
+            Assert.NotNull(new FileInfo(targetPath).LinkTarget);
+            await _metadata
+                .DidNotReceive()
+                .AnalyzePageDifferencesAsync(Arg.Any<string?>(), Arg.Any<string?>());
+            _repairService
+                .DidNotReceive()
+                .PrepareRepairContext(
+                    Arg.Any<PageDifferenceResult>(),
+                    Arg.Any<string>(),
+                    Arg.Any<string>(),
+                    Arg.Any<ILogger>(),
+                    Arg.Any<bool>()
+                );
+        }
+        finally
+        {
+            if (targetPath is not null && File.Exists(targetPath))
+            {
+                File.Delete(targetPath);
+            }
+
+            Directory.Delete(originalRoot, recursive: true);
+            Directory.Delete(upscaledRoot, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task PrepareRepairTaskForRemote_WhenTargetIsCrossChapterOriginalSymlink_FailsWithoutAnalysis()
+    {
+        Assert.SkipWhen(
+            OperatingSystem.IsWindows(),
+            "Symbolic links require elevated privileges on Windows."
+        );
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string originalRoot = Directory
+            .CreateTempSubdirectory("dist-prep-cross-original-")
+            .FullName;
+        string upscaledRoot = Directory
+            .CreateTempSubdirectory("dist-prep-cross-upscaled-")
+            .FullName;
+        string? targetPath = null;
+        try
+        {
+            const string relativePath = "Series/Ch1.cbz";
+            const string otherRelative = "Series/Other.cbz";
+            string otherOriginalPath = Path.Combine(originalRoot, otherRelative);
+            targetPath = Path.Combine(upscaledRoot, relativePath);
+            Directory.CreateDirectory(Path.GetDirectoryName(otherOriginalPath)!);
+            Directory.CreateDirectory(Path.GetDirectoryName(targetPath)!);
+            byte[] otherBytes = [4, 5, 6];
+            await File.WriteAllBytesAsync(otherOriginalPath, otherBytes, ct);
+            Assert.SkipWhen(
+                !TryCreateFileLink(targetPath, otherOriginalPath),
+                "Symbolic links are not supported in this environment."
+            );
+
+            (_, int chapterId, int profileId) = await SeedChapterForRepairAsync(
+                originalRoot,
+                upscaledRoot,
+                relativePath,
+                ct
+            );
+            await using (ApplicationDbContext seed = await _database.CreateContextAsync(ct))
+            {
+                var chapter = await seed
+                    .Chapters.Include(c => c.Manga)
+                    .FirstAsync(c => c.Id == chapterId, ct);
+                seed.Chapters.Add(
+                    new Chapter
+                    {
+                        Manga = chapter.Manga,
+                        FileName = "Other.cbz",
+                        RelativePath = otherRelative,
+                    }
+                );
+                await seed.SaveChangesAsync(ct);
+            }
+            int taskId = await SeedRepairTaskForChapterAsync(chapterId, profileId, ct);
+
+            DistributedUpscaleTaskProcessor.RepairPreparationOutcome outcome =
+                await InvokePrepareRepairTaskForRemoteReadFailedAsync(taskId);
+
+            Assert.Equal(
+                DistributedUpscaleTaskProcessor.RepairPreparationOutcome.Terminal,
+                outcome
+            );
+            Assert.Equal(PersistedTaskStatus.Failed, await GetStatusAsync(taskId));
+            Assert.Equal(otherBytes, await File.ReadAllBytesAsync(otherOriginalPath, ct));
             Assert.NotNull(new FileInfo(targetPath).LinkTarget);
             await _metadata
                 .DidNotReceive()
@@ -815,7 +1162,13 @@ public class DistributedUpscaleTaskProcessorPersistenceTests : IAsyncDisposable
             Assert.Equal(repairedBytes, await File.ReadAllBytesAsync(upscaledPath, ct));
             _repairService
                 .Received(1)
-                .MergeRepairResults(Arg.Any<RepairContext>(), upscaledPath, Arg.Any<ILogger>());
+                .MergeRepairResults(
+                    Arg.Any<RepairContext>(),
+                    upscaledPath,
+                    Arg.Any<ILogger>(),
+                    Arg.Any<OriginalArchiveIndex>(),
+                    chapterId
+                );
             await _metadataChanger
                 .Received(1)
                 .ApplyMangaTitleToUpscaledAsync(
@@ -878,7 +1231,7 @@ public class DistributedUpscaleTaskProcessorPersistenceTests : IAsyncDisposable
                 !TryCreateFileLink(targetPath, originalPath),
                 "Symbolic links are not supported in this environment."
             );
-            Assert.True(ArchiveFileSafety.AreSamePhysicalFile(originalPath, targetPath));
+            Assert.True(ArchiveFileSafety.IsProvenSameEntry(originalPath, targetPath));
             await File.WriteAllBytesAsync(missingCbz, "upscaled-missing"u8.ToArray(), ct);
 
             (_, int chapterId, int profileId) = await SeedChapterForRepairAsync(
@@ -914,7 +1267,9 @@ public class DistributedUpscaleTaskProcessorPersistenceTests : IAsyncDisposable
                 .MergeRepairResults(
                     Arg.Any<RepairContext>(),
                     Arg.Any<string>(),
-                    Arg.Any<ILogger>()
+                    Arg.Any<ILogger>(),
+                    Arg.Any<OriginalArchiveIndex>(),
+                    Arg.Any<int>()
                 );
             await _metadataChanger
                 .DidNotReceive()
@@ -926,6 +1281,119 @@ public class DistributedUpscaleTaskProcessorPersistenceTests : IAsyncDisposable
             await _integrityTaskQueue
                 .DidNotReceive()
                 .EnqueueAsync(Arg.Any<LibraryIntegrityCheckTask>());
+            Assert.False(states.ContainsKey(taskId));
+            Assert.False(File.Exists(missingCbz));
+        }
+        finally
+        {
+            if (targetPath is not null && File.Exists(targetPath))
+            {
+                File.Delete(targetPath);
+            }
+
+            Directory.Delete(originalRoot, recursive: true);
+            Directory.Delete(upscaledRoot, recursive: true);
+            if (File.Exists(missingCbz))
+            {
+                File.Delete(missingCbz);
+            }
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task TaskCompleted_WhenTargetIsCrossChapterOriginalSymlink_FailsWithoutMergeOrAnalysis()
+    {
+        Assert.SkipWhen(
+            OperatingSystem.IsWindows(),
+            "Symbolic links require elevated privileges on Windows."
+        );
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string originalRoot = Directory
+            .CreateTempSubdirectory("dist-done-cross-original-")
+            .FullName;
+        string upscaledRoot = Directory
+            .CreateTempSubdirectory("dist-done-cross-upscaled-")
+            .FullName;
+        string missingCbz = Path.Combine(
+            Path.GetTempPath(),
+            $"dist-done-cross-missing-{Guid.NewGuid():N}.cbz"
+        );
+        string? targetPath = null;
+        try
+        {
+            const string relativePath = "Series/Ch1.cbz";
+            const string otherRelative = "Series/Other.cbz";
+            string otherOriginalPath = Path.Combine(originalRoot, otherRelative);
+            targetPath = Path.Combine(upscaledRoot, relativePath);
+            Directory.CreateDirectory(Path.GetDirectoryName(otherOriginalPath)!);
+            Directory.CreateDirectory(Path.GetDirectoryName(targetPath)!);
+            byte[] otherBytes = [4, 5, 6];
+            await File.WriteAllBytesAsync(otherOriginalPath, otherBytes, ct);
+            Assert.SkipWhen(
+                !TryCreateFileLink(targetPath, otherOriginalPath),
+                "Symbolic links are not supported in this environment."
+            );
+            await File.WriteAllBytesAsync(missingCbz, "upscaled-missing"u8.ToArray(), ct);
+
+            (_, int chapterId, int profileId) = await SeedChapterForRepairAsync(
+                originalRoot,
+                upscaledRoot,
+                relativePath,
+                ct
+            );
+            await using (ApplicationDbContext seed = await _database.CreateContextAsync(ct))
+            {
+                var chapter = await seed
+                    .Chapters.Include(c => c.Manga)
+                    .FirstAsync(c => c.Id == chapterId, ct);
+                seed.Chapters.Add(
+                    new Chapter
+                    {
+                        Manga = chapter.Manga,
+                        FileName = "Other.cbz",
+                        RelativePath = otherRelative,
+                    }
+                );
+                await seed.SaveChangesAsync(ct);
+            }
+            int taskId = await SeedRepairTaskForChapterAsync(chapterId, profileId, ct);
+
+            Dictionary<int, DistributedUpscaleTaskProcessor.RemoteRepairState> states =
+                GetPrivateField<Dictionary<int, DistributedUpscaleTaskProcessor.RemoteRepairState>>(
+                    _processor,
+                    "remoteRepairStates"
+                );
+            states[taskId] = new DistributedUpscaleTaskProcessor.RemoteRepairState
+            {
+                UpscaledMissingPagesCbzPath = missingCbz,
+                RepairContext = new RepairContext(),
+            };
+
+            await _processor.TaskCompleted(taskId);
+
+            Assert.Equal(PersistedTaskStatus.Failed, await GetStatusAsync(taskId));
+            Assert.Equal(otherBytes, await File.ReadAllBytesAsync(otherOriginalPath, ct));
+            Assert.NotNull(new FileInfo(targetPath).LinkTarget);
+            await _metadata
+                .DidNotReceive()
+                .AnalyzePageDifferencesAsync(Arg.Any<string?>(), Arg.Any<string?>());
+            _repairService
+                .DidNotReceive()
+                .MergeRepairResults(
+                    Arg.Any<RepairContext>(),
+                    Arg.Any<string>(),
+                    Arg.Any<ILogger>(),
+                    Arg.Any<OriginalArchiveIndex>(),
+                    Arg.Any<int>()
+                );
+            await _metadataChanger
+                .DidNotReceive()
+                .ApplyMangaTitleToUpscaledAsync(
+                    Arg.Any<Chapter>(),
+                    Arg.Any<string>(),
+                    Arg.Any<string>()
+                );
             Assert.False(states.ContainsKey(taskId));
             Assert.False(File.Exists(missingCbz));
         }
@@ -1232,7 +1700,7 @@ public class DistributedUpscaleTaskProcessorPersistenceTests : IAsyncDisposable
         File.WriteAllText(sourcePath, "source");
         var chapter = new Chapter
         {
-            FileName = "ch1.cbz",
+            FileName = "Ch1.cbz",
             RelativePath = rel,
             Manga = manga,
             IsUpscaled = true,
@@ -1315,7 +1783,7 @@ public class DistributedUpscaleTaskProcessorPersistenceTests : IAsyncDisposable
             File.WriteAllText(sourcePath, "source");
             var chapter = new Chapter
             {
-                FileName = "ch1.cbz",
+                FileName = "Ch1.cbz",
                 RelativePath = rel,
                 Manga = manga,
                 IsUpscaled = true,
@@ -1814,7 +2282,7 @@ public class DistributedUpscaleTaskProcessorPersistenceTests : IAsyncDisposable
         File.WriteAllText(sourcePath, "source");
         var chapter = new Chapter
         {
-            FileName = "ch1.cbz",
+            FileName = "Ch1.cbz",
             RelativePath = rel,
             Manga = manga,
             IsUpscaled = true,
@@ -1894,7 +2362,7 @@ public class DistributedUpscaleTaskProcessorPersistenceTests : IAsyncDisposable
         File.WriteAllText(sourcePath, "source");
         var chapter = new Chapter
         {
-            FileName = "ch1.cbz",
+            FileName = "Ch1.cbz",
             RelativePath = rel,
             Manga = manga,
             IsUpscaled = true,
@@ -1988,7 +2456,7 @@ public class DistributedUpscaleTaskProcessorPersistenceTests : IAsyncDisposable
         File.WriteAllText(sourcePath, "source");
         var chapter = new Chapter
         {
-            FileName = "ch1.cbz",
+            FileName = "Ch1.cbz",
             RelativePath = rel,
             Manga = manga,
             IsUpscaled = true,

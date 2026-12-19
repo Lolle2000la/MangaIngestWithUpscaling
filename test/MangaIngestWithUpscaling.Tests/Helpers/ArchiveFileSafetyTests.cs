@@ -121,7 +121,7 @@ public class ArchiveFileSafetyTests : IDisposable
 
     [Fact]
     [Trait("Category", "Unit")]
-    public void AreSamePhysicalFile_DetectsDirectoryAndFileSymlinkAliases()
+    public void PathIdentity_DetectsDirectoryAndFileSymlinkAliases()
     {
         string realDirectory = Path.Combine(_tempDir, "real");
         Directory.CreateDirectory(realDirectory);
@@ -145,21 +145,30 @@ public class ArchiveFileSafetyTests : IDisposable
             ArchiveFileSafety.PathsEqual(viaDirectoryLink, realFile),
             "Conservative path equality resolves symlinked components."
         );
-        Assert.True(ArchiveFileSafety.AreSamePhysicalFile(viaDirectoryLink, realFile));
-        Assert.True(ArchiveFileSafety.AreSamePhysicalFile(fileLink, realFile));
-        Assert.True(ArchiveFileSafety.AreSamePhysicalFile(realFile, realFile));
+        Assert.True(ArchiveFileSafety.IsProvenSameEntry(viaDirectoryLink, realFile));
+        Assert.True(ArchiveFileSafety.IsProvenSameEntry(fileLink, realFile));
+        Assert.True(ArchiveFileSafety.IsProvenSameEntry(realFile, realFile));
         Assert.False(
-            ArchiveFileSafety.AreSamePhysicalFile(realFile, Path.Combine(_tempDir, "unrelated.cbz"))
+            ArchiveFileSafety.IsProvenSameEntry(realFile, Path.Combine(_tempDir, "unrelated.cbz"))
+        );
+        Assert.True(
+            ArchiveFileSafety.IsDefinitelyDistinctEntry(
+                realFile,
+                Path.Combine(_tempDir, "unrelated.cbz")
+            )
+        );
+        Assert.False(
+            ArchiveFileSafety.MayReferToSamePath(realFile, Path.Combine(_tempDir, "unrelated.cbz"))
         );
         // Fail closed: an unknown identity must not be treated as distinct by deletion callers.
-        Assert.True(ArchiveFileSafety.AreSamePhysicalFile(realFile, null));
-        Assert.True(ArchiveFileSafety.AreSamePhysicalFile(null, realFile));
-        Assert.True(ArchiveFileSafety.AreSamePhysicalFile(null, null));
-        Assert.True(ArchiveFileSafety.AreSamePhysicalFile("", realFile));
-        Assert.False(
-            ArchiveFileSafety.IsDefinitelyDistinctPhysicalFile(viaDirectoryLink, realFile)
-        );
-        Assert.False(ArchiveFileSafety.IsDefinitelyDistinctPhysicalFile(realFile, null));
+        Assert.True(ArchiveFileSafety.MayReferToSamePath(realFile, null));
+        Assert.True(ArchiveFileSafety.MayReferToSamePath(null, realFile));
+        Assert.True(ArchiveFileSafety.MayReferToSamePath(null, null));
+        Assert.True(ArchiveFileSafety.MayReferToSamePath("", realFile));
+        Assert.False(ArchiveFileSafety.IsProvenSameEntry(realFile, null));
+        Assert.False(ArchiveFileSafety.IsProvenSameEntry(null, null));
+        Assert.False(ArchiveFileSafety.IsDefinitelyDistinctEntry(viaDirectoryLink, realFile));
+        Assert.False(ArchiveFileSafety.IsDefinitelyDistinctEntry(realFile, null));
         Assert.True(
             ArchiveFileSafety.IsDefinitelyDistinctPhysicalFile(
                 realFile,
@@ -186,6 +195,92 @@ public class ArchiveFileSafetyTests : IDisposable
             PathIdentity.Unknown,
             ArchiveFileSafety.ClassifyPathIdentity("bad\0path", realFile)
         );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task CaseOnlyVariants_WhenBothExistingDistinctFiles_AreDifferentAndNotAliased()
+    {
+        string lower = Path.Combine(_tempDir, "chapter.cbz");
+        string upper = Path.Combine(_tempDir, "Chapter.cbz");
+        byte[] lowerBytes = "lower-bytes"u8.ToArray();
+        byte[] upperBytes = "upper-bytes"u8.ToArray();
+        await File.WriteAllBytesAsync(lower, lowerBytes, TestContext.Current.CancellationToken);
+        try
+        {
+            await File.WriteAllBytesAsync(upper, upperBytes, TestContext.Current.CancellationToken);
+        }
+        catch (IOException)
+        {
+            Assert.Skip("This file system does not support case-variant sibling files.");
+        }
+
+        if (
+            File.ReadAllBytes(lower).AsSpan().SequenceEqual(File.ReadAllBytes(upper))
+            || !File.ReadAllBytes(lower).AsSpan().SequenceEqual(lowerBytes)
+        )
+        {
+            Assert.Skip("This file system is case-insensitive.");
+        }
+
+        Assert.True(File.Exists(lower));
+        Assert.True(File.Exists(upper));
+        Assert.False(ArchiveFileSafety.PathsAreExactlyEqual(lower, upper));
+        Assert.False(ArchiveFileSafety.PathsAreLexicallyEqual(lower, upper));
+        Assert.False(ArchiveFileSafety.PathsEqual(lower, upper));
+        Assert.True(ArchiveFileSafety.IsDefinitelyDistinctEntry(lower, upper));
+        Assert.False(ArchiveFileSafety.IsProvenSameEntry(lower, upper));
+        Assert.False(ArchiveFileSafety.MayReferToSamePath(lower, upper));
+        Assert.Equal(PathIdentity.Different, ArchiveFileSafety.ClassifyPathIdentity(lower, upper));
+
+        Assert.False(ArchiveFileSafety.TryDeleteDuplicateFile(lower, upper, _logger));
+        Assert.True(File.Exists(lower));
+        Assert.True(File.Exists(upper));
+        Assert.Equal(
+            lowerBytes,
+            await File.ReadAllBytesAsync(lower, TestContext.Current.CancellationToken)
+        );
+        Assert.Equal(
+            upperBytes,
+            await File.ReadAllBytesAsync(upper, TestContext.Current.CancellationToken)
+        );
+        Assert.Empty(
+            Directory.GetFiles(_tempDir, ".miwu-delete-*.tmp", SearchOption.TopDirectoryOnly)
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void CaseOnlyVariants_WhenNeitherSpellingExistsAndParentAccessible_ArePossibleAlias()
+    {
+        string left = Path.Combine(_tempDir, "missing.cbz");
+        string right = Path.Combine(_tempDir, "MISSING.CBZ");
+
+        Assert.Equal(
+            PathIdentity.PossibleAlias,
+            ArchiveFileSafety.ClassifyPathIdentity(left, right)
+        );
+        Assert.True(ArchiveFileSafety.PathsEqual(left, right));
+        Assert.False(ArchiveFileSafety.PathsAreExactlyEqual(left, right));
+        Assert.False(ArchiveFileSafety.IsProvenSameEntry(left, right));
+        Assert.False(ArchiveFileSafety.IsDefinitelyDistinctEntry(left, right));
+        Assert.True(ArchiveFileSafety.MayReferToSamePath(left, right));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void CaseOnlyVariants_WhenOneSpellingExistsAndOtherMissing_ArePossibleAliasNotDifferent()
+    {
+        string existing = Path.Combine(_tempDir, "present.cbz");
+        string missingVariant = Path.Combine(_tempDir, "PRESENT.CBZ");
+        File.WriteAllBytes(existing, "bytes"u8.ToArray());
+
+        Assert.Equal(
+            PathIdentity.PossibleAlias,
+            ArchiveFileSafety.ClassifyPathIdentity(existing, missingVariant)
+        );
+        Assert.False(ArchiveFileSafety.IsDefinitelyDistinctEntry(existing, missingVariant));
+        Assert.False(ArchiveFileSafety.IsProvenSameEntry(existing, missingVariant));
     }
 
     [Fact]
@@ -220,7 +315,8 @@ public class ArchiveFileSafetyTests : IDisposable
         );
         Assert.Equal(PathIdentity.Unknown, ArchiveFileSafety.ClassifyPathIdentity(loopA, realFile));
         Assert.Equal(PathIdentity.Unknown, ArchiveFileSafety.ClassifyPathIdentity(loopA, loopB));
-        Assert.True(ArchiveFileSafety.AreSamePhysicalFile(brokenLink, realFile));
+        Assert.True(ArchiveFileSafety.MayReferToSamePath(brokenLink, realFile));
+        Assert.False(ArchiveFileSafety.IsProvenSameEntry(brokenLink, realFile));
         Assert.False(ArchiveFileSafety.IsDefinitelyDistinctPhysicalFile(loopA, realFile));
         Assert.False(ArchiveFileSafety.PathsEqual(brokenLink, realFile));
         Assert.True(File.Exists(realFile));
@@ -627,80 +723,341 @@ public class ArchiveFileSafetyTests : IDisposable
 
     [Fact]
     [Trait("Category", "Unit")]
-    public async Task AreLibraryRootsSameOrAliasedAsync_DetectsEqualAliasedAndDistinctRoots()
+    public async Task EvaluateLibraryRootAliasesForScanAsync_IsNonMutatingAndReportsUnavailableForMissingRoot()
     {
-        string leftRoot = Path.Combine(_tempDir, "left-root");
-        string rightRoot = Path.Combine(_tempDir, "right-root");
-        string missingRoot = Path.Combine(_tempDir, "missing-root");
+        string leftRoot = Path.Combine(_tempDir, "scan-left");
+        string rightRoot = Path.Combine(_tempDir, "scan-right");
+        string missingRoot = Path.Combine(_tempDir, "scan-missing");
         Directory.CreateDirectory(leftRoot);
         Directory.CreateDirectory(rightRoot);
+        await File.WriteAllTextAsync(
+            Path.Combine(leftRoot, "existing.cbz"),
+            "left",
+            TestContext.Current.CancellationToken
+        );
 
-        Assert.True(
-            await ArchiveFileSafety.AreLibraryRootsSameOrAliasedAsync(
-                leftRoot,
-                leftRoot,
-                _logger,
-                TestContext.Current.CancellationToken
-            )
+        ArchiveDecision distinct = await ArchiveFileSafety.EvaluateLibraryRootAliasesForScanAsync(
+            leftRoot,
+            rightRoot,
+            _logger,
+            TestContext.Current.CancellationToken
         );
-        Assert.False(
-            await ArchiveFileSafety.AreLibraryRootsSameOrAliasedAsync(
-                leftRoot,
-                rightRoot,
-                _logger,
-                TestContext.Current.CancellationToken
-            )
+        Assert.Equal(ArchiveMutationDecision.Proceed, distinct.Action);
+        Assert.Single(Directory.GetFiles(leftRoot));
+        Assert.Empty(Directory.GetFiles(rightRoot));
+        Assert.Empty(Directory.GetFiles(leftRoot, ".miwu-*"));
+        Assert.Empty(Directory.GetFiles(rightRoot, ".miwu-*"));
+
+        ArchiveDecision equal = await ArchiveFileSafety.EvaluateLibraryRootAliasesForScanAsync(
+            leftRoot,
+            leftRoot,
+            _logger,
+            TestContext.Current.CancellationToken
         );
-        Assert.False(
-            await ArchiveFileSafety.AreLibraryRootsSameOrAliasedAsync(
-                leftRoot,
-                missingRoot,
-                _logger,
-                TestContext.Current.CancellationToken
-            )
+        Assert.Equal(ArchiveMutationDecision.Refuse, equal.Action);
+
+        ArchiveDecision missing = await ArchiveFileSafety.EvaluateLibraryRootAliasesForScanAsync(
+            leftRoot,
+            missingRoot,
+            _logger,
+            TestContext.Current.CancellationToken
         );
-        Assert.False(
-            await ArchiveFileSafety.AreLibraryRootsSameOrAliasedAsync(
-                null,
-                rightRoot,
-                _logger,
-                TestContext.Current.CancellationToken
-            )
-        );
-        Assert.False(
-            await ArchiveFileSafety.AreLibraryRootsSameOrAliasedAsync(
+        Assert.Equal(ArchiveMutationDecision.Unavailable, missing.Action);
+        Assert.Contains("unavailable", missing.Reason);
+        Assert.Empty(Directory.GetFiles(leftRoot, ".miwu-*"));
+        Assert.False(Directory.Exists(missingRoot));
+
+        ArchiveDecision unconfigured =
+            await ArchiveFileSafety.EvaluateLibraryRootAliasesForScanAsync(
                 " ",
                 rightRoot,
                 _logger,
                 TestContext.Current.CancellationToken
-            )
-        );
-        Assert.True(
-            await ArchiveFileSafety.AreLibraryRootsSameOrAliasedAsync(
-                "bad\0root",
-                rightRoot,
-                _logger,
-                TestContext.Current.CancellationToken
-            ),
-            "Unknown root identity must fail closed as aliased."
-        );
+            );
+        Assert.Equal(ArchiveMutationDecision.Refuse, unconfigured.Action);
+        Assert.Contains("not configured", unconfigured.Reason);
 
-        string linkedRightRoot = Path.Combine(_tempDir, "linked-right-root");
+        string linkedRightRoot = Path.Combine(_tempDir, "scan-linked-right");
         if (!TryCreateLink(() => Directory.CreateSymbolicLink(linkedRightRoot, leftRoot)))
         {
             Assert.Skip("Symbolic links are not supported in this environment.");
         }
 
-        Assert.True(
-            await ArchiveFileSafety.AreLibraryRootsSameOrAliasedAsync(
+        ArchiveDecision aliased = await ArchiveFileSafety.EvaluateLibraryRootAliasesForScanAsync(
+            leftRoot,
+            linkedRightRoot,
+            _logger,
+            TestContext.Current.CancellationToken
+        );
+        Assert.Equal(ArchiveMutationDecision.Refuse, aliased.Action);
+        Assert.Empty(Directory.GetFiles(leftRoot, ".miwu-*"));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task EvaluateLibraryRootAliasesForMutationAsync_ProbeCleanupNeverDeletesUnexpectedMarker()
+    {
+        string leftRoot = Path.Combine(_tempDir, "probe-cleanup-left");
+        string rightRoot = Path.Combine(_tempDir, "probe-cleanup-right");
+        Directory.CreateDirectory(leftRoot);
+        Directory.CreateDirectory(rightRoot);
+        string markerName = ".miwu-root-alias-probe-test-cleanup.tmp";
+        string rightMarker = Path.Combine(rightRoot, markerName);
+        byte[] preExistingContent = "pre-existing-unrelated-marker"u8.ToArray();
+        await File.WriteAllBytesAsync(
+            rightMarker,
+            preExistingContent,
+            TestContext.Current.CancellationToken
+        );
+
+        ArchiveDecision decision =
+            await ArchiveFileSafety.EvaluateLibraryRootAliasesForMutationAsync(
                 leftRoot,
-                linkedRightRoot,
+                rightRoot,
+                _logger,
+                markerName,
+                "this-probe-content"u8.ToArray(),
+                TestContext.Current.CancellationToken
+            );
+
+        Assert.Equal(ArchiveMutationDecision.Refuse, decision.Action);
+        Assert.Contains("unexpected probe marker", decision.Reason);
+        Assert.False(File.Exists(Path.Combine(leftRoot, markerName)));
+        Assert.True(File.Exists(rightMarker));
+        Assert.Equal(
+            preExistingContent,
+            await File.ReadAllBytesAsync(rightMarker, TestContext.Current.CancellationToken)
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task EvaluateLibraryRootAliasesForMutationAsync_WhenLeftMarkerCreationFails_DoesNotDeleteExistingMarker()
+    {
+        string leftRoot = Path.Combine(_tempDir, "probe-left-exists");
+        string rightRoot = Path.Combine(_tempDir, "probe-right-exists");
+        Directory.CreateDirectory(leftRoot);
+        Directory.CreateDirectory(rightRoot);
+        string markerName = ".miwu-root-alias-probe-pre-existing.tmp";
+        string leftMarker = Path.Combine(leftRoot, markerName);
+        byte[] preExistingContent = "already-there"u8.ToArray();
+        await File.WriteAllBytesAsync(
+            leftMarker,
+            preExistingContent,
+            TestContext.Current.CancellationToken
+        );
+
+        ArchiveDecision decision =
+            await ArchiveFileSafety.EvaluateLibraryRootAliasesForMutationAsync(
+                leftRoot,
+                rightRoot,
+                _logger,
+                markerName,
+                "probe-content"u8.ToArray(),
+                TestContext.Current.CancellationToken
+            );
+
+        Assert.Equal(ArchiveMutationDecision.Refuse, decision.Action);
+        Assert.True(File.Exists(leftMarker));
+        Assert.Equal(
+            preExistingContent,
+            await File.ReadAllBytesAsync(leftMarker, TestContext.Current.CancellationToken)
+        );
+        Assert.False(File.Exists(Path.Combine(rightRoot, markerName)));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task EvaluateLibraryRootAliases_MutationSweepsStaleRootProbesWhileScanLeavesThemUntouched()
+    {
+        string leftRoot = Path.Combine(_tempDir, "sweep-left");
+        string rightRoot = Path.Combine(_tempDir, "sweep-right");
+        Directory.CreateDirectory(leftRoot);
+        Directory.CreateDirectory(rightRoot);
+        string leftStale = Path.Combine(
+            leftRoot,
+            ".miwu-root-alias-probe-11111111111111111111111111111111.tmp"
+        );
+        string rightStale = Path.Combine(
+            rightRoot,
+            ".miwu-root-alias-probe-44444444444444444444444444444444.tmp"
+        );
+        string fresh = Path.Combine(
+            leftRoot,
+            ".miwu-root-alias-probe-22222222222222222222222222222222.tmp"
+        );
+        string quarantine = Path.Combine(
+            leftRoot,
+            ".miwu-delete-33333333333333333333333333333333.tmp"
+        );
+        string staged = Path.Combine(leftRoot, ".miwu-staged-55555555555555555555555555555555.cbz");
+        string backup = Path.Combine(leftRoot, ".miwu-backup-66666666666666666666666666666666.cbz");
+        await File.WriteAllTextAsync(
+            leftStale,
+            "stale left",
+            TestContext.Current.CancellationToken
+        );
+        await File.WriteAllTextAsync(
+            rightStale,
+            "stale right",
+            TestContext.Current.CancellationToken
+        );
+        await File.WriteAllTextAsync(fresh, "fresh", TestContext.Current.CancellationToken);
+        await File.WriteAllTextAsync(
+            quarantine,
+            "quarantined",
+            TestContext.Current.CancellationToken
+        );
+        await File.WriteAllTextAsync(staged, "staged", TestContext.Current.CancellationToken);
+        await File.WriteAllTextAsync(backup, "backup", TestContext.Current.CancellationToken);
+        DateTime old = DateTime.UtcNow - TimeSpan.FromDays(2);
+        foreach (string aged in new[] { leftStale, rightStale, quarantine, staged, backup })
+        {
+            File.SetLastWriteTimeUtc(aged, old);
+        }
+
+        var logger = new CapturingLogger();
+        ArchiveDecision scan = await ArchiveFileSafety.EvaluateLibraryRootAliasesForScanAsync(
+            leftRoot,
+            rightRoot,
+            logger,
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.Equal(ArchiveMutationDecision.Proceed, scan.Action);
+        Assert.True(File.Exists(leftStale));
+        Assert.True(File.Exists(rightStale));
+        Assert.True(File.Exists(fresh));
+        Assert.True(File.Exists(quarantine));
+        Assert.True(File.Exists(staged));
+        Assert.True(File.Exists(backup));
+        Assert.Equal(
+            "stale left",
+            await File.ReadAllTextAsync(leftStale, TestContext.Current.CancellationToken)
+        );
+        Assert.DoesNotContain(logger.Entries, entry =>
+            entry.Message.Contains(leftStale, StringComparison.Ordinal)
+        );
+
+        ArchiveDecision mutation =
+            await ArchiveFileSafety.EvaluateLibraryRootAliasesForMutationAsync(
+                leftRoot,
+                rightRoot,
+                logger,
+                TestContext.Current.CancellationToken
+            );
+
+        Assert.Equal(ArchiveMutationDecision.Proceed, mutation.Action);
+        Assert.False(File.Exists(leftStale));
+        Assert.False(File.Exists(rightStale));
+        Assert.True(File.Exists(fresh));
+        Assert.Equal(
+            "fresh",
+            await File.ReadAllTextAsync(fresh, TestContext.Current.CancellationToken)
+        );
+        Assert.Equal(
+            "quarantined",
+            await File.ReadAllTextAsync(quarantine, TestContext.Current.CancellationToken)
+        );
+        Assert.Equal(
+            "staged",
+            await File.ReadAllTextAsync(staged, TestContext.Current.CancellationToken)
+        );
+        Assert.Equal(
+            "backup",
+            await File.ReadAllTextAsync(backup, TestContext.Current.CancellationToken)
+        );
+        Assert.Equal(new[] { fresh }, Directory.GetFiles(leftRoot, ".miwu-root-alias-probe-*.tmp"));
+        Assert.Empty(Directory.GetFiles(rightRoot, ".miwu-root-alias-probe-*.tmp"));
+        Assert.Contains(logger.Entries, entry =>
+            entry.Level == LogLevel.Information
+            && entry.Message.Contains(leftStale, StringComparison.Ordinal)
+        );
+        Assert.Contains(logger.Entries, entry =>
+            entry.Level == LogLevel.Information
+            && entry.Message.Contains(rightStale, StringComparison.Ordinal)
+        );
+        Assert.Contains(logger.Entries, entry =>
+            entry.Level == LogLevel.Warning
+            && entry.Message.Contains(quarantine, StringComparison.Ordinal)
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    [System.Runtime.Versioning.UnsupportedOSPlatform("windows")]
+    public async Task EvaluateLibraryRootAliases_MutationSweepFailureInReadOnlyRoot_StillFailsClosed()
+    {
+        Assert.SkipWhen(OperatingSystem.IsWindows(), "Unix file modes are required.");
+
+        string leftRoot = Path.Combine(_tempDir, "sweep-readonly-left");
+        string rightRoot = Path.Combine(_tempDir, "sweep-readonly-right");
+        Directory.CreateDirectory(leftRoot);
+        Directory.CreateDirectory(rightRoot);
+        string staleProbe = Path.Combine(
+            leftRoot,
+            ".miwu-root-alias-probe-77777777777777777777777777777777.tmp"
+        );
+        await File.WriteAllTextAsync(staleProbe, "stale", TestContext.Current.CancellationToken);
+        File.SetLastWriteTimeUtc(staleProbe, DateTime.UtcNow - TimeSpan.FromDays(2));
+        UnixFileMode originalMode = File.GetUnixFileMode(leftRoot);
+        ArchiveDecision decision;
+        try
+        {
+            File.SetUnixFileMode(leftRoot, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+            bool writeBlocked = false;
+            try
+            {
+                using FileStream _ = new(
+                    Path.Combine(leftRoot, ".probe-write"),
+                    FileMode.CreateNew,
+                    FileAccess.Write
+                );
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+            {
+                writeBlocked = true;
+            }
+
+            Assert.SkipWhen(!writeBlocked, "This user can still write in a read-only directory.");
+            decision = await ArchiveFileSafety.EvaluateLibraryRootAliasesAsync(
+                leftRoot,
+                rightRoot,
                 _logger,
                 TestContext.Current.CancellationToken
-            )
+            );
+        }
+        finally
+        {
+            File.SetUnixFileMode(leftRoot, originalMode);
+        }
+
+        Assert.Equal(ArchiveMutationDecision.Refuse, decision.Action);
+        Assert.Contains("probe", decision.Reason);
+        Assert.True(File.Exists(staleProbe));
+        Assert.Equal(
+            "stale",
+            await File.ReadAllTextAsync(staleProbe, TestContext.Current.CancellationToken)
         );
-        Assert.Empty(Directory.GetFiles(leftRoot, ".miwu-root-alias-probe-*.tmp"));
         Assert.Empty(Directory.GetFiles(rightRoot, ".miwu-root-alias-probe-*.tmp"));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task ContainmentHelpers_RespectSeparatorBoundaryAndRefuseUnresolvablePaths()
+    {
+        string root = Path.Combine(_tempDir, "contain-root");
+        Directory.CreateDirectory(root);
+        string nested = Path.Combine(root, "Series", "chapter.cbz");
+        string siblingPrefix = Path.Combine(_tempDir, "contain-root-sibling", "chapter.cbz");
+
+        Assert.True(ArchiveFileSafety.IsSameOrUnderDirectory(root, root));
+        Assert.True(ArchiveFileSafety.IsSameOrUnderDirectory(nested, root));
+        Assert.False(ArchiveFileSafety.IsStrictlyUnderDirectory(root, root));
+        Assert.True(ArchiveFileSafety.IsStrictlyUnderDirectory(nested, root));
+        Assert.False(ArchiveFileSafety.IsSameOrUnderDirectory(siblingPrefix, root));
+        Assert.False(ArchiveFileSafety.IsStrictlyUnderDirectory("bad\0path", root));
+        Assert.False(ArchiveFileSafety.IsSameOrUnderDirectory(nested, "bad\0root"));
     }
 
     [Fact]
@@ -738,7 +1095,10 @@ public class ArchiveFileSafetyTests : IDisposable
             _logger,
             TestContext.Current.CancellationToken
         );
-        Assert.Equal(ArchiveMutationDecision.Proceed, missingDistinct.Action);
+        Assert.Equal(ArchiveMutationDecision.Unavailable, missingDistinct.Action);
+        Assert.Contains("unavailable", missingDistinct.Reason);
+        Assert.Empty(Directory.GetFiles(leftRoot, ".miwu-root-alias-probe-*.tmp"));
+        Assert.False(Directory.Exists(missingRoot));
 
         ArchiveDecision unconfigured = await ArchiveFileSafety.EvaluateLibraryRootAliasesAsync(
             leftRoot,
@@ -865,9 +1225,48 @@ public class ArchiveFileSafetyTests : IDisposable
             File.SetUnixFileMode(rightRoot, originalMode);
         }
 
-        Assert.Equal(ArchiveMutationDecision.Refuse, decision.Action);
-        Assert.Contains("probe", decision.Reason);
+        Assert.Equal(ArchiveMutationDecision.Unavailable, decision.Action);
+        Assert.Contains("unavailable", decision.Reason);
         Assert.Empty(Directory.GetFiles(leftRoot, ".miwu-root-alias-probe-*.tmp"));
+        Assert.Empty(Directory.GetFiles(rightRoot, ".miwu-root-alias-probe-*.tmp"));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    [System.Runtime.Versioning.UnsupportedOSPlatform("windows")]
+    public async Task EvaluateLibraryRootAliasesForScanAsync_WhenRootReadOnly_WritesNothing()
+    {
+        Assert.SkipWhen(OperatingSystem.IsWindows(), "Unix file modes are required.");
+
+        string leftRoot = Path.Combine(_tempDir, "scan-readonly-left");
+        string rightRoot = Path.Combine(_tempDir, "scan-readonly-right");
+        Directory.CreateDirectory(leftRoot);
+        Directory.CreateDirectory(rightRoot);
+        await File.WriteAllTextAsync(
+            Path.Combine(leftRoot, "keep.cbz"),
+            "keep",
+            TestContext.Current.CancellationToken
+        );
+        UnixFileMode originalMode = File.GetUnixFileMode(leftRoot);
+        ArchiveDecision decision;
+        try
+        {
+            File.SetUnixFileMode(leftRoot, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+            decision = await ArchiveFileSafety.EvaluateLibraryRootAliasesForScanAsync(
+                leftRoot,
+                rightRoot,
+                _logger,
+                TestContext.Current.CancellationToken
+            );
+        }
+        finally
+        {
+            File.SetUnixFileMode(leftRoot, originalMode);
+        }
+
+        Assert.Equal(ArchiveMutationDecision.Proceed, decision.Action);
+        Assert.Single(Directory.GetFiles(leftRoot));
+        Assert.Empty(Directory.GetFiles(rightRoot));
     }
 
     private static bool TryCreateLink(Action create)
@@ -913,5 +1312,26 @@ public class ArchiveFileSafetyTests : IDisposable
                 Arg.Any<Exception>(),
                 Arg.Any<Func<object, Exception?, string>>()
             );
+    }
+
+    private sealed class CapturingLogger : ILogger
+    {
+        public List<(LogLevel Level, string Message)> Entries { get; } = [];
+
+        public IDisposable? BeginScope<TState>(TState state)
+            where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(
+            LogLevel logLevel,
+            EventId eventId,
+            TState state,
+            Exception? exception,
+            Func<TState, Exception?, string> formatter
+        )
+        {
+            Entries.Add((logLevel, formatter(state, exception)));
+        }
     }
 }

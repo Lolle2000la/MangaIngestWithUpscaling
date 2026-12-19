@@ -10,16 +10,32 @@ using Microsoft.Extensions.Logging;
 namespace MangaIngestWithUpscaling.Services.LibraryIntegrity;
 
 /// <summary>
-/// Schedules library integrity recovery without stacking duplicate checks: if the library already
-/// has a pending or processing <see cref="LibraryIntegrityCheckTask"/>, nothing new is enqueued.
+/// Schedules library integrity recovery without stacking duplicate pending checks: if the library
+/// already has a <see cref="PersistedTaskStatus.Pending" />
+/// <see cref="LibraryIntegrityCheckTask" />, nothing new is enqueued. A check that is currently
+/// <see cref="PersistedTaskStatus.Processing" /> does not block enqueueing one pending follow-up,
+/// so recovery changes that happen while a check is running are not lost.
 /// </summary>
+/// <remarks>
+/// <para>
+/// Deduplication is two-layered and assumes single-server ownership of the library: an in-process
+/// gate serializes the persisted-task query and the enqueue for one library so concurrent callers
+/// cannot both observe "no pending check" and enqueue duplicates, and the persisted task rows carry
+/// deduplication across processes. The gates are process-local, so multi-instance deployments rely
+/// on the persisted pending row (with its own query/enqueue race) for cross-instance deduplication.
+/// </para>
+/// <para>
+/// The gates are removed when a library is deleted so a long-running process does not retain one
+/// gate per removed library.
+/// </para>
+/// </remarks>
 public static class LibraryIntegrityRecoveryScheduler
 {
     // Serializes the existing-task query and the enqueue for one library so concurrent callers
-    // cannot both observe "no pending/processing check" and enqueue duplicates. The gates are
-    // process-local (single-instance serialization); multi-instance deployments still rely on the
-    // persisted task rows for deduplication. They are removed when a library is deleted so a
-    // long-running process does not retain one gate per removed library.
+    // cannot both observe "no pending check" and enqueue duplicates. The gates are process-local
+    // (single-instance serialization); multi-instance deployments still rely on the persisted task
+    // rows for deduplication. They are removed when a library is deleted so a long-running process
+    // does not retain one gate per removed library.
     private static readonly ConcurrentDictionary<int, SemaphoreSlim> LibraryGates = new();
 
     /// <summary>
@@ -31,9 +47,10 @@ public static class LibraryIntegrityRecoveryScheduler
 
     /// <summary>
     /// Enqueues a <see cref="LibraryIntegrityCheckTask"/> for <paramref name="library"/> unless one
-    /// is already pending/processing in the persisted task table. Returns true only when a task was
-    /// actually enqueued; null inputs, skipped duplicates and enqueue/query failures are logged and
-    /// return false without throwing.
+    /// is already pending in the persisted task table. A currently processing check does not block
+    /// enqueueing one pending follow-up. Returns true only when a task was actually enqueued; null
+    /// inputs, skipped duplicates and enqueue/query failures are logged and return false without
+    /// throwing.
     /// </summary>
     public static async Task<bool> TryEnqueueAsync(
         ApplicationDbContext dbContext,
@@ -70,13 +87,13 @@ public static class LibraryIntegrityRecoveryScheduler
                     .ForTaskTypeAndLibrary<LibraryIntegrityCheckTask>(
                         dbContext,
                         library.Id,
-                        [PersistedTaskStatus.Pending, PersistedTaskStatus.Processing]
+                        [PersistedTaskStatus.Pending]
                     )
                     .AnyAsync(cancellationToken);
                 if (alreadyScheduled)
                 {
                     logger.LogDebug(
-                        "Skipping library integrity recovery for library {LibraryId}: a check is already pending or processing.",
+                        "Skipping library integrity recovery for library {LibraryId}: a check is already pending.",
                         library.Id
                     );
                     return false;

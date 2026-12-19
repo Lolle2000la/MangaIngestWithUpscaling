@@ -18,6 +18,7 @@ using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Services.QuietHours;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging;
@@ -846,6 +847,77 @@ public class ChapterPartMergerTests : IDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
+    public async Task ProcessChapterMergingAsync_LeavesOriginalPartFilesForCallerToDeleteAfterSave()
+    {
+        var chapters = new List<FoundChapter>
+        {
+            CreateFoundChapter("Chapter 1.1.cbz", "1.1"),
+            CreateFoundChapter("Chapter 1.2.cbz", "1.2"),
+        };
+        CreateTestCbzFiles(chapters);
+        string outputDirectory = Path.Combine(_tempDir, "merge-output");
+        Directory.CreateDirectory(outputDirectory);
+
+        ChapterMergeResult result = await _chapterPartMerger.ProcessChapterMergingAsync(
+            chapters,
+            _tempDir,
+            outputDirectory,
+            "Test Series",
+            new HashSet<string> { "2" },
+            null,
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.Single(result.MergeInformation);
+        Assert.True(
+            File.Exists(
+                Path.Combine(outputDirectory, result.MergeInformation[0].MergedChapter.FileName)
+            )
+        );
+        // The merger must not delete consumed inputs; only the caller may delete them after the DB save.
+        Assert.True(File.Exists(Path.Combine(_tempDir, "Chapter 1.1.cbz")));
+        Assert.True(File.Exists(Path.Combine(_tempDir, "Chapter 1.2.cbz")));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task MergeChapterPartsAsync_WhenOutputPathIsProtectedOriginal_RefusesWithoutPublishing()
+    {
+        var chapters = new List<FoundChapter>
+        {
+            CreateFoundChapter("Chapter 1.1.cbz", "1.1"),
+            CreateFoundChapter("Chapter 1.2.cbz", "1.2"),
+        };
+        CreateTestCbzFiles(chapters);
+        string protectedOutput = Path.Combine(_tempDir, "Chapter 1.cbz");
+        var guard = new MergePublishGuard(
+            _tempDir,
+            OriginalArchiveIndex.FromEntries([new OriginalArchiveEntry(99, protectedOutput)])
+        );
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            _chapterPartMerger.MergeChapterPartsAsync(
+                chapters,
+                _tempDir,
+                _tempDir,
+                "1",
+                new ExtractedMetadata("Test Series", "Chapter 1", "1"),
+                null,
+                TestContext.Current.CancellationToken,
+                guard
+            )
+        );
+
+        Assert.False(File.Exists(protectedOutput));
+        Assert.True(File.Exists(Path.Combine(_tempDir, "Chapter 1.1.cbz")));
+        Assert.True(File.Exists(Path.Combine(_tempDir, "Chapter 1.2.cbz")));
+        Assert.DoesNotContain(Directory.GetFiles(_tempDir), path =>
+            path.EndsWith(".tmp", StringComparison.Ordinal)
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
     public async Task RestoreChapterPartsAsync_WithValidMergedFile_ShouldRestoreOriginalParts()
     {
         // Arrange
@@ -1530,6 +1602,7 @@ public class ChapterMergeRevertServiceTests : IAsyncDisposable
         try
         {
             _testLibrary.NotUpscaledLibraryPath = root;
+            _testLibrary.UpscaledLibraryPath = null;
             await _dbContext.SaveChangesAsync(TestContext.Current.CancellationToken);
 
             // Explicit id: the fixtures pin id 1 and the provider sequences are not advanced past it.
@@ -3260,6 +3333,7 @@ public class PartialUpscalingMergeTests : IAsyncDisposable
                 {
                     existingMergedChapter,
                     library,
+                    new List<string>(),
                     TestContext.Current.CancellationToken,
                 }
             )!;
@@ -3357,6 +3431,8 @@ public class PartialUpscalingMergeTests : IAsyncDisposable
                 library,
                 library.NotUpscaledLibraryPath,
                 chapters.ToDictionary(c => c.FileName, c => c.RelativePath),
+                new List<string>(),
+                null,
                 CancellationToken.None,
             }
         );
@@ -4307,7 +4383,7 @@ public class ChapterMergeRevertCornerCaseTests : IAsyncDisposable
         // Ensure only one upscaled part exists to force scheduling of the other
         var upscaledSeriesDir = Path.Combine(
             library.UpscaledLibraryPath!,
-            PathEscaper.EscapeFileName(manga.PrimaryTitle!)
+            PathEscaper.EscapeDirectoryName(manga.PrimaryTitle!)
         );
         Directory.CreateDirectory(upscaledSeriesDir);
         // Create only 20.1 upscaled
@@ -4748,5 +4824,679 @@ public class ChapterPartDeletionTests : IAsyncDisposable
 
         // The surviving row records where the merge put the merged archive.
         Assert.Equal(Path.Combine("Fate%2Fstay night", "Chapter 5.cbz"), partOne.RelativePath);
+    }
+}
+
+/// <summary>
+/// Pins save-before-delete ordering and protected-original refusal in the merge coordinator: a
+/// failed SaveChangesAsync preserves every consumed input part, and an internal symlink that
+/// resolves to another chapter's original is never deleted.
+/// </summary>
+public class ChapterMergeSaveOrderingTests : IAsyncDisposable
+{
+    private readonly TestDatabase _database;
+    private readonly string _root;
+    private readonly string _notUpscaledRoot;
+
+    public ChapterMergeSaveOrderingTests()
+    {
+        _database = TestDatabaseFactory.Create();
+        _root = Directory.CreateTempSubdirectory().FullName;
+        _notUpscaledRoot = Path.Combine(_root, "regular");
+        Directory.CreateDirectory(Path.Combine(_notUpscaledRoot, "Test Manga"));
+        using ApplicationDbContext schema = _database.CreateContext();
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await _database.DisposeAsync();
+        if (Directory.Exists(_root))
+        {
+            Directory.Delete(_root, true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task MergeChaptersAsync_WhenSaveChangesFails_PreservesOriginalPartFilesAndDoesNotCommitRows()
+    {
+        Library library;
+        Manga manga;
+        Chapter partOne;
+        Chapter partTwo;
+        await using (
+            ApplicationDbContext setup = await _database.CreateContextAsync(
+                TestContext.Current.CancellationToken
+            )
+        )
+        {
+            library = new Library
+            {
+                Name = "MergeLib",
+                NotUpscaledLibraryPath = _notUpscaledRoot,
+                UpscaledLibraryPath = null,
+            };
+            manga = new Manga { PrimaryTitle = "Test Manga", Library = library };
+            library.MangaSeries.Add(manga);
+            setup.Libraries.Add(library);
+            setup.MangaSeries.Add(manga);
+            partOne = new Chapter
+            {
+                FileName = "Chapter 5.1.cbz",
+                RelativePath = Path.Combine("Test Manga", "Chapter 5.1.cbz"),
+                Manga = manga,
+            };
+            partTwo = new Chapter
+            {
+                FileName = "Chapter 5.2.cbz",
+                RelativePath = Path.Combine("Test Manga", "Chapter 5.2.cbz"),
+                Manga = manga,
+            };
+            manga.Chapters.Add(partOne);
+            manga.Chapters.Add(partTwo);
+            setup.Chapters.AddRange(partOne, partTwo);
+            await setup.SaveChangesAsync(TestContext.Current.CancellationToken);
+        }
+
+        string partOnePath = Path.Combine(_notUpscaledRoot, partOne.RelativePath);
+        string partTwoPath = Path.Combine(_notUpscaledRoot, partTwo.RelativePath);
+        string mergedPath = Path.Combine(_notUpscaledRoot, "Test Manga", "Chapter 5.cbz");
+        await File.WriteAllTextAsync(
+            partOnePath,
+            "part-one-bytes",
+            TestContext.Current.CancellationToken
+        );
+        await File.WriteAllTextAsync(
+            partTwoPath,
+            "part-two-bytes",
+            TestContext.Current.CancellationToken
+        );
+        await File.WriteAllTextAsync(
+            mergedPath,
+            "merged-output-bytes",
+            TestContext.Current.CancellationToken
+        );
+        string originalPartOneRelative = partOne.RelativePath;
+
+        await using var context = new ThrowingSaveContext(_database.CreateOptions());
+        Manga loadedManga = await context
+            .MangaSeries.Include(m => m.Library)
+            .Include(m => m.Chapters)
+            .SingleAsync(m => m.Id == manga.Id, TestContext.Current.CancellationToken);
+        List<Chapter> loadedParts =
+        [
+            loadedManga.Chapters.Single(c => c.FileName == "Chapter 5.1.cbz"),
+            loadedManga.Chapters.Single(c => c.FileName == "Chapter 5.2.cbz"),
+        ];
+
+        var mergeInfo = new MergeInfo(
+            new FoundChapter(
+                "Chapter 5.cbz",
+                Path.Combine("Test Manga", "Chapter 5.cbz"),
+                ChapterStorageType.Cbz,
+                new ExtractedMetadata("Test Manga", "Chapter 5", "5")
+            ),
+            new List<OriginalChapterPart>
+            {
+                new() { FileName = "Chapter 5.1.cbz", ChapterNumber = "5.1" },
+                new() { FileName = "Chapter 5.2.cbz", ChapterNumber = "5.2" },
+            },
+            "5"
+        );
+        var chapterPartMerger = Substitute.For<IChapterPartMerger>();
+        chapterPartMerger
+            .ProcessExistingChapterPartsAsync(
+                Arg.Any<List<Chapter>>(),
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<HashSet<string>>(),
+                Arg.Any<HashSet<int>>(),
+                Arg.Any<HashSet<string>>(),
+                Arg.Any<Dictionary<string, List<string>>>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(new ChapterMergeResult(new List<FoundChapter>(), [mergeInfo]));
+        var upscaleTaskManager = Substitute.For<IChapterMergeUpscaleTaskManager>();
+        upscaleTaskManager
+            .CheckUpscaleCompatibilityForMergeAsync(
+                Arg.Any<List<Chapter>>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(new UpscaleCompatibilityResult(true));
+
+        var coordinator = CreateCoordinator(context, chapterPartMerger, upscaleTaskManager);
+
+        await Assert.ThrowsAsync<IOException>(() =>
+            coordinator.MergeChaptersAsync(
+                loadedParts,
+                loadedManga.Library,
+                TestContext.Current.CancellationToken
+            )
+        );
+
+        Assert.Equal(
+            "part-one-bytes",
+            await File.ReadAllTextAsync(partOnePath, TestContext.Current.CancellationToken)
+        );
+        Assert.Equal(
+            "part-two-bytes",
+            await File.ReadAllTextAsync(partTwoPath, TestContext.Current.CancellationToken)
+        );
+        Assert.Equal(
+            "merged-output-bytes",
+            await File.ReadAllTextAsync(mergedPath, TestContext.Current.CancellationToken)
+        );
+
+        await using ApplicationDbContext verify = _database.CreateContext();
+        List<Chapter> rows = await verify
+            .Chapters.Where(c => c.MangaId == manga.Id)
+            .ToListAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(2, rows.Count);
+        Assert.Equal(
+            originalPartOneRelative,
+            rows.Single(c => c.FileName == "Chapter 5.1.cbz").RelativePath
+        );
+        Assert.False(
+            await verify.MergedChapterInfos.AnyAsync(
+                m => m.ChapterId == partOne.Id,
+                TestContext.Current.CancellationToken
+            )
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ProcessExistingChapterParts_WhenAdditionSaveChangesFails_PreservesNewPartFile()
+    {
+        Library library;
+        Manga manga;
+        Chapter existingMergedChapter;
+        Chapter newPartChapter;
+        await using (
+            ApplicationDbContext setup = await _database.CreateContextAsync(
+                TestContext.Current.CancellationToken
+            )
+        )
+        {
+            library = new Library
+            {
+                Name = "MergeLib",
+                NotUpscaledLibraryPath = _notUpscaledRoot,
+                UpscaledLibraryPath = null,
+            };
+            manga = new Manga
+            {
+                PrimaryTitle = "Test Manga",
+                Library = library,
+                MergeChapterParts = true,
+            };
+            library.MangaSeries.Add(manga);
+            setup.Libraries.Add(library);
+            setup.MangaSeries.Add(manga);
+            existingMergedChapter = new Chapter
+            {
+                FileName = "Chapter 5.cbz",
+                RelativePath = Path.Combine("Test Manga", "Chapter 5.cbz"),
+                Manga = manga,
+            };
+            newPartChapter = new Chapter
+            {
+                FileName = "Chapter 5.2.cbz",
+                RelativePath = Path.Combine("Test Manga", "Chapter 5.2.cbz"),
+                Manga = manga,
+            };
+            manga.Chapters.Add(existingMergedChapter);
+            manga.Chapters.Add(newPartChapter);
+            setup.Chapters.AddRange(existingMergedChapter, newPartChapter);
+            await setup.SaveChangesAsync(TestContext.Current.CancellationToken);
+            setup.MergedChapterInfos.Add(
+                new MergedChapterInfo
+                {
+                    ChapterId = existingMergedChapter.Id,
+                    MergedChapterNumber = "5",
+                    OriginalParts =
+                    [
+                        new OriginalChapterPart
+                        {
+                            FileName = "Chapter 5.1.cbz",
+                            ChapterNumber = "5.1",
+                        },
+                    ],
+                }
+            );
+            await setup.SaveChangesAsync(TestContext.Current.CancellationToken);
+        }
+
+        string mergedPath = Path.Combine(_notUpscaledRoot, "Test Manga", "Chapter 5.cbz");
+        string newPartPath = Path.Combine(_notUpscaledRoot, "Test Manga", "Chapter 5.2.cbz");
+        CreateZipWithPages(mergedPath, "0001.png");
+        CreateZipWithPages(newPartPath, "0002.png");
+
+        var mergeInfo = new MergeInfo(
+            new FoundChapter(
+                "Chapter 5.cbz",
+                Path.Combine("Test Manga", "Chapter 5.cbz"),
+                ChapterStorageType.Cbz,
+                new ExtractedMetadata("Test Manga", "Chapter 5", "5")
+            ),
+            new List<OriginalChapterPart>
+            {
+                new() { FileName = "Chapter 5.2.cbz", ChapterNumber = "5.2" },
+            },
+            "5"
+        );
+        var chapterPartMerger = Substitute.For<IChapterPartMerger>();
+        chapterPartMerger
+            .ProcessExistingChapterPartsAsync(
+                Arg.Any<List<Chapter>>(),
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<HashSet<string>>(),
+                Arg.Any<HashSet<int>>(),
+                Arg.Any<HashSet<string>>(),
+                Arg.Any<Dictionary<string, List<string>>>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(new ChapterMergeResult(new List<FoundChapter>(), [mergeInfo]));
+        var upscaleTaskManager = Substitute.For<IChapterMergeUpscaleTaskManager>();
+        upscaleTaskManager
+            .CheckUpscaleCompatibilityForMergeAsync(
+                Arg.Any<List<Chapter>>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(new UpscaleCompatibilityResult(true));
+
+        await using var context = new ThrowingSaveContext(_database.CreateOptions());
+        Manga loadedManga = await context
+            .MangaSeries.Include(m => m.Library)
+            .Include(m => m.Chapters)
+            .SingleAsync(m => m.Id == manga.Id, TestContext.Current.CancellationToken);
+        var coordinator = CreateCoordinator(context, chapterPartMerger, upscaleTaskManager);
+
+        await coordinator.ProcessExistingChapterPartsForMergingAsync(
+            loadedManga,
+            TestContext.Current.CancellationToken
+        );
+
+        // The AddParts publish committed the updated archive, but the failed outer save kept the
+        // consumed new part file and left the database rows unchanged.
+        Assert.True(File.Exists(newPartPath));
+        using (var archive = ZipFile.OpenRead(mergedPath))
+        {
+            Assert.Equal(
+                ["0001.png", "0002.png"],
+                archive.Entries.Select(e => e.FullName).OrderBy(n => n, StringComparer.Ordinal)
+            );
+        }
+
+        await using ApplicationDbContext verify = _database.CreateContext();
+        Assert.True(
+            await verify.Chapters.AnyAsync(
+                c => c.Id == newPartChapter.Id,
+                TestContext.Current.CancellationToken
+            )
+        );
+        MergedChapterInfo? storedInfo = await verify.MergedChapterInfos.SingleAsync(
+            m => m.ChapterId == existingMergedChapter.Id,
+            TestContext.Current.CancellationToken
+        );
+        Assert.Equal(["Chapter 5.1.cbz"], storedInfo.OriginalParts.Select(p => p.FileName));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task MergeChaptersAsync_WhenPartPathIsInternalSymlinkToAnotherChapterOriginal_PreservesOriginal()
+    {
+        Assert.SkipWhen(
+            OperatingSystem.IsWindows(),
+            "Symbolic links require elevated privileges on Windows."
+        );
+
+        Library library;
+        Manga manga;
+        Chapter partOne;
+        Chapter partTwo;
+        Chapter otherChapter;
+        await using (
+            ApplicationDbContext setup = await _database.CreateContextAsync(
+                TestContext.Current.CancellationToken
+            )
+        )
+        {
+            library = new Library
+            {
+                Name = "MergeLib",
+                NotUpscaledLibraryPath = _notUpscaledRoot,
+                UpscaledLibraryPath = null,
+            };
+            manga = new Manga { PrimaryTitle = "Test Manga", Library = library };
+            library.MangaSeries.Add(manga);
+            setup.Libraries.Add(library);
+            setup.MangaSeries.Add(manga);
+            partOne = new Chapter
+            {
+                FileName = "Chapter 5.1.cbz",
+                RelativePath = Path.Combine("Test Manga", "Chapter 5.1.cbz"),
+                Manga = manga,
+            };
+            partTwo = new Chapter
+            {
+                FileName = "Chapter 5.2.cbz",
+                RelativePath = Path.Combine("Test Manga", "Chapter 5.2.cbz"),
+                Manga = manga,
+            };
+            otherChapter = new Chapter
+            {
+                FileName = "Other.cbz",
+                RelativePath = Path.Combine("Test Manga", "Other.cbz"),
+                Manga = manga,
+            };
+            manga.Chapters.Add(partOne);
+            manga.Chapters.Add(partTwo);
+            manga.Chapters.Add(otherChapter);
+            setup.Chapters.AddRange(partOne, partTwo, otherChapter);
+            await setup.SaveChangesAsync(TestContext.Current.CancellationToken);
+        }
+
+        string otherOriginalPath = Path.Combine(_notUpscaledRoot, "Test Manga", "Other.cbz");
+        await File.WriteAllTextAsync(
+            otherOriginalPath,
+            "other-chapter-original",
+            TestContext.Current.CancellationToken
+        );
+        string partOnePath = Path.Combine(_notUpscaledRoot, "Test Manga", "Chapter 5.1.cbz");
+        try
+        {
+            File.CreateSymbolicLink(partOnePath, otherOriginalPath);
+        }
+        catch (Exception ex)
+            when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            Assert.Skip("Symbolic links are not supported in this environment.");
+        }
+
+        await File.WriteAllTextAsync(
+            Path.Combine(_notUpscaledRoot, "Test Manga", "Chapter 5.2.cbz"),
+            "part-two-bytes",
+            TestContext.Current.CancellationToken
+        );
+
+        var mergeInfo = new MergeInfo(
+            new FoundChapter(
+                "Chapter 5.cbz",
+                Path.Combine("Test Manga", "Chapter 5.cbz"),
+                ChapterStorageType.Cbz,
+                new ExtractedMetadata("Test Manga", "Chapter 5", "5")
+            ),
+            new List<OriginalChapterPart>
+            {
+                new() { FileName = "Chapter 5.1.cbz", ChapterNumber = "5.1" },
+                new() { FileName = "Chapter 5.2.cbz", ChapterNumber = "5.2" },
+            },
+            "5"
+        );
+        var chapterPartMerger = Substitute.For<IChapterPartMerger>();
+        chapterPartMerger
+            .ProcessExistingChapterPartsAsync(
+                Arg.Any<List<Chapter>>(),
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<HashSet<string>>(),
+                Arg.Any<HashSet<int>>(),
+                Arg.Any<HashSet<string>>(),
+                Arg.Any<Dictionary<string, List<string>>>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(new ChapterMergeResult(new List<FoundChapter>(), [mergeInfo]));
+        var upscaleTaskManager = Substitute.For<IChapterMergeUpscaleTaskManager>();
+        upscaleTaskManager
+            .CheckUpscaleCompatibilityForMergeAsync(
+                Arg.Any<List<Chapter>>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(new UpscaleCompatibilityResult(true));
+
+        await using ApplicationDbContext context = await _database.CreateContextAsync(
+            TestContext.Current.CancellationToken
+        );
+        Manga loadedManga = await context
+            .MangaSeries.Include(m => m.Library)
+            .Include(m => m.Chapters)
+            .SingleAsync(m => m.Id == manga.Id, TestContext.Current.CancellationToken);
+        List<Chapter> loadedParts =
+        [
+            loadedManga.Chapters.Single(c => c.FileName == "Chapter 5.1.cbz"),
+            loadedManga.Chapters.Single(c => c.FileName == "Chapter 5.2.cbz"),
+        ];
+        var coordinator = CreateCoordinator(context, chapterPartMerger, upscaleTaskManager);
+
+        await coordinator.MergeChaptersAsync(
+            loadedParts,
+            loadedManga.Library,
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.Equal(
+            "other-chapter-original",
+            await File.ReadAllTextAsync(otherOriginalPath, TestContext.Current.CancellationToken)
+        );
+        Assert.True(File.Exists(partOnePath));
+        Assert.False(File.Exists(Path.Combine(_notUpscaledRoot, "Test Manga", "Chapter 5.cbz")));
+        Assert.Equal(
+            3,
+            await context.Chapters.CountAsync(
+                c => c.MangaId == manga.Id,
+                TestContext.Current.CancellationToken
+            )
+        );
+        Assert.False(
+            await context.MergedChapterInfos.AnyAsync(TestContext.Current.CancellationToken)
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task MergeChaptersAsync_WhenUpscaledPartSymlinksToNewlyCreatedMergedOriginal_PreservesOriginalAndSymlink()
+    {
+        Assert.SkipWhen(
+            OperatingSystem.IsWindows(),
+            "Symbolic links require elevated privileges on Windows."
+        );
+
+        string upscaledRoot = Path.Combine(_root, "upscaled");
+        Directory.CreateDirectory(Path.Combine(upscaledRoot, "Test Manga"));
+        Library library;
+        Manga manga;
+        Chapter partOne;
+        Chapter partTwo;
+        await using (
+            ApplicationDbContext setup = await _database.CreateContextAsync(
+                TestContext.Current.CancellationToken
+            )
+        )
+        {
+            library = new Library
+            {
+                Name = "MergeLib",
+                NotUpscaledLibraryPath = _notUpscaledRoot,
+                UpscaledLibraryPath = upscaledRoot,
+            };
+            manga = new Manga { PrimaryTitle = "Test Manga", Library = library };
+            library.MangaSeries.Add(manga);
+            setup.Libraries.Add(library);
+            setup.MangaSeries.Add(manga);
+            partOne = new Chapter
+            {
+                FileName = "Chapter 5.1.cbz",
+                RelativePath = Path.Combine("Test Manga", "Chapter 5.1.cbz"),
+                Manga = manga,
+            };
+            partTwo = new Chapter
+            {
+                FileName = "Chapter 5.2.cbz",
+                RelativePath = Path.Combine("Test Manga", "Chapter 5.2.cbz"),
+                Manga = manga,
+            };
+            manga.Chapters.Add(partOne);
+            manga.Chapters.Add(partTwo);
+            setup.Chapters.AddRange(partOne, partTwo);
+            await setup.SaveChangesAsync(TestContext.Current.CancellationToken);
+        }
+
+        string mergedPath = Path.Combine(_notUpscaledRoot, "Test Manga", "Chapter 5.cbz");
+        await File.WriteAllTextAsync(
+            mergedPath,
+            "merged-original",
+            TestContext.Current.CancellationToken
+        );
+        await File.WriteAllTextAsync(
+            Path.Combine(_notUpscaledRoot, "Test Manga", "Chapter 5.1.cbz"),
+            "part-one",
+            TestContext.Current.CancellationToken
+        );
+        await File.WriteAllTextAsync(
+            Path.Combine(_notUpscaledRoot, "Test Manga", "Chapter 5.2.cbz"),
+            "part-two",
+            TestContext.Current.CancellationToken
+        );
+        string upscaledPartOneSymlink = Path.Combine(upscaledRoot, "Test Manga", "Chapter 5.1.cbz");
+        string upscaledPartTwo = Path.Combine(upscaledRoot, "Test Manga", "Chapter 5.2.cbz");
+        try
+        {
+            File.CreateSymbolicLink(upscaledPartOneSymlink, mergedPath);
+        }
+        catch (Exception ex)
+            when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            Assert.Skip("Symbolic links are not supported in this environment.");
+        }
+
+        await File.WriteAllTextAsync(
+            upscaledPartTwo,
+            "upscaled-part-two",
+            TestContext.Current.CancellationToken
+        );
+
+        var mergeInfo = new MergeInfo(
+            new FoundChapter(
+                "Chapter 5.cbz",
+                Path.Combine("Test Manga", "Chapter 5.cbz"),
+                ChapterStorageType.Cbz,
+                new ExtractedMetadata("Test Manga", "Chapter 5", "5")
+            ),
+            new List<OriginalChapterPart>
+            {
+                new() { FileName = "Chapter 5.1.cbz", ChapterNumber = "5.1" },
+                new() { FileName = "Chapter 5.2.cbz", ChapterNumber = "5.2" },
+            },
+            "5"
+        );
+        var chapterPartMerger = Substitute.For<IChapterPartMerger>();
+        chapterPartMerger
+            .ProcessExistingChapterPartsAsync(
+                Arg.Any<List<Chapter>>(),
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<HashSet<string>>(),
+                Arg.Any<HashSet<int>>(),
+                Arg.Any<HashSet<string>>(),
+                Arg.Any<Dictionary<string, List<string>>>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(new ChapterMergeResult(new List<FoundChapter>(), [mergeInfo]));
+        chapterPartMerger
+            .MergeChapterPartsAsync(
+                Arg.Any<List<FoundChapter>>(),
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<ExtractedMetadata>(),
+                Arg.Any<Func<FoundChapter, string>?>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(
+                (
+                    new FoundChapter(
+                        "Chapter 5.cbz",
+                        Path.Combine("Test Manga", "Chapter 5.cbz"),
+                        ChapterStorageType.Cbz,
+                        new ExtractedMetadata("Test Manga", "Chapter 5", "5")
+                    ),
+                    new List<OriginalChapterPart>()
+                )
+            );
+        var upscaleTaskManager = Substitute.For<IChapterMergeUpscaleTaskManager>();
+        upscaleTaskManager
+            .CheckUpscaleCompatibilityForMergeAsync(
+                Arg.Any<List<Chapter>>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(new UpscaleCompatibilityResult(true));
+
+        await using ApplicationDbContext context = await _database.CreateContextAsync(
+            TestContext.Current.CancellationToken
+        );
+        Manga loadedManga = await context
+            .MangaSeries.Include(m => m.Library)
+            .Include(m => m.Chapters)
+            .SingleAsync(m => m.Id == manga.Id, TestContext.Current.CancellationToken);
+        List<Chapter> loadedParts =
+        [
+            loadedManga.Chapters.Single(c => c.FileName == "Chapter 5.1.cbz"),
+            loadedManga.Chapters.Single(c => c.FileName == "Chapter 5.2.cbz"),
+        ];
+        var coordinator = CreateCoordinator(context, chapterPartMerger, upscaleTaskManager);
+
+        await coordinator.MergeChaptersAsync(
+            loadedParts,
+            loadedManga.Library,
+            TestContext.Current.CancellationToken
+        );
+
+        // The newly created merged row is a protected original; deleting the upscaled part through an
+        // internal symlink to it must be refused, preserving both the original and the symlink entry.
+        Assert.Equal(
+            "merged-original",
+            await File.ReadAllTextAsync(mergedPath, TestContext.Current.CancellationToken)
+        );
+        Assert.True(File.Exists(upscaledPartOneSymlink));
+        Assert.False(File.Exists(upscaledPartTwo));
+        Assert.False(File.Exists(Path.Combine(_notUpscaledRoot, "Test Manga", "Chapter 5.1.cbz")));
+        Assert.False(File.Exists(Path.Combine(_notUpscaledRoot, "Test Manga", "Chapter 5.2.cbz")));
+    }
+
+    private static ChapterMergeCoordinator CreateCoordinator(
+        ApplicationDbContext context,
+        IChapterPartMerger chapterPartMerger,
+        IChapterMergeUpscaleTaskManager upscaleTaskManager
+    ) =>
+        new(
+            context,
+            chapterPartMerger,
+            upscaleTaskManager,
+            Substitute.For<ITaskQueue>(),
+            Substitute.For<IMetadataHandlingService>(),
+            PublishingFileSystem.Create(),
+            Substitute.For<ISplitProcessingCoordinator>(),
+            Substitute.For<IStringLocalizer<ChapterMergeCoordinator>>(),
+            Substitute.For<ILogger<ChapterMergeCoordinator>>()
+        );
+
+    private static void CreateZipWithPages(string path, params string[] entryNames)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        using var archive = ZipFile.Open(path, ZipArchiveMode.Create);
+        foreach (string name in entryNames)
+        {
+            using Stream stream = archive.CreateEntry(name).Open();
+            stream.Write(System.Text.Encoding.UTF8.GetBytes($"page bytes for {name}"));
+        }
+    }
+
+    private sealed class ThrowingSaveContext(DbContextOptions<ApplicationDbContext> options)
+        : ApplicationDbContext(options)
+    {
+        public override Task<int> SaveChangesAsync(CancellationToken cancellationToken = default) =>
+            throw new IOException("simulated save failure");
     }
 }

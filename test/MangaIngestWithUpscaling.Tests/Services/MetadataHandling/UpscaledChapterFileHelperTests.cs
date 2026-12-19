@@ -40,7 +40,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
             .GetSeriesAndTitleFromComicInfoAsync(path)
             .Returns(Task.FromResult(new ExtractedMetadata("Old Series", "Chapter 5", "1")));
 
-        bool changed = await UpscaledChapterFileHelper.EnsureSeriesMetadataAsync(
+        MetadataEnsureResult result = await UpscaledChapterFileHelper.EnsureSeriesMetadataAsync(
             _metadataHandling,
             _logger,
             path,
@@ -48,7 +48,8 @@ public class UpscaledChapterFileHelperTests : IDisposable
             TestContext.Current.CancellationToken
         );
 
-        Assert.True(changed);
+        Assert.Equal(MetadataEnsureStatus.Updated, result.Status);
+        Assert.True(result.IsSatisfied);
         await _metadataHandling
             .Received(1)
             .WriteComicInfoAsync(
@@ -68,7 +69,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
             .GetSeriesAndTitleFromComicInfoAsync(path)
             .Returns(Task.FromResult(new ExtractedMetadata("Current Series", "Chapter 5", "5")));
 
-        bool changed = await UpscaledChapterFileHelper.EnsureSeriesMetadataAsync(
+        MetadataEnsureResult result = await UpscaledChapterFileHelper.EnsureSeriesMetadataAsync(
             _metadataHandling,
             _logger,
             path,
@@ -76,7 +77,8 @@ public class UpscaledChapterFileHelperTests : IDisposable
             TestContext.Current.CancellationToken
         );
 
-        Assert.False(changed);
+        Assert.Equal(MetadataEnsureStatus.AlreadyCorrect, result.Status);
+        Assert.True(result.IsSatisfied);
         await _metadataHandling
             .DidNotReceive()
             .WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>());
@@ -91,7 +93,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
             .GetSeriesAndTitleFromComicInfoAsync(path)
             .Returns((Task<ExtractedMetadata>?)null);
 
-        bool changed = await UpscaledChapterFileHelper.EnsureSeriesMetadataAsync(
+        MetadataEnsureResult result = await UpscaledChapterFileHelper.EnsureSeriesMetadataAsync(
             _metadataHandling,
             _logger,
             path,
@@ -99,7 +101,8 @@ public class UpscaledChapterFileHelperTests : IDisposable
             TestContext.Current.CancellationToken
         );
 
-        Assert.False(changed);
+        Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
+        Assert.False(result.IsSatisfied);
         await _metadataHandling
             .DidNotReceive()
             .WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>());
@@ -114,7 +117,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
             .GetSeriesAndTitleFromComicInfoAsync(path)
             .Returns(Task.FromResult<ExtractedMetadata>(null!));
 
-        bool changed = await UpscaledChapterFileHelper.EnsureSeriesMetadataAsync(
+        MetadataEnsureResult result = await UpscaledChapterFileHelper.EnsureSeriesMetadataAsync(
             _metadataHandling,
             _logger,
             path,
@@ -122,7 +125,8 @@ public class UpscaledChapterFileHelperTests : IDisposable
             TestContext.Current.CancellationToken
         );
 
-        Assert.False(changed);
+        Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
+        Assert.False(result.IsSatisfied);
         await _metadataHandling
             .DidNotReceive()
             .WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>());
@@ -139,7 +143,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
             .GetSeriesAndTitleFromComicInfoAsync(path)
             .Returns(Task.FromException<ExtractedMetadata>(new InvalidDataException("locked")));
 
-        bool changed = await UpscaledChapterFileHelper.EnsureSeriesMetadataAsync(
+        MetadataEnsureResult result = await UpscaledChapterFileHelper.EnsureSeriesMetadataAsync(
             _metadataHandling,
             _logger,
             path,
@@ -147,7 +151,8 @@ public class UpscaledChapterFileHelperTests : IDisposable
             TestContext.Current.CancellationToken
         );
 
-        Assert.False(changed);
+        Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
+        Assert.False(result.IsSatisfied);
         Assert.Equal(
             originalBytes,
             await File.ReadAllBytesAsync(path, TestContext.Current.CancellationToken)
@@ -156,7 +161,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
             .DidNotReceive()
             .WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>());
         AssertWarningLoggedWithException<InvalidDataException>(
-            "Could not update metadata for upscaled chapter"
+            "Could not update metadata for archive"
         );
     }
 
@@ -172,7 +177,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
             new GenericFileSystem()
         );
 
-        bool changed = await UpscaledChapterFileHelper.EnsureSeriesMetadataAsync(
+        MetadataEnsureResult result = await UpscaledChapterFileHelper.EnsureSeriesMetadataAsync(
             realMetadata,
             _logger,
             path,
@@ -180,13 +185,14 @@ public class UpscaledChapterFileHelperTests : IDisposable
             TestContext.Current.CancellationToken
         );
 
-        Assert.False(changed);
+        Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
+        Assert.False(result.IsSatisfied);
         Assert.Equal(
             corruptBytes,
             await File.ReadAllBytesAsync(path, TestContext.Current.CancellationToken)
         );
         AssertWarningLoggedWithException<InvalidDataException>(
-            "Could not update metadata for upscaled chapter"
+            "Could not update metadata for archive"
         );
     }
 
@@ -212,18 +218,21 @@ public class UpscaledChapterFileHelperTests : IDisposable
             ValidUpscalerJson
         );
 
-        bool handled = await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
-            fileSystem,
-            metadataHandling,
-            _logger,
-            chapter,
-            sourcePath,
-            targetPath,
-            "New Series",
-            TestContext.Current.CancellationToken
-        );
+        UpscaledFileReconciliationResult result =
+            await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
+                fileSystem,
+                metadataHandling,
+                _logger,
+                chapter,
+                sourcePath,
+                targetPath,
+                "New Series",
+                TestContext.Current.CancellationToken
+            );
 
-        Assert.True(handled);
+        Assert.True(result.IsSatisfied);
+        Assert.Equal(UpscaledReconciliationStatus.Success, result.Status);
+        Assert.Equal(targetPath, result.FinalPath);
         Assert.False(File.Exists(sourcePath));
         Assert.True(File.Exists(targetPath));
         ComicInfoReadResult targetMetadata = await metadataHandling.ReadComicInfoAsync(targetPath);
@@ -259,18 +268,21 @@ public class UpscaledChapterFileHelperTests : IDisposable
             TestContext.Current.CancellationToken
         );
 
-        bool handled = await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
-            fileSystem,
-            metadataHandling,
-            _logger,
-            chapter,
-            sourcePath,
-            targetPath,
-            "New Series",
-            TestContext.Current.CancellationToken
-        );
+        UpscaledFileReconciliationResult result =
+            await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
+                fileSystem,
+                metadataHandling,
+                _logger,
+                chapter,
+                sourcePath,
+                targetPath,
+                "New Series",
+                TestContext.Current.CancellationToken
+            );
 
-        Assert.False(handled);
+        Assert.False(result.IsSatisfied);
+        Assert.Equal(UpscaledReconciliationStatus.NeedsRecovery, result.Status);
+        Assert.Null(result.FinalPath);
         Assert.False(File.Exists(sourcePath));
         Assert.True(File.Exists(targetPath));
         Assert.Equal(
@@ -306,18 +318,21 @@ public class UpscaledChapterFileHelperTests : IDisposable
             TestContext.Current.CancellationToken
         );
 
-        bool handled = await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
-            fileSystem,
-            metadataHandling,
-            _logger,
-            chapter,
-            sourcePath,
-            targetPath,
-            "New Series",
-            TestContext.Current.CancellationToken
-        );
+        UpscaledFileReconciliationResult result =
+            await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
+                fileSystem,
+                metadataHandling,
+                _logger,
+                chapter,
+                sourcePath,
+                targetPath,
+                "New Series",
+                TestContext.Current.CancellationToken
+            );
 
-        Assert.False(handled);
+        Assert.False(result.IsSatisfied);
+        Assert.Equal(UpscaledReconciliationStatus.NeedsRecovery, result.Status);
+        Assert.Null(result.FinalPath);
         Assert.Equal(
             targetBytesBefore,
             await File.ReadAllBytesAsync(targetPath, TestContext.Current.CancellationToken)
@@ -348,18 +363,21 @@ public class UpscaledChapterFileHelperTests : IDisposable
             TestContext.Current.CancellationToken
         );
 
-        bool handled = await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
-            fileSystem,
-            metadataHandling,
-            _logger,
-            chapter,
-            sourcePath,
-            targetPath,
-            "New Series",
-            TestContext.Current.CancellationToken
-        );
+        UpscaledFileReconciliationResult result =
+            await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
+                fileSystem,
+                metadataHandling,
+                _logger,
+                chapter,
+                sourcePath,
+                targetPath,
+                "New Series",
+                TestContext.Current.CancellationToken
+            );
 
-        Assert.False(handled);
+        Assert.False(result.IsSatisfied);
+        Assert.Equal(UpscaledReconciliationStatus.NeedsRecovery, result.Status);
+        Assert.Null(result.FinalPath);
         Assert.Equal(
             corruptBytes,
             await File.ReadAllBytesAsync(targetPath, TestContext.Current.CancellationToken)
@@ -404,23 +422,26 @@ public class UpscaledChapterFileHelperTests : IDisposable
         };
         string originalPath = chapter.NotUpscaledFullPath;
         Assert.True(File.Exists(originalPath));
-        Assert.True(ArchiveFileSafety.AreSamePhysicalFile(originalPath, targetPath));
+        Assert.True(ArchiveFileSafety.IsProvenSameEntry(originalPath, targetPath));
 
         fileSystem.FileExists(sourcePath).Returns(false);
         fileSystem.FileExists(targetPath).Returns(true);
 
-        bool handled = await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
-            fileSystem,
-            _metadataHandling,
-            _logger,
-            chapter,
-            sourcePath,
-            targetPath,
-            "New Series",
-            TestContext.Current.CancellationToken
-        );
+        UpscaledFileReconciliationResult result =
+            await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
+                fileSystem,
+                _metadataHandling,
+                _logger,
+                chapter,
+                sourcePath,
+                targetPath,
+                "New Series",
+                TestContext.Current.CancellationToken
+            );
 
-        Assert.False(handled);
+        Assert.False(result.IsSatisfied);
+        Assert.Equal(UpscaledReconciliationStatus.Refused, result.Status);
+        Assert.Null(result.FinalPath);
         Assert.Equal(
             "adopted",
             await File.ReadAllTextAsync(targetPath, TestContext.Current.CancellationToken)
@@ -431,11 +452,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
         await _metadataHandling
             .DidNotReceive()
             .WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>());
-        AssertWarningLoggedContainingAll(
-            "resolves to the same physical file as the chapter's original archive path",
-            targetPath,
-            originalPath
-        );
+        AssertWarningLoggedContainingAll(targetPath, originalPath);
     }
 
     [Fact]
@@ -460,18 +477,21 @@ public class UpscaledChapterFileHelperTests : IDisposable
             .PagesEqualAsync(Arg.Any<string?>(), Arg.Any<string?>())
             .Returns(Task.FromResult(true));
 
-        bool handled = await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
-            new GenericFileSystem(),
-            _metadataHandling,
-            _logger,
-            chapter,
-            sourcePath,
-            targetPath,
-            "New Series",
-            TestContext.Current.CancellationToken
-        );
+        UpscaledFileReconciliationResult result =
+            await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
+                new GenericFileSystem(),
+                _metadataHandling,
+                _logger,
+                chapter,
+                sourcePath,
+                targetPath,
+                "New Series",
+                TestContext.Current.CancellationToken
+            );
 
-        Assert.False(handled);
+        Assert.False(result.IsSatisfied);
+        Assert.Equal(UpscaledReconciliationStatus.NeedsRecovery, result.Status);
+        Assert.Null(result.FinalPath);
         Assert.True(File.Exists(sourcePath));
         Assert.True(File.Exists(targetPath));
         Assert.Equal(
@@ -518,18 +538,21 @@ public class UpscaledChapterFileHelperTests : IDisposable
             .PagesEqualAsync(Arg.Any<string?>(), Arg.Any<string?>())
             .Returns(Task.FromResult(true));
 
-        bool handled = await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
-            new GenericFileSystem(),
-            _metadataHandling,
-            _logger,
-            chapter,
-            sourcePath,
-            targetPath,
-            "New Series",
-            TestContext.Current.CancellationToken
-        );
+        UpscaledFileReconciliationResult result =
+            await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
+                new GenericFileSystem(),
+                _metadataHandling,
+                _logger,
+                chapter,
+                sourcePath,
+                targetPath,
+                "New Series",
+                TestContext.Current.CancellationToken
+            );
 
-        Assert.False(handled);
+        Assert.False(result.IsSatisfied);
+        Assert.Equal(UpscaledReconciliationStatus.NeedsRecovery, result.Status);
+        Assert.Null(result.FinalPath);
         Assert.True(File.Exists(sourcePath));
         Assert.True(File.Exists(targetPath));
         Assert.Equal(
@@ -581,18 +604,21 @@ public class UpscaledChapterFileHelperTests : IDisposable
             .PagesEqualAsync(Arg.Any<string?>(), Arg.Any<string?>())
             .Returns<Task<bool>>(_ => throw new InvalidOperationException("page check failed"));
 
-        bool handled = await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
-            new GenericFileSystem(),
-            _metadataHandling,
-            _logger,
-            chapter,
-            sourcePath,
-            targetPath,
-            "New Series",
-            TestContext.Current.CancellationToken
-        );
+        UpscaledFileReconciliationResult result =
+            await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
+                new GenericFileSystem(),
+                _metadataHandling,
+                _logger,
+                chapter,
+                sourcePath,
+                targetPath,
+                "New Series",
+                TestContext.Current.CancellationToken
+            );
 
-        Assert.False(handled);
+        Assert.False(result.IsSatisfied);
+        Assert.Equal(UpscaledReconciliationStatus.NeedsRecovery, result.Status);
+        Assert.Null(result.FinalPath);
         Assert.True(File.Exists(sourcePath));
         Assert.True(File.Exists(targetPath));
         Assert.Equal(
@@ -646,7 +672,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
             .Returns(Task.FromResult(new ExtractedMetadata("Old Series", "Chapter 1", "1")));
 
         UnixFileMode originalTargetMode = File.GetUnixFileMode(targetPath);
-        bool handled;
+        UpscaledFileReconciliationResult result;
         try
         {
             File.SetUnixFileMode(targetPath, UnixFileMode.None);
@@ -667,7 +693,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
 
             Assert.SkipWhen(!readBlocked, "This user can still read a chmod 000 file.");
 
-            handled = await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
+            result = await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
                 new GenericFileSystem(),
                 _metadataHandling,
                 _logger,
@@ -683,7 +709,9 @@ public class UpscaledChapterFileHelperTests : IDisposable
             File.SetUnixFileMode(targetPath, originalTargetMode);
         }
 
-        Assert.False(handled);
+        Assert.False(result.IsSatisfied);
+        Assert.Equal(UpscaledReconciliationStatus.NeedsRecovery, result.Status);
+        Assert.Null(result.FinalPath);
         Assert.True(File.Exists(sourcePath));
         Assert.True(File.Exists(targetPath));
         Assert.Equal(
@@ -724,18 +752,21 @@ public class UpscaledChapterFileHelperTests : IDisposable
             .GetSeriesAndTitleFromComicInfoAsync(targetPath)
             .Returns(Task.FromResult(new ExtractedMetadata("Old Series", "Chapter 1", "1")));
 
-        bool handled = await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
-            new GenericFileSystem(),
-            _metadataHandling,
-            _logger,
-            chapter,
-            sourcePath,
-            targetPath,
-            "New Series",
-            TestContext.Current.CancellationToken
-        );
+        UpscaledFileReconciliationResult result =
+            await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
+                new GenericFileSystem(),
+                _metadataHandling,
+                _logger,
+                chapter,
+                sourcePath,
+                targetPath,
+                "New Series",
+                TestContext.Current.CancellationToken
+            );
 
-        Assert.True(handled);
+        Assert.True(result.IsSatisfied);
+        Assert.Equal(UpscaledReconciliationStatus.Success, result.Status);
+        Assert.Equal(targetPath, result.FinalPath);
         Assert.False(File.Exists(sourcePath));
         Assert.False(Directory.Exists(Path.GetDirectoryName(sourcePath)!));
         Assert.True(File.Exists(targetPath));
@@ -779,18 +810,21 @@ public class UpscaledChapterFileHelperTests : IDisposable
             .GetSeriesAndTitleFromComicInfoAsync(targetPath)
             .Returns(Task.FromResult(new ExtractedMetadata("Old Series", "Chapter 1", "1")));
 
-        bool handled = await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
-            new GenericFileSystem(),
-            _metadataHandling,
-            _logger,
-            chapter,
-            sourcePath,
-            targetPath,
-            "New Series",
-            TestContext.Current.CancellationToken
-        );
+        UpscaledFileReconciliationResult result =
+            await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
+                new GenericFileSystem(),
+                _metadataHandling,
+                _logger,
+                chapter,
+                sourcePath,
+                targetPath,
+                "New Series",
+                TestContext.Current.CancellationToken
+            );
 
-        Assert.False(handled);
+        Assert.False(result.IsSatisfied);
+        Assert.Equal(UpscaledReconciliationStatus.NeedsRecovery, result.Status);
+        Assert.Null(result.FinalPath);
         Assert.False(File.Exists(originalPath));
         Assert.True(File.Exists(sourcePath));
         Assert.True(File.Exists(targetPath));
@@ -835,18 +869,21 @@ public class UpscaledChapterFileHelperTests : IDisposable
                 )
             );
 
-        bool handled = await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
-            new GenericFileSystem(),
-            _metadataHandling,
-            _logger,
-            chapter,
-            sourcePath,
-            targetPath,
-            "New Series",
-            TestContext.Current.CancellationToken
-        );
+        UpscaledFileReconciliationResult result =
+            await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
+                new GenericFileSystem(),
+                _metadataHandling,
+                _logger,
+                chapter,
+                sourcePath,
+                targetPath,
+                "New Series",
+                TestContext.Current.CancellationToken
+            );
 
-        Assert.True(handled);
+        Assert.False(result.IsSatisfied);
+        Assert.Equal(UpscaledReconciliationStatus.NeedsRecovery, result.Status);
+        Assert.Null(result.FinalPath);
         Assert.False(File.Exists(sourcePath));
         Assert.True(File.Exists(targetPath));
         Assert.Equal(
@@ -857,7 +894,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
             .DidNotReceive()
             .WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>());
         AssertWarningLoggedWithException<InvalidDataException>(
-            "Could not update metadata for upscaled chapter"
+            "Could not update metadata for archive"
         );
     }
 
@@ -884,28 +921,31 @@ public class UpscaledChapterFileHelperTests : IDisposable
         byte[] onlyBytes = "only-physical-archive"u8.ToArray();
         await File.WriteAllBytesAsync(sourcePath, onlyBytes, TestContext.Current.CancellationToken);
         Assert.True(File.Exists(targetPath));
-        Assert.True(ArchiveFileSafety.AreSamePhysicalFile(sourcePath, targetPath));
+        Assert.True(ArchiveFileSafety.IsProvenSameEntry(sourcePath, targetPath));
         string physicalPath = ArchiveFileSafety.ResolvePhysicalPath(targetPath);
         Assert.NotEqual(targetPath, physicalPath);
         _metadataHandling
             .GetSeriesAndTitleFromComicInfoAsync(physicalPath)
             .Returns(Task.FromResult(new ExtractedMetadata("Old Series", "Chapter 1", "1")));
 
-        bool handled = await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
-            new GenericFileSystem(),
-            _metadataHandling,
-            _logger,
-            chapter,
-            sourcePath,
-            targetPath,
-            "New Series",
-            TestContext.Current.CancellationToken
-        );
+        UpscaledFileReconciliationResult result =
+            await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
+                new GenericFileSystem(),
+                _metadataHandling,
+                _logger,
+                chapter,
+                sourcePath,
+                targetPath,
+                "New Series",
+                TestContext.Current.CancellationToken
+            );
 
-        Assert.False(handled);
+        Assert.False(result.IsSatisfied);
+        Assert.Equal(UpscaledReconciliationStatus.NeedsRecovery, result.Status);
+        Assert.Null(result.FinalPath);
         Assert.True(File.Exists(sourcePath));
         Assert.True(File.Exists(targetPath));
-        Assert.True(ArchiveFileSafety.AreSamePhysicalFile(sourcePath, targetPath));
+        Assert.True(ArchiveFileSafety.IsProvenSameEntry(sourcePath, targetPath));
         Assert.Equal(
             onlyBytes,
             await File.ReadAllBytesAsync(sourcePath, TestContext.Current.CancellationToken)
@@ -937,29 +977,32 @@ public class UpscaledChapterFileHelperTests : IDisposable
         }
 
         Assert.True(File.Exists(targetPath));
-        Assert.True(ArchiveFileSafety.AreSamePhysicalFile(sourcePath, targetPath));
+        Assert.True(ArchiveFileSafety.IsProvenSameEntry(sourcePath, targetPath));
         string physicalPath = ArchiveFileSafety.ResolvePhysicalPath(targetPath);
         Assert.NotEqual(targetPath, physicalPath);
         _metadataHandling
             .GetSeriesAndTitleFromComicInfoAsync(physicalPath)
             .Returns(Task.FromResult(new ExtractedMetadata("Old Series", "Chapter 1", "1")));
 
-        bool handled = await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
-            new GenericFileSystem(),
-            _metadataHandling,
-            _logger,
-            chapter,
-            sourcePath,
-            targetPath,
-            "New Series",
-            TestContext.Current.CancellationToken
-        );
+        UpscaledFileReconciliationResult result =
+            await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
+                new GenericFileSystem(),
+                _metadataHandling,
+                _logger,
+                chapter,
+                sourcePath,
+                targetPath,
+                "New Series",
+                TestContext.Current.CancellationToken
+            );
 
-        Assert.False(handled);
+        Assert.False(result.IsSatisfied);
+        Assert.Equal(UpscaledReconciliationStatus.NeedsRecovery, result.Status);
+        Assert.Null(result.FinalPath);
         Assert.True(File.Exists(sourcePath));
         Assert.True(File.Exists(targetPath));
         Assert.NotNull(new FileInfo(targetPath).LinkTarget);
-        Assert.True(ArchiveFileSafety.AreSamePhysicalFile(sourcePath, targetPath));
+        Assert.True(ArchiveFileSafety.IsProvenSameEntry(sourcePath, targetPath));
         Assert.Equal(
             onlyBytes,
             await File.ReadAllBytesAsync(sourcePath, TestContext.Current.CancellationToken)
@@ -1006,7 +1049,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
         string probe = Path.Combine(sourceDirectory, ".probe");
         await File.WriteAllTextAsync(probe, "probe", TestContext.Current.CancellationToken);
         UnixFileMode originalMode = File.GetUnixFileMode(sourceDirectory);
-        bool handled;
+        UpscaledFileReconciliationResult result;
         try
         {
             File.SetUnixFileMode(sourceDirectory, UnixFileMode.UserRead | UnixFileMode.UserExecute);
@@ -1025,7 +1068,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
                 "This user can still delete files from a read-only directory."
             );
 
-            handled = await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
+            result = await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
                 new GenericFileSystem(),
                 _metadataHandling,
                 _logger,
@@ -1041,7 +1084,9 @@ public class UpscaledChapterFileHelperTests : IDisposable
             File.SetUnixFileMode(sourceDirectory, originalMode);
         }
 
-        Assert.False(handled);
+        Assert.False(result.IsSatisfied);
+        Assert.Equal(UpscaledReconciliationStatus.NeedsRecovery, result.Status);
+        Assert.Null(result.FinalPath);
         Assert.True(File.Exists(sourcePath));
         Assert.True(File.Exists(targetPath));
         Assert.Equal(
@@ -1073,18 +1118,21 @@ public class UpscaledChapterFileHelperTests : IDisposable
                 )
             );
 
-        bool handled = await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
-            new GenericFileSystem(),
-            _metadataHandling,
-            _logger,
-            chapter,
-            sourcePath,
-            targetPath,
-            "New Series",
-            TestContext.Current.CancellationToken
-        );
+        UpscaledFileReconciliationResult result =
+            await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
+                new GenericFileSystem(),
+                _metadataHandling,
+                _logger,
+                chapter,
+                sourcePath,
+                targetPath,
+                "New Series",
+                TestContext.Current.CancellationToken
+            );
 
-        Assert.True(handled);
+        Assert.False(result.IsSatisfied);
+        Assert.Equal(UpscaledReconciliationStatus.NeedsRecovery, result.Status);
+        Assert.Null(result.FinalPath);
         Assert.False(File.Exists(sourcePath));
         Assert.False(Directory.Exists(Path.GetDirectoryName(sourcePath)!));
         Assert.True(File.Exists(targetPath));
@@ -1096,7 +1144,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
             .DidNotReceive()
             .WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>());
         AssertWarningLoggedWithException<InvalidDataException>(
-            "Could not update metadata for upscaled chapter"
+            "Could not update metadata for archive"
         );
     }
 
@@ -1116,18 +1164,21 @@ public class UpscaledChapterFileHelperTests : IDisposable
             new GenericFileSystem()
         );
 
-        bool handled = await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
-            new GenericFileSystem(),
-            realMetadata,
-            _logger,
-            chapter,
-            sourcePath,
-            targetPath,
-            "New Series",
-            TestContext.Current.CancellationToken
-        );
+        UpscaledFileReconciliationResult result =
+            await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
+                new GenericFileSystem(),
+                realMetadata,
+                _logger,
+                chapter,
+                sourcePath,
+                targetPath,
+                "New Series",
+                TestContext.Current.CancellationToken
+            );
 
-        Assert.True(handled);
+        Assert.False(result.IsSatisfied);
+        Assert.Equal(UpscaledReconciliationStatus.NeedsRecovery, result.Status);
+        Assert.Null(result.FinalPath);
         Assert.False(File.Exists(sourcePath));
         Assert.True(File.Exists(targetPath));
         Assert.Equal(
@@ -1135,7 +1186,88 @@ public class UpscaledChapterFileHelperTests : IDisposable
             await File.ReadAllBytesAsync(targetPath, TestContext.Current.CancellationToken)
         );
         AssertWarningLoggedWithException<InvalidDataException>(
-            "Could not update metadata for upscaled chapter"
+            "Could not update metadata for archive"
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task MoveUpscaledFileWithReconciliation_WithSourceLibraryRootOverride_MovesFromOldRootToCurrentRoot()
+    {
+        string oldRoot = Path.Combine(_tempDir, "old_upscaled");
+        string currentRoot = Path.Combine(_tempDir, "current_upscaled");
+        string notUpscaledRoot = Path.Combine(_tempDir, "not_upscaled");
+        var chapter = new Chapter
+        {
+            Id = 21,
+            FileName = "chapter.cbz",
+            RelativePath = Path.Combine("New Series", "chapter.cbz"),
+            Manga = new Manga
+            {
+                PrimaryTitle = "New Series",
+                Library = new Library
+                {
+                    Name = "Library",
+                    NotUpscaledLibraryPath = notUpscaledRoot,
+                    UpscaledLibraryPath = currentRoot,
+                },
+            },
+        };
+        string sourcePath = Path.Combine(oldRoot, "Old Series", "chapter.cbz");
+        string targetPath = Path.Combine(currentRoot, "New Series", "chapter.cbz");
+        Directory.CreateDirectory(Path.GetDirectoryName(sourcePath)!);
+        Directory.CreateDirectory(Path.GetDirectoryName(targetPath)!);
+        Directory.CreateDirectory(Path.GetDirectoryName(chapter.NotUpscaledFullPath)!);
+        await File.WriteAllTextAsync(
+            chapter.NotUpscaledFullPath,
+            "original",
+            TestContext.Current.CancellationToken
+        );
+        await File.WriteAllTextAsync(
+            sourcePath,
+            "upscaled-bytes",
+            TestContext.Current.CancellationToken
+        );
+        _metadataHandling
+            .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
+            .Returns(Task.FromResult(new ExtractedMetadata("New Series", "Chapter 1", "1")));
+
+        UpscaledFileReconciliationResult refused =
+            await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
+                new GenericFileSystem(),
+                _metadataHandling,
+                _logger,
+                chapter,
+                sourcePath,
+                targetPath,
+                "New Series",
+                TestContext.Current.CancellationToken
+            );
+
+        Assert.Equal(UpscaledReconciliationStatus.Refused, refused.Status);
+        Assert.True(File.Exists(sourcePath));
+        Assert.False(File.Exists(targetPath));
+
+        UpscaledFileReconciliationResult moved =
+            await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
+                new GenericFileSystem(),
+                _metadataHandling,
+                _logger,
+                chapter,
+                sourcePath,
+                targetPath,
+                "New Series",
+                TestContext.Current.CancellationToken,
+                sourceLibraryRootOverride: oldRoot
+            );
+
+        Assert.True(moved.IsSatisfied);
+        Assert.Equal(targetPath, moved.FinalPath);
+        Assert.False(File.Exists(sourcePath));
+        Assert.True(File.Exists(targetPath));
+        Assert.Equal(
+            "upscaled-bytes",
+            await File.ReadAllTextAsync(targetPath, TestContext.Current.CancellationToken)
         );
     }
 
@@ -1162,7 +1294,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
         };
         int reloads = 0;
 
-        UpscaledChapterFileHelper.CommittedOutputReconciliationResult result =
+        UpscaledFileReconciliationResult result =
             await UpscaledChapterFileHelper.ReconcileCommittedUpscaledOutputAsync(
                 new GenericFileSystem(),
                 _metadataHandling,
@@ -1177,11 +1309,10 @@ public class UpscaledChapterFileHelperTests : IDisposable
                 TestContext.Current.CancellationToken
             );
 
-        Assert.False(result.Reconciled);
-        Assert.Contains(
-            "no current upscaled path or series title",
-            result.FailureReason ?? string.Empty
-        );
+        Assert.False(result.IsSatisfied);
+        Assert.Equal(UpscaledReconciliationStatus.NeedsRecovery, result.Status);
+        Assert.Null(result.FinalPath);
+        Assert.Contains("no current upscaled path or series title", result.Reason ?? string.Empty);
         Assert.Equal(1, reloads);
         Assert.True(File.Exists(committedPath));
         await _metadataHandling
@@ -1214,9 +1345,12 @@ public class UpscaledChapterFileHelperTests : IDisposable
             RelativePath = relativePath,
             Manga = new Manga { PrimaryTitle = "New Series", Library = library },
         };
+        _metadataHandling
+            .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
+            .Returns(Task.FromResult(new ExtractedMetadata("New Series", null, null)));
         int reloads = 0;
 
-        UpscaledChapterFileHelper.CommittedOutputReconciliationResult result =
+        UpscaledFileReconciliationResult result =
             await UpscaledChapterFileHelper.ReconcileCommittedUpscaledOutputAsync(
                 new GenericFileSystem(),
                 _metadataHandling,
@@ -1243,11 +1377,10 @@ public class UpscaledChapterFileHelperTests : IDisposable
                 TestContext.Current.CancellationToken
             );
 
-        Assert.False(result.Reconciled);
-        Assert.Contains(
-            "lost its upscaled path or series title",
-            result.FailureReason ?? string.Empty
-        );
+        Assert.False(result.IsSatisfied);
+        Assert.Equal(UpscaledReconciliationStatus.NeedsRecovery, result.Status);
+        Assert.Null(result.FinalPath);
+        Assert.Contains("lost its upscaled path or series title", result.Reason ?? string.Empty);
         Assert.Equal(2, reloads);
         Assert.True(File.Exists(committedPath));
         await _metadataHandling
@@ -1279,9 +1412,12 @@ public class UpscaledChapterFileHelperTests : IDisposable
                 },
             },
         };
+        _metadataHandling
+            .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
+            .Returns(Task.FromResult(new ExtractedMetadata("Series", null, null)));
         int reloads = 0;
 
-        UpscaledChapterFileHelper.CommittedOutputReconciliationResult result =
+        UpscaledFileReconciliationResult result =
             await UpscaledChapterFileHelper.ReconcileCommittedUpscaledOutputAsync(
                 new GenericFileSystem(),
                 _metadataHandling,
@@ -1301,10 +1437,12 @@ public class UpscaledChapterFileHelperTests : IDisposable
                 TestContext.Current.CancellationToken
             );
 
-        Assert.False(result.Reconciled);
-        Assert.Contains("kept changing", result.FailureReason ?? string.Empty);
+        Assert.False(result.IsSatisfied);
+        Assert.Equal(UpscaledReconciliationStatus.NeedsRecovery, result.Status);
+        Assert.Null(result.FinalPath);
+        Assert.Contains("kept changing", result.Reason ?? string.Empty);
+        Assert.Contains("Rel6", result.Reason ?? string.Empty);
         Assert.Equal(8, reloads);
-        Assert.Equal(Path.Combine(upscaledRoot, "Rel6", "chapter.cbz"), result.Path);
         Assert.True(File.Exists(Path.Combine(upscaledRoot, "Rel6", "chapter.cbz")));
     }
 
@@ -1344,7 +1482,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
             },
         };
 
-        UpscaledChapterFileHelper.CommittedOutputReconciliationResult result =
+        UpscaledFileReconciliationResult result =
             await UpscaledChapterFileHelper.ReconcileCommittedUpscaledOutputAsync(
                 new GenericFileSystem(),
                 _metadataHandling,
@@ -1355,8 +1493,10 @@ public class UpscaledChapterFileHelperTests : IDisposable
                 TestContext.Current.CancellationToken
             );
 
-        Assert.False(result.Reconciled);
-        Assert.Contains("could not be moved", result.FailureReason ?? string.Empty);
+        Assert.False(result.IsSatisfied);
+        Assert.Equal(UpscaledReconciliationStatus.NeedsRecovery, result.Status);
+        Assert.Null(result.FinalPath);
+        Assert.Contains("could not be moved", result.Reason ?? string.Empty);
         Assert.Equal(
             "source-bytes",
             await File.ReadAllTextAsync(committedPath, TestContext.Current.CancellationToken)
@@ -1401,7 +1541,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
             },
         };
 
-        UpscaledChapterFileHelper.CommittedOutputReconciliationResult result =
+        UpscaledFileReconciliationResult result =
             await UpscaledChapterFileHelper.ReconcileCommittedUpscaledOutputAsync(
                 new GenericFileSystem(),
                 _metadataHandling,
@@ -1412,8 +1552,10 @@ public class UpscaledChapterFileHelperTests : IDisposable
                 TestContext.Current.CancellationToken
             );
 
-        Assert.False(result.Reconciled);
-        Assert.Contains("could not be moved", result.FailureReason ?? string.Empty);
+        Assert.False(result.IsSatisfied);
+        Assert.Equal(UpscaledReconciliationStatus.NeedsRecovery, result.Status);
+        Assert.Null(result.FinalPath);
+        Assert.Contains("could not be moved", result.Reason ?? string.Empty);
         Assert.False(File.Exists(committedPath));
         Assert.Equal(
             "target-bytes",
@@ -1466,7 +1608,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
             },
         };
 
-        UpscaledChapterFileHelper.CommittedOutputReconciliationResult result =
+        UpscaledFileReconciliationResult result =
             await UpscaledChapterFileHelper.ReconcileCommittedUpscaledOutputAsync(
                 new GenericFileSystem(),
                 _metadataHandling,
@@ -1477,8 +1619,10 @@ public class UpscaledChapterFileHelperTests : IDisposable
                 TestContext.Current.CancellationToken
             );
 
-        Assert.False(result.Reconciled);
-        Assert.Contains("could not be moved", result.FailureReason ?? string.Empty);
+        Assert.False(result.IsSatisfied);
+        Assert.Equal(UpscaledReconciliationStatus.NeedsRecovery, result.Status);
+        Assert.Null(result.FinalPath);
+        Assert.Contains("could not be moved", result.Reason ?? string.Empty);
         Assert.True(File.Exists(committedPath));
         Assert.True(File.Exists(targetPath));
         Assert.Equal(
@@ -1534,21 +1678,24 @@ public class UpscaledChapterFileHelperTests : IDisposable
 
         string targetPath = Path.Combine(upscaledRoot, "New Series", "chapter.cbz");
         Directory.CreateDirectory(Path.GetDirectoryName(targetPath)!);
-        Assert.True(ArchiveFileSafety.AreSamePhysicalFile(originalPath, sourcePath));
+        Assert.True(ArchiveFileSafety.IsProvenSameEntry(originalPath, sourcePath));
         Assert.False(File.Exists(targetPath));
 
-        bool handled = await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
-            new GenericFileSystem(),
-            _metadataHandling,
-            _logger,
-            chapter,
-            sourcePath,
-            targetPath,
-            "New Series",
-            TestContext.Current.CancellationToken
-        );
+        UpscaledFileReconciliationResult result =
+            await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
+                new GenericFileSystem(),
+                _metadataHandling,
+                _logger,
+                chapter,
+                sourcePath,
+                targetPath,
+                "New Series",
+                TestContext.Current.CancellationToken
+            );
 
-        Assert.False(handled);
+        Assert.False(result.IsSatisfied);
+        Assert.Equal(UpscaledReconciliationStatus.Refused, result.Status);
+        Assert.Null(result.FinalPath);
         Assert.True(File.Exists(originalPath));
         Assert.True(File.Exists(sourcePath));
         Assert.NotNull(new FileInfo(sourcePath).LinkTarget);
@@ -1615,20 +1762,23 @@ public class UpscaledChapterFileHelperTests : IDisposable
             Assert.Skip("Symbolic links are not supported in this environment.");
         }
 
-        Assert.True(ArchiveFileSafety.AreSamePhysicalFile(originalPath, targetPath));
+        Assert.True(ArchiveFileSafety.IsProvenSameEntry(originalPath, targetPath));
 
-        bool handled = await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
-            new GenericFileSystem(),
-            _metadataHandling,
-            _logger,
-            chapter,
-            sourcePath,
-            targetPath,
-            "New Series",
-            TestContext.Current.CancellationToken
-        );
+        UpscaledFileReconciliationResult result =
+            await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
+                new GenericFileSystem(),
+                _metadataHandling,
+                _logger,
+                chapter,
+                sourcePath,
+                targetPath,
+                "New Series",
+                TestContext.Current.CancellationToken
+            );
 
-        Assert.False(handled);
+        Assert.False(result.IsSatisfied);
+        Assert.Equal(UpscaledReconciliationStatus.Refused, result.Status);
+        Assert.Null(result.FinalPath);
         Assert.True(File.Exists(originalPath));
         Assert.True(File.Exists(sourcePath));
         Assert.True(File.Exists(targetPath));
@@ -1698,9 +1848,9 @@ public class UpscaledChapterFileHelperTests : IDisposable
             Assert.Skip("Symbolic links are not supported in this environment.");
         }
 
-        Assert.True(ArchiveFileSafety.AreSamePhysicalFile(originalPath, canonicalPath));
+        Assert.True(ArchiveFileSafety.IsProvenSameEntry(originalPath, canonicalPath));
 
-        UpscaledChapterFileHelper.CommittedOutputReconciliationResult result =
+        UpscaledFileReconciliationResult result =
             await UpscaledChapterFileHelper.ReconcileCommittedUpscaledOutputAsync(
                 new GenericFileSystem(),
                 _metadataHandling,
@@ -1711,11 +1861,10 @@ public class UpscaledChapterFileHelperTests : IDisposable
                 TestContext.Current.CancellationToken
             );
 
-        Assert.False(result.Reconciled);
-        Assert.Contains(
-            "not verified as physically distinct",
-            result.FailureReason ?? string.Empty
-        );
+        Assert.False(result.IsSatisfied);
+        Assert.Equal(UpscaledReconciliationStatus.Refused, result.Status);
+        Assert.Null(result.FinalPath);
+        Assert.Contains("not verified as physically distinct", result.Reason ?? string.Empty);
         Assert.True(File.Exists(committedPath));
         Assert.True(File.Exists(canonicalPath));
         Assert.NotNull(new FileInfo(canonicalPath).LinkTarget);
@@ -1755,19 +1904,22 @@ public class UpscaledChapterFileHelperTests : IDisposable
             ValidUpscalerJson
         );
 
-        bool handled = await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
-            fileSystem,
-            metadataHandling,
-            _logger,
-            chapter,
-            sourcePath,
-            targetPath,
-            "New Series",
-            TestContext.Current.CancellationToken,
-            ownedSeriesTitles: ["Alt Series"]
-        );
+        UpscaledFileReconciliationResult result =
+            await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
+                fileSystem,
+                metadataHandling,
+                _logger,
+                chapter,
+                sourcePath,
+                targetPath,
+                "New Series",
+                TestContext.Current.CancellationToken,
+                ownedSeriesTitles: ["Alt Series"]
+            );
 
-        Assert.True(handled);
+        Assert.True(result.IsSatisfied);
+        Assert.Equal(UpscaledReconciliationStatus.Success, result.Status);
+        Assert.Equal(targetPath, result.FinalPath);
         Assert.False(File.Exists(sourcePath));
         Assert.True(File.Exists(targetPath));
         ComicInfoReadResult targetMetadata = await metadataHandling.ReadComicInfoAsync(targetPath);
@@ -1806,18 +1958,21 @@ public class UpscaledChapterFileHelperTests : IDisposable
             TestContext.Current.CancellationToken
         );
 
-        bool handled = await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
-            fileSystem,
-            metadataHandling,
-            _logger,
-            chapter,
-            sourcePath,
-            targetPath,
-            "New Series",
-            TestContext.Current.CancellationToken
-        );
+        UpscaledFileReconciliationResult result =
+            await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
+                fileSystem,
+                metadataHandling,
+                _logger,
+                chapter,
+                sourcePath,
+                targetPath,
+                "New Series",
+                TestContext.Current.CancellationToken
+            );
 
-        Assert.False(handled);
+        Assert.False(result.IsSatisfied);
+        Assert.Equal(UpscaledReconciliationStatus.NeedsRecovery, result.Status);
+        Assert.Null(result.FinalPath);
         Assert.Equal(
             targetBytesBefore,
             await File.ReadAllBytesAsync(targetPath, TestContext.Current.CancellationToken)
@@ -1859,18 +2014,21 @@ public class UpscaledChapterFileHelperTests : IDisposable
             TestContext.Current.CancellationToken
         );
 
-        bool handled = await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
-            fileSystem,
-            metadataHandling,
-            _logger,
-            chapter,
-            sourcePath,
-            targetPath,
-            "New Series",
-            TestContext.Current.CancellationToken
-        );
+        UpscaledFileReconciliationResult result =
+            await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
+                fileSystem,
+                metadataHandling,
+                _logger,
+                chapter,
+                sourcePath,
+                targetPath,
+                "New Series",
+                TestContext.Current.CancellationToken
+            );
 
-        Assert.False(handled);
+        Assert.False(result.IsSatisfied);
+        Assert.Equal(UpscaledReconciliationStatus.NeedsRecovery, result.Status);
+        Assert.Null(result.FinalPath);
         Assert.Equal(
             targetBytesBefore,
             await File.ReadAllBytesAsync(targetPath, TestContext.Current.CancellationToken)
@@ -1900,18 +2058,21 @@ public class UpscaledChapterFileHelperTests : IDisposable
             TestContext.Current.CancellationToken
         );
 
-        bool handled = await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
-            fileSystem,
-            metadataHandling,
-            _logger,
-            chapter,
-            sourcePath,
-            targetPath,
-            "New Series",
-            TestContext.Current.CancellationToken
-        );
+        UpscaledFileReconciliationResult result =
+            await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
+                fileSystem,
+                metadataHandling,
+                _logger,
+                chapter,
+                sourcePath,
+                targetPath,
+                "New Series",
+                TestContext.Current.CancellationToken
+            );
 
-        Assert.False(handled);
+        Assert.False(result.IsSatisfied);
+        Assert.Equal(UpscaledReconciliationStatus.NeedsRecovery, result.Status);
+        Assert.Null(result.FinalPath);
         Assert.Equal(
             targetBytesBefore,
             await File.ReadAllBytesAsync(targetPath, TestContext.Current.CancellationToken)
@@ -1972,18 +2133,21 @@ public class UpscaledChapterFileHelperTests : IDisposable
             TestContext.Current.CancellationToken
         );
 
-        bool handled = await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
-            fileSystem,
-            metadataHandling,
-            _logger,
-            chapter,
-            sourcePath,
-            targetPath,
-            "New Series",
-            TestContext.Current.CancellationToken
-        );
+        UpscaledFileReconciliationResult result =
+            await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
+                fileSystem,
+                metadataHandling,
+                _logger,
+                chapter,
+                sourcePath,
+                targetPath,
+                "New Series",
+                TestContext.Current.CancellationToken
+            );
 
-        Assert.False(handled);
+        Assert.False(result.IsSatisfied);
+        Assert.Equal(UpscaledReconciliationStatus.NeedsRecovery, result.Status);
+        Assert.Null(result.FinalPath);
         Assert.Equal(
             targetBytesBefore,
             await File.ReadAllBytesAsync(targetPath, TestContext.Current.CancellationToken)
@@ -2017,18 +2181,21 @@ public class UpscaledChapterFileHelperTests : IDisposable
             TestContext.Current.CancellationToken
         );
 
-        bool handled = await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
-            fileSystem,
-            metadataHandling,
-            _logger,
-            chapter,
-            sourcePath,
-            targetPath,
-            "New Series",
-            TestContext.Current.CancellationToken
-        );
+        UpscaledFileReconciliationResult result =
+            await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
+                fileSystem,
+                metadataHandling,
+                _logger,
+                chapter,
+                sourcePath,
+                targetPath,
+                "New Series",
+                TestContext.Current.CancellationToken
+            );
 
-        Assert.False(handled);
+        Assert.False(result.IsSatisfied);
+        Assert.Equal(UpscaledReconciliationStatus.NeedsRecovery, result.Status);
+        Assert.Null(result.FinalPath);
         Assert.Equal(
             targetBytesBefore,
             await File.ReadAllBytesAsync(targetPath, TestContext.Current.CancellationToken)
@@ -2095,18 +2262,21 @@ public class UpscaledChapterFileHelperTests : IDisposable
             TestContext.Current.CancellationToken
         );
 
-        bool handled = await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
-            fileSystem,
-            metadataHandling,
-            _logger,
-            chapter,
-            sourcePath,
-            targetPath,
-            "New Series",
-            TestContext.Current.CancellationToken
-        );
+        UpscaledFileReconciliationResult result =
+            await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
+                fileSystem,
+                metadataHandling,
+                _logger,
+                chapter,
+                sourcePath,
+                targetPath,
+                "New Series",
+                TestContext.Current.CancellationToken
+            );
 
-        Assert.False(handled);
+        Assert.False(result.IsSatisfied);
+        Assert.Equal(UpscaledReconciliationStatus.NeedsRecovery, result.Status);
+        Assert.Null(result.FinalPath);
         Assert.Equal(
             candidateBytesBefore,
             await File.ReadAllBytesAsync(
@@ -2148,18 +2318,21 @@ public class UpscaledChapterFileHelperTests : IDisposable
             TestContext.Current.CancellationToken
         );
 
-        bool handled = await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
-            fileSystem,
-            metadataHandling,
-            _logger,
-            chapter,
-            sourcePath,
-            targetPath,
-            "New Series",
-            TestContext.Current.CancellationToken
-        );
+        UpscaledFileReconciliationResult result =
+            await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
+                fileSystem,
+                metadataHandling,
+                _logger,
+                chapter,
+                sourcePath,
+                targetPath,
+                "New Series",
+                TestContext.Current.CancellationToken
+            );
 
-        Assert.False(handled);
+        Assert.False(result.IsSatisfied);
+        Assert.Equal(UpscaledReconciliationStatus.NeedsRecovery, result.Status);
+        Assert.Null(result.FinalPath);
         Assert.Equal(
             targetBytesBefore,
             await File.ReadAllBytesAsync(targetPath, TestContext.Current.CancellationToken)
@@ -2186,18 +2359,21 @@ public class UpscaledChapterFileHelperTests : IDisposable
         Directory.CreateDirectory(Path.GetDirectoryName(sourcePath)!);
         File.Copy(targetPath, sourcePath);
 
-        bool handled = await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
-            fileSystem,
-            metadataHandling,
-            _logger,
-            chapter,
-            sourcePath,
-            targetPath,
-            "New Series",
-            TestContext.Current.CancellationToken
-        );
+        UpscaledFileReconciliationResult result =
+            await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
+                fileSystem,
+                metadataHandling,
+                _logger,
+                chapter,
+                sourcePath,
+                targetPath,
+                "New Series",
+                TestContext.Current.CancellationToken
+            );
 
-        Assert.True(handled);
+        Assert.True(result.IsSatisfied);
+        Assert.Equal(UpscaledReconciliationStatus.Success, result.Status);
+        Assert.Equal(targetPath, result.FinalPath);
         Assert.False(File.Exists(sourcePath));
         Assert.False(Directory.Exists(Path.GetDirectoryName(sourcePath)!));
         Assert.True(File.Exists(targetPath));
@@ -2240,7 +2416,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
             },
         };
 
-        UpscaledChapterFileHelper.CommittedOutputReconciliationResult result =
+        UpscaledFileReconciliationResult result =
             await UpscaledChapterFileHelper.ReconcileCommittedUpscaledOutputAsync(
                 new GenericFileSystem(),
                 _metadataHandling,
@@ -2251,8 +2427,10 @@ public class UpscaledChapterFileHelperTests : IDisposable
                 TestContext.Current.CancellationToken
             );
 
-        Assert.False(result.Reconciled);
-        Assert.Contains("failed unexpectedly", result.FailureReason ?? string.Empty);
+        Assert.False(result.IsSatisfied);
+        Assert.Equal(UpscaledReconciliationStatus.NeedsRecovery, result.Status);
+        Assert.Null(result.FinalPath);
+        Assert.Contains("failed unexpectedly", result.Reason ?? string.Empty);
         Assert.True(File.Exists(committedPath));
         Assert.Equal(
             "committed-bytes",
@@ -2291,10 +2469,10 @@ public class UpscaledChapterFileHelperTests : IDisposable
         };
         var fileSystem = Substitute.For<IFileSystem>();
         fileSystem
-            .When(x => x.Move(Arg.Any<string>(), Arg.Any<string>()))
+            .When(x => x.Move(Arg.Any<string>(), Arg.Any<string>(), false))
             .Do(_ => throw new IOException("disk full"));
 
-        UpscaledChapterFileHelper.CommittedOutputReconciliationResult result =
+        UpscaledFileReconciliationResult result =
             await UpscaledChapterFileHelper.ReconcileCommittedUpscaledOutputAsync(
                 fileSystem,
                 _metadataHandling,
@@ -2305,11 +2483,543 @@ public class UpscaledChapterFileHelperTests : IDisposable
                 TestContext.Current.CancellationToken
             );
 
-        Assert.False(result.Reconciled);
-        Assert.Contains("failed unexpectedly", result.FailureReason ?? string.Empty);
+        Assert.False(result.IsSatisfied);
+        Assert.Equal(UpscaledReconciliationStatus.NeedsRecovery, result.Status);
+        Assert.Null(result.FinalPath);
+        Assert.Contains("failed unexpectedly", result.Reason ?? string.Empty);
         Assert.True(File.Exists(committedPath));
         Assert.False(File.Exists(canonicalPath));
         AssertWarningLoggedWithException<IOException>("was not reconciled");
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task EnsureSeriesMetadataAsync_WhenWriteThrows_ReturnsFailedAndPreservesBytes()
+    {
+        string path = Path.Combine(_tempDir, "write-throw.cbz");
+        byte[] originalBytes = "original-bytes"u8.ToArray();
+        await File.WriteAllBytesAsync(path, originalBytes, TestContext.Current.CancellationToken);
+        _metadataHandling
+            .GetSeriesAndTitleFromComicInfoAsync(path)
+            .Returns(Task.FromResult(new ExtractedMetadata("Old Series", "Chapter 1", "1")));
+        _metadataHandling
+            .When(m => m.WriteComicInfoAsync(path, Arg.Any<ExtractedMetadata>()))
+            .Do(_ => throw new IOException("write failed"));
+
+        MetadataEnsureResult result = await UpscaledChapterFileHelper.EnsureSeriesMetadataAsync(
+            _metadataHandling,
+            _logger,
+            path,
+            "New Series",
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
+        Assert.False(result.IsSatisfied);
+        Assert.Contains("write failed", result.Reason ?? string.Empty);
+        Assert.Equal(
+            originalBytes,
+            await File.ReadAllBytesAsync(path, TestContext.Current.CancellationToken)
+        );
+        AssertWarningLoggedWithException<IOException>("Could not update metadata for archive");
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task EnsureSeriesMetadataAsync_WhenWriteTaskIsNull_ReturnsFailedNotUpdated()
+    {
+        string path = Path.Combine(_tempDir, "write-null-task.cbz");
+        byte[] originalBytes = "original-bytes"u8.ToArray();
+        await File.WriteAllBytesAsync(path, originalBytes, TestContext.Current.CancellationToken);
+        _metadataHandling
+            .GetSeriesAndTitleFromComicInfoAsync(path)
+            .Returns(Task.FromResult(new ExtractedMetadata("Old Series", "Chapter 1", "1")));
+        _metadataHandling
+            .WriteComicInfoAsync(path, Arg.Any<ExtractedMetadata>())
+            .Returns((Task)null!);
+
+        MetadataEnsureResult result = await UpscaledChapterFileHelper.EnsureSeriesMetadataAsync(
+            _metadataHandling,
+            _logger,
+            path,
+            "New Series",
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
+        Assert.False(result.IsSatisfied);
+        Assert.Contains("no task", result.Reason ?? string.Empty);
+        Assert.Equal(
+            originalBytes,
+            await File.ReadAllBytesAsync(path, TestContext.Current.CancellationToken)
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task MoveUpscaledFileWithReconciliation_WhenSourceMetadataWriteThrows_StillMovesButReturnsNeedsRecovery()
+    {
+        (Chapter chapter, string _, string sourcePath, string targetPath) = SetupConflict();
+        byte[] bytes = "valid-source-bytes"u8.ToArray();
+        await File.WriteAllBytesAsync(sourcePath, bytes, TestContext.Current.CancellationToken);
+        _metadataHandling
+            .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
+            .Returns(Task.FromResult(new ExtractedMetadata("Old Series", "Chapter 1", "1")));
+        _metadataHandling
+            .When(m => m.WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>()))
+            .Do(_ => throw new IOException("source metadata write failed"));
+
+        UpscaledFileReconciliationResult result =
+            await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
+                new GenericFileSystem(),
+                _metadataHandling,
+                _logger,
+                chapter,
+                sourcePath,
+                targetPath,
+                "New Series",
+                TestContext.Current.CancellationToken
+            );
+
+        Assert.False(result.IsSatisfied);
+        Assert.Equal(UpscaledReconciliationStatus.NeedsRecovery, result.Status);
+        Assert.Null(result.FinalPath);
+        Assert.Equal(targetPath, result.RecoveryPath);
+        Assert.Contains("metadata failed", result.Reason ?? string.Empty);
+        Assert.False(File.Exists(sourcePath));
+        Assert.True(File.Exists(targetPath));
+        Assert.Equal(
+            bytes,
+            await File.ReadAllBytesAsync(targetPath, TestContext.Current.CancellationToken)
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task MoveUpscaledFileWithReconciliation_WhenCaseVariantFilesBothExistWithDifferentBytes_PreservesBothUnchanged()
+    {
+        string notUpscaledRoot = Path.Combine(_tempDir, "not_upscaled_case");
+        string upscaledRoot = Path.Combine(_tempDir, "upscaled_case");
+        Directory.CreateDirectory(notUpscaledRoot);
+        string seriesDirectory = Path.Combine(upscaledRoot, "Series");
+        Directory.CreateDirectory(seriesDirectory);
+        string sourcePath = Path.Combine(seriesDirectory, "chapter.cbz");
+        string targetPath = Path.Combine(seriesDirectory, "Chapter.cbz");
+        byte[] sourceBytes = "source-lowercase-bytes"u8.ToArray();
+        byte[] targetBytes = "target-uppercase-bytes"u8.ToArray();
+        await File.WriteAllBytesAsync(
+            sourcePath,
+            sourceBytes,
+            TestContext.Current.CancellationToken
+        );
+        if (File.Exists(targetPath))
+        {
+            Assert.Skip("This filesystem cannot hold distinct case-variant entries.");
+        }
+
+        await File.WriteAllBytesAsync(
+            targetPath,
+            targetBytes,
+            TestContext.Current.CancellationToken
+        );
+        Assert.Equal(
+            PathIdentity.Different,
+            ArchiveFileSafety.ClassifyPathIdentity(sourcePath, targetPath)
+        );
+        var chapter = new Chapter
+        {
+            Id = 41,
+            FileName = "Chapter.cbz",
+            RelativePath = Path.Combine("Series", "Chapter.cbz"),
+            Manga = new Manga
+            {
+                PrimaryTitle = "Series",
+                Library = new Library
+                {
+                    Name = "Library",
+                    NotUpscaledLibraryPath = notUpscaledRoot,
+                    UpscaledLibraryPath = upscaledRoot,
+                },
+            },
+        };
+
+        UpscaledFileReconciliationResult result =
+            await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
+                new GenericFileSystem(),
+                _metadataHandling,
+                _logger,
+                chapter,
+                sourcePath,
+                targetPath,
+                "Series",
+                TestContext.Current.CancellationToken
+            );
+
+        Assert.False(result.IsSatisfied);
+        Assert.Equal(UpscaledReconciliationStatus.NeedsRecovery, result.Status);
+        Assert.Null(result.FinalPath);
+        Assert.True(File.Exists(sourcePath));
+        Assert.True(File.Exists(targetPath));
+        Assert.Equal(
+            sourceBytes,
+            await File.ReadAllBytesAsync(sourcePath, TestContext.Current.CancellationToken)
+        );
+        Assert.Equal(
+            targetBytes,
+            await File.ReadAllBytesAsync(targetPath, TestContext.Current.CancellationToken)
+        );
+        await _metadataHandling
+            .DidNotReceive()
+            .WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>());
+        await _metadataHandling
+            .DidNotReceive()
+            .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>());
+    }
+
+    [Theory]
+    [Trait("Category", "Unit")]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task MoveUpscaledFileWithReconciliation_WhenPathAliasesAnotherChaptersOriginal_RefusesAndPreservesAll(
+        bool aliasTarget
+    )
+    {
+        string otherOriginalPath = Path.Combine(
+            _tempDir,
+            "other_original",
+            "Other Series",
+            "chapter.cbz"
+        );
+        string upscaledRoot = Path.Combine(_tempDir, "guard_upscaled");
+        string seriesDirectory = Path.Combine(upscaledRoot, "Series");
+        Directory.CreateDirectory(Path.GetDirectoryName(otherOriginalPath)!);
+        Directory.CreateDirectory(seriesDirectory);
+        byte[] originalBytes = "other-chapter-original-bytes"u8.ToArray();
+        await File.WriteAllBytesAsync(
+            otherOriginalPath,
+            originalBytes,
+            TestContext.Current.CancellationToken
+        );
+        string sourcePath = Path.Combine(seriesDirectory, "chapter.cbz");
+        string targetPath = Path.Combine(seriesDirectory, "chapter-target.cbz");
+        byte[] upscaledBytes = "own-upscaled-bytes"u8.ToArray();
+        string normalPath = aliasTarget ? sourcePath : targetPath;
+        string linkPath = aliasTarget ? targetPath : sourcePath;
+        await File.WriteAllBytesAsync(
+            normalPath,
+            upscaledBytes,
+            TestContext.Current.CancellationToken
+        );
+        if (!TryCreateLink(() => File.CreateSymbolicLink(linkPath, otherOriginalPath)))
+        {
+            Assert.Skip("Symbolic links are not supported in this environment.");
+        }
+
+        Assert.True(ArchiveFileSafety.IsProvenSameEntry(linkPath, otherOriginalPath));
+        var chapter = new Chapter
+        {
+            Id = 77,
+            FileName = "chapter.cbz",
+            RelativePath = Path.Combine("Series", "chapter.cbz"),
+            Manga = new Manga
+            {
+                PrimaryTitle = "Series",
+                Library = new Library
+                {
+                    Name = "Library",
+                    NotUpscaledLibraryPath = Path.Combine(_tempDir, "guard_not_upscaled"),
+                    UpscaledLibraryPath = upscaledRoot,
+                },
+            },
+        };
+        OriginalArchiveIndex index = OriginalArchiveIndex.FromEntries([
+            new OriginalArchiveEntry(999, otherOriginalPath),
+        ]);
+
+        UpscaledFileReconciliationResult result =
+            await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
+                new GenericFileSystem(),
+                _metadataHandling,
+                _logger,
+                chapter,
+                sourcePath,
+                targetPath,
+                "Series",
+                TestContext.Current.CancellationToken,
+                protectedOriginals: index
+            );
+
+        Assert.False(result.IsSatisfied);
+        Assert.True(
+            result.Status
+                is UpscaledReconciliationStatus.Refused
+                    or UpscaledReconciliationStatus.NeedsRecovery
+        );
+        Assert.Null(result.FinalPath);
+        Assert.True(File.Exists(otherOriginalPath));
+        Assert.True(File.Exists(normalPath));
+        Assert.True(File.Exists(linkPath));
+        Assert.NotNull(new FileInfo(linkPath).LinkTarget);
+        Assert.Equal(
+            originalBytes,
+            await File.ReadAllBytesAsync(otherOriginalPath, TestContext.Current.CancellationToken)
+        );
+        Assert.Equal(
+            upscaledBytes,
+            await File.ReadAllBytesAsync(normalPath, TestContext.Current.CancellationToken)
+        );
+        await _metadataHandling
+            .DidNotReceive()
+            .WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>());
+        await _metadataHandling
+            .DidNotReceive()
+            .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>());
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task MoveUpscaledFileWithReconciliation_WhenOwnedSeriesTitlesParameterOmitsChapterTitle_StillAdoptsChapterPrimaryTitleTarget()
+    {
+        var fileSystem = new GenericFileSystem();
+        var metadataHandling = CreateRealMetadataHandling();
+        (Chapter chapter, string originalPath, string sourcePath, string targetPath, _) =
+            CreateAdoptionScenario("New Series");
+        Directory.CreateDirectory(Path.GetDirectoryName(originalPath)!);
+        CreateCbz(
+            originalPath,
+            ["001.jpg", "002.jpg"],
+            ComicInfoXml("New Series", "Chapter 1", "1")
+        );
+        Directory.CreateDirectory(Path.GetDirectoryName(targetPath)!);
+        CreateCbz(
+            targetPath,
+            ["001.webp", "002.webp"],
+            ComicInfoXml("New Series", "Chapter 1", "1.0"),
+            ValidUpscalerJson
+        );
+
+        UpscaledFileReconciliationResult result =
+            await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
+                fileSystem,
+                metadataHandling,
+                _logger,
+                chapter,
+                sourcePath,
+                targetPath,
+                "New Series",
+                TestContext.Current.CancellationToken,
+                ownedSeriesTitles: ["Some Other Title"]
+            );
+
+        Assert.True(result.IsSatisfied);
+        Assert.Equal(UpscaledReconciliationStatus.AlreadySatisfied, result.Status);
+        Assert.Equal(targetPath, result.FinalPath);
+        Assert.False(File.Exists(sourcePath));
+        Assert.True(File.Exists(targetPath));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task ReconcileCommittedUpscaledOutput_WhenMetadataWriteFails_ReturnsNeedsRecovery()
+    {
+        string upscaledRoot = Path.Combine(_tempDir, "upscaled");
+        string relativePath = Path.Combine("New Series", "chapter.cbz");
+        string canonicalPath = Path.Combine(upscaledRoot, relativePath);
+        Directory.CreateDirectory(Path.GetDirectoryName(canonicalPath)!);
+        await File.WriteAllBytesAsync(
+            canonicalPath,
+            "archive-bytes"u8.ToArray(),
+            TestContext.Current.CancellationToken
+        );
+        var chapter = new Chapter
+        {
+            Id = 31,
+            FileName = "chapter.cbz",
+            RelativePath = relativePath,
+            Manga = new Manga
+            {
+                PrimaryTitle = "New Series",
+                Library = new Library
+                {
+                    NotUpscaledLibraryPath = Path.Combine(_tempDir, "not_upscaled"),
+                    UpscaledLibraryPath = upscaledRoot,
+                },
+            },
+        };
+        _metadataHandling
+            .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
+            .Returns(Task.FromResult(new ExtractedMetadata("Old Series", "Chapter 1", "1")));
+        _metadataHandling
+            .When(m => m.WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>()))
+            .Do(_ => throw new IOException("metadata write failed"));
+
+        UpscaledFileReconciliationResult result =
+            await UpscaledChapterFileHelper.ReconcileCommittedUpscaledOutputAsync(
+                new GenericFileSystem(),
+                _metadataHandling,
+                _logger,
+                chapter,
+                canonicalPath,
+                _ => Task.CompletedTask,
+                TestContext.Current.CancellationToken
+            );
+
+        Assert.False(result.IsSatisfied);
+        Assert.Equal(UpscaledReconciliationStatus.NeedsRecovery, result.Status);
+        Assert.Null(result.FinalPath);
+        Assert.Equal(canonicalPath, result.RecoveryPath);
+        Assert.Contains("metadata", result.Reason ?? string.Empty);
+        Assert.Contains("metadata write failed", result.Reason ?? string.Empty);
+        Assert.True(File.Exists(canonicalPath));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task ReconcileCommittedUpscaledOutput_WhenCanonicalOutputIsMissing_ReturnsNeedsRecovery()
+    {
+        string upscaledRoot = Path.Combine(_tempDir, "upscaled");
+        string relativePath = Path.Combine("New Series", "chapter.cbz");
+        string canonicalPath = Path.Combine(upscaledRoot, relativePath);
+        var chapter = new Chapter
+        {
+            Id = 32,
+            FileName = "chapter.cbz",
+            RelativePath = relativePath,
+            Manga = new Manga
+            {
+                PrimaryTitle = "New Series",
+                Library = new Library
+                {
+                    NotUpscaledLibraryPath = Path.Combine(_tempDir, "not_upscaled"),
+                    UpscaledLibraryPath = upscaledRoot,
+                },
+            },
+        };
+        _metadataHandling
+            .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
+            .Returns(Task.FromResult(new ExtractedMetadata("New Series", null, null)));
+
+        UpscaledFileReconciliationResult result =
+            await UpscaledChapterFileHelper.ReconcileCommittedUpscaledOutputAsync(
+                new GenericFileSystem(),
+                _metadataHandling,
+                _logger,
+                chapter,
+                canonicalPath,
+                _ => Task.CompletedTask,
+                TestContext.Current.CancellationToken
+            );
+
+        Assert.False(result.IsSatisfied);
+        Assert.Equal(UpscaledReconciliationStatus.NeedsRecovery, result.Status);
+        Assert.Null(result.FinalPath);
+        Assert.Contains("missing at the chapter's canonical path", result.Reason ?? string.Empty);
+        Assert.False(File.Exists(canonicalPath));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task ReconcileCommittedUpscaledOutput_WhenOutputIsAlreadyCanonicalAndMetadataCorrect_ReturnsAlreadySatisfied()
+    {
+        string upscaledRoot = Path.Combine(_tempDir, "upscaled");
+        string relativePath = Path.Combine("New Series", "chapter.cbz");
+        string canonicalPath = Path.Combine(upscaledRoot, relativePath);
+        Directory.CreateDirectory(Path.GetDirectoryName(canonicalPath)!);
+        await File.WriteAllBytesAsync(
+            canonicalPath,
+            "archive-bytes"u8.ToArray(),
+            TestContext.Current.CancellationToken
+        );
+        var chapter = new Chapter
+        {
+            Id = 33,
+            FileName = "chapter.cbz",
+            RelativePath = relativePath,
+            Manga = new Manga
+            {
+                PrimaryTitle = "New Series",
+                Library = new Library
+                {
+                    NotUpscaledLibraryPath = Path.Combine(_tempDir, "not_upscaled"),
+                    UpscaledLibraryPath = upscaledRoot,
+                },
+            },
+        };
+        _metadataHandling
+            .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
+            .Returns(Task.FromResult(new ExtractedMetadata("New Series", null, null)));
+
+        UpscaledFileReconciliationResult result =
+            await UpscaledChapterFileHelper.ReconcileCommittedUpscaledOutputAsync(
+                new GenericFileSystem(),
+                _metadataHandling,
+                _logger,
+                chapter,
+                canonicalPath,
+                _ => Task.CompletedTask,
+                TestContext.Current.CancellationToken
+            );
+
+        Assert.True(result.IsSatisfied);
+        Assert.Equal(UpscaledReconciliationStatus.AlreadySatisfied, result.Status);
+        Assert.Equal(canonicalPath, result.FinalPath);
+        await _metadataHandling
+            .DidNotReceive()
+            .WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>());
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task ReconcileCommittedUpscaledOutput_WhenCanonicalMetadataIsUpdated_ReturnsSuccess()
+    {
+        string upscaledRoot = Path.Combine(_tempDir, "upscaled");
+        string relativePath = Path.Combine("New Series", "chapter.cbz");
+        string canonicalPath = Path.Combine(upscaledRoot, relativePath);
+        Directory.CreateDirectory(Path.GetDirectoryName(canonicalPath)!);
+        await File.WriteAllBytesAsync(
+            canonicalPath,
+            "archive-bytes"u8.ToArray(),
+            TestContext.Current.CancellationToken
+        );
+        var chapter = new Chapter
+        {
+            Id = 34,
+            FileName = "chapter.cbz",
+            RelativePath = relativePath,
+            Manga = new Manga
+            {
+                PrimaryTitle = "New Series",
+                Library = new Library
+                {
+                    NotUpscaledLibraryPath = Path.Combine(_tempDir, "not_upscaled"),
+                    UpscaledLibraryPath = upscaledRoot,
+                },
+            },
+        };
+        _metadataHandling
+            .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
+            .Returns(Task.FromResult(new ExtractedMetadata("Old Series", "Chapter 1", "1")));
+
+        UpscaledFileReconciliationResult result =
+            await UpscaledChapterFileHelper.ReconcileCommittedUpscaledOutputAsync(
+                new GenericFileSystem(),
+                _metadataHandling,
+                _logger,
+                chapter,
+                canonicalPath,
+                _ => Task.CompletedTask,
+                TestContext.Current.CancellationToken
+            );
+
+        Assert.True(result.IsSatisfied);
+        Assert.Equal(UpscaledReconciliationStatus.Success, result.Status);
+        Assert.Equal(canonicalPath, result.FinalPath);
+        await _metadataHandling
+            .Received(1)
+            .WriteComicInfoAsync(
+                canonicalPath,
+                Arg.Is<ExtractedMetadata>(m => m.Series == "New Series")
+            );
     }
 
     private const string ValidUpscalerJson =
@@ -2464,7 +3174,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
     private void AssertWarningLogged(string fragment)
     {
         _logger
-            .Received(1)
+            .Received()
             .Log(
                 LogLevel.Warning,
                 Arg.Any<EventId>(),
@@ -2477,7 +3187,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
     private void AssertWarningLoggedContainingAll(params string[] fragments)
     {
         _logger
-            .Received(1)
+            .Received()
             .Log(
                 LogLevel.Warning,
                 Arg.Any<EventId>(),

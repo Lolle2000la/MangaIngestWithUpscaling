@@ -1,0 +1,2694 @@
+using MangaIngestWithUpscaling.Helpers;
+using MangaIngestWithUpscaling.Shared.Helpers;
+using MangaIngestWithUpscaling.Shared.Services.FileSystem;
+using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+
+namespace MangaIngestWithUpscaling.Helpers;
+
+/// <summary>Structured outcome of ensuring a chapter archive's series metadata.</summary>
+public enum MetadataEnsureStatus
+{
+    /// <summary>The archive already carried the expected series and corrected chapter number.</summary>
+    AlreadyCorrect,
+
+    /// <summary>Metadata was rewritten through the metadata handling service.</summary>
+    Updated,
+
+    /// <summary>Metadata was not changed; see <see cref="MetadataEnsureResult.Reason" />.</summary>
+    Failed,
+}
+
+/// <summary>
+/// Structured metadata ensure result. Only <see cref="MetadataEnsureStatus.AlreadyCorrect" /> and
+/// <see cref="MetadataEnsureStatus.Updated" /> mean the archive's metadata is now known to be
+/// correct; a null task/result or exception is <see cref="MetadataEnsureStatus.Failed" />.
+/// </summary>
+public readonly record struct MetadataEnsureResult(MetadataEnsureStatus Status, string? Reason)
+{
+    public bool IsSatisfied =>
+        Status is MetadataEnsureStatus.AlreadyCorrect or MetadataEnsureStatus.Updated;
+
+    public bool Succeeded => IsSatisfied;
+
+    public static MetadataEnsureResult AlreadyCorrect(string? reason = null) =>
+        new(
+            MetadataEnsureStatus.AlreadyCorrect,
+            reason ?? "metadata already matches the expected series"
+        );
+
+    public static MetadataEnsureResult Updated(string? reason = null) =>
+        new(MetadataEnsureStatus.Updated, reason ?? "series metadata updated");
+
+    public static MetadataEnsureResult Failed(string reason) =>
+        new(
+            MetadataEnsureStatus.Failed,
+            string.IsNullOrWhiteSpace(reason) ? "metadata update failed" : reason
+        );
+}
+
+/// <summary>Outcome of reconciling/publishing a staged upscaled archive.</summary>
+public enum UpscaledReconciliationStatus
+{
+    Success,
+    AlreadySatisfied,
+    Refused,
+    NeedsRecovery,
+}
+
+/// <summary>
+/// Structured result of publishing/reconciling an upscaled archive. Satisfied results carry a
+/// non-null <see cref="FinalPath" />; refused/recovery results carry no final path and a reason.
+/// <see cref="RecoveryPath" /> names a preserved staging/backup artifact when one exists.
+/// </summary>
+public sealed record UpscaledFileReconciliationResult
+{
+    private UpscaledFileReconciliationResult(
+        UpscaledReconciliationStatus status,
+        string? finalPath,
+        string? reason,
+        string? recoveryPath
+    )
+    {
+        if (
+            status
+            is UpscaledReconciliationStatus.Success
+                or UpscaledReconciliationStatus.AlreadySatisfied
+        )
+        {
+            if (string.IsNullOrWhiteSpace(finalPath))
+            {
+                throw new ArgumentException(
+                    "A satisfied reconciliation result requires a final path.",
+                    nameof(finalPath)
+                );
+            }
+        }
+        else
+        {
+            if (string.IsNullOrWhiteSpace(reason))
+            {
+                throw new ArgumentException(
+                    "A non-satisfied reconciliation result requires a reason.",
+                    nameof(reason)
+                );
+            }
+
+            if (!string.IsNullOrWhiteSpace(finalPath))
+            {
+                throw new ArgumentException(
+                    "A non-satisfied reconciliation result cannot carry a final path.",
+                    nameof(finalPath)
+                );
+            }
+        }
+
+        Status = status;
+        FinalPath = finalPath;
+        Reason = reason;
+        RecoveryPath = recoveryPath;
+    }
+
+    public UpscaledReconciliationStatus Status { get; }
+
+    public string? FinalPath { get; }
+
+    public string? Reason { get; }
+
+    public string? RecoveryPath { get; }
+
+    public bool IsSatisfied =>
+        Status
+            is UpscaledReconciliationStatus.Success
+                or UpscaledReconciliationStatus.AlreadySatisfied;
+
+    public bool RecoveryNeeded => Status == UpscaledReconciliationStatus.NeedsRecovery;
+
+    public static UpscaledFileReconciliationResult Success(
+        string finalPath,
+        string? reason = null,
+        string? recoveryPath = null
+    ) => new(UpscaledReconciliationStatus.Success, finalPath, reason, recoveryPath);
+
+    public static UpscaledFileReconciliationResult AlreadySatisfied(
+        string finalPath,
+        string? reason = null,
+        string? recoveryPath = null
+    ) => new(UpscaledReconciliationStatus.AlreadySatisfied, finalPath, reason, recoveryPath);
+
+    public static UpscaledFileReconciliationResult Refused(
+        string reason,
+        string? recoveryPath = null
+    ) => new(UpscaledReconciliationStatus.Refused, null, reason, recoveryPath);
+
+    public static UpscaledFileReconciliationResult NeedsRecovery(
+        string reason,
+        string? recoveryPath = null
+    ) => new(UpscaledReconciliationStatus.NeedsRecovery, null, reason, recoveryPath);
+}
+
+/// <summary>Decision a caller makes about an existing destination archive during publish.</summary>
+public enum ArchivePublishTargetAction
+{
+    /// <summary>No action was chosen; the boundary refuses without overwriting anything.</summary>
+    None,
+
+    /// <summary>The existing destination already holds the intended result; adopt it.</summary>
+    AdoptExisting,
+
+    /// <summary>Keep the existing destination and preserve the new archive at a durable staged path.</summary>
+    PreserveAndStage,
+
+    /// <summary>The existing destination was verified as a previous archive safe to replace after backup.</summary>
+    ReplaceVerifiedPrevious,
+}
+
+/// <summary>Classification of an existing destination target returned inside the publish boundary.</summary>
+public sealed record ArchivePublishTargetDecision(ArchivePublishTargetAction Action, string? Reason)
+{
+    public static ArchivePublishTargetDecision AdoptExisting(string? reason = null) =>
+        new(ArchivePublishTargetAction.AdoptExisting, reason);
+
+    public static ArchivePublishTargetDecision PreserveAndStage(string? reason = null) =>
+        new(ArchivePublishTargetAction.PreserveAndStage, reason);
+
+    public static ArchivePublishTargetDecision ReplaceVerifiedPrevious(string? reason = null) =>
+        new(ArchivePublishTargetAction.ReplaceVerifiedPrevious, reason);
+}
+
+/// <summary>Request to publish a staged archive into its final destination path.</summary>
+public sealed record ArchivePublishRequest(
+    string StagedPath,
+    string DestinationPath,
+    string LibraryRoot,
+    OriginalArchiveIndex ProtectedOriginals,
+    int OwnerChapterId,
+    Func<string, CancellationToken, Task<ArchivePublishTargetDecision>> ClassifyExistingTargetAsync
+);
+
+/// <summary>
+/// Exclusive gate + mutation permit acquired for a fixed path set. Disposing releases the permit
+/// before releasing the gate, so a nested metadata/JSON writer covered by the permit can skip
+/// re-acquiring a gate the boundary already owns.
+/// </summary>
+public sealed class ArchiveMutationLease : IDisposable, IAsyncDisposable
+{
+    private readonly IDisposable _gate;
+    private IDisposable? _permit;
+    private int _disposed;
+
+    internal ArchiveMutationLease(IDisposable gate, IDisposable permit)
+    {
+        _gate = gate;
+        _permit = permit;
+    }
+
+    internal IDisposable PermitScope =>
+        _permit ?? throw new ObjectDisposedException(nameof(ArchiveMutationLease));
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            _permit?.Dispose();
+        }
+        finally
+        {
+            _permit = null;
+            _gate.Dispose();
+        }
+    }
+
+    public ValueTask DisposeAsync()
+    {
+        Dispose();
+        return ValueTask.CompletedTask;
+    }
+}
+
+/// <summary>
+/// Single mutation boundary for archive operations: validates paths, evaluates original-archive
+/// protection, acquires the alias-aware exclusive chapter write gate plus a permit for a fixed set
+/// of paths, re-evaluates protection under the lock, performs the mutation, verifies the resulting
+/// state, and reports structured outcomes. Operations never overwrite an existing path without an
+/// explicit verified action, and a refusal leaves every archive untouched.
+/// </summary>
+public static class ArchiveMutationBoundary
+{
+    /// <summary>
+    /// Ensures the archive at <paramref name="filePath" /> carries <paramref name="expectedSeries" />
+    /// and a corrected chapter number, under the exclusive gate for that file. If
+    /// <paramref name="protectedOriginals" /> is provided, the path is evaluated before and again
+    /// inside the lock (using <paramref name="ownerChapterId" />, defaulting to 0, and
+    /// <paramref name="operationTargetsOwnOriginal" />); a refusal returns
+    /// <see cref="MetadataEnsureStatus.Failed" /> without writing. A metadata read returning a null
+    /// task/result or throwing is <see cref="MetadataEnsureStatus.Failed" />, never success, and
+    /// leaves the archive untouched. A null write task or write exception is likewise Failed.
+    /// </summary>
+    public static async Task<MetadataEnsureResult> EnsureSeriesMetadataAsync(
+        IMetadataHandlingService metadataHandling,
+        ILogger logger,
+        string filePath,
+        string expectedSeries,
+        CancellationToken cancellationToken = default,
+        OriginalArchiveIndex? protectedOriginals = null,
+        int? ownerChapterId = null,
+        bool operationTargetsOwnOriginal = false
+    )
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ILogger effectiveLogger = logger ?? NullLogger.Instance;
+        if (metadataHandling is null)
+        {
+            return MetadataEnsureResult.Failed("the metadata handling service is null");
+        }
+
+        if (
+            string.IsNullOrWhiteSpace(filePath)
+            || !PhysicalPathResolver.TryNormalizeFullPath(filePath, out string normalizedPath)
+        )
+        {
+            return MetadataEnsureResult.Failed(
+                $"the archive path '{filePath}' is empty or invalid"
+            );
+        }
+
+        if (string.IsNullOrWhiteSpace(expectedSeries))
+        {
+            return MetadataEnsureResult.Failed(
+                "the expected series is empty or whitespace; refusing to rewrite metadata"
+            );
+        }
+
+        int owner = ownerChapterId ?? 0;
+        if (protectedOriginals is not null)
+        {
+            ArchiveDecision initial = protectedOriginals.Evaluate(
+                normalizedPath,
+                owner,
+                operationTargetsOwnOriginal,
+                effectiveLogger
+            );
+            if (initial.Action != ArchiveMutationDecision.Proceed)
+            {
+                effectiveLogger.LogWarning(
+                    "Refusing to ensure metadata for {FilePath}: {Reason}",
+                    normalizedPath,
+                    initial.Reason
+                );
+                return MetadataEnsureResult.Failed(initial.Reason);
+            }
+        }
+
+        // Permit-aware: a caller that already holds the real gate for this path (a larger mutation
+        // boundary such as move/reconcile) establishes a permit, so this nested metadata step must
+        // not wait on the same gate again.
+        IDisposable gate = await ChapterArchiveWriteGate.AcquireAsync(
+            [normalizedPath],
+            cancellationToken
+        );
+        IDisposable permit;
+        try
+        {
+            permit = ArchiveMutationPermit.CreateScope([normalizedPath]);
+        }
+        catch
+        {
+            gate.Dispose();
+            throw;
+        }
+
+        using ArchiveMutationLease lease = new(gate, permit);
+
+        if (protectedOriginals is not null)
+        {
+            ArchiveDecision underLock = protectedOriginals.Evaluate(
+                normalizedPath,
+                owner,
+                operationTargetsOwnOriginal,
+                effectiveLogger
+            );
+            if (underLock.Action != ArchiveMutationDecision.Proceed)
+            {
+                effectiveLogger.LogWarning(
+                    "Refusing to ensure metadata for {FilePath} after acquiring its gate: {Reason}",
+                    normalizedPath,
+                    underLock.Reason
+                );
+                return MetadataEnsureResult.Failed(underLock.Reason);
+            }
+        }
+
+        return await EnsureSeriesMetadataCoreAsync(
+            metadataHandling,
+            effectiveLogger,
+            normalizedPath,
+            expectedSeries,
+            cancellationToken
+        );
+    }
+
+    /// <summary>
+    /// Deletes <paramref name="sourcePath" /> only when it is proven a distinct, existing,
+    /// byte-identical duplicate of <paramref name="preservedTargetPath" />. When
+    /// <paramref name="protectedOriginals" /> is provided both paths are evaluated (using
+    /// <paramref name="operationTargetsOwnOriginal" /> for both) before and inside the exclusive
+    /// gate; any refusal returns false without mutating either entry. The source is moved to a
+    /// unique <c>.miwu-delete-&lt;guid&gt;.tmp</c> sibling, re-verified against the target, and only
+    /// then deleted; a failure leaves the bytes at the temporary path and logs it.
+    /// </summary>
+    public static bool TryDeleteDuplicateFile(
+        string sourcePath,
+        string preservedTargetPath,
+        ILogger logger,
+        OriginalArchiveIndex? protectedOriginals = null,
+        int? ownerChapterId = null,
+        bool operationTargetsOwnOriginal = false,
+        CancellationToken cancellationToken = default,
+        bool? preservedTargetTargetsOwnOriginal = null
+    )
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ILogger effectiveLogger = logger ?? NullLogger.Instance;
+
+        if (
+            string.IsNullOrWhiteSpace(sourcePath)
+            || string.IsNullOrWhiteSpace(preservedTargetPath)
+            || !PhysicalPathResolver.TryNormalizeFullPath(sourcePath, out string normalizedSource)
+            || !PhysicalPathResolver.TryNormalizeFullPath(
+                preservedTargetPath,
+                out string normalizedTarget
+            )
+        )
+        {
+            return ArchiveFileSafety.TryDeleteDuplicateFileCore(
+                sourcePath,
+                preservedTargetPath,
+                effectiveLogger,
+                File.Move,
+                File.Delete,
+                File.Exists,
+                ArchiveFileSafety.FilesAreByteIdentical
+            );
+        }
+
+        int owner = ownerChapterId ?? 0;
+        bool targetTargetsOwnOriginal = preservedTargetTargetsOwnOriginal
+            ?? operationTargetsOwnOriginal;
+        if (protectedOriginals is not null)
+        {
+            ArchiveDecision sourceInitial = protectedOriginals.Evaluate(
+                normalizedSource,
+                owner,
+                operationTargetsOwnOriginal,
+                effectiveLogger
+            );
+            if (sourceInitial.Action != ArchiveMutationDecision.Proceed)
+            {
+                effectiveLogger.LogWarning(
+                    "Refusing to delete duplicate archive {SourcePath}: {Reason}",
+                    normalizedSource,
+                    sourceInitial.Reason
+                );
+                return false;
+            }
+
+            ArchiveDecision targetInitial = protectedOriginals.Evaluate(
+                normalizedTarget,
+                owner,
+                targetTargetsOwnOriginal,
+                effectiveLogger
+            );
+            if (targetInitial.Action != ArchiveMutationDecision.Proceed)
+            {
+                effectiveLogger.LogWarning(
+                    "Refusing to delete duplicate archive {SourcePath} because preserved target {TargetPath} was refused: {Reason}",
+                    normalizedSource,
+                    normalizedTarget,
+                    targetInitial.Reason
+                );
+                return false;
+            }
+        }
+
+        using ArchiveMutationLease lease = AcquireLease([normalizedSource, normalizedTarget]);
+
+        if (protectedOriginals is not null)
+        {
+            ArchiveDecision sourceLocked = protectedOriginals.Evaluate(
+                normalizedSource,
+                owner,
+                operationTargetsOwnOriginal,
+                effectiveLogger
+            );
+            if (sourceLocked.Action != ArchiveMutationDecision.Proceed)
+            {
+                effectiveLogger.LogWarning(
+                    "Refusing to delete duplicate archive {SourcePath} after acquiring gates: {Reason}",
+                    normalizedSource,
+                    sourceLocked.Reason
+                );
+                return false;
+            }
+
+            ArchiveDecision targetLocked = protectedOriginals.Evaluate(
+                normalizedTarget,
+                owner,
+                targetTargetsOwnOriginal,
+                effectiveLogger
+            );
+            if (targetLocked.Action != ArchiveMutationDecision.Proceed)
+            {
+                effectiveLogger.LogWarning(
+                    "Refusing to delete duplicate archive {SourcePath} because preserved target {TargetPath} was refused after acquiring gates: {Reason}",
+                    normalizedSource,
+                    normalizedTarget,
+                    targetLocked.Reason
+                );
+                return false;
+            }
+        }
+
+        bool deleted = ArchiveFileSafety.TryDeleteDuplicateFileCore(
+            normalizedSource,
+            normalizedTarget,
+            effectiveLogger,
+            File.Move,
+            File.Delete,
+            File.Exists,
+            ArchiveFileSafety.FilesAreByteIdentical
+        );
+        if (deleted || !File.Exists(normalizedSource))
+        {
+            protectedOriginals?.Invalidate();
+        }
+
+        return deleted;
+    }
+
+    /// <summary>
+    /// Moves <paramref name="sourcePath" /> to <paramref name="targetPath" /> without overwriting
+    /// an existing target. Both paths must be absolute and strictly under
+    /// <paramref name="libraryRoot" />; the protected original index is evaluated for both paths
+    /// before and inside the exclusive gate. Source and target must be proven distinct, the source
+    /// must exist, and the target must not exist. <see cref="ArchiveMutationDecision.Proceed" />
+    /// means the move was verified (target exists, source absent); <see cref="ArchiveMutationDecision.Refuse" />
+    /// means no mutation occurred; <see cref="ArchiveMutationDecision.Preserve" /> means state could
+    /// not be verified and needs recovery.
+    /// </summary>
+    public static async Task<ArchiveDecision> MoveFileAsync(
+        IFileSystem fileSystem,
+        string sourcePath,
+        string targetPath,
+        string libraryRoot,
+        ILogger logger,
+        OriginalArchiveIndex protectedOriginals,
+        int ownerChapterId,
+        bool operationTargetsOwnOriginal,
+        CancellationToken cancellationToken = default
+    )
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ILogger effectiveLogger = logger ?? NullLogger.Instance;
+        ArchiveDecision? validation = ValidateCommon(
+            fileSystem,
+            sourcePath,
+            targetPath,
+            libraryRoot,
+            protectedOriginals,
+            effectiveLogger,
+            out string normalizedSource,
+            out string normalizedTarget
+        );
+        if (validation is ArchiveDecision refused)
+        {
+            effectiveLogger.LogWarning("Refusing to move archive: {Reason}.", refused.Reason);
+            return refused;
+        }
+
+        ArchiveDecision? preEvaluation = EvaluateBothProtected(
+            protectedOriginals,
+            normalizedSource,
+            normalizedTarget,
+            ownerChapterId,
+            operationTargetsOwnOriginal,
+            effectiveLogger,
+            out _
+        );
+        if (preEvaluation is ArchiveDecision preRefused)
+        {
+            return preRefused;
+        }
+
+        IDisposable gate = await ChapterArchiveWriteGate.AcquireExclusiveAsync(
+            [normalizedSource, normalizedTarget],
+            cancellationToken
+        );
+        IDisposable permit;
+        try
+        {
+            permit = ArchiveMutationPermit.CreateScope([normalizedSource, normalizedTarget]);
+        }
+        catch
+        {
+            gate.Dispose();
+            throw;
+        }
+
+        using ArchiveMutationLease lease = new(gate, permit);
+        return MoveFileUnderLease(
+            fileSystem,
+            normalizedSource,
+            normalizedTarget,
+            effectiveLogger,
+            protectedOriginals,
+            ownerChapterId,
+            operationTargetsOwnOriginal,
+            cancellationToken
+        );
+    }
+
+    /// <summary>Blocking variant of <see cref="MoveFileAsync" /> using the synchronous gate.</summary>
+    public static ArchiveDecision MoveFile(
+        IFileSystem fileSystem,
+        string sourcePath,
+        string targetPath,
+        string libraryRoot,
+        ILogger logger,
+        OriginalArchiveIndex protectedOriginals,
+        int ownerChapterId,
+        bool operationTargetsOwnOriginal,
+        CancellationToken cancellationToken = default
+    )
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ILogger effectiveLogger = logger ?? NullLogger.Instance;
+        ArchiveDecision? validation = ValidateCommon(
+            fileSystem,
+            sourcePath,
+            targetPath,
+            libraryRoot,
+            protectedOriginals,
+            effectiveLogger,
+            out string normalizedSource,
+            out string normalizedTarget
+        );
+        if (validation is ArchiveDecision refused)
+        {
+            effectiveLogger.LogWarning("Refusing to move archive: {Reason}.", refused.Reason);
+            return refused;
+        }
+
+        ArchiveDecision? preEvaluation = EvaluateBothProtected(
+            protectedOriginals,
+            normalizedSource,
+            normalizedTarget,
+            ownerChapterId,
+            operationTargetsOwnOriginal,
+            effectiveLogger,
+            out _
+        );
+        if (preEvaluation is ArchiveDecision preRefused)
+        {
+            return preRefused;
+        }
+
+        using ArchiveMutationLease lease = AcquireLease([normalizedSource, normalizedTarget]);
+        return MoveFileUnderLease(
+            fileSystem,
+            normalizedSource,
+            normalizedTarget,
+            effectiveLogger,
+            protectedOriginals,
+            ownerChapterId,
+            operationTargetsOwnOriginal,
+            cancellationToken
+        );
+    }
+
+    /// <summary>
+    /// Deletes <paramref name="path" /> (which must be absolute and strictly under
+    /// <paramref name="libraryRoot" />) after evaluating the protected original index before and
+    /// inside the exclusive gate. A missing file is treated as already cleaned up
+    /// (<see cref="ArchiveMutationDecision.Proceed" /> with an "already absent" reason). Refuses on
+    /// guard/IO failure; verifies absence before reporting Proceed.
+    /// </summary>
+    public static async Task<ArchiveDecision> DeleteFileAsync(
+        string path,
+        string libraryRoot,
+        ILogger logger,
+        OriginalArchiveIndex protectedOriginals,
+        int ownerChapterId,
+        bool operationTargetsOwnOriginal,
+        Action<string>? deleteFile = null,
+        CancellationToken cancellationToken = default
+    )
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ILogger effectiveLogger = logger ?? NullLogger.Instance;
+        ArchiveDecision? validation = ValidateSingle(
+            path,
+            libraryRoot,
+            protectedOriginals,
+            effectiveLogger,
+            out string normalizedPath
+        );
+        if (validation is ArchiveDecision refused)
+        {
+            effectiveLogger.LogWarning("Refusing to delete archive: {Reason}.", refused.Reason);
+            return refused;
+        }
+
+        ArchiveDecision? preEvaluation = EvaluateSingleProtected(
+            protectedOriginals,
+            normalizedPath,
+            ownerChapterId,
+            operationTargetsOwnOriginal,
+            effectiveLogger
+        );
+        if (preEvaluation is ArchiveDecision preRefused)
+        {
+            return preRefused;
+        }
+
+        IDisposable gate = await ChapterArchiveWriteGate.AcquireExclusiveAsync(
+            [normalizedPath],
+            cancellationToken
+        );
+        IDisposable permit;
+        try
+        {
+            permit = ArchiveMutationPermit.CreateScope([normalizedPath]);
+        }
+        catch
+        {
+            gate.Dispose();
+            throw;
+        }
+
+        using ArchiveMutationLease lease = new(gate, permit);
+        return DeleteFileUnderLease(
+            normalizedPath,
+            effectiveLogger,
+            protectedOriginals,
+            ownerChapterId,
+            operationTargetsOwnOriginal,
+            deleteFile,
+            cancellationToken
+        );
+    }
+
+    /// <summary>Blocking variant of <see cref="DeleteFileAsync" /> using the synchronous gate.</summary>
+    public static ArchiveDecision DeleteFile(
+        string path,
+        string libraryRoot,
+        ILogger logger,
+        OriginalArchiveIndex protectedOriginals,
+        int ownerChapterId,
+        bool operationTargetsOwnOriginal,
+        Action<string>? deleteFile = null,
+        CancellationToken cancellationToken = default
+    )
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ILogger effectiveLogger = logger ?? NullLogger.Instance;
+        ArchiveDecision? validation = ValidateSingle(
+            path,
+            libraryRoot,
+            protectedOriginals,
+            effectiveLogger,
+            out string normalizedPath
+        );
+        if (validation is ArchiveDecision refused)
+        {
+            effectiveLogger.LogWarning("Refusing to delete archive: {Reason}.", refused.Reason);
+            return refused;
+        }
+
+        ArchiveDecision? preEvaluation = EvaluateSingleProtected(
+            protectedOriginals,
+            normalizedPath,
+            ownerChapterId,
+            operationTargetsOwnOriginal,
+            effectiveLogger
+        );
+        if (preEvaluation is ArchiveDecision preRefused)
+        {
+            return preRefused;
+        }
+
+        using ArchiveMutationLease lease = AcquireLease([normalizedPath]);
+        return DeleteFileUnderLease(
+            normalizedPath,
+            effectiveLogger,
+            protectedOriginals,
+            ownerChapterId,
+            operationTargetsOwnOriginal,
+            deleteFile,
+            cancellationToken
+        );
+    }
+
+    /// <summary>
+    /// Moves an owned original chapter archive from one library root to another (or within one
+    /// root) without overwriting. <paramref name="sourcePath" /> must be absolute and strictly
+    /// under <paramref name="sourceLibraryRoot" />; <paramref name="targetPath" /> must be absolute
+    /// and strictly under <paramref name="targetLibraryRoot" />. The source must be proven to be
+    /// <paramref name="ownerChapterId" />'s own indexed original (Same as its own indexed entry and
+    /// Different from every other entry) and the target must be proven Different from the move
+    /// source and from every entry owned by another chapter of both
+    /// <paramref name="sourceOriginals" /> and <paramref name="targetOriginals" /> (it may match an
+    /// entry owned by the same chapter, such as its own canonical title path). Both
+    /// evaluations run before and inside the alias-aware exclusive gate; stale or incomplete
+    /// indexes refuse. Source and target must be proven distinct directory entries, the source
+    /// must exist and the target must not exist (never overwritten). Both indexes are invalidated
+    /// when the file is moved. Returns <see cref="ArchiveMutationDecision.Proceed" /> only after
+    /// the target exists and the source is absent; <see cref="ArchiveMutationDecision.Refuse" />
+    /// means no file was changed; <see cref="ArchiveMutationDecision.Preserve" /> means the state
+    /// could not be verified and every file was preserved for recovery.
+    /// </summary>
+    public static async Task<ArchiveDecision> MoveOwnedOriginalFileAsync(
+        IFileSystem fileSystem,
+        string sourcePath,
+        string targetPath,
+        string sourceLibraryRoot,
+        string targetLibraryRoot,
+        ILogger logger,
+        OriginalArchiveIndex sourceOriginals,
+        OriginalArchiveIndex targetOriginals,
+        int ownerChapterId,
+        CancellationToken cancellationToken = default
+    )
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ILogger effectiveLogger = logger ?? NullLogger.Instance;
+        ArchiveDecision? validation = ValidateCrossRootPaths(
+            fileSystem,
+            sourcePath,
+            targetPath,
+            sourceLibraryRoot,
+            targetLibraryRoot,
+            sourceOriginals,
+            targetOriginals,
+            effectiveLogger,
+            out string normalizedSource,
+            out string normalizedTarget
+        );
+        if (validation is ArchiveDecision refused)
+        {
+            return refused;
+        }
+
+        ArchiveDecision? preEvaluation = EvaluateOwnedMoveProtection(
+            sourceOriginals,
+            targetOriginals,
+            normalizedSource,
+            normalizedTarget,
+            ownerChapterId,
+            effectiveLogger,
+            "before acquiring the gate"
+        );
+        if (preEvaluation is ArchiveDecision preRefused)
+        {
+            return preRefused;
+        }
+
+        IDisposable gate = await ChapterArchiveWriteGate.AcquireExclusiveAsync(
+            [normalizedSource, normalizedTarget],
+            cancellationToken
+        );
+        IDisposable permit;
+        try
+        {
+            permit = ArchiveMutationPermit.CreateScope([normalizedSource, normalizedTarget]);
+        }
+        catch
+        {
+            gate.Dispose();
+            throw;
+        }
+
+        using ArchiveMutationLease lease = new(gate, permit);
+        return MoveOwnedArchiveUnderLease(
+            fileSystem,
+            normalizedSource,
+            normalizedTarget,
+            effectiveLogger,
+            sourceOriginals,
+            targetOriginals,
+            ownerChapterId,
+            cancellationToken
+        );
+    }
+
+    /// <summary>
+    /// Restores a file that was moved to <paramref name="movedPath" /> (for example during a failed
+    /// multi-chapter library move rollback) back to <paramref name="originalPath" />, where the
+    /// database still records the owner chapter's original. <paramref name="originalPath" /> must be
+    /// proven to be <paramref name="ownerChapterId" />'s own indexed original in
+    /// <paramref name="originalOwnerOriginals" /> and <paramref name="movedPath" /> must be proven
+    /// Different from every entry of both indexes. Both paths must be strictly inside their roots
+    /// and the rollback never overwrites an existing original path. Both indexes are invalidated
+    /// when the file is moved back.
+    /// </summary>
+    public static async Task<ArchiveDecision> RestoreMovedOriginalFileAsync(
+        IFileSystem fileSystem,
+        string movedPath,
+        string originalPath,
+        string movedLibraryRoot,
+        string originalLibraryRoot,
+        ILogger logger,
+        OriginalArchiveIndex originalOwnerOriginals,
+        OriginalArchiveIndex movedOriginals,
+        int ownerChapterId,
+        CancellationToken cancellationToken = default
+    )
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ILogger effectiveLogger = logger ?? NullLogger.Instance;
+        ArchiveDecision? validation = ValidateCrossRootPaths(
+            fileSystem,
+            movedPath,
+            originalPath,
+            movedLibraryRoot,
+            originalLibraryRoot,
+            movedOriginals,
+            originalOwnerOriginals,
+            effectiveLogger,
+            out string normalizedMoved,
+            out string normalizedOriginal
+        );
+        if (validation is ArchiveDecision refused)
+        {
+            return refused;
+        }
+
+        ArchiveDecision? preEvaluation = EvaluateRestoreProtection(
+            originalOwnerOriginals,
+            movedOriginals,
+            normalizedMoved,
+            normalizedOriginal,
+            ownerChapterId,
+            effectiveLogger,
+            "before acquiring the gate"
+        );
+        if (preEvaluation is ArchiveDecision preRefused)
+        {
+            return preRefused;
+        }
+
+        IDisposable gate = await ChapterArchiveWriteGate.AcquireExclusiveAsync(
+            [normalizedMoved, normalizedOriginal],
+            cancellationToken
+        );
+        IDisposable permit;
+        try
+        {
+            permit = ArchiveMutationPermit.CreateScope([normalizedMoved, normalizedOriginal]);
+        }
+        catch
+        {
+            gate.Dispose();
+            throw;
+        }
+
+        using ArchiveMutationLease lease = new(gate, permit);
+        return RestoreMovedArchiveUnderLease(
+            fileSystem,
+            normalizedMoved,
+            normalizedOriginal,
+            effectiveLogger,
+            originalOwnerOriginals,
+            movedOriginals,
+            ownerChapterId,
+            cancellationToken
+        );
+    }
+
+    /// <summary>
+    /// Publishes <see cref="ArchivePublishRequest.StagedPath" /> to the destination under the
+    /// exclusive gate for both paths. Both paths must be absolute and strictly under the library
+    /// root; the destination (and staged path) are evaluated against the protected original index
+    /// before and inside the lock. Destination missing: an exclusive move is verified. Destination
+    /// existing: the classifier chooses adopt-existing (remove staged), preserve-and-stage (keep
+    /// destination, move new archive to a durable <c>.miwu-staged-&lt;guid&gt;</c> sibling), or
+    /// replace-verified-previous (move the old destination to a durable
+    /// <c>.miwu-backup-&lt;guid&gt;</c> sibling, publish the staged archive, restore the backup if
+    /// publish fails, and leave the backup durable on success). Never overwrites without backup.
+    /// </summary>
+    public static Task<UpscaledFileReconciliationResult> PublishStagedArchiveAsync(
+        ArchivePublishRequest request,
+        ILogger logger,
+        CancellationToken cancellationToken = default
+    ) => PublishStagedArchiveAsync(request, new GenericFileSystem(), logger, cancellationToken);
+
+    /// <summary>
+    /// <see cref="IFileSystem" /> overload of
+    /// <see cref="PublishStagedArchiveAsync(ArchivePublishRequest, ILogger, CancellationToken)" />.
+    /// </summary>
+    public static async Task<UpscaledFileReconciliationResult> PublishStagedArchiveAsync(
+        ArchivePublishRequest request,
+        IFileSystem fileSystem,
+        ILogger logger,
+        CancellationToken cancellationToken = default
+    )
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ILogger effectiveLogger = logger ?? NullLogger.Instance;
+        if (request is null)
+        {
+            return UpscaledFileReconciliationResult.Refused("the publish request is null");
+        }
+
+        if (fileSystem is null)
+        {
+            return UpscaledFileReconciliationResult.Refused("the file system is null");
+        }
+
+        if (request.ProtectedOriginals is null)
+        {
+            return UpscaledFileReconciliationResult.Refused(
+                "the protected original archive index is required for publish"
+            );
+        }
+
+        if (request.ClassifyExistingTargetAsync is null)
+        {
+            return UpscaledFileReconciliationResult.Refused(
+                "the existing-target classifier is required for publish"
+            );
+        }
+
+        if (string.IsNullOrWhiteSpace(request.LibraryRoot))
+        {
+            return UpscaledFileReconciliationResult.Refused(
+                "the library root is empty or whitespace"
+            );
+        }
+
+        if (
+            !PhysicalPathResolver.TryNormalizeFullPath(
+                request.LibraryRoot,
+                out string normalizedRoot
+            )
+        )
+        {
+            return UpscaledFileReconciliationResult.Refused(
+                $"the library root '{request.LibraryRoot}' is not a valid path"
+            );
+        }
+
+        if (
+            !TryValidateAbsoluteUnderRoot(
+                request.StagedPath,
+                "staged archive",
+                normalizedRoot,
+                effectiveLogger,
+                out string stagedPath,
+                out string stagedError
+            )
+        )
+        {
+            return UpscaledFileReconciliationResult.Refused(stagedError);
+        }
+
+        if (
+            !TryValidateAbsoluteUnderRoot(
+                request.DestinationPath,
+                "destination archive",
+                normalizedRoot,
+                effectiveLogger,
+                out string destinationPath,
+                out string destinationError
+            )
+        )
+        {
+            return UpscaledFileReconciliationResult.Refused(destinationError);
+        }
+
+        ArchiveDecision? preProtection = EvaluatePublishProtection(
+            request.ProtectedOriginals,
+            request.OwnerChapterId,
+            stagedPath,
+            destinationPath,
+            effectiveLogger,
+            out _
+        );
+        if (preProtection is ArchiveDecision preRefused)
+        {
+            return UpscaledFileReconciliationResult.Refused(preRefused.Reason);
+        }
+
+        IDisposable gate = await ChapterArchiveWriteGate.AcquireExclusiveAsync(
+            [stagedPath, destinationPath],
+            cancellationToken
+        );
+        IDisposable permit;
+        try
+        {
+            permit = ArchiveMutationPermit.CreateScope([stagedPath, destinationPath]);
+        }
+        catch
+        {
+            gate.Dispose();
+            throw;
+        }
+
+        using ArchiveMutationLease lease = new(gate, permit);
+
+        ArchiveDecision? lockedProtection = EvaluatePublishProtection(
+            request.ProtectedOriginals,
+            request.OwnerChapterId,
+            stagedPath,
+            destinationPath,
+            effectiveLogger,
+            out _
+        );
+        if (lockedProtection is ArchiveDecision lockedRefused)
+        {
+            return UpscaledFileReconciliationResult.Refused(lockedRefused.Reason);
+        }
+
+        if (
+            ArchiveFileSafety.ClassifyPathIdentity(stagedPath, destinationPath)
+            != PathIdentity.Different
+        )
+        {
+            string identityReason =
+                $"the staged archive '{stagedPath}' and destination '{destinationPath}' could not be proven distinct directory entries";
+            effectiveLogger.LogWarning(
+                "Refusing to publish staged archive: {Reason}. No file was changed.",
+                identityReason
+            );
+            return UpscaledFileReconciliationResult.Refused(identityReason);
+        }
+
+        if (!FileExists(fileSystem, stagedPath))
+        {
+            string missingReason = $"the staged archive '{stagedPath}' does not exist";
+            effectiveLogger.LogWarning(
+                "Refusing to publish staged archive: {Reason}. No file was changed.",
+                missingReason
+            );
+            return UpscaledFileReconciliationResult.Refused(missingReason);
+        }
+
+        if (!FileExists(fileSystem, destinationPath))
+        {
+            return PublishToMissingDestination(
+                fileSystem,
+                stagedPath,
+                destinationPath,
+                effectiveLogger,
+                cancellationToken
+            );
+        }
+
+        ArchivePublishTargetDecision? targetDecision;
+        try
+        {
+            Task<ArchivePublishTargetDecision>? classifyTask = request.ClassifyExistingTargetAsync(
+                destinationPath,
+                cancellationToken
+            );
+            if (classifyTask is null)
+            {
+                return UpscaledFileReconciliationResult.Refused(
+                    $"the existing target '{destinationPath}' could not be classified: classifier returned no task"
+                );
+            }
+
+            targetDecision = await classifyTask;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            string classifyReason =
+                $"the existing target '{destinationPath}' could not be classified: {ex.Message}";
+            effectiveLogger.LogWarning(
+                ex,
+                "Refusing to publish staged archive: {Reason}. No file was changed.",
+                classifyReason
+            );
+            return UpscaledFileReconciliationResult.Refused(classifyReason);
+        }
+
+        if (targetDecision is null)
+        {
+            return UpscaledFileReconciliationResult.Refused(
+                $"the existing target '{destinationPath}' could not be classified: classifier returned null"
+            );
+        }
+
+        return targetDecision.Action switch
+        {
+            ArchivePublishTargetAction.AdoptExisting => AdoptExistingDestination(
+                fileSystem,
+                stagedPath,
+                destinationPath,
+                targetDecision.Reason,
+                effectiveLogger
+            ),
+            ArchivePublishTargetAction.PreserveAndStage => PreserveDestinationAndStage(
+                fileSystem,
+                stagedPath,
+                destinationPath,
+                targetDecision.Reason,
+                effectiveLogger
+            ),
+            ArchivePublishTargetAction.ReplaceVerifiedPrevious => ReplaceVerifiedDestination(
+                fileSystem,
+                stagedPath,
+                destinationPath,
+                targetDecision.Reason,
+                effectiveLogger,
+                cancellationToken
+            ),
+            _ => UpscaledFileReconciliationResult.Refused(
+                $"the existing target '{destinationPath}' has no publish action (None)"
+            ),
+        };
+    }
+
+    private static ArchiveDecision? ValidateCrossRootPaths(
+        IFileSystem fileSystem,
+        string sourcePath,
+        string targetPath,
+        string sourceLibraryRoot,
+        string targetLibraryRoot,
+        OriginalArchiveIndex? sourceOriginals,
+        OriginalArchiveIndex? targetOriginals,
+        ILogger logger,
+        out string normalizedSource,
+        out string normalizedTarget
+    )
+    {
+        normalizedSource = string.Empty;
+        normalizedTarget = string.Empty;
+        if (fileSystem is null)
+        {
+            return RefuseStatic("the file system is null");
+        }
+
+        if (sourceOriginals is null || targetOriginals is null)
+        {
+            return RefuseStatic("the original archive indexes are required for a cross-root move");
+        }
+
+        if (string.IsNullOrWhiteSpace(sourceLibraryRoot))
+        {
+            return RefuseStatic("the source library root is empty or whitespace");
+        }
+
+        if (string.IsNullOrWhiteSpace(targetLibraryRoot))
+        {
+            return RefuseStatic("the target library root is empty or whitespace");
+        }
+
+        if (
+            !PhysicalPathResolver.TryNormalizeFullPath(
+                sourceLibraryRoot,
+                out string normalizedSourceRoot
+            )
+        )
+        {
+            return RefuseStatic(
+                $"the source library root '{sourceLibraryRoot}' is not a valid path"
+            );
+        }
+
+        if (
+            !PhysicalPathResolver.TryNormalizeFullPath(
+                targetLibraryRoot,
+                out string normalizedTargetRoot
+            )
+        )
+        {
+            return RefuseStatic(
+                $"the target library root '{targetLibraryRoot}' is not a valid path"
+            );
+        }
+
+        if (
+            !TryValidateAbsoluteUnderRoot(
+                sourcePath,
+                "source archive",
+                normalizedSourceRoot,
+                logger,
+                out normalizedSource,
+                out string sourceError
+            )
+        )
+        {
+            return RefuseStatic(sourceError);
+        }
+
+        if (
+            !TryValidateAbsoluteUnderRoot(
+                targetPath,
+                "target archive",
+                normalizedTargetRoot,
+                logger,
+                out normalizedTarget,
+                out string targetError
+            )
+        )
+        {
+            return RefuseStatic(targetError);
+        }
+
+        return null;
+    }
+
+    private static ArchiveDecision? EvaluateOwnedMoveProtection(
+        OriginalArchiveIndex sourceOriginals,
+        OriginalArchiveIndex targetOriginals,
+        string sourcePath,
+        string targetPath,
+        int ownerChapterId,
+        ILogger logger,
+        string phase
+    )
+    {
+        ArchiveDecision sourceDecision = sourceOriginals.Evaluate(
+            sourcePath,
+            ownerChapterId,
+            operationTargetsOwnOriginal: true,
+            logger
+        );
+        if (sourceDecision.Action != ArchiveMutationDecision.Proceed)
+        {
+            string reason =
+                $"the source '{sourcePath}' is not proven to be chapter {ownerChapterId}'s own original archive: {sourceDecision.Reason}";
+            logger.LogWarning(
+                "Refusing to move original archive {SourcePath} {Phase}: {Reason}. No file was changed.",
+                sourcePath,
+                phase,
+                reason
+            );
+            return new ArchiveDecision(ArchiveMutationDecision.Refuse, reason);
+        }
+
+        ArchiveDecision targetTargetDecision = targetOriginals.EvaluateOwnedMoveTarget(
+            targetPath,
+            ownerChapterId,
+            logger,
+            sourcePath
+        );
+        if (targetTargetDecision.Action != ArchiveMutationDecision.Proceed)
+        {
+            string reason =
+                $"the target '{targetPath}' is not a permitted owned-original move target for the target library's original archives: {targetTargetDecision.Reason}";
+            logger.LogWarning(
+                "Refusing to move original archive {SourcePath} to {TargetPath} {Phase}: {Reason}. No file was changed.",
+                sourcePath,
+                targetPath,
+                phase,
+                reason
+            );
+            return new ArchiveDecision(ArchiveMutationDecision.Refuse, reason);
+        }
+
+        if (!ReferenceEquals(sourceOriginals, targetOriginals))
+        {
+            ArchiveDecision targetSourceDecision = sourceOriginals.EvaluateOwnedMoveTarget(
+                targetPath,
+                ownerChapterId,
+                logger,
+                sourcePath
+            );
+            if (targetSourceDecision.Action != ArchiveMutationDecision.Proceed)
+            {
+                string reason =
+                    $"the target '{targetPath}' is not a permitted owned-original move target for the source library's original archives: {targetSourceDecision.Reason}";
+                logger.LogWarning(
+                    "Refusing to move original archive {SourcePath} to {TargetPath} {Phase}: {Reason}. No file was changed.",
+                    sourcePath,
+                    targetPath,
+                    phase,
+                    reason
+                );
+                return new ArchiveDecision(ArchiveMutationDecision.Refuse, reason);
+            }
+        }
+
+        return null;
+    }
+
+    private static ArchiveDecision? EvaluateRestoreProtection(
+        OriginalArchiveIndex originalOwnerOriginals,
+        OriginalArchiveIndex movedOriginals,
+        string movedPath,
+        string originalPath,
+        int ownerChapterId,
+        ILogger logger,
+        string phase
+    )
+    {
+        ArchiveDecision originalDecision = originalOwnerOriginals.Evaluate(
+            originalPath,
+            ownerChapterId,
+            operationTargetsOwnOriginal: true,
+            logger
+        );
+        if (originalDecision.Action != ArchiveMutationDecision.Proceed)
+        {
+            string reason =
+                $"the restore target '{originalPath}' is not proven to be chapter {ownerChapterId}'s own original archive: {originalDecision.Reason}";
+            logger.LogWarning(
+                "Refusing to restore original archive {OriginalPath} from {MovedPath} {Phase}: {Reason}. No file was changed.",
+                originalPath,
+                movedPath,
+                phase,
+                reason
+            );
+            return new ArchiveDecision(ArchiveMutationDecision.Refuse, reason);
+        }
+
+        ArchiveDecision movedAgainstOwner = originalOwnerOriginals.Evaluate(
+            movedPath,
+            ownerChapterId,
+            operationTargetsOwnOriginal: false,
+            logger
+        );
+        if (movedAgainstOwner.Action != ArchiveMutationDecision.Proceed)
+        {
+            string reason =
+                $"the moved archive '{movedPath}' is not proven distinct from the original library's archives: {movedAgainstOwner.Reason}";
+            logger.LogWarning(
+                "Refusing to restore original archive {OriginalPath} from {MovedPath} {Phase}: {Reason}. No file was changed.",
+                originalPath,
+                movedPath,
+                phase,
+                reason
+            );
+            return new ArchiveDecision(ArchiveMutationDecision.Refuse, reason);
+        }
+
+        if (!ReferenceEquals(originalOwnerOriginals, movedOriginals))
+        {
+            ArchiveDecision movedAgainstMovedLibrary = movedOriginals.Evaluate(
+                movedPath,
+                ownerChapterId,
+                operationTargetsOwnOriginal: false,
+                logger
+            );
+            if (movedAgainstMovedLibrary.Action != ArchiveMutationDecision.Proceed)
+            {
+                string reason =
+                    $"the moved archive '{movedPath}' is not proven distinct from the target library's original archives: {movedAgainstMovedLibrary.Reason}";
+                logger.LogWarning(
+                    "Refusing to restore original archive {OriginalPath} from {MovedPath} {Phase}: {Reason}. No file was changed.",
+                    originalPath,
+                    movedPath,
+                    phase,
+                    reason
+                );
+                return new ArchiveDecision(ArchiveMutationDecision.Refuse, reason);
+            }
+        }
+
+        return null;
+    }
+
+    private static ArchiveDecision MoveOwnedArchiveUnderLease(
+        IFileSystem fileSystem,
+        string sourcePath,
+        string targetPath,
+        ILogger logger,
+        OriginalArchiveIndex sourceOriginals,
+        OriginalArchiveIndex targetOriginals,
+        int ownerChapterId,
+        CancellationToken cancellationToken
+    )
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ArchiveDecision? lockedEvaluation = EvaluateOwnedMoveProtection(
+            sourceOriginals,
+            targetOriginals,
+            sourcePath,
+            targetPath,
+            ownerChapterId,
+            logger,
+            "after acquiring the gate"
+        );
+        if (lockedEvaluation is ArchiveDecision lockedRefused)
+        {
+            return lockedRefused;
+        }
+
+        return MoveArchiveWithVerification(
+            fileSystem,
+            sourcePath,
+            targetPath,
+            logger,
+            [sourceOriginals, targetOriginals],
+            "original archive",
+            cancellationToken
+        );
+    }
+
+    private static ArchiveDecision RestoreMovedArchiveUnderLease(
+        IFileSystem fileSystem,
+        string movedPath,
+        string originalPath,
+        ILogger logger,
+        OriginalArchiveIndex originalOwnerOriginals,
+        OriginalArchiveIndex movedOriginals,
+        int ownerChapterId,
+        CancellationToken cancellationToken
+    )
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ArchiveDecision? lockedEvaluation = EvaluateRestoreProtection(
+            originalOwnerOriginals,
+            movedOriginals,
+            movedPath,
+            originalPath,
+            ownerChapterId,
+            logger,
+            "after acquiring the gate"
+        );
+        if (lockedEvaluation is ArchiveDecision lockedRefused)
+        {
+            return lockedRefused;
+        }
+
+        return MoveArchiveWithVerification(
+            fileSystem,
+            movedPath,
+            originalPath,
+            logger,
+            [originalOwnerOriginals, movedOriginals],
+            "original archive restore",
+            cancellationToken
+        );
+    }
+
+    private static ArchiveDecision MoveArchiveWithVerification(
+        IFileSystem fileSystem,
+        string sourcePath,
+        string targetPath,
+        ILogger logger,
+        IReadOnlyList<OriginalArchiveIndex> indexesToInvalidate,
+        string label,
+        CancellationToken cancellationToken
+    )
+    {
+        PathIdentity identity = ArchiveFileSafety.ClassifyPathIdentity(sourcePath, targetPath);
+        if (identity != PathIdentity.Different)
+        {
+            string reason =
+                $"source '{sourcePath}' and target '{targetPath}' could not be proven distinct directory entries ({identity}); refusing to move or overwrite either archive";
+            logger.LogWarning("Refusing to move {Label}: {Reason}.", label, reason);
+            return new ArchiveDecision(ArchiveMutationDecision.Refuse, reason);
+        }
+
+        if (!FileExists(fileSystem, sourcePath))
+        {
+            string reason = $"the source archive '{sourcePath}' does not exist";
+            logger.LogWarning("Refusing to move {Label}: {Reason}.", label, reason);
+            return new ArchiveDecision(ArchiveMutationDecision.Refuse, reason);
+        }
+
+        if (FileExists(fileSystem, targetPath))
+        {
+            string reason =
+                $"the target archive '{targetPath}' already exists; refusing to overwrite it";
+            logger.LogWarning("Refusing to move {Label}: {Reason}.", label, reason);
+            return new ArchiveDecision(ArchiveMutationDecision.Refuse, reason);
+        }
+
+        try
+        {
+            fileSystem.Move(sourcePath, targetPath, overwrite: false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            bool sourceStillExists = FileExists(fileSystem, sourcePath);
+            bool targetNowExists = FileExists(fileSystem, targetPath);
+            if (sourceStillExists && !targetNowExists)
+            {
+                string refusedReason =
+                    $"could not move {label} '{sourcePath}' to '{targetPath}': {ex.Message}";
+                logger.LogWarning(ex, "Refusing to move {Label}: {Reason}.", label, refusedReason);
+                return new ArchiveDecision(ArchiveMutationDecision.Refuse, refusedReason);
+            }
+
+            InvalidateAll(indexesToInvalidate);
+            string recoveryReason =
+                $"moving {label} '{sourcePath}' to '{targetPath}' failed with ambiguous file state (source exists: {sourceStillExists}, target exists: {targetNowExists}): {ex.Message}";
+            logger.LogWarning(
+                ex,
+                "Archive {Label} move needs recovery: {Reason}. Preserving all files.",
+                label,
+                recoveryReason
+            );
+            return new ArchiveDecision(ArchiveMutationDecision.Preserve, recoveryReason);
+        }
+
+        bool targetExists = FileExists(fileSystem, targetPath);
+        bool sourceExists = FileExists(fileSystem, sourcePath);
+        InvalidateAll(indexesToInvalidate);
+        if (targetExists && !sourceExists)
+        {
+            return new ArchiveDecision(
+                ArchiveMutationDecision.Proceed,
+                $"moved {label} '{sourcePath}' to '{targetPath}' and verified the source is absent and target exists"
+            );
+        }
+
+        string preserveReason =
+            $"after moving {label} '{sourcePath}' to '{targetPath}' the resulting state could not be verified (source exists: {sourceExists}, target exists: {targetExists}); preserving all files for recovery";
+        logger.LogWarning("Archive {Label} move needs recovery: {Reason}.", label, preserveReason);
+        return new ArchiveDecision(ArchiveMutationDecision.Preserve, preserveReason);
+    }
+
+    private static void InvalidateAll(IReadOnlyList<OriginalArchiveIndex> indexes)
+    {
+        var seen = new HashSet<OriginalArchiveIndex>(ReferenceEqualityComparer.Instance);
+        foreach (OriginalArchiveIndex index in indexes)
+        {
+            if (seen.Add(index))
+            {
+                index.Invalidate();
+            }
+        }
+    }
+
+    private static ArchiveMutationLease AcquireLease(IReadOnlyCollection<string> paths)
+    {
+        IDisposable gate = ChapterArchiveWriteGate.Acquire(paths);
+        try
+        {
+            IDisposable permit = ArchiveMutationPermit.CreateScope(paths);
+            return new ArchiveMutationLease(gate, permit);
+        }
+        catch
+        {
+            gate.Dispose();
+            throw;
+        }
+    }
+
+    private static async Task<MetadataEnsureResult> EnsureSeriesMetadataCoreAsync(
+        IMetadataHandlingService metadataHandling,
+        ILogger logger,
+        string filePath,
+        string expectedSeries,
+        CancellationToken cancellationToken
+    )
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        try
+        {
+            Task<ExtractedMetadata>? readTask =
+                metadataHandling.GetSeriesAndTitleFromComicInfoAsync(filePath);
+            if (readTask is null)
+            {
+                logger.LogWarning(
+                    "Could not read metadata for archive {FilePath} while ensuring series {ExpectedSeries}: the metadata read returned no task; leaving the archive unchanged.",
+                    filePath,
+                    expectedSeries
+                );
+                return MetadataEnsureResult.Failed(
+                    $"the metadata read for '{filePath}' returned no task"
+                );
+            }
+
+            ExtractedMetadata? original = await readTask;
+            if (original is null)
+            {
+                logger.LogWarning(
+                    "Could not read metadata for archive {FilePath} while ensuring series {ExpectedSeries}: the metadata read returned null; leaving the archive unchanged.",
+                    filePath,
+                    expectedSeries
+                );
+                return MetadataEnsureResult.Failed(
+                    $"the metadata read for '{filePath}' returned null"
+                );
+            }
+
+            ExtractedMetadata corrected = original.CheckAndCorrect();
+            if (!string.Equals(corrected.Series, expectedSeries, StringComparison.Ordinal))
+            {
+                corrected = corrected with { Series = expectedSeries };
+            }
+
+            if (corrected == original)
+            {
+                return MetadataEnsureResult.AlreadyCorrect(
+                    $"metadata for '{filePath}' already matches series '{expectedSeries}' with a corrected chapter number"
+                );
+            }
+
+            Task? writeTask = metadataHandling.WriteComicInfoAsync(filePath, corrected);
+            if (writeTask is null)
+            {
+                logger.LogWarning(
+                    "Could not write metadata for archive {FilePath} while ensuring series {ExpectedSeries}: the metadata write returned no task; the archive metadata was not confirmed updated.",
+                    filePath,
+                    expectedSeries
+                );
+                return MetadataEnsureResult.Failed(
+                    $"the metadata write for '{filePath}' returned no task"
+                );
+            }
+
+            await writeTask;
+            return MetadataEnsureResult.Updated(
+                $"updated metadata for '{filePath}' to series '{expectedSeries}' with a corrected chapter number"
+            );
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(
+                ex,
+                "Could not update metadata for archive {FilePath} while ensuring series {ExpectedSeries}; leaving the archive metadata unchanged.",
+                filePath,
+                expectedSeries
+            );
+            return MetadataEnsureResult.Failed(
+                $"could not ensure metadata for '{filePath}': {ex.Message}"
+            );
+        }
+    }
+
+    private static ArchiveDecision? ValidateCommon(
+        IFileSystem fileSystem,
+        string sourcePath,
+        string targetPath,
+        string libraryRoot,
+        OriginalArchiveIndex protectedOriginals,
+        ILogger logger,
+        out string normalizedSource,
+        out string normalizedTarget
+    )
+    {
+        normalizedSource = string.Empty;
+        normalizedTarget = string.Empty;
+        if (fileSystem is null)
+        {
+            return RefuseStatic("the file system is null");
+        }
+
+        if (protectedOriginals is null)
+        {
+            return RefuseStatic("the protected original archive index is required for a move");
+        }
+
+        if (string.IsNullOrWhiteSpace(libraryRoot))
+        {
+            return RefuseStatic("the library root is empty or whitespace");
+        }
+
+        if (!PhysicalPathResolver.TryNormalizeFullPath(libraryRoot, out string normalizedRoot))
+        {
+            return RefuseStatic($"the library root '{libraryRoot}' is not a valid path");
+        }
+
+        if (
+            !TryValidateAbsoluteUnderRoot(
+                sourcePath,
+                "source archive",
+                normalizedRoot,
+                logger,
+                out normalizedSource,
+                out string sourceError
+            )
+        )
+        {
+            return RefuseStatic(sourceError);
+        }
+
+        if (
+            !TryValidateAbsoluteUnderRoot(
+                targetPath,
+                "target archive",
+                normalizedRoot,
+                logger,
+                out normalizedTarget,
+                out string targetError
+            )
+        )
+        {
+            return RefuseStatic(targetError);
+        }
+
+        return null;
+    }
+
+    private static ArchiveDecision? ValidateSingle(
+        string path,
+        string libraryRoot,
+        OriginalArchiveIndex protectedOriginals,
+        ILogger logger,
+        out string normalizedPath
+    )
+    {
+        normalizedPath = string.Empty;
+        if (protectedOriginals is null)
+        {
+            return RefuseStatic("the protected original archive index is required for a delete");
+        }
+
+        if (string.IsNullOrWhiteSpace(libraryRoot))
+        {
+            return RefuseStatic("the library root is empty or whitespace");
+        }
+
+        if (!PhysicalPathResolver.TryNormalizeFullPath(libraryRoot, out string normalizedRoot))
+        {
+            return RefuseStatic($"the library root '{libraryRoot}' is not a valid path");
+        }
+
+        if (
+            !TryValidateAbsoluteUnderRoot(
+                path,
+                "archive path",
+                normalizedRoot,
+                logger,
+                out normalizedPath,
+                out string pathError
+            )
+        )
+        {
+            return RefuseStatic(pathError);
+        }
+
+        return null;
+    }
+
+    private static bool TryValidateAbsoluteUnderRoot(
+        string? path,
+        string label,
+        string normalizedRoot,
+        ILogger logger,
+        out string normalizedPath,
+        out string error
+    )
+    {
+        normalizedPath = string.Empty;
+        error = string.Empty;
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            error = $"the {label} path is empty or whitespace";
+            logger.LogWarning("Refusing archive mutation: {Reason}.", error);
+            return false;
+        }
+
+        if (!Path.IsPathRooted(path))
+        {
+            error = $"the {label} path '{path}' is not an absolute path";
+            logger.LogWarning("Refusing archive mutation: {Reason}.", error);
+            return false;
+        }
+
+        if (!PhysicalPathResolver.TryNormalizeFullPath(path, out normalizedPath))
+        {
+            error = $"the {label} path '{path}' is not a valid file system path";
+            logger.LogWarning("Refusing archive mutation: {Reason}.", error);
+            return false;
+        }
+
+        if (!ArchiveFileSafety.IsStrictlyUnderDirectory(normalizedPath, normalizedRoot))
+        {
+            error =
+                $"the {label} path '{normalizedPath}' is not strictly inside the library root '{normalizedRoot}'";
+            logger.LogWarning("Refusing archive mutation: {Reason}.", error);
+            return false;
+        }
+
+        return true;
+    }
+
+    private static ArchiveDecision? EvaluateSingleProtected(
+        OriginalArchiveIndex protectedOriginals,
+        string path,
+        int ownerChapterId,
+        bool operationTargetsOwnOriginal,
+        ILogger logger
+    )
+    {
+        ArchiveDecision decision = protectedOriginals.Evaluate(
+            path,
+            ownerChapterId,
+            operationTargetsOwnOriginal,
+            logger
+        );
+        if (decision.Action == ArchiveMutationDecision.Proceed)
+        {
+            return null;
+        }
+
+        logger.LogWarning(
+            "Refusing archive operation on {Path}: {Reason}. No file was changed.",
+            path,
+            decision.Reason
+        );
+        return decision;
+    }
+
+    private static ArchiveDecision? EvaluateBothProtected(
+        OriginalArchiveIndex protectedOriginals,
+        string sourcePath,
+        string targetPath,
+        int ownerChapterId,
+        bool operationTargetsOwnOriginal,
+        ILogger logger,
+        out string reason
+    )
+    {
+        reason = string.Empty;
+        ArchiveDecision sourceDecision = protectedOriginals.Evaluate(
+            sourcePath,
+            ownerChapterId,
+            operationTargetsOwnOriginal,
+            logger
+        );
+        if (sourceDecision.Action != ArchiveMutationDecision.Proceed)
+        {
+            reason = sourceDecision.Reason;
+            logger.LogWarning(
+                "Refusing archive operation on source {SourcePath}: {Reason}. No file was changed.",
+                sourcePath,
+                reason
+            );
+            return sourceDecision;
+        }
+
+        ArchiveDecision targetDecision = protectedOriginals.Evaluate(
+            targetPath,
+            ownerChapterId,
+            operationTargetsOwnOriginal,
+            logger
+        );
+        if (targetDecision.Action != ArchiveMutationDecision.Proceed)
+        {
+            reason = targetDecision.Reason;
+            logger.LogWarning(
+                "Refusing archive operation on target {TargetPath}: {Reason}. No file was changed.",
+                targetPath,
+                reason
+            );
+            return targetDecision;
+        }
+
+        return null;
+    }
+
+    private static ArchiveDecision? EvaluatePublishProtection(
+        OriginalArchiveIndex protectedOriginals,
+        int ownerChapterId,
+        string stagedPath,
+        string destinationPath,
+        ILogger logger,
+        out string reason
+    )
+    {
+        reason = string.Empty;
+        ArchiveDecision stagedDecision = protectedOriginals.Evaluate(
+            stagedPath,
+            ownerChapterId,
+            operationTargetsOwnOriginal: false,
+            logger
+        );
+        if (stagedDecision.Action != ArchiveMutationDecision.Proceed)
+        {
+            reason = stagedDecision.Reason;
+            logger.LogWarning(
+                "Refusing to publish staged archive {StagedPath}: {Reason}. No file was changed.",
+                stagedPath,
+                reason
+            );
+            return stagedDecision;
+        }
+
+        ArchiveDecision destinationDecision = protectedOriginals.Evaluate(
+            destinationPath,
+            ownerChapterId,
+            operationTargetsOwnOriginal: false,
+            logger
+        );
+        if (destinationDecision.Action != ArchiveMutationDecision.Proceed)
+        {
+            reason = destinationDecision.Reason;
+            logger.LogWarning(
+                "Refusing to publish staged archive {StagedPath} to {DestinationPath}: {Reason}. No file was changed.",
+                stagedPath,
+                destinationPath,
+                reason
+            );
+            return destinationDecision;
+        }
+
+        return null;
+    }
+
+    private static ArchiveDecision MoveFileUnderLease(
+        IFileSystem fileSystem,
+        string sourcePath,
+        string targetPath,
+        ILogger logger,
+        OriginalArchiveIndex protectedOriginals,
+        int ownerChapterId,
+        bool operationTargetsOwnOriginal,
+        CancellationToken cancellationToken
+    )
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ArchiveDecision? lockedEvaluation = EvaluateBothProtected(
+            protectedOriginals,
+            sourcePath,
+            targetPath,
+            ownerChapterId,
+            operationTargetsOwnOriginal,
+            logger,
+            out string lockedReason
+        );
+        if (lockedEvaluation is ArchiveDecision lockedRefused)
+        {
+            return new ArchiveDecision(ArchiveMutationDecision.Refuse, lockedReason);
+        }
+
+        PathIdentity identity = ArchiveFileSafety.ClassifyPathIdentity(sourcePath, targetPath);
+        if (identity != PathIdentity.Different)
+        {
+            string reason =
+                $"source '{sourcePath}' and target '{targetPath}' could not be proven distinct directory entries ({identity}); refusing to move or overwrite either archive";
+            logger.LogWarning("Refusing to move archive: {Reason}.", reason);
+            return new ArchiveDecision(ArchiveMutationDecision.Refuse, reason);
+        }
+
+        if (!FileExists(fileSystem, sourcePath))
+        {
+            string reason = $"the source archive '{sourcePath}' does not exist";
+            logger.LogWarning("Refusing to move archive: {Reason}.", reason);
+            return new ArchiveDecision(ArchiveMutationDecision.Refuse, reason);
+        }
+
+        if (FileExists(fileSystem, targetPath))
+        {
+            string reason =
+                $"the target archive '{targetPath}' already exists; refusing to overwrite it";
+            logger.LogWarning("Refusing to move archive: {Reason}.", reason);
+            return new ArchiveDecision(ArchiveMutationDecision.Refuse, reason);
+        }
+
+        try
+        {
+            fileSystem.Move(sourcePath, targetPath, overwrite: false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            bool sourceStillExists = FileExists(fileSystem, sourcePath);
+            bool targetNowExists = FileExists(fileSystem, targetPath);
+            if (sourceStillExists && !targetNowExists)
+            {
+                string refusedReason =
+                    $"could not move archive '{sourcePath}' to '{targetPath}': {ex.Message}";
+                logger.LogWarning(ex, "Refusing to move archive: {Reason}.", refusedReason);
+                return new ArchiveDecision(ArchiveMutationDecision.Refuse, refusedReason);
+            }
+
+            protectedOriginals.Invalidate();
+            string recoveryReason =
+                $"moving archive '{sourcePath}' to '{targetPath}' failed with ambiguous file state (source exists: {sourceStillExists}, target exists: {targetNowExists}): {ex.Message}";
+            logger.LogWarning(
+                ex,
+                "Archive move needs recovery: {Reason}. Preserving all files.",
+                recoveryReason
+            );
+            return new ArchiveDecision(ArchiveMutationDecision.Preserve, recoveryReason);
+        }
+
+        bool targetExists = FileExists(fileSystem, targetPath);
+        bool sourceExists = FileExists(fileSystem, sourcePath);
+        if (targetExists && !sourceExists)
+        {
+            protectedOriginals.Invalidate();
+            return new ArchiveDecision(
+                ArchiveMutationDecision.Proceed,
+                $"moved archive '{sourcePath}' to '{targetPath}' and verified the source is absent and target exists"
+            );
+        }
+
+        protectedOriginals.Invalidate();
+        string preserveReason =
+            $"after moving archive '{sourcePath}' to '{targetPath}' the resulting state could not be verified (source exists: {sourceExists}, target exists: {targetExists}); preserving all files for recovery";
+        logger.LogWarning("Archive move needs recovery: {Reason}.", preserveReason);
+        return new ArchiveDecision(ArchiveMutationDecision.Preserve, preserveReason);
+    }
+
+    private static ArchiveDecision DeleteFileUnderLease(
+        string path,
+        ILogger logger,
+        OriginalArchiveIndex protectedOriginals,
+        int ownerChapterId,
+        bool operationTargetsOwnOriginal,
+        Action<string>? deleteFile,
+        CancellationToken cancellationToken
+    )
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ArchiveDecision? lockedEvaluation = EvaluateSingleProtected(
+            protectedOriginals,
+            path,
+            ownerChapterId,
+            operationTargetsOwnOriginal,
+            logger
+        );
+        if (lockedEvaluation is ArchiveDecision lockedRefused)
+        {
+            return new ArchiveDecision(ArchiveMutationDecision.Refuse, lockedRefused.Reason);
+        }
+
+        if (!File.Exists(path))
+        {
+            return new ArchiveDecision(
+                ArchiveMutationDecision.Proceed,
+                $"archive '{path}' is already absent; nothing to delete"
+            );
+        }
+
+        Action<string> deleter = deleteFile ?? File.Delete;
+        try
+        {
+            deleter(path);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            bool stillExists = File.Exists(path);
+            if (stillExists)
+            {
+                string refusedReason = $"could not delete archive '{path}': {ex.Message}";
+                logger.LogWarning(ex, "Refusing to delete archive: {Reason}.", refusedReason);
+                protectedOriginals.Invalidate();
+                return new ArchiveDecision(ArchiveMutationDecision.Refuse, refusedReason);
+            }
+
+            protectedOriginals.Invalidate();
+            string recoveryReason =
+                $"deleting archive '{path}' threw after the file disappeared: {ex.Message}";
+            logger.LogWarning(ex, "Archive delete needs recovery: {Reason}.", recoveryReason);
+            return new ArchiveDecision(ArchiveMutationDecision.Preserve, recoveryReason);
+        }
+
+        if (File.Exists(path))
+        {
+            protectedOriginals.Invalidate();
+            string reason =
+                $"archive '{path}' still exists after the delete call; preserving for recovery";
+            logger.LogWarning("Archive delete needs recovery: {Reason}.", reason);
+            return new ArchiveDecision(ArchiveMutationDecision.Preserve, reason);
+        }
+
+        protectedOriginals.Invalidate();
+        return new ArchiveDecision(
+            ArchiveMutationDecision.Proceed,
+            $"deleted archive '{path}' and verified it is absent"
+        );
+    }
+
+    private static UpscaledFileReconciliationResult PublishToMissingDestination(
+        IFileSystem fileSystem,
+        string stagedPath,
+        string destinationPath,
+        ILogger logger,
+        CancellationToken cancellationToken
+    )
+    {
+        try
+        {
+            fileSystem.Move(stagedPath, destinationPath, overwrite: false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            bool stagedExists = FileExists(fileSystem, stagedPath);
+            bool destinationExists = FileExists(fileSystem, destinationPath);
+            if (destinationExists && !stagedExists)
+            {
+                return UpscaledFileReconciliationResult.Success(
+                    destinationPath,
+                    $"staged archive published to '{destinationPath}' (move reported: {ex.Message})"
+                );
+            }
+
+            if (stagedExists && !destinationExists)
+            {
+                string refusedReason =
+                    $"could not publish staged archive '{stagedPath}' to '{destinationPath}': {ex.Message}";
+                logger.LogWarning(
+                    ex,
+                    "Refusing to publish staged archive: {Reason}. The staged archive was preserved.",
+                    refusedReason
+                );
+                return UpscaledFileReconciliationResult.Refused(refusedReason, stagedPath);
+            }
+
+            string recoveryReason =
+                $"publishing staged archive '{stagedPath}' to '{destinationPath}' failed with ambiguous state (staged exists: {stagedExists}, destination exists: {destinationExists}): {ex.Message}";
+            logger.LogWarning(ex, "Staged publish needs recovery: {Reason}.", recoveryReason);
+            return UpscaledFileReconciliationResult.NeedsRecovery(recoveryReason);
+        }
+
+        bool stagedAfter = FileExists(fileSystem, stagedPath);
+        bool destinationAfter = FileExists(fileSystem, destinationPath);
+        if (destinationAfter && !stagedAfter)
+        {
+            return UpscaledFileReconciliationResult.Success(
+                destinationPath,
+                $"published staged archive '{stagedPath}' to '{destinationPath}'"
+            );
+        }
+
+        if (!destinationAfter && stagedAfter)
+        {
+            string refusedReason =
+                $"staged archive '{stagedPath}' was not moved to '{destinationPath}'";
+            logger.LogWarning("Refusing to publish staged archive: {Reason}.", refusedReason);
+            return UpscaledFileReconciliationResult.Refused(refusedReason, stagedPath);
+        }
+
+        string verifyReason =
+            $"publish verification failed for staged archive '{stagedPath}' to '{destinationPath}' (staged exists: {stagedAfter}, destination exists: {destinationAfter})";
+        logger.LogWarning("Staged publish needs recovery: {Reason}.", verifyReason);
+        // There is no durable staged/backup artifact here: the caller's transient staged input is
+        // not a recovery artifact, so never report it as one.
+        return UpscaledFileReconciliationResult.NeedsRecovery(verifyReason);
+    }
+
+    private static UpscaledFileReconciliationResult AdoptExistingDestination(
+        IFileSystem fileSystem,
+        string stagedPath,
+        string destinationPath,
+        string? reason,
+        ILogger logger
+    )
+    {
+        string adoptReason = string.IsNullOrWhiteSpace(reason)
+            ? "existing destination already holds the verified archive; adopting it"
+            : reason;
+        if (FileExists(fileSystem, stagedPath))
+        {
+            try
+            {
+                File.Delete(stagedPath);
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(
+                    ex,
+                    "Adopted existing destination {DestinationPath} but could not remove staged archive {StagedPath}; leaving the staged file in place for cleanup.",
+                    destinationPath,
+                    stagedPath
+                );
+            }
+
+            if (File.Exists(stagedPath))
+            {
+                return UpscaledFileReconciliationResult.AlreadySatisfied(
+                    destinationPath,
+                    $"{adoptReason}; staged archive could not be removed and remains at '{stagedPath}'",
+                    stagedPath
+                );
+            }
+        }
+
+        logger.LogInformation(
+            "Adopted existing destination {DestinationPath}; removed staged archive {StagedPath}.",
+            destinationPath,
+            stagedPath
+        );
+        return UpscaledFileReconciliationResult.AlreadySatisfied(destinationPath, adoptReason);
+    }
+
+    private static UpscaledFileReconciliationResult PreserveDestinationAndStage(
+        IFileSystem fileSystem,
+        string stagedPath,
+        string destinationPath,
+        string? reason,
+        ILogger logger
+    )
+    {
+        string? destinationDirectory = Path.GetDirectoryName(destinationPath);
+        if (string.IsNullOrEmpty(destinationDirectory))
+        {
+            string invalidReason =
+                $"could not determine the destination directory for '{destinationPath}' to preserve the staged archive";
+            logger.LogWarning(
+                "Refusing to preserve staged archive: {Reason}. Destination was left untouched.",
+                invalidReason
+            );
+            return UpscaledFileReconciliationResult.Refused(invalidReason, stagedPath);
+        }
+
+        string extension = Path.GetExtension(destinationPath);
+        if (string.IsNullOrEmpty(extension))
+        {
+            extension = ".cbz";
+        }
+
+        string durableStagedPath = Path.Combine(
+            destinationDirectory,
+            $"{TempSiblingPath.StagedSafetyPrefix}{Guid.NewGuid():N}{extension}"
+        );
+        if (FileExists(fileSystem, durableStagedPath) || File.Exists(durableStagedPath))
+        {
+            string collisionReason =
+                $"durable staged path '{durableStagedPath}' already exists while preserving destination '{destinationPath}'";
+            logger.LogWarning(
+                "Refusing to preserve staged archive: {Reason}. Destination was left untouched.",
+                collisionReason
+            );
+            return UpscaledFileReconciliationResult.Refused(collisionReason, stagedPath);
+        }
+
+        try
+        {
+            fileSystem.Move(stagedPath, durableStagedPath, overwrite: false);
+        }
+        catch (Exception ex)
+        {
+            bool stagedStillExists = FileExists(fileSystem, stagedPath);
+            bool durableExistsAfterFailure = FileExists(fileSystem, durableStagedPath);
+            string recoveryReason =
+                $"could not move staged archive '{stagedPath}' to durable staged path '{durableStagedPath}' while preserving destination '{destinationPath}': {ex.Message}";
+            if (durableExistsAfterFailure && !stagedStillExists)
+            {
+                logger.LogWarning(
+                    ex,
+                    "Preserve-and-stage needs recovery: {Reason}. Durable staged archive is at '{DurableStagedPath}'; destination '{DestinationPath}' was left untouched.",
+                    recoveryReason,
+                    durableStagedPath,
+                    destinationPath
+                );
+                return UpscaledFileReconciliationResult.NeedsRecovery(
+                    recoveryReason,
+                    durableStagedPath
+                );
+            }
+
+            if (stagedStillExists && !durableExistsAfterFailure)
+            {
+                // Nothing durable was staged: surface this as a storage failure so the caller keeps
+                // its spool and retries instead of completing against a transient temp path.
+                logger.LogWarning(
+                    ex,
+                    "Refusing to preserve staged archive: {Reason}. Destination '{DestinationPath}' was left untouched; nothing durable was staged.",
+                    recoveryReason,
+                    destinationPath
+                );
+                return UpscaledFileReconciliationResult.Refused(recoveryReason, stagedPath);
+            }
+
+            string ambiguousRecoveryReason =
+                $"{recoveryReason} (durable staged exists: {durableExistsAfterFailure}, original staged exists: {stagedStillExists})";
+            logger.LogWarning(
+                ex,
+                "Preserve-and-stage needs recovery: {Reason}. Destination '{DestinationPath}' was left untouched.",
+                ambiguousRecoveryReason,
+                destinationPath
+            );
+            return durableExistsAfterFailure
+                    ? UpscaledFileReconciliationResult.NeedsRecovery(
+                        ambiguousRecoveryReason,
+                        durableStagedPath
+                    )
+                : stagedStillExists
+                    ? UpscaledFileReconciliationResult.Refused(ambiguousRecoveryReason, stagedPath)
+                : UpscaledFileReconciliationResult.NeedsRecovery(ambiguousRecoveryReason);
+        }
+
+        bool durableExists = FileExists(fileSystem, durableStagedPath);
+        bool stagedStillPresent = FileExists(fileSystem, stagedPath);
+        if (!durableExists || stagedStillPresent)
+        {
+            string recoveryReason =
+                $"staging verification failed while preserving destination '{destinationPath}' (durable staged exists: {durableExists}, original staged exists: {stagedStillPresent})";
+            if (durableExists)
+            {
+                logger.LogWarning(
+                    "Preserve-and-stage needs recovery: {Reason}. Durable staged archive is at '{DurableStagedPath}'.",
+                    recoveryReason,
+                    durableStagedPath
+                );
+                return UpscaledFileReconciliationResult.NeedsRecovery(
+                    recoveryReason,
+                    durableStagedPath
+                );
+            }
+
+            logger.LogWarning(
+                "Refusing to preserve staged archive: {Reason}. Destination '{DestinationPath}' was left untouched; nothing durable was staged.",
+                recoveryReason,
+                destinationPath
+            );
+            return stagedStillPresent
+                ? UpscaledFileReconciliationResult.Refused(recoveryReason, stagedPath)
+                : UpscaledFileReconciliationResult.NeedsRecovery(recoveryReason);
+        }
+
+        string baseReason = string.IsNullOrWhiteSpace(reason)
+            ? $"existing destination '{destinationPath}' was preserved; new archive staged"
+            : $"{reason}; existing destination '{destinationPath}' was preserved; new archive staged at '{durableStagedPath}'";
+        logger.LogWarning(
+            "Preserved existing destination {DestinationPath}; staged the new archive at durable path {StagedPath}.",
+            destinationPath,
+            durableStagedPath
+        );
+        return UpscaledFileReconciliationResult.NeedsRecovery(baseReason, durableStagedPath);
+    }
+
+    private static UpscaledFileReconciliationResult ReplaceVerifiedDestination(
+        IFileSystem fileSystem,
+        string stagedPath,
+        string destinationPath,
+        string? reason,
+        ILogger logger,
+        CancellationToken cancellationToken
+    )
+    {
+        string? destinationDirectory = Path.GetDirectoryName(destinationPath);
+        if (string.IsNullOrEmpty(destinationDirectory))
+        {
+            string invalidReason =
+                $"could not determine the destination directory for '{destinationPath}' to back it up before replacement";
+            logger.LogWarning("Refusing to replace destination: {Reason}.", invalidReason);
+            return UpscaledFileReconciliationResult.Refused(invalidReason, stagedPath);
+        }
+
+        string extension = Path.GetExtension(destinationPath);
+        string backupPath = Path.Combine(
+            destinationDirectory,
+            $"{TempSiblingPath.BackupSafetyPrefix}{Guid.NewGuid():N}{extension}"
+        );
+        if (FileExists(fileSystem, backupPath) || File.Exists(backupPath))
+        {
+            string collisionReason =
+                $"backup path '{backupPath}' already exists; refusing to replace destination '{destinationPath}'";
+            logger.LogWarning("Refusing to replace destination: {Reason}.", collisionReason);
+            return UpscaledFileReconciliationResult.Refused(collisionReason, stagedPath);
+        }
+
+        try
+        {
+            fileSystem.Move(destinationPath, backupPath, overwrite: false);
+        }
+        catch (Exception ex)
+        {
+            bool destinationExists = FileExists(fileSystem, destinationPath);
+            bool backupExists = FileExists(fileSystem, backupPath);
+            if (destinationExists && !backupExists)
+            {
+                string refusedReason =
+                    $"could not back up existing destination '{destinationPath}' to '{backupPath}': {ex.Message}";
+                logger.LogWarning(
+                    ex,
+                    "Refusing to replace destination: {Reason}. Destination was left untouched.",
+                    refusedReason
+                );
+                return UpscaledFileReconciliationResult.Refused(refusedReason, stagedPath);
+            }
+
+            string recoveryReason =
+                $"backing up destination '{destinationPath}' to '{backupPath}' failed with ambiguous state (destination exists: {destinationExists}, backup exists: {backupExists}): {ex.Message}";
+            logger.LogWarning(
+                ex,
+                "Replace destination needs recovery: {Reason}. Staged archive remains at '{StagedPath}'.",
+                recoveryReason,
+                stagedPath
+            );
+            // Only a durable backup is a recovery artifact; the caller's transient staged path
+            // is never reported as a durable recovery path.
+            return backupExists
+                ? UpscaledFileReconciliationResult.NeedsRecovery(recoveryReason, backupPath)
+                : UpscaledFileReconciliationResult.NeedsRecovery(recoveryReason);
+        }
+
+        bool backupAfterMove = FileExists(fileSystem, backupPath);
+        bool destinationAfterBackup = FileExists(fileSystem, destinationPath);
+        if (!backupAfterMove || destinationAfterBackup)
+        {
+            string recoveryReason =
+                $"backup verification failed for destination '{destinationPath}' (backup '{backupPath}' exists: {backupAfterMove}, destination still exists: {destinationAfterBackup})";
+            bool stagedStillPresentAfterBackup = FileExists(fileSystem, stagedPath);
+            if (!backupAfterMove && stagedStillPresentAfterBackup)
+            {
+                logger.LogWarning(
+                    "Refusing to replace destination: {Reason}. Nothing durable was staged; the staged archive remains at '{StagedPath}'.",
+                    recoveryReason,
+                    stagedPath
+                );
+                return UpscaledFileReconciliationResult.Refused(recoveryReason, stagedPath);
+            }
+
+            logger.LogWarning(
+                "Replace destination needs recovery: {Reason}. Durable backup: '{BackupPath}'.",
+                recoveryReason,
+                backupAfterMove ? backupPath : "(none)"
+            );
+            return backupAfterMove
+                ? UpscaledFileReconciliationResult.NeedsRecovery(recoveryReason, backupPath)
+                : UpscaledFileReconciliationResult.NeedsRecovery(recoveryReason);
+        }
+
+        try
+        {
+            fileSystem.Move(stagedPath, destinationPath, overwrite: false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // Do not leave the destination missing if the caller is cancelled after the backup move.
+            bool restored = TryRestoreBackup(fileSystem, backupPath, destinationPath, logger);
+            if (!restored)
+            {
+                logger.LogWarning(
+                    "Cancelled after moving destination '{DestinationPath}' to backup '{BackupPath}', and restoring it failed; backup remains at '{BackupPath}'.",
+                    destinationPath,
+                    backupPath,
+                    backupPath
+                );
+            }
+
+            throw;
+        }
+        catch (Exception ex)
+        {
+            bool destinationNowExists = FileExists(fileSystem, destinationPath);
+            bool stagedStillExists = FileExists(fileSystem, stagedPath);
+            if (!destinationNowExists)
+            {
+                bool restored = TryRestoreBackup(fileSystem, backupPath, destinationPath, logger);
+                if (restored)
+                {
+                    string refusedReason =
+                        $"could not publish staged archive '{stagedPath}' to '{destinationPath}': {ex.Message}; previous archive was restored from backup and the staged archive was preserved";
+                    logger.LogWarning(
+                        ex,
+                        "Refusing to replace destination: {Reason}.",
+                        refusedReason
+                    );
+                    return UpscaledFileReconciliationResult.Refused(
+                        refusedReason,
+                        stagedStillExists ? stagedPath : null
+                    );
+                }
+
+                bool backupStillExists = FileExists(fileSystem, backupPath);
+                string recoveryReason =
+                    $"could not publish staged archive '{stagedPath}' to '{destinationPath}': {ex.Message}; restoring previous archive from backup '{backupPath}' also failed";
+                logger.LogWarning(
+                    ex,
+                    "Replace destination needs recovery: {Reason}. Original archive backup '{BackupPath}' exists: {BackupExists}; staged archive is at '{StagedPath}'.",
+                    recoveryReason,
+                    backupPath,
+                    backupStillExists,
+                    stagedPath
+                );
+                return backupStillExists
+                    ? UpscaledFileReconciliationResult.NeedsRecovery(recoveryReason, backupPath)
+                    : UpscaledFileReconciliationResult.NeedsRecovery(recoveryReason);
+            }
+
+            bool backupAfterError = FileExists(fileSystem, backupPath);
+            if (!stagedStillExists)
+            {
+                logger.LogWarning(
+                    "Published staged archive '{StagedPath}' to '{DestinationPath}' despite a reported move error; previous archive backup '{BackupPath}' exists: {BackupExists}.",
+                    stagedPath,
+                    destinationPath,
+                    backupPath,
+                    backupAfterError
+                );
+                return UpscaledFileReconciliationResult.Success(
+                    destinationPath,
+                    string.IsNullOrWhiteSpace(reason)
+                        ? $"staged archive published to '{destinationPath}'; previous archive preserved at '{backupPath}'"
+                        : $"{reason}; staged archive published to '{destinationPath}'; previous archive preserved at '{backupPath}'",
+                    backupAfterError ? backupPath : null
+                );
+            }
+
+            string ambiguousReason =
+                $"publishing staged archive '{stagedPath}' to '{destinationPath}' failed with ambiguous state: {ex.Message}; previous archive backup '{backupPath}' exists: {backupAfterError}";
+            logger.LogWarning(ex, "Replace destination needs recovery: {Reason}.", ambiguousReason);
+            return backupAfterError
+                ? UpscaledFileReconciliationResult.NeedsRecovery(ambiguousReason, backupPath)
+                : UpscaledFileReconciliationResult.NeedsRecovery(ambiguousReason);
+        }
+
+        bool destinationPublished = FileExists(fileSystem, destinationPath);
+        bool stagedRemaining = FileExists(fileSystem, stagedPath);
+        bool backupAfterPublish = FileExists(fileSystem, backupPath);
+        if (destinationPublished && !stagedRemaining)
+        {
+            logger.LogWarning(
+                "Published staged archive '{StagedPath}' to '{DestinationPath}'; previous archive was preserved at durable backup '{BackupPath}'.",
+                stagedPath,
+                destinationPath,
+                backupPath
+            );
+            return UpscaledFileReconciliationResult.Success(
+                destinationPath,
+                string.IsNullOrWhiteSpace(reason)
+                    ? $"staged archive published to '{destinationPath}'; previous archive preserved at '{backupPath}'"
+                    : $"{reason}; staged archive published to '{destinationPath}'; previous archive preserved at '{backupPath}'",
+                backupAfterPublish ? backupPath : null
+            );
+        }
+
+        if (!destinationPublished)
+        {
+            bool restored = TryRestoreBackup(fileSystem, backupPath, destinationPath, logger);
+            if (restored)
+            {
+                string refusedReason =
+                    $"publish verification failed for staged archive '{stagedPath}' to '{destinationPath}'; previous archive was restored from backup and the staged archive was preserved";
+                logger.LogWarning("Refusing to replace destination: {Reason}.", refusedReason);
+                return UpscaledFileReconciliationResult.Refused(
+                    refusedReason,
+                    stagedRemaining ? stagedPath : null
+                );
+            }
+
+            bool backupStillExistsAfterRestore = FileExists(fileSystem, backupPath);
+            string recoveryReason =
+                $"publish verification failed for staged archive '{stagedPath}' to '{destinationPath}' and restoring previous archive from backup '{backupPath}' also failed";
+            logger.LogWarning(
+                "Replace destination needs recovery: {Reason}. Durable backup '{BackupPath}' exists: {BackupExists}.",
+                recoveryReason,
+                backupPath,
+                backupStillExistsAfterRestore
+            );
+            return backupStillExistsAfterRestore
+                ? UpscaledFileReconciliationResult.NeedsRecovery(recoveryReason, backupPath)
+                : UpscaledFileReconciliationResult.NeedsRecovery(recoveryReason);
+        }
+
+        string leftoverReason =
+            $"publish verification found both destination '{destinationPath}' and staged archive '{stagedPath}' present; previous archive backup '{backupPath}' exists: {backupAfterPublish}";
+        logger.LogWarning("Replace destination needs recovery: {Reason}.", leftoverReason);
+        return backupAfterPublish
+            ? UpscaledFileReconciliationResult.NeedsRecovery(leftoverReason, backupPath)
+            : UpscaledFileReconciliationResult.NeedsRecovery(leftoverReason);
+    }
+
+    private static bool TryRestoreBackup(
+        IFileSystem fileSystem,
+        string backupPath,
+        string destinationPath,
+        ILogger logger
+    )
+    {
+        try
+        {
+            if (FileExists(fileSystem, destinationPath))
+            {
+                logger.LogWarning(
+                    "Could not restore previous archive from backup '{BackupPath}' to '{DestinationPath}' because the destination path already exists; leaving the backup in place.",
+                    backupPath,
+                    destinationPath
+                );
+                return false;
+            }
+
+            if (!FileExists(fileSystem, backupPath))
+            {
+                logger.LogWarning(
+                    "Could not restore previous archive because backup '{BackupPath}' is missing.",
+                    backupPath
+                );
+                return false;
+            }
+
+            fileSystem.Move(backupPath, destinationPath, overwrite: false);
+            bool restored =
+                FileExists(fileSystem, destinationPath) && !FileExists(fileSystem, backupPath);
+            if (!restored)
+            {
+                logger.LogWarning(
+                    "Restoring previous archive from backup '{BackupPath}' to '{DestinationPath}' could not be verified; backup remains for recovery.",
+                    backupPath,
+                    destinationPath
+                );
+            }
+
+            return restored;
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(
+                ex,
+                "Could not restore previous archive from backup '{BackupPath}' to '{DestinationPath}'; backup remains for recovery.",
+                backupPath,
+                destinationPath
+            );
+            return false;
+        }
+    }
+
+    private static bool FileExists(IFileSystem fileSystem, string path)
+    {
+        try
+        {
+            return fileSystem.FileExists(path) || File.Exists(path);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static ArchiveDecision RefuseStatic(string reason) =>
+        new(ArchiveMutationDecision.Refuse, reason);
+}

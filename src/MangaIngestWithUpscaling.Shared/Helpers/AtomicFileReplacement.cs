@@ -76,6 +76,11 @@ public sealed class AtomicFileReplacement : IDisposable
     ///     Atomically replaces the destination with the built temp (a same-directory rename), then
     ///     marks the replacement consumed so <see cref="Dispose" /> leaves it alone.
     /// </summary>
+    /// <remarks>
+    ///     WARNING: this overwrites whatever already exists at the destination. Publish boundaries
+    ///     that must never clobber an existing chapter by accident should use
+    ///     <see cref="CommitExclusive()" /> or the backup/exclusive flow instead.
+    /// </remarks>
     public void Commit()
     {
         File.Move(TempPath, _destinationPath, overwrite: true);
@@ -87,13 +92,37 @@ public sealed class AtomicFileReplacement : IDisposable
     ///     owner that <c>UnixFileSystem.Move</c> applies instead of whoever wrote the temp.
     /// </summary>
     /// <remarks>
-    ///     It chowns to the configured owner, and with no <c>UnixPermissions</c> configuration to the
-    ///     copying process's uid/gid — it does not restore the destination's previous owner, so an
-    ///     unset configuration leaves a chapter owned by the application user after any rewrite here.
+    ///     WARNING: this overwrites an existing destination. It chowns to the configured owner, and
+    ///     with no <c>UnixPermissions</c> configuration to the copying process's uid/gid — it does not
+    ///     restore the destination's previous owner, so an unset configuration leaves a chapter owned by
+    ///     the application user after any rewrite here.
     /// </remarks>
     public void Commit(IFileSystem fileSystem)
     {
         fileSystem.Move(TempPath, _destinationPath, overwrite: true);
+        _committed = true;
+    }
+
+    /// <summary>
+    ///     Publishes the built temp only when the destination does not already exist. The move fails
+    ///     with an <see cref="IOException" /> if something appeared at the destination, so a publish
+    ///     can never overwrite another writer's chapter by accident. On failure the replacement stays
+    ///     uncommitted, so <see cref="Dispose" /> removes the temp.
+    /// </summary>
+    public void CommitExclusive()
+    {
+        File.Move(TempPath, _destinationPath, overwrite: false);
+        _committed = true;
+    }
+
+    /// <summary>
+    ///     Non-overwriting commit through <see cref="IFileSystem" />; applies the configured owner like
+    ///     <see cref="Commit(IFileSystem)" /> but refuses to replace an existing destination.
+    /// </summary>
+    /// <exception cref="IOException">The destination already exists.</exception>
+    public void CommitExclusive(IFileSystem fileSystem)
+    {
+        fileSystem.Move(TempPath, _destinationPath, overwrite: false);
         _committed = true;
     }
 

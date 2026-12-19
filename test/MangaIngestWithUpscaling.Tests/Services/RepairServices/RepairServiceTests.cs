@@ -1,4 +1,5 @@
 using System.IO.Compression;
+using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.RepairServices;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
@@ -188,5 +189,179 @@ public class RepairServiceTests
             Directory.Delete(upscaledDir, recursive: true);
             Directory.Delete(destDir, recursive: true);
         }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void MergeRepairResults_WhenDestinationAliasesAnotherChaptersOriginal_RefusesAndPreservesOriginal()
+    {
+        Assert.SkipWhen(
+            OperatingSystem.IsWindows(),
+            "Symbolic links require elevated privileges on Windows."
+        );
+        string workDir = Directory.CreateTempSubdirectory("repair-protect-work-").FullName;
+        string upscaledDir = Directory.CreateTempSubdirectory("repair-protect-upscaled-").FullName;
+        string destDir = Directory.CreateTempSubdirectory("repair-protect-dest-").FullName;
+        string? destination = null;
+        try
+        {
+            string otherOriginal = Path.Combine(destDir, "Other Chapter.cbz");
+            byte[] otherOriginalBytes = "another chapter's original bytes"u8.ToArray();
+            File.WriteAllBytes(otherOriginal, otherOriginalBytes);
+            destination = Path.Combine(destDir, "Chapter 1.cbz");
+            bool linked = true;
+            try
+            {
+                File.CreateSymbolicLink(destination, otherOriginal);
+            }
+            catch (Exception ex)
+                when (ex
+                        is IOException
+                            or UnauthorizedAccessException
+                            or PlatformNotSupportedException
+                            or System.Security.SecurityException
+                )
+            {
+                linked = false;
+            }
+
+            Assert.SkipWhen(!linked, "Symbolic links are not supported in this environment.");
+            Assert.True(ArchiveFileSafety.IsProvenSameEntry(otherOriginal, destination));
+            File.WriteAllBytes(Path.Combine(upscaledDir, "001.png"), [1, 2, 3]);
+
+            var context = new RepairContext
+            {
+                WorkDirectory = workDir,
+                UpscaledDirectory = upscaledDir,
+                MissingPagesCbz = string.Empty,
+                UpscaledMissingCbz = string.Empty,
+                HasMissingPages = false,
+            };
+            OriginalArchiveIndex protectedOriginals = OriginalArchiveIndex.FromEntries([
+                new OriginalArchiveEntry(ChapterId: 42, Path: otherOriginal),
+            ]);
+            var service = new RepairService(new GenericFileSystem());
+
+            InvalidOperationException exception = Assert.Throws<InvalidOperationException>(() =>
+                service.MergeRepairResults(
+                    context,
+                    destination,
+                    Substitute.For<ILogger>(),
+                    protectedOriginals,
+                    ownerChapterId: 7
+                )
+            );
+
+            Assert.Contains("Refusing to publish repaired archive", exception.Message);
+            Assert.Equal(otherOriginalBytes, File.ReadAllBytes(otherOriginal));
+            Assert.NotNull(new FileInfo(destination).LinkTarget);
+            Assert.Empty(Directory.GetFiles(destDir, ".miwu-backup-*"));
+            Assert.Empty(Directory.GetFiles(destDir, ".miwu-staged-*"));
+        }
+        finally
+        {
+            if (destination is not null && File.Exists(destination))
+            {
+                File.Delete(destination);
+            }
+
+            Directory.Delete(workDir, recursive: true);
+            Directory.Delete(upscaledDir, recursive: true);
+            Directory.Delete(destDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void MergeRepairResults_WhenPublishedOutputFailsVerification_RestoresPreviousArchiveAndThrows()
+    {
+        string workDir = Directory.CreateTempSubdirectory("repair-verify-work-").FullName;
+        string upscaledDir = Directory.CreateTempSubdirectory("repair-verify-upscaled-").FullName;
+        string destDir = Directory.CreateTempSubdirectory("repair-verify-dest-").FullName;
+        try
+        {
+            string destination = Path.Combine(destDir, "Chapter 1.cbz");
+            byte[] previousBytes = "previous upscaled archive"u8.ToArray();
+            File.WriteAllBytes(destination, previousBytes);
+            File.WriteAllBytes(Path.Combine(upscaledDir, "001.png"), [1, 2, 3]);
+
+            var context = new RepairContext
+            {
+                WorkDirectory = workDir,
+                UpscaledDirectory = upscaledDir,
+                MissingPagesCbz = string.Empty,
+                UpscaledMissingCbz = string.Empty,
+                HasMissingPages = false,
+            };
+
+            // Publish the built repair temp as corrupt/truncated bytes at the destination instead
+            // of the real archive so post-publish verification fails after the commit.
+            var fileSystem = new HookedFileSystem
+            {
+                OnMove = (source, dest, _) =>
+                {
+                    if (
+                        source.Contains(".repair.", StringComparison.Ordinal)
+                        && string.Equals(dest, destination, StringComparison.Ordinal)
+                    )
+                    {
+                        File.WriteAllBytes(dest, [9, 9, 9]);
+                        File.Delete(source);
+                        return true;
+                    }
+
+                    return false;
+                },
+            };
+            var service = new RepairService(fileSystem);
+
+            IOException exception = Assert.Throws<IOException>(() =>
+                service.MergeRepairResults(
+                    context,
+                    destination,
+                    Substitute.For<ILogger>(),
+                    OriginalArchiveIndex.FromEntries(Array.Empty<OriginalArchiveEntry>()),
+                    ownerChapterId: 7
+                )
+            );
+
+            Assert.Contains("Post-publish verification failed", exception.Message);
+            Assert.True(File.Exists(destination));
+            Assert.Equal(previousBytes, File.ReadAllBytes(destination));
+            Assert.Empty(Directory.GetFiles(destDir, ".miwu-backup-*"));
+        }
+        finally
+        {
+            Directory.Delete(workDir, recursive: true);
+            Directory.Delete(upscaledDir, recursive: true);
+            Directory.Delete(destDir, recursive: true);
+        }
+    }
+
+    private sealed class HookedFileSystem : IFileSystem
+    {
+        private readonly GenericFileSystem _inner = new();
+
+        /// <summary>Return true when the hook fully handled the move.</summary>
+        public Func<string, string, bool, bool>? OnMove { get; set; }
+
+        public void ApplyPermissions(string path) => _inner.ApplyPermissions(path);
+
+        public void CreateDirectory(string path) => _inner.CreateDirectory(path);
+
+        public void Move(string sourceFileName, string destFileName) =>
+            Move(sourceFileName, destFileName, overwrite: false);
+
+        public void Move(string sourceFileName, string destFileName, bool overwrite)
+        {
+            if (OnMove?.Invoke(sourceFileName, destFileName, overwrite) == true)
+            {
+                return;
+            }
+
+            _inner.Move(sourceFileName, destFileName, overwrite);
+        }
+
+        public bool FileExists(string path) => _inner.FileExists(path);
     }
 }

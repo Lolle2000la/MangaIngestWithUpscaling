@@ -579,10 +579,12 @@ public class MangaJaNaiUpscaler(
                 return;
             }
 
-            // No pre-delete. The engine stages its output beside the destination and publishes it with
-            // an atomic move (overwrite), so deleting here first would only re-open the window this
-            // was meant to close: a crash or a full disk mid-job would leave no chapter at all where a
-            // good one used to be.
+            // The existing output has different pages (or could not be verified as equal). Never
+            // overwrite it here: the caller must stage the upscaled output to a new path and publish
+            // it through the archive mutation boundary (backup/replace or preserve-and-stage).
+            throw new IOException(
+                $"Refusing to overwrite the existing differing output archive '{outputPath}'; stage the upscaled output to a new path and publish it through the archive mutation boundary."
+            );
         }
 
         await PerformUpscaling(
@@ -646,7 +648,7 @@ public class MangaJaNaiUpscaler(
 
             fileSystem.ApplyPermissions(outputPath);
 
-            await upscalerJsonHandlingService.WriteUpscalerJsonAsync(
+            await upscalerJsonHandlingService.WriteUpscalerJsonToChapterAsync(
                 outputPath,
                 profile,
                 cancellationToken
