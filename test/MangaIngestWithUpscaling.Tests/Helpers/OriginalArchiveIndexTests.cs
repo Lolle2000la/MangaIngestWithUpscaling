@@ -1915,6 +1915,7 @@ public class OriginalArchiveIndexTests
         Chapter chapter = CreateChapter(root, chapterId: 5, mangaId: 4, title: "Series");
         OriginalArchiveIndex index = OriginalArchiveIndex.FromSingleChapter(chapter);
         Assert.True(index.IsComplete, index.FailureReason);
+        Assert.True(index.IsChapterPathLookupUsable);
 
         string oldRow = Path.Combine(root, "Old", "Ch.cbz");
         string canonical = Path.Combine(root, ChapterArchivePath.Relative("Series", "Ch.cbz"));
@@ -1935,21 +1936,25 @@ public class OriginalArchiveIndexTests
         stale.Invalidate();
         Assert.False(stale.HasChapterPath(5, oldRow));
         Assert.True(stale.IsStale);
+        Assert.False(stale.IsChapterPathLookupUsable);
 
         OriginalArchiveIndex incomplete = OriginalArchiveIndex.FromSingleChapter(chapter, " ");
         Assert.False(incomplete.IsComplete);
         Assert.False(incomplete.HasChapterPath(5, oldRow));
+        Assert.False(incomplete.IsChapterPathLookupUsable);
 
         OriginalArchiveIndex versionStale = OriginalArchiveIndex.FromSingleChapter(chapter);
         LibraryArchiveMutationGate.MarkLibraryMutated([root]);
         Assert.False(versionStale.HasChapterPath(5, oldRow));
         Assert.True(versionStale.IsStale);
+        Assert.False(versionStale.IsChapterPathLookupUsable);
 
         // An index built without library root/title metadata cannot answer mutation lookups,
         // mirroring TryRemoveChapterPath's precondition.
         OriginalArchiveIndex unbacked = OriginalArchiveIndex.FromEntries([
             new OriginalArchiveEntry(5, oldRow),
         ]);
+        Assert.False(unbacked.IsChapterPathLookupUsable);
         Assert.False(unbacked.HasChapterPath(5, oldRow));
         Assert.Null(unbacked.TryRemoveChapterPath(5, oldRow));
     }

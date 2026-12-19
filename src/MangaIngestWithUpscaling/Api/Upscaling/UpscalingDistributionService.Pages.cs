@@ -7,6 +7,7 @@ using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Services.Upscaling;
 using MangaIngestWithUpscaling.Shared.Configuration;
@@ -1774,7 +1775,14 @@ public partial class UpscalingDistributionService
                 {
                     chapter.IsUpscaled = true;
                     chapter.UpscalerProfileId = pageContext.Profile!.Id;
-                    await dbContext.SaveChangesAsync();
+                    await LibraryGraphMutationVersioning.SaveGraphChangesAsync(
+                        dbContext,
+                        LibraryGraphMutationVersioning.ConfiguredRoots(
+                            chapter.Manga?.Library ?? library
+                        ),
+                        token => dbContext.SaveChangesAsync(token),
+                        CancellationToken.None
+                    );
                     await taskProcessor.TaskCompleted(pageContext.Task.Id);
                     _ = chapterChangedNotifier.Notify(chapter, true);
                     return;
@@ -1821,7 +1829,11 @@ public partial class UpscalingDistributionService
 
             if (createdDestinationDirectory && !string.IsNullOrEmpty(destinationDirectory))
             {
-                await CleanupCreatedDestinationDirectoryAsync(library, destinationDirectory);
+                await CleanupCreatedDestinationDirectoryAsync(
+                    library,
+                    destinationDirectory,
+                    _logger
+                );
             }
         }
     }
@@ -1833,9 +1845,10 @@ public partial class UpscalingDistributionService
     /// writers and publishes a mutation version only when something is actually removed. Cleanup
     /// failures are logged rather than thrown so they cannot mask the original error/cancellation.
     /// </summary>
-    private async Task CleanupCreatedDestinationDirectoryAsync(
+    internal static async Task CleanupCreatedDestinationDirectoryAsync(
         Library library,
-        string? destinationDirectory
+        string? destinationDirectory,
+        ILogger logger
     )
     {
         if (string.IsNullOrEmpty(destinationDirectory))
@@ -1852,7 +1865,7 @@ public partial class UpscalingDistributionService
             if (!IsStrictlyUnderAnyRoot(destinationDirectory, roots))
             {
                 // Outside every configured library root: scratch directory, removed only when empty.
-                FileSystemHelpers.DeleteIfEmpty(destinationDirectory, _logger);
+                FileSystemHelpers.DeleteIfEmpty(destinationDirectory, logger);
                 return;
             }
 
@@ -1874,7 +1887,7 @@ public partial class UpscalingDistributionService
                 }
 
                 batch.MarkMutationStarting();
-                FileSystemHelpers.DeleteIfEmpty(destinationDirectory, _logger);
+                FileSystemHelpers.DeleteIfEmpty(destinationDirectory, logger);
             }
             finally
             {
@@ -1886,7 +1899,7 @@ public partial class UpscalingDistributionService
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(
+            logger.LogWarning(
                 ex,
                 "Could not clean up created destination directory {Directory} under the library mutation gate; leaving it in place.",
                 destinationDirectory

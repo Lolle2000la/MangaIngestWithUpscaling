@@ -1,7 +1,6 @@
 using System.Collections.Concurrent;
 using System.Data.Common;
 using System.IO.Compression;
-using System.Reflection;
 using System.Text;
 using MangaIngestWithUpscaling.Configuration;
 using MangaIngestWithUpscaling.Data;
@@ -6214,17 +6213,15 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             long versionBefore = MutationGateTestSupport.Version([notRoot, upscaledRoot]);
             var logger = new CapturingLogger<LibraryIntegrityChecker>();
             LibraryIntegrityChecker checker = CreateChecker(ctx, new GenericFileSystem(), logger);
-            MethodInfo? canonicalRebind = typeof(LibraryIntegrityChecker).GetMethod(
-                "EnsureChapterPathMatchesCanonicalAsync",
-                BindingFlags.Instance | BindingFlags.NonPublic
-            );
-            Assert.NotNull(canonicalRebind);
 
-            Task? invocation =
-                canonicalRebind!.Invoke(checker, [ctx, lib, chapter, canonicalRelative, null, ct])
-                as Task;
-            Assert.NotNull(invocation);
-            await invocation!;
+            await checker.EnsureChapterPathMatchesCanonicalAsync(
+                ctx,
+                lib,
+                chapter,
+                canonicalRelative,
+                null,
+                ct
+            );
 
             Assert.Equal(oldRelative, chapter.RelativePath);
             Assert.Equal(0, checker.MutationEpochCreateCount);
@@ -15850,6 +15847,281 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
+    public async Task CheckIntegrity_Library_MissingBatchRootLostBeforeRowRemoval_PreservesRowAndUpscaled()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using ApplicationDbContext ctx = _db.CreateContext();
+        string temp = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string notRoot = Path.Combine(temp, "orig");
+            string upscaledRoot = Path.Combine(temp, "up");
+            Directory.CreateDirectory(notRoot);
+            Directory.CreateDirectory(upscaledRoot);
+            var library = new Library
+            {
+                Name = "Lib",
+                NotUpscaledLibraryPath = notRoot,
+                UpscaledLibraryPath = upscaledRoot,
+            };
+            var manga = new Manga { PrimaryTitle = "Series", Library = library };
+            string relative = Path.Combine("Series", "Ch1.cbz");
+            var chapter = new Chapter
+            {
+                FileName = "Ch1.cbz",
+                RelativePath = relative,
+                Manga = manga,
+                IsUpscaled = true,
+            };
+            manga.Chapters.Add(chapter);
+            library.MangaSeries.Add(manga);
+            ctx.Libraries.Add(library);
+            await ctx.SaveChangesAsync(ct);
+
+            string upscaledPath = Path.Combine(upscaledRoot, relative);
+            Directory.CreateDirectory(Path.GetDirectoryName(upscaledPath)!);
+            await File.WriteAllTextAsync(upscaledPath, "upscaled bytes", ct);
+            StubStatefulMetadata(_ => new ExtractedMetadata("Series", "Ch1", "1"));
+            _chapterRecognition
+                .FindAllChaptersAt(notRoot, null, Arg.Any<CancellationToken>())
+                .Returns(AsyncEnumerable.Empty<FoundChapter>());
+            _chapterRecognition
+                .FindAllChaptersAt(upscaledRoot, null, Arg.Any<CancellationToken>())
+                .Returns(AsyncEnumerable.Empty<FoundChapter>());
+            long versionBefore = MutationGateTestSupport.Version([notRoot, upscaledRoot]);
+            var logger = new CapturingLogger<LibraryIntegrityChecker>();
+            LibraryIntegrityChecker checker = CreateChecker(ctx, new GenericFileSystem(), logger);
+            checker.TestHooks = new LibraryIntegrityCheckerTestHooks
+            {
+                BeforeMissingChapterRowRemoval = _ => Directory.Delete(notRoot, recursive: true),
+            };
+
+            bool changed = await checker.CheckIntegrity(library, ct);
+
+            Assert.True(changed);
+            Chapter reloaded = await ctx
+                .Chapters.AsNoTracking()
+                .FirstAsync(c => c.Id == chapter.Id, ct);
+            Assert.True(reloaded.IsUpscaled);
+            Assert.Equal(relative, reloaded.RelativePath);
+            Assert.Equal(1, await ctx.Chapters.CountAsync(ct));
+            Assert.True(File.Exists(upscaledPath));
+            Assert.Equal("upscaled bytes", await File.ReadAllTextAsync(upscaledPath, ct));
+            Assert.Equal(versionBefore, MutationGateTestSupport.Version([notRoot, upscaledRoot]));
+            Assert.Contains(logger.Entries, entry =>
+                entry.Level == LogLevel.Warning
+                && entry.Message.Contains(
+                    "Refusing missing chapter removal",
+                    StringComparison.Ordinal
+                )
+                && entry.Message.Contains(
+                    "Preserving this and all remaining chapter rows and upscaled archives.",
+                    StringComparison.Ordinal
+                )
+            );
+            Assert.DoesNotContain(logger.Entries, entry =>
+                entry.Message.Contains("is missing. Removing.", StringComparison.Ordinal)
+            );
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CheckIntegrity_Library_MissingBatchNullUpscaledRootLostBeforeRowRemoval_PreservesRow()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using ApplicationDbContext ctx = _db.CreateContext();
+        string temp = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string notRoot = Path.Combine(temp, "orig");
+            Directory.CreateDirectory(notRoot);
+            var library = new Library
+            {
+                Name = "Lib",
+                NotUpscaledLibraryPath = notRoot,
+                UpscaledLibraryPath = null,
+            };
+            var manga = new Manga { PrimaryTitle = "Series", Library = library };
+            string relative = Path.Combine("Series", "Ch1.cbz");
+            var chapter = new Chapter
+            {
+                FileName = "Ch1.cbz",
+                RelativePath = relative,
+                Manga = manga,
+                IsUpscaled = false,
+            };
+            manga.Chapters.Add(chapter);
+            library.MangaSeries.Add(manga);
+            ctx.Libraries.Add(library);
+            await ctx.SaveChangesAsync(ct);
+
+            StubStatefulMetadata(_ => new ExtractedMetadata("Series", "Ch1", "1"));
+            _chapterRecognition
+                .FindAllChaptersAt(notRoot, null, Arg.Any<CancellationToken>())
+                .Returns(AsyncEnumerable.Empty<FoundChapter>());
+            long versionBefore = MutationGateTestSupport.Version([notRoot]);
+            var logger = new CapturingLogger<LibraryIntegrityChecker>();
+            LibraryIntegrityChecker checker = CreateChecker(ctx, new GenericFileSystem(), logger);
+            checker.TestHooks = new LibraryIntegrityCheckerTestHooks
+            {
+                BeforeMissingChapterRowRemoval = _ => Directory.Delete(notRoot, recursive: true),
+            };
+
+            bool changed = await checker.CheckIntegrity(library, ct);
+
+            Assert.True(changed);
+            Chapter reloaded = await ctx
+                .Chapters.AsNoTracking()
+                .FirstAsync(c => c.Id == chapter.Id, ct);
+            Assert.False(reloaded.IsUpscaled);
+            Assert.Equal(relative, reloaded.RelativePath);
+            Assert.Equal(1, await ctx.Chapters.CountAsync(ct));
+            Assert.Equal(versionBefore, MutationGateTestSupport.Version([notRoot]));
+            Assert.Contains(logger.Entries, entry =>
+                entry.Level == LogLevel.Warning
+                && entry.Message.Contains(
+                    "Refusing missing chapter removal",
+                    StringComparison.Ordinal
+                )
+                && entry.Message.Contains(
+                    "Preserving this and all remaining chapter rows and upscaled archives.",
+                    StringComparison.Ordinal
+                )
+            );
+            Assert.DoesNotContain(logger.Entries, entry =>
+                entry.Message.Contains("is missing. Removing.", StringComparison.Ordinal)
+            );
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CheckIntegrity_Library_MissingBatchRefusalAfterFirstRowRemoval_PreservesRemainingRows()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using ApplicationDbContext ctx = _db.CreateContext();
+        string temp = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            const int missingCount = 4;
+            string notRoot = Path.Combine(temp, "orig");
+            string upscaledRoot = Path.Combine(temp, "up");
+            Directory.CreateDirectory(notRoot);
+            Directory.CreateDirectory(upscaledRoot);
+            var library = new Library
+            {
+                Name = "Lib",
+                NotUpscaledLibraryPath = notRoot,
+                UpscaledLibraryPath = upscaledRoot,
+            };
+            var manga = new Manga { PrimaryTitle = "Series", Library = library };
+            var chapters = new List<Chapter>();
+            var expectedUpscaledBytes = new Dictionary<string, string>(StringComparer.Ordinal);
+            for (int i = 1; i <= missingCount; i++)
+            {
+                string relative = Path.Combine("Series", $"Ch{i}.cbz");
+                string upscaledPath = Path.Combine(upscaledRoot, relative);
+                Directory.CreateDirectory(Path.GetDirectoryName(upscaledPath)!);
+                string upscaledBytes = $"upscaled {i}";
+                expectedUpscaledBytes[relative] = upscaledBytes;
+                await File.WriteAllTextAsync(upscaledPath, upscaledBytes, ct);
+                var chapter = new Chapter
+                {
+                    FileName = $"Ch{i}.cbz",
+                    RelativePath = relative,
+                    Manga = manga,
+                    IsUpscaled = true,
+                };
+                chapters.Add(chapter);
+                manga.Chapters.Add(chapter);
+            }
+
+            library.MangaSeries.Add(manga);
+            ctx.Libraries.Add(library);
+            await ctx.SaveChangesAsync(ct);
+            chapters = await ctx.Chapters.AsNoTracking().OrderBy(c => c.Id).ToListAsync(ct);
+            Chapter firstChapter = chapters[0];
+            List<Chapter> expectedRemaining = chapters.Skip(1).ToList();
+            StubStatefulMetadata(_ => new ExtractedMetadata("Series", "Ch1", "1"));
+            _chapterRecognition
+                .FindAllChaptersAt(notRoot, null, Arg.Any<CancellationToken>())
+                .Returns(AsyncEnumerable.Empty<FoundChapter>());
+            _chapterRecognition
+                .FindAllChaptersAt(upscaledRoot, null, Arg.Any<CancellationToken>())
+                .Returns(AsyncEnumerable.Empty<FoundChapter>());
+            int hookCalls = 0;
+            var logger = new CapturingLogger<LibraryIntegrityChecker>();
+            LibraryIntegrityChecker checker = CreateChecker(ctx, new GenericFileSystem(), logger);
+            checker.TestHooks = new LibraryIntegrityCheckerTestHooks
+            {
+                BeforeMissingChapterRowRemoval = _ =>
+                {
+                    if (Interlocked.Increment(ref hookCalls) == 2)
+                    {
+                        library.UpscaledLibraryPath = library.NotUpscaledLibraryPath;
+                    }
+                },
+            };
+
+            bool changed = await checker.CheckIntegrity(library, ct);
+
+            Assert.True(changed);
+            Assert.Equal(2, hookCalls);
+            List<Chapter> remaining = await ctx
+                .Chapters.AsNoTracking()
+                .OrderBy(c => c.Id)
+                .ToListAsync(ct);
+            Assert.Equal(
+                expectedRemaining.Select(c => c.Id).ToArray(),
+                remaining.Select(c => c.Id).ToArray()
+            );
+            Assert.DoesNotContain(remaining, c => c.Id == firstChapter.Id);
+            Assert.False(File.Exists(Path.Combine(upscaledRoot, firstChapter.RelativePath)));
+            foreach (Chapter preserved in remaining)
+            {
+                string preservedPath = Path.Combine(upscaledRoot, preserved.RelativePath);
+                Assert.True(preserved.IsUpscaled);
+                Assert.True(File.Exists(preservedPath));
+                Assert.Equal(
+                    expectedUpscaledBytes[preserved.RelativePath],
+                    await File.ReadAllTextAsync(preservedPath, ct)
+                );
+            }
+            Assert.Equal(
+                1,
+                logger.Entries.Count(entry =>
+                    entry.Message.Contains("is missing. Removing.", StringComparison.Ordinal)
+                )
+            );
+            Assert.Contains(logger.Entries, entry =>
+                entry.Level == LogLevel.Warning
+                && entry.Message.Contains(
+                    "Refusing missing chapter removal",
+                    StringComparison.Ordinal
+                )
+                && entry.Message.Contains(
+                    "Preserving this and all remaining chapter rows and upscaled archives.",
+                    StringComparison.Ordinal
+                )
+            );
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
     public async Task CheckIntegrity_Library_ManyMissingUpscaledChapters_MovedOriginalRowEvaluationsBounded()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
@@ -15918,7 +16190,7 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
-    public async Task CheckIntegrity_Library_ManyMissingChapters_QueryCountBounded()
+    public async Task CheckIntegrity_Library_ManyMissingChapters_ReadQueriesBoundedAndWritesScaleLinearly()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         var interceptor = new CountingCommandInterceptor();
@@ -15931,7 +16203,7 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             await schema.Database.EnsureCreatedAsync(ct);
         }
 
-        async Task<int> RunMissingCountAsync(int missingCount)
+        async Task<(int SelectCount, int WriteCount)> RunMissingCountAsync(int missingCount)
         {
             string temp = Directory.CreateTempSubdirectory().FullName;
             try
@@ -16001,7 +16273,14 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 int selectCount = interceptor.Commands.Count(command =>
                     command.TrimStart().StartsWith("SELECT ", StringComparison.OrdinalIgnoreCase)
                 );
-                return selectCount;
+                int writeCount = interceptor.Commands.Count(command =>
+                {
+                    string trimmed = command.TrimStart();
+                    return trimmed.StartsWith("DELETE ", StringComparison.OrdinalIgnoreCase)
+                        || trimmed.StartsWith("INSERT ", StringComparison.OrdinalIgnoreCase)
+                        || trimmed.StartsWith("UPDATE ", StringComparison.OrdinalIgnoreCase);
+                });
+                return (selectCount, writeCount);
             }
             finally
             {
@@ -16009,9 +16288,12 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             }
         }
 
-        int small = await RunMissingCountAsync(3);
-        int large = await RunMissingCountAsync(12);
-        Assert.Equal(small, large);
+        (int SelectCount, int WriteCount) small = await RunMissingCountAsync(3);
+        (int SelectCount, int WriteCount) large = await RunMissingCountAsync(12);
+        Assert.Equal(small.SelectCount, large.SelectCount);
+        // Row removals save one DELETE per removed chapter; only reads are bounded independent
+        // of the missing-chapter count.
+        Assert.Equal(12 - 3, large.WriteCount - small.WriteCount);
     }
 
     [Fact]
@@ -18194,6 +18476,35 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             DbCommand command,
             CommandEventData eventData,
             InterceptionResult<DbDataReader> result,
+            CancellationToken cancellationToken = default
+        )
+        {
+            lock (_gate)
+            {
+                _commands.Add(command.CommandText);
+            }
+
+            return ValueTask.FromResult(result);
+        }
+
+        public override InterceptionResult<int> NonQueryExecuting(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<int> result
+        )
+        {
+            lock (_gate)
+            {
+                _commands.Add(command.CommandText);
+            }
+
+            return result;
+        }
+
+        public override ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<int> result,
             CancellationToken cancellationToken = default
         )
         {

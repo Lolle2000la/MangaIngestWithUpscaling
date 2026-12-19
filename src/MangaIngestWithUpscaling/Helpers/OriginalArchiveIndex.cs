@@ -1566,6 +1566,16 @@ public sealed class OriginalArchiveIndex
     /// <summary>
     ///     Returns true when this snapshot may answer a chapter entry mutation query (complete,
     ///     not stale, and backed by library metadata, mirroring the precondition of
+    ///     <see cref="TryRemoveChapterPath" /> and <see cref="TryMoveChapterPath" />). A usable
+    ///     snapshot may still legitimately have no entry for a queried chapter/path; an unusable
+    ///     one must be treated as unable to answer rather than as absent.
+    /// </summary>
+    internal bool IsChapterPathLookupUsable =>
+        GetMutationStaleReason() is null && _notRoot is not null && _titlesByMangaId is not null;
+
+    /// <summary>
+    ///     Returns true when this snapshot may answer a chapter entry mutation query (complete,
+    ///     not stale, and backed by library metadata, mirroring the precondition of
     ///     <see cref="TryRemoveChapterPath" /> and <see cref="TryMoveChapterPath" />) and
     ///     <paramref name="chapterId" /> has an entry matching <paramref name="path" /> by
     ///     normalized full path (falling back to an ordinal exact match). Inspects only the
@@ -1574,9 +1584,7 @@ public sealed class OriginalArchiveIndex
     internal bool HasChapterPath(int chapterId, string path)
     {
         if (
-            GetMutationStaleReason() is not null
-            || _notRoot is null
-            || _titlesByMangaId is null
+            !IsChapterPathLookupUsable
             || !_entriesByChapter.TryGetValue(chapterId, out EntryBucket chapterBucket)
             || chapterBucket.IsEmpty
         )

@@ -908,6 +908,576 @@ public class IngestMutationGateTests : IAsyncDisposable
         Assert.True(stored.IsUpscaled);
     }
 
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task NestedIngestRoot_NormalFolderConversionAndMetadata_AreGatedAndVersion()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        const string name = "nested-normal-folder";
+        string regularRoot = Path.Combine(_tempRoot, name, "regular");
+        string ingestRoot = Path.Combine(regularRoot, "ingest");
+        Directory.CreateDirectory(regularRoot);
+        Directory.CreateDirectory(ingestRoot);
+        var library = new Library
+        {
+            Name = name,
+            IngestPaths = [new LibraryIngestPath { Path = ingestRoot, SortOrder = 0 }],
+            NotUpscaledLibraryPath = regularRoot,
+            UpscaleOnIngest = false,
+            StripDetectionMode = StripDetectionMode.None,
+        };
+        var manga = new Manga { PrimaryTitle = "Series", Library = library };
+        _dbContext.Libraries.Add(library);
+        _dbContext.MangaSeries.Add(manga);
+        await _dbContext.SaveChangesAsync(ct);
+
+        string relativeFolder = Path.Combine("Series", "Chapter 1");
+        string folderPath = Path.Combine(ingestRoot, relativeFolder);
+        Directory.CreateDirectory(folderPath);
+        await File.WriteAllBytesAsync(
+            Path.Combine(folderPath, "001.jpg"),
+            CreateValidImageBytes(1),
+            ct
+        );
+        string convertedPath = folderPath + ".cbz";
+        string targetPath = Path.Combine(
+            regularRoot,
+            ChapterArchivePath.Relative("Series", "Chapter 1.cbz")
+        );
+        long versionBefore = MutationGateTestSupport.Version(regularRoot);
+        var writes = new List<(long Version, bool GateTracked)>();
+        var fileSystem = new HookedFileSystem();
+        fileSystem.BeforeMove = (_, destination, _) =>
+        {
+            if (!PathEquals(destination, convertedPath))
+            {
+                return;
+            }
+
+            lock (writes)
+            {
+                writes.Add(
+                    (
+                        MutationGateTestSupport.Version(regularRoot),
+                        LibraryArchiveMutationGate.IsTracked(regularRoot)
+                    )
+                );
+            }
+        };
+        FoundChapter folderChapter = new(
+            "Chapter 1.cbz",
+            relativeFolder,
+            ChapterStorageType.Folder,
+            new ExtractedMetadata("Series", "Chapter 1", "1")
+        );
+        IngestSetup setup = BuildIngestProcessor(
+            _dbContext,
+            library,
+            manga,
+            ingestRoot,
+            upscaledRoot: null,
+            isUpscaled: false,
+            fileSystem,
+            foundChapter: folderChapter,
+            cbzConverter: CreateRealCbzConverter(fileSystem)
+        );
+
+        await setup.Processor.ProcessAsync(library, ct).WaitAsync(TimeSpan.FromSeconds(30), ct);
+
+        // The conversion commit and the metadata rewrite both write the converted archive; the
+        // no-op extension fix runs under the gate but must not publish another version.
+        Assert.Equal(2, writes.Count);
+        Assert.All(writes, write => Assert.True(write.GateTracked));
+        Assert.Equal(versionBefore, writes[0].Version);
+        Assert.Equal(versionBefore + 1, writes[1].Version);
+        Assert.True(File.Exists(targetPath));
+        Assert.False(File.Exists(convertedPath));
+        Assert.Equal(versionBefore + 4, MutationGateTestSupport.Version(regularRoot));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(regularRoot));
+        Assert.Equal(1, await _dbContext.Chapters.CountAsync(c => c.MangaId == manga.Id, ct));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task NestedIngestRoot_NormalExtensionFix_IsGatedAndVersionsWhenItRewrites()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        const string name = "nested-normal-extfix";
+        string regularRoot = Path.Combine(_tempRoot, name, "regular");
+        string ingestRoot = Path.Combine(regularRoot, "ingest");
+        Directory.CreateDirectory(regularRoot);
+        Directory.CreateDirectory(ingestRoot);
+        var library = new Library
+        {
+            Name = name,
+            IngestPaths = [new LibraryIngestPath { Path = ingestRoot, SortOrder = 0 }],
+            NotUpscaledLibraryPath = regularRoot,
+            UpscaleOnIngest = false,
+            StripDetectionMode = StripDetectionMode.None,
+        };
+        var manga = new Manga { PrimaryTitle = "Series", Library = library };
+        _dbContext.Libraries.Add(library);
+        _dbContext.MangaSeries.Add(manga);
+        await _dbContext.SaveChangesAsync(ct);
+
+        string relative = Path.Combine("Series", "Chapter 1.cbz");
+        string sourcePath = Path.Combine(ingestRoot, relative);
+        string targetPath = Path.Combine(regularRoot, relative);
+        await CreateArchiveWithEntriesAsync(
+            sourcePath,
+            [("001.png", CreateValidImageBytes(1))],
+            ct
+        );
+        var metadata = new MetadataHandlingService(
+            NullLogger<MetadataHandlingService>.Instance,
+            new GenericFileSystem()
+        );
+        await metadata.WriteComicInfoAsync(
+            sourcePath,
+            new ExtractedMetadata("Series", "Chapter 1", "1")
+        );
+        long versionBefore = MutationGateTestSupport.Version(regularRoot);
+        var sourceWrites = new List<(long Version, bool GateTracked)>();
+        var placementWrites = new List<(long Version, bool GateTracked)>();
+        var fileSystem = new HookedFileSystem();
+        fileSystem.BeforeMove = (_, destination, _) =>
+        {
+            if (PathEquals(destination, sourcePath))
+            {
+                lock (sourceWrites)
+                {
+                    sourceWrites.Add(
+                        (
+                            MutationGateTestSupport.Version(regularRoot),
+                            LibraryArchiveMutationGate.IsTracked(regularRoot)
+                        )
+                    );
+                }
+            }
+            else if (PathEquals(destination, targetPath))
+            {
+                lock (placementWrites)
+                {
+                    placementWrites.Add(
+                        (
+                            MutationGateTestSupport.Version(regularRoot),
+                            LibraryArchiveMutationGate.IsTracked(regularRoot)
+                        )
+                    );
+                }
+            }
+        };
+        IngestSetup setup = BuildIngestProcessor(
+            _dbContext,
+            library,
+            manga,
+            ingestRoot,
+            upscaledRoot: null,
+            isUpscaled: false,
+            fileSystem,
+            cbzConverter: CreateRealCbzConverter(fileSystem)
+        );
+
+        await setup.Processor.ProcessAsync(library, ct).WaitAsync(TimeSpan.FromSeconds(30), ct);
+
+        (long Version, bool GateTracked) fixWrite = Assert.Single(sourceWrites);
+        Assert.True(fixWrite.GateTracked);
+        Assert.Equal(versionBefore, fixWrite.Version);
+        (long Version, bool GateTracked) placementWrite = Assert.Single(placementWrites);
+        Assert.True(placementWrite.GateTracked);
+        Assert.Equal(versionBefore + 1, placementWrite.Version);
+        Assert.True(MutationGateTestSupport.Version(regularRoot) > versionBefore + 1);
+        Assert.False(File.Exists(sourcePath));
+        Assert.True(File.Exists(targetPath));
+        Assert.Equal(["001.jpg", "ComicInfo.xml"], ReadArchiveEntryNames(targetPath));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(regularRoot));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task NestedIngestRoot_NormalMetadata_WhenProtectedOriginalRefused_PreservesArchiveAndDoesNotBump()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        const string name = "nested-normal-refusal";
+        string regularRoot = Path.Combine(_tempRoot, name, "regular");
+        string ingestRoot = Path.Combine(regularRoot, "ingest");
+        Directory.CreateDirectory(regularRoot);
+        Directory.CreateDirectory(ingestRoot);
+        var library = new Library
+        {
+            Name = name,
+            IngestPaths = [new LibraryIngestPath { Path = ingestRoot, SortOrder = 0 }],
+            NotUpscaledLibraryPath = regularRoot,
+            UpscaleOnIngest = false,
+            StripDetectionMode = StripDetectionMode.None,
+        };
+        var manga = new Manga { PrimaryTitle = "Series", Library = library };
+        var protectedChapter = new Chapter
+        {
+            FileName = "Chapter 1.cbz",
+            RelativePath = Path.Combine("ingest", "Series", "Chapter 1.cbz"),
+            Manga = manga,
+            IsUpscaled = false,
+        };
+        manga.Chapters.Add(protectedChapter);
+        _dbContext.Libraries.Add(library);
+        _dbContext.MangaSeries.Add(manga);
+        _dbContext.Chapters.Add(protectedChapter);
+        await _dbContext.SaveChangesAsync(ct);
+
+        string relative = Path.Combine("Series", "Chapter 1.cbz");
+        string sourcePath = Path.Combine(ingestRoot, relative);
+        string targetPath = Path.Combine(regularRoot, relative);
+        await CreateArchiveAsync(sourcePath, 1, ct);
+        long versionBefore = MutationGateTestSupport.Version(regularRoot);
+        IngestSetup setup = BuildIngestProcessor(
+            _dbContext,
+            library,
+            manga,
+            ingestRoot,
+            upscaledRoot: null,
+            isUpscaled: false,
+            new HookedFileSystem()
+        );
+
+        await setup.Processor.ProcessAsync(library, ct).WaitAsync(TimeSpan.FromSeconds(30), ct);
+
+        Assert.True(File.Exists(sourcePath));
+        Assert.False(File.Exists(targetPath));
+        Assert.Equal(["001.jpg"], ReadArchiveEntryNames(sourcePath));
+        Assert.Equal(versionBefore, MutationGateTestSupport.Version(regularRoot));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(regularRoot));
+        Assert.Contains(setup.Logger.Entries, entry =>
+            entry.Message.Contains("Refusing ingest source preparation", StringComparison.Ordinal)
+        );
+        Assert.Equal(1, await _dbContext.Chapters.CountAsync(c => c.MangaId == manga.Id, ct));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task UpscaledIngestSourcePrep_WhenNestedUnderLibraryRoot_IsGatedAndVersions()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        const string name = "nested-upscaled-prep";
+        string regularRoot = Path.Combine(_tempRoot, name, "regular");
+        string upscaledRoot = Path.Combine(_tempRoot, name, "upscaled");
+        string upscaledIngestRoot = Path.Combine(regularRoot, "upscaled-ingest");
+        Directory.CreateDirectory(regularRoot);
+        Directory.CreateDirectory(upscaledRoot);
+        Directory.CreateDirectory(upscaledIngestRoot);
+        var library = new Library
+        {
+            Name = name,
+            IngestPaths = [new LibraryIngestPath { Path = upscaledIngestRoot, SortOrder = 0 }],
+            NotUpscaledLibraryPath = regularRoot,
+            UpscaledLibraryPath = upscaledRoot,
+            UpscaleOnIngest = false,
+            StripDetectionMode = StripDetectionMode.None,
+        };
+        var manga = new Manga { PrimaryTitle = "Series", Library = library };
+        var chapter = new Chapter
+        {
+            FileName = "Chapter 1.cbz",
+            RelativePath = Path.Combine("Series", "Chapter 1.cbz"),
+            Manga = manga,
+            IsUpscaled = false,
+        };
+        manga.Chapters.Add(chapter);
+        _dbContext.Libraries.Add(library);
+        _dbContext.MangaSeries.Add(manga);
+        _dbContext.Chapters.Add(chapter);
+        await _dbContext.SaveChangesAsync(ct);
+
+        string relative = Path.Combine("Series", "Chapter 1.cbz");
+        string regularPath = Path.Combine(regularRoot, relative);
+        string sourcePath = Path.Combine(upscaledIngestRoot, relative);
+        string targetPath = Path.Combine(upscaledRoot, relative);
+        await CreateArchiveAsync(regularPath, 1, ct);
+        await CreateArchiveWithEntriesAsync(
+            sourcePath,
+            [("001.png", CreateValidImageBytes(2))],
+            ct
+        );
+        long regularBefore = MutationGateTestSupport.Version(regularRoot);
+        long upscaledBefore = MutationGateTestSupport.Version(upscaledRoot);
+        var sourceWrites = new List<(long RegularVersion, bool GateTracked)>();
+        var fileSystem = new HookedFileSystem();
+        fileSystem.BeforeMove = (_, destination, _) =>
+        {
+            if (!PathEquals(destination, sourcePath))
+            {
+                return;
+            }
+
+            lock (sourceWrites)
+            {
+                sourceWrites.Add(
+                    (
+                        MutationGateTestSupport.Version(regularRoot),
+                        LibraryArchiveMutationGate.IsTracked(regularRoot)
+                    )
+                );
+            }
+        };
+        FoundChapter foundChapter = new(
+            "Chapter 1.cbz",
+            relative,
+            ChapterStorageType.Cbz,
+            new ExtractedMetadata("WrongSeries", "Chapter 1", "1")
+        );
+        IngestSetup setup = BuildIngestProcessor(
+            _dbContext,
+            library,
+            manga,
+            ingestRoot: upscaledIngestRoot,
+            upscaledRoot: upscaledIngestRoot,
+            isUpscaled: true,
+            fileSystem,
+            foundChapter: foundChapter,
+            cbzConverter: CreateRealCbzConverter(fileSystem)
+        );
+
+        await setup.Processor.ProcessAsync(library, ct).WaitAsync(TimeSpan.FromSeconds(30), ct);
+
+        Assert.Equal(2, sourceWrites.Count);
+        Assert.All(sourceWrites, write => Assert.True(write.GateTracked));
+        Assert.Equal(regularBefore, sourceWrites[0].RegularVersion);
+        Assert.Equal(regularBefore + 1, sourceWrites[1].RegularVersion);
+        Assert.True(File.Exists(targetPath));
+        Assert.False(File.Exists(sourcePath));
+        Assert.Equal(["001.jpg", "ComicInfo.xml"], ReadArchiveEntryNames(targetPath));
+        Assert.True(MutationGateTestSupport.Version(regularRoot) > regularBefore + 1);
+        Assert.True(MutationGateTestSupport.Version(upscaledRoot) > upscaledBefore);
+        Assert.False(LibraryArchiveMutationGate.IsTracked(regularRoot));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(upscaledRoot));
+        Chapter stored = await _dbContext
+            .Chapters.AsNoTracking()
+            .SingleAsync(c => c.MangaId == manga.Id, ct);
+        Assert.True(stored.IsUpscaled);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task UpscaledIngestSourcePrep_WhenProtectedOriginalRefused_PreservesArchiveAndDoesNotBump()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        const string name = "nested-upscaled-refusal";
+        string regularRoot = Path.Combine(_tempRoot, name, "regular");
+        string upscaledRoot = Path.Combine(_tempRoot, name, "upscaled");
+        string upscaledIngestRoot = Path.Combine(regularRoot, "upscaled-ingest");
+        Directory.CreateDirectory(regularRoot);
+        Directory.CreateDirectory(upscaledRoot);
+        Directory.CreateDirectory(upscaledIngestRoot);
+        var library = new Library
+        {
+            Name = name,
+            IngestPaths = [new LibraryIngestPath { Path = upscaledIngestRoot, SortOrder = 0 }],
+            NotUpscaledLibraryPath = regularRoot,
+            UpscaledLibraryPath = upscaledRoot,
+            UpscaleOnIngest = false,
+            StripDetectionMode = StripDetectionMode.None,
+        };
+        var manga = new Manga { PrimaryTitle = "Series", Library = library };
+        var chapter = new Chapter
+        {
+            FileName = "Chapter 1.cbz",
+            RelativePath = Path.Combine("Series", "Chapter 1.cbz"),
+            Manga = manga,
+            IsUpscaled = false,
+        };
+        var protectedChapter = new Chapter
+        {
+            FileName = "Protected Source.cbz",
+            RelativePath = Path.Combine("upscaled-ingest", "Series", "Chapter 1.cbz"),
+            Manga = manga,
+            IsUpscaled = false,
+        };
+        manga.Chapters.Add(chapter);
+        manga.Chapters.Add(protectedChapter);
+        _dbContext.Libraries.Add(library);
+        _dbContext.MangaSeries.Add(manga);
+        _dbContext.Chapters.Add(chapter);
+        _dbContext.Chapters.Add(protectedChapter);
+        await _dbContext.SaveChangesAsync(ct);
+
+        string relative = Path.Combine("Series", "Chapter 1.cbz");
+        await CreateArchiveAsync(Path.Combine(regularRoot, relative), 1, ct);
+        string sourcePath = Path.Combine(upscaledIngestRoot, relative);
+        string targetPath = Path.Combine(upscaledRoot, relative);
+        await CreateArchiveWithEntriesAsync(
+            sourcePath,
+            [("001.png", CreateValidImageBytes(2))],
+            ct
+        );
+        long regularBefore = MutationGateTestSupport.Version(regularRoot);
+        long upscaledBefore = MutationGateTestSupport.Version(upscaledRoot);
+        FoundChapter foundChapter = new(
+            "Chapter 1.cbz",
+            relative,
+            ChapterStorageType.Cbz,
+            new ExtractedMetadata("WrongSeries", "Chapter 1", "1")
+        );
+        IngestSetup setup = BuildIngestProcessor(
+            _dbContext,
+            library,
+            manga,
+            ingestRoot: upscaledIngestRoot,
+            upscaledRoot: upscaledIngestRoot,
+            isUpscaled: true,
+            new HookedFileSystem(),
+            foundChapter: foundChapter,
+            cbzConverter: CreateRealCbzConverter(new GenericFileSystem())
+        );
+
+        await setup.Processor.ProcessAsync(library, ct).WaitAsync(TimeSpan.FromSeconds(30), ct);
+
+        Assert.True(File.Exists(sourcePath));
+        Assert.False(File.Exists(targetPath));
+        Assert.Equal(["001.png"], ReadArchiveEntryNames(sourcePath));
+        Assert.Equal(regularBefore, MutationGateTestSupport.Version(regularRoot));
+        Assert.Equal(upscaledBefore, MutationGateTestSupport.Version(upscaledRoot));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(regularRoot));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(upscaledRoot));
+        Assert.Contains(setup.Logger.Entries, entry =>
+            entry.Message.Contains("Refusing ingest source preparation", StringComparison.Ordinal)
+        );
+        Chapter stored = await _dbContext
+            .Chapters.AsNoTracking()
+            .SingleAsync(c => c.MangaId == manga.Id && c.FileName == "Chapter 1.cbz", ct);
+        Assert.False(stored.IsUpscaled);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task OutsideLibraryRoot_NormalSourcePrep_RemainsUngated()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (Library library, Manga manga, string ingestRoot, string regularRoot) =
+            await SeedSingleOriginalLibraryAsync("outside-normal-prep");
+        string relative = Path.Combine("Series", "Chapter 1.cbz");
+        string sourcePath = Path.Combine(ingestRoot, relative);
+        string targetPath = Path.Combine(regularRoot, relative);
+        await CreateArchiveWithEntriesAsync(
+            sourcePath,
+            [("001.png", CreateValidImageBytes(1))],
+            ct
+        );
+        var sourceWrites = new List<bool>();
+        var fileSystem = new HookedFileSystem();
+        fileSystem.BeforeMove = (_, destination, _) =>
+        {
+            if (!PathEquals(destination, sourcePath))
+            {
+                return;
+            }
+
+            lock (sourceWrites)
+            {
+                sourceWrites.Add(LibraryArchiveMutationGate.IsTracked(regularRoot));
+            }
+        };
+        IngestSetup setup = BuildIngestProcessor(
+            _dbContext,
+            library,
+            manga,
+            ingestRoot,
+            upscaledRoot: null,
+            isUpscaled: false,
+            fileSystem,
+            cbzConverter: CreateRealCbzConverter(fileSystem)
+        );
+
+        await setup.Processor.ProcessAsync(library, ct).WaitAsync(TimeSpan.FromSeconds(30), ct);
+
+        // Metadata creation and the extension fix rewrite the ingest-scratch archive outside every
+        // library root, so neither takes the library gate.
+        Assert.Equal(2, sourceWrites.Count);
+        Assert.All(sourceWrites, tracked => Assert.False(tracked));
+        Assert.False(File.Exists(sourcePath));
+        Assert.True(File.Exists(targetPath));
+        Assert.Equal(["001.jpg", "ComicInfo.xml"], ReadArchiveEntryNames(targetPath));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(regularRoot));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task OutsideLibraryRoot_UpscaledSourcePrep_RemainsUngated()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (
+            Library library,
+            Manga manga,
+            string regularRoot,
+            string upscaledIngestRoot,
+            string upscaledRoot,
+            string upscaledSourcePath,
+            string targetPath
+        ) = await SeedUpscaledOnlyLibraryAsync("outside-upscaled-prep");
+        File.Delete(upscaledSourcePath);
+        await CreateArchiveWithEntriesAsync(
+            upscaledSourcePath,
+            [("001.png", CreateValidImageBytes(2))],
+            ct
+        );
+        var sourceWrites = new List<(bool RegularGateTracked, bool UpscaledGateTracked)>();
+        var fileSystem = new HookedFileSystem();
+        fileSystem.BeforeMove = (_, destination, _) =>
+        {
+            if (!PathEquals(destination, upscaledSourcePath))
+            {
+                return;
+            }
+
+            lock (sourceWrites)
+            {
+                sourceWrites.Add(
+                    (
+                        LibraryArchiveMutationGate.IsTracked(regularRoot),
+                        LibraryArchiveMutationGate.IsTracked(upscaledRoot)
+                    )
+                );
+            }
+        };
+        FoundChapter foundChapter = new(
+            "Chapter 1.cbz",
+            Path.Combine("Series", "Chapter 1.cbz"),
+            ChapterStorageType.Cbz,
+            new ExtractedMetadata("WrongSeries", "Chapter 1", "1")
+        );
+        IngestSetup setup = BuildIngestProcessor(
+            _dbContext,
+            library,
+            manga,
+            ingestRoot: upscaledIngestRoot,
+            upscaledRoot: upscaledIngestRoot,
+            isUpscaled: true,
+            fileSystem,
+            foundChapter: foundChapter,
+            cbzConverter: CreateRealCbzConverter(fileSystem)
+        );
+
+        await setup.Processor.ProcessAsync(library, ct).WaitAsync(TimeSpan.FromSeconds(30), ct);
+
+        Assert.Equal(2, sourceWrites.Count);
+        Assert.All(sourceWrites, write =>
+        {
+            Assert.False(write.RegularGateTracked);
+            Assert.False(write.UpscaledGateTracked);
+        });
+        Assert.False(File.Exists(upscaledSourcePath));
+        Assert.True(File.Exists(targetPath));
+        Assert.Equal(["001.jpg", "ComicInfo.xml"], ReadArchiveEntryNames(targetPath));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(regularRoot));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(upscaledRoot));
+    }
+
+    private static CbzConverter CreateRealCbzConverter(IFileSystem fileSystem) =>
+        new(
+            Substitute.For<IStringLocalizer<CbzConverter>>(),
+            fileSystem,
+            NullLogger<CbzConverter>.Instance
+        );
+
     private async Task<(
         Library Library,
         Manga Manga,
@@ -1001,12 +1571,13 @@ public class IngestMutationGateTests : IAsyncDisposable
         IFileSystem fileSystem,
         IMetadataHandlingService? metadataHandling = null,
         FoundChapter? foundChapter = null,
-        IImageFilterService? imageFilterService = null
+        IImageFilterService? imageFilterService = null,
+        ICbzConverter? cbzConverter = null
     )
     {
         var chapterRecognition = Substitute.For<IChapterInIngestRecognitionService>();
         var renaming = Substitute.For<ILibraryRenamingService>();
-        var cbz = Substitute.For<ICbzConverter>();
+        ICbzConverter cbz = cbzConverter ?? Substitute.For<ICbzConverter>();
         var logger = new CapturingLogger<IngestProcessor>();
         var metadata = metadataHandling
             ?? new MetadataHandlingService(
@@ -1098,9 +1669,12 @@ public class IngestMutationGateTests : IAsyncDisposable
         renaming
             .ApplyRenameRules(Arg.Any<FoundChapter>(), library.RenameRules)
             .Returns(ci => (FoundChapter)ci[0]!);
-        cbz.ConvertToCbz(Arg.Any<FoundChapter>(), Arg.Any<string>())
-            .Returns(ci => (FoundChapter)ci[0]!);
-        cbz.FixImageExtensionsInCbz(Arg.Any<string>()).Returns(false);
+        if (cbzConverter is null)
+        {
+            cbz.ConvertToCbz(Arg.Any<FoundChapter>(), Arg.Any<string>())
+                .Returns(ci => (FoundChapter)ci[0]!);
+            cbz.FixImageExtensionsInCbz(Arg.Any<string>()).Returns(false);
+        }
         chapterProcessingService
             .DetectUpscaledFileAsync(
                 Arg.Any<string>(),

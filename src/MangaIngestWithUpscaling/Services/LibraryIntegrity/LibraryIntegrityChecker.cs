@@ -45,6 +45,13 @@ internal sealed class LibraryIntegrityCheckerTestHooks
     public Action? AfterMissingCommitFilenameMapValidation { get; set; }
 
     /// <summary>
+    /// Invoked per missing-chapter intent inside the commit loop after the pre-loop root policy
+    /// check and row load, immediately before the per-row root mutation policy recheck and row
+    /// removal. Receives the chapter id of the row about to be removed.
+    /// </summary>
+    public Action<int>? BeforeMissingChapterRowRemoval { get; set; }
+
+    /// <summary>
     /// Invoked after a same-root archive move has prepared its target directory and immediately
     /// before the mutation boundary validates the move, so tests can inject a deterministic
     /// boundary refusal/state change at that point.
@@ -5435,10 +5442,14 @@ public partial class LibraryIntegrityChecker(
                         return false;
                     }
 
-                    // HasChapterPath reports "not indexed" for a mutation-stale snapshot, so refuse
-                    // before the absence shortcut would otherwise treat a stale snapshot as a
-                    // successful no-op instead of failing closed like TryRemoveChapterPath.
-                    if (current.GetMutationStaleReason() is not null)
+                    // HasChapterPath reports "not indexed" for a mutation-stale or unbacked
+                    // snapshot (missing root/title metadata), so refuse both before the absence
+                    // shortcut would otherwise treat an unusable snapshot as a successful no-op
+                    // instead of failing closed like TryRemoveChapterPath.
+                    if (
+                        current.GetMutationStaleReason() is not null
+                        || !current.IsChapterPathLookupUsable
+                    )
                     {
                         PoisonLocked();
                         return false;
@@ -8204,7 +8215,7 @@ public partial class LibraryIntegrityChecker(
         MetadataFailed,
     }
 
-    private async Task EnsureChapterPathMatchesCanonicalAsync(
+    internal async Task EnsureChapterPathMatchesCanonicalAsync(
         ApplicationDbContext context,
         Library library,
         Chapter chapter,
@@ -10142,6 +10153,26 @@ public partial class LibraryIntegrityChecker(
                             chapter.Manga.PrimaryTitle
                         );
                     }
+                }
+
+                TestHooks?.BeforeMissingChapterRowRemoval?.Invoke(chapter.Id);
+                if (
+                    !await EnsureRootAllowsMutationAsync(
+                        library,
+                        "missing chapter removal",
+                        scanCache,
+                        ct
+                    )
+                )
+                {
+                    logger.LogWarning(
+                        "Refusing missing chapter removal for chapter {chapterFileName} ({chapterId}) of {seriesTitle} in library {LibraryName} because the library root mutation policy refused the removal at row-removal time. Preserving this and all remaining chapter rows and upscaled archives.",
+                        chapter.FileName,
+                        chapter.Id,
+                        chapter.Manga.PrimaryTitle,
+                        library.Name
+                    );
+                    break;
                 }
 
                 logger.LogWarning(

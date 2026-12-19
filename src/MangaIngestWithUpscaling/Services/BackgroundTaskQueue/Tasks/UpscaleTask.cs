@@ -3,6 +3,7 @@ using MangaIngestWithUpscaling.Data.Analysis;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.Integrations;
 using MangaIngestWithUpscaling.Services.LibraryIntegrity;
 using MangaIngestWithUpscaling.Services.MetadataHandling;
@@ -743,7 +744,14 @@ public class UpscaleTask : BaseTask, IChapterTask
             {
                 chapter.IsUpscaled = true;
                 chapter.UpscalerProfileId = upscalerProfile.Id;
-                await dbContext.SaveChangesAsync();
+                await LibraryGraphMutationVersioning.SaveGraphChangesAsync(
+                    dbContext,
+                    LibraryGraphMutationVersioning.ConfiguredRoots(
+                        chapter.Manga?.Library ?? publishLibrary
+                    ),
+                    token => dbContext.SaveChangesAsync(token),
+                    cancellationToken
+                );
                 return;
             }
 

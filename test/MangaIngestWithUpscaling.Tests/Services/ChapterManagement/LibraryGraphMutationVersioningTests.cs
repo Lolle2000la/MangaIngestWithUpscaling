@@ -94,6 +94,77 @@ public class LibraryGraphMutationVersioningTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
+    public async Task SaveGraphChanges_WithUpscaledFlagChange_BumpsVersionAndPersistsFlag()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        (Library library, Manga manga) = await SeedAsync(db, ct);
+        var chapter = new Chapter
+        {
+            FileName = "Chapter 1.cbz",
+            RelativePath = Path.Combine("Series", "Chapter 1.cbz"),
+            Manga = manga,
+            MangaId = manga.Id,
+            IsUpscaled = false,
+        };
+        manga.Chapters.Add(chapter);
+        await db.SaveChangesAsync(ct);
+        long versionBefore = MutationGateTestSupport.Version(_root);
+        int expectedIncrement = LibraryArchiveMutationGate
+            .GetGateKeysForRoots([library.NotUpscaledLibraryPath])
+            .Count;
+
+        chapter.IsUpscaled = true;
+        await LibraryGraphMutationVersioning.SaveGraphChangesAsync(
+            db,
+            LibraryGraphMutationVersioning.ConfiguredRoots(library),
+            token => db.SaveChangesAsync(token),
+            ct
+        );
+
+        Assert.Equal(versionBefore + expectedIncrement, MutationGateTestSupport.Version(_root));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(library.NotUpscaledLibraryPath));
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Chapter stored = await verify.Chapters.AsNoTracking().SingleAsync(ct);
+        Assert.True(stored.IsUpscaled);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task SaveGraphChanges_WithUpscaledFlagAlreadySet_DoesNotBumpVersion()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        (Library library, Manga manga) = await SeedAsync(db, ct);
+        var chapter = new Chapter
+        {
+            FileName = "Chapter 1.cbz",
+            RelativePath = Path.Combine("Series", "Chapter 1.cbz"),
+            Manga = manga,
+            MangaId = manga.Id,
+            IsUpscaled = true,
+        };
+        manga.Chapters.Add(chapter);
+        await db.SaveChangesAsync(ct);
+        long versionBefore = MutationGateTestSupport.Version(_root);
+
+        chapter.IsUpscaled = true;
+        await LibraryGraphMutationVersioning.SaveGraphChangesAsync(
+            db,
+            LibraryGraphMutationVersioning.ConfiguredRoots(library),
+            token => db.SaveChangesAsync(token),
+            ct
+        );
+
+        Assert.Equal(versionBefore, MutationGateTestSupport.Version(_root));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(library.NotUpscaledLibraryPath));
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Chapter stored = await verify.Chapters.AsNoTracking().SingleAsync(ct);
+        Assert.True(stored.IsUpscaled);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
     public async Task SaveGraphChanges_WhenSaveFails_DoesNotBumpVersionOrCommitRows()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;

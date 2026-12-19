@@ -1,3 +1,4 @@
+using System.IO.Compression;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using MangaIngestWithUpscaling.Data;
@@ -13,6 +14,7 @@ using MangaIngestWithUpscaling.Services.ChapterRecognition;
 using MangaIngestWithUpscaling.Services.ImageFiltering;
 using MangaIngestWithUpscaling.Services.Integrations;
 using MangaIngestWithUpscaling.Services.LibraryFiltering;
+using MangaIngestWithUpscaling.Shared.Constants;
 using MangaIngestWithUpscaling.Shared.Data.Analysis;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Helpers;
@@ -736,10 +738,49 @@ public partial class IngestProcessor(
                 var convertedChapterPath = string.Empty;
                 try
                 {
-                    convertedChapter = cbzConverter.ConvertToCbz(
-                        originalChapter,
-                        pci.IngestRootPath
-                    );
+                    if (originalChapter.StorageType == ChapterStorageType.Folder)
+                    {
+                        string folderConvertedPath = Path.Combine(
+                            pci.IngestRootPath,
+                            $"{originalChapter.RelativePath}.cbz"
+                        );
+                        FoundChapter? convertedFromFolder = null;
+                        IngestSourceMutationOutcome conversionOutcome =
+                            await MutateIngestSourceUnderLibraryGateAsync(
+                                library,
+                                folderConvertedPath,
+                                $"convert folder chapter '{renamedChapter.FileName}' to CBZ",
+                                ownerChapterId: 0,
+                                originalIsNewlyPlaced: true,
+                                markBeforeMutation: true,
+                                _ =>
+                                {
+                                    convertedFromFolder = cbzConverter.ConvertToCbz(
+                                        originalChapter,
+                                        pci.IngestRootPath
+                                    );
+                                    return Task.FromResult(true);
+                                },
+                                cancellationToken
+                            );
+                        if (conversionOutcome == IngestSourceMutationOutcome.Refused)
+                        {
+                            continue;
+                        }
+
+                        convertedChapter = convertedFromFolder
+                            ?? throw new InvalidOperationException(
+                                "The folder-to-CBZ conversion did not produce a chapter."
+                            );
+                    }
+                    else
+                    {
+                        convertedChapter = cbzConverter.ConvertToCbz(
+                            originalChapter,
+                            pci.IngestRootPath
+                        );
+                    }
+
                     convertedChapterPath = Path.Combine(
                         pci.IngestRootPath,
                         convertedChapter.RelativePath
@@ -772,16 +813,51 @@ public partial class IngestProcessor(
                             currentComicInfo.Metadata,
                             desiredMeta
                         );
-                        await metadataHandling.WriteComicInfoAsync(
-                            convertedChapterPath,
-                            desiredMeta
-                        );
+                        IngestSourceMutationOutcome metadataOutcome =
+                            await MutateIngestSourceUnderLibraryGateAsync(
+                                library,
+                                convertedChapterPath,
+                                $"write metadata for ingest chapter '{renamedChapter.FileName}'",
+                                ownerChapterId: 0,
+                                originalIsNewlyPlaced: true,
+                                markBeforeMutation: true,
+                                async _ =>
+                                {
+                                    await metadataHandling.WriteComicInfoAsync(
+                                        convertedChapterPath,
+                                        desiredMeta
+                                    );
+                                    return true;
+                                },
+                                cancellationToken
+                            );
+                        if (metadataOutcome == IngestSourceMutationOutcome.Refused)
+                        {
+                            continue;
+                        }
                     }
 
                     // Fix image extensions in CBZ files during ingest
                     try
                     {
-                        if (cbzConverter.FixImageExtensionsInCbz(convertedChapterPath))
+                        bool needsExtensionFix = ArchiveNeedsImageExtensionFix(
+                            convertedChapterPath
+                        );
+                        IngestSourceMutationOutcome extensionFixOutcome =
+                            await MutateIngestSourceUnderLibraryGateAsync(
+                                library,
+                                convertedChapterPath,
+                                $"fix image extensions for ingest chapter '{renamedChapter.FileName}'",
+                                ownerChapterId: 0,
+                                originalIsNewlyPlaced: true,
+                                markBeforeMutation: needsExtensionFix,
+                                _ =>
+                                    Task.FromResult(
+                                        cbzConverter.FixImageExtensionsInCbz(convertedChapterPath)
+                                    ),
+                                cancellationToken
+                            );
+                        if (extensionFixOutcome == IngestSourceMutationOutcome.Changed)
                         {
                             logger.LogInformation(
                                 "Fixed image extensions in CBZ file: {Path}",
@@ -1802,18 +1878,55 @@ public partial class IngestProcessor(
                     metadataInFile,
                     finalDesiredMetadata
                 );
-                await metadataHandling.WriteComicInfoAsync(cbzPath, finalDesiredMetadata);
+                IngestSourceMutationOutcome metadataOutcome =
+                    await MutateIngestSourceUnderLibraryGateAsync(
+                        library,
+                        cbzPath,
+                        $"write metadata for upscaled ingest chapter '{renamedUpscaled.FileName}'",
+                        ownerChapterId: nonUpscaledChapter.Id,
+                        originalIsNewlyPlaced: true,
+                        markBeforeMutation: true,
+                        async _ =>
+                        {
+                            await metadataHandling.WriteComicInfoAsync(
+                                cbzPath,
+                                finalDesiredMetadata
+                            );
+                            return true;
+                        },
+                        cancellationToken
+                    );
+                if (metadataOutcome == IngestSourceMutationOutcome.Refused)
+                {
+                    return null;
+                }
             }
 
             // Fix image extensions in upscaled CBZ files during ingest
             try
             {
-                if (cbzConverter.FixImageExtensionsInCbz(cbzPath))
+                bool needsExtensionFix = ArchiveNeedsImageExtensionFix(cbzPath);
+                IngestSourceMutationOutcome extensionFixOutcome =
+                    await MutateIngestSourceUnderLibraryGateAsync(
+                        library,
+                        cbzPath,
+                        $"fix image extensions for upscaled ingest chapter '{renamedUpscaled.FileName}'",
+                        ownerChapterId: nonUpscaledChapter.Id,
+                        originalIsNewlyPlaced: true,
+                        markBeforeMutation: needsExtensionFix,
+                        _ => Task.FromResult(cbzConverter.FixImageExtensionsInCbz(cbzPath)),
+                        cancellationToken
+                    );
+                if (extensionFixOutcome == IngestSourceMutationOutcome.Changed)
                 {
                     logger.LogInformation(
                         "Fixed image extensions in upscaled CBZ file: {Path}",
                         cbzPath
                     );
+                }
+                else if (extensionFixOutcome == IngestSourceMutationOutcome.Refused)
+                {
+                    return null;
                 }
             }
             catch (Exception ex)
@@ -2879,6 +2992,176 @@ public partial class IngestProcessor(
         }
     }
 
+    private enum IngestSourceMutationOutcome
+    {
+        Refused,
+        NoChange,
+        Changed,
+    }
+
+    /// <summary>
+    ///     Runs a source-preparation rewrite (folder conversion, metadata write or extension fix) on
+    ///     an ingest file. When the target lies strictly under a configured library root (an ingest
+    ///     root nested inside the library tree), the write runs under a library mutation session with
+    ///     a fresh validated versioned original archive index, holding the canonical
+    ///     library-session -> chapter-gate -> permit order and publishing the mutation version on
+    ///     session disposal. An ingest file outside every configured library root remains ungated.
+    /// </summary>
+    private async Task<IngestSourceMutationOutcome> MutateIngestSourceUnderLibraryGateAsync(
+        Library library,
+        string candidatePath,
+        string operation,
+        int ownerChapterId,
+        bool originalIsNewlyPlaced,
+        bool markBeforeMutation,
+        Func<CancellationToken, Task<bool>> mutation,
+        CancellationToken cancellationToken
+    )
+    {
+        string? owningRoot = LibraryMutationValidation
+            .ConfiguredRoots(library)
+            .FirstOrDefault(root =>
+                !string.IsNullOrWhiteSpace(root)
+                && ArchiveFileSafety.IsStrictlyUnderDirectory(candidatePath, root!)
+            );
+        if (owningRoot is null)
+        {
+            return await mutation(cancellationToken)
+                ? IngestSourceMutationOutcome.Changed
+                : IngestSourceMutationOutcome.NoChange;
+        }
+
+        LibraryMutationSession? session = await AcquireLibraryMutationSessionAsync(
+            library,
+            operation,
+            cancellationToken
+        );
+        if (session is null)
+        {
+            logger.LogError(
+                "Refusing ingest source preparation for {Operation} at {Path} inside library root '{Root}': a current complete versioned original archive index could not be loaded under the library mutation gate. The file was preserved unchanged.",
+                operation,
+                candidatePath,
+                owningRoot
+            );
+            return IngestSourceMutationOutcome.Refused;
+        }
+
+        await using (session)
+        {
+            using IDisposable chapterGate = await ChapterArchiveWriteGate.AcquireAsync(
+                [candidatePath],
+                cancellationToken
+            );
+            using IDisposable permit = ArchiveMutationPermit.CreateScope([candidatePath]);
+
+            ArchiveDecision decision = session.Index.Evaluate(
+                candidatePath,
+                ownerChapterId,
+                operationTargetsOwnOriginal: !originalIsNewlyPlaced,
+                logger
+            );
+            if (decision.Action != ArchiveMutationDecision.Proceed)
+            {
+                logger.LogError(
+                    "Refusing ingest source preparation for {Operation} at {Path}: {Reason}. The file was preserved unchanged.",
+                    operation,
+                    candidatePath,
+                    decision.Reason
+                );
+                return IngestSourceMutationOutcome.Refused;
+            }
+
+            bool marked = false;
+            if (markBeforeMutation)
+            {
+                session.MarkMutationStarting();
+                marked = true;
+            }
+
+            bool changed = await mutation(cancellationToken);
+            if (changed && !marked)
+            {
+                // A converter that reports a change without an ahead-of-time preflight still holds
+                // the session; marking here publishes its version while the gate is still held.
+                session.MarkMutationStarting();
+            }
+
+            return changed
+                ? IngestSourceMutationOutcome.Changed
+                : IngestSourceMutationOutcome.NoChange;
+        }
+    }
+
+    /// <summary>
+    ///     Read-only preflight matching <see cref="ICbzConverter.FixImageExtensionsInCbz" />: true when
+    ///     any supported image entry's actual format differs from its stored extension, so the fix is
+    ///     expected to rewrite the archive. Unreadable archives return true so the gated fixer runs and
+    ///     reports the failure through its existing error handling.
+    /// </summary>
+    private static bool ArchiveNeedsImageExtensionFix(string cbzPath)
+    {
+        try
+        {
+            if (!File.Exists(cbzPath))
+            {
+                return false;
+            }
+
+            using ZipArchive archive = ZipFile.OpenRead(cbzPath);
+            Span<byte> header = stackalloc byte[16];
+            foreach (ZipArchiveEntry entry in archive.Entries)
+            {
+                if (string.IsNullOrEmpty(entry.Name))
+                {
+                    continue;
+                }
+
+                string currentExtension = Path.GetExtension(entry.FullName);
+                if (!ImageConstants.IsSupportedImageExtension(currentExtension))
+                {
+                    continue;
+                }
+
+                using Stream stream = entry.Open();
+                int read = 0;
+                while (read < header.Length)
+                {
+                    int chunk = stream.Read(header[read..]);
+                    if (chunk == 0)
+                    {
+                        break;
+                    }
+
+                    read += chunk;
+                }
+
+                if (
+                    ImageConstants.DetectImageFormatFromHeader(header[..read])
+                    is ImageFormat detectedFormat
+                )
+                {
+                    string detectedExtension = ImageConstants.ToExtension(detectedFormat);
+                    if (
+                        !currentExtension.Equals(
+                            detectedExtension,
+                            StringComparison.OrdinalIgnoreCase
+                        )
+                    )
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
     /// <summary>
     ///     Acquires a library mutation session for every configured root of <paramref name="library" />
     ///     and loads/validates a fresh complete versioned original archive index under that held gate.
@@ -3118,6 +3401,11 @@ public partial class IngestProcessor(
             return;
         }
 
+        if (!HasEmptySubdirectory(ingestPath))
+        {
+            return;
+        }
+
         LibraryMutationSession? session = await AcquireLibraryMutationSessionAsync(
             library,
             $"clean empty ingest subfolders under '{ingestPath}'",
@@ -3142,6 +3430,44 @@ public partial class IngestProcessor(
             session.MarkMutationStarting();
             FileSystemHelpers.DeleteEmptySubfolders(ingestPath, logger);
         }
+    }
+
+    private static bool HasEmptySubdirectory(string directoryPath)
+    {
+        if (!Directory.Exists(directoryPath))
+        {
+            return false;
+        }
+
+        try
+        {
+            foreach (string subdirectory in Directory.GetDirectories(directoryPath))
+            {
+                try
+                {
+                    if (!Directory.EnumerateFileSystemEntries(subdirectory).Any())
+                    {
+                        return true;
+                    }
+                }
+                catch
+                {
+                    return true;
+                }
+
+                if (HasEmptySubdirectory(subdirectory))
+                {
+                    return true;
+                }
+            }
+        }
+        catch
+        {
+            // Let the gated cleanup report and handle an unreadable directory.
+            return true;
+        }
+
+        return false;
     }
 
     private record ProcessedChapterInfo(
