@@ -9495,7 +9495,9 @@ public partial class LibraryIntegrityChecker(
                     sourcePath,
                     library,
                     targetRelativePath,
-                    cancellationToken
+                    cancellationToken,
+                    epoch.Batch,
+                    currentIndex
                 );
                 MarkSafetyArtifactsDirty(library, scanCache);
                 scanCache?.ApplySuccessfulFileMove(sourcePath, targetPath);
