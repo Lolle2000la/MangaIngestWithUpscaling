@@ -318,8 +318,32 @@ public class UpscaleTask : BaseTask, IChapterTask
         );
 
         var upscaler = services.GetRequiredService<IUpscaler>();
+        string[] stagingLibraryRoots = BuildLibraryRoots(
+            originalLibrary.NotUpscaledLibraryPath,
+            originalLibrary.UpscaledLibraryPath
+        );
+        LibraryMutationBatch? stagingBatch = null;
+        bool createdStagingDirectory = false;
         try
         {
+            if (stagingLibraryRoots.Length > 0)
+            {
+                stagingBatch = await LibraryArchiveMutationGate.AcquireBatchAsync(
+                    stagingLibraryRoots,
+                    cancellationToken
+                );
+            }
+
+            if (!Directory.Exists(stagingDirectory))
+            {
+                stagingBatch?.MarkMutationStarting();
+                fileSystem.CreateDirectory(stagingDirectory);
+                createdStagingDirectory = true;
+            }
+
+            // The run-owned staging archive is written under the upscaled library root, so the
+            // library gate is held and the mutation marked before the upscaler writes it.
+            stagingBatch?.MarkMutationStarting();
             var reporter = new Progress<UpscaleProgress>(p =>
             {
                 if (p.Total.HasValue)
@@ -389,7 +413,19 @@ public class UpscaleTask : BaseTask, IChapterTask
             // did not exist before this run (another writer may have created it while the upscale
             // was in progress).
             CleanupRunStagingFile(runStagingPath, logger);
+            if (createdStagingDirectory)
+            {
+                FileSystemHelpers.DeleteIfEmpty(stagingDirectory, logger);
+            }
+
             throw;
+        }
+        finally
+        {
+            if (stagingBatch is not null)
+            {
+                await stagingBatch.DisposeAsync();
+            }
         }
 
         try
@@ -427,9 +463,35 @@ public class UpscaleTask : BaseTask, IChapterTask
             }
 
             string? publishDirectory = Path.GetDirectoryName(publishTarget);
+            bool createdPublishDirectory = false;
             if (!string.IsNullOrEmpty(publishDirectory) && !Directory.Exists(publishDirectory))
             {
-                fileSystem.CreateDirectory(publishDirectory);
+                string[] publishLibraryRoots = BuildLibraryRoots(
+                    publishLibrary.NotUpscaledLibraryPath,
+                    publishLibrary.UpscaledLibraryPath
+                );
+                LibraryMutationBatch? directoryBatch = null;
+                try
+                {
+                    if (publishLibraryRoots.Length > 0)
+                    {
+                        directoryBatch = await LibraryArchiveMutationGate.AcquireBatchAsync(
+                            publishLibraryRoots,
+                            cancellationToken
+                        );
+                    }
+
+                    directoryBatch?.MarkMutationStarting();
+                    fileSystem.CreateDirectory(publishDirectory);
+                    createdPublishDirectory = true;
+                }
+                finally
+                {
+                    if (directoryBatch is not null)
+                    {
+                        await directoryBatch.DisposeAsync();
+                    }
+                }
             }
 
             OriginalArchiveIndex publishOriginals = protectedOriginals;
@@ -456,6 +518,13 @@ public class UpscaleTask : BaseTask, IChapterTask
                         logger,
                         classifyToken
                     );
+                Library currentPublishLibrary = chapter.Manga?.Library ?? publishLibrary;
+                OriginalArchiveIndex freshOriginals =
+                    await OriginalArchiveIndex.LoadForLibraryAsync(
+                        dbContext,
+                        currentPublishLibrary,
+                        classifyToken
+                    );
                 (bool verified, string? failureReason) =
                     await UpscaledChapterFileHelper.TryVerifyAdoptableTargetAsync(
                         fileSystem,
@@ -467,7 +536,7 @@ public class UpscaleTask : BaseTask, IChapterTask
                         freshSeries,
                         freshOwnedTitles,
                         classifyToken,
-                        publishOriginals,
+                        freshOriginals,
                         currentStoragePath
                     );
                 if (!verified)
@@ -505,7 +574,13 @@ public class UpscaleTask : BaseTask, IChapterTask
                         publishLibrary.UpscaledLibraryPath!,
                         publishOriginals,
                         chapter.Id,
-                        ClassifyExistingTargetAsync
+                        ClassifyExistingTargetAsync,
+                        FreshOriginalsLoader: token =>
+                            OriginalArchiveIndex.LoadForLibraryAsync(
+                                dbContext,
+                                publishLibrary,
+                                token
+                            )
                     ),
                     fileSystem,
                     logger,
@@ -518,6 +593,11 @@ public class UpscaleTask : BaseTask, IChapterTask
             }
             catch (Exception ex)
             {
+                if (createdPublishDirectory && !string.IsNullOrEmpty(publishDirectory))
+                {
+                    FileSystemHelpers.DeleteIfEmpty(publishDirectory, logger);
+                }
+
                 logger.LogError(
                     ex,
                     "Publishing the upscaled output for chapter {ChapterId} failed unexpectedly; preserving all files and leaving the chapter without marking it upscaled for integrity recovery.",
@@ -529,6 +609,11 @@ public class UpscaleTask : BaseTask, IChapterTask
 
             if (!publishResult.IsSatisfied)
             {
+                if (createdPublishDirectory && !string.IsNullOrEmpty(publishDirectory))
+                {
+                    FileSystemHelpers.DeleteIfEmpty(publishDirectory, logger);
+                }
+
                 if (
                     publishResult.Status == UpscaledReconciliationStatus.Refused
                     && !string.IsNullOrWhiteSpace(publishResult.RecoveryPath)
@@ -661,6 +746,31 @@ public class UpscaleTask : BaseTask, IChapterTask
             // present; it never touches the destination or any durable recovery artifact.
             CleanupRunStagingFile(runStagingPath, logger);
         }
+    }
+
+    private static string[] BuildLibraryRoots(params string?[] roots)
+    {
+        var distinct = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string? root in roots)
+        {
+            if (string.IsNullOrWhiteSpace(root))
+            {
+                continue;
+            }
+
+            if (!PhysicalPathResolver.TryNormalizeFullPath(root, out string normalized))
+            {
+                continue;
+            }
+
+            if (seen.Add(normalized))
+            {
+                distinct.Add(root);
+            }
+        }
+
+        return distinct.ToArray();
     }
 
     private static bool IsDurableRecoveryArtifact(

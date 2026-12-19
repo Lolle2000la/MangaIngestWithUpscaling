@@ -72,6 +72,7 @@ public class MangaMetadataChanger(
         // its old library's upscaled path. Locate that configured library's root and protect both
         // libraries' originals; an incomplete combined index refuses without moving anything.
         string sourceLibraryRoot = currentUpscaledRoot;
+        UscaledSourceLibrary? resolvedSourceLibrary = null;
         if (!ArchiveFileSafety.IsStrictlyUnderDirectory(origChapterPath, currentUpscaledRoot))
         {
             UscaledSourceLibrary? sourceLibrary = await TryResolveUpscaledSourceLibraryAsync(
@@ -82,6 +83,7 @@ public class MangaMetadataChanger(
             );
             if (sourceLibrary is not null)
             {
+                resolvedSourceLibrary = sourceLibrary;
                 OriginalArchiveIndex sourceLibraryOriginals =
                     await OriginalArchiveIndex.LoadForLibraryAsync(
                         dbContext,
@@ -169,6 +171,27 @@ public class MangaMetadataChanger(
                 newTitle
             );
 
+        Library currentLibrary = chapter.Manga.Library;
+        FreshOriginalArchiveIndexLoader freshOriginalLoader = async token =>
+        {
+            OriginalArchiveIndex currentOriginals = await OriginalArchiveIndex.LoadForLibraryAsync(
+                dbContext,
+                currentLibrary,
+                token
+            );
+            if (resolvedSourceLibrary is null)
+            {
+                return currentOriginals;
+            }
+
+            OriginalArchiveIndex sourceOriginals = await OriginalArchiveIndex.LoadForLibraryAsync(
+                dbContext,
+                resolvedSourceLibrary.Library,
+                token
+            );
+            return OriginalArchiveIndex.Combine(currentOriginals, sourceOriginals);
+        };
+
         UpscaledFileReconciliationResult moveResult =
             await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
                 fileSystem,
@@ -181,7 +204,8 @@ public class MangaMetadataChanger(
                 CancellationToken.None,
                 ownedSeriesTitles,
                 protectedOriginals,
-                sourceLibraryRootOverride: sourceLibraryRoot
+                sourceLibraryRootOverride: sourceLibraryRoot,
+                freshOriginalsLoader: freshOriginalLoader
             );
         // Only a satisfied result whose final path is the verified expected target may move the row.
         // A refusal/recovery outcome preserves both files and leaves the row on its verified source.
@@ -667,6 +691,41 @@ public class MangaMetadataChanger(
             );
         }
 
+        string[] renameLibraryRoots = BuildLibraryRoots(manga.Library);
+        if (renameLibraryRoots.Length == 0)
+        {
+            logger.LogError(
+                "Refusing to rename manga {MangaId} ({PrimaryTitle}) because the library has no configured root to synchronise library mutations for. No database or file changes were made.",
+                manga.Id,
+                manga.PrimaryTitle
+            );
+            return RenameResult.Cancelled;
+        }
+
+        LibraryMutationSession? acquiredRenameSession =
+            await LibraryMutationSession.TryAcquireAsync(
+                renameLibraryRoots,
+                protectedOriginals,
+                token => OriginalArchiveIndex.LoadForLibraryAsync(dbContext, manga.Library, token),
+                logger,
+                cancellationToken
+            );
+        if (acquiredRenameSession is null)
+        {
+            logger.LogError(
+                "Refusing to rename manga {MangaId} ({PrimaryTitle}) because a fresh versioned original archive index could not be validated under the library mutation gate. No database or file changes were made.",
+                manga.Id,
+                manga.PrimaryTitle
+            );
+            return RenameResult.Cancelled;
+        }
+
+        await using LibraryMutationSession renameSession = acquiredRenameSession;
+        LibraryMutationBatch renameBatch = renameSession.Batch;
+        protectedOriginals = renameSession.Index;
+        protectedOriginalEntries = protectedOriginals.Entries.ToList();
+        protectedOriginalSnapshotDirty = false;
+
         // Step 2: Perform database operations in a transaction
         progress?.Report(
             new MangaRenameProgress(renameOperations.Count, 0, RenamePhase.Moving, null)
@@ -688,6 +747,10 @@ public class MangaMetadataChanger(
             // Save all database changes
             await dbContext.SaveChangesAsync(cancellationToken);
             await transaction.CommitAsync(cancellationToken);
+            // The committed title/relative-path rows are the first library graph mutation of this
+            // rename epoch; mark before any filesystem mutation so the version advances even on a
+            // partial outcome while the library gate is still held.
+            renameSession.MarkMutationStarting();
         }
         catch (Exception ex)
         {
@@ -755,7 +818,10 @@ public class MangaMetadataChanger(
                             cancellationToken,
                             protectedOriginals,
                             operation.Chapter.Id,
-                            operationTargetsOwnOriginal: false
+                            operationTargetsOwnOriginal: false,
+                            freshOriginalsLoader: null,
+                            libraryRoots: renameLibraryRoots,
+                            heldLibraryMutationBatch: renameBatch
                         );
                     if (!metadataResult.IsSatisfied)
                     {
@@ -836,7 +902,9 @@ public class MangaMetadataChanger(
                                 operationTargetsOwnOriginal: true,
                                 cancellationToken: cancellationToken,
                                 preservedTargetTargetsOwnOriginal: false,
-                                libraryRoot: manga.Library.NotUpscaledLibraryPath
+                                libraryRoot: manga.Library.NotUpscaledLibraryPath,
+                                freshOriginalsLoader: null,
+                                heldLibraryBatch: renameBatch
                             )
                         )
                         {
@@ -871,7 +939,10 @@ public class MangaMetadataChanger(
                                     cancellationToken,
                                     protectedOriginals,
                                     operation.Chapter.Id,
-                                    operationTargetsOwnOriginal: true
+                                    operationTargetsOwnOriginal: true,
+                                    freshOriginalsLoader: null,
+                                    libraryRoots: renameLibraryRoots,
+                                    heldLibraryMutationBatch: renameBatch
                                 );
                             if (!metadataResult.IsSatisfied)
                             {
@@ -896,13 +967,6 @@ public class MangaMetadataChanger(
                 }
                 else
                 {
-                    // Create target directory if it doesn't exist
-                    var targetDir = Path.GetDirectoryName(operation.NewPath);
-                    if (targetDir != null && !Directory.Exists(targetDir))
-                    {
-                        fileSystem.CreateDirectory(targetDir);
-                    }
-
                     // Update metadata in the source file before moving. This writes the chapter's own
                     // original, so the index must prove the path is that chapter's original and
                     // distinct from every other chapter's original; a failed update is never success.
@@ -915,7 +979,10 @@ public class MangaMetadataChanger(
                             cancellationToken,
                             protectedOriginals,
                             operation.Chapter.Id,
-                            operationTargetsOwnOriginal: true
+                            operationTargetsOwnOriginal: true,
+                            freshOriginalsLoader: null,
+                            libraryRoots: renameLibraryRoots,
+                            heldLibraryMutationBatch: renameBatch
                         );
                     if (!originalMetadataResult.IsSatisfied)
                     {
@@ -924,28 +991,47 @@ public class MangaMetadataChanger(
                         );
                     }
 
-                    // Move the main chapter file through the guarded boundary: re-validates the
-                    // source as this chapter's own original and the target as distinct from every
-                    // protected original inside the alias-aware gate, never overwrites, and
-                    // verifies the resulting state.
-                    ArchiveDecision moveDecision =
-                        await ArchiveMutationBoundary.MoveOwnedOriginalFileAsync(
-                            fileSystem,
-                            operation.CurrentPath,
-                            operation.NewPath,
-                            notUpscaledLibraryRoot,
-                            notUpscaledLibraryRoot,
-                            logger,
-                            protectedOriginals,
-                            protectedOriginals,
-                            operation.Chapter.Id,
-                            cancellationToken
-                        );
-                    if (moveDecision.Action != ArchiveMutationDecision.Proceed)
+                    var targetDir = Path.GetDirectoryName(operation.NewPath);
+                    bool createdTargetDirectory = false;
+                    if (targetDir != null && !Directory.Exists(targetDir))
                     {
-                        throw new InvalidOperationException(
-                            $"Failed to move original chapter file '{operation.CurrentPath}' to '{operation.NewPath}': {moveDecision.Reason}"
-                        );
+                        fileSystem.CreateDirectory(targetDir);
+                        createdTargetDirectory = true;
+                    }
+
+                    try
+                    {
+                        // Move the main chapter file through the held-library-gate boundary: it
+                        // re-validates the source as this chapter's own original and the target as
+                        // distinct from every other protected original inside the alias-aware
+                        // gate, never overwrites, and verifies the resulting state.
+                        ArchiveDecision moveDecision =
+                            await ArchiveMutationBoundary.MoveFileWithHeldLibraryGateAsync(
+                                renameBatch,
+                                fileSystem,
+                                operation.CurrentPath,
+                                operation.NewPath,
+                                notUpscaledLibraryRoot,
+                                logger,
+                                protectedOriginals,
+                                operation.Chapter.Id,
+                                operationTargetsOwnOriginal: false,
+                                cancellationToken,
+                                sourceProtection: ArchiveMutationProtectionMode.OwnOriginal,
+                                targetProtection: ArchiveMutationProtectionMode.OwnOriginalOrDistinct,
+                                invalidateProtectedOriginals: true
+                            );
+                        if (moveDecision.Action != ArchiveMutationDecision.Proceed)
+                        {
+                            throw new InvalidOperationException(
+                                $"Failed to move original chapter file '{operation.CurrentPath}' to '{operation.NewPath}': {moveDecision.Reason}"
+                            );
+                        }
+                    }
+                    catch
+                    {
+                        CleanupEmptyTargetDirectory(targetDir, createdTargetDirectory, logger);
+                        throw;
                     }
 
                     RecordProtectedOriginalEntry(operation.Chapter.Id, operation.NewPath);
@@ -1026,7 +1112,9 @@ public class MangaMetadataChanger(
                             newTitle,
                             cancellationToken,
                             ownedSeriesTitles,
-                            protectedOriginals
+                            protectedOriginals,
+                            heldLibraryBatch: renameBatch,
+                            freshOriginalsLoader: null
                         );
                     bool handled =
                         moveResult.IsSatisfied
@@ -1133,27 +1221,56 @@ public class MangaMetadataChanger(
 
         try
         {
-            OriginalArchiveIndex protectedOriginals =
-                await OriginalArchiveIndex.LoadForLibraryAsync(
-                    dbContext,
-                    library,
-                    CancellationToken.None
-                );
-            if (!protectedOriginals.IsComplete)
+            OriginalArchiveIndex loadedOriginals = await OriginalArchiveIndex.LoadForLibraryAsync(
+                dbContext,
+                library,
+                CancellationToken.None
+            );
+            if (!loadedOriginals.IsComplete)
             {
                 logger.LogWarning(
                     "Refusing to update chapter {ChapterId} metadata because the original archive index is incomplete: {Reason}. No metadata was changed.",
                     chapter.Id,
-                    protectedOriginals.FailureReason
+                    loadedOriginals.FailureReason
                 );
                 return;
             }
+
+            string[] libraryRoots = BuildLibraryRoots(library);
+            if (libraryRoots.Length == 0)
+            {
+                logger.LogWarning(
+                    "Refusing to update chapter {ChapterId} metadata because the library has no configured root to synchronise library mutations for.",
+                    chapter.Id
+                );
+                return;
+            }
+
+            LibraryMutationSession? acquiredSession = await LibraryMutationSession.TryAcquireAsync(
+                libraryRoots,
+                loadedOriginals,
+                token => OriginalArchiveIndex.LoadForLibraryAsync(dbContext, library, token),
+                logger,
+                CancellationToken.None
+            );
+            if (acquiredSession is null)
+            {
+                logger.LogWarning(
+                    "Refusing to update chapter {ChapterId} metadata because a fresh versioned original archive index could not be validated under the library mutation gate. No metadata was changed.",
+                    chapter.Id
+                );
+                return;
+            }
+
+            await using LibraryMutationSession mutationSession = acquiredSession;
+            OriginalArchiveIndex protectedOriginals = mutationSession.Index;
 
             // The original archive is this chapter's own original: the index must prove the path
             // matches that chapter's recorded original and is distinct from every other chapter's
             // originals before its metadata is rewritten.
             bool originalWritten = await TryWriteChapterTitleMetadataAsync(
-                protectedOriginals,
+                mutationSession,
+                libraryRoots,
                 chapter,
                 chapter.NotUpscaledFullPath,
                 newTitle,
@@ -1228,7 +1345,8 @@ public class MangaMetadataChanger(
                     // The upscaled file exists on disk even when the row is not marked upscaled;
                     // keep its ComicInfo.xml in sync with the chapter title too.
                     await TryWriteChapterTitleMetadataAsync(
-                        protectedOriginals,
+                        mutationSession,
+                        libraryRoots,
                         chapter,
                         upscaledPath,
                         newTitle,
@@ -1258,7 +1376,8 @@ public class MangaMetadataChanger(
     }
 
     private async Task<bool> TryWriteChapterTitleMetadataAsync(
-        OriginalArchiveIndex protectedOriginals,
+        LibraryMutationSession mutationSession,
+        IReadOnlyCollection<string> libraryRoots,
         Chapter chapter,
         string path,
         string newTitle,
@@ -1266,6 +1385,7 @@ public class MangaMetadataChanger(
         CancellationToken cancellationToken = default
     )
     {
+        OriginalArchiveIndex protectedOriginals = mutationSession.Index;
         ArchiveDecision preDecision = protectedOriginals.Evaluate(
             path,
             chapter.Id,
@@ -1288,6 +1408,28 @@ public class MangaMetadataChanger(
         try
         {
             permit = ArchiveMutationPermit.CreateScope([path]);
+            if (!mutationSession.Batch.CoversAll(libraryRoots))
+            {
+                logger.LogWarning(
+                    "Refusing to update chapter {ChapterId} metadata at {ChapterPath}: the held library mutation batch does not cover the library root(s). No metadata was changed.",
+                    chapter.Id,
+                    path
+                );
+                return false;
+            }
+
+            string? staleReason = protectedOriginals.GetMutationStaleReason();
+            if (staleReason is not null)
+            {
+                logger.LogWarning(
+                    "Refusing to update chapter {ChapterId} metadata at {ChapterPath} after acquiring its gate: {Reason}. No metadata was changed.",
+                    chapter.Id,
+                    path,
+                    staleReason
+                );
+                return false;
+            }
+
             ArchiveDecision lockedDecision = protectedOriginals.Evaluate(
                 path,
                 chapter.Id,
@@ -1311,6 +1453,7 @@ public class MangaMetadataChanger(
             {
                 ChapterTitle = newTitle,
             };
+            mutationSession.MarkMutationStarting();
             await metadataHandling.WriteComicInfoAsync(path, metadata);
             return true;
         }
@@ -1373,6 +1516,64 @@ public class MangaMetadataChanger(
         }
 
         return false;
+    }
+
+    private static string[] BuildLibraryRoots(Library library)
+    {
+        var roots = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (
+            string? root in new[] { library.NotUpscaledLibraryPath, library.UpscaledLibraryPath }
+        )
+        {
+            if (string.IsNullOrWhiteSpace(root))
+            {
+                continue;
+            }
+
+            if (!PhysicalPathResolver.TryNormalizeFullPath(root, out string normalized))
+            {
+                continue;
+            }
+
+            if (seen.Add(normalized))
+            {
+                roots.Add(root);
+            }
+        }
+
+        return roots.ToArray();
+    }
+
+    private static void CleanupEmptyTargetDirectory(
+        string? targetDirectory,
+        bool created,
+        ILogger logger
+    )
+    {
+        if (!created || string.IsNullOrEmpty(targetDirectory))
+        {
+            return;
+        }
+
+        try
+        {
+            if (
+                Directory.Exists(targetDirectory)
+                && !Directory.EnumerateFileSystemEntries(targetDirectory).Any()
+            )
+            {
+                Directory.Delete(targetDirectory);
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(
+                ex,
+                "Could not remove the target directory {Directory} created for a refused chapter move.",
+                targetDirectory
+            );
+        }
     }
 
     private async Task TryEnqueueIntegrityRecoveryAsync(Library library)

@@ -39,7 +39,10 @@ public static class UpscaledChapterFileHelper
         CancellationToken cancellationToken = default,
         OriginalArchiveIndex? protectedOriginals = null,
         int? ownerChapterId = null,
-        bool operationTargetsOwnOriginal = false
+        bool operationTargetsOwnOriginal = false,
+        IReadOnlyCollection<string>? libraryRoots = null,
+        LibraryMutationBatch? heldLibraryBatch = null,
+        FreshOriginalArchiveIndexLoader? freshOriginalsLoader = null
     ) =>
         ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
             metadataHandling,
@@ -49,7 +52,10 @@ public static class UpscaledChapterFileHelper
             cancellationToken,
             protectedOriginals,
             ownerChapterId,
-            operationTargetsOwnOriginal
+            operationTargetsOwnOriginal,
+            freshOriginalsLoader,
+            libraryRoots,
+            heldLibraryBatch
         );
 
     /// <summary>
@@ -70,7 +76,9 @@ public static class UpscaledChapterFileHelper
         CancellationToken cancellationToken = default,
         IReadOnlyCollection<string>? ownedSeriesTitles = null,
         OriginalArchiveIndex? protectedOriginals = null,
-        string? sourceLibraryRootOverride = null
+        string? sourceLibraryRootOverride = null,
+        LibraryMutationBatch? heldLibraryBatch = null,
+        FreshOriginalArchiveIndexLoader? freshOriginalsLoader = null
     )
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -85,32 +93,6 @@ public static class UpscaledChapterFileHelper
                 reason
             );
             return UpscaledFileReconciliationResult.Refused(reason);
-        }
-
-        OriginalArchiveIndex originals = protectedOriginals
-            ?? OriginalArchiveIndex.FromSingleChapter(chapter);
-        int ownerChapterId = chapter.Id;
-
-        ArchiveDecision sourcePre = originals.Evaluate(
-            sourcePath,
-            ownerChapterId,
-            operationTargetsOwnOriginal: false,
-            logger
-        );
-        if (sourcePre.Action != ArchiveMutationDecision.Proceed)
-        {
-            return UpscaledFileReconciliationResult.Refused(sourcePre.Reason);
-        }
-
-        ArchiveDecision targetPre = originals.Evaluate(
-            targetPath,
-            ownerChapterId,
-            operationTargetsOwnOriginal: false,
-            logger
-        );
-        if (targetPre.Action != ArchiveMutationDecision.Proceed)
-        {
-            return UpscaledFileReconciliationResult.Refused(targetPre.Reason);
         }
 
         string? upscaledRoot = chapter.Manga?.Library?.UpscaledLibraryPath;
@@ -137,52 +119,74 @@ public static class UpscaledChapterFileHelper
             }
         }
 
-        string? rootRefusal = sourceRootOverrideRefusal;
-        if (rootRefusal is null)
-        {
-            rootRefusal = ValidateUnderConfiguredRoot(
-                sourcePath,
-                sourceRoot,
-                "source",
-                chapter.Id,
-                logger
-            );
-        }
-
-        if (rootRefusal is null)
-        {
-            rootRefusal = ValidateUnderConfiguredRoot(
-                targetPath,
-                upscaledRoot,
-                "target",
-                chapter.Id,
-                logger
-            );
-        }
-
-        if (rootRefusal is not null)
-        {
-            return UpscaledFileReconciliationResult.Refused(rootRefusal);
-        }
-
-        IDisposable gate = await ChapterArchiveWriteGate.AcquireExclusiveAsync(
-            [sourcePath, targetPath],
-            cancellationToken
+        string[] libraryRoots = BuildLibraryRoots(
+            chapter.Manga?.Library?.NotUpscaledLibraryPath,
+            upscaledRoot,
+            sourceRoot
         );
-        IDisposable permit;
-        try
+        if (libraryRoots.Length == 0)
         {
-            permit = ArchiveMutationPermit.CreateScope([sourcePath, targetPath]);
-        }
-        catch
-        {
-            gate.Dispose();
-            throw;
+            string reason =
+                $"the chapter has no configured library root to synchronise a library mutation for";
+            logger.LogWarning(
+                "Refusing to reconcile upscaled chapter {ChapterId}: {Reason}.",
+                chapter.Id,
+                reason
+            );
+            return UpscaledFileReconciliationResult.Refused(reason);
         }
 
-        using ArchiveMutationLease lease = new(gate, permit);
+        int ownerChapterId = chapter.Id;
+        LibraryMutationSession? ownedSession = null;
+        ArchiveMutationLease? chapterLease = null;
+        OriginalArchiveIndex? previousOriginals = null;
+        OriginalArchiveIndex? originals = null;
+        LibraryMutationBatch effectiveBatch;
         try
         {
+            (MutationIndexResolution? resolution, string? resolutionRefusal) =
+                await ResolveMutationIndexAsync(
+                    libraryRoots,
+                    protectedOriginals,
+                    freshOriginalsLoader,
+                    heldLibraryBatch,
+                    logger,
+                    cancellationToken
+                );
+            if (resolution is null)
+            {
+                string reason = resolutionRefusal
+                    ?? "no trustworthy versioned original archive index is available under the library mutation gate";
+                logger.LogWarning(
+                    "Refusing to reconcile upscaled chapter {ChapterId}: {Reason}. No file was changed.",
+                    chapter.Id,
+                    reason
+                );
+                return UpscaledFileReconciliationResult.Refused(reason);
+            }
+
+            ownedSession = resolution.OwnedSession;
+            effectiveBatch = resolution.Batch;
+            originals = resolution.Index;
+            previousOriginals = resolution.PreviousIndex;
+
+            IDisposable gate = await ChapterArchiveWriteGate.AcquireExclusiveAsync(
+                [sourcePath, targetPath],
+                cancellationToken
+            );
+            IDisposable permit;
+            try
+            {
+                permit = ArchiveMutationPermit.CreateScope([sourcePath, targetPath]);
+            }
+            catch
+            {
+                gate.Dispose();
+                throw;
+            }
+
+            chapterLease = new ArchiveMutationLease(gate, permit);
+
             ArchiveDecision sourceLocked = originals.Evaluate(
                 sourcePath,
                 ownerChapterId,
@@ -205,6 +209,34 @@ public static class UpscaledChapterFileHelper
                 return UpscaledFileReconciliationResult.Refused(targetLocked.Reason);
             }
 
+            string? rootRefusal = sourceRootOverrideRefusal;
+            if (rootRefusal is null)
+            {
+                rootRefusal = ValidateUnderConfiguredRoot(
+                    sourcePath,
+                    sourceRoot,
+                    "source",
+                    chapter.Id,
+                    logger
+                );
+            }
+
+            if (rootRefusal is null)
+            {
+                rootRefusal = ValidateUnderConfiguredRoot(
+                    targetPath,
+                    upscaledRoot,
+                    "target",
+                    chapter.Id,
+                    logger
+                );
+            }
+
+            if (rootRefusal is not null)
+            {
+                return UpscaledFileReconciliationResult.Refused(rootRefusal);
+            }
+
             if (ArchiveFileSafety.PathsAreExactlyEqual(sourcePath, targetPath))
             {
                 MetadataEnsureResult metadata = await EnsureSeriesMetadataUnderLeaseAsync(
@@ -214,11 +246,13 @@ public static class UpscaledChapterFileHelper
                     expectedSeries,
                     originals,
                     ownerChapterId,
-                    cancellationToken
+                    cancellationToken,
+                    libraryRoots,
+                    effectiveBatch
                 );
                 if (metadata.Status == MetadataEnsureStatus.Failed)
                 {
-                    originals.Invalidate();
+                    InvalidateMutationIndexes(originals, previousOriginals);
                     return UpscaledFileReconciliationResult.NeedsRecovery(
                         $"metadata could not be ensured for '{targetPath}': {metadata.Reason}",
                         recoveryPath: targetPath
@@ -227,7 +261,7 @@ public static class UpscaledChapterFileHelper
 
                 if (metadata.Status == MetadataEnsureStatus.Updated)
                 {
-                    originals.Invalidate();
+                    InvalidateMutationIndexes(originals, previousOriginals);
                     return UpscaledFileReconciliationResult.Success(
                         targetPath,
                         $"metadata updated at '{targetPath}'"
@@ -306,11 +340,13 @@ public static class UpscaledChapterFileHelper
                     expectedSeries,
                     originals,
                     ownerChapterId,
-                    cancellationToken
+                    cancellationToken,
+                    libraryRoots,
+                    effectiveBatch
                 );
                 if (metadata.Status != MetadataEnsureStatus.AlreadyCorrect)
                 {
-                    originals.Invalidate();
+                    InvalidateMutationIndexes(originals, previousOriginals);
                 }
 
                 string aliasReason =
@@ -350,7 +386,8 @@ public static class UpscaledChapterFileHelper
                     targetPath,
                     expectedSeries,
                     ownedSeriesTitles,
-                    cancellationToken
+                    cancellationToken,
+                    protectedOriginals: originals
                 );
                 if (!verified)
                 {
@@ -367,11 +404,13 @@ public static class UpscaledChapterFileHelper
                     expectedSeries,
                     originals,
                     ownerChapterId,
-                    cancellationToken
+                    cancellationToken,
+                    libraryRoots,
+                    effectiveBatch
                 );
                 if (metadata.Status == MetadataEnsureStatus.Failed)
                 {
-                    originals.Invalidate();
+                    InvalidateMutationIndexes(originals, previousOriginals);
                     return UpscaledFileReconciliationResult.NeedsRecovery(
                         $"metadata could not be ensured for adopted target '{targetPath}': {metadata.Reason}",
                         recoveryPath: targetPath
@@ -380,7 +419,7 @@ public static class UpscaledChapterFileHelper
 
                 if (metadata.Status == MetadataEnsureStatus.Updated)
                 {
-                    originals.Invalidate();
+                    InvalidateMutationIndexes(originals, previousOriginals);
                     return UpscaledFileReconciliationResult.Success(
                         targetPath,
                         $"adopted verified target '{targetPath}' and updated metadata"
@@ -405,12 +444,128 @@ public static class UpscaledChapterFileHelper
                     expectedSeries,
                     originals,
                     ownerChapterId,
-                    cancellationToken
+                    cancellationToken,
+                    libraryRoots,
+                    effectiveBatch
                 );
 
-                EnsureTargetDirectory(fileSystem, targetPath);
-                fileSystem.Move(sourcePath, targetPath, overwrite: false);
-                originals.Invalidate();
+                string? targetDirectory = Path.GetDirectoryName(targetPath);
+                bool createdTargetDirectory = EnsureTargetDirectory(fileSystem, targetPath, logger);
+
+                string? moveLibraryRoot = null;
+                if (
+                    upscaledRoot is not null
+                    && ArchiveFileSafety.IsStrictlyUnderDirectory(sourcePath, upscaledRoot)
+                    && ArchiveFileSafety.IsStrictlyUnderDirectory(targetPath, upscaledRoot)
+                )
+                {
+                    moveLibraryRoot = upscaledRoot;
+                }
+                else if (
+                    sourceRoot is not null
+                    && ArchiveFileSafety.IsStrictlyUnderDirectory(sourcePath, sourceRoot)
+                    && ArchiveFileSafety.IsStrictlyUnderDirectory(targetPath, sourceRoot)
+                )
+                {
+                    moveLibraryRoot = sourceRoot;
+                }
+
+                if (moveLibraryRoot is not null)
+                {
+                    // The boundary-held move acquires the chapter path gate exclusively, so release
+                    // the helper's analysis lease first; the library mutation batch stays held and the
+                    // boundary re-evaluates both paths under its own chapter gate.
+                    chapterLease.Dispose();
+                    chapterLease = null;
+
+                    ArchiveDecision moveDecision =
+                        await ArchiveMutationBoundary.MoveFileWithHeldLibraryGateAsync(
+                            effectiveBatch,
+                            fileSystem,
+                            sourcePath,
+                            targetPath,
+                            moveLibraryRoot,
+                            logger,
+                            originals,
+                            ownerChapterId,
+                            operationTargetsOwnOriginal: false,
+                            cancellationToken,
+                            sourceProtection: ArchiveMutationProtectionMode.Distinct,
+                            targetProtection: ArchiveMutationProtectionMode.Distinct,
+                            invalidateProtectedOriginals: true
+                        );
+
+                    if (moveDecision.Action != ArchiveMutationDecision.Proceed)
+                    {
+                        InvalidateMutationIndexes(originals, previousOriginals);
+                        CleanupCreatedTargetDirectory(
+                            targetDirectory,
+                            createdTargetDirectory,
+                            logger
+                        );
+                        // Preserve the helper's existing recovery outcome for a failed move:
+                        // surface the boundary's refusal/preserve reason through the outer handler
+                        // so it is reported as NeedsRecovery with the move failure attached.
+                        throw new IOException(
+                            moveDecision.Reason ?? "the move could not be completed"
+                        );
+                    }
+
+                    InvalidateMutationIndexes(originals, previousOriginals);
+                }
+                else
+                {
+                    // Cross-library relocation: the single-root boundary cannot cover source and
+                    // target roots at once, so perform the verified exclusive move under the held
+                    // library session, chapter gate and permit.
+                    bool sourceAfterMove;
+                    bool targetAfterMove;
+                    try
+                    {
+                        effectiveBatch.MarkMutationStarting();
+                        fileSystem.Move(sourcePath, targetPath, overwrite: false);
+                        targetAfterMove = FileExists(fileSystem, targetPath);
+                        sourceAfterMove = FileExists(fileSystem, sourcePath);
+                    }
+                    catch (OperationCanceledException)
+                        when (cancellationToken.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        sourceAfterMove = FileExists(fileSystem, sourcePath);
+                        targetAfterMove = FileExists(fileSystem, targetPath);
+                        if (sourceAfterMove && !targetAfterMove)
+                        {
+                            CleanupCreatedTargetDirectory(
+                                targetDirectory,
+                                createdTargetDirectory,
+                                logger
+                            );
+                            return UpscaledFileReconciliationResult.Refused(
+                                $"could not move '{sourcePath}' to '{targetPath}': {ex.Message}"
+                            );
+                        }
+
+                        InvalidateMutationIndexes(originals, previousOriginals);
+                        return UpscaledFileReconciliationResult.NeedsRecovery(
+                            $"moving '{sourcePath}' to '{targetPath}' failed with ambiguous file state (source exists: {sourceAfterMove}, target exists: {targetAfterMove}): {ex.Message}",
+                            recoveryPath: targetAfterMove ? targetPath : sourcePath
+                        );
+                    }
+
+                    if (!targetAfterMove || sourceAfterMove)
+                    {
+                        InvalidateMutationIndexes(originals, previousOriginals);
+                        return UpscaledFileReconciliationResult.NeedsRecovery(
+                            $"moving '{sourcePath}' to '{targetPath}' could not be verified (source exists: {sourceAfterMove}, target exists: {targetAfterMove})",
+                            recoveryPath: targetAfterMove ? targetPath : sourcePath
+                        );
+                    }
+
+                    InvalidateMutationIndexes(originals, previousOriginals);
+                }
 
                 bool targetAfter = FileExists(fileSystem, targetPath);
                 bool sourceAfter = FileExists(fileSystem, sourcePath);
@@ -454,17 +609,40 @@ public static class UpscaledChapterFileHelper
                 );
             }
 
-            if (!ArchiveFileSafety.TryDeleteDuplicateFile(sourcePath, targetPath, logger))
+            string duplicateRoot = upscaledRoot ?? sourceRoot ?? libraryRoots[0];
+            if (
+                !ArchiveMutationBoundary.TryDeleteDuplicateFile(
+                    sourcePath,
+                    targetPath,
+                    logger,
+                    protectedOriginals: originals,
+                    ownerChapterId: ownerChapterId,
+                    operationTargetsOwnOriginal: false,
+                    cancellationToken: cancellationToken,
+                    preservedTargetTargetsOwnOriginal: false,
+                    fileSystem: fileSystem,
+                    libraryRoot: duplicateRoot,
+                    freshOriginalsLoader: null,
+                    heldLibraryBatch: effectiveBatch
+                )
+            )
             {
                 // Same physical file through an alias, or the duplicate could not be removed:
                 // preserve both and let callers schedule recovery instead of claiming a move.
                 // Metadata on the target is not touched until the duplicate is gone.
-                originals.Invalidate();
+                InvalidateMutationIndexes(originals, previousOriginals);
                 return UpscaledFileReconciliationResult.NeedsRecovery(
                     $"source '{sourcePath}' is a byte-identical duplicate of target '{targetPath}' but could not be deleted; preserving both",
                     recoveryPath: targetPath
                 );
             }
+
+            // The verified duplicate deletion only removed a protected-distinct upscaled path; the
+            // library's original archive entries are unchanged, so refresh the snapshot from the
+            // verified entries at the same version baseline under the still-held mutation batch.
+            InvalidateMutationIndexes(originals, previousOriginals);
+            originals = originals.WithEntries(originals.Entries);
+            previousOriginals = null;
 
             CleanupEmptySourceDirectory(chapter, sourcePath, logger);
             MetadataEnsureResult targetMetadata = await EnsureSeriesMetadataUnderLeaseAsync(
@@ -474,9 +652,11 @@ public static class UpscaledChapterFileHelper
                 expectedSeries,
                 originals,
                 ownerChapterId,
-                cancellationToken
+                cancellationToken,
+                libraryRoots,
+                effectiveBatch
             );
-            originals.Invalidate();
+            InvalidateMutationIndexes(originals, previousOriginals);
             if (targetMetadata.Status == MetadataEnsureStatus.Failed)
             {
                 return UpscaledFileReconciliationResult.NeedsRecovery(
@@ -496,7 +676,7 @@ public static class UpscaledChapterFileHelper
         }
         catch (Exception ex)
         {
-            originals.Invalidate();
+            InvalidateMutationIndexes(originals, previousOriginals);
             string reason =
                 $"Moving upscaled chapter file '{sourcePath}' to '{targetPath}' failed unexpectedly: {ex.Message}";
             logger.LogWarning(
@@ -510,6 +690,14 @@ public static class UpscaledChapterFileHelper
                 reason,
                 recoveryPath: FileExists(fileSystem, targetPath) ? targetPath : sourcePath
             );
+        }
+        finally
+        {
+            chapterLease?.Dispose();
+            if (ownedSession is not null)
+            {
+                await ownedSession.DisposeAsync();
+            }
         }
     }
 
@@ -564,16 +752,52 @@ public static class UpscaledChapterFileHelper
                     );
                 }
 
-                if (
-                    reloadProtectedOriginalsAsync is not null
-                    && (protectedOriginals is null || protectedOriginals.IsStale)
-                )
+                string[] libraryRoots = BuildLibraryRoots(
+                    chapter.Manga?.Library?.NotUpscaledLibraryPath,
+                    chapter.Manga?.Library?.UpscaledLibraryPath,
+                    sourceLibraryRootOverride
+                );
+                if (libraryRoots.Length == 0)
                 {
-                    protectedOriginals = await reloadProtectedOriginalsAsync(cancellationToken);
+                    const string rootReason =
+                        "The chapter has no configured library root to synchronise a library mutation for.";
+                    logger.LogWarning(
+                        "Committed upscaled output for chapter {ChapterId} was not reconciled: {Reason}",
+                        chapter.Id,
+                        rootReason
+                    );
+                    return UpscaledFileReconciliationResult.Refused(
+                        $"{rootReason} (output: '{currentOutputPath}')"
+                    );
                 }
 
-                OriginalArchiveIndex originals = protectedOriginals
-                    ?? OriginalArchiveIndex.FromSingleChapter(chapter);
+                FreshOriginalArchiveIndexLoader? freshLoader = reloadProtectedOriginalsAsync is null
+                    ? null
+                    : token => reloadProtectedOriginalsAsync(token);
+                OriginalArchiveIndex? previousProtectedOriginals = protectedOriginals;
+                await using LibraryMutationSession? session =
+                    await LibraryMutationSession.TryAcquireAsync(
+                        libraryRoots,
+                        protectedOriginals,
+                        freshLoader,
+                        logger,
+                        cancellationToken
+                    );
+                if (session is null)
+                {
+                    string reason =
+                        $"the committed output at '{currentOutputPath}' cannot be reconciled without a current versioned original archive index loaded under the library mutation gate";
+                    logger.LogWarning(
+                        "Committed upscaled output for chapter {ChapterId} was not reconciled: {Reason} Leaving all files untouched for integrity recovery.",
+                        chapter.Id,
+                        reason
+                    );
+                    return UpscaledFileReconciliationResult.Refused(reason);
+                }
+
+                OriginalArchiveIndex originals = session.Index;
+                LibraryMutationBatch sessionBatch = session.Batch;
+
                 ArchiveDecision currentDecision = originals.Evaluate(
                     currentOutputPath,
                     chapter.Id,
@@ -624,8 +848,10 @@ public static class UpscaledChapterFileHelper
                             seriesTitle,
                             cancellationToken,
                             ownedSeriesTitles,
-                            protectedOriginals,
-                            sourceLibraryRootOverride
+                            originals,
+                            sourceLibraryRootOverride,
+                            heldLibraryBatch: sessionBatch,
+                            freshOriginalsLoader: null
                         );
 
                     if (!moveResult.IsSatisfied)
@@ -648,11 +874,19 @@ public static class UpscaledChapterFileHelper
                             );
                     }
 
-                    currentOutputPath = moveResult.FinalPath ?? canonicalPath;
                     if (moveResult.Status == UpscaledReconciliationStatus.Success)
                     {
                         anyMutation = true;
+                        InvalidateMutationIndexes(
+                            originals,
+                            previousProtectedOriginals is not null
+                            && !ReferenceEquals(previousProtectedOriginals, originals)
+                                ? previousProtectedOriginals
+                                : null
+                        );
                     }
+
+                    currentOutputPath = moveResult.FinalPath ?? canonicalPath;
 
                     // Re-read the row after moving/writing: a rename that committed while we worked
                     // makes the path/title we just used stale, so the loop has to converge on the
@@ -731,24 +965,27 @@ public static class UpscaledChapterFileHelper
                 // same exclusive gate + permit the move helper uses so metadata writes cannot race a
                 // rename or another writer, re-check original protection under the held gate, then
                 // ensure metadata on the canonical path.
-                IDisposable gate = await ChapterArchiveWriteGate.AcquireExclusiveAsync(
-                    [currentOutputPath, canonicalPath],
-                    cancellationToken
-                );
-                IDisposable permit;
-                try
-                {
-                    permit = ArchiveMutationPermit.CreateScope([currentOutputPath, canonicalPath]);
-                }
-                catch
-                {
-                    gate.Dispose();
-                    throw;
-                }
-
                 MetadataEnsureResult metadata;
-                using (ArchiveMutationLease lease = new(gate, permit))
                 {
+                    IDisposable gate = await ChapterArchiveWriteGate.AcquireExclusiveAsync(
+                        [currentOutputPath, canonicalPath],
+                        cancellationToken
+                    );
+                    IDisposable permit;
+                    try
+                    {
+                        permit = ArchiveMutationPermit.CreateScope([
+                            currentOutputPath,
+                            canonicalPath,
+                        ]);
+                    }
+                    catch
+                    {
+                        gate.Dispose();
+                        throw;
+                    }
+
+                    using ArchiveMutationLease lease = new(gate, permit);
                     ArchiveDecision currentLocked = originals.Evaluate(
                         currentOutputPath,
                         chapter.Id,
@@ -791,7 +1028,10 @@ public static class UpscaledChapterFileHelper
                         cancellationToken,
                         protectedOriginals: originals,
                         ownerChapterId: chapter.Id,
-                        operationTargetsOwnOriginal: false
+                        operationTargetsOwnOriginal: false,
+                        freshOriginalsLoader: null,
+                        libraryRoots: libraryRoots,
+                        heldLibraryMutationBatch: sessionBatch
                     );
                 }
 
@@ -813,7 +1053,13 @@ public static class UpscaledChapterFileHelper
                 if (metadata.Status == MetadataEnsureStatus.Updated)
                 {
                     anyMutation = true;
-                    originals.Invalidate();
+                    InvalidateMutationIndexes(
+                        originals,
+                        previousProtectedOriginals is not null
+                        && !ReferenceEquals(previousProtectedOriginals, originals)
+                            ? previousProtectedOriginals
+                            : null
+                    );
                 }
 
                 // Re-read the row after writing: a rename that committed while we worked makes the
@@ -1483,12 +1729,247 @@ public static class UpscaledChapterFileHelper
     private static bool FileExists(IFileSystem fileSystem, string path) =>
         fileSystem.FileExists(path) || File.Exists(path);
 
-    private static void EnsureTargetDirectory(IFileSystem fileSystem, string targetPath)
+    private static string[] BuildLibraryRoots(params string?[] roots)
+    {
+        var distinct = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string? root in roots)
+        {
+            if (string.IsNullOrWhiteSpace(root))
+            {
+                continue;
+            }
+
+            if (!PhysicalPathResolver.TryNormalizeFullPath(root, out string normalized))
+            {
+                continue;
+            }
+
+            if (seen.Add(normalized))
+            {
+                distinct.Add(root);
+            }
+        }
+
+        return distinct.ToArray();
+    }
+
+    private sealed record MutationIndexResolution(
+        LibraryMutationBatch Batch,
+        OriginalArchiveIndex Index,
+        OriginalArchiveIndex? PreviousIndex,
+        LibraryMutationSession? OwnedSession
+    );
+
+    private static async Task<(
+        MutationIndexResolution? Resolution,
+        string? Refusal
+    )> ResolveMutationIndexAsync(
+        IReadOnlyCollection<string> libraryRoots,
+        OriginalArchiveIndex? protectedOriginals,
+        FreshOriginalArchiveIndexLoader? freshOriginalsLoader,
+        LibraryMutationBatch? heldLibraryBatch,
+        ILogger logger,
+        CancellationToken cancellationToken
+    )
+    {
+        if (heldLibraryBatch is not null)
+        {
+            if (!heldLibraryBatch.CoversAll(libraryRoots))
+            {
+                return (
+                    null,
+                    "the held library mutation batch does not cover the chapter's library root(s)"
+                );
+            }
+
+            OriginalArchiveIndex? index = protectedOriginals;
+            if (freshOriginalsLoader is not null)
+            {
+                Task<OriginalArchiveIndex>? loadTask;
+                try
+                {
+                    loadTask = freshOriginalsLoader(cancellationToken);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    return (null, $"the fresh original archive index loader failed: {ex.Message}");
+                }
+
+                if (loadTask is null)
+                {
+                    return (null, "the fresh original archive index loader returned no task");
+                }
+
+                try
+                {
+                    index = await loadTask.ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    return (null, $"the fresh original archive index loader failed: {ex.Message}");
+                }
+            }
+
+            if (!IsUsableVersionedIndex(index, libraryRoots, out string? heldFailure))
+            {
+                return (null, heldFailure);
+            }
+
+            return (
+                new MutationIndexResolution(
+                    heldLibraryBatch,
+                    index!,
+                    protectedOriginals is not null && !ReferenceEquals(protectedOriginals, index)
+                        ? protectedOriginals
+                        : null,
+                    OwnedSession: null
+                ),
+                null
+            );
+        }
+
+        if (protectedOriginals is null && freshOriginalsLoader is null)
+        {
+            return (
+                null,
+                "a fresh original archive index loader or a current versioned original archive index is required under the library mutation gate"
+            );
+        }
+
+        LibraryMutationSession? session = await LibraryMutationSession.TryAcquireAsync(
+            libraryRoots,
+            protectedOriginals,
+            freshOriginalsLoader,
+            logger,
+            cancellationToken
+        );
+        if (session is null)
+        {
+            return (
+                null,
+                "no current versioned original archive index covering the library root(s) could be validated under the library mutation gate"
+            );
+        }
+
+        return (
+            new MutationIndexResolution(
+                session.Batch,
+                session.Index,
+                protectedOriginals is not null
+                && !ReferenceEquals(protectedOriginals, session.Index)
+                    ? protectedOriginals
+                    : null,
+                session
+            ),
+            null
+        );
+    }
+
+    private static bool IsUsableVersionedIndex(
+        OriginalArchiveIndex? index,
+        IReadOnlyCollection<string> libraryRoots,
+        out string? reason
+    )
+    {
+        if (index is null)
+        {
+            reason = "a current versioned original archive index is required";
+            return false;
+        }
+
+        reason = index.GetMutationStaleReason();
+        if (reason is not null)
+        {
+            return false;
+        }
+
+        if (index.LibraryMutationVersions.Count == 0)
+        {
+            reason =
+                "the original archive index is not versioned for the current library mutation state; load it under the library mutation gate";
+            return false;
+        }
+
+        if (
+            !LibraryArchiveMutationGate.MutationVersionsCoverRoots(
+                index.LibraryMutationVersions,
+                libraryRoots
+            )
+        )
+        {
+            reason =
+                "the original archive index does not carry mutation versions for the required library root(s)";
+            return false;
+        }
+
+        return true;
+    }
+
+    private static void InvalidateMutationIndexes(
+        OriginalArchiveIndex? evaluationIndex,
+        OriginalArchiveIndex? previousIndex
+    )
+    {
+        evaluationIndex?.Invalidate();
+        if (previousIndex is not null && !ReferenceEquals(previousIndex, evaluationIndex))
+        {
+            previousIndex.Invalidate();
+        }
+    }
+
+    private static bool EnsureTargetDirectory(
+        IFileSystem fileSystem,
+        string targetPath,
+        ILogger logger
+    )
     {
         string? targetDirectory = Path.GetDirectoryName(targetPath);
-        if (targetDirectory is not null && !Directory.Exists(targetDirectory))
+        if (targetDirectory is null || Directory.Exists(targetDirectory))
         {
-            fileSystem.CreateDirectory(targetDirectory);
+            return false;
+        }
+
+        fileSystem.CreateDirectory(targetDirectory);
+        return true;
+    }
+
+    private static void CleanupCreatedTargetDirectory(
+        string? targetDirectory,
+        bool created,
+        ILogger logger
+    )
+    {
+        if (!created || string.IsNullOrEmpty(targetDirectory))
+        {
+            return;
+        }
+
+        try
+        {
+            if (
+                Directory.Exists(targetDirectory)
+                && !Directory.EnumerateFileSystemEntries(targetDirectory).Any()
+            )
+            {
+                Directory.Delete(targetDirectory);
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(
+                ex,
+                "Could not remove the target directory {Directory} created for a refused upscaled chapter move.",
+                targetDirectory
+            );
         }
     }
 
@@ -1587,7 +2068,9 @@ public static class UpscaledChapterFileHelper
         string expectedSeries,
         OriginalArchiveIndex protectedOriginals,
         int ownerChapterId,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        IReadOnlyCollection<string> libraryRoots,
+        LibraryMutationBatch heldLibraryBatch
     ) =>
         ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
             metadataHandling,
@@ -1597,6 +2080,9 @@ public static class UpscaledChapterFileHelper
             cancellationToken,
             protectedOriginals,
             ownerChapterId,
-            operationTargetsOwnOriginal: false
+            operationTargetsOwnOriginal: false,
+            freshOriginalsLoader: null,
+            libraryRoots: libraryRoots,
+            heldLibraryMutationBatch: heldLibraryBatch
         );
 }
