@@ -39,6 +39,7 @@ public class ApplyImageFiltersTaskTests : IAsyncDisposable
                 Arg.Any<string>(),
                 Arg.Any<string?>(),
                 Arg.Any<IEnumerable<FilteredImage>>(),
+                Arg.Any<ImageFilterLibraryMutationScope>(),
                 Arg.Any<CancellationToken>()
             )
             .Returns(new ImageFilterResult { FilteredCount = 0 });
@@ -64,6 +65,7 @@ public class ApplyImageFiltersTaskTests : IAsyncDisposable
             await File.WriteAllTextAsync(fullPath, "dummy", ct);
 
             int libraryId;
+            int chapterId;
             await using (var setup = _provider.CreateAsyncScope())
             {
                 var db = setup.ServiceProvider.GetRequiredService<ApplicationDbContext>();
@@ -76,18 +78,18 @@ public class ApplyImageFiltersTaskTests : IAsyncDisposable
                     new FilteredImage { Library = library, OriginalFileName = "blocked.png" }
                 );
                 var manga = new Manga { PrimaryTitle = "Series", Library = library };
-                manga.Chapters.Add(
-                    new Chapter
-                    {
-                        Manga = manga,
-                        FileName = "Chapter 1.cbz",
-                        RelativePath = relativePath,
-                    }
-                );
+                var chapter = new Chapter
+                {
+                    Manga = manga,
+                    FileName = "Chapter 1.cbz",
+                    RelativePath = relativePath,
+                };
+                manga.Chapters.Add(chapter);
                 library.MangaSeries.Add(manga);
                 db.Libraries.Add(library);
                 await db.SaveChangesAsync(ct);
                 libraryId = library.Id;
+                chapterId = chapter.Id;
             }
 
             var task = new ApplyImageFiltersTask { LibraryId = libraryId, LibraryName = "Library" };
@@ -101,6 +103,11 @@ public class ApplyImageFiltersTaskTests : IAsyncDisposable
                     fullPath,
                     null,
                     Arg.Any<IEnumerable<FilteredImage>>(),
+                    Arg.Is<ImageFilterLibraryMutationScope>(scope =>
+                        scope.OwnerChapterId == chapterId
+                        && scope.LibraryRoots.Contains(libraryRoot)
+                        && scope.FreshOriginalsLoader != null
+                    ),
                     Arg.Any<CancellationToken>()
                 );
         }

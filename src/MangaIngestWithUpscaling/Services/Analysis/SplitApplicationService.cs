@@ -70,7 +70,8 @@ public class SplitApplicationService(
             return;
         }
 
-        var libraryPath = chapter.Manga.Library.NotUpscaledLibraryPath;
+        var library = chapter.Manga.Library;
+        var libraryPath = library.NotUpscaledLibraryPath;
         var originalCbzPath = Path.Combine(libraryPath, chapter.RelativePath);
 
         if (!File.Exists(originalCbzPath))
@@ -80,7 +81,16 @@ public class SplitApplicationService(
             );
         }
 
-        // Create temp directories
+        string?[] libraryRoots = new[]
+        {
+            library.NotUpscaledLibraryPath,
+            library.UpscaledLibraryPath,
+        }
+            .Where(root => !string.IsNullOrWhiteSpace(root))
+            .ToArray();
+
+        // Create temp directories under system temp later, only after validation/evaluation
+        // succeeds and the mutation is marked, so a refusal leaves no stray directory behind.
         var tempRoot = Path.Combine(
             Path.GetTempPath(),
             "mangaingest_split_apply",
@@ -89,23 +99,73 @@ public class SplitApplicationService(
         var originalExtractDir = Path.Combine(tempRoot, "original");
         var newOriginalDir = Path.Combine(tempRoot, "new_original");
 
-        // These directories hold the chapter's private page bytes; create them owner-only rather than
-        // letting Directory.CreateDirectory honour the process umask.
-        DirectoryPermissions.CreateDirectoryRestricted(originalExtractDir, logger);
-        DirectoryPermissions.CreateDirectoryRestricted(newOriginalDir, logger);
-
         // The replacement is built beside the file it replaces and moved onto it, so the swap is a
-        // rename. The chapter gate is held as long as the replacement is, because a copy-rename publish
-        // does not lock the chapter.
-        AtomicFileReplacement? originalReplacement = null;
+        // rename. Lock order is library roots (session) -> chapter path gate/permit; the library
+        // mutation session loads and validates a fresh complete versioned original archive index
+        // under the held library gate and publishes the mutation version while still holding it,
+        // including on partial failures after the mutation starts.
+        LibraryMutationSession? librarySession = null;
         IDisposable? originalGate = null;
+        IDisposable? originalPermit = null;
+        AtomicFileReplacement? originalReplacement = null;
 
         try
         {
-            originalGate = await ChapterArchiveWriteGate.AcquireAsync(
-                originalCbzPath,
+            librarySession = await LibraryMutationSession.TryAcquireAsync(
+                libraryRoots,
+                snapshot: null,
+                freshOriginalsLoader: ct =>
+                    OriginalArchiveIndex.LoadForLibraryAsync(dbContext, library, ct),
+                logger,
                 cancellationToken
             );
+            if (librarySession is null)
+            {
+                const string reason =
+                    "a current complete versioned original archive index could not be loaded under the library mutation gate";
+                logger.LogWarning(
+                    "Refusing to apply splits to chapter {ChapterId}: {Reason}. The original archive was preserved.",
+                    chapterId,
+                    reason
+                );
+                throw new InvalidOperationException(
+                    $"Refusing to apply splits to chapter {chapterId}: {reason}. The original archive was preserved."
+                );
+            }
+
+            ApproveOriginalArchivePath(
+                librarySession.Index,
+                chapter,
+                originalCbzPath,
+                "under the library mutation gate"
+            );
+
+            // The exclusive alias-aware chapter gate plus a permit for nested writes is held while
+            // the replacement is prepared and published, because a copy-rename publish does not
+            // lock the chapter.
+            originalGate = await ChapterArchiveWriteGate.AcquireExclusiveAsync(
+                [originalCbzPath],
+                cancellationToken
+            );
+            originalPermit = ArchiveMutationPermit.CreateScope([originalCbzPath]);
+
+            // Re-evaluate under the held library + chapter gates/permit immediately before the
+            // first filesystem write/temp cleanup; a race that changed the indexed original path
+            // must refuse without overwriting a protected archive.
+            ApproveOriginalArchivePath(
+                librarySession.Index,
+                chapter,
+                originalCbzPath,
+                "under the held library and chapter gates"
+            );
+
+            librarySession.MarkMutationStarting();
+            librarySession.Index.Invalidate();
+
+            // These directories hold the chapter's private page bytes; create them owner-only rather
+            // than letting Directory.CreateDirectory honour the process umask.
+            DirectoryPermissions.CreateDirectoryRestricted(originalExtractDir, logger);
+            DirectoryPermissions.CreateDirectoryRestricted(newOriginalDir, logger);
             originalReplacement = AtomicFileReplacement.Begin(originalCbzPath, "splits", logger);
 
             // 1. Process Original
@@ -204,13 +264,63 @@ public class SplitApplicationService(
         }
         finally
         {
+            // Release chapter path scope before the library mutation session; session disposal
+            // publishes the mutation version while the library gate is still held.
             originalReplacement?.Dispose();
+            originalPermit?.Dispose();
             originalGate?.Dispose();
+            librarySession?.Dispose();
 
+            TryDeleteTempRoot(tempRoot);
+        }
+    }
+
+    private void ApproveOriginalArchivePath(
+        OriginalArchiveIndex index,
+        Chapter chapter,
+        string originalCbzPath,
+        string stage
+    )
+    {
+        ArchiveDecision decision = index.Evaluate(
+            originalCbzPath,
+            chapter.Id,
+            operationTargetsOwnOriginal: true,
+            logger
+        );
+        if (decision.Action == ArchiveMutationDecision.Proceed)
+        {
+            return;
+        }
+
+        string refusal =
+            $"the original archive '{originalCbzPath}' was refused {stage}: {decision.Reason}";
+        logger.LogWarning(
+            "Refusing to apply splits to chapter {ChapterId}: {Reason}. The original archive was preserved.",
+            chapter.Id,
+            refusal
+        );
+        throw new InvalidOperationException(
+            $"Refusing to apply splits to chapter {chapter.Id}: {refusal}. The original archive was preserved."
+        );
+    }
+
+    private void TryDeleteTempRoot(string tempRoot)
+    {
+        try
+        {
             if (Directory.Exists(tempRoot))
             {
                 Directory.Delete(tempRoot, true);
             }
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(
+                ex,
+                "Failed to delete split apply temp directory {TempRoot}.",
+                tempRoot
+            );
         }
     }
 

@@ -213,6 +213,119 @@ public class CbzCleanupHelpersTests : IDisposable
         AssertNoTempSibling();
     }
 
+    [Fact]
+    public async Task TryRemoveImageByNameAsync_WithHeldLibraryBatch_MarksAndPublishesOnDispose()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        CreateChapter(("page001.jpg", FirstPageBytes), ("page002.jpg", SecondPageBytes));
+        string?[] roots = [_chapterDir];
+        long before = LibraryArchiveMutationGate.GetMutationVersion(roots);
+        LibraryMutationBatch batch = await LibraryArchiveMutationGate.AcquireBatchAsync(roots, ct);
+        try
+        {
+            bool removed = await CbzCleanupHelpers.TryRemoveImageByNameAsync(
+                _cbzPath,
+                "page001.jpg",
+                _fileSystem,
+                NullLogger.Instance,
+                batch
+            );
+
+            Assert.True(removed);
+            Assert.True(batch.MutationStarted);
+            Assert.False(batch.MutationVersionPublished);
+            // The batch publishes only while its gate is still held, on dispose.
+            Assert.Equal(before, LibraryArchiveMutationGate.GetMutationVersion(roots));
+            using var archive = ZipFile.OpenRead(_cbzPath);
+            Assert.Equal(["page002.jpg"], archive.Entries.Select(e => e.FullName).OrderBy(n => n));
+            AssertNoTempSibling();
+        }
+        finally
+        {
+            batch.Dispose();
+        }
+
+        Assert.True(batch.MutationVersionPublished);
+        Assert.Equal(before + 1, LibraryArchiveMutationGate.GetMutationVersion(roots));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(_chapterDir));
+    }
+
+    [Fact]
+    public async Task TryRemoveImageByNameAsync_WithHeldBatchAndMissingImage_DoesNotMarkOrBump()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        CreateChapter(("page001.jpg", FirstPageBytes), ("page002.jpg", SecondPageBytes));
+        byte[] beforeBytes = File.ReadAllBytes(_cbzPath);
+        string?[] roots = [_chapterDir];
+        long beforeVersion = LibraryArchiveMutationGate.GetMutationVersion(roots);
+        LibraryMutationBatch batch = await LibraryArchiveMutationGate.AcquireBatchAsync(roots, ct);
+        try
+        {
+            bool removed = await CbzCleanupHelpers.TryRemoveImageByNameAsync(
+                _cbzPath,
+                "page999.jpg",
+                _fileSystem,
+                NullLogger.Instance,
+                batch
+            );
+
+            // Scratch copy/mutation happened outside the library; no library mutation was marked.
+            Assert.False(removed);
+            Assert.False(batch.MutationStarted);
+            Assert.False(batch.MutationVersionPublished);
+            Assert.Equal(beforeVersion, LibraryArchiveMutationGate.GetMutationVersion(roots));
+            Assert.Equal(beforeBytes, File.ReadAllBytes(_cbzPath));
+            AssertNoTempSibling();
+        }
+        finally
+        {
+            batch.Dispose();
+        }
+
+        Assert.False(batch.MutationVersionPublished);
+        Assert.Equal(beforeVersion, LibraryArchiveMutationGate.GetMutationVersion(roots));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(_chapterDir));
+    }
+
+    [Fact]
+    public async Task TryRemoveImageByNameAsync_WithHeldBatchWhenPublishFails_StillMarksAndPublishesOnDispose()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        CreateChapter(("page001.jpg", FirstPageBytes), ("page002.jpg", SecondPageBytes));
+        byte[] beforeBytes = File.ReadAllBytes(_cbzPath);
+        _fileSystem.FailOnMove = true;
+        string?[] roots = [_chapterDir];
+        long beforeVersion = LibraryArchiveMutationGate.GetMutationVersion(roots);
+        LibraryMutationBatch batch = await LibraryArchiveMutationGate.AcquireBatchAsync(roots, ct);
+        try
+        {
+            bool removed = await CbzCleanupHelpers.TryRemoveImageByNameAsync(
+                _cbzPath,
+                "page001.jpg",
+                _fileSystem,
+                NullLogger.Instance,
+                batch
+            );
+
+            // The library temp was created and the publish failed: the partial failure stays marked
+            // so disposing the held batch advances the version and invalidates stale snapshots.
+            Assert.False(removed);
+            Assert.True(batch.MutationStarted);
+            Assert.False(batch.MutationVersionPublished);
+            Assert.Equal(beforeVersion, LibraryArchiveMutationGate.GetMutationVersion(roots));
+            Assert.Equal(beforeBytes, File.ReadAllBytes(_cbzPath));
+            AssertNoTempSibling();
+        }
+        finally
+        {
+            batch.Dispose();
+        }
+
+        Assert.True(batch.MutationVersionPublished);
+        Assert.Equal(beforeVersion + 1, LibraryArchiveMutationGate.GetMutationVersion(roots));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(_chapterDir));
+    }
+
     private void CreateChapter(params (string Name, byte[] Data)[] entries)
     {
         using var archive = ZipFile.Open(_cbzPath, ZipArchiveMode.Create);
