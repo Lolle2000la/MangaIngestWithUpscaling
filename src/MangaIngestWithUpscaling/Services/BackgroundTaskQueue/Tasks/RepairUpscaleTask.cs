@@ -1,6 +1,9 @@
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Helpers;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.Integrations;
+using MangaIngestWithUpscaling.Services.LibraryIntegrity;
 using MangaIngestWithUpscaling.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Services.RepairServices;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
@@ -102,6 +105,34 @@ public class RepairUpscaleTask : BaseTask, IChapterTask
         string upscaleTargetPath = chapter.UpscaledFullPath;
         string currentStoragePath = chapter.NotUpscaledFullPath;
 
+        ArchiveDecision rootDecision = await ArchiveFileSafety.EvaluateLibraryRootAliasesAsync(
+            chapter.Manga?.Library?.NotUpscaledLibraryPath,
+            chapter.Manga?.Library?.UpscaledLibraryPath,
+            logger,
+            cancellationToken
+        );
+        if (rootDecision.Action == ArchiveMutationDecision.Refuse)
+        {
+            string message =
+                $"Refusing to repair chapter \"{chapter.FileName}\" of {chapter.Manga!.PrimaryTitle}: {rootDecision.Reason}. No files were modified.";
+            logger.LogError(message);
+            throw new InvalidOperationException(message);
+        }
+
+        // A symlinked directory/file inside a distinct upscaled root can still make the target
+        // resolve to the original archive; refuse before analysis or repair can touch either path.
+        PathIdentity chapterIdentity = ArchiveFileSafety.ClassifyPathIdentity(
+            currentStoragePath,
+            upscaleTargetPath
+        );
+        if (chapterIdentity != PathIdentity.Different)
+        {
+            string message =
+                $"Refusing to repair chapter \"{chapter.FileName}\" of {chapter.Manga!.PrimaryTitle}: the upscaled path '{upscaleTargetPath}' is not verified as physically distinct from the original archive '{currentStoragePath}' ({chapterIdentity}). No files were modified.";
+            logger.LogError(message);
+            throw new InvalidOperationException(message);
+        }
+
         if (!File.Exists(currentStoragePath))
         {
             // A missing source cannot be repaired. AnalyzePageDifferencesAsync treats it as an empty
@@ -115,7 +146,7 @@ public class RepairUpscaleTask : BaseTask, IChapterTask
         logger.LogInformation(
             "Starting repair of chapter \"{chapterFileName}\" of {seriesTitle}",
             chapter.FileName,
-            chapter.Manga.PrimaryTitle
+            chapter.Manga!.PrimaryTitle
         );
 
         // Analyze what pages need repair
@@ -187,11 +218,44 @@ public class RepairUpscaleTask : BaseTask, IChapterTask
         await dbContext.Entry(chapter.Manga).ReloadAsync();
 
         // Apply any title changes
-        await metadataChanger.ApplyMangaTitleToUpscaledAsync(
-            chapter,
-            chapter.Manga.PrimaryTitle,
-            upscaleTargetPath
-        );
+        try
+        {
+            await metadataChanger.ApplyMangaTitleToUpscaledAsync(
+                chapter,
+                chapter.Manga.PrimaryTitle,
+                upscaleTargetPath
+            );
+        }
+        catch (Exception ex)
+        {
+            // The repair itself already committed the repaired archive; metadata application failing
+            // must not delete or roll back those files. Leave them for integrity recovery instead.
+            logger.LogError(
+                ex,
+                "Repair of chapter \"{chapterFileName}\" of {seriesTitle} succeeded but applying the upscaled title metadata failed; preserving the repaired archive for integrity recovery.",
+                chapter.FileName,
+                chapter.Manga.PrimaryTitle
+            );
+            try
+            {
+                ITaskQueue? taskQueue = services.GetService<ITaskQueue>();
+                await LibraryIntegrityRecoveryScheduler.TryEnqueueAsync(
+                    dbContext,
+                    taskQueue,
+                    chapter.Manga.Library,
+                    logger
+                );
+            }
+            catch (Exception recoveryEx)
+            {
+                logger.LogWarning(
+                    recoveryEx,
+                    "Could not schedule library integrity recovery for library {LibraryId} after metadata application failed for chapter {ChapterId}.",
+                    chapter.Manga.Library.Id,
+                    chapter.Id
+                );
+            }
+        }
     }
 
     private async Task PerformRepair(

@@ -919,6 +919,7 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
     [Trait("Category", "Integration")]
     [InlineData(null)]
     [InlineData("")]
+    [InlineData("   ")]
     public async Task ProcessAsync_WhenUpscaledLibraryPathIsNullOrEmpty_ThrowsBeforeUpscaling(
         string? upscaledLibraryPath
     )

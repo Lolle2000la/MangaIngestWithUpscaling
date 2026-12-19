@@ -2,6 +2,8 @@ using System.IO.Compression;
 using System.Text;
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Helpers;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.Integrations;
 using MangaIngestWithUpscaling.Services.MetadataHandling;
@@ -29,6 +31,8 @@ public class RepairUpscaleTaskTests : IAsyncDisposable
 {
     private readonly TestDatabase _database;
     private readonly ServiceProvider _provider;
+    private readonly IMangaMetadataChanger _metadataChanger;
+    private readonly ITaskQueue _taskQueue;
 
     public RepairUpscaleTaskTests()
     {
@@ -38,7 +42,10 @@ public class RepairUpscaleTaskTests : IAsyncDisposable
         var services = new ServiceCollection();
         services.AddLogging();
         services.AddDbContext<ApplicationDbContext>(options => _database.Configure(options));
-        services.AddSingleton(Substitute.For<IMangaMetadataChanger>());
+        _metadataChanger = Substitute.For<IMangaMetadataChanger>();
+        _taskQueue = Substitute.For<ITaskQueue>();
+        services.AddSingleton(_metadataChanger);
+        services.AddSingleton(_taskQueue);
         services.AddSingleton(Substitute.For<IChapterChangedNotifier>());
         services.AddSingleton(Substitute.For<IUpscaler>());
         // The real analysis and merge services: these tests are about what the task does to the
@@ -280,6 +287,312 @@ public class RepairUpscaleTaskTests : IAsyncDisposable
         }
         finally
         {
+            Directory.Delete(notUpscaledRoot, recursive: true);
+            Directory.Delete(upscaledRoot, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task ProcessAsync_WhenLibraryRootsAreEqual_RefusesWithoutMutatingFiles()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string sharedRoot = Directory.CreateTempSubdirectory("repair-equal-root-").FullName;
+        try
+        {
+            const string relativePath = "Series/Chapter 1.cbz";
+            string sourcePath = Path.Combine(sharedRoot, relativePath);
+            Directory.CreateDirectory(Path.GetDirectoryName(sourcePath)!);
+            CreateCbz(sourcePath, ("a.png", Encoding.UTF8.GetBytes("original a")));
+            byte[] originalBytes = await File.ReadAllBytesAsync(sourcePath, ct);
+
+            int chapterId;
+            int profileId;
+            await using (var setup = _provider.CreateAsyncScope())
+            {
+                var db = setup.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+                var profile = new UpscalerProfile
+                {
+                    Name = "Profile",
+                    ScalingFactor = ScaleFactor.TwoX,
+                    CompressionFormat = CompressionFormat.Png,
+                    Quality = 90,
+                };
+                var library = new Library
+                {
+                    Name = "Library",
+                    NotUpscaledLibraryPath = sharedRoot,
+                    UpscaledLibraryPath = sharedRoot,
+                };
+                var manga = new Manga
+                {
+                    PrimaryTitle = "Series",
+                    Library = library,
+                    UpscalerProfilePreference = profile,
+                };
+                var chapter = new Chapter
+                {
+                    Manga = manga,
+                    FileName = "Chapter 1.cbz",
+                    RelativePath = relativePath,
+                    UpscalerProfile = profile,
+                    IsUpscaled = true,
+                };
+                manga.Chapters.Add(chapter);
+                library.MangaSeries.Add(manga);
+                db.Libraries.Add(library);
+                db.UpscalerProfiles.Add(profile);
+                await db.SaveChangesAsync(ct);
+                chapterId = chapter.Id;
+                profileId = profile.Id;
+            }
+
+            var task = new RepairUpscaleTask
+            {
+                ChapterId = chapterId,
+                UpscalerProfileId = profileId,
+            };
+
+            InvalidOperationException exception =
+                await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                    task.ProcessAsync(_provider, ct)
+                );
+
+            Assert.Contains("same path or aliased", exception.Message);
+            Assert.Equal(originalBytes, await File.ReadAllBytesAsync(sourcePath, ct));
+            await _metadataChanger
+                .DidNotReceive()
+                .ApplyMangaTitleToUpscaledAsync(
+                    Arg.Any<Chapter>(),
+                    Arg.Any<string>(),
+                    Arg.Any<string>()
+                );
+            await _taskQueue.DidNotReceive().EnqueueAsync(Arg.Any<LibraryIntegrityCheckTask>());
+        }
+        finally
+        {
+            Directory.Delete(sharedRoot, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task ProcessAsync_WhenMetadataApplicationThrows_PreservesRepairedArchiveAndSchedulesRecovery()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string notUpscaledRoot = Directory.CreateTempSubdirectory("repair-meta-original-").FullName;
+        string upscaledRoot = Directory.CreateTempSubdirectory("repair-meta-upscaled-").FullName;
+        try
+        {
+            const string relativePath = "Series/Chapter 1.cbz";
+            string originalPath = Path.Combine(notUpscaledRoot, relativePath);
+            string upscaledPath = Path.Combine(upscaledRoot, relativePath);
+            Directory.CreateDirectory(Path.GetDirectoryName(originalPath)!);
+            Directory.CreateDirectory(Path.GetDirectoryName(upscaledPath)!);
+            CreateCbz(originalPath, ("a.png", Encoding.UTF8.GetBytes("original a")));
+            CreateCbz(
+                upscaledPath,
+                ("a.png", Encoding.UTF8.GetBytes("upscaled a")),
+                ("extra.png", Encoding.UTF8.GetBytes("extra page"))
+            );
+
+            int chapterId;
+            int profileId;
+            int libraryId;
+            await using (var setup = _provider.CreateAsyncScope())
+            {
+                var db = setup.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+                var profile = new UpscalerProfile
+                {
+                    Name = "Profile",
+                    ScalingFactor = ScaleFactor.TwoX,
+                    CompressionFormat = CompressionFormat.Png,
+                    Quality = 90,
+                };
+                var library = new Library
+                {
+                    Name = "Library",
+                    NotUpscaledLibraryPath = notUpscaledRoot,
+                    UpscaledLibraryPath = upscaledRoot,
+                };
+                var manga = new Manga
+                {
+                    PrimaryTitle = "Series",
+                    Library = library,
+                    UpscalerProfilePreference = profile,
+                };
+                var chapter = new Chapter
+                {
+                    Manga = manga,
+                    FileName = "Chapter 1.cbz",
+                    RelativePath = relativePath,
+                    UpscalerProfile = profile,
+                    IsUpscaled = true,
+                };
+                manga.Chapters.Add(chapter);
+                library.MangaSeries.Add(manga);
+                db.Libraries.Add(library);
+                db.UpscalerProfiles.Add(profile);
+                await db.SaveChangesAsync(ct);
+                chapterId = chapter.Id;
+                profileId = profile.Id;
+                libraryId = library.Id;
+            }
+
+            _metadataChanger
+                .ApplyMangaTitleToUpscaledAsync(
+                    Arg.Any<Chapter>(),
+                    Arg.Any<string>(),
+                    Arg.Any<string>()
+                )
+                .Returns(_ =>
+                    Task.FromException(new InvalidOperationException("metadata failure"))
+                );
+
+            var task = new RepairUpscaleTask
+            {
+                ChapterId = chapterId,
+                UpscalerProfileId = profileId,
+            };
+
+            await task.ProcessAsync(_provider, ct);
+
+            Assert.True(File.Exists(originalPath));
+            Assert.True(File.Exists(upscaledPath));
+            using (ZipArchive repaired = ZipFile.OpenRead(upscaledPath))
+            {
+                Assert.Equal(new[] { "a.png" }, repaired.Entries.Select(e => e.FullName).ToArray());
+            }
+
+            await _taskQueue
+                .Received(1)
+                .EnqueueAsync(Arg.Is<LibraryIntegrityCheckTask>(t => t.LibraryId == libraryId));
+        }
+        finally
+        {
+            Directory.Delete(notUpscaledRoot, recursive: true);
+            Directory.Delete(upscaledRoot, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task ProcessAsync_WhenUpscaledTargetSymlinkAliasesOriginal_RefusesWithoutAnalysisOrMutations()
+    {
+        Assert.SkipWhen(
+            OperatingSystem.IsWindows(),
+            "Symbolic links require elevated privileges on Windows."
+        );
+
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string notUpscaledRoot = Directory
+            .CreateTempSubdirectory("repair-alias-original-")
+            .FullName;
+        string upscaledRoot = Directory.CreateTempSubdirectory("repair-alias-upscaled-").FullName;
+        string? upscaledPath = null;
+        try
+        {
+            const string relativePath = "Series/Chapter 1.cbz";
+            string originalPath = Path.Combine(notUpscaledRoot, relativePath);
+            upscaledPath = Path.Combine(upscaledRoot, relativePath);
+            Directory.CreateDirectory(Path.GetDirectoryName(originalPath)!);
+            Directory.CreateDirectory(Path.GetDirectoryName(upscaledPath)!);
+            CreateCbz(originalPath, ("a.png", Encoding.UTF8.GetBytes("original a")));
+            byte[] originalBytes = await File.ReadAllBytesAsync(originalPath, ct);
+            bool linked = true;
+            try
+            {
+                File.CreateSymbolicLink(upscaledPath, originalPath);
+            }
+            catch (Exception ex)
+                when (ex
+                        is IOException
+                            or UnauthorizedAccessException
+                            or PlatformNotSupportedException
+                            or System.Security.SecurityException
+                )
+            {
+                linked = false;
+            }
+
+            Assert.SkipWhen(!linked, "Symbolic links are not supported in this environment.");
+            Assert.True(ArchiveFileSafety.AreSamePhysicalFile(originalPath, upscaledPath));
+
+            int chapterId;
+            int profileId;
+            await using (var setup = _provider.CreateAsyncScope())
+            {
+                var db = setup.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+                var profile = new UpscalerProfile
+                {
+                    Name = "Profile",
+                    ScalingFactor = ScaleFactor.TwoX,
+                    CompressionFormat = CompressionFormat.Png,
+                    Quality = 90,
+                };
+                var library = new Library
+                {
+                    Name = "Library",
+                    NotUpscaledLibraryPath = notUpscaledRoot,
+                    UpscaledLibraryPath = upscaledRoot,
+                };
+                var manga = new Manga
+                {
+                    PrimaryTitle = "Series",
+                    Library = library,
+                    UpscalerProfilePreference = profile,
+                };
+                var chapter = new Chapter
+                {
+                    Manga = manga,
+                    FileName = "Chapter 1.cbz",
+                    RelativePath = relativePath,
+                    UpscalerProfile = profile,
+                    IsUpscaled = true,
+                };
+                manga.Chapters.Add(chapter);
+                library.MangaSeries.Add(manga);
+                db.Libraries.Add(library);
+                db.UpscalerProfiles.Add(profile);
+                await db.SaveChangesAsync(ct);
+                chapterId = chapter.Id;
+                profileId = profile.Id;
+            }
+
+            var task = new RepairUpscaleTask
+            {
+                ChapterId = chapterId,
+                UpscalerProfileId = profileId,
+            };
+
+            InvalidOperationException exception =
+                await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                    task.ProcessAsync(_provider, ct)
+                );
+
+            Assert.Contains("not verified as physically distinct", exception.Message);
+            Assert.Contains(originalPath, exception.Message);
+            Assert.Contains(upscaledPath, exception.Message);
+            Assert.True(File.Exists(originalPath));
+            Assert.True(File.Exists(upscaledPath));
+            Assert.NotNull(new FileInfo(upscaledPath).LinkTarget);
+            Assert.Equal(originalBytes, await File.ReadAllBytesAsync(originalPath, ct));
+            await _metadataChanger
+                .DidNotReceive()
+                .ApplyMangaTitleToUpscaledAsync(
+                    Arg.Any<Chapter>(),
+                    Arg.Any<string>(),
+                    Arg.Any<string>()
+                );
+            await _taskQueue.DidNotReceive().EnqueueAsync(Arg.Any<LibraryIntegrityCheckTask>());
+        }
+        finally
+        {
+            if (upscaledPath is not null && File.Exists(upscaledPath))
+            {
+                File.Delete(upscaledPath);
+            }
+
             Directory.Delete(notUpscaledRoot, recursive: true);
             Directory.Delete(upscaledRoot, recursive: true);
         }

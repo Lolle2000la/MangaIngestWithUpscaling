@@ -16,6 +16,14 @@ public static class TempSiblingPath
     public static readonly TimeSpan DefaultRetention = TimeSpan.FromHours(24);
 
     /// <summary>
+    ///     Prefix of temporary/probe entries created by safety helpers (for example
+    ///     <c>.miwu-delete-*.tmp</c> duplicates and <c>.miwu-root-alias-probe-*.tmp</c> root probes).
+    ///     These are recovery or in-progress safety files, not interrupted replacements, so the stale
+    ///     sweep must never reclaim them.
+    /// </summary>
+    public const string SafetyTempPrefix = ".miwu-";
+
+    /// <summary>
     ///     A temp path next to <paramref name="destinationPath" />, for building a replacement that is
     ///     then moved onto the destination. On one filesystem that move is a rename, so a concurrent
     ///     reader sees either the old file or the new one. A temp under the system temp directory
@@ -83,8 +91,12 @@ public static class TempSiblingPath
 
     /// <summary>
     ///     True for the names <see cref="For" /> produces, so a sweep cannot touch unrelated files that
-    ///     happen to sit in a library directory.
+    ///     happen to sit in a library directory. Safety temp/probe files under
+    ///     <see cref="SafetyTempPrefix" /> are never treated as replacements so their recovery bytes
+    ///     survive the sweep.
     /// </summary>
     public static bool IsReplacementName(string name) =>
-        name.StartsWith('.') && name.EndsWith(".tmp", StringComparison.Ordinal);
+        name.StartsWith('.')
+        && name.EndsWith(".tmp", StringComparison.Ordinal)
+        && !name.StartsWith(SafetyTempPrefix, StringComparison.Ordinal);
 }

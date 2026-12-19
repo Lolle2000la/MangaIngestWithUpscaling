@@ -92,7 +92,7 @@ public class UpscaleTask : BaseTask, IChapterTask
             );
         }
 
-        if (string.IsNullOrEmpty(chapter.Manga?.Library?.UpscaledLibraryPath))
+        if (string.IsNullOrWhiteSpace(chapter.Manga?.Library?.UpscaledLibraryPath))
         {
             throw new InvalidOperationException(
                 localizer[
@@ -112,10 +112,27 @@ public class UpscaleTask : BaseTask, IChapterTask
             chapter.RelativePath
         );
 
-        if (ArchiveFileSafety.AreSamePhysicalFile(currentStoragePath, upscaleTargetPath))
+        ArchiveDecision rootDecision = await ArchiveFileSafety.EvaluateLibraryRootAliasesAsync(
+            chapter.Manga.Library.NotUpscaledLibraryPath,
+            chapter.Manga.Library.UpscaledLibraryPath,
+            logger,
+            cancellationToken
+        );
+        if (rootDecision.Action == ArchiveMutationDecision.Refuse)
         {
             string message =
-                $"Refusing to upscale chapter \"{chapter.FileName}\" of {chapter.Manga.PrimaryTitle}: source {currentStoragePath} and target {upscaleTargetPath} resolve to the same physical file (equal or symlinked library roots). The original archive must not be overwritten.";
+                $"Refusing to upscale chapter \"{chapter.FileName}\" of {chapter.Manga.PrimaryTitle}: {rootDecision.Reason}. The original archive must not be overwritten.";
+            logger.LogError(message);
+            throw new InvalidOperationException(message);
+        }
+
+        if (
+            ArchiveFileSafety.ClassifyPathIdentity(currentStoragePath, upscaleTargetPath)
+            != PathIdentity.Different
+        )
+        {
+            string message =
+                $"Refusing to upscale chapter \"{chapter.FileName}\" of {chapter.Manga.PrimaryTitle}: source {currentStoragePath} and target {upscaleTargetPath} resolve to the same physical file (equal, aliased or unverifiable paths). The original archive must not be overwritten.";
             logger.LogError(message);
             throw new InvalidOperationException(message);
         }
@@ -243,7 +260,8 @@ public class UpscaleTask : BaseTask, IChapterTask
         {
             if (
                 File.Exists(upscaleTargetPath)
-                && !ArchiveFileSafety.AreSamePhysicalFile(currentStoragePath, upscaleTargetPath)
+                && ArchiveFileSafety.ClassifyPathIdentity(currentStoragePath, upscaleTargetPath)
+                    == PathIdentity.Different
             )
             {
                 File.Delete(upscaleTargetPath);
@@ -255,18 +273,55 @@ public class UpscaleTask : BaseTask, IChapterTask
         // A rename may commit before/during/after the upscale. Reconcile the committed output
         // against the chapter's current row path and series, reloading to converge across a rename
         // that lands while reconciliation is running.
-        UpscaledChapterFileHelper.CommittedOutputReconciliationResult reconciliation =
-            await UpscaledChapterFileHelper.ReconcileCommittedUpscaledOutputAsync(
+        IReadOnlyCollection<string> ownedSeriesTitles = await LoadOwnedSeriesTitlesAsync(
+            dbContext,
+            chapter,
+            logger,
+            cancellationToken
+        );
+        UpscaledChapterFileHelper.CommittedOutputReconciliationResult? reconciliation;
+        try
+        {
+            reconciliation = await UpscaledChapterFileHelper.ReconcileCommittedUpscaledOutputAsync(
                 fileSystem,
                 metadataHandling,
                 logger,
                 chapter,
                 upscaleTargetPath,
                 token => ReloadChapterContextAsync(dbContext, chapter, token),
-                cancellationToken
+                cancellationToken,
+                ownedSeriesTitles
             );
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(
+                ex,
+                "Reconciling committed upscaled output for chapter {ChapterId} failed unexpectedly; preserving all files and leaving the chapter without marking it upscaled for integrity recovery.",
+                chapter.Id
+            );
+            try
+            {
+                await ReloadChapterContextAsync(dbContext, chapter, cancellationToken);
+            }
+            catch (Exception reloadEx)
+            {
+                logger.LogWarning(
+                    reloadEx,
+                    "Could not reload chapter {ChapterId} after reconciliation failure; scheduling integrity recovery with the current tracked library.",
+                    chapter.Id
+                );
+            }
 
-        if (reconciliation.Reconciled)
+            await TryEnqueueIntegrityRecoveryAsync(services, chapter, logger);
+            return;
+        }
+
+        if (reconciliation is { Reconciled: true })
         {
             chapter.IsUpscaled = true;
             chapter.UpscalerProfileId = upscalerProfile.Id;
@@ -281,9 +336,63 @@ public class UpscaleTask : BaseTask, IChapterTask
         logger.LogWarning(
             "Upscaled chapter {ChapterId} was not marked upscaled after reconciliation failed: {Reason} All files were preserved for integrity recovery.",
             chapter.Id,
-            reconciliation.FailureReason
+            reconciliation?.FailureReason ?? "the reconciliation helper returned no result"
         );
         await TryEnqueueIntegrityRecoveryAsync(services, chapter, logger);
+    }
+
+    private static async Task<IReadOnlyCollection<string>> LoadOwnedSeriesTitlesAsync(
+        ApplicationDbContext dbContext,
+        Chapter chapter,
+        ILogger logger,
+        CancellationToken cancellationToken
+    )
+    {
+        var titles = new HashSet<string>(StringComparer.Ordinal);
+        if (!string.IsNullOrWhiteSpace(chapter.Manga?.PrimaryTitle))
+        {
+            titles.Add(chapter.Manga.PrimaryTitle);
+        }
+
+        foreach (MangaAlternativeTitle alternative in chapter.Manga?.OtherTitles ?? [])
+        {
+            if (!string.IsNullOrWhiteSpace(alternative.Title))
+            {
+                titles.Add(alternative.Title);
+            }
+        }
+
+        if (chapter.MangaId != 0)
+        {
+            try
+            {
+                List<string> storedTitles = await dbContext
+                    .MangaAlternativeTitles.Where(t => t.MangaId == chapter.MangaId)
+                    .Select(t => t.Title)
+                    .ToListAsync(cancellationToken);
+                foreach (string title in storedTitles)
+                {
+                    if (!string.IsNullOrWhiteSpace(title))
+                    {
+                        titles.Add(title);
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(
+                    ex,
+                    "Could not load stored alternative titles for manga {MangaId} while reconciling upscaled output; using loaded titles.",
+                    chapter.MangaId
+                );
+            }
+        }
+
+        return titles;
     }
 
     private static async Task ReloadChapterContextAsync(

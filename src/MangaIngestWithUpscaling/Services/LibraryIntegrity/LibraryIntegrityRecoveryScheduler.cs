@@ -16,8 +16,18 @@ namespace MangaIngestWithUpscaling.Services.LibraryIntegrity;
 public static class LibraryIntegrityRecoveryScheduler
 {
     // Serializes the existing-task query and the enqueue for one library so concurrent callers
-    // cannot both observe "no pending/processing check" and enqueue duplicates.
+    // cannot both observe "no pending/processing check" and enqueue duplicates. The gates are
+    // process-local (single-instance serialization); multi-instance deployments still rely on the
+    // persisted task rows for deduplication. They are removed when a library is deleted so a
+    // long-running process does not retain one gate per removed library.
     private static readonly ConcurrentDictionary<int, SemaphoreSlim> LibraryGates = new();
+
+    /// <summary>
+    /// Drops the in-memory gate for a deleted library. The semaphore is not disposed because an
+    /// in-flight <see cref="TryEnqueueAsync" /> call may still hold or release it; once unreachable
+    /// it is reclaimed by the GC.
+    /// </summary>
+    public static bool ForgetLibrary(int libraryId) => LibraryGates.TryRemove(libraryId, out _);
 
     /// <summary>
     /// Enqueues a <see cref="LibraryIntegrityCheckTask"/> for <paramref name="library"/> unless one

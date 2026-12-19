@@ -110,6 +110,31 @@ public class TempSiblingPathTests : IDisposable
     }
 
     [Fact]
+    public void DeleteStaleSiblings_NeverReclaimsSafetyTempAndProbeFiles()
+    {
+        string directory = Path.Combine(_tempRoot, "library");
+        Directory.CreateDirectory(directory);
+        string deleteTemp = Path.Combine(directory, ".miwu-delete-0123456789abcdef.tmp");
+        string probeTemp = Path.Combine(directory, ".miwu-root-alias-probe-0123456789abcdef.tmp");
+        string replacement = Path.Combine(directory, ".chapter1.cbz.splits.abcd.tmp");
+        File.WriteAllText(deleteTemp, "duplicate bytes awaiting recovery");
+        File.WriteAllText(probeTemp, "root probe marker");
+        File.WriteAllText(replacement, "stale replacement");
+        DateTime old = DateTime.UtcNow - TimeSpan.FromDays(2);
+        File.SetLastWriteTimeUtc(deleteTemp, old);
+        File.SetLastWriteTimeUtc(probeTemp, old);
+        File.SetLastWriteTimeUtc(replacement, old);
+
+        TempSiblingPath.DeleteStaleSiblings(directory, _logger);
+
+        Assert.True(File.Exists(deleteTemp));
+        Assert.True(File.Exists(probeTemp));
+        Assert.False(File.Exists(replacement));
+        Assert.False(TempSiblingPath.IsReplacementName(Path.GetFileName(deleteTemp)));
+        Assert.False(TempSiblingPath.IsReplacementName(Path.GetFileName(probeTemp)));
+    }
+
+    [Fact]
     public void DeleteStaleSiblings_WithMissingDirectory_DoesNotThrow()
     {
         Exception? exception = Record.Exception(() =>

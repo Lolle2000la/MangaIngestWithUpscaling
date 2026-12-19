@@ -71,6 +71,32 @@ public class ChapterArchivePathTests
         );
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    [Trait("Category", "Unit")]
+    public void UpscaledFullPath_WhenUpscaledLibraryPathMissing_ReturnsNull(string? upscaledRoot)
+    {
+        var library = new Library
+        {
+            NotUpscaledLibraryPath = "/library",
+            UpscaledLibraryPath = upscaledRoot,
+        };
+        var chapter = new Chapter
+        {
+            FileName = "Chapter 1.cbz",
+            RelativePath = Path.Combine("Series", "Chapter 1.cbz"),
+            Manga = new Manga { PrimaryTitle = "Series", Library = library },
+        };
+
+        Assert.Null(chapter.UpscaledFullPath);
+        Assert.Equal(
+            Path.Combine("/library", "Series", "Chapter 1.cbz"),
+            chapter.NotUpscaledFullPath
+        );
+    }
+
     [Fact]
     [Trait("Category", "Unit")]
     public void In_WhenStoredPathDisagreesWithTitle_ResolvesTheStoredPath()

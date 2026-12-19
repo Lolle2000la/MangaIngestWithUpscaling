@@ -45,13 +45,26 @@ public class MangaMetadataChanger(
             throw new InvalidOperationException(loc["Error_UpscaledLibraryPathNotSet"]);
         }
 
+        string notUpscaledRoot = chapter.Manga.Library.NotUpscaledLibraryPath;
+        ArchiveDecision rootDecision = await ArchiveFileSafety.EvaluateLibraryRootAliasesAsync(
+            notUpscaledRoot,
+            upscaledLibraryPath,
+            logger
+        );
+        if (rootDecision.Action == ArchiveMutationDecision.Refuse)
+        {
+            string message =
+                $"Refusing to apply manga title '{newTitle}' to upscaled chapter {chapter.Id}: {rootDecision.Reason}. No files or metadata were changed.";
+            logger.LogError(message);
+            throw new InvalidOperationException(message);
+        }
+
         string canonicalRelativePath = ChapterArchivePath.Relative(newTitle, chapter.FileName);
         bool titleChanged = !string.Equals(
             newTitle,
             chapter.Manga.PrimaryTitle,
             StringComparison.Ordinal
         );
-        string notUpscaledRoot = chapter.Manga.Library.NotUpscaledLibraryPath;
         string canonicalOriginalPath = Path.Combine(notUpscaledRoot, canonicalRelativePath);
         string legacyOriginalPath = Path.Combine(notUpscaledRoot, chapter.RelativePath);
         bool rowAtCanonical = string.Equals(
@@ -95,6 +108,12 @@ public class MangaMetadataChanger(
             throw new InvalidOperationException(loc["Error_ChapterFileNotFound"]);
         }
 
+        IReadOnlyCollection<string> ownedSeriesTitles = await GetOwnedSeriesTitlesAsync(
+            chapter.Manga,
+            newTitle,
+            CancellationToken.None
+        );
+
         bool handled = await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
             fileSystem,
             metadataHandling,
@@ -102,7 +121,9 @@ public class MangaMetadataChanger(
             chapter,
             origChapterPath,
             newChapterPath,
-            newTitle
+            newTitle,
+            CancellationToken.None,
+            ownedSeriesTitles
         );
 
         bool targetExistsAfter =
@@ -112,22 +133,10 @@ public class MangaMetadataChanger(
             throw new InvalidOperationException(loc["Error_ChapterFileNotFound"]);
         }
 
-        if (
+        bool needsIntegrityRecovery =
             !handled
             && targetExistsAfter
-            && !UpscaledChapterFileHelper.PathsEqual(origChapterPath, newChapterPath)
-        )
-        {
-            // The helper preserved the files because either their identity/conflict could not be
-            // verified or a source-missing target could not be confirmed as this chapter's archive.
-            // Schedule integrity recovery instead of silently reporting success.
-            logger.LogWarning(
-                "Could not reconcile upscaled chapter conflict between source {SourcePath} and existing target {TargetPath}; leaving both files for integrity recovery.",
-                origChapterPath,
-                newChapterPath
-            );
-            await TryEnqueueIntegrityRecoveryAsync(chapter.Manga.Library);
-        }
+            && !ArchiveFileSafety.PathsAreLexicallyEqual(origChapterPath, newChapterPath);
 
         bool pathChanged = !string.Equals(
             chapter.RelativePath,
@@ -146,6 +155,20 @@ public class MangaMetadataChanger(
             }
 
             await dbContext.SaveChangesAsync();
+        }
+
+        if (needsIntegrityRecovery)
+        {
+            // The helper preserved the files because either their identity/conflict could not be
+            // verified or a source-missing target could not be confirmed as this chapter's archive.
+            // The row is saved first so a recovery callback reading the database sees the updated
+            // relative path instead of enqueueing recovery against a stale row.
+            logger.LogWarning(
+                "Could not reconcile upscaled chapter conflict between source {SourcePath} and existing target {TargetPath}; leaving both files for integrity recovery.",
+                origChapterPath,
+                newChapterPath
+            );
+            await TryEnqueueIntegrityRecoveryAsync(chapter.Manga.Library);
         }
 
         if (handled || pathChanged)
@@ -202,6 +225,28 @@ public class MangaMetadataChanger(
         if (manga.Library == null)
         {
             logger.LogError(loc["Error_MangaMustHaveLibrary"], manga.Id, manga.PrimaryTitle);
+            return RenameResult.Cancelled;
+        }
+
+        ArchiveDecision rootDecision = string.IsNullOrWhiteSpace(manga.Library.UpscaledLibraryPath)
+            ? new ArchiveDecision(
+                ArchiveMutationDecision.Proceed,
+                "the library has no upscaled root configured"
+            )
+            : await ArchiveFileSafety.EvaluateLibraryRootAliasesAsync(
+                manga.Library.NotUpscaledLibraryPath,
+                manga.Library.UpscaledLibraryPath,
+                logger,
+                cancellationToken
+            );
+        if (rootDecision.Action == ArchiveMutationDecision.Refuse)
+        {
+            logger.LogError(
+                "Refusing to rename manga {MangaId} ({PrimaryTitle}) because {Reason}. No database or file changes were made.",
+                manga.Id,
+                manga.PrimaryTitle,
+                rootDecision.Reason
+            );
             return RenameResult.Cancelled;
         }
 
@@ -375,6 +420,11 @@ public class MangaMetadataChanger(
         }
 
         // Step 3: If database transaction succeeded, perform file operations
+        IReadOnlyCollection<string> ownedSeriesTitles = await GetOwnedSeriesTitlesAsync(
+            manga,
+            newTitle,
+            cancellationToken
+        );
         var movedChapters = 0;
         foreach (var operation in renameOperations)
         {
@@ -440,13 +490,6 @@ public class MangaMetadataChanger(
                         )
                     )
                     {
-                        await UpscaledChapterFileHelper.EnsureSeriesMetadataAsync(
-                            metadataHandling,
-                            logger,
-                            operation.NewPath,
-                            newTitle,
-                            cancellationToken
-                        );
                         if (
                             !ArchiveFileSafety.TryDeleteDuplicateFile(
                                 operation.CurrentPath,
@@ -456,17 +499,27 @@ public class MangaMetadataChanger(
                         )
                         {
                             // Same physical file through a symlinked directory/file alias, or the
-                            // duplicate could not be removed: preserve both and recover later.
+                            // duplicate could not be removed: preserve both, do not touch target
+                            // metadata, and recover later.
                             logger.LogWarning(
-                                "Preserved byte-identical chapter file {SourcePath} and target {TargetPath} without deleting either because they could not be proven physically distinct or the duplicate could not be removed.",
+                                "Preserved byte-identical chapter file {SourcePath} and target {TargetPath} without deleting either or updating metadata because they could not be proven physically distinct or the duplicate could not be removed.",
                                 operation.CurrentPath,
                                 operation.NewPath
                             );
                             requiresIntegrityRecovery = true;
                         }
-
-                        originalReady = true;
-                        _ = chapterChangedNotifier.Notify(operation.Chapter, false);
+                        else
+                        {
+                            await UpscaledChapterFileHelper.EnsureSeriesMetadataAsync(
+                                metadataHandling,
+                                logger,
+                                operation.NewPath,
+                                newTitle,
+                                cancellationToken
+                            );
+                            originalReady = true;
+                            _ = chapterChangedNotifier.Notify(operation.Chapter, false);
+                        }
                     }
                     else
                     {
@@ -570,7 +623,8 @@ public class MangaMetadataChanger(
                             operation.CurrentUpscaledPath,
                             operation.NewUpscaledPath,
                             newTitle,
-                            cancellationToken
+                            cancellationToken,
+                            ownedSeriesTitles
                         );
                     if (handled)
                     {
@@ -584,7 +638,7 @@ public class MangaMetadataChanger(
                         !upscaledTargetExists
                         || (
                             !handled
-                            && !ArchiveFileSafety.PathsEqual(
+                            && !ArchiveFileSafety.PathsAreLexicallyEqual(
                                 operation.CurrentUpscaledPath,
                                 operation.NewUpscaledPath
                             )
@@ -687,17 +741,47 @@ public class MangaMetadataChanger(
 
             if (hasUpscaledFile)
             {
-                // The upscaled file exists on disk even when the row is not marked upscaled;
-                // keep its ComicInfo.xml in sync with the chapter title too.
-                await metadataHandling.WriteComicInfoAsync(
-                    chapter.UpscaledFullPath!,
-                    await metadataHandling.GetSeriesAndTitleFromComicInfoAsync(
-                        chapter.UpscaledFullPath!
-                    ) with
-                    {
-                        ChapterTitle = newTitle,
-                    }
-                );
+                Library? library = chapter.Manga?.Library;
+                bool rootsAliased =
+                    library is not null
+                    && (
+                        await ArchiveFileSafety.EvaluateLibraryRootAliasesAsync(
+                            library.NotUpscaledLibraryPath,
+                            library.UpscaledLibraryPath,
+                            logger
+                        )
+                    ).Action == ArchiveMutationDecision.Refuse;
+                string upscaledPath = chapter.UpscaledFullPath!;
+                bool upscaledAliasesOriginal =
+                    ArchiveFileSafety.ClassifyPathIdentity(
+                        chapter.NotUpscaledFullPath,
+                        upscaledPath
+                    ) != PathIdentity.Different;
+                if (rootsAliased || upscaledAliasesOriginal)
+                {
+                    logger.LogWarning(
+                        "Refusing to update upscaled chapter metadata at {UpscaledPath} for chapter {ChapterId} because its path aliases the original chapter {OriginalPath} (library roots aliased: {RootsAliased}). The original metadata was updated once at {OriginalPath}; the aliased upscaled path was left untouched to avoid rewriting the original through an alias.",
+                        upscaledPath,
+                        chapter.Id,
+                        chapter.NotUpscaledFullPath,
+                        rootsAliased,
+                        chapter.NotUpscaledFullPath
+                    );
+                }
+                else
+                {
+                    // The upscaled file exists on disk even when the row is not marked upscaled;
+                    // keep its ComicInfo.xml in sync with the chapter title too.
+                    await metadataHandling.WriteComicInfoAsync(
+                        upscaledPath,
+                        await metadataHandling.GetSeriesAndTitleFromComicInfoAsync(
+                            upscaledPath
+                        ) with
+                        {
+                            ChapterTitle = newTitle,
+                        }
+                    );
+                }
             }
         }
         catch (XmlException ex)
@@ -718,6 +802,64 @@ public class MangaMetadataChanger(
                 chapter.RelativePath
             );
         }
+    }
+
+    private async Task<IReadOnlyCollection<string>> GetOwnedSeriesTitlesAsync(
+        Manga manga,
+        string? expectedTitle,
+        CancellationToken cancellationToken
+    )
+    {
+        var titles = new HashSet<string>(StringComparer.Ordinal);
+        if (!string.IsNullOrWhiteSpace(manga.PrimaryTitle))
+        {
+            titles.Add(manga.PrimaryTitle);
+        }
+
+        if (!string.IsNullOrWhiteSpace(expectedTitle))
+        {
+            titles.Add(expectedTitle);
+        }
+
+        foreach (MangaAlternativeTitle alternative in manga.OtherTitles)
+        {
+            if (!string.IsNullOrWhiteSpace(alternative.Title))
+            {
+                titles.Add(alternative.Title);
+            }
+        }
+
+        if (manga.Id != 0)
+        {
+            try
+            {
+                List<string> storedTitles = await dbContext
+                    .MangaAlternativeTitles.Where(t => t.MangaId == manga.Id)
+                    .Select(t => t.Title)
+                    .ToListAsync(cancellationToken);
+                foreach (string title in storedTitles)
+                {
+                    if (!string.IsNullOrWhiteSpace(title))
+                    {
+                        titles.Add(title);
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(
+                    ex,
+                    "Could not load stored alternative titles for manga {MangaId}; using loaded titles for upscaled target ownership verification.",
+                    manga.Id
+                );
+            }
+        }
+
+        return titles;
     }
 
     private async Task<bool> TryRestoreChapterRelativePathAsync(

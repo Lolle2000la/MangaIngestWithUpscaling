@@ -371,6 +371,35 @@ public class MangaLibraryMoverTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Unit")]
+    public async Task MoveMangaAsync_WhenSourceAndTargetRootsAlias_RefusesWithoutDatabaseOrFileChanges()
+    {
+        var sourceLibrary = CreateTestLibrary("Source Library");
+        var targetLibrary = CreateTestLibrary("Target Library");
+        targetLibrary.NotUpscaledLibraryPath = sourceLibrary.NotUpscaledLibraryPath;
+        var manga = CreateTestManga(sourceLibrary, "Test Manga");
+        var chapter = CreateTestChapter(manga, "chapter1.cbz");
+
+        await _dbContext.Libraries.AddRangeAsync(sourceLibrary, targetLibrary);
+        await _dbContext.MangaSeries.AddAsync(manga, TestContext.Current.CancellationToken);
+        await _dbContext.Chapters.AddAsync(chapter, TestContext.Current.CancellationToken);
+        await _dbContext.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        await _libraryMover.MoveMangaAsync(
+            manga,
+            targetLibrary,
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.Equal(sourceLibrary.Id, manga.LibraryId);
+        _mockFileSystem.DidNotReceive().Move(Arg.Any<string>(), Arg.Any<string>());
+        _mockFileSystem.DidNotReceive().CreateDirectory(Arg.Any<string>());
+        await _mockTaskQueue
+            .DidNotReceive()
+            .EnqueueAsync(Arg.Any<RenameUpscaledChaptersSeriesTask>());
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public async Task MoveMangaAsync_WithNullUpscaledLibraryPath_ShouldLogWarningAndSkip()
     {
         // Arrange

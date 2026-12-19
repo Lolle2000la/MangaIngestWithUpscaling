@@ -137,6 +137,44 @@ public class MangaMergerTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Unit")]
+    public async Task MergeAsync_WhenTargetLibraryRootsAreAliased_RefusesWithoutDatabaseOrFileChanges()
+    {
+        var library = CreateTestLibrary();
+        library.UpscaledLibraryPath = library.NotUpscaledLibraryPath;
+        var primaryManga = CreateTestManga(library, "Primary Manga");
+        var mergedManga = CreateTestManga(library, "Merged Manga");
+        var chapter = CreateTestChapter(mergedManga, "chapter1.cbz");
+
+        await _dbContext.Libraries.AddAsync(library, TestContext.Current.CancellationToken);
+        await _dbContext.MangaSeries.AddRangeAsync(primaryManga, mergedManga);
+        await _dbContext.Chapters.AddAsync(chapter, TestContext.Current.CancellationToken);
+        await _dbContext.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        string chapterPath = Path.Combine(library.NotUpscaledLibraryPath, chapter.RelativePath);
+        Directory.CreateDirectory(Path.GetDirectoryName(chapterPath)!);
+        await File.WriteAllTextAsync(
+            chapterPath,
+            "chapter content",
+            TestContext.Current.CancellationToken
+        );
+
+        await _mangaMerger.MergeAsync(
+            primaryManga,
+            [mergedManga],
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.Contains(mergedManga, _dbContext.MangaSeries);
+        Assert.Empty(primaryManga.Chapters);
+        Assert.False(chapter.IsUpscaled);
+        _mockFileSystem.DidNotReceive().Move(Arg.Any<string>(), Arg.Any<string>());
+        await _mockMetadataHandling
+            .DidNotReceive()
+            .WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>());
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public async Task MergeAsync_WithUpscaledChapters_ShouldHandleUpscaledFiles()
     {
         // Arrange

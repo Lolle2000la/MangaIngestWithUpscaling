@@ -46,6 +46,30 @@ public class MangaMerger(
             return;
         }
 
+        // A merge moves originals and rewrites metadata; equal/aliased roots on the target library
+        // would let a move/delete write through the other root. Refuse before any database changes.
+        if (!string.IsNullOrWhiteSpace(primary.Library.UpscaledLibraryPath))
+        {
+            ArchiveDecision primaryRootDecision =
+                await ArchiveFileSafety.EvaluateLibraryRootAliasesAsync(
+                    primary.Library.NotUpscaledLibraryPath,
+                    primary.Library.UpscaledLibraryPath,
+                    logger,
+                    cancellationToken
+                );
+            if (primaryRootDecision.Action == ArchiveMutationDecision.Refuse)
+            {
+                logger.LogError(
+                    "Refusing to merge into manga {MangaId} ({PrimaryTitle}): target library {LibraryId} has equal or aliased roots: {Reason}. No files or database rows were changed.",
+                    primary.Id,
+                    primary.PrimaryTitle,
+                    primary.Library.Id,
+                    primaryRootDecision.Reason
+                );
+                return;
+            }
+        }
+
         // Step 1: Check if all files can be moved and collect the operation plan
         var mergeOperations = new List<MergeOperation>();
         var mangasToRemove = new List<Manga>();
@@ -64,6 +88,31 @@ public class MangaMerger(
                     .Entry(manga)
                     .Collection(m => m.OtherTitles)
                     .LoadAsync(cancellationToken);
+
+            if (
+                manga.Library != null
+                && !string.IsNullOrWhiteSpace(manga.Library.UpscaledLibraryPath)
+            )
+            {
+                ArchiveDecision sourceRootDecision =
+                    await ArchiveFileSafety.EvaluateLibraryRootAliasesAsync(
+                        manga.Library.NotUpscaledLibraryPath,
+                        manga.Library.UpscaledLibraryPath,
+                        logger,
+                        cancellationToken
+                    );
+                if (sourceRootDecision.Action == ArchiveMutationDecision.Refuse)
+                {
+                    logger.LogError(
+                        "Refusing to merge source manga {MangaId} ({PrimaryTitle}): library {LibraryId} has equal or aliased roots: {Reason}. Skipping this source and leaving its files untouched.",
+                        manga.Id,
+                        manga.PrimaryTitle,
+                        manga.Library.Id,
+                        sourceRootDecision.Reason
+                    );
+                    continue;
+                }
+            }
 
             var chaptersToMove = new List<ChapterMoveOperation>();
             var canMoveAllChapters = true;

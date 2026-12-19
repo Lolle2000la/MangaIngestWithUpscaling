@@ -1442,7 +1442,16 @@ public partial class UpscalingDistributionService
 
         await ReloadChapterContextAsync(CancellationToken.None);
 
-        string destination = chapter.UpscaledFullPath!;
+        string? destination = chapter.UpscaledFullPath;
+        if (destination is null)
+        {
+            string message =
+                $"Refusing to assemble upscaled output for task {pageContext.Task.Id}: the chapter has no configured upscaled library root. The original archive was preserved.";
+            _logger.LogError(message);
+            await MarkTaskFailedQuietlyAsync(pageContext.Task.Id, message);
+            return;
+        }
+
         string seriesTitle = chapter.Manga!.PrimaryTitle;
         string sourcePath = pageContext.SourcePath;
         if (!File.Exists(sourcePath) && File.Exists(chapter.NotUpscaledFullPath))
@@ -1452,16 +1461,37 @@ public partial class UpscalingDistributionService
             sourcePath = chapter.NotUpscaledFullPath;
         }
 
-        if (ArchiveFileSafety.AreSamePhysicalFile(sourcePath, destination))
+        ArchiveDecision rootDecision = await ArchiveFileSafety.EvaluateLibraryRootAliasesAsync(
+            chapter.Manga.Library?.NotUpscaledLibraryPath,
+            chapter.Manga.Library?.UpscaledLibraryPath,
+            _logger,
+            CancellationToken.None
+        );
+        if (rootDecision.Action == ArchiveMutationDecision.Refuse)
         {
             // A library whose upscaled root equals its not-upscaled root (or resolves there through
-            // symlinks) would have the worker assemble over the only original archive, and the
-            // adopted-target check would compare the source with itself. Refuse before any page
-            // equality check, metadata rewrite or assembly; preserve the original bytes and fail
-            // the task without scheduling recovery (which would re-check the same misconfigured
-            // roots on every run and loop).
+            // symlinks or a bind mount) would have the worker assemble over the only original
+            // archive, and the adopted-target check would compare the source with itself. Refuse
+            // before any page equality check, metadata rewrite, assembly or recovery scheduling
+            // (recovery would re-check the same misconfigured roots on every run and loop).
             string message =
-                $"Refusing to assemble upscaled output for task {pageContext.Task.Id}: source {sourcePath} and destination {destination} resolve to the same physical file. Check the library's upscaled and not-upscaled roots; the original archive was preserved.";
+                $"Refusing to assemble upscaled output for task {pageContext.Task.Id}: {rootDecision.Reason}. The original archive was preserved.";
+            _logger.LogError(message);
+            await MarkTaskFailedQuietlyAsync(pageContext.Task.Id, message);
+            return;
+        }
+
+        if (
+            ArchiveFileSafety.ClassifyPathIdentity(sourcePath, destination)
+            != PathIdentity.Different
+        )
+        {
+            // Even with distinct library roots, a file-level symlink or unverifiable path could make
+            // the source and destination the same physical archive. Refuse before any equality
+            // check, metadata rewrite or assembly; preserve the original bytes and fail the task
+            // without scheduling recovery.
+            string message =
+                $"Refusing to assemble upscaled output for task {pageContext.Task.Id}: source {sourcePath} and destination {destination} resolve to the same physical file or their identity could not be verified as distinct. The original archive was preserved.";
             _logger.LogError(message);
             await MarkTaskFailedQuietlyAsync(pageContext.Task.Id, message);
             return;
@@ -1533,18 +1563,35 @@ public partial class UpscalingDistributionService
         // A rename may commit after the assembly destination was resolved, or while this commit is
         // finishing. Reconcile the committed archive with the chapter's current row path/series
         // instead of assuming it landed at the final canonical location.
-        UpscaledChapterFileHelper.CommittedOutputReconciliationResult reconciliation =
-            await UpscaledChapterFileHelper.ReconcileCommittedUpscaledOutputAsync(
+        IReadOnlyCollection<string> ownedSeriesTitles = await LoadOwnedSeriesTitlesAsync(
+            chapter,
+            CancellationToken.None
+        );
+        UpscaledChapterFileHelper.CommittedOutputReconciliationResult? reconciliation;
+        try
+        {
+            reconciliation = await UpscaledChapterFileHelper.ReconcileCommittedUpscaledOutputAsync(
                 fileSystem,
                 metadataHandling,
                 _logger,
                 chapter,
                 destination,
                 ReloadChapterContextAsync,
-                CancellationToken.None
+                CancellationToken.None,
+                ownedSeriesTitles
             );
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(
+                ex,
+                "Reconciling committed upscaled output for task {TaskId} failed unexpectedly; preserving all files and leaving the chapter without marking it upscaled for integrity recovery.",
+                pageContext.Task.Id
+            );
+            reconciliation = null;
+        }
 
-        if (reconciliation.Reconciled)
+        if (reconciliation is { Reconciled: true })
         {
             chapter.IsUpscaled = true;
             chapter.UpscalerProfileId = pageContext.Profile!.Id;
@@ -1557,15 +1604,80 @@ public partial class UpscalingDistributionService
         // Never falsely mark the chapter upscaled on a conflict/unreconciled result. Keep the
         // database flags as they actually are, preserve every file, and hand it to integrity
         // recovery before completing the task.
-        await ReloadChapterContextAsync(CancellationToken.None);
+        try
+        {
+            await ReloadChapterContextAsync(CancellationToken.None);
+        }
+        catch (Exception reloadEx)
+        {
+            _logger.LogWarning(
+                reloadEx,
+                "Could not reload chapter {ChapterId} after reconciliation did not complete for task {TaskId}; scheduling integrity recovery with the current tracked library.",
+                chapter.Id,
+                pageContext.Task.Id
+            );
+        }
+
         _logger.LogWarning(
             "Committed upscaled chapter output for task {TaskId} could not be reconciled: {Reason} All files were preserved and the chapter was left for integrity recovery.",
             pageContext.Task.Id,
-            reconciliation.FailureReason
+            reconciliation?.FailureReason ?? "the reconciliation helper returned no result"
         );
         await taskProcessor.EnqueueIntegrityRecoveryAsync(chapter.Manga?.Library);
         await taskProcessor.TaskCompleted(pageContext.Task.Id);
         _ = chapterChangedNotifier.Notify(chapter, true);
+    }
+
+    private async Task<IReadOnlyCollection<string>> LoadOwnedSeriesTitlesAsync(
+        Chapter chapter,
+        CancellationToken cancellationToken
+    )
+    {
+        var titles = new HashSet<string>(StringComparer.Ordinal);
+        if (!string.IsNullOrWhiteSpace(chapter.Manga?.PrimaryTitle))
+        {
+            titles.Add(chapter.Manga.PrimaryTitle);
+        }
+
+        foreach (MangaAlternativeTitle alternative in chapter.Manga?.OtherTitles ?? [])
+        {
+            if (!string.IsNullOrWhiteSpace(alternative.Title))
+            {
+                titles.Add(alternative.Title);
+            }
+        }
+
+        if (chapter.MangaId != 0)
+        {
+            try
+            {
+                List<string> storedTitles = await dbContext
+                    .MangaAlternativeTitles.Where(t => t.MangaId == chapter.MangaId)
+                    .Select(t => t.Title)
+                    .ToListAsync(cancellationToken);
+                foreach (string title in storedTitles)
+                {
+                    if (!string.IsNullOrWhiteSpace(title))
+                    {
+                        titles.Add(title);
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(
+                    ex,
+                    "Could not load stored alternative titles for manga {MangaId} while reconciling upscaled output; using loaded titles.",
+                    chapter.MangaId
+                );
+            }
+        }
+
+        return titles;
     }
 
     /// <summary>

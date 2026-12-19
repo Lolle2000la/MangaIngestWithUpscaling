@@ -1304,6 +1304,23 @@ public partial class IngestProcessor(
             return null;
         }
 
+        ArchiveDecision rootDecision = await ArchiveFileSafety.EvaluateLibraryRootAliasesAsync(
+            library.NotUpscaledLibraryPath,
+            library.UpscaledLibraryPath,
+            logger,
+            cancellationToken
+        );
+        if (rootDecision.Action == ArchiveMutationDecision.Refuse)
+        {
+            logger.LogError(
+                "Refusing to move ingest upscaled chapter {FileName} into library {LibraryName}: {Reason}. The ingest file was left in place and no chapter state was changed.",
+                renamedUpscaled.FileName,
+                library.Name,
+                rootDecision.Reason
+            );
+            return null;
+        }
+
         var upscaleTargetFolder = ChapterArchivePath.SeriesDirectory(
             library.UpscaledLibraryPath!,
             seriesEntity.PrimaryTitle!

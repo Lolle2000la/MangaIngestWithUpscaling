@@ -871,6 +871,23 @@ public class ChapterMergeCoordinator(
             return UpscaledMergeResult.NoUpscaledContent(); // No upscaled library is configured for this library
         }
 
+        ArchiveDecision rootDecision = await ArchiveFileSafety.EvaluateLibraryRootAliasesAsync(
+            library.NotUpscaledLibraryPath,
+            library.UpscaledLibraryPath,
+            logger,
+            cancellationToken
+        );
+        if (rootDecision.Action == ArchiveMutationDecision.Refuse)
+        {
+            logger.LogError(
+                "Refusing to merge upscaled chapter parts for base number {BaseNumber} in library {LibraryId}: {Reason}. The upscaled parts and originals were preserved.",
+                mergeInfo.BaseChapterNumber,
+                library.Id,
+                rootDecision.Reason
+            );
+            return UpscaledMergeResult.NoUpscaledContent();
+        }
+
         // The merged upscaled archive is written where its row will record it; the parts are read
         // from their own rows, which are not necessarily in that directory.
         string upscaledSeriesPath = ChapterArchivePath.SeriesDirectory(
@@ -1451,6 +1468,23 @@ public class ChapterMergeCoordinator(
             return; // No upscaled library configured
         }
 
+        ArchiveDecision rootDecision = await ArchiveFileSafety.EvaluateLibraryRootAliasesAsync(
+            library.NotUpscaledLibraryPath,
+            library.UpscaledLibraryPath,
+            logger,
+            cancellationToken
+        );
+        if (rootDecision.Action == ArchiveMutationDecision.Refuse)
+        {
+            logger.LogError(
+                "Refusing to add upscaled chapter parts for base number {BaseNumber} in library {LibraryId}: {Reason}. The upscaled parts and originals were preserved.",
+                mergeInfo.BaseChapterNumber,
+                library.Id,
+                rootDecision.Reason
+            );
+            return;
+        }
+
         // The merged chapter's upscaled archive is at its row's path, and the directory the addition
         // writes into has to be the directory that file is in.
         string upscaledSeriesPath = ChapterArchivePath.DirectoryIn(
@@ -1553,6 +1587,22 @@ public class ChapterMergeCoordinator(
     {
         if (string.IsNullOrEmpty(library.UpscaledLibraryPath) || library.UpscalerProfile is null)
         {
+            return;
+        }
+
+        ArchiveDecision rootDecision = await ArchiveFileSafety.EvaluateLibraryRootAliasesAsync(
+            library.NotUpscaledLibraryPath,
+            library.UpscaledLibraryPath,
+            logger,
+            cancellationToken
+        );
+        if (rootDecision.Action == ArchiveMutationDecision.Refuse)
+        {
+            logger.LogError(
+                "Refusing to update upscaled merging state for chapter {ChapterId}: {Reason}. No upscaled file was deleted and no task state was changed.",
+                existingMergedChapter.Id,
+                rootDecision.Reason
+            );
             return;
         }
 

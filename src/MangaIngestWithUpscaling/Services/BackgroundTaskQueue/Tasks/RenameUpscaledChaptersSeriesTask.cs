@@ -1,5 +1,6 @@
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using Microsoft.EntityFrameworkCore;
@@ -63,6 +64,20 @@ public class RenameUpscaledChaptersSeriesTask : BaseTask, IChapterTask
         if (chapter.Manga?.Library?.UpscaledLibraryPath == null)
         {
             throw new InvalidOperationException(localizer["Error_UpscaledLibraryPathNotSet"]);
+        }
+
+        ArchiveDecision rootDecision = await ArchiveFileSafety.EvaluateLibraryRootAliasesAsync(
+            chapter.Manga.Library.NotUpscaledLibraryPath,
+            chapter.Manga.Library.UpscaledLibraryPath,
+            logger,
+            cancellationToken
+        );
+        if (rootDecision.Action == ArchiveMutationDecision.Refuse)
+        {
+            string message =
+                $"Refusing to rename upscaled chapter {chapter.Id} ({chapter.FileName}) to title '{NewTitle}': {rootDecision.Reason}. No files were moved or deleted.";
+            logger.LogError(message);
+            throw new InvalidOperationException(message);
         }
 
         string origChapterPath = ChapterFullPath;

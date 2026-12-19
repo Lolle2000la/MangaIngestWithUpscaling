@@ -43,6 +43,76 @@ public class MangaLibraryMover(
 
         // We should keep the old library for later use.
         var oldLibrary = manga.Library;
+        if (oldLibrary is null)
+        {
+            return;
+        }
+
+        // Moving originals between the same or aliased roots could move a file onto itself or write
+        // through an upscaled/not-upscaled alias. Refuse before any database or file mutation.
+        ArchiveDecision rootDecision = await ArchiveFileSafety.EvaluateLibraryRootAliasesAsync(
+            oldLibrary.NotUpscaledLibraryPath,
+            targetLibrary.NotUpscaledLibraryPath,
+            logger,
+            cancellationToken
+        );
+        if (rootDecision.Action == ArchiveMutationDecision.Refuse)
+        {
+            logger.LogError(
+                "Refusing to move manga {MangaId} ({PrimaryTitle}) from library {SourceLibraryId} to library {TargetLibraryId}: the source and target not-upscaled roots are the same or aliased: {Reason}. No files or database rows were changed.",
+                manga.Id,
+                manga.PrimaryTitle,
+                oldLibrary.Id,
+                targetLibrary.Id,
+                rootDecision.Reason
+            );
+            return;
+        }
+
+        if (!string.IsNullOrWhiteSpace(oldLibrary.UpscaledLibraryPath))
+        {
+            ArchiveDecision oldRootsDecision =
+                await ArchiveFileSafety.EvaluateLibraryRootAliasesAsync(
+                    oldLibrary.NotUpscaledLibraryPath,
+                    oldLibrary.UpscaledLibraryPath,
+                    logger,
+                    cancellationToken
+                );
+            if (oldRootsDecision.Action == ArchiveMutationDecision.Refuse)
+            {
+                logger.LogError(
+                    "Refusing to move manga {MangaId} ({PrimaryTitle}): source library {SourceLibraryId} has equal or aliased roots: {Reason}. No files or database rows were changed.",
+                    manga.Id,
+                    manga.PrimaryTitle,
+                    oldLibrary.Id,
+                    oldRootsDecision.Reason
+                );
+                return;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(targetLibrary.UpscaledLibraryPath))
+        {
+            ArchiveDecision targetRootsDecision =
+                await ArchiveFileSafety.EvaluateLibraryRootAliasesAsync(
+                    targetLibrary.NotUpscaledLibraryPath,
+                    targetLibrary.UpscaledLibraryPath,
+                    logger,
+                    cancellationToken
+                );
+            if (targetRootsDecision.Action == ArchiveMutationDecision.Refuse)
+            {
+                logger.LogError(
+                    "Refusing to move manga {MangaId} ({PrimaryTitle}): target library {TargetLibraryId} has equal or aliased roots: {Reason}. No files or database rows were changed.",
+                    manga.Id,
+                    manga.PrimaryTitle,
+                    targetLibrary.Id,
+                    targetRootsDecision.Reason
+                );
+                return;
+            }
+        }
+
         // Now we can change the library references on the manga entity.
         manga.Library = targetLibrary;
         manga.LibraryId = targetLibrary.Id;
