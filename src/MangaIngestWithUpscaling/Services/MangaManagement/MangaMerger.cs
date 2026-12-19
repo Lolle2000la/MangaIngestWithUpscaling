@@ -494,10 +494,10 @@ public class MangaMerger(
                     // targets already moved by an earlier chapter; the committed rows already point
                     // at the new primary paths, so a database reload would not protect the old
                     // sources or permit the canonical targets.
-                    operation.SourceOriginals = OriginalArchiveIndex.FromEntries(
+                    operation.SourceOriginals = operation.SourceOriginals.WithEntries(
                         operation.SourceEntries
                     );
-                    operation.TargetOriginals = OriginalArchiveIndex.FromEntries(
+                    operation.TargetOriginals = operation.TargetOriginals.WithEntries(
                         operation.TargetEntries
                     );
 

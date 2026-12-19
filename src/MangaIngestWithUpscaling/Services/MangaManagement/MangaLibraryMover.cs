@@ -315,7 +315,7 @@ public class MangaLibraryMover(
                     targetOriginals =
                         movedTargetEntries.Count == 0
                             ? reloadedTargetOriginals
-                            : OriginalArchiveIndex.FromEntries(
+                            : reloadedTargetOriginals.WithEntries(
                                 reloadedTargetOriginals.Entries.Concat(movedTargetEntries)
                             );
                 }

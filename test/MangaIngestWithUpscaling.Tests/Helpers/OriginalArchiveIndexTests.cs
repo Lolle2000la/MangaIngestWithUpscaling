@@ -201,52 +201,44 @@ public class OriginalArchiveIndexTests
             ),
         };
 
-        Action<OriginalArchiveIndex>? previous = OriginalArchiveIndex.BeforeProceedCheck.Value;
-        try
+        foreach (var scenario in cases)
         {
-            foreach (var scenario in cases)
+            OriginalArchiveIndex index = scenario.CreateIndex();
+            var logger = new RecordingLogger();
+            int hookCalls = 0;
+            index.BeforeProceedCheck = current =>
             {
-                OriginalArchiveIndex index = scenario.CreateIndex();
-                var logger = new RecordingLogger();
-                int hookCalls = 0;
-                OriginalArchiveIndex.BeforeProceedCheck.Value = current =>
-                {
-                    hookCalls++;
-                    current.Invalidate();
-                };
+                hookCalls++;
+                current.Invalidate();
+            };
 
-                ArchiveDecision refused = scenario.Invoke(index, logger);
+            ArchiveDecision refused = scenario.Invoke(index, logger);
 
-                Assert.Equal(1, hookCalls);
-                Assert.Equal(ArchiveMutationDecision.Refuse, refused.Action);
-                Assert.Equal(
+            Assert.Equal(1, hookCalls);
+            Assert.Equal(ArchiveMutationDecision.Refuse, refused.Action);
+            Assert.Equal(
+                "the original archive index is stale because the library changed after it was loaded",
+                refused.Reason
+            );
+            Assert.Contains(logger.Entries, entry =>
+                entry.Level == LogLevel.Warning
+                && entry.Message.Contains(scenario.CandidatePath, StringComparison.Ordinal)
+                && entry.Message.Contains(
                     "the original archive index is stale because the library changed after it was loaded",
-                    refused.Reason
-                );
-                Assert.Contains(logger.Entries, entry =>
-                    entry.Level == LogLevel.Warning
-                    && entry.Message.Contains(scenario.CandidatePath, StringComparison.Ordinal)
-                    && entry.Message.Contains(
-                        "the original archive index is stale because the library changed after it was loaded",
-                        StringComparison.Ordinal
-                    )
-                    && entry.Message.Contains(
-                        "Reload the index before mutating",
-                        StringComparison.Ordinal
-                    )
-                );
+                    StringComparison.Ordinal
+                )
+                && entry.Message.Contains(
+                    "Reload the index before mutating",
+                    StringComparison.Ordinal
+                )
+            );
 
-                OriginalArchiveIndex normalIndex = scenario.CreateIndex();
-                int normalHookCalls = 0;
-                OriginalArchiveIndex.BeforeProceedCheck.Value = _ => normalHookCalls++;
-                ArchiveDecision allowed = scenario.Invoke(normalIndex, NullLogger.Instance);
-                Assert.Equal(1, normalHookCalls);
-                Assert.Equal(ArchiveMutationDecision.Proceed, allowed.Action);
-            }
-        }
-        finally
-        {
-            OriginalArchiveIndex.BeforeProceedCheck.Value = previous;
+            OriginalArchiveIndex normalIndex = scenario.CreateIndex();
+            int normalHookCalls = 0;
+            normalIndex.BeforeProceedCheck = _ => normalHookCalls++;
+            ArchiveDecision allowed = scenario.Invoke(normalIndex, NullLogger.Instance);
+            Assert.Equal(1, normalHookCalls);
+            Assert.Equal(ArchiveMutationDecision.Proceed, allowed.Action);
         }
     }
 
@@ -1192,9 +1184,37 @@ public class OriginalArchiveIndexTests
                 4,
                 Path.Combine("Old", "Ch1.cbz"),
                 "Ch1.cbz",
-                out _
+                out IReadOnlyList<string> _builtFromEntries
             )
         );
+        Assert.Empty(_builtFromEntries);
+
+        OriginalArchiveIndex incompleteIndex = OriginalArchiveIndex.FromEntries(
+            OriginalArchiveIndex.FromSingleChapter(chapter).Entries,
+            isComplete: false,
+            failureReason: "database unavailable"
+        );
+        Assert.False(
+            incompleteIndex.TryBuildChapterEntryPaths(
+                4,
+                Path.Combine("Old", "Ch1.cbz"),
+                "Ch1.cbz",
+                out IReadOnlyList<string> _builtIncomplete
+            )
+        );
+        Assert.Empty(_builtIncomplete);
+
+        OriginalArchiveIndex stale = OriginalArchiveIndex.FromSingleChapter(chapter);
+        stale.Invalidate();
+        Assert.False(
+            stale.TryBuildChapterEntryPaths(
+                4,
+                Path.Combine("Old", "Ch1.cbz"),
+                "Ch1.cbz",
+                out IReadOnlyList<string> _builtStale
+            )
+        );
+        Assert.Empty(_builtStale);
     }
 
     [Fact]
@@ -1339,7 +1359,9 @@ public class OriginalArchiveIndexTests
             Assert.True(updated!.IsComplete, updated.FailureReason);
             Assert.False(updated.IsStale);
             Assert.Equal(5000, updated.Entries.Count);
-            Assert.Equal(2, updated.ResolvedEntryPathCallCount);
+            // Only the changed row path is resolved; the unchanged canonical path reuses the
+            // snapshot's already-resolved entry.
+            Assert.Equal(1, updated.ResolvedEntryPathCallCount);
             Assert.True(updated.ResolvedEntryPathCallCount < original.Entries.Count);
             Assert.InRange(updated.IndexedEntryOperationsCount, 1, 16);
             Assert.Equal(4, updated.IndexedEntryOperationsCount);
@@ -1704,7 +1726,8 @@ public class OriginalArchiveIndexTests
             Assert.True(updated!.IsComplete, updated.FailureReason);
             Assert.False(updated.IsStale);
             Assert.Equal(4, updated.Entries.Count);
-            Assert.Equal(2, updated.ResolvedEntryPathCallCount);
+            // The unchanged canonical path is reused; only the changed row path is resolved.
+            Assert.Equal(1, updated.ResolvedEntryPathCallCount);
             Assert.InRange(updated.IndexedEntryOperationsCount, 1, 16);
             Assert.Contains(updated.Entries, item =>
                 item.ChapterId == brokenChapter.Id && item.Path == brokenCanonicalPath
@@ -1738,5 +1761,219 @@ public class OriginalArchiveIndexTests
         {
             Directory.Delete(root, recursive: true);
         }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void TryReplaceChapterEntries_ReusesUnchangedPathsAndCountsOnlyResolvedPaths()
+    {
+        string root = Path.Combine(
+            Path.GetTempPath(),
+            "original-index-reuse-" + Guid.NewGuid().ToString("N")
+        );
+        Chapter chapter = CreateChapter(root, chapterId: 5, mangaId: 4, title: "Series");
+        OriginalArchiveIndex index = OriginalArchiveIndex.FromSingleChapter(chapter);
+        Assert.True(index.IsComplete, index.FailureReason);
+
+        string oldRow = Path.Combine(root, "Old", "Ch.cbz");
+        string canonical = Path.Combine(root, ChapterArchivePath.Relative("Series", "Ch.cbz"));
+        Assert.Equal(
+            [new OriginalArchiveEntry(5, oldRow), new OriginalArchiveEntry(5, canonical)],
+            index.Entries
+        );
+        Assert.Equal(2, index.ResolvedEntryPathCallCount);
+
+        OriginalArchiveIndex? identical = index.TryReplaceChapterEntries(5, [oldRow, canonical]);
+        Assert.NotNull(identical);
+        Assert.Equal(0, identical!.ResolvedEntryPathCallCount);
+        Assert.Equal(index.Entries, identical.Entries);
+        Assert.False(index.IsStale);
+
+        string newRow = Path.Combine(root, "Moved", "Ch.cbz");
+        OriginalArchiveIndex? changed = index.TryReplaceChapterEntries(5, [newRow, canonical]);
+        Assert.NotNull(changed);
+        // One path changed and one stayed identical: only the changed path is resolved.
+        Assert.Equal(1, changed!.ResolvedEntryPathCallCount);
+        Assert.Equal(
+            [new OriginalArchiveEntry(5, newRow), new OriginalArchiveEntry(5, canonical)],
+            changed.Entries
+        );
+        Assert.Equal(2, index.ResolvedEntryPathCallCount);
+        Assert.Contains(index.Entries, entry => entry.Path == oldRow);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void TryMoveChapterPath_ReplacesMatchingEntryKeepsOthersAndDedupes()
+    {
+        string root = Path.Combine(
+            Path.GetTempPath(),
+            "original-index-move-" + Guid.NewGuid().ToString("N")
+        );
+        Chapter chapter = CreateChapter(root, chapterId: 5, mangaId: 4, title: "Series");
+        chapter.Manga!.OtherTitles.Add(new MangaAlternativeTitle { Title = "Alias" });
+        OriginalArchiveIndex index = OriginalArchiveIndex.FromSingleChapter(chapter);
+        Assert.True(index.IsComplete, index.FailureReason);
+
+        string oldRow = Path.Combine(root, "Old", "Ch.cbz");
+        string seriesPath = Path.Combine(root, ChapterArchivePath.Relative("Series", "Ch.cbz"));
+        string aliasPath = Path.Combine(root, ChapterArchivePath.Relative("Alias", "Ch.cbz"));
+        Assert.Equal(
+            [
+                new OriginalArchiveEntry(5, oldRow),
+                new OriginalArchiveEntry(5, seriesPath),
+                new OriginalArchiveEntry(5, aliasPath),
+            ],
+            index.Entries
+        );
+
+        string movedRow = Path.Combine(root, "Moved", "Ch.cbz");
+        // A non-normalized spelling of the source still matches by normalized full path.
+        string sourceSpelling = Path.Combine(root, "Old", ".", "Ch.cbz");
+        OriginalArchiveIndex? moved = index.TryMoveChapterPath(5, sourceSpelling, movedRow);
+        Assert.NotNull(moved);
+        Assert.False(moved!.IsStale);
+        Assert.Equal(1, moved.ResolvedEntryPathCallCount);
+        Assert.Equal(
+            [
+                new OriginalArchiveEntry(5, movedRow),
+                new OriginalArchiveEntry(5, seriesPath),
+                new OriginalArchiveEntry(5, aliasPath),
+            ],
+            moved.Entries
+        );
+        Assert.Equal(3, index.Entries.Count);
+        Assert.Contains(index.Entries, entry => entry.Path == oldRow);
+
+        // Moving a canonical entry onto another existing chapter path collapses the duplicate and
+        // reuses both remaining entries without resolving any path.
+        OriginalArchiveIndex? collapsed = index.TryMoveChapterPath(5, seriesPath, aliasPath);
+        Assert.NotNull(collapsed);
+        Assert.Equal(0, collapsed!.ResolvedEntryPathCallCount);
+        Assert.Equal(
+            [new OriginalArchiveEntry(5, oldRow), new OriginalArchiveEntry(5, aliasPath)],
+            collapsed.Entries
+        );
+
+        Assert.Null(index.TryMoveChapterPath(5, Path.Combine(root, "Missing.cbz"), movedRow));
+        Assert.Null(index.TryMoveChapterPath(99, oldRow, movedRow));
+
+        OriginalArchiveIndex stale = OriginalArchiveIndex.FromSingleChapter(chapter);
+        stale.Invalidate();
+        Assert.Null(stale.TryMoveChapterPath(5, oldRow, movedRow));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void TryRemoveChapterPath_RemovesOnlyMatchingEntryReusesOthersAndKeepsSnapshotImmutable()
+    {
+        string root = Path.Combine(
+            Path.GetTempPath(),
+            "original-index-remove-" + Guid.NewGuid().ToString("N")
+        );
+        Chapter chapter = CreateChapter(root, chapterId: 5, mangaId: 4, title: "Series");
+        OriginalArchiveIndex index = OriginalArchiveIndex.FromSingleChapter(chapter);
+        Assert.True(index.IsComplete, index.FailureReason);
+
+        string oldRow = Path.Combine(root, "Old", "Ch.cbz");
+        string canonical = Path.Combine(root, ChapterArchivePath.Relative("Series", "Ch.cbz"));
+        Assert.Equal(2, index.Entries.Count);
+
+        OriginalArchiveIndex? removedRow = index.TryRemoveChapterPath(
+            5,
+            Path.Combine(root, "Old", ".", "Ch.cbz")
+        );
+        Assert.NotNull(removedRow);
+        Assert.Equal(0, removedRow!.ResolvedEntryPathCallCount);
+        Assert.Equal([new OriginalArchiveEntry(5, canonical)], removedRow.Entries);
+        Assert.Equal(2, index.Entries.Count);
+        Assert.Contains(index.Entries, entry => entry.Path == oldRow);
+
+        OriginalArchiveIndex? removedLast = removedRow.TryRemoveChapterPath(5, canonical);
+        Assert.NotNull(removedLast);
+        Assert.Equal(0, removedLast!.ResolvedEntryPathCallCount);
+        Assert.Empty(removedLast.Entries);
+        Assert.Single(removedRow.Entries);
+
+        Assert.Null(index.TryRemoveChapterPath(5, Path.Combine(root, "Missing.cbz")));
+        Assert.Null(index.TryRemoveChapterPath(99, oldRow));
+
+        OriginalArchiveIndex stale = OriginalArchiveIndex.FromSingleChapter(chapter);
+        stale.Invalidate();
+        Assert.Null(stale.TryRemoveChapterPath(5, oldRow));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void TryAddChapterPaths_AddsDedupedDeltaToExistingAndAppendsNewChapter()
+    {
+        string root = Path.Combine(
+            Path.GetTempPath(),
+            "original-index-add-" + Guid.NewGuid().ToString("N")
+        );
+        Chapter chapter = CreateChapter(root, chapterId: 5, mangaId: 4, title: "Series");
+        OriginalArchiveIndex index = OriginalArchiveIndex.FromSingleChapter(chapter);
+        Assert.True(index.IsComplete, index.FailureReason);
+
+        string oldRow = Path.Combine(root, "Old", "Ch.cbz");
+        string canonical = Path.Combine(root, ChapterArchivePath.Relative("Series", "Ch.cbz"));
+        string extra = Path.Combine(root, "Extra", "Ch.cbz");
+
+        OriginalArchiveIndex? extended = index.TryAddChapterPaths(
+            5,
+            [extra, Path.Combine(root, "Old", ".", "Ch.cbz"), extra]
+        );
+        Assert.NotNull(extended);
+        Assert.Equal(1, extended!.ResolvedEntryPathCallCount);
+        Assert.Equal(
+            [
+                new OriginalArchiveEntry(5, oldRow),
+                new OriginalArchiveEntry(5, canonical),
+                new OriginalArchiveEntry(5, extra),
+            ],
+            extended.Entries
+        );
+        Assert.Equal(2, index.Entries.Count);
+
+        string addedA = Path.Combine(root, "New", "A.cbz");
+        string addedB = Path.Combine(root, "New", "B.cbz");
+        OriginalArchiveIndex? appended = index.TryAddChapterPaths(6, [addedA, addedB]);
+        Assert.NotNull(appended);
+        Assert.Equal(2, appended!.ResolvedEntryPathCallCount);
+        Assert.Equal(
+            [
+                new OriginalArchiveEntry(5, oldRow),
+                new OriginalArchiveEntry(5, canonical),
+                new OriginalArchiveEntry(6, addedA),
+                new OriginalArchiveEntry(6, addedB),
+            ],
+            appended.Entries
+        );
+        Assert.Equal(2, index.Entries.Count);
+
+        Assert.Null(index.TryAddChapterPaths(6, null!));
+        OriginalArchiveIndex stale = OriginalArchiveIndex.FromSingleChapter(chapter);
+        stale.Invalidate();
+        Assert.Null(stale.TryAddChapterPaths(6, [addedA]));
+    }
+
+    private static Chapter CreateChapter(string root, int chapterId, int mangaId, string title)
+    {
+        var library = new Library { Name = "DeltaLib", NotUpscaledLibraryPath = root };
+        var manga = new Manga
+        {
+            Id = mangaId,
+            PrimaryTitle = title,
+            Library = library,
+        };
+        var chapter = new Chapter
+        {
+            Id = chapterId,
+            MangaId = mangaId,
+            FileName = "Ch.cbz",
+            RelativePath = Path.Combine("Old", "Ch.cbz"),
+            Manga = manga,
+        };
+        return chapter;
     }
 }

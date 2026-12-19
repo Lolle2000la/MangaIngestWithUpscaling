@@ -363,7 +363,7 @@ public class MangaMetadataChanger(
         {
             if (protectedOriginalSnapshotDirty)
             {
-                protectedOriginals = OriginalArchiveIndex.FromEntries(protectedOriginalEntries);
+                protectedOriginals = protectedOriginals.WithEntries(protectedOriginalEntries);
                 protectedOriginalSnapshotDirty = false;
             }
 
@@ -835,7 +835,8 @@ public class MangaMetadataChanger(
                                 operation.Chapter.Id,
                                 operationTargetsOwnOriginal: true,
                                 cancellationToken: cancellationToken,
-                                preservedTargetTargetsOwnOriginal: false
+                                preservedTargetTargetsOwnOriginal: false,
+                                libraryRoot: manga.Library.NotUpscaledLibraryPath
                             )
                         )
                         {

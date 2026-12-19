@@ -62,6 +62,53 @@ public partial class LibraryIntegrityChecker(
     /// </summary>
     internal static AsyncLocal<ConcurrentBag<string>?> RootFilenameMapBuildLog { get; } = new();
 
+    /// <summary>
+    /// Test-only instance hook invoked at the start of the missing-chapter commit protocol, before
+    /// the fresh library/gate enumeration that validates the deferred intents. Null in production.
+    /// </summary>
+    internal Action? BeforeMissingCommitValidation { get; set; }
+
+    private readonly IntegrityCounters _counters = new();
+
+    /// <summary>Number of usable mutation commit epochs created for this checker instance.</summary>
+    internal int MutationEpochCreateCount => _counters.ReadEpochCreate();
+
+    /// <summary>Number of fresh original archive index loads performed for mutation epochs.</summary>
+    internal long MutationEpochOriginalIndexLoadCount => _counters.ReadEpochIndexLoad();
+
+    /// <summary>Number of fresh all-root filename map builds performed inside mutation epochs.</summary>
+    internal long MutationEpochFilenameMapBuildCount => _counters.ReadEpochFilenameMapBuild();
+
+    /// <summary>Number of library-wide candidate-ownership title snapshots built by this checker.</summary>
+    internal long CandidateOwnershipLibrarySnapshotBuildCount =>
+        _counters.ReadOwnershipSnapshotBuild();
+
+    private sealed class IntegrityCounters
+    {
+        private int _epochCreate;
+        private long _epochIndexLoad;
+        private long _epochFilenameMapBuild;
+        private long _ownershipSnapshotBuild;
+
+        public void IncrementEpochCreate() => Interlocked.Increment(ref _epochCreate);
+
+        public void IncrementEpochIndexLoad() => Interlocked.Increment(ref _epochIndexLoad);
+
+        public void IncrementEpochFilenameMapBuild() =>
+            Interlocked.Increment(ref _epochFilenameMapBuild);
+
+        public void IncrementOwnershipSnapshotBuild() =>
+            Interlocked.Increment(ref _ownershipSnapshotBuild);
+
+        public int ReadEpochCreate() => Volatile.Read(ref _epochCreate);
+
+        public long ReadEpochIndexLoad() => Interlocked.Read(ref _epochIndexLoad);
+
+        public long ReadEpochFilenameMapBuild() => Interlocked.Read(ref _epochFilenameMapBuild);
+
+        public long ReadOwnershipSnapshotBuild() => Interlocked.Read(ref _ownershipSnapshotBuild);
+    }
+
     /// <inheritdoc/>
     public async Task<bool> CheckIntegrity(CancellationToken? cancellationToken = null)
     {
@@ -165,7 +212,7 @@ public partial class LibraryIntegrityChecker(
     )
     {
         CancellationToken ct = cancellationToken ?? CancellationToken.None;
-        var scanCache = new LibraryScanCache();
+        await using var scanCache = new LibraryScanCache();
         SurfacePreservedSafetyArtifactsInLibraryRoots(library, "library scan", ct, scanCache);
         ArchiveDecision? rootDecision = await GetLibraryRootScanDecisionAsync(library, ct);
         if (rootDecision is { } rootFailure)
@@ -241,6 +288,13 @@ public partial class LibraryIntegrityChecker(
             }
         });
 
+        // Commit deferred missing-chapter removals after all chapters were observed, before the
+        // orphan scan, so the commit validates a fresh library-wide view under one epoch/gate.
+        if (await CommitPendingMissingChaptersAsync(library, scanCache, ct))
+        {
+            Interlocked.Exchange(ref anyChange, 1);
+        }
+
         // Check for orphaned files after processing existing chapters
         bool orphanedFilesFound = await CheckForOrphanedFiles(
             library,
@@ -283,7 +337,7 @@ public partial class LibraryIntegrityChecker(
     )
     {
         CancellationToken ct = cancellationToken ?? CancellationToken.None;
-        var scanCache = new LibraryScanCache();
+        await using var scanCache = new LibraryScanCache();
         Library? library = manga.Library;
         if (library is null)
         {
@@ -373,6 +427,11 @@ public partial class LibraryIntegrityChecker(
 
         if (library != null)
         {
+            if (await CommitPendingMissingChaptersAsync(library, scanCache, ct))
+            {
+                Interlocked.Exchange(ref anyChange, 1);
+            }
+
             bool orphanChanged = await CheckForOrphanedFiles(
                 library,
                 progress,
@@ -407,7 +466,7 @@ public partial class LibraryIntegrityChecker(
         try
         {
             CancellationToken ct = cancellationToken ?? CancellationToken.None;
-            var scanCache = new LibraryScanCache();
+            await using var scanCache = new LibraryScanCache();
             Library? library = await ResolveChapterLibraryAsync(chapter, ct);
             if (library is not null)
             {
@@ -447,6 +506,16 @@ public partial class LibraryIntegrityChecker(
             }
 
             var origIntegrity = await CheckOriginalIntegrity(chapter, cancellationToken, scanCache);
+            bool missingCommitChanged = false;
+            if (library is not null)
+            {
+                missingCommitChanged = await CommitPendingMissingChaptersAsync(
+                    library,
+                    scanCache,
+                    cancellationToken ?? CancellationToken.None
+                );
+            }
+
             var upscaledIntegrity = IntegrityCheckResult.Ok;
             if (
                 origIntegrity != IntegrityCheckResult.Missing
@@ -461,7 +530,8 @@ public partial class LibraryIntegrityChecker(
 
             bool chapterChanged =
                 origIntegrity != IntegrityCheckResult.Ok
-                || upscaledIntegrity != IntegrityCheckResult.Ok;
+                || upscaledIntegrity != IntegrityCheckResult.Ok
+                || missingCommitChanged;
             if (chapterChanged)
             {
                 logger.LogWarning(
@@ -964,6 +1034,51 @@ public partial class LibraryIntegrityChecker(
         }
     }
 
+    /// <summary>
+    /// Ensures a usable fresh original archive index under a library-wide mutation epoch. When
+    /// <paramref name="scanCache" /> is non-null the epoch is created lazily once per library and
+    /// held for the rest of the top-level scan (lock order: library gate -> chapter path gates ->
+    /// permit -> evaluate/mutate). When it is null a short-lived epoch is created for the caller
+    /// and must be released through <see cref="DisposeTransientEpochAsync" />. Cooperating
+    /// in-process writers are serialized by the library gate and the mutation boundary; external
+    /// writers can still race the filesystem, so an unusable or incomplete epoch refuses.
+    /// </summary>
+    private async Task<(
+        OriginalArchiveIndex? Index,
+        LibraryScanCache.LibraryMutationCommitEpoch? Epoch
+    )> EnsureMutationEpochAsync(
+        ApplicationDbContext context,
+        Library library,
+        LibraryScanCache? scanCache,
+        CancellationToken ct
+    )
+    {
+        if (scanCache is not null)
+        {
+            return await scanCache.EnsureMutationEpochAsync(context, library, _counters, ct);
+        }
+
+        (LibraryScanCache.LibraryMutationCommitEpoch? epoch, OriginalArchiveIndex? index, _) =
+            await LibraryScanCache.LibraryMutationCommitEpoch.CreateAsync(
+                cache: null,
+                context,
+                library,
+                _counters,
+                ct
+            );
+        return (index, epoch);
+    }
+
+    private static async Task DisposeTransientEpochAsync(
+        LibraryScanCache.LibraryMutationCommitEpoch? epoch
+    )
+    {
+        if (epoch is { IsTransient: true })
+        {
+            await epoch.DisposeAsync();
+        }
+    }
+
     private async Task<OriginalArchiveIndex> GetOriginalArchiveIndexAsync(
         ApplicationDbContext context,
         Library library,
@@ -1004,50 +1119,6 @@ public partial class LibraryIntegrityChecker(
     }
 
     private const int MaxOriginalIndexRefreshAttempts = 4;
-
-    /// <summary>
-    /// Evaluates <paramref name="evaluate" /> against a fresh original archive index snapshot,
-    /// retrying with the cache's current/reloaded index when a concurrent mutation invalidates the
-    /// snapshot mid-evaluation. Any non-stale refusal or exhausted retries fail closed.
-    /// </summary>
-    private async Task<(
-        OriginalArchiveIndex Index,
-        bool Success
-    )> TryEvaluateWithFreshOriginalIndexAsync(
-        ApplicationDbContext context,
-        Library library,
-        LibraryScanCache? scanCache,
-        Func<OriginalArchiveIndex, bool> evaluate,
-        CancellationToken cancellationToken
-    )
-    {
-        OriginalArchiveIndex? lastIndex = null;
-        for (int attempt = 0; attempt < MaxOriginalIndexRefreshAttempts; attempt++)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            OriginalArchiveIndex index = await GetOriginalArchiveIndexAsync(
-                context,
-                library,
-                cancellationToken,
-                scanCache
-            );
-            lastIndex = index;
-            if (index.IsStale)
-            {
-                continue;
-            }
-
-            bool success = evaluate(index);
-            if (!index.IsStale)
-            {
-                return (index, success);
-            }
-        }
-
-        OriginalArchiveIndex finalIndex = lastIndex
-            ?? await GetOriginalArchiveIndexAsync(context, library, cancellationToken, scanCache);
-        return (finalIndex, false);
-    }
 
     private async Task<List<Manga>> GetLibraryGraphAsync(
         ApplicationDbContext context,
@@ -1110,31 +1181,100 @@ public partial class LibraryIntegrityChecker(
             return;
         }
 
-        OriginalArchiveIndex index = await GetOriginalArchiveIndexAsync(
-            context,
-            library,
-            cancellationToken,
-            scanCache
+        LibraryScanCache.LibraryMutationCommitEpoch? activeEpoch = scanCache.GetActiveMutationEpoch(
+            library.Id
         );
-        if (
-            IsUsableOriginalIndex(index)
-            && index.TryBuildChapterEntryPaths(
-                mangaId,
-                relativePath,
-                fileName,
-                out IReadOnlyList<string> paths
-            )
-            && scanCache.OriginalIndexes.TryGetValue(
-                library.Id,
-                out CachedOriginalArchiveIndex? cached
-            )
-            && cached.TryPublishDelta(index, chapterId, paths)
-        )
+        const int maxCachedDeltaPublishAttempts = 3;
+        IReadOnlyList<string>? resolvedPaths = null;
+        OriginalArchiveIndex? lastIndex = null;
+        bool cachedPublished = false;
+        for (int attempt = 0; attempt < maxCachedDeltaPublishAttempts; attempt++)
         {
-            return;
+            cancellationToken.ThrowIfCancellationRequested();
+            OriginalArchiveIndex index = await GetOriginalArchiveIndexAsync(
+                context,
+                library,
+                cancellationToken,
+                scanCache
+            );
+            lastIndex = index;
+            if (
+                !IsUsableOriginalIndex(index)
+                || !index.TryBuildChapterEntryPaths(
+                    mangaId,
+                    relativePath,
+                    fileName,
+                    out IReadOnlyList<string> paths
+                )
+            )
+            {
+                break;
+            }
+
+            resolvedPaths ??= paths;
+            if (
+                scanCache.OriginalIndexes.TryGetValue(
+                    library.Id,
+                    out CachedOriginalArchiveIndex? cached
+                ) && cached.TryPublishDelta(index, chapterId, paths)
+            )
+            {
+                cachedPublished = true;
+                break;
+            }
         }
 
-        InvalidateSharedOriginalIndex(library, scanCache, index);
+        if (!cachedPublished)
+        {
+            // Only a cached-index delta that still cannot be published after bounded retries
+            // invalidates the cached index. A concurrent reference race is expected and must not
+            // poison the independently updated mutation epoch.
+            InvalidateSharedOriginalIndex(library, scanCache, lastIndex);
+        }
+
+        // Update the active epoch snapshot independently of the cached-index publish outcome so a
+        // concurrent cached-delta race never poisons a healthy epoch. Only an unavailable epoch
+        // snapshot or a delta the epoch itself cannot apply poisons it (fail closed).
+        if (activeEpoch is not null)
+        {
+            OriginalArchiveIndex? epochIndex = activeEpoch.CurrentIndex;
+            if (epochIndex is null)
+            {
+                activeEpoch.Poison();
+            }
+            else
+            {
+                bool epochUpdated;
+                if (
+                    epochIndex.TryBuildChapterEntryPaths(
+                        mangaId,
+                        relativePath,
+                        fileName,
+                        out IReadOnlyList<string> epochPaths
+                    )
+                )
+                {
+                    epochUpdated = activeEpoch.TryReplaceChapterEntries(chapterId, epochPaths);
+                }
+                else if (resolvedPaths is not null)
+                {
+                    epochUpdated = activeEpoch.TryReplaceChapterEntries(chapterId, resolvedPaths);
+                }
+                else
+                {
+                    epochUpdated = false;
+                }
+
+                if (!epochUpdated)
+                {
+                    activeEpoch.Poison();
+                }
+                else
+                {
+                    activeEpoch.TrySetRowMangaId(chapterId, mangaId);
+                }
+            }
+        }
     }
 
     private static void MarkSafetyArtifactsDirty(Library? library, LibraryScanCache? scanCache) =>
@@ -1279,6 +1419,86 @@ public partial class LibraryIntegrityChecker(
         return false;
     }
 
+    private static string? FindFirstMovedOriginalConflict(
+        LibraryScanCache.LibraryMutationCommitEpoch epoch,
+        OriginalArchiveIndex index,
+        int ownerChapterId,
+        params string?[] candidatePaths
+    )
+    {
+        foreach (string? candidatePath in candidatePaths)
+        {
+            string? conflict = epoch.FindMovedOriginalConflict(
+                candidatePath,
+                index,
+                ownerChapterId
+            );
+            if (conflict is not null)
+            {
+                return conflict;
+            }
+        }
+
+        return null;
+    }
+
+    private static void UpdateActiveEpochRowPathForChapter(
+        Library library,
+        LibraryScanCache? scanCache,
+        int chapterId,
+        int mangaId,
+        string relativePath,
+        string fileName
+    )
+    {
+        if (scanCache is null)
+        {
+            return;
+        }
+
+        LibraryScanCache.LibraryMutationCommitEpoch? epoch = scanCache.GetActiveMutationEpoch(
+            library.Id
+        );
+        OriginalArchiveIndex? epochIndex = epoch?.CurrentIndex;
+        if (epoch is null || epochIndex is null)
+        {
+            return;
+        }
+
+        if (
+            epochIndex.TryBuildChapterEntryPaths(
+                mangaId,
+                relativePath,
+                fileName,
+                out IReadOnlyList<string> paths
+            )
+        )
+        {
+            epoch.TryReplaceChapterEntries(chapterId, paths);
+            epoch.TrySetRowMangaId(chapterId, mangaId);
+            return;
+        }
+
+        if (
+            !string.IsNullOrWhiteSpace(library.NotUpscaledLibraryPath)
+            && !string.IsNullOrWhiteSpace(relativePath)
+        )
+        {
+            try
+            {
+                epoch.TryReplaceChapterEntries(
+                    chapterId,
+                    [Path.Combine(library.NotUpscaledLibraryPath, relativePath)]
+                );
+                epoch.TrySetRowMangaId(chapterId, mangaId);
+            }
+            catch
+            {
+                // Mapping update is best effort; a failed delta poisons the epoch fail-closed.
+            }
+        }
+    }
+
     /// <summary>
     /// Guarded duplicate deletion under the alias-aware chapter write gate: the root mutation
     /// policy and both archive paths are evaluated (own-original vs distinct semantics per path)
@@ -1303,110 +1523,139 @@ public partial class LibraryIntegrityChecker(
             return false;
         }
 
-        bool EvaluateBoth(OriginalArchiveIndex currentIndex)
+        (OriginalArchiveIndex? epochIndex, LibraryScanCache.LibraryMutationCommitEpoch? epoch) =
+            await EnsureMutationEpochAsync(context, library, scanCache, cancellationToken);
+        if (epochIndex is null || epoch is null)
         {
-            bool sourceOk = sourceTargetsOwnOriginal
-                ? EvaluateOwnOriginalCandidateGuard(
-                    currentIndex,
-                    sourcePath,
-                    ownerChapterId,
-                    operation
-                )
-                : EvaluateOriginalGuard(
-                    currentIndex,
-                    sourcePath,
-                    ownerChapterId,
-                    operationTargetsOwnOriginal: false,
-                    operation
-                );
-            if (!sourceOk)
+            logger.LogWarning(
+                "Refusing {Operation} of '{SourcePath}': a fresh complete original archive index under the library mutation gate is unavailable. Preserving both archives.",
+                operation,
+                sourcePath
+            );
+            scanCache?.InvalidateFilenameIndexesForPaths(sourcePath, preservedTargetPath);
+            return false;
+        }
+
+        try
+        {
+            bool EvaluateBoth(OriginalArchiveIndex currentIndex)
             {
+                bool sourceOk = sourceTargetsOwnOriginal
+                    ? EvaluateOwnOriginalCandidateGuard(
+                        currentIndex,
+                        sourcePath,
+                        ownerChapterId,
+                        operation
+                    )
+                    : EvaluateOriginalGuard(
+                        currentIndex,
+                        sourcePath,
+                        ownerChapterId,
+                        operationTargetsOwnOriginal: false,
+                        operation
+                    );
+                if (!sourceOk)
+                {
+                    return false;
+                }
+
+                return preservedTargetTargetsOwnOriginal
+                    ? EvaluateOriginalGuard(
+                        currentIndex,
+                        preservedTargetPath,
+                        ownerChapterId,
+                        operationTargetsOwnOriginal: true,
+                        operation
+                    )
+                    : EvaluateOriginalGuard(
+                        currentIndex,
+                        preservedTargetPath,
+                        ownerChapterId,
+                        operationTargetsOwnOriginal: false,
+                        operation
+                    );
+            }
+
+            if (!EvaluateBoth(epochIndex))
+            {
+                scanCache?.InvalidateFilenameIndexesForPaths(sourcePath, preservedTargetPath);
+                epoch.InvalidateFilenameMapsForPaths(sourcePath, preservedTargetPath);
                 return false;
             }
 
-            return preservedTargetTargetsOwnOriginal
-                ? EvaluateOriginalGuard(
-                    currentIndex,
-                    preservedTargetPath,
-                    ownerChapterId,
-                    operationTargetsOwnOriginal: true,
-                    operation
-                )
-                : EvaluateOriginalGuard(
-                    currentIndex,
-                    preservedTargetPath,
-                    ownerChapterId,
-                    operationTargetsOwnOriginal: false,
-                    operation
-                );
-        }
-
-        (OriginalArchiveIndex index, bool initiallyAllowed) =
-            await TryEvaluateWithFreshOriginalIndexAsync(
-                context,
-                library,
-                scanCache,
-                EvaluateBoth,
+            // Path gate + permit are acquired after the epoch's library gate.
+            using IDisposable gate = await ChapterArchiveWriteGate.AcquireAsync(
+                [sourcePath, preservedTargetPath],
                 cancellationToken
             );
-        if (!initiallyAllowed)
-        {
-            return false;
-        }
+            using IDisposable permit = ArchiveMutationPermit.CreateScope([
+                sourcePath,
+                preservedTargetPath,
+            ]);
+            OriginalArchiveIndex? currentIndex = epoch.CurrentIndex;
+            if (currentIndex is null || !EvaluateBoth(currentIndex))
+            {
+                epoch.InvalidateFilenameMapsForPaths(sourcePath, preservedTargetPath);
+                return false;
+            }
 
-        using IDisposable gate = await ChapterArchiveWriteGate.AcquireAsync(
-            [sourcePath, preservedTargetPath],
-            cancellationToken
-        );
-        using IDisposable permit = ArchiveMutationPermit.CreateScope([
-            sourcePath,
-            preservedTargetPath,
-        ]);
-        (index, bool allowedUnderGate) = await TryEvaluateWithFreshOriginalIndexAsync(
-            context,
-            library,
-            scanCache,
-            EvaluateBoth,
-            cancellationToken
-        );
-        if (!allowedUnderGate)
-        {
-            return false;
-        }
+            string? movedConflict = FindFirstMovedOriginalConflict(
+                epoch,
+                currentIndex,
+                ownerChapterId,
+                sourcePath,
+                preservedTargetPath
+            );
+            if (movedConflict is not null)
+            {
+                logger.LogWarning(
+                    "Preserving archive during {Operation}: {Reason}.",
+                    operation,
+                    movedConflict
+                );
+                return false;
+            }
 
-        (index, bool finalAllowed) = await TryEvaluateWithFreshOriginalIndexAsync(
-            context,
-            library,
-            scanCache,
-            EvaluateBoth,
-            cancellationToken
-        );
-        if (!finalAllowed)
-        {
-            return false;
-        }
+            bool deleted = ArchiveFileSafety.TryDeleteDuplicateFile(
+                sourcePath,
+                preservedTargetPath,
+                logger
+            );
+            MarkSafetyArtifactsDirty(library, scanCache);
+            if (deleted)
+            {
+                scanCache?.ApplySuccessfulFileDelete(sourcePath);
+                epoch.ApplyFileDelete(sourcePath);
+                if (sourceTargetsOwnOriginal)
+                {
+                    if (!epoch.TryRemoveChapterPathIfIndexed(ownerChapterId, sourcePath))
+                    {
+                        epoch.Poison();
+                    }
+                }
 
-        bool deleted = ArchiveFileSafety.TryDeleteDuplicateFile(
-            sourcePath,
-            preservedTargetPath,
-            logger
-        );
-        MarkSafetyArtifactsDirty(library, scanCache);
-        if (deleted)
-        {
-            scanCache?.ApplySuccessfulFileDelete(sourcePath);
-        }
-        else
-        {
+                InvalidateSharedOriginalIndex(library, scanCache);
+                return true;
+            }
+
+            if (!File.Exists(sourcePath))
+            {
+                // The delete failed but the source is now absent: file state is ambiguous.
+                epoch.Poison();
+                InvalidateSharedOriginalIndex(library, scanCache);
+            }
+            else
+            {
+                epoch.InvalidateFilenameMapsForPaths(sourcePath, preservedTargetPath);
+            }
+
             scanCache?.InvalidateFilenameIndexesForPaths(sourcePath, preservedTargetPath);
+            return false;
         }
-
-        if (deleted || !File.Exists(sourcePath))
+        finally
         {
-            InvalidateSharedOriginalIndex(library, scanCache, index);
+            await DisposeTransientEpochAsync(epoch);
         }
-
-        return deleted;
     }
 
     /// <summary>
@@ -1436,170 +1685,217 @@ public partial class LibraryIntegrityChecker(
             return false;
         }
 
-        bool EvaluatePaths(OriginalArchiveIndex currentIndex)
-        {
-            bool sourceOk = sourceUsesOwnOrDistinctCandidateGuard
-                ? EvaluateOwnOriginalCandidateGuard(
-                    currentIndex,
-                    sourcePath,
-                    ownerChapterId,
-                    operation
-                )
-                : EvaluateOriginalGuard(
-                    currentIndex,
-                    sourcePath,
-                    ownerChapterId,
-                    sourceTargetsOwnOriginal,
-                    operation
-                );
-            return sourceOk
-                && EvaluateOriginalGuard(
-                    currentIndex,
-                    targetPath,
-                    ownerChapterId,
-                    targetTargetsOwnOriginal,
-                    operation
-                );
-        }
-
-        (OriginalArchiveIndex index, bool initiallyAllowed) =
-            await TryEvaluateWithFreshOriginalIndexAsync(
-                context,
-                library,
-                scanCache,
-                EvaluatePaths,
-                cancellationToken
-            );
-        if (!initiallyAllowed)
-        {
-            return false;
-        }
-
-        using IDisposable gate = await ChapterArchiveWriteGate.AcquireAsync(
-            [sourcePath, targetPath],
-            cancellationToken
-        );
-        using IDisposable permit = ArchiveMutationPermit.CreateScope([sourcePath, targetPath]);
-        (index, bool allowedUnderGate) = await TryEvaluateWithFreshOriginalIndexAsync(
-            context,
-            library,
-            scanCache,
-            EvaluatePaths,
-            cancellationToken
-        );
-        if (!allowedUnderGate)
-        {
-            return false;
-        }
-
-        if (
-            string.IsNullOrWhiteSpace(libraryRoot)
-            || !ArchiveFileSafety.IsStrictlyUnderDirectory(sourcePath, libraryRoot)
-            || !ArchiveFileSafety.IsStrictlyUnderDirectory(targetPath, libraryRoot)
-        )
+        (OriginalArchiveIndex? epochIndex, LibraryScanCache.LibraryMutationCommitEpoch? epoch) =
+            await EnsureMutationEpochAsync(context, library, scanCache, cancellationToken);
+        if (epochIndex is null || epoch is null)
         {
             logger.LogWarning(
-                "Refusing to move archive '{SourcePath}' to '{TargetPath}' during {Operation}: both paths must resolve strictly inside the library root '{LibraryRoot}'.",
-                sourcePath,
-                targetPath,
-                operation,
-                libraryRoot
-            );
-            return false;
-        }
-
-        if (
-            ArchiveFileSafety.ClassifyPathIdentity(sourcePath, targetPath) != PathIdentity.Different
-        )
-        {
-            logger.LogWarning(
-                "Refusing to move archive '{SourcePath}' to '{TargetPath}' during {Operation}: the paths could not be proven distinct directory entries.",
+                "Refusing to move archive '{SourcePath}' to '{TargetPath}' during {Operation}: a fresh complete original archive index under the library mutation gate is unavailable.",
                 sourcePath,
                 targetPath,
                 operation
             );
-            return false;
-        }
-
-        if (!File.Exists(sourcePath) || File.Exists(targetPath))
-        {
-            logger.LogWarning(
-                "Refusing to move archive '{SourcePath}' to '{TargetPath}' during {Operation}: source exists ({SourceExists}) and target exists ({TargetExists}) cannot satisfy a non-overwriting move.",
-                sourcePath,
-                targetPath,
-                operation,
-                File.Exists(sourcePath),
-                File.Exists(targetPath)
-            );
-            return false;
-        }
-
-        (index, bool finalAllowed) = await TryEvaluateWithFreshOriginalIndexAsync(
-            context,
-            library,
-            scanCache,
-            EvaluatePaths,
-            cancellationToken
-        );
-        if (!finalAllowed)
-        {
+            scanCache?.InvalidateFilenameIndexesForPaths(sourcePath, targetPath);
             return false;
         }
 
         try
         {
+            ArchiveMutationProtectionMode sourceMode =
+                sourceUsesOwnOrDistinctCandidateGuard
+                    ? ArchiveMutationProtectionMode.OwnOriginalOrDistinct
+                : sourceTargetsOwnOriginal ? ArchiveMutationProtectionMode.OwnOriginal
+                : ArchiveMutationProtectionMode.Distinct;
+            ArchiveMutationProtectionMode targetMode = targetTargetsOwnOriginal
+                ? ArchiveMutationProtectionMode.OwnOriginal
+                : ArchiveMutationProtectionMode.Distinct;
+
+            bool sourcePreOk = sourceUsesOwnOrDistinctCandidateGuard
+                ? EvaluateOwnOriginalCandidateGuard(
+                    epochIndex,
+                    sourcePath,
+                    ownerChapterId,
+                    operation
+                )
+                : EvaluateOriginalGuard(
+                    epochIndex,
+                    sourcePath,
+                    ownerChapterId,
+                    sourceTargetsOwnOriginal,
+                    operation
+                );
+            if (!sourcePreOk)
+            {
+                scanCache?.InvalidateFilenameIndexesForPaths(sourcePath, targetPath);
+                epoch.InvalidateFilenameMapsForPaths(sourcePath, targetPath);
+                return false;
+            }
+
+            bool targetPreOk = EvaluateOriginalGuard(
+                epochIndex,
+                targetPath,
+                ownerChapterId,
+                targetTargetsOwnOriginal,
+                operation
+            );
+            if (!targetPreOk)
+            {
+                scanCache?.InvalidateFilenameIndexesForPaths(sourcePath, targetPath);
+                epoch.InvalidateFilenameMapsForPaths(sourcePath, targetPath);
+                return false;
+            }
+
+            // A candidate-origin relocation for the owner chapter itself (repairing a located
+            // original into its canonical path) may legitimately move that chapter's own
+            // same-named original; ignore only the owner chapter's missing row path in that case.
+            string? movedConflict =
+                sourceUsesOwnOrDistinctCandidateGuard
+                && targetTargetsOwnOriginal
+                && ownerChapterId > 0
+                    ? epoch.FindMovedOriginalConflictIgnoringChapter(
+                        sourcePath,
+                        epochIndex,
+                        ownerChapterId,
+                        ownerChapterId
+                    )
+                    : epoch.FindMovedOriginalConflict(sourcePath, epochIndex, ownerChapterId);
+            movedConflict ??= epoch.FindMovedOriginalConflict(
+                targetPath,
+                epochIndex,
+                ownerChapterId
+            );
+            if (movedConflict is not null)
+            {
+                logger.LogWarning(
+                    "Preserving archive during {Operation}: {Reason}.",
+                    operation,
+                    movedConflict
+                );
+                return false;
+            }
+
+            // The mutation boundary does not create missing destination parent directories; prepare
+            // one only when the containment/identity/existence checks that would allow a move all pass,
+            // so a refused relocation leaves no stray directory behind.
             string? targetDirectory = Path.GetDirectoryName(targetPath);
             if (!string.IsNullOrEmpty(targetDirectory) && !Directory.Exists(targetDirectory))
             {
-                Directory.CreateDirectory(targetDirectory);
+                bool canPrepareTarget =
+                    ArchiveFileSafety.IsStrictlyUnderDirectory(sourcePath, libraryRoot)
+                    && ArchiveFileSafety.IsStrictlyUnderDirectory(targetPath, libraryRoot)
+                    && File.Exists(sourcePath)
+                    && !File.Exists(targetPath)
+                    && ArchiveFileSafety.ClassifyPathIdentity(sourcePath, targetPath)
+                        == PathIdentity.Different;
+                if (canPrepareTarget)
+                {
+                    try
+                    {
+                        Directory.CreateDirectory(targetDirectory);
+                    }
+                    catch (Exception ex)
+                    {
+                        logger.LogWarning(
+                            ex,
+                            "Failed to prepare destination directory '{TargetDirectory}' for archive move '{SourcePath}' to '{TargetPath}' during {Operation}.",
+                            targetDirectory,
+                            sourcePath,
+                            targetPath,
+                            operation
+                        );
+                        return false;
+                    }
+                }
             }
 
-            new GenericFileSystem().Move(sourcePath, targetPath, overwrite: false);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
+            ArchiveDecision decision;
+            try
+            {
+                decision = await ArchiveMutationBoundary.MoveFileWithHeldLibraryGateAsync(
+                    new GenericFileSystem(),
+                    sourcePath,
+                    targetPath,
+                    libraryRoot,
+                    logger,
+                    epochIndex,
+                    ownerChapterId,
+                    sourceTargetsOwnOriginal,
+                    cancellationToken,
+                    sourceProtection: sourceMode,
+                    targetProtection: targetMode,
+                    invalidateProtectedOriginals: false
+                );
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                MarkSafetyArtifactsDirty(library, scanCache);
+                epoch.InvalidateFilenameMapsForPaths(sourcePath, targetPath);
+                scanCache?.InvalidateFilenameIndexesForPaths(sourcePath, targetPath);
+                throw;
+            }
+            catch (Exception ex)
+            {
+                MarkSafetyArtifactsDirty(library, scanCache);
+                epoch.Poison();
+                scanCache?.InvalidateFilenameIndexesForPaths(sourcePath, targetPath);
+                logger.LogWarning(
+                    ex,
+                    "Failed to move archive '{SourcePath}' to '{TargetPath}' during {Operation}.",
+                    sourcePath,
+                    targetPath,
+                    operation
+                );
+                return false;
+            }
+
             MarkSafetyArtifactsDirty(library, scanCache);
-            InvalidateSharedOriginalIndex(library, scanCache, index);
-            scanCache?.InvalidateFilenameIndexesForPaths(sourcePath, targetPath);
-            throw;
-        }
-        catch (Exception ex)
-        {
-            MarkSafetyArtifactsDirty(library, scanCache);
-            InvalidateSharedOriginalIndex(library, scanCache, index);
+            if (decision.Action == ArchiveMutationDecision.Proceed)
+            {
+                epoch.ApplyFileMove(sourcePath, targetPath);
+                if (
+                    ownerChapterId > 0
+                    && !epoch.TryMoveChapterPath(ownerChapterId, sourcePath, targetPath)
+                )
+                {
+                    epoch.Poison();
+                }
+
+                scanCache?.ApplySuccessfulFileMove(sourcePath, targetPath);
+                return true;
+            }
+
+            if (decision.Action == ArchiveMutationDecision.Preserve)
+            {
+                epoch.Poison();
+                InvalidateSharedOriginalIndex(library, scanCache);
+            }
+            else
+            {
+                epoch.InvalidateFilenameMapsForPaths(sourcePath, targetPath);
+            }
+
             scanCache?.InvalidateFilenameIndexesForPaths(sourcePath, targetPath);
             logger.LogWarning(
-                ex,
-                "Failed to move archive '{SourcePath}' to '{TargetPath}' during {Operation}.",
+                "Refusing to move archive '{SourcePath}' to '{TargetPath}' during {Operation}: {Reason}. Preserving both archives.",
                 sourcePath,
                 targetPath,
-                operation
+                operation,
+                decision.Reason
             );
             return false;
         }
-
-        MarkSafetyArtifactsDirty(library, scanCache);
-        if (!File.Exists(targetPath) || File.Exists(sourcePath))
+        finally
         {
-            InvalidateSharedOriginalIndex(library, scanCache, index);
-            scanCache?.InvalidateFilenameIndexesForPaths(sourcePath, targetPath);
-            logger.LogWarning(
-                "Move of archive '{SourcePath}' to '{TargetPath}' during {Operation} could not be verified; preserving for recovery.",
-                sourcePath,
-                targetPath,
-                operation
-            );
-            return false;
+            await DisposeTransientEpochAsync(epoch);
         }
-
-        scanCache?.ApplySuccessfulFileMove(sourcePath, targetPath);
-        return true;
     }
 
     /// <summary>
-    /// Guarded archive deletion through <see cref="ArchiveMutationBoundary.DeleteFile" />. The
-    /// passed path must be strictly inside <paramref name="libraryRoot" /> and pass the protected
-    /// original index evaluation before and inside the exclusive gate.
+    /// Guarded archive deletion through the held-library-gate delete contract
+    /// (<see cref="ArchiveMutationBoundary.DeleteFileWithHeldLibraryGateAsync" />), run while the
+    /// caller's mutation epoch already holds the library gate. The passed path must be strictly
+    /// inside <paramref name="libraryRoot" /> and pass the epoch's protected original index
+    /// evaluation plus the moved-original conflict check before the boundary's path gate delete.
     /// </summary>
     private async Task<bool> TryDeleteArchiveGuardedAsync(
         string path,
@@ -1618,65 +1914,139 @@ public partial class LibraryIntegrityChecker(
             return false;
         }
 
-        OriginalArchiveIndex index = await GetOriginalArchiveIndexAsync(
-            context,
-            library,
-            cancellationToken,
-            scanCache
-        );
-        ArchiveDecision deleteDecision = new(
-            ArchiveMutationDecision.Refuse,
-            "the original archive index could not be refreshed before deletion"
-        );
-        for (int attempt = 0; attempt < MaxOriginalIndexRefreshAttempts; attempt++)
+        (OriginalArchiveIndex? epochIndex, LibraryScanCache.LibraryMutationCommitEpoch? epoch) =
+            await EnsureMutationEpochAsync(context, library, scanCache, cancellationToken);
+        if (epochIndex is null || epoch is null)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (index.IsStale)
-            {
-                index = await GetOriginalArchiveIndexAsync(
-                    context,
-                    library,
-                    cancellationToken,
-                    scanCache
-                );
-                if (index.IsStale)
-                {
-                    continue;
-                }
-            }
+            logger.LogWarning(
+                "Could not delete archive '{Path}' during {Operation}: a fresh complete original archive index under the library mutation gate is unavailable. Preserving it.",
+                path,
+                operation
+            );
+            scanCache?.InvalidateFilenameIndexesForPaths(path);
+            return false;
+        }
 
-            deleteDecision = ArchiveMutationBoundary.DeleteFile(
+        try
+        {
+            return await DeleteArchiveWithEpochAsync(
+                path,
+                libraryRoot,
+                library,
+                scanCache,
+                epoch,
+                ownerChapterId,
+                operationTargetsOwnOriginal,
+                operation,
+                cancellationToken
+            );
+        }
+        finally
+        {
+            await DisposeTransientEpochAsync(epoch);
+        }
+    }
+
+    private async Task<bool> DeleteArchiveWithEpochAsync(
+        string path,
+        string libraryRoot,
+        Library library,
+        LibraryScanCache? scanCache,
+        LibraryScanCache.LibraryMutationCommitEpoch epoch,
+        int ownerChapterId,
+        bool operationTargetsOwnOriginal,
+        string operation,
+        CancellationToken cancellationToken
+    )
+    {
+        OriginalArchiveIndex? currentIndex = epoch.CurrentIndex;
+        if (currentIndex is null)
+        {
+            logger.LogWarning(
+                "Could not delete archive '{Path}' during {Operation}: the fresh original archive index is unavailable. Preserving it.",
+                path,
+                operation
+            );
+            scanCache?.InvalidateFilenameIndexesForPaths(path);
+            return false;
+        }
+
+        if (
+            !EvaluateOriginalGuard(
+                currentIndex,
+                path,
+                ownerChapterId,
+                operationTargetsOwnOriginal,
+                operation
+            )
+        )
+        {
+            scanCache?.InvalidateFilenameIndexesForPaths(path);
+            epoch.InvalidateFilenameMapsForPaths(path);
+            return false;
+        }
+
+        string? movedConflict = epoch.FindMovedOriginalConflict(path, currentIndex, ownerChapterId);
+        if (movedConflict is not null)
+        {
+            logger.LogWarning(
+                "Preserving archive during {Operation}: {Reason}.",
+                operation,
+                movedConflict
+            );
+            return false;
+        }
+
+        ArchiveDecision decision;
+        try
+        {
+            decision = await ArchiveMutationBoundary.DeleteFileWithHeldLibraryGateAsync(
                 path,
                 libraryRoot,
                 logger,
-                index,
+                currentIndex,
                 ownerChapterId,
                 operationTargetsOwnOriginal,
-                cancellationToken: cancellationToken
+                cancellationToken: cancellationToken,
+                invalidateProtectedOriginals: false
             );
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
             MarkSafetyArtifactsDirty(library, scanCache);
-            if (deleteDecision.Action == ArchiveMutationDecision.Proceed)
-            {
-                scanCache?.ApplySuccessfulFileDelete(path);
-                return true;
-            }
+            epoch.InvalidateFilenameMapsForPaths(path);
+            scanCache?.InvalidateFilenameIndexesForPaths(path);
+            throw;
+        }
+        catch (Exception ex)
+        {
+            MarkSafetyArtifactsDirty(library, scanCache);
+            epoch.Poison();
+            scanCache?.InvalidateFilenameIndexesForPaths(path);
+            logger.LogWarning(
+                ex,
+                "Could not delete archive '{Path}' during {Operation}. Preserving it.",
+                path,
+                operation
+            );
+            return false;
+        }
 
-            if (
-                deleteDecision.Action == ArchiveMutationDecision.Refuse
-                && index.IsStale
-                && attempt + 1 < MaxOriginalIndexRefreshAttempts
-            )
-            {
-                index = await GetOriginalArchiveIndexAsync(
-                    context,
-                    library,
-                    cancellationToken,
-                    scanCache
-                );
-                continue;
-            }
+        MarkSafetyArtifactsDirty(library, scanCache);
+        if (decision.Action == ArchiveMutationDecision.Proceed)
+        {
+            scanCache?.ApplySuccessfulFileDelete(path);
+            epoch.ApplyFileDelete(path);
+            return true;
+        }
 
-            break;
+        if (decision.Action == ArchiveMutationDecision.Preserve)
+        {
+            epoch.Poison();
+        }
+        else
+        {
+            epoch.InvalidateFilenameMapsForPaths(path);
         }
 
         scanCache?.InvalidateFilenameIndexesForPaths(path);
@@ -1684,7 +2054,7 @@ public partial class LibraryIntegrityChecker(
             "Could not delete archive '{Path}' during {Operation}: {Reason}. Preserving it.",
             path,
             operation,
-            deleteDecision.Reason
+            decision.Reason
         );
         return false;
     }
@@ -1709,79 +2079,94 @@ public partial class LibraryIntegrityChecker(
             return false;
         }
 
-        bool EvaluatePath(OriginalArchiveIndex currentIndex) =>
-            EvaluateOriginalGuard(
-                currentIndex,
-                path,
-                ownerChapterId,
-                operationTargetsOwnOriginal,
-                operation
+        (OriginalArchiveIndex? epochIndex, LibraryScanCache.LibraryMutationCommitEpoch? epoch) =
+            await EnsureMutationEpochAsync(context, library, scanCache, cancellationToken);
+        if (epochIndex is null || epoch is null)
+        {
+            logger.LogWarning(
+                "Refusing {Operation} for archive '{Path}': a fresh complete original archive index under the library mutation gate is unavailable.",
+                operation,
+                path
             );
-
-        (OriginalArchiveIndex index, bool initiallyAllowed) =
-            await TryEvaluateWithFreshOriginalIndexAsync(
-                context,
-                library,
-                scanCache,
-                EvaluatePath,
-                cancellationToken
-            );
-        if (!initiallyAllowed)
-        {
-            return false;
-        }
-
-        using IDisposable gate = await ChapterArchiveWriteGate.AcquireAsync(
-            [path],
-            cancellationToken
-        );
-        using IDisposable permit = ArchiveMutationPermit.CreateScope([path]);
-        (index, bool allowedUnderGate) = await TryEvaluateWithFreshOriginalIndexAsync(
-            context,
-            library,
-            scanCache,
-            EvaluatePath,
-            cancellationToken
-        );
-        if (!allowedUnderGate)
-        {
-            return false;
-        }
-
-        (index, bool finalAllowed) = await TryEvaluateWithFreshOriginalIndexAsync(
-            context,
-            library,
-            scanCache,
-            EvaluatePath,
-            cancellationToken
-        );
-        if (!finalAllowed)
-        {
+            scanCache?.InvalidateFilenameIndexesForPaths(path);
             return false;
         }
 
         try
         {
-            bool fixedExtensions = cbzConverter.FixImageExtensionsInCbz(path);
-            MarkSafetyArtifactsDirty(library, scanCache);
-            if (!fixedExtensions)
+            bool EvaluatePath(OriginalArchiveIndex currentIndex) =>
+                EvaluateOriginalGuard(
+                    currentIndex,
+                    path,
+                    ownerChapterId,
+                    operationTargetsOwnOriginal,
+                    operation
+                );
+
+            if (!EvaluatePath(epochIndex))
             {
                 scanCache?.InvalidateFilenameIndexesForPaths(path);
+                epoch.InvalidateFilenameMapsForPaths(path);
+                return false;
             }
 
-            return fixedExtensions;
-        }
-        catch (Exception ex)
-        {
-            MarkSafetyArtifactsDirty(library, scanCache);
-            scanCache?.InvalidateFilenameIndexesForPaths(path);
-            logger.LogWarning(
-                ex,
-                "Failed to fix image extensions in {Operation} archive '{Path}'. Continuing with other checks.",
-                operation,
-                path
+            // Path gate + permit are acquired after the epoch's library gate.
+            using IDisposable gate = await ChapterArchiveWriteGate.AcquireAsync(
+                [path],
+                cancellationToken
             );
-            return false;
+            using IDisposable permit = ArchiveMutationPermit.CreateScope([path]);
+            OriginalArchiveIndex? currentIndex = epoch.CurrentIndex;
+            if (currentIndex is null || !EvaluatePath(currentIndex))
+            {
+                epoch.InvalidateFilenameMapsForPaths(path);
+                return false;
+            }
+
+            string? movedConflict = epoch.FindMovedOriginalConflict(
+                path,
+                currentIndex,
+                ownerChapterId
+            );
+            if (movedConflict is not null)
+            {
+                logger.LogWarning(
+                    "Preserving archive during {Operation}: {Reason}.",
+                    operation,
+                    movedConflict
+                );
+                return false;
+            }
+
+            try
+            {
+                bool fixedExtensions = cbzConverter.FixImageExtensionsInCbz(path);
+                MarkSafetyArtifactsDirty(library, scanCache);
+                if (!fixedExtensions)
+                {
+                    scanCache?.InvalidateFilenameIndexesForPaths(path);
+                    epoch.InvalidateFilenameMapsForPaths(path);
+                }
+
+                return fixedExtensions;
+            }
+            catch (Exception ex)
+            {
+                MarkSafetyArtifactsDirty(library, scanCache);
+                scanCache?.InvalidateFilenameIndexesForPaths(path);
+                epoch.InvalidateFilenameMapsForPaths(path);
+                logger.LogWarning(
+                    ex,
+                    "Failed to fix image extensions in {Operation} archive '{Path}'. Continuing with other checks.",
+                    operation,
+                    path
+                );
+                return false;
+            }
+        }
+        finally
+        {
+            await DisposeTransientEpochAsync(epoch);
         }
     }
 
@@ -2008,79 +2393,99 @@ public partial class LibraryIntegrityChecker(
             );
         }
 
-        bool EvaluatePath(OriginalArchiveIndex currentIndex) =>
-            EvaluateOriginalGuard(
-                currentIndex,
-                filePath,
-                ownerChapterId,
-                operationTargetsOwnOriginal,
-                "metadata write"
-            );
-
-        (OriginalArchiveIndex index, bool initiallyAllowed) =
-            await TryEvaluateWithFreshOriginalIndexAsync(
-                context,
-                library,
-                scanCache,
-                EvaluatePath,
-                cancellationToken
-            );
-        if (!initiallyAllowed)
+        (OriginalArchiveIndex? epochIndex, LibraryScanCache.LibraryMutationCommitEpoch? epoch) =
+            await EnsureMutationEpochAsync(context, library, scanCache, cancellationToken);
+        if (epochIndex is null || epoch is null)
         {
             return MetadataEnsureResult.Failed(
-                $"the archive '{filePath}' was refused by original archive protection"
+                $"the archive '{filePath}' was refused by original archive protection because a fresh complete original archive index is unavailable"
             );
         }
 
-        MetadataEnsureResult metadataResult = MetadataEnsureResult.Failed(
-            "metadata update was not attempted"
-        );
-        for (int attempt = 0; attempt < MaxOriginalIndexRefreshAttempts; attempt++)
+        try
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            metadataResult = await UpscaledChapterFileHelper.EnsureSeriesMetadataAsync(
-                metadataHandling,
-                logger,
-                filePath,
-                expectedSeries,
-                cancellationToken,
-                index,
-                ownerChapterId,
-                operationTargetsOwnOriginal
-            );
-            if (
-                metadataResult.IsSatisfied
-                || !index.IsStale
-                || attempt + 1 >= MaxOriginalIndexRefreshAttempts
-                || !(
-                    metadataResult.Reason?.Contains("stale", StringComparison.OrdinalIgnoreCase)
-                    ?? false
-                )
-            )
+            bool EvaluatePath(OriginalArchiveIndex currentIndex) =>
+                EvaluateOriginalGuard(
+                    currentIndex,
+                    filePath,
+                    ownerChapterId,
+                    operationTargetsOwnOriginal,
+                    "metadata write"
+                );
+
+            if (!EvaluatePath(epochIndex))
             {
-                break;
+                scanCache?.InvalidateFilenameIndexesForPaths(filePath);
+                epoch.InvalidateFilenameMapsForPaths(filePath);
+                return MetadataEnsureResult.Failed(
+                    $"the archive '{filePath}' was refused by original archive protection"
+                );
             }
 
-            (index, bool retryAllowed) = await TryEvaluateWithFreshOriginalIndexAsync(
-                context,
-                library,
-                scanCache,
-                EvaluatePath,
+            // Path gate + permit are acquired after the epoch's library gate; the boundary's
+            // nested metadata call is permit-aware so it reuses the held permit.
+            using IDisposable gate = await ChapterArchiveWriteGate.AcquireAsync(
+                [filePath],
                 cancellationToken
             );
-            if (!retryAllowed)
+            using IDisposable permit = ArchiveMutationPermit.CreateScope([filePath]);
+            OriginalArchiveIndex? currentIndex = epoch.CurrentIndex;
+            if (currentIndex is null)
             {
-                break;
+                return MetadataEnsureResult.Failed(
+                    $"the archive '{filePath}' was refused by original archive protection because the fresh original archive index became unavailable"
+                );
             }
-        }
 
-        MarkSafetyArtifactsDirty(library, scanCache);
-        if (!metadataResult.IsSatisfied)
+            if (!EvaluatePath(currentIndex))
+            {
+                return MetadataEnsureResult.Failed(
+                    $"the archive '{filePath}' was refused by original archive protection"
+                );
+            }
+
+            string? movedConflict = epoch.FindMovedOriginalConflict(
+                filePath,
+                currentIndex,
+                ownerChapterId
+            );
+            if (movedConflict is not null)
+            {
+                logger.LogWarning(
+                    "Preserving archive '{Path}' during metadata write: {Reason}.",
+                    filePath,
+                    movedConflict
+                );
+                scanCache?.InvalidateFilenameIndexesForPaths(filePath);
+                epoch.InvalidateFilenameMapsForPaths(filePath);
+                return MetadataEnsureResult.Failed(movedConflict);
+            }
+
+            MetadataEnsureResult metadataResult =
+                await UpscaledChapterFileHelper.EnsureSeriesMetadataAsync(
+                    metadataHandling,
+                    logger,
+                    filePath,
+                    expectedSeries,
+                    cancellationToken,
+                    currentIndex,
+                    ownerChapterId,
+                    operationTargetsOwnOriginal
+                );
+
+            MarkSafetyArtifactsDirty(library, scanCache);
+            if (!metadataResult.IsSatisfied)
+            {
+                scanCache?.InvalidateFilenameIndexesForPaths(filePath);
+                epoch.InvalidateFilenameMapsForPaths(filePath);
+            }
+
+            return metadataResult;
+        }
+        finally
         {
-            scanCache?.InvalidateFilenameIndexesForPaths(filePath);
+            await DisposeTransientEpochAsync(epoch);
         }
-
-        return metadataResult;
     }
 
     internal async Task<bool> PagesEqualSafeAsync(string? originalPath, string? upscaledPath)
@@ -2122,6 +2527,14 @@ public partial class LibraryIntegrityChecker(
     }
 
     private sealed record ChapterOriginalPath(int ChapterId, string Path);
+
+    private sealed record MissingChapterIntent(
+        int ChapterId,
+        int MangaId,
+        string RelativePath,
+        string FileName,
+        bool IsUpscaled
+    );
 
     private sealed record ChapterPathRow(
         int Id,
@@ -2168,6 +2581,355 @@ public partial class LibraryIntegrityChecker(
         private readonly ConcurrentDictionary<string, RootFilenameEntry> _rootFilenameIndexes = new(
             StringComparer.Ordinal
         );
+        private readonly ConcurrentDictionary<int, MutationEpochEntry> _mutationEpochs = new();
+        private readonly ConcurrentDictionary<
+            int,
+            CandidateOwnershipSnapshotEntry
+        > _candidateOwnershipSnapshots = new();
+        private readonly object _missingSync = new();
+        private readonly Dictionary<int, MissingChapterIntent> _missingIntents = new();
+        private int _disposed;
+
+        public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
+
+        /// <summary>
+        /// Records a deferred missing-chapter removal intent observed during analysis. Deduplicated
+        /// by chapter id; thread-safe for parallel chapter scans.
+        /// </summary>
+        public void RecordMissingChapter(
+            int chapterId,
+            int mangaId,
+            string relativePath,
+            string fileName,
+            bool isUpscaled
+        )
+        {
+            lock (_missingSync)
+            {
+                _missingIntents[chapterId] = new MissingChapterIntent(
+                    chapterId,
+                    mangaId,
+                    relativePath,
+                    fileName,
+                    isUpscaled
+                );
+            }
+        }
+
+        /// <summary>Atomically drains all deferred missing-chapter removal intents.</summary>
+        public List<MissingChapterIntent> TakeMissingChapterIntents()
+        {
+            lock (_missingSync)
+            {
+                var intents = new List<MissingChapterIntent>(_missingIntents.Values);
+                _missingIntents.Clear();
+                return intents;
+            }
+        }
+
+        /// <summary>
+        /// Marks every cached original index and root filename index stale/invalidated and drops
+        /// the candidate-ownership title snapshot cache. Called when a destructive mutation epoch is
+        /// created so no cached authorization survives across the epoch boundary.
+        /// </summary>
+        public void InvalidateCachesForMutationEpoch()
+        {
+            foreach (CachedOriginalArchiveIndex cached in OriginalIndexes.Values)
+            {
+                cached.Invalidate();
+            }
+
+            foreach (RootFilenameEntry entry in _rootFilenameIndexes.Values)
+            {
+                lock (entry.Sync)
+                {
+                    entry.Dirty = true;
+                }
+            }
+
+            _candidateOwnershipSnapshots.Clear();
+        }
+
+        /// <summary>
+        /// Returns the library's candidate-ownership title snapshot, building it at most once per
+        /// library per cache lifetime (until invalidated by a mutation epoch). Building it once
+        /// makes per-candidate ownership checks O(own titles) instead of O(all series titles).
+        /// </summary>
+        public async Task<CandidateOwnershipTitleSnapshot> GetCandidateOwnershipTitleSnapshotAsync(
+            ApplicationDbContext context,
+            Library library,
+            IntegrityCounters counters,
+            CancellationToken cancellationToken
+        )
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (library.Id == 0)
+            {
+                List<Manga> uncached = await LoadLibraryGraphAsync(
+                    context,
+                    library,
+                    cancellationToken
+                );
+                counters.IncrementOwnershipSnapshotBuild();
+                return BuildCandidateOwnershipTitleSnapshot(uncached);
+            }
+
+            CandidateOwnershipSnapshotEntry entry = _candidateOwnershipSnapshots.GetOrAdd(
+                library.Id,
+                static _ => new CandidateOwnershipSnapshotEntry()
+            );
+            lock (entry.Sync)
+            {
+                if (entry.Value is { } cached)
+                {
+                    return cached;
+                }
+            }
+
+            await entry.Gate.WaitAsync(cancellationToken);
+            try
+            {
+                lock (entry.Sync)
+                {
+                    if (entry.Value is { } cached)
+                    {
+                        return cached;
+                    }
+                }
+
+                List<Manga> mangas = await GetLibraryGraphAsync(
+                    context,
+                    library,
+                    cancellationToken
+                );
+                CandidateOwnershipTitleSnapshot snapshot = BuildCandidateOwnershipTitleSnapshot(
+                    mangas
+                );
+                counters.IncrementOwnershipSnapshotBuild();
+                lock (entry.Sync)
+                {
+                    entry.Value ??= snapshot;
+                    return entry.Value;
+                }
+            }
+            finally
+            {
+                entry.Gate.Release();
+            }
+        }
+
+        public async Task<(
+            OriginalArchiveIndex? Index,
+            LibraryMutationCommitEpoch? Epoch
+        )> EnsureMutationEpochAsync(
+            ApplicationDbContext context,
+            Library library,
+            IntegrityCounters counters,
+            CancellationToken cancellationToken
+        )
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            MutationEpochEntry entry = _mutationEpochs.GetOrAdd(
+                library.Id,
+                static _ => new MutationEpochEntry()
+            );
+            await entry.Gate.WaitAsync(cancellationToken);
+            try
+            {
+                LibraryMutationCommitEpoch? existing;
+                lock (entry.Sync)
+                {
+                    existing = entry.Epoch;
+                }
+
+                if (existing is not null)
+                {
+                    if (existing.IsDisposed)
+                    {
+                        lock (entry.Sync)
+                        {
+                            existing = null;
+                            entry.Epoch = null;
+                        }
+                    }
+                    else if (!existing.IsUsable)
+                    {
+                        bool reloaded = await existing.TryReloadFreshAsync(
+                            context,
+                            cancellationToken
+                        );
+                        return (reloaded ? existing.CurrentIndex : null, existing);
+                    }
+                    else
+                    {
+                        return (existing.CurrentIndex, existing);
+                    }
+                }
+
+                (LibraryMutationCommitEpoch? createdEpoch, OriginalArchiveIndex? createdIndex, _) =
+                    await LibraryMutationCommitEpoch.CreateAsync(
+                        this,
+                        context,
+                        library,
+                        counters,
+                        cancellationToken
+                    );
+                if (createdEpoch is null || createdIndex is null)
+                {
+                    return (null, null);
+                }
+
+                lock (entry.Sync)
+                {
+                    entry.Epoch = createdEpoch;
+                }
+
+                return (createdIndex, createdEpoch);
+            }
+            finally
+            {
+                entry.Gate.Release();
+            }
+        }
+
+        public LibraryMutationCommitEpoch? GetActiveMutationEpoch(int libraryId)
+        {
+            if (!_mutationEpochs.TryGetValue(libraryId, out MutationEpochEntry? entry))
+            {
+                return null;
+            }
+
+            lock (entry.Sync)
+            {
+                return entry.Epoch;
+            }
+        }
+
+        public void PoisonActiveMutationEpoch(int libraryId)
+        {
+            GetActiveMutationEpoch(libraryId)?.Poison();
+        }
+
+        public void PoisonActiveMutationEpochIfSame(int libraryId, LibraryMutationCommitEpoch epoch)
+        {
+            if (!_mutationEpochs.TryGetValue(libraryId, out MutationEpochEntry? entry))
+            {
+                return;
+            }
+
+            lock (entry.Sync)
+            {
+                if (ReferenceEquals(entry.Epoch, epoch))
+                {
+                    entry.Epoch = null;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Disposes and drops every active mutation epoch owned by this cache. Releasing the epoch
+        /// releases its library mutation gate and invalidates its snapshot; idempotent.
+        /// </summary>
+        public async Task ReleaseMutationEpochsAsync()
+        {
+            var epochs = new List<LibraryMutationCommitEpoch>();
+            foreach (KeyValuePair<int, MutationEpochEntry> pair in _mutationEpochs.ToArray())
+            {
+                lock (pair.Value.Sync)
+                {
+                    if (pair.Value.Epoch is { } epoch)
+                    {
+                        pair.Value.Epoch = null;
+                        epochs.Add(epoch);
+                    }
+                }
+            }
+
+            foreach (LibraryMutationCommitEpoch epoch in epochs)
+            {
+                await epoch.DisposeAsync();
+            }
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
+
+            ReleaseMutationEpochsAsync().GetAwaiter().GetResult();
+            OriginalIndexes.Clear();
+            _libraryGraphs.Clear();
+            _ownedSeriesTitles.Clear();
+            _rootGuards.Clear();
+            _safetySurfaces.Clear();
+            _resolvedRoots.Clear();
+            _rootFilenameIndexes.Clear();
+            _candidateOwnershipSnapshots.Clear();
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
+
+            await ReleaseMutationEpochsAsync();
+            OriginalIndexes.Clear();
+            _libraryGraphs.Clear();
+            _ownedSeriesTitles.Clear();
+            _rootGuards.Clear();
+            _safetySurfaces.Clear();
+            _resolvedRoots.Clear();
+            _rootFilenameIndexes.Clear();
+            _candidateOwnershipSnapshots.Clear();
+        }
+
+        internal static CandidateOwnershipTitleSnapshot BuildCandidateOwnershipTitleSnapshot(
+            IReadOnlyList<Manga> libraryMangas
+        )
+        {
+            var snapshot = new CandidateOwnershipTitleSnapshot();
+            foreach (Manga libraryManga in libraryMangas)
+            {
+                var owned = new MangaOwnedTitleSet();
+                foreach (string title in EnumerateMangaTitles(libraryManga))
+                {
+                    if (string.IsNullOrEmpty(title))
+                    {
+                        continue;
+                    }
+
+                    owned.SeriesTitles.Add(title);
+                    owned.TitleDirectories.Add(PathEscaper.EscapeDirectoryName(title));
+                    owned.TitleDirectories.Add(title);
+                }
+
+                if (libraryManga.Id != 0 && !snapshot.MangaOwnedTitles.ContainsKey(libraryManga.Id))
+                {
+                    snapshot.MangaOwnedTitles[libraryManga.Id] = owned;
+                }
+
+                foreach (string title in owned.SeriesTitles)
+                {
+                    snapshot.SeriesTitleMangaCounts.TryGetValue(title, out int titleCount);
+                    snapshot.SeriesTitleMangaCounts[title] = titleCount + 1;
+                }
+
+                foreach (string directory in owned.TitleDirectories)
+                {
+                    snapshot.TitleDirectoryMangaCounts.TryGetValue(
+                        directory,
+                        out int directoryCount
+                    );
+                    snapshot.TitleDirectoryMangaCounts[directory] = directoryCount + 1;
+                }
+            }
+
+            return snapshot;
+        }
 
         public async Task<List<Manga>> GetLibraryGraphAsync(
             ApplicationDbContext context,
@@ -2600,32 +3362,6 @@ public partial class LibraryIntegrityChecker(
             }
         }
 
-        public RootFilenameCandidateSnapshot RebuildRootByFileName(string root, string? fileName)
-        {
-            string key = NormalizeRootKey(root);
-            RootFilenameEntry entry = _rootFilenameIndexes.GetOrAdd(key, _ => new RootFilenameEntry(
-                root
-            ));
-            lock (entry.Sync)
-            {
-                if (entry.Index is null || entry.Dirty)
-                {
-                    entry.Rebuild();
-                }
-
-                if (entry.Index is { Complete: true } && !entry.MissingVerified)
-                {
-                    // Verify the complete map once per clean scan generation before authorizing
-                    // Missing. Reuse that verification for later clean misses until an uncertain
-                    // or filesystem-changing operation dirties this root again.
-                    entry.Rebuild();
-                    entry.MissingVerified = entry.Index?.Complete == true;
-                }
-
-                return entry.Snapshot(fileName);
-            }
-        }
-
         public void ApplySuccessfulFileMove(string? sourcePath, string? targetPath)
         {
             if (string.IsNullOrWhiteSpace(sourcePath) || string.IsNullOrWhiteSpace(targetPath))
@@ -2652,7 +3388,6 @@ public partial class LibraryIntegrityChecker(
                     if (entry.Index is null || !entry.Index.Complete)
                     {
                         entry.Dirty = true;
-                        entry.MissingVerified = false;
                         continue;
                     }
 
@@ -2688,39 +3423,10 @@ public partial class LibraryIntegrityChecker(
                     if (entry.Index is null || !entry.Index.Complete)
                     {
                         entry.Dirty = true;
-                        entry.MissingVerified = false;
                         continue;
                     }
 
                     RemovePath(entry.Index.Map, path);
-                }
-            }
-        }
-
-        public void ApplySuccessfulFileCreate(string? path)
-        {
-            if (string.IsNullOrWhiteSpace(path))
-            {
-                return;
-            }
-
-            foreach (RootFilenameEntry entry in SnapshotFilenameEntries())
-            {
-                if (!IsPathUnderRoot(path, entry.Root))
-                {
-                    continue;
-                }
-
-                lock (entry.Sync)
-                {
-                    if (entry.Index is null || !entry.Index.Complete)
-                    {
-                        entry.Dirty = true;
-                        entry.MissingVerified = false;
-                        continue;
-                    }
-
-                    AddPath(entry.Index.Map, path);
                 }
             }
         }
@@ -2750,7 +3456,6 @@ public partial class LibraryIntegrityChecker(
                     if (entry.Index is not null)
                     {
                         entry.Dirty = true;
-                        entry.MissingVerified = false;
                     }
                 }
             }
@@ -2905,7 +3610,6 @@ public partial class LibraryIntegrityChecker(
             public readonly string Root;
             public RootFilenameData? Index;
             public bool Dirty;
-            public bool MissingVerified;
             public long Sequence;
 
             public RootFilenameEntry(string root)
@@ -2915,9 +3619,8 @@ public partial class LibraryIntegrityChecker(
 
             public void Rebuild()
             {
-                Index = Build(Root);
+                Index = BuildRootFilenameData(Root);
                 Dirty = false;
-                MissingVerified = false;
                 Sequence++;
             }
 
@@ -2928,57 +3631,1419 @@ public partial class LibraryIntegrityChecker(
                     return new([], Complete: false, Error: null, Sequence);
                 }
 
-                IReadOnlyList<string> paths =
-                    !string.IsNullOrEmpty(fileName)
-                    && Index.Map.TryGetValue(fileName, out List<string>? list)
-                    && list.Count > 0
-                        ? list.ToArray()
-                        : Array.Empty<string>();
-                return new(paths, Index.Complete, Index.Error, Sequence);
+                return Index.CreateSnapshot(fileName, Sequence);
             }
+        }
 
-            private static RootFilenameData Build(string root)
+        private static RootFilenameData BuildRootFilenameData(string root)
+        {
+            LibraryIntegrityChecker.RootFilenameMapBuildLog.Value?.Add(root);
+            var map = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+            bool complete = false;
+            Exception? error = null;
+            try
             {
-                LibraryIntegrityChecker.RootFilenameMapBuildLog.Value?.Add(root);
-                var map = new Dictionary<string, List<string>>(StringComparer.Ordinal);
-                bool complete = false;
-                Exception? error = null;
-                try
-                {
-                    foreach (
-                        string entry in Directory.EnumerateFileSystemEntries(
-                            root,
-                            "*",
-                            SearchOption.AllDirectories
-                        )
+                foreach (
+                    string entry in Directory.EnumerateFileSystemEntries(
+                        root,
+                        "*",
+                        SearchOption.AllDirectories
                     )
+                )
+                {
+                    string name = Path.GetFileName(entry);
+                    if (!map.TryGetValue(name, out List<string>? list))
                     {
-                        string name = Path.GetFileName(entry);
-                        if (!map.TryGetValue(name, out List<string>? list))
-                        {
-                            list = [];
-                            map.Add(name, list);
-                        }
-
-                        list.Add(entry);
+                        list = [];
+                        map.Add(name, list);
                     }
 
-                    complete = true;
-                }
-                catch (Exception ex)
-                {
-                    error = ex;
+                    list.Add(entry);
                 }
 
-                return new RootFilenameData(map, complete, error);
+                complete = true;
             }
+            catch (Exception ex)
+            {
+                error = ex;
+            }
+
+            return new RootFilenameData(map, complete, error);
         }
 
         private sealed record RootFilenameData(
             Dictionary<string, List<string>> Map,
             bool Complete,
             Exception? Error
-        );
+        )
+        {
+            public RootFilenameCandidateSnapshot CreateSnapshot(string? fileName, long sequence)
+            {
+                IReadOnlyList<string> paths =
+                    !string.IsNullOrEmpty(fileName)
+                    && Map.TryGetValue(fileName, out List<string>? list)
+                    && list.Count > 0
+                        ? list.ToArray()
+                        : Array.Empty<string>();
+                return new(paths, Complete, Error, sequence);
+            }
+        }
+
+        private sealed class MutationEpochEntry
+        {
+            public readonly object Sync = new();
+            public readonly SemaphoreSlim Gate = new(1, 1);
+            public LibraryMutationCommitEpoch? Epoch;
+        }
+
+        private sealed class CandidateOwnershipSnapshotEntry
+        {
+            public readonly object Sync = new();
+            public readonly SemaphoreSlim Gate = new(1, 1);
+            public CandidateOwnershipTitleSnapshot? Value;
+        }
+
+        private sealed class EpochRootFilenameState
+        {
+            public readonly object Sync = new();
+            public required string Root { get; init; }
+            public RootFilenameData? Data;
+            public bool Dirty;
+            public long Sequence;
+        }
+
+        /// <summary>
+        /// A library-wide commit epoch held for the remainder of a destructive top-level scan. It
+        /// owns the library mutation gate lease, one fresh complete original archive index, and lazy
+        /// complete per-root filename maps that receive the same move/delete/create deltas as the
+        /// filesystem mutations. Cooperating in-process writers are serialised by the library gate
+        /// and the archive mutation boundary; external writers can still race the filesystem between
+        /// the fresh load and a mutation, which is why evaluation remains fail-closed on any
+        /// incomplete or unverifiable state.
+        /// </summary>
+        internal sealed class LibraryMutationCommitEpoch : IAsyncDisposable, IDisposable
+        {
+            private readonly object _sync = new();
+            private readonly SemaphoreSlim _reloadGate = new(1, 1);
+            private readonly LibraryScanCache? _cache;
+            private readonly Library _library;
+            private readonly IntegrityCounters _counters;
+            private readonly LibraryArchiveMutationLease _lease;
+            private readonly object _rootMapsSync = new();
+            private readonly Dictionary<string, EpochRootFilenameState> _rootMaps = new(
+                StringComparer.Ordinal
+            );
+            private OriginalArchiveIndex? _index;
+            private bool _poisoned;
+            private bool _disposed;
+
+            /// <summary>
+            /// Fresh chapter id -> normalized expected original row path inventory loaded once at
+            /// epoch creation (and refreshed on a poison reload). Used only to detect a missing
+            /// DB row path whose original may have been renamed/moved onto a mutation candidate.
+            /// All access happens under <see cref="_sync" />.
+            /// </summary>
+            private Dictionary<int, string> RowPathByChapter { get; set; } = new();
+
+            /// <summary>
+            /// Fresh chapter id -> manga id loaded with the row path inventory so moved-original
+            /// conflict detection can be scoped to the candidate's owning series. All access happens
+            /// under <see cref="_sync" />.
+            /// </summary>
+            private Dictionary<int, int> RowMangaIdByChapter { get; set; } = new();
+
+            private sealed record RowPathInventory(
+                Dictionary<int, string> Paths,
+                Dictionary<int, int> MangaIds
+            );
+
+            private LibraryMutationCommitEpoch(
+                LibraryScanCache? cache,
+                Library library,
+                IntegrityCounters counters,
+                LibraryArchiveMutationLease lease,
+                OriginalArchiveIndex index,
+                RowPathInventory rowPathInventory
+            )
+            {
+                _cache = cache;
+                _library = library;
+                _counters = counters;
+                _lease = lease;
+                _index = index;
+                RowPathByChapter = rowPathInventory.Paths;
+                RowMangaIdByChapter = rowPathInventory.MangaIds;
+                IsTransient = cache is null;
+            }
+
+            public bool IsTransient { get; }
+
+            public int LibraryId => _library.Id;
+
+            public bool IsDisposed
+            {
+                get
+                {
+                    lock (_sync)
+                    {
+                        return _disposed;
+                    }
+                }
+            }
+
+            public bool IsUsable => CurrentIndex is not null;
+
+            public bool IsPoisoned
+            {
+                get
+                {
+                    lock (_sync)
+                    {
+                        return _poisoned;
+                    }
+                }
+            }
+
+            public OriginalArchiveIndex? CurrentIndex
+            {
+                get
+                {
+                    lock (_sync)
+                    {
+                        if (_disposed || _poisoned)
+                        {
+                            return null;
+                        }
+
+                        OriginalArchiveIndex? current = _index;
+                        if (current is null || current.IsStale || !current.IsComplete)
+                        {
+                            return null;
+                        }
+
+                        return current;
+                    }
+                }
+            }
+
+            internal static async Task<(
+                LibraryMutationCommitEpoch? Epoch,
+                OriginalArchiveIndex? Index,
+                string? FailureReason
+            )> CreateAsync(
+                LibraryScanCache? cache,
+                ApplicationDbContext context,
+                Library library,
+                IntegrityCounters counters,
+                CancellationToken cancellationToken
+            )
+            {
+                LibraryArchiveMutationLease lease;
+                try
+                {
+                    lease = await LibraryArchiveMutationGate.AcquireAsync(
+                        [library.NotUpscaledLibraryPath, library.UpscaledLibraryPath],
+                        cancellationToken
+                    );
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    return (
+                        null,
+                        null,
+                        $"could not acquire the library mutation gate: {ex.Message}"
+                    );
+                }
+
+                bool leaseReleasedAndMarked = false;
+                async Task ReleaseLeaseAndMarkMutationAsync()
+                {
+                    if (leaseReleasedAndMarked)
+                    {
+                        return;
+                    }
+
+                    leaseReleasedAndMarked = true;
+                    // Mark while the lease still holds the library gate so a waiting boundary cannot
+                    // acquire the gate and validate a stale snapshot against the old version; the
+                    // lease is still released even if marking throws. The local flag ensures inner
+                    // handlers plus the outer catch never double-mark a failed epoch creation.
+                    try
+                    {
+                        LibraryArchiveMutationGate.MarkLibraryMutated([
+                            library.NotUpscaledLibraryPath,
+                            library.UpscaledLibraryPath,
+                        ]);
+                    }
+                    finally
+                    {
+                        await lease.DisposeAsync();
+                    }
+                }
+
+                try
+                {
+                    cache?.InvalidateCachesForMutationEpoch();
+                    counters.IncrementEpochIndexLoad();
+                    OriginalArchiveIndex loaded;
+                    try
+                    {
+                        loaded = await OriginalArchiveIndex.LoadForLibraryAsync(
+                            context,
+                            library,
+                            cancellationToken
+                        );
+                    }
+                    catch (OperationCanceledException)
+                        when (cancellationToken.IsCancellationRequested)
+                    {
+                        await ReleaseLeaseAndMarkMutationAsync();
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        await ReleaseLeaseAndMarkMutationAsync();
+                        return (
+                            null,
+                            null,
+                            $"could not load a fresh original archive index: {ex.Message}"
+                        );
+                    }
+
+                    if (loaded is null)
+                    {
+                        await ReleaseLeaseAndMarkMutationAsync();
+                        return (null, null, "the fresh original archive index was null");
+                    }
+
+                    if (loaded.IsStale || !loaded.IsComplete)
+                    {
+                        string reason = loaded.IsStale
+                            ? "the fresh original archive index is already stale"
+                            : $"the fresh original archive index is incomplete ({loaded.FailureReason ?? "unknown load failure"})";
+                        loaded.Invalidate();
+                        await ReleaseLeaseAndMarkMutationAsync();
+                        return (null, null, reason);
+                    }
+
+                    RowPathInventory rowPaths;
+                    try
+                    {
+                        rowPaths = await LoadRowPathInventoryAsync(
+                            context,
+                            library,
+                            cancellationToken
+                        );
+                    }
+                    catch (OperationCanceledException)
+                        when (cancellationToken.IsCancellationRequested)
+                    {
+                        loaded.Invalidate();
+                        await ReleaseLeaseAndMarkMutationAsync();
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        loaded.Invalidate();
+                        await ReleaseLeaseAndMarkMutationAsync();
+                        return (
+                            null,
+                            null,
+                            $"could not load the fresh chapter row path inventory: {ex.Message}"
+                        );
+                    }
+
+                    counters.IncrementEpochCreate();
+                    var epoch = new LibraryMutationCommitEpoch(
+                        cache,
+                        library,
+                        counters,
+                        lease,
+                        loaded,
+                        rowPaths
+                    );
+                    return (epoch, loaded, null);
+                }
+                catch
+                {
+                    await ReleaseLeaseAndMarkMutationAsync();
+                    throw;
+                }
+            }
+
+            private static async Task<RowPathInventory> LoadRowPathInventoryAsync(
+                ApplicationDbContext context,
+                Library library,
+                CancellationToken cancellationToken
+            )
+            {
+                var paths = new Dictionary<int, string>();
+                var mangaIds = new Dictionary<int, int>();
+                string? notRoot = library.NotUpscaledLibraryPath;
+                if (string.IsNullOrWhiteSpace(notRoot))
+                {
+                    return new RowPathInventory(paths, mangaIds);
+                }
+
+                var rows = await context
+                    .Chapters.AsNoTracking()
+                    .Where(c => c.Manga!.Library!.Id == library.Id)
+                    .Select(c => new
+                    {
+                        c.Id,
+                        c.MangaId,
+                        c.RelativePath,
+                    })
+                    .ToListAsync(cancellationToken);
+                foreach (var row in rows)
+                {
+                    if (row.Id <= 0 || string.IsNullOrWhiteSpace(row.RelativePath))
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        string combined = Path.Combine(notRoot, row.RelativePath);
+                        if (
+                            PhysicalPathResolver.TryNormalizeFullPath(
+                                combined,
+                                out string normalized
+                            )
+                        )
+                        {
+                            paths[row.Id] = normalized;
+                            mangaIds[row.Id] = row.MangaId;
+                        }
+                    }
+                    catch
+                    {
+                        // An unconstructable row path cannot take part in moved-original detection.
+                    }
+                }
+
+                return new RowPathInventory(paths, mangaIds);
+            }
+
+            private static string? NormalizeRowPath(string? path)
+            {
+                if (string.IsNullOrWhiteSpace(path))
+                {
+                    return null;
+                }
+
+                try
+                {
+                    return PhysicalPathResolver.TryNormalizeFullPath(path, out string normalized)
+                        ? normalized
+                        : path;
+                }
+                catch
+                {
+                    return null;
+                }
+            }
+
+            private static StringComparison PathComponentComparison =>
+                OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
+                    ? StringComparison.OrdinalIgnoreCase
+                    : StringComparison.Ordinal;
+
+            private static bool PathComponentEquals(string? left, string? right) =>
+                !string.IsNullOrEmpty(left)
+                && !string.IsNullOrEmpty(right)
+                && string.Equals(left, right, PathComponentComparison);
+
+            /// <summary>
+            /// Returns a fail-closed refusal reason when <paramref name="candidatePath" /> exists and
+            /// may be a protected original that was renamed/moved away from a missing DB row path:
+            /// the candidate neither matches nor aliases any indexed entry (which the index
+            /// evaluation already handles with proper owner/conflict semantics), yet it has the same
+            /// file name as a chapter row path that is now absent from the filesystem. The check is
+            /// scoped to the candidate's series: a row is considered when the mutating
+            /// <paramref name="ownerChapterId" /> is that row's chapter, or when the candidate's
+            /// directory relative to its containing root is owned by that row manga's titles
+            /// (primary/other titles from the fresh index). This closes the concurrent-rename gap a
+            /// fresh DB-path index alone cannot see without refusing unrelated same-named files in
+            /// another series. External writers still have the unavoidable TOCTOU window between
+            /// this check and the filesystem mutation; cooperative in-process writers are serialized
+            /// by the library gate.
+            /// </summary>
+            public string? FindMovedOriginalConflict(
+                string? candidatePath,
+                OriginalArchiveIndex index,
+                int ownerChapterId
+            ) =>
+                FindMovedOriginalConflictCore(
+                    candidatePath,
+                    index,
+                    ignoredRowChapterId: null,
+                    ownerChapterId
+                );
+
+            public string? FindMovedOriginalConflictIgnoringChapter(
+                string? candidatePath,
+                OriginalArchiveIndex index,
+                int ignoredRowChapterId,
+                int ownerChapterId
+            ) =>
+                FindMovedOriginalConflictCore(
+                    candidatePath,
+                    index,
+                    ignoredRowChapterId > 0 ? ignoredRowChapterId : null,
+                    ownerChapterId
+                );
+
+            private string? FindMovedOriginalConflictCore(
+                string? candidatePath,
+                OriginalArchiveIndex index,
+                int? ignoredRowChapterId,
+                int ownerChapterId
+            )
+            {
+                if (string.IsNullOrWhiteSpace(candidatePath) || index is null)
+                {
+                    return null;
+                }
+
+                string? normalizedCandidate = NormalizeRowPath(candidatePath);
+                if (normalizedCandidate is null || !Path.IsPathRooted(normalizedCandidate))
+                {
+                    return null;
+                }
+
+                bool candidateExists;
+                try
+                {
+                    candidateExists =
+                        File.Exists(normalizedCandidate)
+                        || ArchiveFileSafety.IsExistingDirectoryEntryOrLink(normalizedCandidate)
+                        || ArchiveFileSafety.IsUnresolvableLinkEntry(normalizedCandidate);
+                }
+                catch
+                {
+                    return $"candidate '{candidatePath}' could not be inspected for a moved-original conflict; refusing to mutate";
+                }
+
+                if (!candidateExists)
+                {
+                    return null;
+                }
+
+                OriginalAliasResult aliasResult = index.FindSameOrAliasPath(
+                    normalizedCandidate,
+                    excludedChapterId: null
+                );
+                if (aliasResult.Status != OriginalAliasStatus.NoMatch)
+                {
+                    return null;
+                }
+
+                // Candidate directory relative to the configured root that contains it. Unknown
+                // root/directory still supports same-owner refusals; cross-series refusals require
+                // proven series-directory ownership.
+                string candidateDirectory = string.Empty;
+                string? candidateFirstSegment = null;
+                bool candidateRootKnown = false;
+                foreach (
+                    string? rawRoot in new[]
+                    {
+                        _library.NotUpscaledLibraryPath,
+                        _library.UpscaledLibraryPath,
+                    }
+                )
+                {
+                    if (string.IsNullOrWhiteSpace(rawRoot))
+                    {
+                        continue;
+                    }
+
+                    if (
+                        !PhysicalPathResolver.TryNormalizeFullPath(
+                            rawRoot,
+                            out string normalizedRoot
+                        )
+                    )
+                    {
+                        continue;
+                    }
+
+                    if (
+                        !ArchiveFileSafety.IsStrictlyUnderDirectory(
+                            normalizedCandidate,
+                            normalizedRoot
+                        )
+                    )
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        string relative = Path.GetRelativePath(normalizedRoot, normalizedCandidate);
+                        candidateDirectory = Path.GetDirectoryName(relative) ?? string.Empty;
+                        candidateFirstSegment =
+                            LibraryIntegrityFileOperations.GetFirstDirectorySegment(relative);
+                        candidateRootKnown = true;
+                    }
+                    catch
+                    {
+                        candidateDirectory = string.Empty;
+                        candidateFirstSegment = null;
+                        candidateRootKnown = false;
+                    }
+
+                    break;
+                }
+
+                bool CandidateDirectoryOwnedByManga(int mangaId)
+                {
+                    if (!candidateRootKnown || mangaId <= 0)
+                    {
+                        return false;
+                    }
+
+                    IReadOnlyList<string>? titles = index.GetTitlesForManga(mangaId);
+                    if (titles is null || titles.Count == 0)
+                    {
+                        return false;
+                    }
+
+                    foreach (string? title in titles)
+                    {
+                        if (string.IsNullOrEmpty(title))
+                        {
+                            continue;
+                        }
+
+                        string escaped;
+                        try
+                        {
+                            escaped = PathEscaper.EscapeDirectoryName(title);
+                        }
+                        catch
+                        {
+                            escaped = title;
+                        }
+
+                        if (
+                            PathComponentEquals(candidateDirectory, title)
+                            || PathComponentEquals(candidateDirectory, escaped)
+                            || (
+                                candidateFirstSegment is not null
+                                && (
+                                    PathComponentEquals(candidateFirstSegment, title)
+                                    || PathComponentEquals(candidateFirstSegment, escaped)
+                                )
+                            )
+                        )
+                        {
+                            return true;
+                        }
+                    }
+
+                    return false;
+                }
+
+                List<(int ChapterId, string RowPath, int MangaId)> rows;
+                lock (_sync)
+                {
+                    if (_disposed || _poisoned)
+                    {
+                        return null;
+                    }
+
+                    rows = new List<(int, string, int)>(RowPathByChapter.Count);
+                    foreach (KeyValuePair<int, string> pair in RowPathByChapter)
+                    {
+                        RowMangaIdByChapter.TryGetValue(pair.Key, out int rowMangaId);
+                        rows.Add((pair.Key, pair.Value, rowMangaId));
+                    }
+                }
+
+                string candidateFileName;
+                try
+                {
+                    candidateFileName = Path.GetFileName(normalizedCandidate);
+                }
+                catch
+                {
+                    return null;
+                }
+
+                if (string.IsNullOrEmpty(candidateFileName))
+                {
+                    return null;
+                }
+
+                foreach ((int chapterId, string rowPath, int rowMangaId) in rows)
+                {
+                    if (ignoredRowChapterId is int ignored && chapterId == ignored)
+                    {
+                        continue;
+                    }
+
+                    bool sameOwnerChapter = ownerChapterId > 0 && ownerChapterId == chapterId;
+                    if (!sameOwnerChapter && !CandidateDirectoryOwnedByManga(rowMangaId))
+                    {
+                        continue;
+                    }
+
+                    bool rowStillExists;
+                    try
+                    {
+                        rowStillExists =
+                            File.Exists(rowPath)
+                            || ArchiveFileSafety.IsExistingDirectoryEntryOrLink(rowPath)
+                            || ArchiveFileSafety.IsUnresolvableLinkEntry(rowPath);
+                    }
+                    catch
+                    {
+                        // An unverifiable row path is not proven absent; skip the conflict.
+                        rowStillExists = true;
+                    }
+
+                    if (rowStillExists)
+                    {
+                        continue;
+                    }
+
+                    string rowFileName;
+                    try
+                    {
+                        rowFileName = Path.GetFileName(rowPath);
+                    }
+                    catch
+                    {
+                        continue;
+                    }
+
+                    if (
+                        string.IsNullOrEmpty(rowFileName)
+                        || !string.Equals(candidateFileName, rowFileName, PathComponentComparison)
+                    )
+                    {
+                        continue;
+                    }
+
+                    return $"candidate '{candidatePath}' may be the moved original archive expected at '{rowPath}' for chapter {chapterId}; refusing to mutate because the expected path is absent and the candidate has the same file name";
+                }
+
+                return null;
+            }
+
+            public async Task<bool> TryReloadFreshAsync(
+                ApplicationDbContext context,
+                CancellationToken cancellationToken
+            )
+            {
+                await _reloadGate.WaitAsync(cancellationToken);
+                try
+                {
+                    lock (_sync)
+                    {
+                        if (_disposed)
+                        {
+                            return false;
+                        }
+
+                        OriginalArchiveIndex? existing = _index;
+                        if (
+                            !_poisoned
+                            && existing is not null
+                            && !existing.IsStale
+                            && existing.IsComplete
+                        )
+                        {
+                            return true;
+                        }
+                    }
+
+                    OriginalArchiveIndex? loaded;
+                    RowPathInventory rowPaths;
+                    try
+                    {
+                        _counters.IncrementEpochIndexLoad();
+                        loaded = await OriginalArchiveIndex.LoadForLibraryAsync(
+                            context,
+                            _library,
+                            cancellationToken
+                        );
+                        rowPaths = await LoadRowPathInventoryAsync(
+                            context,
+                            _library,
+                            cancellationToken
+                        );
+                    }
+                    catch (OperationCanceledException)
+                        when (cancellationToken.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch
+                    {
+                        lock (_sync)
+                        {
+                            PoisonLocked();
+                        }
+
+                        return false;
+                    }
+
+                    bool usable = loaded is not null && !loaded.IsStale && loaded.IsComplete;
+                    lock (_sync)
+                    {
+                        if (_disposed)
+                        {
+                            loaded?.Invalidate();
+                            return false;
+                        }
+
+                        if (!usable)
+                        {
+                            loaded?.Invalidate();
+                            PoisonLocked();
+                            return false;
+                        }
+
+                        OriginalArchiveIndex? previous = _index;
+                        _index = loaded;
+                        _poisoned = false;
+                        RowPathByChapter = rowPaths.Paths;
+                        RowMangaIdByChapter = rowPaths.MangaIds;
+                        previous?.Invalidate();
+                        ClearRootMapsLocked();
+                        return true;
+                    }
+                }
+                finally
+                {
+                    _reloadGate.Release();
+                }
+            }
+
+            public bool ReplaceChapterEntries(int chapterId, IReadOnlyList<string> paths) =>
+                TryReplaceChapterEntries(chapterId, paths);
+
+            public bool MoveChapterPath(int chapterId, string sourcePath, string targetPath) =>
+                TryMoveChapterPath(chapterId, sourcePath, targetPath);
+
+            public bool RemoveChapterPath(int chapterId, string path) =>
+                TryRemoveChapterPath(chapterId, path);
+
+            public bool AddChapterPaths(int chapterId, IReadOnlyList<string> paths) =>
+                TryAddChapterPaths(chapterId, paths);
+
+            public bool TryReplaceChapterEntries(int chapterId, IReadOnlyList<string> newPaths)
+            {
+                lock (_sync)
+                {
+                    OriginalArchiveIndex? current = UsableIndexLocked();
+                    if (current is null)
+                    {
+                        return false;
+                    }
+
+                    OriginalArchiveIndex? updated = current.TryReplaceChapterEntries(
+                        chapterId,
+                        newPaths
+                    );
+                    if (updated is null)
+                    {
+                        PoisonLocked();
+                        return false;
+                    }
+
+                    _index = updated;
+                    current.Invalidate();
+                    if (newPaths.Count > 0)
+                    {
+                        SetRowPathLocked(chapterId, newPaths[0]);
+                    }
+                    else
+                    {
+                        RowPathByChapter.Remove(chapterId);
+                        RowMangaIdByChapter.Remove(chapterId);
+                    }
+
+                    return true;
+                }
+            }
+
+            private void SetRowPathLocked(int chapterId, string? path)
+            {
+                string? normalized = NormalizeRowPath(path);
+                if (normalized is null || !Path.IsPathRooted(normalized))
+                {
+                    RowPathByChapter.Remove(chapterId);
+                    return;
+                }
+
+                RowPathByChapter[chapterId] = normalized;
+            }
+
+            public bool TryMoveChapterPath(int chapterId, string sourcePath, string targetPath)
+            {
+                lock (_sync)
+                {
+                    OriginalArchiveIndex? current = UsableIndexLocked();
+                    if (current is null)
+                    {
+                        return false;
+                    }
+
+                    OriginalArchiveIndex? updated = current.TryMoveChapterPath(
+                        chapterId,
+                        sourcePath,
+                        targetPath
+                    );
+                    if (updated is null)
+                    {
+                        PoisonLocked();
+                        return false;
+                    }
+
+                    _index = updated;
+                    current.Invalidate();
+                    if (
+                        RowPathByChapter.TryGetValue(chapterId, out string? mappedRowPath)
+                        && EpochPathsMatch(mappedRowPath, sourcePath)
+                    )
+                    {
+                        SetRowPathLocked(chapterId, targetPath);
+                    }
+
+                    return true;
+                }
+            }
+
+            public bool TryRemoveChapterPath(int chapterId, string path)
+            {
+                lock (_sync)
+                {
+                    OriginalArchiveIndex? current = UsableIndexLocked();
+                    if (current is null)
+                    {
+                        return false;
+                    }
+
+                    OriginalArchiveIndex? updated = current.TryRemoveChapterPath(chapterId, path);
+                    if (updated is null)
+                    {
+                        PoisonLocked();
+                        return false;
+                    }
+
+                    _index = updated;
+                    current.Invalidate();
+                    if (
+                        RowPathByChapter.TryGetValue(chapterId, out string? mappedRowPath)
+                        && EpochPathsMatch(mappedRowPath, path)
+                    )
+                    {
+                        RowPathByChapter.Remove(chapterId);
+                        RowMangaIdByChapter.Remove(chapterId);
+                    }
+
+                    return true;
+                }
+            }
+
+            private void RemoveMappedRowPathLocked(int chapterId, string path)
+            {
+                if (
+                    RowPathByChapter.TryGetValue(chapterId, out string? mappedRowPath)
+                    && EpochPathsMatch(mappedRowPath, path)
+                )
+                {
+                    RowPathByChapter.Remove(chapterId);
+                    RowMangaIdByChapter.Remove(chapterId);
+                }
+            }
+
+            public bool TrySetRowMangaId(int chapterId, int mangaId)
+            {
+                if (chapterId <= 0 || mangaId <= 0)
+                {
+                    return false;
+                }
+
+                lock (_sync)
+                {
+                    if (_disposed || _poisoned || !RowPathByChapter.ContainsKey(chapterId))
+                    {
+                        return false;
+                    }
+
+                    RowMangaIdByChapter[chapterId] = mangaId;
+                    return true;
+                }
+            }
+
+            public bool TryRemoveChapterPathIfIndexed(int chapterId, string path)
+            {
+                lock (_sync)
+                {
+                    OriginalArchiveIndex? current = UsableIndexLocked();
+                    if (current is null)
+                    {
+                        return false;
+                    }
+
+                    bool present = false;
+                    foreach (OriginalArchiveEntry entry in current.Entries)
+                    {
+                        if (entry.ChapterId == chapterId && EpochPathsMatch(entry.Path, path))
+                        {
+                            present = true;
+                            break;
+                        }
+                    }
+
+                    if (!present)
+                    {
+                        return true;
+                    }
+
+                    OriginalArchiveIndex? updated = current.TryRemoveChapterPath(chapterId, path);
+                    if (updated is null)
+                    {
+                        PoisonLocked();
+                        return false;
+                    }
+
+                    _index = updated;
+                    current.Invalidate();
+                    RemoveMappedRowPathLocked(chapterId, path);
+                    return true;
+                }
+            }
+
+            public bool TryAddChapterPaths(int chapterId, IReadOnlyList<string> paths)
+            {
+                lock (_sync)
+                {
+                    OriginalArchiveIndex? current = UsableIndexLocked();
+                    if (current is null)
+                    {
+                        return false;
+                    }
+
+                    OriginalArchiveIndex? updated = current.TryAddChapterPaths(chapterId, paths);
+                    if (updated is null)
+                    {
+                        PoisonLocked();
+                        return false;
+                    }
+
+                    _index = updated;
+                    current.Invalidate();
+                    return true;
+                }
+            }
+
+            private static bool EpochPathsMatch(string? left, string? right)
+            {
+                if (ReferenceEquals(left, right))
+                {
+                    return true;
+                }
+
+                if (left is null || right is null)
+                {
+                    return false;
+                }
+
+                if (
+                    PhysicalPathResolver.TryNormalizeFullPath(left, out string normalizedLeft)
+                    && PhysicalPathResolver.TryNormalizeFullPath(right, out string normalizedRight)
+                )
+                {
+                    return string.Equals(normalizedLeft, normalizedRight, StringComparison.Ordinal);
+                }
+
+                return string.Equals(left, right, StringComparison.Ordinal);
+            }
+
+            private OriginalArchiveIndex? UsableIndexLocked()
+            {
+                if (_disposed || _poisoned)
+                {
+                    return null;
+                }
+
+                OriginalArchiveIndex? current = _index;
+                if (current is null || current.IsStale || !current.IsComplete)
+                {
+                    return null;
+                }
+
+                return current;
+            }
+
+            public void Poison()
+            {
+                lock (_sync)
+                {
+                    PoisonLocked();
+                }
+            }
+
+            private void PoisonLocked()
+            {
+                _poisoned = true;
+                OriginalArchiveIndex? old = _index;
+                _index = null;
+                old?.Invalidate();
+                RowPathByChapter.Clear();
+                RowMangaIdByChapter.Clear();
+                ClearRootMapsLocked();
+            }
+
+            private void ClearRootMapsLocked()
+            {
+                lock (_rootMapsSync)
+                {
+                    foreach (EpochRootFilenameState state in _rootMaps.Values)
+                    {
+                        lock (state.Sync)
+                        {
+                            state.Data = null;
+                            state.Dirty = false;
+                            state.Sequence++;
+                        }
+                    }
+                }
+            }
+
+            private EpochRootFilenameState GetOrCreateRootState(string root)
+            {
+                string key = NormalizeRootKey(root);
+                lock (_rootMapsSync)
+                {
+                    if (!_rootMaps.TryGetValue(key, out EpochRootFilenameState? state))
+                    {
+                        state = new EpochRootFilenameState { Root = root };
+                        _rootMaps[key] = state;
+                    }
+
+                    return state;
+                }
+            }
+
+            public RootFilenameCandidateSnapshot EnsureRootFilenameSnapshot(
+                string root,
+                string? fileName,
+                bool forceFresh = false
+            )
+            {
+                if (string.IsNullOrWhiteSpace(root))
+                {
+                    return new([], Complete: false, Error: null, 0);
+                }
+
+                bool usable;
+                lock (_sync)
+                {
+                    usable = !_disposed && !_poisoned;
+                }
+
+                EpochRootFilenameState state = GetOrCreateRootState(root);
+                lock (state.Sync)
+                {
+                    if (!usable)
+                    {
+                        return new([], Complete: false, Error: null, state.Sequence);
+                    }
+
+                    if (state.Data is null || state.Dirty || forceFresh)
+                    {
+                        bool provablyEmptyDirectory = false;
+                        try
+                        {
+                            provablyEmptyDirectory =
+                                Directory.Exists(state.Root)
+                                && !Directory.EnumerateFileSystemEntries(state.Root).Any();
+                        }
+                        catch
+                        {
+                            // An unreadable root falls through to the recursive build, which records
+                            // the incomplete enumeration and fails closed.
+                        }
+
+                        if (provablyEmptyDirectory)
+                        {
+                            // Completeness for an empty root needs no recursive enumeration (and no
+                            // filename-map build): it provably contains no candidate paths.
+                            state.Data = new RootFilenameData(
+                                new Dictionary<string, List<string>>(StringComparer.Ordinal),
+                                Complete: true,
+                                Error: null
+                            );
+                        }
+                        else
+                        {
+                            _counters.IncrementEpochFilenameMapBuild();
+                            state.Data = BuildRootFilenameData(state.Root);
+                        }
+
+                        state.Dirty = false;
+                        state.Sequence++;
+                    }
+
+                    return state.Data.CreateSnapshot(fileName, state.Sequence);
+                }
+            }
+
+            public bool ValidateAllRootFilenameMapsComplete(
+                IReadOnlyList<string> roots,
+                out string? failureReason
+            )
+            {
+                failureReason = null;
+                if (roots.Count == 0)
+                {
+                    failureReason = "no configured library roots are available";
+                    return false;
+                }
+
+                foreach (string root in roots)
+                {
+                    RootFilenameCandidateSnapshot snapshot = EnsureRootFilenameSnapshot(
+                        root,
+                        fileName: null
+                    );
+                    if (!snapshot.Complete)
+                    {
+                        failureReason =
+                            $"the fresh filename map for library root '{root}' could not be completed ({snapshot.Error?.Message ?? "incomplete enumeration"})";
+                        return false;
+                    }
+                }
+
+                return true;
+            }
+
+            public RootFilenameCandidateSnapshot SearchRootFileName(
+                string root,
+                string? fileName
+            ) => EnsureRootFilenameSnapshot(root, fileName);
+
+            public void ApplyFileMove(string? sourcePath, string? targetPath)
+            {
+                if (
+                    string.IsNullOrWhiteSpace(sourcePath)
+                    || string.IsNullOrWhiteSpace(targetPath)
+                    || PathsNormalizeEqual(sourcePath, targetPath)
+                )
+                {
+                    return;
+                }
+
+                foreach (EpochRootFilenameState state in SnapshotRootStates())
+                {
+                    bool sourceAffected = IsPathUnderRoot(sourcePath, state.Root);
+                    bool targetAffected = IsPathUnderRoot(targetPath, state.Root);
+                    if (!sourceAffected && !targetAffected)
+                    {
+                        continue;
+                    }
+
+                    lock (state.Sync)
+                    {
+                        if (state.Data is null)
+                        {
+                            continue;
+                        }
+
+                        if (!state.Data.Complete)
+                        {
+                            state.Dirty = true;
+                            continue;
+                        }
+
+                        if (sourceAffected)
+                        {
+                            RemovePath(state.Data.Map, sourcePath);
+                        }
+
+                        if (targetAffected)
+                        {
+                            AddPath(state.Data.Map, targetPath);
+                        }
+                    }
+                }
+            }
+
+            public void ApplyFileDelete(string? path)
+            {
+                if (string.IsNullOrWhiteSpace(path))
+                {
+                    return;
+                }
+
+                foreach (EpochRootFilenameState state in SnapshotRootStates())
+                {
+                    if (!IsPathUnderRoot(path, state.Root))
+                    {
+                        continue;
+                    }
+
+                    lock (state.Sync)
+                    {
+                        if (state.Data is null)
+                        {
+                            continue;
+                        }
+
+                        if (!state.Data.Complete)
+                        {
+                            state.Dirty = true;
+                            continue;
+                        }
+
+                        RemovePath(state.Data.Map, path);
+                    }
+                }
+            }
+
+            public void ApplyFileCreate(string? path)
+            {
+                if (string.IsNullOrWhiteSpace(path))
+                {
+                    return;
+                }
+
+                foreach (EpochRootFilenameState state in SnapshotRootStates())
+                {
+                    if (!IsPathUnderRoot(path, state.Root))
+                    {
+                        continue;
+                    }
+
+                    lock (state.Sync)
+                    {
+                        if (state.Data is null)
+                        {
+                            continue;
+                        }
+
+                        if (!state.Data.Complete)
+                        {
+                            state.Dirty = true;
+                            continue;
+                        }
+
+                        AddPath(state.Data.Map, path);
+                    }
+                }
+            }
+
+            public void InvalidateFilenameMapsForPaths(params string?[] paths)
+            {
+                if (paths.Length == 0)
+                {
+                    return;
+                }
+
+                foreach (EpochRootFilenameState state in SnapshotRootStates())
+                {
+                    bool affected = false;
+                    foreach (string? path in paths)
+                    {
+                        if (!string.IsNullOrWhiteSpace(path) && IsPathUnderRoot(path, state.Root))
+                        {
+                            affected = true;
+                            break;
+                        }
+                    }
+
+                    if (!affected)
+                    {
+                        continue;
+                    }
+
+                    lock (state.Sync)
+                    {
+                        if (state.Data is not null)
+                        {
+                            state.Dirty = true;
+                        }
+                    }
+                }
+            }
+
+            public void InvalidateAllFilenameMaps()
+            {
+                foreach (EpochRootFilenameState state in SnapshotRootStates())
+                {
+                    lock (state.Sync)
+                    {
+                        if (state.Data is not null)
+                        {
+                            state.Dirty = true;
+                        }
+                    }
+                }
+            }
+
+            private EpochRootFilenameState[] SnapshotRootStates()
+            {
+                lock (_rootMapsSync)
+                {
+                    return _rootMaps.Count == 0 ? [] : _rootMaps.Values.ToArray();
+                }
+            }
+
+            public void Dispose()
+            {
+                try
+                {
+                    lock (_sync)
+                    {
+                        if (_disposed)
+                        {
+                            return;
+                        }
+
+                        _disposed = true;
+                        OriginalArchiveIndex? old = _index;
+                        _index = null;
+                        _poisoned = true;
+                        old?.Invalidate();
+                        RowPathByChapter.Clear();
+                        RowMangaIdByChapter.Clear();
+                        ClearRootMapsLocked();
+                        _rootMaps.Clear();
+                        _cache?.PoisonActiveMutationEpochIfSame(_library.Id, this);
+
+                        // Advance the per-library gate-key mutation versions while this epoch still holds
+                        // the library gate so no waiter can acquire the gate and validate a
+                        // pre-epoch snapshot against the old version. Idempotent: once per epoch.
+                        LibraryArchiveMutationGate.MarkLibraryMutated([
+                            _library.NotUpscaledLibraryPath,
+                            _library.UpscaledLibraryPath,
+                        ]);
+                    }
+                }
+                finally
+                {
+                    _lease.Dispose();
+                }
+            }
+
+            public ValueTask DisposeAsync()
+            {
+                // Dispose marks the library mutated before releasing the held library gate exactly
+                // once (idempotent via _disposed), then releases the gate.
+                Dispose();
+                return ValueTask.CompletedTask;
+            }
+        }
 
         private readonly record struct RootGuardKey(
             int LibraryId,
@@ -2999,14 +5064,75 @@ public partial class LibraryIntegrityChecker(
         );
     }
 
+    private sealed class MangaOwnedTitleSet
+    {
+        public HashSet<string> SeriesTitles { get; } = new(StringComparer.Ordinal);
+        public HashSet<string> TitleDirectories { get; } = new(StringComparer.Ordinal);
+    }
+
+    /// <summary>
+    /// Library-wide title/directory ownership facts computed once per library per scan from the
+    /// cached library graph. Per-manga own sets are stored alongside counts of how many mangas
+    /// carry each title/directory, so a candidate can be checked as "owned by another manga" by
+    /// subtracting the current manga's contribution instead of iterating all series.
+    /// </summary>
+    private sealed class CandidateOwnershipTitleSnapshot
+    {
+        public Dictionary<string, int> SeriesTitleMangaCounts { get; } =
+            new(StringComparer.Ordinal);
+        public Dictionary<string, int> TitleDirectoryMangaCounts { get; } =
+            new(StringComparer.Ordinal);
+        public Dictionary<int, MangaOwnedTitleSet> MangaOwnedTitles { get; } = new();
+
+        public bool IsTitleOwnedByOther(string title, int excludedMangaId)
+        {
+            if (!SeriesTitleMangaCounts.TryGetValue(title, out int count))
+            {
+                return false;
+            }
+
+            if (
+                excludedMangaId != 0
+                && MangaOwnedTitles.TryGetValue(excludedMangaId, out MangaOwnedTitleSet? owned)
+                && owned.SeriesTitles.Contains(title)
+            )
+            {
+                count--;
+            }
+
+            return count > 0;
+        }
+
+        public bool IsDirectoryOwnedByOther(string directory, int excludedMangaId)
+        {
+            if (!TitleDirectoryMangaCounts.TryGetValue(directory, out int count))
+            {
+                return false;
+            }
+
+            if (
+                excludedMangaId != 0
+                && MangaOwnedTitles.TryGetValue(excludedMangaId, out MangaOwnedTitleSet? owned)
+                && owned.TitleDirectories.Contains(directory)
+            )
+            {
+                count--;
+            }
+
+            return count > 0;
+        }
+    }
+
     private sealed class CandidateOwnershipContext
     {
         public required string NotRoot { get; init; }
         public required HashSet<string> OwnSeriesTitles { get; init; }
         public required HashSet<string> OwnTitleDirectories { get; init; }
-        public required HashSet<string> OtherSeriesTitles { get; init; }
-        public required HashSet<string> OtherTitleDirectories { get; init; }
+        public HashSet<string> OtherSeriesTitles { get; init; } = new(StringComparer.Ordinal);
+        public HashSet<string> OtherTitleDirectories { get; init; } = new(StringComparer.Ordinal);
         public OriginalArchiveIndex? Index { get; init; }
+        public CandidateOwnershipTitleSnapshot? TitleSnapshot { get; init; }
+        public int ExcludedMangaIdForOther { get; init; }
 
         /// <summary>
         /// Compatibility projection over <see cref="Index" /> for reflection-based tests; it is
@@ -3021,6 +5147,29 @@ public partial class LibraryIntegrityChecker(
 
         public bool IsUnverifiable { get; init; }
         public string? UnverifiableReason { get; init; }
+
+        public bool IsSeriesTitleOwnedByOther(string title)
+        {
+            CandidateOwnershipTitleSnapshot? snapshot = TitleSnapshot;
+            return snapshot is not null
+                ? snapshot.IsTitleOwnedByOther(title, ExcludedMangaIdForOther)
+                : OtherSeriesTitles.Contains(title);
+        }
+
+        public bool IsDirectoryOwnedByOther(string directory, string? firstSegment)
+        {
+            CandidateOwnershipTitleSnapshot? snapshot = TitleSnapshot;
+            if (snapshot is null)
+            {
+                return OwnsTitleDirectory(directory, firstSegment, OtherTitleDirectories);
+            }
+
+            return snapshot.IsDirectoryOwnedByOther(directory, ExcludedMangaIdForOther)
+                || (
+                    firstSegment is not null
+                    && snapshot.IsDirectoryOwnedByOther(firstSegment, ExcludedMangaIdForOther)
+                );
+        }
     }
 
     private enum CandidateOwnershipRejection
@@ -3271,14 +5420,72 @@ public partial class LibraryIntegrityChecker(
         LibraryScanCache? scanCache = null
     )
     {
-        string notRoot = library.NotUpscaledLibraryPath;
-        List<Manga> libraryMangas = await GetLibraryGraphAsync(
+        CandidateOwnershipTitleSnapshot titleSnapshot;
+        if (scanCache is not null)
+        {
+            titleSnapshot = await scanCache.GetCandidateOwnershipTitleSnapshotAsync(
+                context,
+                library,
+                _counters,
+                cancellationToken
+            );
+        }
+        else
+        {
+            List<Manga> libraryMangas = await GetLibraryGraphAsync(
+                context,
+                library,
+                scanCache,
+                cancellationToken
+            );
+            titleSnapshot = LibraryScanCache.BuildCandidateOwnershipTitleSnapshot(libraryMangas);
+            _counters.IncrementOwnershipSnapshotBuild();
+        }
+
+        OriginalArchiveIndex index = await GetOriginalArchiveIndexAsync(
             context,
             library,
-            scanCache,
-            cancellationToken
+            cancellationToken,
+            scanCache
         );
+        if (!IsUsableOriginalIndex(index))
+        {
+            string reason = DescribeUnusableOriginalIndex(index);
+            logger.LogWarning(
+                "Cannot verify candidate ownership for library {LibraryName}: {Reason}. Treating original archive candidates as unverifiable and preserving all files and rows.",
+                library.Name,
+                reason
+            );
+            return CreateCandidateOwnershipContext(
+                library,
+                manga,
+                mangaTitles,
+                titleSnapshot,
+                index: null,
+                unverifiableReason: reason
+            );
+        }
 
+        return CreateCandidateOwnershipContext(
+            library,
+            manga,
+            mangaTitles,
+            titleSnapshot,
+            index,
+            unverifiableReason: null
+        );
+    }
+
+    private static CandidateOwnershipContext CreateCandidateOwnershipContext(
+        Library library,
+        Manga? manga,
+        IReadOnlyCollection<string> mangaTitles,
+        CandidateOwnershipTitleSnapshot titleSnapshot,
+        OriginalArchiveIndex? index,
+        string? unverifiableReason
+    )
+    {
+        string notRoot = library.NotUpscaledLibraryPath;
         var ownSeriesTitles = new HashSet<string>(StringComparer.Ordinal);
         var ownTitleDirectories = new HashSet<string>(StringComparer.Ordinal);
         void AddOwnTitle(string? title)
@@ -3306,61 +5513,32 @@ public partial class LibraryIntegrityChecker(
             }
         }
 
-        var otherSeriesTitles = new HashSet<string>(StringComparer.Ordinal);
-        var otherTitleDirectories = new HashSet<string>(StringComparer.Ordinal);
-        foreach (Manga libraryManga in libraryMangas)
+        int currentMangaId = manga != null && manga.Id != 0 ? manga.Id : 0;
+        MangaOwnedTitleSet? ownGraphSet = null;
+        bool currentMangaInGraph =
+            currentMangaId != 0
+            && titleSnapshot.MangaOwnedTitles.TryGetValue(currentMangaId, out ownGraphSet);
+        if (currentMangaInGraph && ownGraphSet is not null)
         {
-            bool isCurrentManga = manga != null && manga.Id != 0 && libraryManga.Id == manga.Id;
-            foreach (string title in EnumerateMangaTitles(libraryManga))
+            foreach (string title in ownGraphSet.SeriesTitles)
             {
-                if (isCurrentManga)
-                {
-                    AddOwnTitle(title);
-                }
-                else
-                {
-                    otherSeriesTitles.Add(title);
-                    otherTitleDirectories.Add(PathEscaper.EscapeDirectoryName(title));
-                    otherTitleDirectories.Add(title);
-                }
+                AddOwnTitle(title);
             }
         }
 
-        OriginalArchiveIndex index = await GetOriginalArchiveIndexAsync(
-            context,
-            library,
-            cancellationToken,
-            scanCache
-        );
-        if (!IsUsableOriginalIndex(index))
-        {
-            string reason = DescribeUnusableOriginalIndex(index);
-            logger.LogWarning(
-                "Cannot verify candidate ownership for library {LibraryName}: {Reason}. Treating original archive candidates as unverifiable and preserving all files and rows.",
-                library.Name,
-                reason
-            );
-            return new CandidateOwnershipContext
-            {
-                NotRoot = notRoot,
-                OwnSeriesTitles = ownSeriesTitles,
-                OwnTitleDirectories = ownTitleDirectories,
-                OtherSeriesTitles = otherSeriesTitles,
-                OtherTitleDirectories = otherTitleDirectories,
-                Index = null,
-                IsUnverifiable = true,
-                UnverifiableReason = reason,
-            };
-        }
-
+        bool unverifiable = unverifiableReason is not null || index is null;
         return new CandidateOwnershipContext
         {
             NotRoot = notRoot,
             OwnSeriesTitles = ownSeriesTitles,
             OwnTitleDirectories = ownTitleDirectories,
-            OtherSeriesTitles = otherSeriesTitles,
-            OtherTitleDirectories = otherTitleDirectories,
-            Index = index,
+            OtherSeriesTitles = new HashSet<string>(StringComparer.Ordinal),
+            OtherTitleDirectories = new HashSet<string>(StringComparer.Ordinal),
+            Index = unverifiable ? null : index,
+            TitleSnapshot = titleSnapshot,
+            ExcludedMangaIdForOther = currentMangaInGraph ? currentMangaId : 0,
+            IsUnverifiable = unverifiable,
+            UnverifiableReason = unverifiableReason,
         };
     }
 
@@ -3412,10 +5590,9 @@ public partial class LibraryIntegrityChecker(
 
         bool otherChapterOriginal = aliasResult.Status == OriginalAliasStatus.Match;
 
-        bool directoryOwnedByOther = OwnsTitleDirectory(
+        bool directoryOwnedByOther = ownership.IsDirectoryOwnedByOther(
             candidateDirectory,
-            candidateFirstSegment,
-            ownership.OtherTitleDirectories
+            candidateFirstSegment
         );
         bool directoryOwnedByCurrent = OwnsTitleDirectory(
             candidateDirectory,
@@ -3427,7 +5604,7 @@ public partial class LibraryIntegrityChecker(
         string candidateSeries = candidateMetadata?.Series ?? string.Empty;
         bool hasMetadataSeries = !string.IsNullOrEmpty(candidateSeries);
         bool metadataOwnedByOther =
-            hasMetadataSeries && ownership.OtherSeriesTitles.Contains(candidateSeries);
+            hasMetadataSeries && ownership.IsSeriesTitleOwnedByOther(candidateSeries);
         bool metadataOwnedByCurrent =
             hasMetadataSeries && ownership.OwnSeriesTitles.Contains(candidateSeries);
 
@@ -3605,9 +5782,10 @@ public partial class LibraryIntegrityChecker(
 
         if (originalOutcome == OriginalFileOutcome.Missing)
         {
-            // Defensive re-check: only a proven-absent original may remove the row/upscaled file.
-            // An unresolvable directory entry (dangling/looping symlink or inaccessible entry) at
-            // the row path is unverified, never missing.
+            // Defensive re-check: an unresolvable directory entry (dangling/looping symlink or
+            // inaccessible entry) at the row path is unverified, never missing. The actual row
+            // removal/upscaled deletion is deferred to CommitPendingMissingChaptersAsync, which
+            // re-validates every intent against a fresh library-wide view under one mutation epoch.
             string? rowOriginalPath = null;
             try
             {
@@ -3639,130 +5817,16 @@ public partial class LibraryIntegrityChecker(
                 return IntegrityCheckResult.Invalid;
             }
 
-            logger.LogWarning(
-                "Chapter {chapterFileName} ({chapterId}) of {seriesTitle} is missing. Removing.",
-                chapter.FileName,
-                chapter.Id,
-                chapter.Manga.PrimaryTitle
-            );
-
-            // Decide whether the upscaled archive may be deleted before mutating anything, so a
-            // failed row removal cannot leave the row without its upscaled file. The protected
-            // original index must prove the candidate distinct from every recorded original.
-            string? upscaledPathToDelete = null;
-            if (chapter.IsUpscaled)
+            int intentMangaId = chapter.MangaId != 0 ? chapter.MangaId : chapter.Manga?.Id ?? 0;
+            if (scanCache is not null)
             {
-                try
-                {
-                    string? upscaledFullPath = chapter.UpscaledFullPath;
-                    if (
-                        !string.IsNullOrEmpty(library.UpscaledLibraryPath)
-                        && upscaledFullPath is not null
-                        && File.Exists(upscaledFullPath)
-                    )
-                    {
-                        OriginalArchiveIndex index = await GetOriginalArchiveIndexAsync(
-                            context,
-                            library,
-                            ct,
-                            scanCache
-                        );
-                        ArchiveDecision deleteGuard = index.Evaluate(
-                            upscaledFullPath,
-                            chapter.Id,
-                            operationTargetsOwnOriginal: false,
-                            logger
-                        );
-                        if (deleteGuard.Action != ArchiveMutationDecision.Proceed)
-                        {
-                            logger.LogWarning(
-                                "Refusing to delete upscaled chapter {chapterFileName} ({chapterId}) of {seriesTitle} because '{UpscaledPath}' resolves to the same physical file as the original archive or could not be verified distinct from it. Preserving it.",
-                                chapter.FileName,
-                                chapter.Id,
-                                chapter.Manga.PrimaryTitle,
-                                upscaledFullPath
-                            );
-                        }
-                        else
-                        {
-                            upscaledPathToDelete = upscaledFullPath;
-                        }
-                    }
-                }
-                catch (Exception ex)
-                {
-                    logger.LogError(
-                        ex,
-                        "Failed to determine whether upscaled chapter {chapterFileName} ({chapterId}) of {seriesTitle} can be deleted. Preserving the upscaled archive.",
-                        chapter.FileName,
-                        chapter.Id,
-                        chapter.Manga.PrimaryTitle
-                    );
-                }
-            }
-
-            int removedChapterId = chapter.Id;
-            int removedMangaId = chapter.MangaId != 0 ? chapter.MangaId : chapter.Manga.Id;
-            context.Remove(chapter);
-            try
-            {
-                await context.SaveChangesAsync(ct);
-                await PublishChapterOriginalIndexUpdateAsync(
-                    context,
-                    library,
-                    scanCache,
-                    removedChapterId,
-                    removedMangaId,
-                    relativePath: null,
-                    fileName: null,
-                    ct
-                );
-            }
-            catch (Exception ex)
-            {
-                InvalidateSharedOriginalIndex(library, scanCache);
-                logger.LogError(
-                    ex,
-                    "Failed to remove chapter {chapterFileName} ({chapterId}) of {seriesTitle} from database. Preserving its upscaled archive.",
+                scanCache.RecordMissingChapter(
+                    chapter.Id,
+                    intentMangaId,
+                    chapter.RelativePath,
                     chapter.FileName,
-                    chapter.Id,
-                    chapter.Manga.PrimaryTitle
+                    chapter.IsUpscaled
                 );
-                try
-                {
-                    context.Entry(chapter).State = EntityState.Unchanged;
-                }
-                catch
-                {
-                    // Restoring tracker state is best effort; the persisted row is untouched.
-                }
-
-                return IntegrityCheckResult.Invalid;
-            }
-
-            if (upscaledPathToDelete is not null)
-            {
-                bool deleted = await TryDeleteArchiveGuardedAsync(
-                    upscaledPathToDelete,
-                    library.UpscaledLibraryPath!,
-                    context,
-                    library,
-                    scanCache,
-                    chapter.Id,
-                    operationTargetsOwnOriginal: false,
-                    "upscaled archive removal",
-                    ct
-                );
-                if (!deleted)
-                {
-                    logger.LogWarning(
-                        "Refusing to delete upscaled chapter {chapterFileName} ({chapterId}) of {seriesTitle} because '{UpscaledPath}' resolves to the same physical file as the original archive or could not be verified safe to delete. Preserving it.",
-                        chapter.FileName,
-                        chapter.Id,
-                        chapter.Manga.PrimaryTitle,
-                        upscaledPathToDelete
-                    );
-                }
             }
 
             return IntegrityCheckResult.Missing;
@@ -4275,7 +6339,6 @@ public partial class LibraryIntegrityChecker(
             }
 
             bool recursiveSearchCompleted = false;
-            bool usedCachedFilenameIndex = false;
             if (string.IsNullOrWhiteSpace(notRoot) || !Directory.Exists(notRoot))
             {
                 logger.LogWarning(
@@ -4290,7 +6353,6 @@ public partial class LibraryIntegrityChecker(
                 RootFilenameCandidateSnapshot searchSnapshot;
                 if (scanCache is not null)
                 {
-                    usedCachedFilenameIndex = true;
                     searchSnapshot = scanCache.SearchRootByFileName(notRoot, chapter.FileName);
                 }
                 else
@@ -4331,7 +6393,6 @@ public partial class LibraryIntegrityChecker(
                 scanCache
             );
 
-            bool freshFilenameSearchAttempted = false;
             while (true)
             {
                 var verifiedCandidates = new List<string>();
@@ -4465,35 +6526,9 @@ public partial class LibraryIntegrityChecker(
                 {
                     if (candidatePaths.Count == 0)
                     {
-                        if (usedCachedFilenameIndex && !freshFilenameSearchAttempted)
-                        {
-                            // A cached listing is only a hint for the positive direction: before
-                            // concluding the original is missing, force one fresh live recursive
-                            // rebuild and re-run candidate checks against it. Only a complete fresh
-                            // rebuild with no viable candidate may authorize row removal.
-                            freshFilenameSearchAttempted = true;
-                            RootFilenameCandidateSnapshot freshSnapshot =
-                                scanCache!.RebuildRootByFileName(notRoot, chapter.FileName);
-                            if (!freshSnapshot.Complete)
-                            {
-                                logger.LogWarning(
-                                    freshSnapshot.Error,
-                                    "Could not complete recursive search for chapter '{FileName}' ({ChapterId}) under {Root}; treating the chapter as unverified.",
-                                    chapter.FileName,
-                                    chapter.Id,
-                                    notRoot
-                                );
-                            }
-
-                            recursiveSearchCompleted = freshSnapshot.Complete;
-                            foreach (string entry in freshSnapshot.Paths)
-                            {
-                                AddCandidate(entry);
-                            }
-
-                            continue;
-                        }
-
+                        // A verified-zero candidate outcome is only a deferred hint: the
+                        // missing-chapter commit protocol re-validates against fresh all-root maps
+                        // and the fresh epoch original index before removing any row.
                         var expectedOriginalPaths = new List<string>
                         {
                             oldPath,
@@ -4714,6 +6749,14 @@ public partial class LibraryIntegrityChecker(
         {
             string oldRowRelative = chapter.RelativePath;
             chapter.RelativePath = finalRelative;
+            UpdateActiveEpochRowPathForChapter(
+                library,
+                scanCache,
+                chapter.Id,
+                chapter.MangaId != 0 ? chapter.MangaId : chapter.Manga?.Id ?? 0,
+                chapter.RelativePath,
+                chapter.FileName
+            );
             changed = true;
             var priorUpscaledRelatives = new List<string>();
             if (
@@ -4749,7 +6792,7 @@ public partial class LibraryIntegrityChecker(
             int updatedMangaId =
                 chapter.MangaId != 0 ? chapter.MangaId
                 : manga.Id != 0 ? manga.Id
-                : chapter.Manga.Id;
+                : chapter.Manga?.Id ?? 0;
             try
             {
                 await context.SaveChangesAsync(cancellationToken);
@@ -4757,6 +6800,7 @@ public partial class LibraryIntegrityChecker(
             catch
             {
                 InvalidateSharedOriginalIndex(library, scanCache);
+                scanCache?.PoisonActiveMutationEpoch(library.Id);
                 throw;
             }
 
@@ -5372,26 +7416,66 @@ public partial class LibraryIntegrityChecker(
             return;
         }
 
-        OriginalArchiveIndex rebindIndex = await GetOriginalArchiveIndexAsync(
-            context,
-            library,
-            cancellationToken,
-            scanCache
-        );
-        if (
-            !EvaluateOriginalGuard(
+        (
+            OriginalArchiveIndex? rebindIndex,
+            LibraryScanCache.LibraryMutationCommitEpoch? rebindEpoch
+        ) = await EnsureMutationEpochAsync(context, library, scanCache, cancellationToken);
+        if (rebindIndex is null || rebindEpoch is null)
+        {
+            logger.LogWarning(
+                "Preserving chapter {chapterFileName} ({chapterId}) on its current path because a fresh complete original archive index under the library mutation gate is unavailable for canonical original path rebind.",
+                chapter.FileName,
+                chapter.Id
+            );
+            return;
+        }
+
+        bool rebindAllowed;
+        try
+        {
+            rebindAllowed = EvaluateOriginalGuard(
                 rebindIndex,
                 canonicalOriginal,
                 chapter.Id,
                 operationTargetsOwnOriginal: true,
                 "canonical original path rebind"
-            )
-        )
+            );
+            if (rebindAllowed)
+            {
+                string? movedConflict = rebindEpoch.FindMovedOriginalConflict(
+                    canonicalOriginal,
+                    rebindIndex,
+                    chapter.Id
+                );
+                if (movedConflict is not null)
+                {
+                    logger.LogWarning(
+                        "Preserving archive during canonical original path rebind: {Reason}.",
+                        movedConflict
+                    );
+                    rebindAllowed = false;
+                }
+            }
+        }
+        finally
+        {
+            await DisposeTransientEpochAsync(rebindEpoch);
+        }
+
+        if (!rebindAllowed)
         {
             return;
         }
 
         chapter.RelativePath = canonicalRelative;
+        UpdateActiveEpochRowPathForChapter(
+            library,
+            scanCache,
+            chapter.Id,
+            chapter.MangaId != 0 ? chapter.MangaId : chapter.Manga?.Id ?? 0,
+            chapter.RelativePath,
+            chapter.FileName
+        );
         await RelocateUpscaledAfterOriginalPathChangeAsync(
             context,
             library,
@@ -5402,7 +7486,7 @@ public partial class LibraryIntegrityChecker(
             cancellationToken
         );
         int reboundChapterId = chapter.Id;
-        int reboundMangaId = chapter.MangaId != 0 ? chapter.MangaId : chapter.Manga.Id;
+        int reboundMangaId = chapter.MangaId != 0 ? chapter.MangaId : chapter.Manga?.Id ?? 0;
         try
         {
             await context.SaveChangesAsync(cancellationToken);
@@ -5410,6 +7494,7 @@ public partial class LibraryIntegrityChecker(
         catch
         {
             InvalidateSharedOriginalIndex(library, scanCache);
+            scanCache?.PoisonActiveMutationEpoch(library.Id);
             throw;
         }
 
@@ -6459,112 +8544,788 @@ public partial class LibraryIntegrityChecker(
             return false;
         }
 
-        bool EvaluatePaths(OriginalArchiveIndex currentIndex) =>
-            EvaluateOriginalGuard(
-                currentIndex,
-                sourcePath,
-                ownerChapterId,
-                operationTargetsOwnOriginal: false,
-                "upscaled archive move"
-            )
-            && EvaluateOriginalGuard(
-                currentIndex,
-                targetPath,
-                ownerChapterId,
-                operationTargetsOwnOriginal: false,
-                "upscaled archive move"
-            );
-
-        (OriginalArchiveIndex index, bool initiallyAllowed) =
-            await TryEvaluateWithFreshOriginalIndexAsync(
-                context,
-                library,
-                scanCache,
-                EvaluatePaths,
-                cancellationToken
-            );
-        if (!initiallyAllowed)
-        {
-            return false;
-        }
-
-        using IDisposable gate = await ChapterArchiveWriteGate.AcquireAsync(
-            [sourcePath, targetPath],
-            cancellationToken
-        );
-        using IDisposable permit = ArchiveMutationPermit.CreateScope([sourcePath, targetPath]);
-        (index, bool allowedUnderGate) = await TryEvaluateWithFreshOriginalIndexAsync(
-            context,
-            library,
-            scanCache,
-            EvaluatePaths,
-            cancellationToken
-        );
-        if (!allowedUnderGate)
-        {
-            return false;
-        }
-
-        bool sourceUnderKnownRoot =
-            Path.IsPathRooted(sourcePath)
-            && (
-                ArchiveFileSafety.IsStrictlyUnderDirectory(sourcePath, library.UpscaledLibraryPath)
-                || (
-                    !string.IsNullOrWhiteSpace(library.NotUpscaledLibraryPath)
-                    && ArchiveFileSafety.IsStrictlyUnderDirectory(
-                        sourcePath,
-                        library.NotUpscaledLibraryPath
-                    )
-                )
-            );
-        bool targetUnderUpscaledRoot =
-            Path.IsPathRooted(targetPath)
-            && ArchiveFileSafety.IsStrictlyUnderDirectory(targetPath, library.UpscaledLibraryPath);
-        if (!sourceUnderKnownRoot || !targetUnderUpscaledRoot)
+        (OriginalArchiveIndex? epochIndex, LibraryScanCache.LibraryMutationCommitEpoch? epoch) =
+            await EnsureMutationEpochAsync(context, library, scanCache, cancellationToken);
+        if (epochIndex is null || epoch is null)
         {
             logger.LogWarning(
-                "Refusing to move upscaled archive '{SourcePath}' to '{TargetPath}': source or target is not strictly inside its configured library root.",
+                "Refusing to move upscaled archive '{SourcePath}' to '{TargetPath}': a fresh complete original archive index under the library mutation gate is unavailable.",
                 sourcePath,
                 targetPath
             );
-            return false;
-        }
-
-        (index, bool finalAllowed) = await TryEvaluateWithFreshOriginalIndexAsync(
-            context,
-            library,
-            scanCache,
-            EvaluatePaths,
-            cancellationToken
-        );
-        if (!finalAllowed)
-        {
+            scanCache?.InvalidateFilenameIndexesForPaths(sourcePath, targetPath);
             return false;
         }
 
         try
         {
-            chapterProcessingService.MoveUpscaledFileToLibrary(
-                sourcePath,
-                library,
-                targetRelativePath,
+            bool EvaluatePaths(OriginalArchiveIndex currentIndex) =>
+                EvaluateOriginalGuard(
+                    currentIndex,
+                    sourcePath,
+                    ownerChapterId,
+                    operationTargetsOwnOriginal: false,
+                    "upscaled archive move"
+                )
+                && EvaluateOriginalGuard(
+                    currentIndex,
+                    targetPath,
+                    ownerChapterId,
+                    operationTargetsOwnOriginal: false,
+                    "upscaled archive move"
+                );
+
+            if (!EvaluatePaths(epochIndex))
+            {
+                scanCache?.InvalidateFilenameIndexesForPaths(sourcePath, targetPath);
+                epoch.InvalidateFilenameMapsForPaths(sourcePath, targetPath);
+                return false;
+            }
+
+            // Path gate + permit are acquired after the epoch's library gate.
+            using IDisposable gate = await ChapterArchiveWriteGate.AcquireAsync(
+                [sourcePath, targetPath],
                 cancellationToken
             );
-            MarkSafetyArtifactsDirty(library, scanCache);
-            scanCache?.ApplySuccessfulFileMove(sourcePath, targetPath);
-            return true;
-        }
-        catch (Exception ex)
-        {
-            MarkSafetyArtifactsDirty(library, scanCache);
-            scanCache?.InvalidateFilenameIndexesForPaths(sourcePath, targetPath);
-            logger.LogWarning(
-                ex,
-                "Failed to move upscaled file from {SourcePath} to {TargetPath} via ChapterProcessingService.",
+            using IDisposable permit = ArchiveMutationPermit.CreateScope([sourcePath, targetPath]);
+            OriginalArchiveIndex? currentIndex = epoch.CurrentIndex;
+            if (currentIndex is null || !EvaluatePaths(currentIndex))
+            {
+                epoch.InvalidateFilenameMapsForPaths(sourcePath, targetPath);
+                return false;
+            }
+
+            string? movedConflict = FindFirstMovedOriginalConflict(
+                epoch,
+                currentIndex,
+                ownerChapterId,
                 sourcePath,
                 targetPath
             );
+            if (movedConflict is not null)
+            {
+                logger.LogWarning(
+                    "Refusing to move upscaled archive '{SourcePath}' to '{TargetPath}': {Reason}.",
+                    sourcePath,
+                    targetPath,
+                    movedConflict
+                );
+                return false;
+            }
+
+            bool sourceUnderKnownRoot =
+                Path.IsPathRooted(sourcePath)
+                && (
+                    ArchiveFileSafety.IsStrictlyUnderDirectory(
+                        sourcePath,
+                        library.UpscaledLibraryPath
+                    )
+                    || (
+                        !string.IsNullOrWhiteSpace(library.NotUpscaledLibraryPath)
+                        && ArchiveFileSafety.IsStrictlyUnderDirectory(
+                            sourcePath,
+                            library.NotUpscaledLibraryPath
+                        )
+                    )
+                );
+            bool targetUnderUpscaledRoot =
+                Path.IsPathRooted(targetPath)
+                && ArchiveFileSafety.IsStrictlyUnderDirectory(
+                    targetPath,
+                    library.UpscaledLibraryPath
+                );
+            if (!sourceUnderKnownRoot || !targetUnderUpscaledRoot)
+            {
+                logger.LogWarning(
+                    "Refusing to move upscaled archive '{SourcePath}' to '{TargetPath}': source or target is not strictly inside its configured library root.",
+                    sourcePath,
+                    targetPath
+                );
+                epoch.InvalidateFilenameMapsForPaths(sourcePath, targetPath);
+                return false;
+            }
+
+            if (
+                ArchiveFileSafety.ClassifyPathIdentity(sourcePath, targetPath)
+                != PathIdentity.Different
+            )
+            {
+                logger.LogWarning(
+                    "Refusing to move upscaled archive '{SourcePath}' to '{TargetPath}': the paths could not be proven distinct directory entries.",
+                    sourcePath,
+                    targetPath
+                );
+                epoch.InvalidateFilenameMapsForPaths(sourcePath, targetPath);
+                return false;
+            }
+
+            if (!File.Exists(sourcePath) || File.Exists(targetPath))
+            {
+                logger.LogWarning(
+                    "Refusing to move upscaled archive '{SourcePath}' to '{TargetPath}': the source must exist ({SourceExists}) and the target must be absent ({TargetExists}).",
+                    sourcePath,
+                    targetPath,
+                    File.Exists(sourcePath),
+                    File.Exists(targetPath)
+                );
+                epoch.InvalidateFilenameMapsForPaths(sourcePath, targetPath);
+                return false;
+            }
+
+            try
+            {
+                chapterProcessingService.MoveUpscaledFileToLibrary(
+                    sourcePath,
+                    library,
+                    targetRelativePath,
+                    cancellationToken
+                );
+                MarkSafetyArtifactsDirty(library, scanCache);
+                scanCache?.ApplySuccessfulFileMove(sourcePath, targetPath);
+                epoch.ApplyFileMove(sourcePath, targetPath);
+                return true;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                MarkSafetyArtifactsDirty(library, scanCache);
+                epoch.InvalidateFilenameMapsForPaths(sourcePath, targetPath);
+                scanCache?.InvalidateFilenameIndexesForPaths(sourcePath, targetPath);
+                throw;
+            }
+            catch (Exception ex)
+            {
+                MarkSafetyArtifactsDirty(library, scanCache);
+                epoch.InvalidateFilenameMapsForPaths(sourcePath, targetPath);
+                if (!File.Exists(sourcePath) || File.Exists(targetPath))
+                {
+                    epoch.Poison();
+                }
+
+                scanCache?.InvalidateFilenameIndexesForPaths(sourcePath, targetPath);
+                logger.LogWarning(
+                    ex,
+                    "Failed to move upscaled file from {SourcePath} to {TargetPath} via ChapterProcessingService.",
+                    sourcePath,
+                    targetPath
+                );
+                return false;
+            }
+        }
+        finally
+        {
+            await DisposeTransientEpochAsync(epoch);
+        }
+    }
+
+    private static List<string> GetDistinctConfiguredLibraryRoots(Library library)
+    {
+        var roots = new List<string>();
+        var seen = new HashSet<string>(
+            OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal
+        );
+        void Add(string? root)
+        {
+            if (string.IsNullOrWhiteSpace(root))
+            {
+                return;
+            }
+
+            string key = PhysicalPathResolver.TryNormalizeFullPath(root, out string normalized)
+                ? normalized
+                : root;
+            if (seen.Add(key))
+            {
+                roots.Add(root);
+            }
+        }
+
+        Add(library.NotUpscaledLibraryPath);
+        Add(library.UpscaledLibraryPath);
+        return roots;
+    }
+
+    private static bool AreSameDatabase(ApplicationDbContext left, ApplicationDbContext right)
+    {
+        try
+        {
+            return string.Equals(
+                    left.Database.ProviderName,
+                    right.Database.ProviderName,
+                    StringComparison.Ordinal
+                )
+                && string.Equals(
+                    left.Database.GetConnectionString(),
+                    right.Database.GetConnectionString(),
+                    StringComparison.Ordinal
+                );
+        }
+        catch
+        {
+            // If the database identity cannot be compared, prefer the fresh factory context.
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Commits deferred missing-chapter removals under a single fresh mutation epoch. All intents
+    /// are validated against fresh complete filename maps for every configured library root and
+    /// the epoch's fresh complete original archive index: a chapter row (and its upscaled archive)
+    /// is only removed when the current row still matches the observed intent, no expected original
+    /// path exists, no fresh root filename search finds a verified owned original, and the fresh
+    /// index proves the upscaled candidate safe to delete. Any unavailable/incomplete/poisoned
+    /// epoch or incomplete root enumeration preserves every row and upscaled archive.
+    /// </summary>
+    /// <remarks>
+    ///     Cooperative in-process writers that take the library mutation gate and use the archive
+    ///     mutation boundary are serialized with this commit. External processes writing the same
+    ///     library roots are not excluded between the fresh load/enumeration and a removal; this is
+    ///     a known TOCTOU limitation, which is why every uncertain or incomplete observation fails
+    ///     closed and preserves state.
+    /// </remarks>
+    private async Task<bool> CommitPendingMissingChaptersAsync(
+        Library library,
+        LibraryScanCache scanCache,
+        CancellationToken ct
+    )
+    {
+        List<MissingChapterIntent> intents = scanCache.TakeMissingChapterIntents();
+        if (intents.Count == 0)
+        {
             return false;
+        }
+
+        BeforeMissingCommitValidation?.Invoke();
+
+        await using ApplicationDbContext freshCommitContext =
+            await dbContextFactory.CreateDbContextAsync(ct);
+        ApplicationDbContext commitContext = AreSameDatabase(freshCommitContext, dbContext)
+            ? freshCommitContext
+            : dbContext;
+        (OriginalArchiveIndex? epochIndex, LibraryScanCache.LibraryMutationCommitEpoch? epoch) =
+            await EnsureMutationEpochAsync(commitContext, library, scanCache, ct);
+        if (epochIndex is null || epoch is null)
+        {
+            logger.LogWarning(
+                "Refusing to commit missing chapter removals for library {LibraryName}: a fresh complete original archive index under the library mutation gate is unavailable. Preserving every chapter row and upscaled archive.",
+                library.Name
+            );
+            return false;
+        }
+
+        try
+        {
+            List<string> roots = GetDistinctConfiguredLibraryRoots(library);
+            if (!epoch.ValidateAllRootFilenameMapsComplete(roots, out string? rootFailure))
+            {
+                logger.LogWarning(
+                    "Refusing to commit missing chapter removals for library {LibraryName}: {Reason}. Preserving every chapter row and upscaled archive.",
+                    library.Name,
+                    rootFailure
+                );
+                return false;
+            }
+
+            // Precompute the library-wide ownership title snapshot once; the fresh epoch index is
+            // supplied per intent so ownership checks never iterate all library series.
+            CandidateOwnershipTitleSnapshot titleSnapshot =
+                await scanCache.GetCandidateOwnershipTitleSnapshotAsync(
+                    commitContext,
+                    library,
+                    _counters,
+                    ct
+                );
+
+            bool changed = false;
+            foreach (MissingChapterIntent intent in intents.OrderBy(i => i.ChapterId))
+            {
+                ct.ThrowIfCancellationRequested();
+                OriginalArchiveIndex? currentIndex = epoch.CurrentIndex;
+                if (currentIndex is null)
+                {
+                    epoch.Poison();
+                    logger.LogWarning(
+                        "Stopping missing chapter commit for library {LibraryName} because the mutation epoch original archive index is unavailable; preserving the remaining chapter rows and upscaled archives.",
+                        library.Name
+                    );
+                    break;
+                }
+
+                Chapter? chapter = await commitContext
+                    .Chapters.Include(c => c.Manga)
+                        .ThenInclude(m => m.OtherTitles)
+                    .Include(c => c.Manga)
+                        .ThenInclude(m => m.Library)
+                    .FirstOrDefaultAsync(c => c.Id == intent.ChapterId, ct);
+                if (chapter is null)
+                {
+                    continue;
+                }
+
+                int rowMangaId = chapter.MangaId != 0 ? chapter.MangaId : chapter.Manga?.Id ?? 0;
+                int rowLibraryId =
+                    chapter.Manga?.LibraryId != 0
+                        ? chapter.Manga?.LibraryId ?? 0
+                        : chapter.Manga?.Library?.Id ?? 0;
+                if (
+                    rowMangaId != intent.MangaId
+                    || (rowLibraryId != 0 && library.Id != 0 && rowLibraryId != library.Id)
+                    || !string.Equals(
+                        chapter.RelativePath,
+                        intent.RelativePath,
+                        StringComparison.Ordinal
+                    )
+                    || !string.Equals(chapter.FileName, intent.FileName, StringComparison.Ordinal)
+                    || chapter.IsUpscaled != intent.IsUpscaled
+                )
+                {
+                    logger.LogWarning(
+                        "Preserving chapter {chapterFileName} ({chapterId}) because its row changed after the missing observation (observed manga {ObservedManga}, path '{ObservedPath}', fileName '{ObservedFileName}', isUpscaled {ObservedUpscaled}); never removing from a stale observation.",
+                        chapter.FileName,
+                        chapter.Id,
+                        intent.MangaId,
+                        intent.RelativePath,
+                        intent.FileName,
+                        intent.IsUpscaled
+                    );
+                    continue;
+                }
+
+                if (chapter.Manga is null)
+                {
+                    logger.LogWarning(
+                        "Preserving chapter {chapterFileName} ({chapterId}) because its manga navigation is unavailable during missing commit.",
+                        chapter.FileName,
+                        chapter.Id
+                    );
+                    continue;
+                }
+
+                if (
+                    !currentIndex.TryBuildChapterEntryPaths(
+                        rowMangaId,
+                        chapter.RelativePath,
+                        chapter.FileName,
+                        out IReadOnlyList<string> expectedPaths
+                    )
+                    || expectedPaths.Count == 0
+                )
+                {
+                    logger.LogWarning(
+                        "Preserving chapter {chapterFileName} ({chapterId}) of {seriesTitle} because its expected original paths could not be built from the fresh original archive index.",
+                        chapter.FileName,
+                        chapter.Id,
+                        chapter.Manga.PrimaryTitle
+                    );
+                    continue;
+                }
+
+                bool preserved = false;
+                foreach (string expectedPath in expectedPaths)
+                {
+                    if (
+                        File.Exists(expectedPath)
+                        || ArchiveFileSafety.IsExistingDirectoryEntryOrLink(expectedPath)
+                        || ArchiveFileSafety.IsUnresolvableLinkEntry(expectedPath)
+                    )
+                    {
+                        logger.LogWarning(
+                            "Preserving chapter {chapterFileName} ({chapterId}) of {seriesTitle} during missing commit because expected original path '{ExpectedPath}' exists or is an unverifiable entry/link.",
+                            chapter.FileName,
+                            chapter.Id,
+                            chapter.Manga.PrimaryTitle,
+                            expectedPath
+                        );
+                        preserved = true;
+                        break;
+                    }
+                }
+
+                if (preserved)
+                {
+                    continue;
+                }
+
+                var skipUpscaledPaths = new List<string>();
+                if (chapter.IsUpscaled)
+                {
+                    try
+                    {
+                        string? upscaledFullPath = chapter.UpscaledFullPath;
+                        if (!string.IsNullOrEmpty(upscaledFullPath))
+                        {
+                            skipUpscaledPaths.Add(upscaledFullPath);
+                        }
+                    }
+                    catch
+                    {
+                        // Unexpressible upscaled path; absolute paths below still apply.
+                    }
+                }
+
+                if (!string.IsNullOrEmpty(library.UpscaledLibraryPath))
+                {
+                    try
+                    {
+                        skipUpscaledPaths.Add(
+                            Path.Combine(library.UpscaledLibraryPath, chapter.RelativePath)
+                        );
+                    }
+                    catch
+                    {
+                        // Ignore unconstructable path.
+                    }
+
+                    if (
+                        !string.IsNullOrEmpty(chapter.FileName)
+                        && !string.IsNullOrEmpty(chapter.Manga.PrimaryTitle)
+                    )
+                    {
+                        try
+                        {
+                            skipUpscaledPaths.Add(
+                                Path.Combine(
+                                    library.UpscaledLibraryPath,
+                                    ChapterArchivePath.Relative(
+                                        chapter.Manga.PrimaryTitle,
+                                        chapter.FileName
+                                    )
+                                )
+                            );
+                        }
+                        catch
+                        {
+                            // Ignore unconstructable path.
+                        }
+                    }
+                }
+
+                bool MatchesOwnUpscaled(string path) =>
+                    skipUpscaledPaths.Any(skip => IsSameOrAliasPath(skip, path));
+
+                var candidateNames = new HashSet<string>(StringComparer.Ordinal);
+                if (!string.IsNullOrEmpty(chapter.FileName))
+                {
+                    candidateNames.Add(chapter.FileName);
+                }
+
+                string relativeFileName = Path.GetFileName(chapter.RelativePath);
+                if (!string.IsNullOrEmpty(relativeFileName))
+                {
+                    candidateNames.Add(relativeFileName);
+                }
+
+                List<string> mangaTitles = EnumerateMangaTitles(chapter.Manga).ToList();
+                var seenCandidates = new HashSet<string>(
+                    OperatingSystem.IsWindows()
+                        ? StringComparer.OrdinalIgnoreCase
+                        : StringComparer.Ordinal
+                );
+                foreach (string candidateName in candidateNames)
+                {
+                    if (preserved)
+                    {
+                        break;
+                    }
+
+                    foreach (string root in roots)
+                    {
+                        RootFilenameCandidateSnapshot snapshot = epoch.SearchRootFileName(
+                            root,
+                            candidateName
+                        );
+                        if (!snapshot.Complete)
+                        {
+                            logger.LogWarning(
+                                snapshot.Error,
+                                "Preserving chapter {chapterFileName} ({chapterId}) of {seriesTitle} during missing commit because the fresh filename map for root '{Root}' is incomplete.",
+                                chapter.FileName,
+                                chapter.Id,
+                                chapter.Manga.PrimaryTitle,
+                                root
+                            );
+                            preserved = true;
+                            break;
+                        }
+
+                        foreach (string candidatePath in snapshot.Paths)
+                        {
+                            string candidateKey = PhysicalPathResolver.TryNormalizeFullPath(
+                                candidatePath,
+                                out string normalizedCandidate
+                            )
+                                ? normalizedCandidate
+                                : candidatePath;
+                            if (!seenCandidates.Add(candidateKey))
+                            {
+                                continue;
+                            }
+
+                            if (MatchesOwnUpscaled(candidatePath))
+                            {
+                                continue;
+                            }
+
+                            if (!File.Exists(candidatePath))
+                            {
+                                if (ArchiveFileSafety.IsUnresolvableLinkEntry(candidatePath))
+                                {
+                                    logger.LogWarning(
+                                        "Preserving chapter {chapterFileName} ({chapterId}) of {seriesTitle} during missing commit because same-named original candidate '{CandidatePath}' is an unresolvable link entry.",
+                                        chapter.FileName,
+                                        chapter.Id,
+                                        chapter.Manga.PrimaryTitle,
+                                        candidatePath
+                                    );
+                                    preserved = true;
+                                    break;
+                                }
+
+                                continue;
+                            }
+
+                            string candidateRelative;
+                            try
+                            {
+                                candidateRelative = Path.GetRelativePath(
+                                    library.NotUpscaledLibraryPath,
+                                    candidatePath
+                                );
+                            }
+                            catch (Exception ex)
+                            {
+                                logger.LogWarning(
+                                    ex,
+                                    "Preserving chapter {chapterFileName} ({chapterId}) of {seriesTitle} during missing commit because candidate '{CandidatePath}' could not be related to the library root.",
+                                    chapter.FileName,
+                                    chapter.Id,
+                                    chapter.Manga.PrimaryTitle,
+                                    candidatePath
+                                );
+                                preserved = true;
+                                break;
+                            }
+
+                            CandidateOwnershipContext ownership = CreateCandidateOwnershipContext(
+                                library,
+                                chapter.Manga,
+                                mangaTitles,
+                                titleSnapshot,
+                                currentIndex,
+                                unverifiableReason: null
+                            );
+                            CandidateOwnershipResult ownershipResult =
+                                await EvaluateCandidateOwnershipAsync(
+                                    ownership,
+                                    candidatePath,
+                                    candidateRelative,
+                                    chapter.Id
+                                );
+                            if (
+                                ownershipResult.Rejection
+                                == CandidateOwnershipRejection.IndexUnverifiable
+                            )
+                            {
+                                logger.LogWarning(
+                                    "Preserving chapter {chapterFileName} ({chapterId}) of {seriesTitle} during missing commit because candidate ownership of '{CandidatePath}' could not be verified ({Reason}).",
+                                    chapter.FileName,
+                                    chapter.Id,
+                                    chapter.Manga.PrimaryTitle,
+                                    candidatePath,
+                                    ownershipResult.UnverifiableReason
+                                );
+                                preserved = true;
+                                break;
+                            }
+
+                            if (
+                                ownershipResult.Rejection
+                                == CandidateOwnershipRejection.OtherChapterOriginal
+                            )
+                            {
+                                // Only a candidate proven to be another chapter's indexed original
+                                // may be ignored; every other ownership outcome (owned, not owned,
+                                // conflicting or unknown/unreadable metadata) preserves this
+                                // chapter and its upscaled archive, matching the Unverified policy.
+                                continue;
+                            }
+
+                            if (ownershipResult.IsOwned)
+                            {
+                                logger.LogWarning(
+                                    "Preserving chapter {chapterFileName} ({chapterId}) of {seriesTitle} during missing commit because an owned original archive remains or appeared at '{CandidatePath}'.",
+                                    chapter.FileName,
+                                    chapter.Id,
+                                    chapter.Manga.PrimaryTitle,
+                                    candidatePath
+                                );
+                            }
+                            else
+                            {
+                                logger.LogWarning(
+                                    "Preserving chapter {chapterFileName} ({chapterId}) of {seriesTitle} during missing commit because a same-named candidate '{CandidatePath}' could not be verified as another chapter's original (ownership: {Rejection}).",
+                                    chapter.FileName,
+                                    chapter.Id,
+                                    chapter.Manga.PrimaryTitle,
+                                    candidatePath,
+                                    ownershipResult.Rejection
+                                );
+                            }
+
+                            preserved = true;
+                            break;
+                        }
+
+                        if (preserved)
+                        {
+                            break;
+                        }
+                    }
+                }
+
+                if (preserved)
+                {
+                    continue;
+                }
+
+                string? upscaledPathToDelete = null;
+                if (chapter.IsUpscaled)
+                {
+                    try
+                    {
+                        string? upscaledFullPath = chapter.UpscaledFullPath;
+                        if (
+                            !string.IsNullOrEmpty(library.UpscaledLibraryPath)
+                            && upscaledFullPath is not null
+                            && File.Exists(upscaledFullPath)
+                        )
+                        {
+                            ArchiveDecision deleteGuard = currentIndex.Evaluate(
+                                upscaledFullPath,
+                                chapter.Id,
+                                operationTargetsOwnOriginal: false,
+                                logger
+                            );
+                            if (deleteGuard.Action != ArchiveMutationDecision.Proceed)
+                            {
+                                logger.LogWarning(
+                                    "Refusing to delete upscaled chapter {chapterFileName} ({chapterId}) of {seriesTitle} because '{UpscaledPath}' resolves to the same physical file as the original archive or could not be verified distinct from it. Preserving it.",
+                                    chapter.FileName,
+                                    chapter.Id,
+                                    chapter.Manga.PrimaryTitle,
+                                    upscaledFullPath
+                                );
+                            }
+                            else
+                            {
+                                upscaledPathToDelete = upscaledFullPath;
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        logger.LogError(
+                            ex,
+                            "Failed to determine whether upscaled chapter {chapterFileName} ({chapterId}) of {seriesTitle} can be deleted. Preserving the upscaled archive.",
+                            chapter.FileName,
+                            chapter.Id,
+                            chapter.Manga.PrimaryTitle
+                        );
+                    }
+                }
+
+                logger.LogWarning(
+                    "Chapter {chapterFileName} ({chapterId}) of {seriesTitle} is missing. Removing.",
+                    chapter.FileName,
+                    chapter.Id,
+                    chapter.Manga.PrimaryTitle
+                );
+
+                int removedChapterId = chapter.Id;
+                int removedMangaId = rowMangaId;
+                string seriesTitle = chapter.Manga.PrimaryTitle;
+                commitContext.Remove(chapter);
+                try
+                {
+                    await commitContext.SaveChangesAsync(ct);
+                }
+                catch (Exception ex)
+                {
+                    try
+                    {
+                        commitContext.Entry(chapter).State = EntityState.Unchanged;
+                    }
+                    catch
+                    {
+                        // Restoring tracker state is best effort; the persisted row is untouched.
+                    }
+
+                    epoch.Poison();
+                    logger.LogError(
+                        ex,
+                        "Failed to remove chapter {chapterFileName} ({chapterId}) of {seriesTitle} from database. Preserving its upscaled archive.",
+                        chapter.FileName,
+                        chapter.Id,
+                        seriesTitle
+                    );
+                    break;
+                }
+
+                changed = true;
+                if (!epoch.TryReplaceChapterEntries(removedChapterId, Array.Empty<string>()))
+                {
+                    epoch.Poison();
+                }
+
+                await PublishChapterOriginalIndexUpdateAsync(
+                    commitContext,
+                    library,
+                    scanCache,
+                    removedChapterId,
+                    removedMangaId,
+                    relativePath: null,
+                    fileName: null,
+                    ct
+                );
+
+                if (upscaledPathToDelete is not null)
+                {
+                    bool rootAllowed = await EnsureRootAllowsMutationAsync(
+                        library,
+                        "upscaled archive removal",
+                        scanCache,
+                        ct
+                    );
+                    bool deleted =
+                        rootAllowed
+                        && await DeleteArchiveWithEpochAsync(
+                            upscaledPathToDelete,
+                            library.UpscaledLibraryPath!,
+                            library,
+                            scanCache,
+                            epoch,
+                            removedChapterId,
+                            operationTargetsOwnOriginal: false,
+                            "upscaled archive removal",
+                            ct
+                        );
+                    if (!deleted)
+                    {
+                        logger.LogWarning(
+                            "Refusing to delete upscaled chapter {chapterFileName} ({chapterId}) of {seriesTitle} because '{UpscaledPath}' resolves to the same physical file as the original archive or could not be verified safe to delete. Preserving it.",
+                            chapter.FileName,
+                            chapter.Id,
+                            seriesTitle,
+                            upscaledPathToDelete
+                        );
+                    }
+                }
+            }
+
+            return changed;
+        }
+        finally
+        {
+            await DisposeTransientEpochAsync(epoch);
         }
     }
 
@@ -6596,159 +9357,189 @@ public partial class LibraryIntegrityChecker(
         );
 
         LibraryScanCache orphanScanCache = scanCache ?? new LibraryScanCache();
-        SurfacePreservedSafetyArtifactsInLibraryRoots(
-            library,
-            targetManga is null ? "orphan scan" : $"orphan scan of '{targetManga.PrimaryTitle}'",
-            cancellationToken,
-            orphanScanCache
-        );
-
-        ArchiveDecision? rootDecision = await GetLibraryRootScanDecisionAsync(
-            library,
-            cancellationToken
-        );
-        if (rootDecision is { } rootFailure)
+        bool ownsOrphanScanCache = scanCache is null;
+        try
         {
-            if (rootFailure.Action == ArchiveMutationDecision.Unavailable)
-            {
-                logger.LogWarning(
-                    "Skipping orphan scan for library {LibraryName} because a configured library root is unavailable (missing or inaccessible): {Reason}. Preserving all files and rows.",
-                    library.Name,
-                    rootFailure.Reason
-                );
-            }
-            else
-            {
-                logger.LogError(
-                    "Refusing to scan for orphaned files in library {LibraryName} because its configured roots were refused: {Reason}",
-                    library.Name,
-                    rootFailure.Reason
-                );
-            }
-
-            return false;
-        }
-
-        if (string.IsNullOrWhiteSpace(library.NotUpscaledLibraryPath))
-        {
-            logger.LogWarning(
-                "Skipping orphan scan for library {LibraryName} because the not-upscaled library root is not configured or the directory is missing or inaccessible. Preserving all files and rows.",
-                library.Name
+            SurfacePreservedSafetyArtifactsInLibraryRoots(
+                library,
+                targetManga is null
+                    ? "orphan scan"
+                    : $"orphan scan of '{targetManga.PrimaryTitle}'",
+                cancellationToken,
+                orphanScanCache
             );
-            return false;
-        }
 
-        if (!Directory.Exists(library.NotUpscaledLibraryPath))
-        {
-            logger.LogWarning(
-                "Skipping orphan scan for library {LibraryName} because the not-upscaled library root '{Root}' is missing or inaccessible. Preserving all files and rows.",
-                library.Name,
-                library.NotUpscaledLibraryPath
+            ArchiveDecision? rootDecision = await GetLibraryRootScanDecisionAsync(
+                library,
+                cancellationToken
             );
-            return false;
-        }
-
-        bool anyChanges = false;
-
-        await using ApplicationDbContext orphanContext =
-            await dbContextFactory.CreateDbContextAsync(cancellationToken);
-
-        // Collect all found chapters from both upscaled and non-upscaled paths
-        var allFoundChapters = new List<(FoundChapter Chapter, bool IsFromUpscaledPath)>();
-
-        // Check NotUpscaled library path
-        if (Directory.Exists(library.NotUpscaledLibraryPath))
-        {
-            foreach (
-                FoundChapter foundChapter in await FindFoundChaptersSafeAsync(
-                    library.NotUpscaledLibraryPath,
-                    library,
-                    cancellationToken
-                )
-            )
+            if (rootDecision is { } rootFailure)
             {
-                allFoundChapters.Add((foundChapter, false));
-            }
-        }
+                if (rootFailure.Action == ArchiveMutationDecision.Unavailable)
+                {
+                    logger.LogWarning(
+                        "Skipping orphan scan for library {LibraryName} because a configured library root is unavailable (missing or inaccessible): {Reason}. Preserving all files and rows.",
+                        library.Name,
+                        rootFailure.Reason
+                    );
+                }
+                else
+                {
+                    logger.LogError(
+                        "Refusing to scan for orphaned files in library {LibraryName} because its configured roots were refused: {Reason}",
+                        library.Name,
+                        rootFailure.Reason
+                    );
+                }
 
-        // Check Upscaled library path if it exists
-        if (
-            !string.IsNullOrEmpty(library.UpscaledLibraryPath)
-            && Directory.Exists(library.UpscaledLibraryPath)
-        )
-        {
-            foreach (
-                FoundChapter foundChapter in await FindFoundChaptersSafeAsync(
-                    library.UpscaledLibraryPath,
-                    library,
-                    cancellationToken
-                )
-            )
-            {
-                allFoundChapters.Add((foundChapter, true));
-            }
-        }
-
-        List<Manga> libraryMangas = await GetLibraryGraphAsync(
-            orphanContext,
-            library,
-            orphanScanCache,
-            cancellationToken
-        );
-
-        Manga? scopedManga = null;
-        if (targetManga != null)
-        {
-            scopedManga = libraryMangas.FirstOrDefault(m => m.Id == targetManga.Id);
-            if (scopedManga == null)
-            {
                 return false;
             }
+
+            if (string.IsNullOrWhiteSpace(library.NotUpscaledLibraryPath))
+            {
+                logger.LogWarning(
+                    "Skipping orphan scan for library {LibraryName} because the not-upscaled library root is not configured or the directory is missing or inaccessible. Preserving all files and rows.",
+                    library.Name
+                );
+                return false;
+            }
+
+            if (!Directory.Exists(library.NotUpscaledLibraryPath))
+            {
+                logger.LogWarning(
+                    "Skipping orphan scan for library {LibraryName} because the not-upscaled library root '{Root}' is missing or inaccessible. Preserving all files and rows.",
+                    library.Name,
+                    library.NotUpscaledLibraryPath
+                );
+                return false;
+            }
+
+            bool anyChanges = false;
+
+            await using ApplicationDbContext orphanContext =
+                await dbContextFactory.CreateDbContextAsync(cancellationToken);
+
+            // Collect all found chapters from both upscaled and non-upscaled paths
+            var allFoundChapters = new List<(FoundChapter Chapter, bool IsFromUpscaledPath)>();
+
+            // Check NotUpscaled library path
+            if (Directory.Exists(library.NotUpscaledLibraryPath))
+            {
+                foreach (
+                    FoundChapter foundChapter in await FindFoundChaptersSafeAsync(
+                        library.NotUpscaledLibraryPath,
+                        library,
+                        cancellationToken
+                    )
+                )
+                {
+                    allFoundChapters.Add((foundChapter, false));
+                }
+            }
+
+            // Check Upscaled library path if it exists
+            if (
+                !string.IsNullOrEmpty(library.UpscaledLibraryPath)
+                && Directory.Exists(library.UpscaledLibraryPath)
+            )
+            {
+                foreach (
+                    FoundChapter foundChapter in await FindFoundChaptersSafeAsync(
+                        library.UpscaledLibraryPath,
+                        library,
+                        cancellationToken
+                    )
+                )
+                {
+                    allFoundChapters.Add((foundChapter, true));
+                }
+            }
+
+            List<Manga> libraryMangas = await GetLibraryGraphAsync(
+                orphanContext,
+                library,
+                orphanScanCache,
+                cancellationToken
+            );
+
+            Manga? scopedManga = null;
+            if (targetManga != null)
+            {
+                scopedManga = libraryMangas.FirstOrDefault(m => m.Id == targetManga.Id);
+                if (scopedManga == null)
+                {
+                    return false;
+                }
+            }
+
+            OrphanScanSnapshot snapshot = await OrphanScanSnapshot.LoadAsync(
+                orphanContext,
+                library,
+                libraryMangas,
+                cancellationToken
+            );
+
+            // Group files by their canonical path (treating original and upscaled as variants of the same chapter)
+            var chapterGroups = await GroupChaptersByCanonicalPath(
+                allFoundChapters,
+                library,
+                snapshot,
+                cancellationToken
+            );
+
+            // Process each chapter group
+            foreach (var group in chapterGroups)
+            {
+                try
+                {
+                    anyChanges =
+                        await ProcessOrphanedChapterGroupAsync(
+                            orphanContext,
+                            library,
+                            group,
+                            snapshot,
+                            cancellationToken,
+                            scopedManga,
+                            orphanScanCache
+                        ) || anyChanges;
+                }
+                catch (Exception ex)
+                {
+                    snapshot.MarkDirty();
+                    logger.LogError(
+                        ex,
+                        "Failed to process orphaned chapter group with canonical path '{CanonicalPath}'",
+                        group.CanonicalRelativePath
+                    );
+                }
+            }
+
+            return anyChanges;
         }
-
-        OrphanScanSnapshot snapshot = await OrphanScanSnapshot.LoadAsync(
-            orphanContext,
-            library,
-            libraryMangas,
-            cancellationToken
-        );
-
-        // Group files by their canonical path (treating original and upscaled as variants of the same chapter)
-        var chapterGroups = await GroupChaptersByCanonicalPath(
-            allFoundChapters,
-            library,
-            snapshot,
-            cancellationToken
-        );
-
-        // Process each chapter group
-        foreach (var group in chapterGroups)
+        finally
         {
+            // Reflection-invoked tests call this method directly; release any epoch/gate the
+            // orphan scan acquired (and dispose a locally created cache) before returning.
             try
             {
-                anyChanges =
-                    await ProcessOrphanedChapterGroupAsync(
-                        orphanContext,
-                        library,
-                        group,
-                        snapshot,
-                        cancellationToken,
-                        scopedManga,
-                        orphanScanCache
-                    ) || anyChanges;
+                if (ownsOrphanScanCache)
+                {
+                    await orphanScanCache.DisposeAsync();
+                }
+                else
+                {
+                    await orphanScanCache.ReleaseMutationEpochsAsync();
+                }
             }
             catch (Exception ex)
             {
-                snapshot.MarkDirty();
-                logger.LogError(
+                logger.LogDebug(
                     ex,
-                    "Failed to process orphaned chapter group with canonical path '{CanonicalPath}'",
-                    group.CanonicalRelativePath
+                    "Failed to release the orphan scan mutation epoch for library {LibraryName}.",
+                    library.Name
                 );
             }
         }
-
-        return anyChanges;
     }
 
     private sealed record ChapterSnapshot(
@@ -7136,6 +9927,33 @@ public partial class LibraryIntegrityChecker(
                 || TempSiblingPath.IsReplacementName(segment)
             );
 
+    private async Task EnsureDeferredUpscalerProfileDetectedAsync(
+        Library library,
+        ChapterGroup group,
+        CancellationToken cancellationToken
+    )
+    {
+        if (
+            !group.DeferUpscalerProfileDetection
+            || group.UpscaledChapter is null
+            || string.IsNullOrEmpty(library.UpscaledLibraryPath)
+        )
+        {
+            return;
+        }
+
+        string fullPath = Path.Combine(
+            library.UpscaledLibraryPath,
+            group.UpscaledChapter.RelativePath
+        );
+        var (_, upscalerProfile) = await chapterProcessingService.DetectUpscaledFileAsync(
+            fullPath,
+            group.UpscaledChapter.RelativePath,
+            cancellationToken
+        );
+        group.UpscalerProfileDto = upscalerProfile;
+    }
+
     private async Task<bool> ProcessOrphanedChapterGroupAsync(
         ApplicationDbContext context,
         Library library,
@@ -7251,6 +10069,10 @@ public partial class LibraryIntegrityChecker(
             {
                 return false;
             }
+
+            // Healthy fast path did not apply: perform any deferred profile detection before the
+            // slow-path reconciliation consumes group.UpscalerProfileDto.
+            await EnsureDeferredUpscalerProfileDetectedAsync(library, group, cancellationToken);
 
             Chapter? trackedChapter = await context
                 .Chapters.Include(c => c.Manga)
@@ -7977,27 +10799,72 @@ public partial class LibraryIntegrityChecker(
             bool canonicalOriginalExists =
                 File.Exists(canonicalOriginalPath)
                 && !IsExcludedUpscaledSource(canonicalOriginalPath);
-            OriginalArchiveIndex rebindIndex = await GetOriginalArchiveIndexAsync(
-                context,
-                library,
-                cancellationToken,
-                scanCache
-            );
+            bool orphanRebindAllowed = false;
             if (
                 originalOutcome == OriginalFileOutcome.Ok
                 && canonicalOriginalExists
                 && !oldRowHasOriginal
-                && EvaluateOriginalGuard(
-                    rebindIndex,
-                    canonicalOriginalPath,
-                    chapter.Id,
-                    operationTargetsOwnOriginal: true,
-                    "orphan original canonical path rebind"
-                )
             )
+            {
+                (
+                    OriginalArchiveIndex? rebindIndex,
+                    LibraryScanCache.LibraryMutationCommitEpoch? rebindEpoch
+                ) = await EnsureMutationEpochAsync(context, library, scanCache, cancellationToken);
+                if (rebindIndex is null || rebindEpoch is null)
+                {
+                    logger.LogWarning(
+                        "Preserving chapter {chapterFileName} ({chapterId}) on its current path because a fresh complete original archive index under the library mutation gate is unavailable for orphan original canonical path rebind.",
+                        chapter.FileName,
+                        chapter.Id
+                    );
+                }
+                else
+                {
+                    try
+                    {
+                        orphanRebindAllowed = EvaluateOriginalGuard(
+                            rebindIndex,
+                            canonicalOriginalPath,
+                            chapter.Id,
+                            operationTargetsOwnOriginal: true,
+                            "orphan original canonical path rebind"
+                        );
+                        if (orphanRebindAllowed)
+                        {
+                            string? movedConflict = rebindEpoch.FindMovedOriginalConflict(
+                                canonicalOriginalPath,
+                                rebindIndex,
+                                chapter.Id
+                            );
+                            if (movedConflict is not null)
+                            {
+                                logger.LogWarning(
+                                    "Preserving archive during orphan original canonical path rebind: {Reason}.",
+                                    movedConflict
+                                );
+                                orphanRebindAllowed = false;
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        await DisposeTransientEpochAsync(rebindEpoch);
+                    }
+                }
+            }
+
+            if (orphanRebindAllowed)
             {
                 string oldRelative = chapter.RelativePath;
                 chapter.RelativePath = canonicalRelative;
+                UpdateActiveEpochRowPathForChapter(
+                    library,
+                    scanCache,
+                    chapter.Id,
+                    chapter.MangaId != 0 ? chapter.MangaId : chapter.Manga?.Id ?? 0,
+                    chapter.RelativePath,
+                    chapter.FileName
+                );
                 await RelocateUpscaledAfterOriginalPathChangeAsync(
                     context,
                     library,
@@ -8442,7 +11309,7 @@ public partial class LibraryIntegrityChecker(
         if (changed)
         {
             int changedChapterId = chapter.Id;
-            int changedMangaId = chapter.MangaId != 0 ? chapter.MangaId : chapter.Manga.Id;
+            int changedMangaId = chapter.MangaId != 0 ? chapter.MangaId : chapter.Manga?.Id ?? 0;
             try
             {
                 await context.SaveChangesAsync(cancellationToken);
@@ -8450,6 +11317,7 @@ public partial class LibraryIntegrityChecker(
             catch
             {
                 InvalidateSharedOriginalIndex(library, scanCache);
+                scanCache?.PoisonActiveMutationEpoch(library.Id);
                 throw;
             }
 
@@ -8628,17 +11496,11 @@ public partial class LibraryIntegrityChecker(
                     && configuredSnapshot is { UpscalerProfileId: null }
                 )
                 {
-                    string fullPath = Path.Combine(
-                        library.UpscaledLibraryPath!,
-                        group.UpscaledChapter.RelativePath
-                    );
-                    var (_, upscalerProfile) =
-                        await chapterProcessingService.DetectUpscaledFileAsync(
-                            fullPath,
-                            group.UpscaledChapter.RelativePath,
-                            cancellationToken
-                        );
-                    group.UpscalerProfileDto = upscalerProfile;
+                    // Intentional behavior change: a known healthy upscaled group whose row has no
+                    // stored upscaler profile no longer opens the archive eagerly here. Profile
+                    // detection is deferred until the slow path actually runs, so healthy scans do
+                    // zero archive opens for known groups.
+                    group.DeferUpscalerProfileDetection = true;
                 }
 
                 groups.Add(group);
@@ -9208,6 +12070,7 @@ public partial class LibraryIntegrityChecker(
             catch
             {
                 InvalidateSharedOriginalIndex(library, scanCache);
+                scanCache?.PoisonActiveMutationEpoch(library.Id);
                 throw;
             }
 
@@ -9270,6 +12133,7 @@ public partial class LibraryIntegrityChecker(
         public FoundChapter? OriginalChapter { get; set; }
         public FoundChapter? UpscaledChapter { get; set; }
         public UpscalerProfileJsonDto? UpscalerProfileDto { get; set; }
+        public bool DeferUpscalerProfileDetection { get; set; }
         public bool RequiresFileMovement { get; set; }
         public string? SourcePath { get; set; }
     }

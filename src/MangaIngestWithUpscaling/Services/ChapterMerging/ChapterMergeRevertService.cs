@@ -167,12 +167,10 @@ public class ChapterMergeRevertService(
             OriginalArchiveIndex restoreGuardIndex =
                 replacedChapterIds.Count == 0
                     ? protectedOriginals
-                    : OriginalArchiveIndex.FromEntries(
+                    : protectedOriginals.WithEntries(
                         protectedOriginals.Entries.Where(entry =>
                             !replacedChapterIds.Contains(entry.ChapterId)
-                        ),
-                        protectedOriginals.IsComplete,
-                        protectedOriginals.FailureReason
+                        )
                     );
 
             // Never write a restored part over a protected original (including an internal symlink

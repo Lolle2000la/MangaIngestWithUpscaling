@@ -12456,13 +12456,18 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                     StringComparison.OrdinalIgnoreCase
                 ) && !command.Contains("FROM \"MangaSeries\"", StringComparison.OrdinalIgnoreCase)
             );
-            Assert.InRange(fullIndexTitleLoads, 1, 2);
+            // One cached index load, one fresh epoch index load after invalidation, and one
+            // cached-index republication reload after the epoch creates the first chapter;
+            // subsequent orphan creations publish deltas without reloading the full index.
+            Assert.InRange(fullIndexTitleLoads, 1, 3);
             int libraryGraphLoads = interceptor.Commands.Count(command =>
                 command.Contains("FROM \"MangaSeries\"", StringComparison.OrdinalIgnoreCase)
                 && command.Contains("MangaAlternativeTitles", StringComparison.OrdinalIgnoreCase)
                 && command.Contains("\"LibraryId\" = @", StringComparison.Ordinal)
             );
-            Assert.Equal(1, libraryGraphLoads);
+            // One cached library graph load plus one fresh mutation-epoch original index load
+            // (which reads MangaSeries/OtherTitles for the library).
+            Assert.Equal(2, libraryGraphLoads);
         }
         finally
         {
@@ -13257,35 +13262,6 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
         );
     }
 
-    private static async Task<(
-        OriginalArchiveIndex Index,
-        bool Success
-    )> InvokeTryEvaluateWithFreshOriginalIndexAsync(
-        LibraryIntegrityChecker checker,
-        ApplicationDbContext context,
-        Library library,
-        Func<OriginalArchiveIndex, bool> evaluate,
-        object? scanCache,
-        CancellationToken cancellationToken
-    )
-    {
-        MethodInfo method = typeof(LibraryIntegrityChecker).GetMethod(
-            "TryEvaluateWithFreshOriginalIndexAsync",
-            BindingFlags.Instance | BindingFlags.NonPublic
-        )!;
-        object? invocation = method.Invoke(
-            checker,
-            [context, library, scanCache, evaluate, cancellationToken]
-        );
-        var task = (Task)invocation!;
-        await task;
-        object result = task.GetType().GetProperty("Result")!.GetValue(task)!;
-        return (
-            (OriginalArchiveIndex)result.GetType().GetField("Item1")!.GetValue(result)!,
-            (bool)result.GetType().GetField("Item2")!.GetValue(result)!
-        );
-    }
-
     [Fact]
     [Trait("Category", "Integration")]
     public async Task CandidateOwnership_IndexInvalidatedDuringMetadataRead_RetriesFreshIndex()
@@ -13452,158 +13428,2040 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
-    public async Task TryEvaluateWithFreshOriginalIndexAsync_InvalidatedSnapshotRetriesFreshIndex()
+    public async Task CheckIntegrity_MidScanOriginalReplacedByUpscaledSymlink_RefusesMutationAndPreservesFilesRow()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         await using ApplicationDbContext ctx = _db.CreateContext();
         string temp = Directory.CreateTempSubdirectory().FullName;
         try
         {
+            string notRoot = Path.Combine(temp, "orig");
+            string upscaledRoot = Path.Combine(temp, "up");
+            Directory.CreateDirectory(notRoot);
+            Directory.CreateDirectory(upscaledRoot);
             var library = new Library
             {
-                Id = 7101,
                 Name = "Lib",
-                NotUpscaledLibraryPath = temp,
+                NotUpscaledLibraryPath = notRoot,
+                UpscaledLibraryPath = upscaledRoot,
             };
+            var manga = new Manga { PrimaryTitle = "Series", Library = library };
+            string relative = Path.Combine("Series", "Ch1.cbz");
+            var chapter = new Chapter
+            {
+                FileName = "Ch1.cbz",
+                RelativePath = relative,
+                Manga = manga,
+                IsUpscaled = true,
+            };
+            manga.Chapters.Add(chapter);
+            library.MangaSeries.Add(manga);
             ctx.Libraries.Add(library);
             await ctx.SaveChangesAsync(ct);
-            OriginalArchiveIndex initial = OriginalArchiveIndex.FromEntries([]);
-            var cached = new LibraryIntegrityChecker.CachedOriginalArchiveIndex();
-            await cached.GetAsync(_ => Task.FromResult(initial), ct);
-            object scanCache = CreateScanCacheWithOriginalIndex(library.Id, cached);
+
+            string originalPath = Path.Combine(notRoot, relative);
+            string upscaledPath = Path.Combine(upscaledRoot, relative);
+            Directory.CreateDirectory(Path.GetDirectoryName(originalPath)!);
+            Directory.CreateDirectory(Path.GetDirectoryName(upscaledPath)!);
+            await File.WriteAllTextAsync(originalPath, "original bytes", ct);
+            await File.WriteAllTextAsync(upscaledPath, "upscaled bytes", ct);
+
+            string probe = Path.Combine(temp, "link-probe");
+            Assert.SkipWhen(
+                !TryCreateLink(() =>
+                {
+                    File.CreateSymbolicLink(probe, upscaledPath);
+                    File.Delete(probe);
+                }),
+                "Symbolic links are not supported in this environment."
+            );
+
+            _metadata
+                .PagesEqualAsync(Arg.Any<string?>(), Arg.Any<string?>())
+                .Returns(Task.FromResult(false));
+            _metadata
+                .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
+                .Returns(Task.FromResult(new ExtractedMetadata("Series", "Ch1", null)));
+            int analyzeCalls = 0;
+            _metadata
+                .AnalyzePageDifferencesAsync(Arg.Any<string?>(), Arg.Any<string?>())
+                .Returns(_ =>
+                {
+                    if (Interlocked.Increment(ref analyzeCalls) == 1)
+                    {
+                        File.Delete(originalPath);
+                        File.CreateSymbolicLink(originalPath, upscaledPath);
+                    }
+
+                    return new PageDifferenceResult(["001.png"], []);
+                });
+
             var logger = new CapturingLogger<LibraryIntegrityChecker>();
             LibraryIntegrityChecker checker = CreateChecker(ctx, new GenericFileSystem(), logger);
 
-            int evaluateCalls = 0;
-            Func<OriginalArchiveIndex, bool> evaluate = index =>
+            await checker.CheckIntegrity(chapter, ct);
+
+            Assert.Equal(1, analyzeCalls);
+            Assert.True(File.Exists(upscaledPath));
+            Assert.Equal("upscaled bytes", await File.ReadAllTextAsync(upscaledPath, ct));
+            Assert.True(File.Exists(originalPath));
+            FileSystemInfo? linkTarget = File.ResolveLinkTarget(
+                originalPath,
+                returnFinalTarget: false
+            );
+            Assert.NotNull(linkTarget);
+            Assert.Equal(upscaledPath, linkTarget!.FullName);
+            Assert.Equal("upscaled bytes", await File.ReadAllTextAsync(originalPath, ct));
+            Chapter reloaded = await ctx
+                .Chapters.AsNoTracking()
+                .FirstAsync(c => c.Id == chapter.Id, ct);
+            Assert.Equal(relative, reloaded.RelativePath);
+            Assert.True(reloaded.IsUpscaled);
+            Assert.Equal(1, await ctx.Chapters.CountAsync(ct));
+            Assert.Contains(logger.Entries, entry =>
+                entry.Level == LogLevel.Warning
+                && entry.Message.Contains(
+                    "Refusing to verify upscaled chapter",
+                    StringComparison.Ordinal
+                )
+                && entry.Message.Contains("same physical file", StringComparison.Ordinal)
+            );
+            Assert.DoesNotContain(logger.Entries, entry =>
+                entry.Message.Contains("is missing. Removing.", StringComparison.Ordinal)
+            );
+            Assert.DoesNotContain(logger.Entries, entry => entry.Level == LogLevel.Error);
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CheckIntegrity_MidScanOtherChapterOriginalSymlinkToUpscaled_RefusesDeletionAndPreservesTarget()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using ApplicationDbContext ctx = _db.CreateContext();
+        string temp = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string notRoot = Path.Combine(temp, "orig");
+            string upscaledRoot = Path.Combine(temp, "up");
+            Directory.CreateDirectory(notRoot);
+            Directory.CreateDirectory(upscaledRoot);
+            var library = new Library
             {
-                evaluateCalls++;
-                if (evaluateCalls == 1)
+                Name = "Lib",
+                NotUpscaledLibraryPath = notRoot,
+                UpscaledLibraryPath = upscaledRoot,
+            };
+            var manga = new Manga { PrimaryTitle = "Series", Library = library };
+            string relative = Path.Combine("Series", "Ch1.cbz");
+            string otherRelative = Path.Combine("Series", "Ch2.cbz");
+            var chapter = new Chapter
+            {
+                FileName = "Ch1.cbz",
+                RelativePath = relative,
+                Manga = manga,
+                IsUpscaled = true,
+            };
+            var otherChapter = new Chapter
+            {
+                FileName = "Ch2.cbz",
+                RelativePath = otherRelative,
+                Manga = manga,
+                IsUpscaled = false,
+            };
+            manga.Chapters.Add(chapter);
+            manga.Chapters.Add(otherChapter);
+            library.MangaSeries.Add(manga);
+            ctx.Libraries.Add(library);
+            await ctx.SaveChangesAsync(ct);
+
+            string originalPath = Path.Combine(notRoot, relative);
+            string otherOriginalPath = Path.Combine(notRoot, otherRelative);
+            string upscaledPath = Path.Combine(upscaledRoot, relative);
+            Directory.CreateDirectory(Path.GetDirectoryName(originalPath)!);
+            Directory.CreateDirectory(Path.GetDirectoryName(upscaledPath)!);
+            await File.WriteAllTextAsync(originalPath, "chapter original bytes", ct);
+            await File.WriteAllTextAsync(otherOriginalPath, "other original bytes", ct);
+            await File.WriteAllTextAsync(upscaledPath, "upscaled bytes", ct);
+
+            string probe = Path.Combine(temp, "link-probe");
+            Assert.SkipWhen(
+                !TryCreateLink(() =>
                 {
-                    cached.Invalidate();
+                    File.CreateSymbolicLink(probe, upscaledPath);
+                    File.Delete(probe);
+                }),
+                "Symbolic links are not supported in this environment."
+            );
+
+            _metadata
+                .PagesEqualAsync(Arg.Any<string?>(), Arg.Any<string?>())
+                .Returns(Task.FromResult(false));
+            _metadata
+                .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
+                .Returns(Task.FromResult(new ExtractedMetadata("Series", "Ch1", null)));
+            int analyzeCalls = 0;
+            _metadata
+                .AnalyzePageDifferencesAsync(Arg.Any<string?>(), Arg.Any<string?>())
+                .Returns(_ =>
+                {
+                    if (Interlocked.Increment(ref analyzeCalls) == 1)
+                    {
+                        File.Delete(otherOriginalPath);
+                        File.CreateSymbolicLink(otherOriginalPath, upscaledPath);
+                    }
+
+                    return new PageDifferenceResult(["001.png"], []);
+                });
+
+            var logger = new CapturingLogger<LibraryIntegrityChecker>();
+            LibraryIntegrityChecker checker = CreateChecker(ctx, new GenericFileSystem(), logger);
+
+            await checker.CheckIntegrity(chapter, ct);
+
+            Assert.Equal(2, analyzeCalls);
+            Assert.True(File.Exists(upscaledPath));
+            Assert.Equal("upscaled bytes", await File.ReadAllTextAsync(upscaledPath, ct));
+            Assert.True(File.Exists(originalPath));
+            Assert.Equal("chapter original bytes", await File.ReadAllTextAsync(originalPath, ct));
+            Assert.True(File.Exists(otherOriginalPath));
+            FileSystemInfo? linkTarget = File.ResolveLinkTarget(
+                otherOriginalPath,
+                returnFinalTarget: false
+            );
+            Assert.NotNull(linkTarget);
+            Assert.Equal(upscaledPath, linkTarget!.FullName);
+            Assert.Equal("upscaled bytes", await File.ReadAllTextAsync(otherOriginalPath, ct));
+            Chapter reloaded = await ctx
+                .Chapters.AsNoTracking()
+                .FirstAsync(c => c.Id == chapter.Id, ct);
+            Assert.Equal(relative, reloaded.RelativePath);
+            Assert.True(reloaded.IsUpscaled);
+            Chapter reloadedOther = await ctx
+                .Chapters.AsNoTracking()
+                .FirstAsync(c => c.Id == otherChapter.Id, ct);
+            Assert.Equal(otherRelative, reloadedOther.RelativePath);
+            Assert.False(reloadedOther.IsUpscaled);
+            Assert.Equal(2, await ctx.Chapters.CountAsync(ct));
+            Assert.Contains(logger.Entries, entry =>
+                entry.Level == LogLevel.Warning
+                && entry.Message.Contains(
+                    "invalid upscaled archive removal",
+                    StringComparison.Ordinal
+                )
+                && entry.Message.Contains("same as", StringComparison.Ordinal)
+                && entry.Message.Contains($"chapter {otherChapter.Id}", StringComparison.Ordinal)
+            );
+            Assert.Contains(logger.Entries, entry =>
+                entry.Level == LogLevel.Warning
+                && entry.Message.Contains(
+                    "Refusing to delete invalid upscaled chapter",
+                    StringComparison.Ordinal
+                )
+            );
+            Assert.DoesNotContain(logger.Entries, entry =>
+                entry.Message.Contains("is missing. Removing.", StringComparison.Ordinal)
+            );
+            Assert.DoesNotContain(logger.Entries, entry => entry.Level == LogLevel.Error);
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CheckIntegrity_MidScanOriginalRenamedOntoUpscaledCandidate_RefusesDeletionAndPreservesFileRow()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using ApplicationDbContext ctx = _db.CreateContext();
+        string temp = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string notRoot = Path.Combine(temp, "orig");
+            string upscaledRoot = Path.Combine(temp, "up");
+            Directory.CreateDirectory(notRoot);
+            Directory.CreateDirectory(upscaledRoot);
+            var library = new Library
+            {
+                Name = "Lib",
+                NotUpscaledLibraryPath = notRoot,
+                UpscaledLibraryPath = upscaledRoot,
+            };
+            var manga = new Manga { PrimaryTitle = "Series", Library = library };
+            string relative = Path.Combine("Series", "Ch1.cbz");
+            var chapter = new Chapter
+            {
+                FileName = "Ch1.cbz",
+                RelativePath = relative,
+                Manga = manga,
+                IsUpscaled = true,
+            };
+            manga.Chapters.Add(chapter);
+            library.MangaSeries.Add(manga);
+            ctx.Libraries.Add(library);
+            await ctx.SaveChangesAsync(ct);
+
+            string originalPath = Path.Combine(notRoot, relative);
+            string upscaledPath = Path.Combine(upscaledRoot, relative);
+            Directory.CreateDirectory(Path.GetDirectoryName(originalPath)!);
+            Directory.CreateDirectory(Path.GetDirectoryName(upscaledPath)!);
+            await File.WriteAllTextAsync(originalPath, "original bytes", ct);
+            await File.WriteAllTextAsync(upscaledPath, "upscaled bytes", ct);
+
+            _metadata
+                .PagesEqualAsync(Arg.Any<string?>(), Arg.Any<string?>())
+                .Returns(Task.FromResult(false));
+            _metadata
+                .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
+                .Returns(Task.FromResult(new ExtractedMetadata("Series", "Ch1", null)));
+            int analyzeCalls = 0;
+            _metadata
+                .AnalyzePageDifferencesAsync(Arg.Any<string?>(), Arg.Any<string?>())
+                .Returns(_ =>
+                {
+                    if (Interlocked.Increment(ref analyzeCalls) == 1)
+                    {
+                        File.Move(originalPath, upscaledPath, overwrite: true);
+                    }
+
+                    return new PageDifferenceResult(["001.png"], []);
+                });
+
+            var logger = new CapturingLogger<LibraryIntegrityChecker>();
+            LibraryIntegrityChecker checker = CreateChecker(ctx, new GenericFileSystem(), logger);
+
+            await checker.CheckIntegrity(chapter, ct);
+
+            Assert.Equal(2, analyzeCalls);
+            Assert.True(File.Exists(upscaledPath));
+            Assert.Equal("original bytes", await File.ReadAllTextAsync(upscaledPath, ct));
+            Assert.False(File.Exists(originalPath));
+            Chapter reloaded = await ctx
+                .Chapters.AsNoTracking()
+                .FirstAsync(c => c.Id == chapter.Id, ct);
+            Assert.Equal(relative, reloaded.RelativePath);
+            Assert.True(reloaded.IsUpscaled);
+            Assert.Equal(1, await ctx.Chapters.CountAsync(ct));
+            Assert.Contains(logger.Entries, entry =>
+                entry.Level == LogLevel.Warning
+                && entry.Message.Contains(
+                    "Preserving archive during invalid upscaled archive removal",
+                    StringComparison.Ordinal
+                )
+                && entry.Message.Contains(
+                    "moved original archive expected at",
+                    StringComparison.Ordinal
+                )
+            );
+            Assert.Contains(logger.Entries, entry =>
+                entry.Level == LogLevel.Warning
+                && entry.Message.Contains(
+                    "Refusing to delete invalid upscaled chapter",
+                    StringComparison.Ordinal
+                )
+            );
+            Assert.DoesNotContain(logger.Entries, entry =>
+                entry.Message.Contains("is missing. Removing.", StringComparison.Ordinal)
+            );
+            Assert.DoesNotContain(logger.Entries, entry => entry.Level == LogLevel.Error);
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CheckIntegrity_Library_HealthyChapters_CreateNoMutationEpochOrFilenameMapBuilds()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using ApplicationDbContext ctx = _db.CreateContext();
+        string temp = Directory.CreateTempSubdirectory().FullName;
+        ConcurrentBag<string> builds = [];
+        ConcurrentBag<string>? previousHook = LibraryIntegrityChecker.RootFilenameMapBuildLog.Value;
+        LibraryIntegrityChecker.RootFilenameMapBuildLog.Value = builds;
+        try
+        {
+            string notRoot = Path.Combine(temp, "orig");
+            string upscaledRoot = Path.Combine(temp, "up");
+            Directory.CreateDirectory(notRoot);
+            Directory.CreateDirectory(upscaledRoot);
+            var profile = new UpscalerProfile
+            {
+                Name = "P",
+                UpscalerMethod = UpscalerMethod.MangaJaNai,
+                CompressionFormat = CompressionFormat.Avif,
+                Quality = 50,
+                ScalingFactor = ScaleFactor.TwoX,
+            };
+            var library = new Library
+            {
+                Name = "Lib",
+                NotUpscaledLibraryPath = notRoot,
+                UpscaledLibraryPath = upscaledRoot,
+                UpscalerProfile = profile,
+            };
+            var manga = new Manga { PrimaryTitle = "Series", Library = library };
+            var foundOriginals = new List<FoundChapter>();
+            var foundUpscaled = new List<FoundChapter>();
+            for (int i = 1; i <= 3; i++)
+            {
+                string relative = Path.Combine("Series", $"Ch{i}.cbz");
+                string originalPath = Path.Combine(notRoot, relative);
+                string upscaledPath = Path.Combine(upscaledRoot, relative);
+                Directory.CreateDirectory(Path.GetDirectoryName(originalPath)!);
+                Directory.CreateDirectory(Path.GetDirectoryName(upscaledPath)!);
+                await File.WriteAllTextAsync(originalPath, $"orig {i}", ct);
+                await File.WriteAllTextAsync(upscaledPath, $"up {i}", ct);
+                manga.Chapters.Add(
+                    new Chapter
+                    {
+                        FileName = $"Ch{i}.cbz",
+                        RelativePath = relative,
+                        Manga = manga,
+                        IsUpscaled = true,
+                    }
+                );
+                foundOriginals.Add(
+                    new FoundChapter(
+                        $"Ch{i}.cbz",
+                        relative,
+                        ChapterStorageType.Cbz,
+                        new ExtractedMetadata("Series", "Ch1", "1")
+                    )
+                );
+                foundUpscaled.Add(
+                    new FoundChapter(
+                        $"Ch{i}.cbz",
+                        relative,
+                        ChapterStorageType.Cbz,
+                        new ExtractedMetadata("Series", "Ch1", "1")
+                    )
+                );
+            }
+
+            library.MangaSeries.Add(manga);
+            ctx.Libraries.Add(library);
+            ctx.UpscalerProfiles.Add(profile);
+            await ctx.SaveChangesAsync(ct);
+
+            _metadata
+                .PagesEqualAsync(Arg.Any<string?>(), Arg.Any<string?>())
+                .Returns(Task.FromResult(true));
+            StubStatefulMetadata(_ => new ExtractedMetadata("Series", "Ch1", null));
+            _chapterRecognition
+                .FindAllChaptersAt(notRoot, null, Arg.Any<CancellationToken>())
+                .Returns(foundOriginals.ToAsyncEnumerable());
+            _chapterRecognition
+                .FindAllChaptersAt(upscaledRoot, null, Arg.Any<CancellationToken>())
+                .Returns(foundUpscaled.ToAsyncEnumerable());
+
+            var logger = new CapturingLogger<LibraryIntegrityChecker>();
+            LibraryIntegrityChecker checker = CreateChecker(ctx, new GenericFileSystem(), logger);
+
+            bool changed = await checker.CheckIntegrity(library, ct);
+
+            Assert.False(changed);
+            Assert.Equal(
+                3,
+                await ctx.Chapters.CountAsync(c => c.Manga.LibraryId == library.Id, ct)
+            );
+            Assert.Equal(0, checker.MutationEpochCreateCount);
+            Assert.Equal(0L, checker.MutationEpochOriginalIndexLoadCount);
+            Assert.Equal(0L, checker.MutationEpochFilenameMapBuildCount);
+            Assert.Empty(builds);
+            Assert.DoesNotContain(logger.Entries, entry => entry.Level >= LogLevel.Warning);
+            for (int i = 1; i <= 3; i++)
+            {
+                string relative = Path.Combine("Series", $"Ch{i}.cbz");
+                Assert.Equal(
+                    $"orig {i}",
+                    await File.ReadAllTextAsync(Path.Combine(notRoot, relative), ct)
+                );
+                Assert.Equal(
+                    $"up {i}",
+                    await File.ReadAllTextAsync(Path.Combine(upscaledRoot, relative), ct)
+                );
+            }
+
+            await using ApplicationDbContext secondSeed = _db.CreateContext();
+            string mutationNotRoot = Path.Combine(temp, "orig2");
+            string mutationUpscaledRoot = Path.Combine(temp, "up2");
+            Directory.CreateDirectory(mutationNotRoot);
+            Directory.CreateDirectory(mutationUpscaledRoot);
+            var mutationLibrary = new Library
+            {
+                Name = "MutationLib",
+                NotUpscaledLibraryPath = mutationNotRoot,
+                UpscaledLibraryPath = mutationUpscaledRoot,
+            };
+            var mutationManga = new Manga
+            {
+                PrimaryTitle = "Mutation Series",
+                Library = mutationLibrary,
+            };
+            mutationManga.Chapters.Add(
+                new Chapter
+                {
+                    FileName = "Ch1.cbz",
+                    RelativePath = Path.Combine("Mutation Series", "Ch1.cbz"),
+                    Manga = mutationManga,
+                    IsUpscaled = false,
+                }
+            );
+            mutationLibrary.MangaSeries.Add(mutationManga);
+            secondSeed.Libraries.Add(mutationLibrary);
+            await secondSeed.SaveChangesAsync(ct);
+            _chapterRecognition
+                .FindAllChaptersAt(mutationNotRoot, null, Arg.Any<CancellationToken>())
+                .Returns(AsyncEnumerable.Empty<FoundChapter>());
+            _chapterRecognition
+                .FindAllChaptersAt(mutationUpscaledRoot, null, Arg.Any<CancellationToken>())
+                .Returns(AsyncEnumerable.Empty<FoundChapter>());
+            await using ApplicationDbContext mutationContext = _db.CreateContext();
+            var mutationLogger = new CapturingLogger<LibraryIntegrityChecker>();
+            LibraryIntegrityChecker mutationChecker = CreateChecker(
+                mutationContext,
+                new GenericFileSystem(),
+                mutationLogger
+            );
+
+            bool mutationChanged = await mutationChecker.CheckIntegrity(mutationLibrary, ct);
+
+            Assert.True(mutationChanged);
+            Assert.True(mutationChecker.MutationEpochCreateCount >= 1);
+            Assert.Equal(
+                0,
+                await mutationContext.Chapters.CountAsync(
+                    c => c.Manga.LibraryId == mutationLibrary.Id,
+                    ct
+                )
+            );
+        }
+        finally
+        {
+            LibraryIntegrityChecker.RootFilenameMapBuildLog.Value = previousHook;
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CheckIntegrity_Library_ManyMissingChapters_ShareSingleMutationEpochAndBoundedRootMaps()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using ApplicationDbContext ctx = _db.CreateContext();
+        string temp = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string notRoot = Path.Combine(temp, "orig");
+            string upscaledRoot = Path.Combine(temp, "up");
+            Directory.CreateDirectory(Path.Combine(notRoot, "Series"));
+            Directory.CreateDirectory(upscaledRoot);
+            await File.WriteAllTextAsync(Path.Combine(notRoot, "Series", "keep.txt"), "keep", ct);
+            await File.WriteAllTextAsync(Path.Combine(upscaledRoot, "keep.txt"), "keep", ct);
+            var library = new Library
+            {
+                Name = "Lib",
+                NotUpscaledLibraryPath = notRoot,
+                UpscaledLibraryPath = upscaledRoot,
+            };
+            var manga = new Manga { PrimaryTitle = "Series", Library = library };
+            for (int i = 1; i <= 8; i++)
+            {
+                manga.Chapters.Add(
+                    new Chapter
+                    {
+                        FileName = $"Ch{i}.cbz",
+                        RelativePath = Path.Combine("Series", $"Ch{i}.cbz"),
+                        Manga = manga,
+                        IsUpscaled = false,
+                    }
+                );
+            }
+
+            library.MangaSeries.Add(manga);
+            ctx.Libraries.Add(library);
+            await ctx.SaveChangesAsync(ct);
+
+            StubStatefulMetadata(_ => new ExtractedMetadata("Series", "Ch1", "1"));
+            _chapterRecognition
+                .FindAllChaptersAt(notRoot, null, Arg.Any<CancellationToken>())
+                .Returns(AsyncEnumerable.Empty<FoundChapter>());
+            _chapterRecognition
+                .FindAllChaptersAt(upscaledRoot, null, Arg.Any<CancellationToken>())
+                .Returns(AsyncEnumerable.Empty<FoundChapter>());
+            var logger = new CapturingLogger<LibraryIntegrityChecker>();
+            LibraryIntegrityChecker checker = CreateChecker(ctx, new GenericFileSystem(), logger);
+
+            bool changed = await checker.CheckIntegrity(library, ct);
+
+            Assert.True(changed);
+            Assert.Equal(
+                0,
+                await ctx.Chapters.CountAsync(c => c.Manga.LibraryId == library.Id, ct)
+            );
+            Assert.Equal(
+                8,
+                logger.Entries.Count(entry =>
+                    entry.Message.Contains("is missing. Removing.", StringComparison.Ordinal)
+                )
+            );
+            Assert.Equal(1, checker.MutationEpochCreateCount);
+            Assert.Equal(1L, checker.MutationEpochOriginalIndexLoadCount);
+            Assert.Equal(2L, checker.MutationEpochFilenameMapBuildCount);
+            Assert.DoesNotContain(logger.Entries, entry => entry.Level == LogLevel.Error);
+            Assert.True(File.Exists(Path.Combine(notRoot, "Series", "keep.txt")));
+            Assert.True(File.Exists(Path.Combine(upscaledRoot, "keep.txt")));
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CheckIntegrity_Library_OriginalAppearsMidScanInOldTitleDirectory_PreservesRowAndUpscaled()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using ApplicationDbContext ctx = _db.CreateContext();
+        string temp = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string notRoot = Path.Combine(temp, "orig");
+            string upscaledRoot = Path.Combine(temp, "up");
+            Directory.CreateDirectory(notRoot);
+            Directory.CreateDirectory(upscaledRoot);
+            var library = new Library
+            {
+                Name = "Lib",
+                NotUpscaledLibraryPath = notRoot,
+                UpscaledLibraryPath = upscaledRoot,
+            };
+            var manga = new Manga { PrimaryTitle = "Series", Library = library };
+            string relative = Path.Combine("Series", "Ch1.cbz");
+            var chapter = new Chapter
+            {
+                FileName = "Ch1.cbz",
+                RelativePath = relative,
+                Manga = manga,
+                IsUpscaled = true,
+            };
+            manga.Chapters.Add(chapter);
+            library.MangaSeries.Add(manga);
+            ctx.Libraries.Add(library);
+            await ctx.SaveChangesAsync(ct);
+
+            string upscaledPath = Path.Combine(upscaledRoot, relative);
+            Directory.CreateDirectory(Path.GetDirectoryName(upscaledPath)!);
+            await File.WriteAllTextAsync(upscaledPath, "upscaled bytes", ct);
+
+            StubStatefulMetadata(_ => new ExtractedMetadata("Series", "Ch1", "1"));
+            _chapterRecognition
+                .FindAllChaptersAt(notRoot, null, Arg.Any<CancellationToken>())
+                .Returns(AsyncEnumerable.Empty<FoundChapter>());
+            _chapterRecognition
+                .FindAllChaptersAt(upscaledRoot, null, Arg.Any<CancellationToken>())
+                .Returns(AsyncEnumerable.Empty<FoundChapter>());
+            string oldTitleOriginalPath = Path.Combine(notRoot, "Old Title", "Ch1.cbz");
+            var logger = new CapturingLogger<LibraryIntegrityChecker>();
+            LibraryIntegrityChecker checker = CreateChecker(ctx, new GenericFileSystem(), logger);
+            checker.BeforeMissingCommitValidation = () =>
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(oldTitleOriginalPath)!);
+                CreateCbz(
+                    oldTitleOriginalPath,
+                    ("001.png", Encoding.UTF8.GetBytes("page")),
+                    ("ComicInfo.xml", Encoding.UTF8.GetBytes(ValidComicInfoXml))
+                );
+            };
+
+            bool changed = await checker.CheckIntegrity(library, ct);
+
+            Assert.True(changed);
+            Chapter reloaded = await ctx
+                .Chapters.AsNoTracking()
+                .FirstAsync(c => c.Id == chapter.Id, ct);
+            Assert.Equal(relative, reloaded.RelativePath);
+            Assert.True(reloaded.IsUpscaled);
+            Assert.Equal(1, await ctx.Chapters.CountAsync(ct));
+            Assert.True(File.Exists(oldTitleOriginalPath));
+            Assert.True(File.Exists(upscaledPath));
+            Assert.Equal("upscaled bytes", await File.ReadAllTextAsync(upscaledPath, ct));
+            Assert.Contains(logger.Entries, entry =>
+                entry.Level == LogLevel.Warning
+                && entry.Message.Contains("Preserving chapter", StringComparison.Ordinal)
+                && entry.Message.Contains("during missing commit", StringComparison.Ordinal)
+                && entry.Message.Contains(
+                    "owned original archive remains or appeared",
+                    StringComparison.Ordinal
+                )
+            );
+            Assert.DoesNotContain(logger.Entries, entry =>
+                entry.Message.Contains("is missing. Removing.", StringComparison.Ordinal)
+            );
+            Assert.DoesNotContain(logger.Entries, entry =>
+                entry.Message.Contains(
+                    "Refusing to delete upscaled chapter",
+                    StringComparison.Ordinal
+                )
+            );
+            Assert.DoesNotContain(logger.Entries, entry => entry.Level == LogLevel.Error);
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CheckIntegrity_Library_RootUnavailableBeforeFreshCommitEnumeration_PreservesRowAndUpscaled()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using ApplicationDbContext ctx = _db.CreateContext();
+        string temp = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string notRoot = Path.Combine(temp, "orig");
+            string upscaledRoot = Path.Combine(temp, "up");
+            Directory.CreateDirectory(notRoot);
+            Directory.CreateDirectory(upscaledRoot);
+            var library = new Library
+            {
+                Name = "Lib",
+                NotUpscaledLibraryPath = notRoot,
+                UpscaledLibraryPath = upscaledRoot,
+            };
+            var manga = new Manga { PrimaryTitle = "Series", Library = library };
+            string relative = Path.Combine("Series", "Ch1.cbz");
+            var chapter = new Chapter
+            {
+                FileName = "Ch1.cbz",
+                RelativePath = relative,
+                Manga = manga,
+                IsUpscaled = true,
+            };
+            manga.Chapters.Add(chapter);
+            library.MangaSeries.Add(manga);
+            ctx.Libraries.Add(library);
+            await ctx.SaveChangesAsync(ct);
+
+            string upscaledPath = Path.Combine(upscaledRoot, relative);
+            Directory.CreateDirectory(Path.GetDirectoryName(upscaledPath)!);
+            await File.WriteAllTextAsync(upscaledPath, "upscaled bytes", ct);
+
+            StubStatefulMetadata(_ => new ExtractedMetadata("Series", "Ch1", "1"));
+            _chapterRecognition
+                .FindAllChaptersAt(notRoot, null, Arg.Any<CancellationToken>())
+                .Returns(AsyncEnumerable.Empty<FoundChapter>());
+            _chapterRecognition
+                .FindAllChaptersAt(upscaledRoot, null, Arg.Any<CancellationToken>())
+                .Returns(AsyncEnumerable.Empty<FoundChapter>());
+            var logger = new CapturingLogger<LibraryIntegrityChecker>();
+            LibraryIntegrityChecker checker = CreateChecker(ctx, new GenericFileSystem(), logger);
+            checker.BeforeMissingCommitValidation = () =>
+                Directory.Delete(notRoot, recursive: true);
+
+            bool changed = await checker.CheckIntegrity(library, ct);
+
+            Assert.True(changed);
+            Chapter reloaded = await ctx
+                .Chapters.AsNoTracking()
+                .FirstAsync(c => c.Id == chapter.Id, ct);
+            Assert.Equal(relative, reloaded.RelativePath);
+            Assert.True(reloaded.IsUpscaled);
+            Assert.Equal(1, await ctx.Chapters.CountAsync(ct));
+            Assert.True(File.Exists(upscaledPath));
+            Assert.Equal("upscaled bytes", await File.ReadAllTextAsync(upscaledPath, ct));
+            Assert.Contains(logger.Entries, entry =>
+                entry.Level == LogLevel.Warning
+                && entry.Message.Contains(
+                    "Refusing to commit missing chapter removals",
+                    StringComparison.Ordinal
+                )
+            );
+            Assert.DoesNotContain(logger.Entries, entry =>
+                entry.Message.Contains("is missing. Removing.", StringComparison.Ordinal)
+            );
+            Assert.DoesNotContain(logger.Entries, entry => entry.Level == LogLevel.Error);
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CheckIntegrity_Library_RowChangesDuringMissingCommit_PreservesRowAndUpscaled()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using ApplicationDbContext ctx = _db.CreateContext();
+        string temp = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string notRoot = Path.Combine(temp, "orig");
+            string upscaledRoot = Path.Combine(temp, "up");
+            Directory.CreateDirectory(notRoot);
+            Directory.CreateDirectory(upscaledRoot);
+            var library = new Library
+            {
+                Name = "Lib",
+                NotUpscaledLibraryPath = notRoot,
+                UpscaledLibraryPath = upscaledRoot,
+            };
+            var manga = new Manga { PrimaryTitle = "Series", Library = library };
+            string relative = Path.Combine("Series", "Ch1.cbz");
+            var chapter = new Chapter
+            {
+                FileName = "Ch1.cbz",
+                RelativePath = relative,
+                Manga = manga,
+                IsUpscaled = true,
+            };
+            manga.Chapters.Add(chapter);
+            library.MangaSeries.Add(manga);
+            ctx.Libraries.Add(library);
+            await ctx.SaveChangesAsync(ct);
+            int chapterId = chapter.Id;
+
+            string upscaledPath = Path.Combine(upscaledRoot, relative);
+            Directory.CreateDirectory(Path.GetDirectoryName(upscaledPath)!);
+            await File.WriteAllTextAsync(upscaledPath, "upscaled bytes", ct);
+
+            StubStatefulMetadata(_ => new ExtractedMetadata("Series", "Ch1", "1"));
+            _chapterRecognition
+                .FindAllChaptersAt(notRoot, null, Arg.Any<CancellationToken>())
+                .Returns(AsyncEnumerable.Empty<FoundChapter>());
+            _chapterRecognition
+                .FindAllChaptersAt(upscaledRoot, null, Arg.Any<CancellationToken>())
+                .Returns(AsyncEnumerable.Empty<FoundChapter>());
+            var logger = new CapturingLogger<LibraryIntegrityChecker>();
+            LibraryIntegrityChecker checker = CreateChecker(ctx, new GenericFileSystem(), logger);
+            checker.BeforeMissingCommitValidation = () =>
+            {
+                using ApplicationDbContext mutateContext = _db.CreateContext();
+                Chapter row = mutateContext.Chapters.First(c => c.Id == chapterId);
+                row.RelativePath = Path.Combine("Series", "Renamed.cbz");
+                mutateContext.SaveChanges();
+            };
+
+            bool changed = await checker.CheckIntegrity(library, ct);
+
+            Assert.True(changed);
+            Chapter reloaded = await ctx
+                .Chapters.AsNoTracking()
+                .FirstAsync(c => c.Id == chapterId, ct);
+            Assert.Equal(Path.Combine("Series", "Renamed.cbz"), reloaded.RelativePath);
+            Assert.True(reloaded.IsUpscaled);
+            Assert.Equal(1, await ctx.Chapters.CountAsync(ct));
+            Assert.True(File.Exists(upscaledPath));
+            Assert.Equal("upscaled bytes", await File.ReadAllTextAsync(upscaledPath, ct));
+            Assert.Contains(logger.Entries, entry =>
+                entry.Level == LogLevel.Warning
+                && entry.Message.Contains(
+                    "row changed after the missing observation",
+                    StringComparison.Ordinal
+                )
+            );
+            Assert.DoesNotContain(logger.Entries, entry =>
+                entry.Message.Contains("is missing. Removing.", StringComparison.Ordinal)
+            );
+            Assert.DoesNotContain(logger.Entries, entry => entry.Level == LogLevel.Error);
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Trait("Category", "Integration")]
+    public async Task CheckIntegrity_ExceptionAfterMutationEpochCreation_ReleasesLibraryGateLease(
+        bool scanByManga
+    )
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using ApplicationDbContext ctx = _db.CreateContext();
+        string temp = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string notRoot = Path.Combine(temp, "orig");
+            string upscaledRoot = Path.Combine(temp, "up");
+            Directory.CreateDirectory(notRoot);
+            Directory.CreateDirectory(upscaledRoot);
+            var library = new Library
+            {
+                Name = "Lib",
+                NotUpscaledLibraryPath = notRoot,
+                UpscaledLibraryPath = upscaledRoot,
+            };
+            var manga = new Manga { PrimaryTitle = "Series", Library = library };
+            string relativeA = Path.Combine("Series", "ChA.cbz");
+            string relativeB = Path.Combine("Series", "ChB.cbz");
+            var chapterA = new Chapter
+            {
+                FileName = "ChA.cbz",
+                RelativePath = relativeA,
+                Manga = manga,
+                IsUpscaled = false,
+            };
+            var chapterB = new Chapter
+            {
+                FileName = "ChB.cbz",
+                RelativePath = relativeB,
+                Manga = manga,
+                IsUpscaled = false,
+            };
+            manga.Chapters.Add(chapterA);
+            manga.Chapters.Add(chapterB);
+            library.MangaSeries.Add(manga);
+            ctx.Libraries.Add(library);
+            await ctx.SaveChangesAsync(ct);
+
+            string pathA = Path.Combine(notRoot, relativeA);
+            Directory.CreateDirectory(Path.GetDirectoryName(pathA)!);
+            await File.WriteAllTextAsync(pathA, "chapter a bytes", ct);
+
+            StubStatefulMetadata(path =>
+                path.EndsWith("ChA.cbz", StringComparison.Ordinal)
+                    ? new ExtractedMetadata("Wrong Series", "Ch1", "1")
+                    : new ExtractedMetadata("Series", "Ch1", "1")
+            );
+            _chapterRecognition
+                .FindAllChaptersAt(notRoot, null, Arg.Any<CancellationToken>())
+                .Returns(AsyncEnumerable.Empty<FoundChapter>());
+            _chapterRecognition
+                .FindAllChaptersAt(upscaledRoot, null, Arg.Any<CancellationToken>())
+                .Returns(AsyncEnumerable.Empty<FoundChapter>());
+            using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var logger = new CapturingLogger<LibraryIntegrityChecker>();
+            LibraryIntegrityChecker checker = CreateChecker(ctx, new GenericFileSystem(), logger);
+            checker.BeforeMissingCommitValidation = () =>
+            {
+                cancellation.Cancel();
+                throw new OperationCanceledException(cancellation.Token);
+            };
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+            {
+                if (scanByManga)
+                {
+                    await checker.CheckIntegrity(manga, cancellation.Token);
+                }
+                else
+                {
+                    await checker.CheckIntegrity(library, cancellation.Token);
+                }
+            });
+
+            Assert.True(checker.MutationEpochCreateCount >= 1);
+
+            LibraryArchiveMutationLease lease = await LibraryArchiveMutationGate
+                .AcquireAsync([notRoot, upscaledRoot], ct)
+                .WaitAsync(TimeSpan.FromSeconds(5), ct);
+            try
+            {
+                Assert.True(LibraryArchiveMutationGate.IsTracked(notRoot));
+                Assert.True(LibraryArchiveMutationGate.IsTracked(upscaledRoot));
+            }
+            finally
+            {
+                lease.Dispose();
+            }
+
+            Assert.False(LibraryArchiveMutationGate.IsTracked(notRoot));
+            Assert.False(LibraryArchiveMutationGate.IsTracked(upscaledRoot));
+
+            await using ApplicationDbContext secondContext = _db.CreateContext();
+            var secondLogger = new CapturingLogger<LibraryIntegrityChecker>();
+            LibraryIntegrityChecker secondChecker = CreateChecker(
+                secondContext,
+                new GenericFileSystem(),
+                secondLogger
+            );
+            bool changed = scanByManga
+                ? await secondChecker.CheckIntegrity(manga, ct)
+                : await secondChecker.CheckIntegrity(library, ct);
+
+            Assert.True(changed);
+            Assert.Equal(
+                1,
+                await secondContext.Chapters.CountAsync(c => c.Manga.LibraryId == library.Id, ct)
+            );
+            Assert.False(LibraryArchiveMutationGate.IsTracked(notRoot));
+            Assert.False(LibraryArchiveMutationGate.IsTracked(upscaledRoot));
+            Assert.DoesNotContain(secondLogger.Entries, entry => entry.Level == LogLevel.Error);
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CheckIntegrity_Library_UnverifiedOldTitleCandidateAtMissingCommit_PreservesRowAndUpscaled()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using ApplicationDbContext ctx = _db.CreateContext();
+        string temp = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string notRoot = Path.Combine(temp, "orig");
+            string upscaledRoot = Path.Combine(temp, "up");
+            Directory.CreateDirectory(notRoot);
+            Directory.CreateDirectory(upscaledRoot);
+            var library = new Library
+            {
+                Name = "Lib",
+                NotUpscaledLibraryPath = notRoot,
+                UpscaledLibraryPath = upscaledRoot,
+            };
+            var manga = new Manga { PrimaryTitle = "Series", Library = library };
+            string relative = Path.Combine("Series", "Ch1.cbz");
+            var chapter = new Chapter
+            {
+                FileName = "Ch1.cbz",
+                RelativePath = relative,
+                Manga = manga,
+                IsUpscaled = true,
+            };
+            manga.Chapters.Add(chapter);
+            library.MangaSeries.Add(manga);
+            ctx.Libraries.Add(library);
+            await ctx.SaveChangesAsync(ct);
+
+            string upscaledPath = Path.Combine(upscaledRoot, relative);
+            Directory.CreateDirectory(Path.GetDirectoryName(upscaledPath)!);
+            await File.WriteAllTextAsync(upscaledPath, "upscaled bytes", ct);
+
+            string candidatePath = Path.Combine(notRoot, "Old Title", "Ch1.cbz");
+            string differentSeriesXml =
+                "<ComicInfo><Series>Different Series</Series><Title>Chapter 1</Title><Number>1</Number></ComicInfo>";
+            StubStatefulMetadata(path =>
+                string.Equals(
+                    Path.GetFullPath(path),
+                    Path.GetFullPath(candidatePath),
+                    StringComparison.Ordinal
+                )
+                    ? new ExtractedMetadata("Different Series", "Ch1", "1")
+                    : new ExtractedMetadata("Series", "Ch1", "1")
+            );
+            _chapterRecognition
+                .FindAllChaptersAt(notRoot, null, Arg.Any<CancellationToken>())
+                .Returns(AsyncEnumerable.Empty<FoundChapter>());
+            _chapterRecognition
+                .FindAllChaptersAt(upscaledRoot, null, Arg.Any<CancellationToken>())
+                .Returns(AsyncEnumerable.Empty<FoundChapter>());
+            var logger = new CapturingLogger<LibraryIntegrityChecker>();
+            LibraryIntegrityChecker checker = CreateChecker(ctx, new GenericFileSystem(), logger);
+            checker.BeforeMissingCommitValidation = () =>
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(candidatePath)!);
+                CreateCbz(
+                    candidatePath,
+                    ("001.png", Encoding.UTF8.GetBytes("page")),
+                    ("ComicInfo.xml", Encoding.UTF8.GetBytes(differentSeriesXml))
+                );
+            };
+
+            bool changed = await checker.CheckIntegrity(library, ct);
+
+            Assert.True(changed);
+            Chapter reloaded = await ctx
+                .Chapters.AsNoTracking()
+                .FirstAsync(c => c.Id == chapter.Id, ct);
+            Assert.Equal(relative, reloaded.RelativePath);
+            Assert.True(reloaded.IsUpscaled);
+            Assert.Equal(1, await ctx.Chapters.CountAsync(ct));
+            Assert.True(File.Exists(candidatePath));
+            Assert.True(File.Exists(upscaledPath));
+            Assert.Equal("upscaled bytes", await File.ReadAllTextAsync(upscaledPath, ct));
+            Assert.Contains(logger.Entries, entry =>
+                entry.Level == LogLevel.Warning
+                && entry.Message.Contains("same-named candidate", StringComparison.Ordinal)
+                && entry.Message.Contains(
+                    "could not be verified as another chapter's original",
+                    StringComparison.Ordinal
+                )
+                && entry.Message.Contains("NotOwned", StringComparison.Ordinal)
+            );
+            Assert.DoesNotContain(logger.Entries, entry =>
+                entry.Message.Contains("is missing. Removing.", StringComparison.Ordinal)
+            );
+            Assert.DoesNotContain(logger.Entries, entry =>
+                entry.Message.Contains(
+                    "Refusing to delete upscaled chapter",
+                    StringComparison.Ordinal
+                )
+            );
+            Assert.DoesNotContain(logger.Entries, entry => entry.Level == LogLevel.Error);
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CheckIntegrity_Library_MovedOriginalConflictScopedPerSeries_AllowsOtherSeriesRelocation()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using ApplicationDbContext ctx = _db.CreateContext();
+        string temp = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string notRoot = Path.Combine(temp, "orig");
+            string upscaledRoot = Path.Combine(temp, "up");
+            Directory.CreateDirectory(notRoot);
+            Directory.CreateDirectory(upscaledRoot);
+            var library = new Library
+            {
+                Name = "Lib",
+                NotUpscaledLibraryPath = notRoot,
+                UpscaledLibraryPath = upscaledRoot,
+            };
+            var alpha = new Manga { PrimaryTitle = "Alpha", Library = library };
+            var beta = new Manga { PrimaryTitle = "Beta", Library = library };
+            beta.OtherTitles.Add(new MangaAlternativeTitle { Title = "Old Beta", Manga = beta });
+            var alphaChapter = new Chapter
+            {
+                FileName = "Ch1.cbz",
+                RelativePath = Path.Combine("Alpha", "Ch1.cbz"),
+                Manga = alpha,
+                IsUpscaled = false,
+            };
+            var oldBetaRelative = Path.Combine("Old Beta", "Ch1.cbz");
+            var betaChapter = new Chapter
+            {
+                FileName = "Ch1.cbz",
+                RelativePath = oldBetaRelative,
+                Manga = beta,
+                IsUpscaled = false,
+            };
+            alpha.Chapters.Add(alphaChapter);
+            beta.Chapters.Add(betaChapter);
+            library.MangaSeries.Add(alpha);
+            library.MangaSeries.Add(beta);
+            ctx.Libraries.Add(library);
+            await ctx.SaveChangesAsync(ct);
+
+            string oldBetaPath = Path.Combine(notRoot, oldBetaRelative);
+            string canonicalBetaPath = Path.Combine(notRoot, "Beta", "Ch1.cbz");
+            Directory.CreateDirectory(Path.GetDirectoryName(oldBetaPath)!);
+            await File.WriteAllTextAsync(oldBetaPath, "beta original bytes", ct);
+
+            StubStatefulMetadata(path =>
+                path.Contains("Alpha", StringComparison.Ordinal)
+                    ? new ExtractedMetadata("Alpha", "Ch1", "1")
+                    : new ExtractedMetadata("Beta", "Ch1", "1")
+            );
+            _chapterRecognition
+                .FindAllChaptersAt(notRoot, null, Arg.Any<CancellationToken>())
+                .Returns(AsyncEnumerable.Empty<FoundChapter>());
+            _chapterRecognition
+                .FindAllChaptersAt(upscaledRoot, null, Arg.Any<CancellationToken>())
+                .Returns(AsyncEnumerable.Empty<FoundChapter>());
+            var logger = new CapturingLogger<LibraryIntegrityChecker>();
+            LibraryIntegrityChecker checker = CreateChecker(ctx, new GenericFileSystem(), logger);
+
+            bool changed = await checker.CheckIntegrity(library, ct);
+
+            Assert.True(changed);
+            Chapter? alphaRow = await ctx
+                .Chapters.AsNoTracking()
+                .FirstOrDefaultAsync(c => c.MangaId == alpha.Id, ct);
+            Assert.NotNull(alphaRow);
+            Assert.Equal(Path.Combine("Alpha", "Ch1.cbz"), alphaRow!.RelativePath);
+            Assert.False(alphaRow.IsUpscaled);
+            Chapter reloadedBeta = await ctx
+                .Chapters.AsNoTracking()
+                .FirstAsync(c => c.MangaId == beta.Id, ct);
+            Assert.Equal(Path.Combine("Beta", "Ch1.cbz"), reloadedBeta.RelativePath);
+            Assert.False(File.Exists(oldBetaPath));
+            Assert.True(File.Exists(canonicalBetaPath));
+            Assert.Equal("beta original bytes", await File.ReadAllTextAsync(canonicalBetaPath, ct));
+            Assert.Contains(logger.Entries, entry =>
+                entry.Level == LogLevel.Warning
+                && entry.Message.Contains(
+                    "none could be verified as owned by this series",
+                    StringComparison.Ordinal
+                )
+            );
+            Assert.Contains(logger.Entries, entry =>
+                entry.Message.Contains("Relocated original chapter file", StringComparison.Ordinal)
+            );
+            Assert.DoesNotContain(logger.Entries, entry =>
+                entry.Message.Contains(
+                    "moved original archive expected at",
+                    StringComparison.Ordinal
+                )
+            );
+            Assert.DoesNotContain(logger.Entries, entry => entry.Level == LogLevel.Error);
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CheckIntegrity_Library_CompletedMutationEpoch_AdvancesLibraryVersionAndRefusesPreEpochSnapshot()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using ApplicationDbContext ctx = _db.CreateContext();
+        string temp = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string notRoot = Path.Combine(temp, "orig");
+            string upscaledRoot = Path.Combine(temp, "up");
+            Directory.CreateDirectory(notRoot);
+            Directory.CreateDirectory(upscaledRoot);
+            var library = new Library
+            {
+                Name = "Lib",
+                NotUpscaledLibraryPath = notRoot,
+                UpscaledLibraryPath = upscaledRoot,
+            };
+            var manga = new Manga { PrimaryTitle = "Series", Library = library };
+            string relative = Path.Combine("Series", "Ch1.cbz");
+            var chapter = new Chapter
+            {
+                FileName = "Ch1.cbz",
+                RelativePath = relative,
+                Manga = manga,
+                IsUpscaled = false,
+            };
+            manga.Chapters.Add(chapter);
+            library.MangaSeries.Add(manga);
+            ctx.Libraries.Add(library);
+            await ctx.SaveChangesAsync(ct);
+
+            string originalPath = Path.Combine(notRoot, relative);
+            Directory.CreateDirectory(Path.GetDirectoryName(originalPath)!);
+            await File.WriteAllTextAsync(originalPath, "original bytes", ct);
+
+            StubStatefulMetadata(path =>
+                string.Equals(
+                    Path.GetFullPath(path),
+                    Path.GetFullPath(originalPath),
+                    StringComparison.Ordinal
+                )
+                    ? new ExtractedMetadata("Wrong Series", "Ch1", "1")
+                    : new ExtractedMetadata("Series", "Ch1", "1")
+            );
+            _chapterRecognition
+                .FindAllChaptersAt(notRoot, null, Arg.Any<CancellationToken>())
+                .Returns(AsyncEnumerable.Empty<FoundChapter>());
+            _chapterRecognition
+                .FindAllChaptersAt(upscaledRoot, null, Arg.Any<CancellationToken>())
+                .Returns(AsyncEnumerable.Empty<FoundChapter>());
+
+            long rootVersionBefore = LibraryArchiveMutationGate.GetMutationVersion([notRoot]);
+            long upscaledVersionBefore = LibraryArchiveMutationGate.GetMutationVersion([
+                upscaledRoot,
+            ]);
+            OriginalArchiveIndex preEpochNoLoader = OriginalArchiveIndex.FromSingleChapter(
+                chapter,
+                notRoot
+            );
+            OriginalArchiveIndex preEpochWithFreshLoader = OriginalArchiveIndex.FromSingleChapter(
+                chapter,
+                notRoot
+            );
+            Assert.Equal(rootVersionBefore, preEpochNoLoader.LibraryMutationVersion);
+            Assert.Equal(rootVersionBefore, preEpochWithFreshLoader.LibraryMutationVersion);
+            Assert.False(preEpochNoLoader.IsStale);
+            Assert.False(preEpochWithFreshLoader.IsStale);
+
+            var logger = new CapturingLogger<LibraryIntegrityChecker>();
+            LibraryIntegrityChecker checker = CreateChecker(ctx, new GenericFileSystem(), logger);
+
+            bool changed = await checker.CheckIntegrity(library, ct);
+
+            Assert.True(changed);
+            Assert.Equal(1, checker.MutationEpochCreateCount);
+            Assert.True(
+                LibraryArchiveMutationGate.GetMutationVersion([notRoot]) > rootVersionBefore
+            );
+            Assert.True(
+                LibraryArchiveMutationGate.GetMutationVersion([upscaledRoot])
+                    > upscaledVersionBefore
+            );
+
+            string victim1 = Path.Combine(notRoot, "Series", "Victim1.cbz");
+            Directory.CreateDirectory(Path.GetDirectoryName(victim1)!);
+            await File.WriteAllTextAsync(victim1, "victim one", ct);
+            ArchiveDecision staleDecision = await ArchiveMutationBoundary.DeleteFileAsync(
+                victim1,
+                notRoot,
+                logger,
+                preEpochNoLoader,
+                ownerChapterId: chapter.Id,
+                operationTargetsOwnOriginal: false,
+                cancellationToken: ct
+            );
+            Assert.Equal(ArchiveMutationDecision.Refuse, staleDecision.Action);
+            Assert.Contains(
+                "predates a completed library-wide mutation",
+                staleDecision.Reason,
+                StringComparison.Ordinal
+            );
+            Assert.True(preEpochNoLoader.IsStale);
+            Assert.True(File.Exists(victim1));
+            Assert.Equal("victim one", await File.ReadAllTextAsync(victim1, ct));
+            Assert.Contains(logger.Entries, entry =>
+                entry.Level == LogLevel.Warning
+                && entry.Message.Contains(
+                    "predates a completed library-wide mutation",
+                    StringComparison.Ordinal
+                )
+            );
+
+            string victim2 = Path.Combine(notRoot, "Series", "Victim2.cbz");
+            await File.WriteAllTextAsync(victim2, "victim two", ct);
+            int freshLoaderCalls = 0;
+            ArchiveDecision freshLoaderDecision = await ArchiveMutationBoundary.DeleteFileAsync(
+                victim2,
+                notRoot,
+                logger,
+                preEpochWithFreshLoader,
+                ownerChapterId: chapter.Id,
+                operationTargetsOwnOriginal: false,
+                cancellationToken: ct,
+                freshOriginalsLoader: _ =>
+                {
+                    Interlocked.Increment(ref freshLoaderCalls);
+                    return Task.FromResult(
+                        OriginalArchiveIndex.FromSingleChapter(chapter, notRoot)
+                    );
+                }
+            );
+            Assert.Equal(ArchiveMutationDecision.Proceed, freshLoaderDecision.Action);
+            Assert.Equal(1, freshLoaderCalls);
+            Assert.False(File.Exists(victim2));
+            Assert.True(preEpochWithFreshLoader.IsStale);
+
+            OriginalArchiveIndex postEpoch = OriginalArchiveIndex.FromSingleChapter(
+                chapter,
+                notRoot
+            );
+            Assert.Equal(
+                LibraryArchiveMutationGate.GetMutationVersion([notRoot]),
+                postEpoch.LibraryMutationVersion
+            );
+            Assert.False(postEpoch.IsStale);
+            string victim3 = Path.Combine(notRoot, "Series", "Victim3.cbz");
+            await File.WriteAllTextAsync(victim3, "victim three", ct);
+            ArchiveDecision postEpochDecision = await ArchiveMutationBoundary.DeleteFileAsync(
+                victim3,
+                notRoot,
+                logger,
+                postEpoch,
+                ownerChapterId: chapter.Id,
+                operationTargetsOwnOriginal: false,
+                cancellationToken: ct
+            );
+            Assert.Equal(ArchiveMutationDecision.Proceed, postEpochDecision.Action);
+            Assert.False(File.Exists(victim3));
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CheckIntegrity_Library_EpochDispose_MarksMutationVersionBeforeReleasingLibraryGate()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using ApplicationDbContext ctx = _db.CreateContext();
+        string temp = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string notRoot = Path.Combine(temp, "orig");
+            string upscaledRoot = Path.Combine(temp, "up");
+            Directory.CreateDirectory(notRoot);
+            Directory.CreateDirectory(upscaledRoot);
+            var library = new Library
+            {
+                Name = "Lib",
+                NotUpscaledLibraryPath = notRoot,
+                UpscaledLibraryPath = upscaledRoot,
+            };
+            var manga = new Manga { PrimaryTitle = "Series", Library = library };
+            string relative = Path.Combine("Series", "Ch1.cbz");
+            var chapter = new Chapter
+            {
+                FileName = "Ch1.cbz",
+                RelativePath = relative,
+                Manga = manga,
+                IsUpscaled = false,
+            };
+            manga.Chapters.Add(chapter);
+            library.MangaSeries.Add(manga);
+            ctx.Libraries.Add(library);
+            await ctx.SaveChangesAsync(ct);
+
+            string originalPath = Path.Combine(notRoot, relative);
+            Directory.CreateDirectory(Path.GetDirectoryName(originalPath)!);
+            await File.WriteAllTextAsync(originalPath, "original bytes", ct);
+            _chapterRecognition
+                .FindAllChaptersAt(notRoot, null, Arg.Any<CancellationToken>())
+                .Returns(AsyncEnumerable.Empty<FoundChapter>());
+            _chapterRecognition
+                .FindAllChaptersAt(upscaledRoot, null, Arg.Any<CancellationToken>())
+                .Returns(AsyncEnumerable.Empty<FoundChapter>());
+
+            OriginalArchiveIndex preEpochSnapshot = OriginalArchiveIndex.FromSingleChapter(
+                chapter,
+                notRoot
+            );
+            long versionBefore = LibraryArchiveMutationGate.GetMutationVersion([notRoot]);
+            long upscaledVersionBefore = LibraryArchiveMutationGate.GetMutationVersion([
+                upscaledRoot,
+            ]);
+            Assert.Equal(versionBefore, preEpochSnapshot.LibraryMutationVersion);
+            var logger = new CapturingLogger<LibraryIntegrityChecker>();
+            LibraryIntegrityChecker checker = CreateChecker(ctx, new GenericFileSystem(), logger);
+            Task<LibraryArchiveMutationLease>? waiterTask = null;
+            bool epochCreatedBeforeWrite = false;
+            bool gateHeldBeforeWrite = false;
+            bool waiterQueuedDuringWrite = false;
+            StubStatefulMetadata(
+                path =>
+                    string.Equals(
+                        Path.GetFullPath(path),
+                        Path.GetFullPath(originalPath),
+                        StringComparison.Ordinal
+                    )
+                        ? new ExtractedMetadata("Wrong Series", "Ch1", "1")
+                        : new ExtractedMetadata("Series", "Ch1", "1"),
+                onWrite: _ =>
+                {
+                    epochCreatedBeforeWrite = checker.MutationEpochCreateCount == 1;
+                    gateHeldBeforeWrite = LibraryArchiveMutationGate.IsTracked(notRoot);
+                    waiterTask = LibraryArchiveMutationGate.AcquireAsync(
+                        [notRoot, upscaledRoot],
+                        ct
+                    );
+                    waiterQueuedDuringWrite =
+                        LibraryArchiveMutationGate.ReferencesFor(notRoot) >= 2;
+                }
+            );
+
+            bool changed = await checker.CheckIntegrity(library, ct);
+
+            Assert.True(changed);
+            Assert.True(epochCreatedBeforeWrite);
+            Assert.True(gateHeldBeforeWrite);
+            Assert.NotNull(waiterTask);
+            Assert.True(waiterQueuedDuringWrite);
+            Assert.True(LibraryArchiveMutationGate.IsTracked(notRoot));
+
+            LibraryArchiveMutationLease waiterLease = await waiterTask!.WaitAsync(
+                TimeSpan.FromSeconds(5),
+                ct
+            );
+            long versionObservedAfterGateRelease = LibraryArchiveMutationGate.GetMutationVersion([
+                notRoot,
+            ]);
+            Assert.True(versionObservedAfterGateRelease > versionBefore);
+            Assert.True(
+                LibraryArchiveMutationGate.GetMutationVersion([upscaledRoot])
+                    > upscaledVersionBefore
+            );
+            Assert.False(preEpochSnapshot.IsStale);
+            waiterLease.Dispose();
+            Assert.False(LibraryArchiveMutationGate.IsTracked(notRoot));
+            Assert.False(LibraryArchiveMutationGate.IsTracked(upscaledRoot));
+
+            string victim = Path.Combine(notRoot, "Series", "Victim.cbz");
+            await File.WriteAllTextAsync(victim, "victim bytes", ct);
+            ArchiveDecision staleDecision = await ArchiveMutationBoundary.DeleteFileAsync(
+                victim,
+                notRoot,
+                logger,
+                preEpochSnapshot,
+                ownerChapterId: chapter.Id,
+                operationTargetsOwnOriginal: false,
+                cancellationToken: ct
+            );
+            Assert.Equal(ArchiveMutationDecision.Refuse, staleDecision.Action);
+            Assert.Contains(
+                "predates a completed library-wide mutation",
+                staleDecision.Reason,
+                StringComparison.Ordinal
+            );
+            Assert.True(preEpochSnapshot.IsStale);
+            Assert.True(File.Exists(victim));
+            Assert.Equal("victim bytes", await File.ReadAllTextAsync(victim, ct));
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CheckIntegrity_Library_OtherLibraryEpoch_DoesNotInvalidateFirstLibrarySnapshot()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using ApplicationDbContext ctx = _db.CreateContext();
+        string temp = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string firstNotRoot = Path.Combine(temp, "origA");
+            string firstUpscaledRoot = Path.Combine(temp, "upA");
+            string secondNotRoot = Path.Combine(temp, "origB");
+            string secondUpscaledRoot = Path.Combine(temp, "upB");
+            Directory.CreateDirectory(firstNotRoot);
+            Directory.CreateDirectory(firstUpscaledRoot);
+            Directory.CreateDirectory(secondNotRoot);
+            Directory.CreateDirectory(secondUpscaledRoot);
+            var firstLibrary = new Library
+            {
+                Name = "LibA",
+                NotUpscaledLibraryPath = firstNotRoot,
+                UpscaledLibraryPath = firstUpscaledRoot,
+            };
+            var secondLibrary = new Library
+            {
+                Name = "LibB",
+                NotUpscaledLibraryPath = secondNotRoot,
+                UpscaledLibraryPath = secondUpscaledRoot,
+            };
+            var firstManga = new Manga { PrimaryTitle = "SeriesA", Library = firstLibrary };
+            var secondManga = new Manga { PrimaryTitle = "SeriesB", Library = secondLibrary };
+            var firstChapter = new Chapter
+            {
+                FileName = "Ch1.cbz",
+                RelativePath = Path.Combine("SeriesA", "Ch1.cbz"),
+                Manga = firstManga,
+                IsUpscaled = false,
+            };
+            var secondChapter = new Chapter
+            {
+                FileName = "Ch1.cbz",
+                RelativePath = Path.Combine("SeriesB", "Ch1.cbz"),
+                Manga = secondManga,
+                IsUpscaled = false,
+            };
+            firstManga.Chapters.Add(firstChapter);
+            secondManga.Chapters.Add(secondChapter);
+            firstLibrary.MangaSeries.Add(firstManga);
+            secondLibrary.MangaSeries.Add(secondManga);
+            ctx.Libraries.Add(firstLibrary);
+            ctx.Libraries.Add(secondLibrary);
+            await ctx.SaveChangesAsync(ct);
+
+            string firstOriginalPath = Path.Combine(firstNotRoot, firstChapter.RelativePath);
+            string secondOriginalPath = Path.Combine(secondNotRoot, secondChapter.RelativePath);
+            Directory.CreateDirectory(Path.GetDirectoryName(firstOriginalPath)!);
+            Directory.CreateDirectory(Path.GetDirectoryName(secondOriginalPath)!);
+            await File.WriteAllTextAsync(firstOriginalPath, "series a original", ct);
+            await File.WriteAllTextAsync(secondOriginalPath, "series b original", ct);
+            StubStatefulMetadata(path =>
+                string.Equals(
+                    Path.GetFullPath(path),
+                    Path.GetFullPath(secondOriginalPath),
+                    StringComparison.Ordinal
+                )
+                    ? new ExtractedMetadata("Wrong Series", "Ch1", "1")
+                    : new ExtractedMetadata(
+                        path.Contains("SeriesB", StringComparison.Ordinal) ? "SeriesB" : "SeriesA",
+                        "Ch1",
+                        "1"
+                    )
+            );
+            foreach (
+                string root in new[]
+                {
+                    firstNotRoot,
+                    firstUpscaledRoot,
+                    secondNotRoot,
+                    secondUpscaledRoot,
+                }
+            )
+            {
+                _chapterRecognition
+                    .FindAllChaptersAt(root, null, Arg.Any<CancellationToken>())
+                    .Returns(AsyncEnumerable.Empty<FoundChapter>());
+            }
+
+            long firstVersionBefore = LibraryArchiveMutationGate.GetMutationVersion([firstNotRoot]);
+            long secondVersionBefore = LibraryArchiveMutationGate.GetMutationVersion([
+                secondNotRoot,
+            ]);
+            OriginalArchiveIndex firstSnapshot = OriginalArchiveIndex.FromSingleChapter(
+                firstChapter,
+                firstNotRoot
+            );
+            OriginalArchiveIndex secondSnapshot = OriginalArchiveIndex.FromSingleChapter(
+                secondChapter,
+                secondNotRoot
+            );
+            Assert.Equal(firstVersionBefore, firstSnapshot.LibraryMutationVersion);
+            Assert.Equal(secondVersionBefore, secondSnapshot.LibraryMutationVersion);
+            Assert.NotEmpty(firstSnapshot.LibraryMutationVersions);
+            var logger = new CapturingLogger<LibraryIntegrityChecker>();
+            LibraryIntegrityChecker checker = CreateChecker(ctx, new GenericFileSystem(), logger);
+
+            bool changed = await checker.CheckIntegrity(secondLibrary, ct);
+
+            Assert.True(changed);
+            Assert.Equal(1, checker.MutationEpochCreateCount);
+            Assert.Equal(
+                firstVersionBefore,
+                LibraryArchiveMutationGate.GetMutationVersion([firstNotRoot])
+            );
+            Assert.True(
+                LibraryArchiveMutationGate.GetMutationVersion([secondNotRoot]) > secondVersionBefore
+            );
+            Assert.False(
+                LibraryArchiveMutationGate.HasMutationVersionChanged(
+                    firstSnapshot.LibraryMutationVersions
+                )
+            );
+            Assert.True(
+                LibraryArchiveMutationGate.HasMutationVersionChanged(
+                    secondSnapshot.LibraryMutationVersions
+                )
+            );
+
+            string firstVictim = Path.Combine(firstNotRoot, "SeriesA", "VictimA.cbz");
+            await File.WriteAllTextAsync(firstVictim, "victim a", ct);
+            ArchiveDecision firstDecision = await ArchiveMutationBoundary.DeleteFileAsync(
+                firstVictim,
+                firstNotRoot,
+                logger,
+                firstSnapshot,
+                ownerChapterId: firstChapter.Id,
+                operationTargetsOwnOriginal: false,
+                cancellationToken: ct
+            );
+            Assert.Equal(ArchiveMutationDecision.Proceed, firstDecision.Action);
+            Assert.False(File.Exists(firstVictim));
+
+            string secondVictim = Path.Combine(secondNotRoot, "SeriesB", "VictimB.cbz");
+            await File.WriteAllTextAsync(secondVictim, "victim b", ct);
+            ArchiveDecision secondDecision = await ArchiveMutationBoundary.DeleteFileAsync(
+                secondVictim,
+                secondNotRoot,
+                logger,
+                secondSnapshot,
+                ownerChapterId: secondChapter.Id,
+                operationTargetsOwnOriginal: false,
+                cancellationToken: ct
+            );
+            Assert.Equal(ArchiveMutationDecision.Refuse, secondDecision.Action);
+            Assert.True(secondSnapshot.IsStale);
+            Assert.True(File.Exists(secondVictim));
+
+            OriginalArchiveIndex firstSnapshotAfterSecondEpoch =
+                OriginalArchiveIndex.FromSingleChapter(firstChapter, firstNotRoot);
+            Assert.Equal(firstVersionBefore, firstSnapshotAfterSecondEpoch.LibraryMutationVersion);
+            LibraryArchiveMutationGate.MarkLibraryMutated([firstNotRoot]);
+            Assert.True(
+                LibraryArchiveMutationGate.GetMutationVersion([firstNotRoot]) > firstVersionBefore
+            );
+            Assert.True(
+                LibraryArchiveMutationGate.HasMutationVersionChanged(
+                    firstSnapshotAfterSecondEpoch.LibraryMutationVersions
+                )
+            );
+            string firstVictimAfterBump = Path.Combine(firstNotRoot, "SeriesA", "VictimA2.cbz");
+            await File.WriteAllTextAsync(firstVictimAfterBump, "victim a2", ct);
+            ArchiveDecision bumpedFirstDecision = await ArchiveMutationBoundary.DeleteFileAsync(
+                firstVictimAfterBump,
+                firstNotRoot,
+                logger,
+                firstSnapshotAfterSecondEpoch,
+                ownerChapterId: firstChapter.Id,
+                operationTargetsOwnOriginal: false,
+                cancellationToken: ct
+            );
+            Assert.Equal(ArchiveMutationDecision.Refuse, bumpedFirstDecision.Action);
+            Assert.True(firstSnapshotAfterSecondEpoch.IsStale);
+            Assert.True(File.Exists(firstVictimAfterBump));
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CheckForOrphanedFiles_HealthyKnownGroups_NullProfile_SkipUpscalerJsonDetection()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using ApplicationDbContext ctx = _db.CreateContext();
+        string temp = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string notRoot = Path.Combine(temp, "orig");
+            string upscaledRoot = Path.Combine(temp, "up");
+            Directory.CreateDirectory(notRoot);
+            Directory.CreateDirectory(upscaledRoot);
+            var library = new Library
+            {
+                Name = "Lib",
+                NotUpscaledLibraryPath = notRoot,
+                UpscaledLibraryPath = upscaledRoot,
+            };
+            var manga = new Manga { PrimaryTitle = "Series", Library = library };
+            var foundOriginals = new List<FoundChapter>();
+            var foundUpscaled = new List<FoundChapter>();
+            for (int i = 1; i <= 2; i++)
+            {
+                string relative = Path.Combine("Series", $"Both{i}.cbz");
+                string originalPath = Path.Combine(notRoot, relative);
+                string upscaledPath = Path.Combine(upscaledRoot, relative);
+                Directory.CreateDirectory(Path.GetDirectoryName(originalPath)!);
+                Directory.CreateDirectory(Path.GetDirectoryName(upscaledPath)!);
+                await File.WriteAllTextAsync(originalPath, $"both orig {i}", ct);
+                await File.WriteAllTextAsync(upscaledPath, $"both up {i}", ct);
+                manga.Chapters.Add(
+                    new Chapter
+                    {
+                        FileName = $"Both{i}.cbz",
+                        RelativePath = relative,
+                        Manga = manga,
+                        IsUpscaled = true,
+                        UpscalerProfile = null,
+                    }
+                );
+                foundOriginals.Add(
+                    new FoundChapter(
+                        $"Both{i}.cbz",
+                        relative,
+                        ChapterStorageType.Cbz,
+                        new ExtractedMetadata("Series", "Ch1", "1")
+                    )
+                );
+                foundUpscaled.Add(
+                    new FoundChapter(
+                        $"Both{i}.cbz",
+                        relative,
+                        ChapterStorageType.Cbz,
+                        new ExtractedMetadata("Series", "Ch1", "1")
+                    )
+                );
+            }
+
+            string origOnlyRelative = Path.Combine("Series", "Orig1.cbz");
+            string origOnlyPath = Path.Combine(notRoot, origOnlyRelative);
+            Directory.CreateDirectory(Path.GetDirectoryName(origOnlyPath)!);
+            await File.WriteAllTextAsync(origOnlyPath, "orig only", ct);
+            manga.Chapters.Add(
+                new Chapter
+                {
+                    FileName = "Orig1.cbz",
+                    RelativePath = origOnlyRelative,
+                    Manga = manga,
+                    IsUpscaled = false,
+                }
+            );
+            foundOriginals.Add(
+                new FoundChapter(
+                    "Orig1.cbz",
+                    origOnlyRelative,
+                    ChapterStorageType.Cbz,
+                    new ExtractedMetadata("Series", "Ch1", "1")
+                )
+            );
+
+            library.MangaSeries.Add(manga);
+            ctx.Libraries.Add(library);
+            await ctx.SaveChangesAsync(ct);
+
+            _chapterRecognition
+                .FindAllChaptersAt(notRoot, null, Arg.Any<CancellationToken>())
+                .Returns(foundOriginals.ToAsyncEnumerable());
+            _chapterRecognition
+                .FindAllChaptersAt(upscaledRoot, null, Arg.Any<CancellationToken>())
+                .Returns(foundUpscaled.ToAsyncEnumerable());
+            _upscalerJsonHandling
+                .ReadUpscalerJsonAsync(Arg.Any<string>(), Arg.Any<CancellationToken>())
+                .Returns(Task.FromResult<UpscalerProfileJsonDto?>(null));
+
+            var logger = new CapturingLogger<LibraryIntegrityChecker>();
+            LibraryIntegrityChecker checker = CreateChecker(ctx, new GenericFileSystem(), logger);
+
+            bool changed = await InvokeCheckForOrphanedFilesAsync(
+                checker,
+                library,
+                CreateScanCache(),
+                ct
+            );
+
+            Assert.False(changed);
+            Assert.Equal(
+                3,
+                await ctx.Chapters.CountAsync(c => c.Manga.LibraryId == library.Id, ct)
+            );
+            await _upscalerJsonHandling
+                .DidNotReceive()
+                .ReadUpscalerJsonAsync(Arg.Any<string>(), Arg.Any<CancellationToken>());
+            await _metadata.DidNotReceive().PagesEqualAsync(Arg.Any<string?>(), Arg.Any<string?>());
+            await _metadata
+                .DidNotReceive()
+                .WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>());
+            Assert.DoesNotContain(logger.Entries, entry => entry.Level >= LogLevel.Warning);
+            for (int i = 1; i <= 2; i++)
+            {
+                string relative = Path.Combine("Series", $"Both{i}.cbz");
+                Assert.Equal(
+                    $"both orig {i}",
+                    await File.ReadAllTextAsync(Path.Combine(notRoot, relative), ct)
+                );
+                Assert.Equal(
+                    $"both up {i}",
+                    await File.ReadAllTextAsync(Path.Combine(upscaledRoot, relative), ct)
+                );
+            }
+
+            Assert.Equal("orig only", await File.ReadAllTextAsync(origOnlyPath, ct));
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CandidateOwnership_MultipleSeriesUnderSameScanCache_BuildsLibraryTitleSnapshotOnce()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string temp = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string notRoot = Path.Combine(temp, "orig");
+            string upscaledRoot = Path.Combine(temp, "up");
+            Directory.CreateDirectory(notRoot);
+            Directory.CreateDirectory(upscaledRoot);
+            await using ApplicationDbContext ctx = _db.CreateContext();
+            var library = new Library
+            {
+                Name = "Lib",
+                NotUpscaledLibraryPath = notRoot,
+                UpscaledLibraryPath = upscaledRoot,
+            };
+            var alpha = new Manga { PrimaryTitle = "Alpha", Library = library };
+            var beta = new Manga { PrimaryTitle = "Beta", Library = library };
+            foreach (string series in new[] { "Alpha", "Beta" })
+            {
+                for (int i = 1; i <= 3; i++)
+                {
+                    string relative = Path.Combine(series, $"Ch{i}.cbz");
+                    string originalPath = Path.Combine(notRoot, relative);
+                    Directory.CreateDirectory(Path.GetDirectoryName(originalPath)!);
+                    await File.WriteAllTextAsync(originalPath, $"{series} orig {i}", ct);
+                    var chapter = new Chapter
+                    {
+                        FileName = $"Ch{i}.cbz",
+                        RelativePath = relative,
+                        Manga = series == "Alpha" ? alpha : beta,
+                        IsUpscaled = false,
+                    };
+                    if (series == "Alpha")
+                    {
+                        alpha.Chapters.Add(chapter);
+                    }
+                    else
+                    {
+                        beta.Chapters.Add(chapter);
+                    }
+                }
+            }
+
+            library.MangaSeries.Add(alpha);
+            library.MangaSeries.Add(beta);
+            ctx.Libraries.Add(library);
+            await ctx.SaveChangesAsync(ct);
+
+            _metadata
+                .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
+                .Returns(ci =>
+                {
+                    string path = ci.Arg<string>();
+                    string series = path.Contains(
+                        Path.DirectorySeparatorChar + "Beta" + Path.DirectorySeparatorChar,
+                        StringComparison.Ordinal
+                    )
+                        ? "Beta"
+                        : "Alpha";
+                    return Task.FromResult(new ExtractedMetadata(series, "Ch1", "1"));
+                });
+            var logger = new CapturingLogger<LibraryIntegrityChecker>();
+            LibraryIntegrityChecker checker = CreateChecker(ctx, new GenericFileSystem(), logger);
+            object scanCache = CreateScanCache();
+
+            object alphaOwnership = await InvokeLoadCandidateOwnershipContextAsync(
+                checker,
+                ctx,
+                library,
+                alpha,
+                [alpha.PrimaryTitle],
+                ct,
+                scanCache
+            );
+            Assert.Equal(1L, checker.CandidateOwnershipLibrarySnapshotBuildCount);
+            object betaOwnership = await InvokeLoadCandidateOwnershipContextAsync(
+                checker,
+                ctx,
+                library,
+                beta,
+                [beta.PrimaryTitle],
+                ct,
+                scanCache
+            );
+            Assert.Equal(1L, checker.CandidateOwnershipLibrarySnapshotBuildCount);
+            await InvokeLoadCandidateOwnershipContextAsync(
+                checker,
+                ctx,
+                library,
+                alpha,
+                [alpha.PrimaryTitle],
+                ct,
+                scanCache
+            );
+            Assert.Equal(1L, checker.CandidateOwnershipLibrarySnapshotBuildCount);
+
+            Assert.False(GetResultProperty<bool>(alphaOwnership, "IsUnverifiable"));
+            Assert.False(GetResultProperty<bool>(betaOwnership, "IsUnverifiable"));
+
+            string alphaOwnCandidatePath = Path.Combine(notRoot, "Alpha", "New.cbz");
+            object ownUnderAlpha = await InvokeEvaluateCandidateOwnershipAsync(
+                checker,
+                alphaOwnership,
+                alphaOwnCandidatePath,
+                Path.Combine("Alpha", "New.cbz"),
+                null
+            );
+            Assert.True(GetResultProperty<bool>(ownUnderAlpha, "IsOwned"));
+            Assert.Equal("None", GetResultProperty<object>(ownUnderAlpha, "Rejection").ToString());
+
+            string betaCandidatePath = Path.Combine(notRoot, "Beta", "Other.cbz");
+            object otherUnderAlpha = await InvokeEvaluateCandidateOwnershipAsync(
+                checker,
+                alphaOwnership,
+                betaCandidatePath,
+                Path.Combine("Beta", "Other.cbz"),
+                null
+            );
+            Assert.False(GetResultProperty<bool>(otherUnderAlpha, "IsOwned"));
+            Assert.Equal(
+                "ConflictingOwnership",
+                GetResultProperty<object>(otherUnderAlpha, "Rejection").ToString()
+            );
+
+            object ownUnderBeta = await InvokeEvaluateCandidateOwnershipAsync(
+                checker,
+                betaOwnership,
+                betaCandidatePath,
+                Path.Combine("Beta", "Other.cbz"),
+                null
+            );
+            Assert.True(GetResultProperty<bool>(ownUnderBeta, "IsOwned"));
+            Assert.Equal("None", GetResultProperty<object>(ownUnderBeta, "Rejection").ToString());
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CheckIntegrity_Library_ManyMissingChapters_CandidateOwnershipSnapshotBoundedAndIndependentOfCount()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string temp = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            var snapshotBuildCounts = new List<long>();
+            foreach (int missingCount in new[] { 2, 8 })
+            {
+                string caseDir = Path.Combine(temp, $"case-{missingCount}");
+                string notRoot = Path.Combine(caseDir, "orig");
+                string upscaledRoot = Path.Combine(caseDir, "up");
+                Directory.CreateDirectory(notRoot);
+                Directory.CreateDirectory(upscaledRoot);
+                await using ApplicationDbContext seed = _db.CreateContext();
+                var library = new Library
+                {
+                    Name = $"Lib{missingCount}",
+                    NotUpscaledLibraryPath = notRoot,
+                    UpscaledLibraryPath = upscaledRoot,
+                };
+                var alpha = new Manga { PrimaryTitle = $"Alpha{missingCount}", Library = library };
+                var beta = new Manga { PrimaryTitle = $"Beta{missingCount}", Library = library };
+                for (int i = 1; i <= missingCount; i++)
+                {
+                    Manga owner = i % 2 == 0 ? beta : alpha;
+                    owner.Chapters.Add(
+                        new Chapter
+                        {
+                            FileName = $"Ch{i}.cbz",
+                            RelativePath = Path.Combine(owner.PrimaryTitle, $"Ch{i}.cbz"),
+                            Manga = owner,
+                            IsUpscaled = false,
+                        }
+                    );
                 }
 
-                return true;
-            };
-
-            (OriginalArchiveIndex retriedIndex, bool success) =
-                await InvokeTryEvaluateWithFreshOriginalIndexAsync(
-                    checker,
-                    ctx,
-                    library,
-                    evaluate,
-                    scanCache,
-                    ct
+                library.MangaSeries.Add(alpha);
+                library.MangaSeries.Add(beta);
+                seed.Libraries.Add(library);
+                await seed.SaveChangesAsync(ct);
+                int libraryId = library.Id;
+                _chapterRecognition
+                    .FindAllChaptersAt(notRoot, null, Arg.Any<CancellationToken>())
+                    .Returns(AsyncEnumerable.Empty<FoundChapter>());
+                _chapterRecognition
+                    .FindAllChaptersAt(upscaledRoot, null, Arg.Any<CancellationToken>())
+                    .Returns(AsyncEnumerable.Empty<FoundChapter>());
+                StubStatefulMetadata(_ => new ExtractedMetadata("Series", "Ch1", "1"));
+                await using ApplicationDbContext scanContext = _db.CreateContext();
+                var logger = new CapturingLogger<LibraryIntegrityChecker>();
+                LibraryIntegrityChecker checker = CreateChecker(
+                    scanContext,
+                    new GenericFileSystem(),
+                    logger
                 );
 
-            Assert.Equal(2, evaluateCalls);
-            Assert.True(success);
-            Assert.False(retriedIndex.IsStale);
-            Assert.NotSame(initial, retriedIndex);
-        }
-        finally
-        {
-            Directory.Delete(temp, recursive: true);
-        }
-    }
+                bool changed = await checker.CheckIntegrity(library, ct);
 
-    [Fact]
-    [Trait("Category", "Integration")]
-    public async Task TryEvaluateWithFreshOriginalIndexAsync_ConstantInvalidationExhaustsAndFailsClosed()
-    {
-        CancellationToken ct = TestContext.Current.CancellationToken;
-        await using ApplicationDbContext ctx = _db.CreateContext();
-        string temp = Directory.CreateTempSubdirectory().FullName;
-        try
-        {
-            var library = new Library
-            {
-                Id = 7102,
-                Name = "Lib",
-                NotUpscaledLibraryPath = temp,
-            };
-            ctx.Libraries.Add(library);
-            await ctx.SaveChangesAsync(ct);
-            OriginalArchiveIndex initial = OriginalArchiveIndex.FromEntries([]);
-            var cached = new LibraryIntegrityChecker.CachedOriginalArchiveIndex();
-            await cached.GetAsync(_ => Task.FromResult(initial), ct);
-            object scanCache = CreateScanCacheWithOriginalIndex(library.Id, cached);
-            var logger = new CapturingLogger<LibraryIntegrityChecker>();
-            LibraryIntegrityChecker checker = CreateChecker(ctx, new GenericFileSystem(), logger);
-
-            int evaluateCalls = 0;
-            Func<OriginalArchiveIndex, bool> evaluate = index =>
-            {
-                evaluateCalls++;
-                cached.Invalidate();
-                return true;
-            };
-
-            (OriginalArchiveIndex finalIndex, bool success) =
-                await InvokeTryEvaluateWithFreshOriginalIndexAsync(
-                    checker,
-                    ctx,
-                    library,
-                    evaluate,
-                    scanCache,
-                    ct
+                Assert.True(changed);
+                Assert.Equal(
+                    0,
+                    await scanContext.Chapters.CountAsync(c => c.Manga.LibraryId == libraryId, ct)
                 );
+                Assert.Equal(1, checker.MutationEpochCreateCount);
+                Assert.InRange(checker.CandidateOwnershipLibrarySnapshotBuildCount, 1L, 2L);
+                snapshotBuildCounts.Add(checker.CandidateOwnershipLibrarySnapshotBuildCount);
+            }
 
-            Assert.Equal(4, evaluateCalls);
-            Assert.False(success);
-            Assert.True(finalIndex.IsStale);
-        }
-        finally
-        {
-            Directory.Delete(temp, recursive: true);
-        }
-    }
-
-    [Fact]
-    [Trait("Category", "Integration")]
-    public async Task TryEvaluateWithFreshOriginalIndexAsync_NonStaleRefusalReturnsImmediately()
-    {
-        CancellationToken ct = TestContext.Current.CancellationToken;
-        await using ApplicationDbContext ctx = _db.CreateContext();
-        string temp = Directory.CreateTempSubdirectory().FullName;
-        try
-        {
-            var library = new Library
-            {
-                Id = 7103,
-                Name = "Lib",
-                NotUpscaledLibraryPath = temp,
-            };
-            ctx.Libraries.Add(library);
-            await ctx.SaveChangesAsync(ct);
-            OriginalArchiveIndex initial = OriginalArchiveIndex.FromEntries([]);
-            var cached = new LibraryIntegrityChecker.CachedOriginalArchiveIndex();
-            await cached.GetAsync(_ => Task.FromResult(initial), ct);
-            object scanCache = CreateScanCacheWithOriginalIndex(library.Id, cached);
-            var logger = new CapturingLogger<LibraryIntegrityChecker>();
-            LibraryIntegrityChecker checker = CreateChecker(ctx, new GenericFileSystem(), logger);
-
-            int evaluateCalls = 0;
-            Func<OriginalArchiveIndex, bool> evaluate = index =>
-            {
-                evaluateCalls++;
-                return false;
-            };
-
-            (OriginalArchiveIndex returnedIndex, bool success) =
-                await InvokeTryEvaluateWithFreshOriginalIndexAsync(
-                    checker,
-                    ctx,
-                    library,
-                    evaluate,
-                    scanCache,
-                    ct
-                );
-
-            Assert.Equal(1, evaluateCalls);
-            Assert.False(success);
-            Assert.Same(initial, returnedIndex);
-            Assert.False(returnedIndex.IsStale);
+            Assert.Equal(snapshotBuildCounts[0], snapshotBuildCounts[1]);
         }
         finally
         {
