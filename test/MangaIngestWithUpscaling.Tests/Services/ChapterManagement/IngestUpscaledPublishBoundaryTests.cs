@@ -490,9 +490,101 @@ public class IngestUpscaledPublishBoundaryTests : IAsyncDisposable
         Assert.True(File.Exists(targetPath));
         Assert.Equal(originalUpscaledBytes, await File.ReadAllBytesAsync(targetPath, ct));
         Assert.False(File.Exists(upscaledPath));
-        Assert.DoesNotContain(Directory.GetFiles(targetDirectory), path =>
-            path.EndsWith(".tmp", StringComparison.Ordinal)
+        AssertNoTempOrQuarantineFiles(targetDirectory);
+        AssertNoTempOrQuarantineFiles(upscaledRoot);
+        Chapter stored = Assert.Single(
+            await db.Chapters.Where(c => c.FileName == "Chapter 1.cbz").ToListAsync(ct)
         );
+        Assert.True(stored.IsUpscaled);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ProcessAsync_WhenDuplicateSourceIsReplacedBeforeQuarantineMove_PreservesNewSourceAndTarget()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        ApplicationDbContext db = _testDb.Context;
+        (Library library, Manga manga, string originalRoot, string upscaledRoot) = await SeedAsync(
+            db,
+            "non-consuming-replaced-before-quarantine"
+        );
+        var replacementBytes = BuildArchiveBytes(9);
+        var fileSystem = new ControllableDuplicateMoveFileSystem(
+            new GenericFileSystem(),
+            beforeQuarantineMove: sourcePath =>
+            {
+                File.Delete(sourcePath);
+                File.WriteAllBytes(sourcePath, replacementBytes);
+            }
+        );
+        IngestSetup setup = BuildIngestProcessor(db, fileSystem);
+        FoundChapter chapter = CreateChapter();
+        string originalPath = Path.Combine(originalRoot, chapter.RelativePath);
+        string upscaledPath = Path.Combine(upscaledRoot, chapter.RelativePath);
+        CreateArchive(originalPath, 1);
+        CreateArchive(upscaledPath, 2);
+        byte[] originalUpscaledBytes = await File.ReadAllBytesAsync(upscaledPath, ct);
+        string targetPath = Path.Combine(library.UpscaledLibraryPath!, "Series", "Chapter 1.cbz");
+        string targetDirectory = Path.GetDirectoryName(targetPath)!;
+        StubDependencies(setup, library, manga, originalRoot, upscaledRoot, upscaledPath, chapter);
+
+        await setup.Processor.ProcessAsync(library, ct);
+
+        Assert.True(File.Exists(targetPath));
+        Assert.Equal(originalUpscaledBytes, await File.ReadAllBytesAsync(targetPath, ct));
+        Assert.True(File.Exists(upscaledPath));
+        Assert.Equal(replacementBytes, await File.ReadAllBytesAsync(upscaledPath, ct));
+        AssertNoTempOrQuarantineFiles(upscaledRoot);
+        AssertNoTempOrQuarantineFiles(targetDirectory);
+        Chapter stored = Assert.Single(
+            await db.Chapters.Where(c => c.FileName == "Chapter 1.cbz").ToListAsync(ct)
+        );
+        Assert.True(stored.IsUpscaled);
+        Assert.Contains(setup.Logger.Entries, entry =>
+            entry.Level == LogLevel.Warning
+            && entry.Message.Contains(
+                "duplicate cleanup of ingest source",
+                StringComparison.Ordinal
+            )
+            && entry.Message.Contains("not completed", StringComparison.Ordinal)
+            && entry.Message.Contains("preserved", StringComparison.Ordinal)
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ProcessAsync_WhenDuplicateSourceIsReDeliveredAfterQuarantineMove_PreservesNewSourceTargetAndDeletesQuarantine()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        ApplicationDbContext db = _testDb.Context;
+        (Library library, Manga manga, string originalRoot, string upscaledRoot) = await SeedAsync(
+            db,
+            "non-consuming-redelivered-after-quarantine"
+        );
+        var replacementBytes = BuildArchiveBytes(9);
+        var fileSystem = new ControllableDuplicateMoveFileSystem(
+            new GenericFileSystem(),
+            afterQuarantineMove: sourcePath => File.WriteAllBytes(sourcePath, replacementBytes)
+        );
+        IngestSetup setup = BuildIngestProcessor(db, fileSystem);
+        FoundChapter chapter = CreateChapter();
+        string originalPath = Path.Combine(originalRoot, chapter.RelativePath);
+        string upscaledPath = Path.Combine(upscaledRoot, chapter.RelativePath);
+        CreateArchive(originalPath, 1);
+        CreateArchive(upscaledPath, 2);
+        byte[] originalUpscaledBytes = await File.ReadAllBytesAsync(upscaledPath, ct);
+        string targetPath = Path.Combine(library.UpscaledLibraryPath!, "Series", "Chapter 1.cbz");
+        string targetDirectory = Path.GetDirectoryName(targetPath)!;
+        StubDependencies(setup, library, manga, originalRoot, upscaledRoot, upscaledPath, chapter);
+
+        await setup.Processor.ProcessAsync(library, ct);
+
+        Assert.True(File.Exists(targetPath));
+        Assert.Equal(originalUpscaledBytes, await File.ReadAllBytesAsync(targetPath, ct));
+        Assert.True(File.Exists(upscaledPath));
+        Assert.Equal(replacementBytes, await File.ReadAllBytesAsync(upscaledPath, ct));
+        AssertNoTempOrQuarantineFiles(upscaledRoot);
+        AssertNoTempOrQuarantineFiles(targetDirectory);
         Chapter stored = Assert.Single(
             await db.Chapters.Where(c => c.FileName == "Chapter 1.cbz").ToListAsync(ct)
         );
@@ -1037,6 +1129,31 @@ public class IngestUpscaledPublishBoundaryTests : IAsyncDisposable
         page.Write([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, marker]);
     }
 
+    private static byte[] BuildArchiveBytes(byte marker)
+    {
+        using var stream = new MemoryStream();
+        using (var archive = new ZipArchive(stream, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            using Stream page = archive.CreateEntry("001.jpg").Open();
+            page.Write([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, marker]);
+        }
+
+        return stream.ToArray();
+    }
+
+    private static void AssertNoTempOrQuarantineFiles(string root)
+    {
+        if (!Directory.Exists(root))
+        {
+            return;
+        }
+
+        Assert.DoesNotContain(Directory.GetFiles(root, "*", SearchOption.AllDirectories), path =>
+            path.EndsWith(".tmp", StringComparison.Ordinal)
+            || path.Contains(".miwu-delete-", StringComparison.Ordinal)
+        );
+    }
+
     private sealed record IngestSetup(
         IngestProcessor Processor,
         IChapterInIngestRecognitionService ChapterRecognition,
@@ -1117,6 +1234,83 @@ public class IngestUpscaledPublishBoundaryTests : IAsyncDisposable
 
         private bool IsStagingDestination(string path) =>
             Path.GetFileName(path).Contains(stagingLabelFragment, StringComparison.Ordinal);
+    }
+
+    private sealed class ControllableDuplicateMoveFileSystem : IFileSystem
+    {
+        private const string StagingLabelFragment = ".ingestupscale";
+        private readonly IFileSystem _inner;
+        private readonly Action<string>? _beforeQuarantineMove;
+        private readonly Action<string>? _afterQuarantineMove;
+
+        public ControllableDuplicateMoveFileSystem(
+            IFileSystem inner,
+            Action<string>? beforeQuarantineMove = null,
+            Action<string>? afterQuarantineMove = null
+        )
+        {
+            _inner = inner;
+            _beforeQuarantineMove = beforeQuarantineMove;
+            _afterQuarantineMove = afterQuarantineMove;
+        }
+
+        public void Move(string sourceFileName, string destFileName) =>
+            MoveCore(sourceFileName, destFileName, overwrite: false, twoArgumentMove: true);
+
+        public void Move(string sourceFileName, string destFileName, bool overwrite) =>
+            MoveCore(sourceFileName, destFileName, overwrite, twoArgumentMove: false);
+
+        public void CreateDirectory(string path) => _inner.CreateDirectory(path);
+
+        public void ApplyPermissions(string path) => _inner.ApplyPermissions(path);
+
+        public bool FileExists(string path) => _inner.FileExists(path);
+
+        private void MoveCore(
+            string sourceFileName,
+            string destFileName,
+            bool overwrite,
+            bool twoArgumentMove
+        )
+        {
+            string destinationName = Path.GetFileName(destFileName);
+            if (destinationName.Contains(StagingLabelFragment, StringComparison.Ordinal))
+            {
+                // Non-consuming staging move: leaves the ingest source duplicate in place.
+                File.Copy(sourceFileName, destFileName, overwrite);
+                return;
+            }
+
+            if (
+                destinationName.StartsWith(
+                    TempSiblingPath.DeleteQuarantinePrefix,
+                    StringComparison.Ordinal
+                )
+            )
+            {
+                _beforeQuarantineMove?.Invoke(sourceFileName);
+                if (twoArgumentMove)
+                {
+                    _inner.Move(sourceFileName, destFileName);
+                }
+                else
+                {
+                    _inner.Move(sourceFileName, destFileName, overwrite);
+                }
+
+                _afterQuarantineMove?.Invoke(sourceFileName);
+                return;
+            }
+
+            if (twoArgumentMove)
+            {
+                _inner.Move(sourceFileName, destFileName);
+            }
+            else
+            {
+                _inner.Move(sourceFileName, destFileName, overwrite);
+            }
+        }
     }
 
     private sealed class FailDestinationMoveFileSystem(IFileSystem inner, string failingDestination)

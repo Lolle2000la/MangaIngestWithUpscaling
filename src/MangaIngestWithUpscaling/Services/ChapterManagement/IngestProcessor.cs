@@ -824,8 +824,9 @@ public partial class IngestProcessor(
                 // Explicitly deferred residual publish path outside ArchiveMutationBoundary: this
                 // original-ingest placement into a fresh library location is validated by the
                 // target-absence/DB checks above and is intentionally not routed through the
-                // central boundary yet. The boundary currently owns upscale reconciliation (and,
-                // separately, integrity relocation).
+                // central boundary yet. Along with
+                // ChapterProcessingService.MoveUpscaledFileToLibrary, it remains a deferred
+                // residual publish path; do not assume boundary ownership for either.
                 fileSystem.Move(convertedChapterPath, targetPath);
 
                 // Apply image filters if configured
@@ -2002,15 +2003,37 @@ public partial class IngestProcessor(
             return;
         }
 
+        // Route the actual removal through the central quarantine-move/re-verify/delete protocol
+        // under its alias-aware exclusive gate instead of a raw File.Delete, so a source replaced
+        // by a watcher between the precheck and deletion is restored/preserved rather than lost.
         try
         {
-            File.Delete(sourcePath);
+            bool deleted = ArchiveMutationBoundary.TryDeleteDuplicateFile(
+                sourcePath,
+                targetPath,
+                logger,
+                protectedOriginals: null,
+                ownerChapterId: null,
+                operationTargetsOwnOriginal: false,
+                cancellationToken: CancellationToken.None,
+                preservedTargetTargetsOwnOriginal: null,
+                fileSystem: fileSystem
+            );
+            if (!deleted)
+            {
+                logger.LogWarning(
+                    "Published ingest upscaled chapter {FileName} to {TargetPath}, but the verified duplicate cleanup of ingest source {SourcePath} was not completed by the archive mutation boundary; the source bytes were preserved (restored to the source path or left at a quarantine path reported by the boundary). Re-check the ingest source before reprocessing.",
+                    chapterFileName,
+                    targetPath,
+                    sourcePath
+                );
+            }
         }
         catch (Exception ex)
         {
             logger.LogWarning(
                 ex,
-                "Published ingest upscaled chapter {FileName} to {TargetPath} but could not remove the verified duplicate ingest source {SourcePath}.",
+                "Published ingest upscaled chapter {FileName} to {TargetPath} but could not complete verified duplicate cleanup of ingest source {SourcePath}; source bytes were preserved for safety.",
                 chapterFileName,
                 targetPath,
                 sourcePath

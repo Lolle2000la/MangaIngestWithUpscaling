@@ -361,8 +361,10 @@ public static class ArchiveMutationBoundary
     /// <paramref name="protectedOriginals" /> is provided both paths are evaluated (using
     /// <paramref name="operationTargetsOwnOriginal" /> for both) before and inside the exclusive
     /// gate; any refusal returns false without mutating either entry. The source is moved to a
-    /// unique <c>.miwu-delete-&lt;guid&gt;.tmp</c> sibling, re-verified against the target, and only
-    /// then deleted; a failure leaves the bytes at the temporary path and logs it.
+    /// unique <c>.miwu-delete-&lt;guid&gt;.tmp</c> sibling through <paramref name="fileSystem" />
+    /// (or <see cref="File.Move(string, string)" /> when null), re-verified against the target, and
+    /// only then deleted; a failure leaves the bytes at the temporary path or restores them and
+    /// logs it.
     /// </summary>
     public static bool TryDeleteDuplicateFile(
         string sourcePath,
@@ -372,11 +374,13 @@ public static class ArchiveMutationBoundary
         int? ownerChapterId = null,
         bool operationTargetsOwnOriginal = false,
         CancellationToken cancellationToken = default,
-        bool? preservedTargetTargetsOwnOriginal = null
+        bool? preservedTargetTargetsOwnOriginal = null,
+        IFileSystem? fileSystem = null
     )
     {
         cancellationToken.ThrowIfCancellationRequested();
         ILogger effectiveLogger = logger ?? NullLogger.Instance;
+        Action<string, string, bool> moveFile = fileSystem is null ? File.Move : fileSystem.Move;
 
         if (
             string.IsNullOrWhiteSpace(sourcePath)
@@ -392,7 +396,7 @@ public static class ArchiveMutationBoundary
                 sourcePath,
                 preservedTargetPath,
                 effectiveLogger,
-                File.Move,
+                moveFile,
                 File.Delete,
                 File.Exists,
                 ArchiveFileSafety.FilesAreByteIdentical
@@ -480,7 +484,7 @@ public static class ArchiveMutationBoundary
             normalizedSource,
             normalizedTarget,
             effectiveLogger,
-            File.Move,
+            moveFile,
             File.Delete,
             File.Exists,
             ArchiveFileSafety.FilesAreByteIdentical

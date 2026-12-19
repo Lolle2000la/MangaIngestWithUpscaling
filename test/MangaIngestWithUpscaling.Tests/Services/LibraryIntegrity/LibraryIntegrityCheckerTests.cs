@@ -3537,20 +3537,28 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
         ctx.Libraries.Add(lib);
         await ctx.SaveChangesAsync(ct);
 
-        _metadata
-            .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
-            .Returns(Task.FromResult(new ExtractedMetadata("Old Title", "Chapter 1", "1")));
-        _metadata
-            .When(m => m.WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>()))
-            .Do(_ => { });
+        StubStatefulMetadata(_ => new ExtractedMetadata("Old Title", "Chapter 1", "1"));
+        var logger = new CapturingLogger<LibraryIntegrityChecker>();
+        var checker = CreateChecker(ctx, new GenericFileSystem(), logger);
 
-        var checker = CreateChecker(ctx);
         bool changed = await checker.CheckIntegrity(chapter, ct);
 
         Assert.True(changed);
+        Assert.Contains(logger.Entries, entry =>
+            entry.Level == LogLevel.Warning
+            && entry.Message.Contains("Original: Corrected", StringComparison.Ordinal)
+        );
+        Assert.DoesNotContain(logger.Entries, entry =>
+            entry.Message.Contains("Could not correct metadata", StringComparison.Ordinal)
+            || entry.Message.Contains("treating the chapter as invalid", StringComparison.Ordinal)
+            || entry.Message.Contains("reporting the chapter as invalid", StringComparison.Ordinal)
+        );
         await _metadata
             .Received(1)
             .WriteComicInfoAsync(full, Arg.Is<ExtractedMetadata>(m => m.Series == "New Title"));
+        ComicInfoReadResult read = await _metadata.ReadComicInfoAsync(full);
+        Assert.True(read.HasComicInfo);
+        Assert.Equal("New Title", read.Metadata.Series);
     }
 
     [Fact]
@@ -3595,29 +3603,35 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             resultForExpectedPair: true,
             resultForOtherPairs: false
         );
-        _metadata
-            .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
-            .Returns(ci =>
-                Task.FromResult(
-                    string.Equals(ci.Arg<string>(), upscaledFull, StringComparison.Ordinal)
-                        ? new ExtractedMetadata("Old Title", "Chapter 1", "1")
-                        : new ExtractedMetadata("New Title", "Chapter 1", "1")
-                )
-            );
-        _metadata
-            .When(m => m.WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>()))
-            .Do(_ => { });
+        StubStatefulMetadata(path =>
+            string.Equals(path, upscaledFull, StringComparison.Ordinal)
+                ? new ExtractedMetadata("Old Title", "Chapter 1", "1")
+                : new ExtractedMetadata("New Title", "Chapter 1", "1")
+        );
+        var logger = new CapturingLogger<LibraryIntegrityChecker>();
+        var checker = CreateChecker(ctx, new GenericFileSystem(), logger);
 
-        var checker = CreateChecker(ctx);
         bool changed = await checker.CheckIntegrity(chapter, ct);
 
         Assert.True(changed);
+        Assert.Contains(logger.Entries, entry =>
+            entry.Level == LogLevel.Warning
+            && entry.Message.Contains("Upscaled: Corrected", StringComparison.Ordinal)
+        );
+        Assert.DoesNotContain(logger.Entries, entry =>
+            entry.Message.Contains("Could not correct metadata", StringComparison.Ordinal)
+            || entry.Message.Contains("treating the chapter as invalid", StringComparison.Ordinal)
+            || entry.Message.Contains("reporting the chapter as invalid", StringComparison.Ordinal)
+        );
         await _metadata
             .Received(1)
             .WriteComicInfoAsync(
                 upscaledFull,
                 Arg.Is<ExtractedMetadata>(m => m.Series == "New Title")
             );
+        ComicInfoReadResult read = await _metadata.ReadComicInfoAsync(upscaledFull);
+        Assert.True(read.HasComicInfo);
+        Assert.Equal("New Title", read.Metadata.Series);
     }
 
     [Fact]
@@ -11513,6 +11527,145 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             string? reason = GetResultProperty<string?>(ownership, "UnverifiableReason");
             Assert.NotNull(reason);
             Assert.Contains("stale", reason, StringComparison.OrdinalIgnoreCase);
+            var originalEntries = (System.Collections.ICollection)
+                ownership.GetType().GetProperty("ChapterOriginalPaths")!.GetValue(ownership)!;
+            Assert.Empty(originalEntries.Cast<object>());
+
+            object evaluation = await InvokeEvaluateCandidateOwnershipAsync(
+                checker,
+                ownership,
+                scenario.CandidatePath,
+                Path.GetRelativePath(scenario.NotRoot, scenario.CandidatePath),
+                scenario.ChapterA.Id
+            );
+            Assert.False(GetResultProperty<bool>(evaluation, "IsOwned"));
+            Assert.Equal(
+                "IndexUnverifiable",
+                GetResultProperty<object>(evaluation, "Rejection").ToString()
+            );
+
+            logger.Entries.Clear();
+            bool changed = await ProcessChapterByIdWithScanCacheAsync(
+                checker,
+                scenario.ChapterA.Id,
+                scanCache,
+                ct
+            );
+            Assert.True(changed);
+            Volatile.Write(ref invalidate, 0);
+
+            await using ApplicationDbContext verify = await factory.CreateDbContextAsync(ct);
+            var reloadedA = await verify
+                .Chapters.AsNoTracking()
+                .FirstAsync(c => c.Id == scenario.ChapterA.Id, ct);
+            var reloadedB = await verify
+                .Chapters.AsNoTracking()
+                .FirstAsync(c => c.Id == scenario.ChapterB.Id, ct);
+            Assert.Equal(2, await verify.Chapters.CountAsync(ct));
+            AssertCandidateOutcomePreserved(scenario, logger, reloadedA, reloadedB);
+            await _metadata
+                .DidNotReceive()
+                .WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>());
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CandidateOwnership_StaleCompleteIndexFromContinuousInvalidation_FailsClosedAndPreservesAll()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string temp = Directory.CreateTempSubdirectory().FullName;
+        string dbFile = Path.Combine(temp, "stale-complete-index.db");
+        var cached = new LibraryIntegrityChecker.CachedOriginalArchiveIndex();
+        int invalidate = 0;
+        int invalidatedLoads = 0;
+        var interceptor = new InvalidatingCommandInterceptor(command =>
+        {
+            if (Volatile.Read(ref invalidate) == 0)
+            {
+                return;
+            }
+
+            // Invalidate the cached index during every original-index chapter projection load
+            // while still letting each load finish with a complete index. After the bounded reload
+            // loop the cache returns a complete index that is marked stale.
+            if (
+                command.Contains("FROM \"Chapters\"", StringComparison.OrdinalIgnoreCase)
+                && !command.Contains("\"Libraries\"", StringComparison.OrdinalIgnoreCase)
+            )
+            {
+                Interlocked.Increment(ref invalidatedLoads);
+                cached.Invalidate();
+            }
+        });
+        var options = new DbContextOptionsBuilder<ApplicationDbContext>()
+            .UseSqlite($"Data Source={dbFile}")
+            .AddInterceptors(interceptor)
+            .Options;
+        var factory = new OptionsDbContextFactory(options);
+        try
+        {
+            string notRoot = Path.Combine(temp, "orig");
+            string upscaledRoot = Path.Combine(temp, "up");
+            CandidateOwnershipScenario scenario = await SeedCandidateOwnershipScenarioAsync(
+                factory,
+                notRoot,
+                upscaledRoot,
+                ct
+            );
+            await using ApplicationDbContext ctx = await factory.CreateDbContextAsync(ct);
+
+            OriginalArchiveIndex complete = await cached.GetAsync(
+                token => OriginalArchiveIndex.LoadForLibraryAsync(ctx, scenario.Library, token),
+                ct
+            );
+            Assert.True(complete.IsComplete);
+            Assert.False(complete.IsStale);
+            Assert.NotEmpty(complete.Entries);
+            cached.Invalidate();
+
+            object scanCache = CreateScanCacheWithOriginalIndex(scenario.Library.Id, cached);
+            _metadata
+                .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
+                .Returns(Task.FromResult(new ExtractedMetadata("New Title", "Ch1", "1")));
+            var logger = new CapturingLogger<LibraryIntegrityChecker>();
+            LibraryIntegrityChecker checker = CreateChecker(
+                ctx,
+                new GenericFileSystem(),
+                logger,
+                factory: factory
+            );
+
+            Volatile.Write(ref invalidate, 1);
+
+            OriginalArchiveIndex staleComplete = await cached.GetAsync(
+                token => OriginalArchiveIndex.LoadForLibraryAsync(ctx, scenario.Library, token),
+                ct
+            );
+            Assert.True(staleComplete.IsComplete);
+            Assert.True(staleComplete.IsStale);
+            Assert.NotEmpty(staleComplete.Entries);
+            Assert.True(Volatile.Read(ref invalidatedLoads) >= 3);
+
+            object ownership = await InvokeLoadCandidateOwnershipContextAsync(
+                checker,
+                ctx,
+                scenario.Library,
+                scenario.Manga,
+                [scenario.Manga.PrimaryTitle, "Legacy"],
+                ct,
+                scanCache
+            );
+            Assert.True(GetResultProperty<bool>(ownership, "IsUnverifiable"));
+            string? reason = GetResultProperty<string?>(ownership, "UnverifiableReason");
+            Assert.NotNull(reason);
+            Assert.Contains("stale", reason, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("incomplete", reason, StringComparison.OrdinalIgnoreCase);
             var originalEntries = (System.Collections.ICollection)
                 ownership.GetType().GetProperty("ChapterOriginalPaths")!.GetValue(ownership)!;
             Assert.Empty(originalEntries.Cast<object>());
