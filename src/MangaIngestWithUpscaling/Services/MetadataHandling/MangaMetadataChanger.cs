@@ -5,11 +5,14 @@ using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.Integrations;
+using MangaIngestWithUpscaling.Services.LibraryIntegrity;
+using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.Localization;
+using Microsoft.Extensions.Logging.Abstractions;
 using MudBlazor;
 
 namespace MangaIngestWithUpscaling.Services.MetadataHandling;
@@ -33,39 +36,215 @@ public class MangaMetadataChanger(
         string origChapterPath
     )
     {
-        if (!fileSystem.FileExists(origChapterPath))
-        {
-            throw new InvalidOperationException(loc["Error_ChapterFileNotFound"]);
-        }
-
         if (chapter.Manga == null || chapter.Manga.Library == null)
         {
             throw new ArgumentNullException(loc["Error_MangaOrLibraryNotFound"]);
         }
 
-        if (chapter.Manga.Library.UpscaledLibraryPath == null)
+        string? upscaledLibraryPath = chapter.Manga.Library.UpscaledLibraryPath;
+        if (string.IsNullOrEmpty(upscaledLibraryPath))
         {
             throw new InvalidOperationException(loc["Error_UpscaledLibraryPathNotSet"]);
         }
 
-        await UpdateChapterTitle(newTitle, origChapterPath);
-
-        // Move chapter to the correct directory with the new title
-        var newChapterPath = Path.Combine(
-            chapter.Manga.Library.UpscaledLibraryPath,
-            ChapterArchivePath.Relative(newTitle, chapter.FileName)
+        string notUpscaledRoot = chapter.Manga.Library.NotUpscaledLibraryPath;
+        ArchiveDecision rootDecision = await ArchiveFileSafety.EvaluateLibraryRootAliasesAsync(
+            notUpscaledRoot,
+            upscaledLibraryPath,
+            logger
         );
-
-        if (fileSystem.FileExists(newChapterPath))
+        if (rootDecision.Action != ArchiveMutationDecision.Proceed)
         {
-            logger.LogWarning("Chapter file already exists: {ChapterPath}", newChapterPath);
-            return;
+            string message =
+                $"Refusing to apply manga title '{newTitle}' to upscaled chapter {chapter.Id}: {rootDecision.Reason}. No files or metadata were changed.";
+            logger.LogError(message);
+            throw new InvalidOperationException(message);
         }
 
-        fileSystem.CreateDirectory(Path.GetDirectoryName(newChapterPath)!);
-        fileSystem.Move(origChapterPath, newChapterPath);
-        FileSystemHelpers.DeleteIfEmpty(Path.GetDirectoryName(origChapterPath)!, logger);
-        _ = chapterChangedNotifier.Notify(chapter, true);
+        string currentUpscaledRoot = upscaledLibraryPath;
+        OriginalArchiveIndex protectedOriginals = await OriginalArchiveIndex.LoadForLibraryAsync(
+            dbContext,
+            chapter.Manga.Library,
+            CancellationToken.None
+        );
+
+        // A library move or merge can enqueue this relocation with the upscaled archive still at
+        // its old library's upscaled path. Locate that configured library's root and protect both
+        // libraries' originals; an incomplete combined index refuses without moving anything.
+        string sourceLibraryRoot = currentUpscaledRoot;
+        if (!ArchiveFileSafety.IsStrictlyUnderDirectory(origChapterPath, currentUpscaledRoot))
+        {
+            UscaledSourceLibrary? sourceLibrary = await TryResolveUpscaledSourceLibraryAsync(
+                dbContext,
+                chapter.Manga.Library,
+                origChapterPath,
+                CancellationToken.None
+            );
+            if (sourceLibrary is not null)
+            {
+                OriginalArchiveIndex sourceLibraryOriginals =
+                    await OriginalArchiveIndex.LoadForLibraryAsync(
+                        dbContext,
+                        sourceLibrary.Library,
+                        CancellationToken.None
+                    );
+                OriginalArchiveIndex combinedOriginals = OriginalArchiveIndex.Combine(
+                    protectedOriginals,
+                    sourceLibraryOriginals
+                );
+                if (
+                    !protectedOriginals.IsComplete
+                    || !sourceLibraryOriginals.IsComplete
+                    || !combinedOriginals.IsComplete
+                )
+                {
+                    string reason =
+                        $"Refusing to relocate upscaled chapter {chapter.Id} from source library {sourceLibrary.Library.Id} ({sourceLibrary.Root}) to title '{newTitle}' because the original archive index for the relocation is incomplete (current: {protectedOriginals.FailureReason ?? "complete"}, source: {sourceLibraryOriginals.FailureReason ?? "complete"}, combined: {combinedOriginals.FailureReason ?? "complete"}). No files were changed.";
+                    logger.LogError(reason);
+                    throw new InvalidOperationException(reason);
+                }
+
+                protectedOriginals = combinedOriginals;
+                sourceLibraryRoot = sourceLibrary.Root;
+            }
+            // When no configured library owns the source path, keep the current root so the move
+            // helper refuses containment and preserves every file.
+        }
+
+        string canonicalRelativePath = ChapterArchivePath.Relative(newTitle, chapter.FileName);
+        bool titleChanged = !string.Equals(
+            newTitle,
+            chapter.Manga.PrimaryTitle,
+            StringComparison.Ordinal
+        );
+        string canonicalOriginalPath = Path.Combine(notUpscaledRoot, canonicalRelativePath);
+        string legacyOriginalPath = Path.Combine(notUpscaledRoot, chapter.RelativePath);
+        bool rowAtCanonical = string.Equals(
+            chapter.RelativePath,
+            canonicalRelativePath,
+            StringComparison.Ordinal
+        );
+        bool legacyOriginalExists =
+            File.Exists(legacyOriginalPath) || fileSystem.FileExists(legacyOriginalPath);
+        bool canonicalOriginalExists =
+            File.Exists(canonicalOriginalPath) || fileSystem.FileExists(canonicalOriginalPath);
+        // A canonical original only makes the canonical row path safe when the row is already there
+        // or there is no legacy original, or both originals are byte-identical. When both exist with
+        // differing bytes, keep the legacy path so neither original nor archive is overwritten.
+        bool originalsCompatible =
+            canonicalOriginalExists
+            && (
+                rowAtCanonical
+                || !legacyOriginalExists
+                || UpscaledChapterFileHelper.FilesAreByteIdentical(
+                    legacyOriginalPath,
+                    canonicalOriginalPath
+                )
+            );
+        // A legacy row path is only rebound to the canonical title directory when the title changed,
+        // the original already sits there compatibly, or the row is already canonical. Otherwise
+        // the archive is reconciled at the row's existing path so the row is never rebound without
+        // its original.
+        bool useCanonicalRelative = titleChanged || originalsCompatible || rowAtCanonical;
+        string targetRelativePath = useCanonicalRelative
+            ? canonicalRelativePath
+            : chapter.RelativePath;
+        string newChapterPath = Path.Combine(upscaledLibraryPath, targetRelativePath);
+
+        bool sourceExists = fileSystem.FileExists(origChapterPath);
+        bool targetExists = fileSystem.FileExists(newChapterPath) || File.Exists(newChapterPath);
+        if (!sourceExists && !targetExists)
+        {
+            // Another actor may already have moved the archive to the canonical path; when neither
+            // path has it there is nothing to reconcile.
+            throw new InvalidOperationException(loc["Error_ChapterFileNotFound"]);
+        }
+
+        IReadOnlyCollection<string> ownedSeriesTitles =
+            await MangaOwnership.LoadOwnedSeriesTitlesAsync(
+                dbContext,
+                chapter.Manga,
+                logger,
+                CancellationToken.None,
+                newTitle
+            );
+
+        UpscaledFileReconciliationResult moveResult =
+            await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
+                fileSystem,
+                metadataHandling,
+                logger,
+                chapter,
+                origChapterPath,
+                newChapterPath,
+                newTitle,
+                CancellationToken.None,
+                ownedSeriesTitles,
+                protectedOriginals,
+                sourceLibraryRootOverride: sourceLibraryRoot
+            );
+        // Only a satisfied result whose final path is the verified expected target may move the row.
+        // A refusal/recovery outcome preserves both files and leaves the row on its verified source.
+        bool handled =
+            moveResult.IsSatisfied
+            && !string.IsNullOrWhiteSpace(moveResult.FinalPath)
+            && ArchiveFileSafety.PathsAreExactlyEqual(moveResult.FinalPath, newChapterPath);
+
+        bool targetExistsAfter =
+            fileSystem.FileExists(newChapterPath) || File.Exists(newChapterPath);
+        if (!handled && !targetExistsAfter)
+        {
+            if (moveResult.Reason is not null)
+            {
+                logger.LogWarning(
+                    "Could not reconcile upscaled chapter {ChapterId} from {SourcePath} to {TargetPath}: {Reason}",
+                    chapter.Id,
+                    origChapterPath,
+                    newChapterPath,
+                    moveResult.Reason
+                );
+            }
+
+            throw new InvalidOperationException(loc["Error_ChapterFileNotFound"]);
+        }
+
+        bool needsIntegrityRecovery = !handled && (moveResult.RecoveryNeeded || targetExistsAfter);
+
+        bool pathChanged =
+            handled
+            && !string.Equals(chapter.RelativePath, targetRelativePath, StringComparison.Ordinal);
+        if (pathChanged)
+        {
+            chapter.RelativePath = targetRelativePath;
+            var entry = dbContext.Entry(chapter);
+            if (entry.State == EntityState.Detached)
+            {
+                dbContext.Chapters.Attach(chapter);
+                entry = dbContext.Entry(chapter);
+                entry.Property(c => c.RelativePath).IsModified = true;
+            }
+
+            await dbContext.SaveChangesAsync();
+        }
+
+        if (needsIntegrityRecovery)
+        {
+            // The helper preserved the files because either their identity/conflict could not be
+            // verified or a source-missing target could not be confirmed as this chapter's archive.
+            // The row stays on the verified source path (never rebound to an unverified target) and
+            // integrity recovery is scheduled to reconcile the preserved files.
+            logger.LogWarning(
+                "Could not reconcile upscaled chapter conflict between source {SourcePath} and existing target {TargetPath}; leaving both files for integrity recovery.",
+                origChapterPath,
+                newChapterPath
+            );
+            await TryEnqueueIntegrityRecoveryAsync(chapter.Manga.Library);
+        }
+
+        if (handled || pathChanged)
+        {
+            _ = chapterChangedNotifier.Notify(chapter, true);
+        }
     }
 
     /// <inheritdoc/>
@@ -119,9 +298,83 @@ public class MangaMetadataChanger(
             return RenameResult.Cancelled;
         }
 
+        ArchiveDecision rootDecision = string.IsNullOrWhiteSpace(manga.Library.UpscaledLibraryPath)
+            ? new ArchiveDecision(
+                ArchiveMutationDecision.Proceed,
+                "the library has no upscaled root configured"
+            )
+            : await ArchiveFileSafety.EvaluateLibraryRootAliasesAsync(
+                manga.Library.NotUpscaledLibraryPath,
+                manga.Library.UpscaledLibraryPath,
+                logger,
+                cancellationToken
+            );
+        if (rootDecision.Action != ArchiveMutationDecision.Proceed)
+        {
+            logger.LogError(
+                "Refusing to rename manga {MangaId} ({PrimaryTitle}) because {Reason}. No database or file changes were made.",
+                manga.Id,
+                manga.PrimaryTitle,
+                rootDecision.Reason
+            );
+            return RenameResult.Cancelled;
+        }
+
+        OriginalArchiveIndex protectedOriginals = await OriginalArchiveIndex.LoadForLibraryAsync(
+            dbContext,
+            manga.Library,
+            cancellationToken
+        );
+        if (!protectedOriginals.IsComplete)
+        {
+            logger.LogError(
+                "Refusing to rename manga {MangaId} ({PrimaryTitle}) because the original archive index is incomplete: {Reason}. No database or file changes were made.",
+                manga.Id,
+                manga.PrimaryTitle,
+                protectedOriginals.FailureReason
+            );
+            return RenameResult.Cancelled;
+        }
+
+        // The index describes the originals' pre-move locations. The title/path transaction commits
+        // before files move, so reloading rows then would point at the new title and neither prove
+        // old sources nor allow canonical targets; rebuild a fresh index from this snapshot (plus
+        // each path an operation successfully moved) instead of evaluating a stale one. A stale
+        // index is only replaced after a verified successful operation updated the snapshot; an
+        // invalidation caused by an ambiguous or failed mutation stays stale so later operations
+        // fail closed instead of laundering it into a complete index.
+        var protectedOriginalEntries = protectedOriginals.Entries.ToList();
+        bool protectedOriginalSnapshotDirty = false;
+
+        void RecordProtectedOriginalEntry(int chapterId, string path)
+        {
+            if (
+                !protectedOriginalEntries.Any(entry =>
+                    entry.ChapterId == chapterId
+                    && ArchiveFileSafety.PathsAreExactlyEqual(entry.Path, path)
+                )
+            )
+            {
+                protectedOriginalEntries.Add(new OriginalArchiveEntry(chapterId, path));
+            }
+        }
+
+        OriginalArchiveIndex RefreshProtectedOriginals()
+        {
+            if (protectedOriginalSnapshotDirty)
+            {
+                protectedOriginals = OriginalArchiveIndex.FromEntries(protectedOriginalEntries);
+                protectedOriginalSnapshotDirty = false;
+            }
+
+            return protectedOriginals;
+        }
+
         // Step 1: Pre-flight validation - check if all files can be processed and collect operation plan
         var renameOperations = new List<ChapterRenameOperation>();
         var canRenameAllChapters = true;
+        var requiresIntegrityRecovery = false;
+        string notUpscaledLibraryRoot = manga.Library.NotUpscaledLibraryPath;
 
         var totalChapters = manga.Chapters.Count;
         var checkedChapters = 0;
@@ -139,6 +392,24 @@ public class MangaMetadataChanger(
                 )
             );
 
+            if (
+                !ChapterArchivePath.TryResolveForMutation(
+                    notUpscaledLibraryRoot,
+                    chapter.RelativePath,
+                    out _,
+                    out string currentPathError
+                )
+            )
+            {
+                logger.LogError(
+                    "Refusing to rename chapter {FileName}: {Error}. No database or file changes were made.",
+                    chapter.FileName,
+                    currentPathError
+                );
+                canRenameAllChapters = false;
+                continue;
+            }
+
             var currentChapterPath = Path.Combine(
                 manga.Library.NotUpscaledLibraryPath,
                 chapter.RelativePath
@@ -149,13 +420,95 @@ public class MangaMetadataChanger(
                     "Chapter file not found: {ChapterPath}. Skipping chapter.",
                     currentChapterPath
                 );
+                requiresIntegrityRecovery = true;
+                continue;
+            }
+
+            // Moving a chapter's own original is only allowed when it matches that chapter's
+            // recorded original identity and is distinct from every other chapter's originals.
+            ArchiveDecision ownOriginalDecision = protectedOriginals.Evaluate(
+                currentChapterPath,
+                chapter.Id,
+                operationTargetsOwnOriginal: true,
+                logger
+            );
+            if (ownOriginalDecision.Action != ArchiveMutationDecision.Proceed)
+            {
+                logger.LogError(
+                    "Refusing to rename chapter {FileName} at {SourcePath}: {Reason}. No database or file changes were made.",
+                    chapter.FileName,
+                    currentChapterPath,
+                    ownOriginalDecision.Reason
+                );
+                canRenameAllChapters = false;
+                continue;
+            }
+
+            string newRelativePath = ChapterArchivePath.Relative(newTitle, chapter.FileName);
+            if (
+                !ChapterArchivePath.TryResolveForMutation(
+                    notUpscaledLibraryRoot,
+                    newRelativePath,
+                    out _,
+                    out string newRelativeError
+                )
+            )
+            {
+                logger.LogError(
+                    "Refusing to rename chapter {FileName} to '{NewRelativePath}': {Error}. No database or file changes were made.",
+                    chapter.FileName,
+                    newRelativePath,
+                    newRelativeError
+                );
+                canRenameAllChapters = false;
                 continue;
             }
 
             var newChapterPath = Path.Combine(
                 manga.Library.NotUpscaledLibraryPath,
-                ChapterArchivePath.Relative(newTitle, chapter.FileName)
+                newRelativePath
             );
+
+            ArchiveDecision newTargetDecision = protectedOriginals.Evaluate(
+                newChapterPath,
+                chapter.Id,
+                operationTargetsOwnOriginal: false,
+                logger
+            );
+            // A target that is merely another spelling of this chapter's own original (for example
+            // a symlinked series directory) is not a protected conflict with another chapter; the
+            // post-commit reconciliation preserves both spellings and schedules recovery.
+            bool newTargetIsOwnOriginalAlias = false;
+            if (
+                newTargetDecision.Action != ArchiveMutationDecision.Proceed
+                && protectedOriginals.IsComplete
+                && !protectedOriginals.IsStale
+            )
+            {
+                ArchiveDecision ownAliasDecision = protectedOriginals.Evaluate(
+                    newChapterPath,
+                    chapter.Id,
+                    operationTargetsOwnOriginal: true,
+                    NullLogger.Instance
+                );
+                newTargetIsOwnOriginalAlias =
+                    ownAliasDecision.Action == ArchiveMutationDecision.Proceed;
+            }
+
+            if (
+                newTargetDecision.Action != ArchiveMutationDecision.Proceed
+                && !newTargetIsOwnOriginalAlias
+            )
+            {
+                logger.LogError(
+                    "Refusing to rename chapter {FileName} to {TargetPath}: {Reason}. No database or file changes were made.",
+                    chapter.FileName,
+                    newChapterPath,
+                    newTargetDecision.Reason
+                );
+                canRenameAllChapters = false;
+                continue;
+            }
 
             if (fileSystem.FileExists(newChapterPath))
             {
@@ -182,23 +535,81 @@ public class MangaMetadataChanger(
                     "Failed to read metadata from {ChapterPath}. Skipping chapter.",
                     currentChapterPath
                 );
+                requiresIntegrityRecovery = true;
                 continue;
             }
 
             string? currentUpscaledPath = null;
             string? newUpscaledPath = null;
-            if (chapter.IsUpscaled && manga.Library.UpscaledLibraryPath != null)
+            if (!string.IsNullOrEmpty(manga.Library.UpscaledLibraryPath))
             {
-                currentUpscaledPath = Path.Combine(
-                    manga.Library.UpscaledLibraryPath,
-                    chapter.RelativePath
-                );
+                string upscaledRoot = manga.Library.UpscaledLibraryPath;
+                currentUpscaledPath = Path.Combine(upscaledRoot, chapter.RelativePath);
                 if (fileSystem.FileExists(currentUpscaledPath))
                 {
-                    newUpscaledPath = Path.Combine(
-                        manga.Library.UpscaledLibraryPath,
-                        ChapterArchivePath.Relative(newTitle, chapter.FileName)
+                    // An upscaled path that resolves to any recorded original (for example an
+                    // internal symlink pointing at another chapter's original) must never be moved,
+                    // deleted or have its metadata rewritten.
+                    ArchiveDecision upscaledSourceDecision = protectedOriginals.Evaluate(
+                        currentUpscaledPath,
+                        chapter.Id,
+                        operationTargetsOwnOriginal: false,
+                        logger
                     );
+                    if (
+                        upscaledSourceDecision.Action != ArchiveMutationDecision.Proceed
+                        || !ChapterArchivePath.TryResolveForMutation(
+                            upscaledRoot,
+                            chapter.RelativePath,
+                            out _,
+                            out _
+                        )
+                    )
+                    {
+                        logger.LogError(
+                            "Refusing to rename upscaled chapter {FileName} at {SourcePath}: {Reason}. No database or file changes were made.",
+                            chapter.FileName,
+                            currentUpscaledPath,
+                            upscaledSourceDecision.Action != ArchiveMutationDecision.Proceed
+                                ? upscaledSourceDecision.Reason
+                                : "the stored upscaled path is not strictly inside the upscaled library root"
+                        );
+                        canRenameAllChapters = false;
+                        continue;
+                    }
+
+                    string newUpscaledRelative = ChapterArchivePath.Relative(
+                        newTitle,
+                        chapter.FileName
+                    );
+                    newUpscaledPath = Path.Combine(upscaledRoot, newUpscaledRelative);
+                    ArchiveDecision upscaledTargetDecision = protectedOriginals.Evaluate(
+                        newUpscaledPath,
+                        chapter.Id,
+                        operationTargetsOwnOriginal: false,
+                        logger
+                    );
+                    if (
+                        upscaledTargetDecision.Action != ArchiveMutationDecision.Proceed
+                        || !ChapterArchivePath.TryResolveForMutation(
+                            upscaledRoot,
+                            newUpscaledRelative,
+                            out _,
+                            out _
+                        )
+                    )
+                    {
+                        logger.LogError(
+                            "Refusing to rename upscaled chapter {FileName} to {TargetPath}: {Reason}. No database or file changes were made.",
+                            chapter.FileName,
+                            newUpscaledPath,
+                            upscaledTargetDecision.Action != ArchiveMutationDecision.Proceed
+                                ? upscaledTargetDecision.Reason
+                                : "the target upscaled path is not strictly inside the upscaled library root"
+                        );
+                        canRenameAllChapters = false;
+                        continue;
+                    }
 
                     if (fileSystem.FileExists(newUpscaledPath))
                     {
@@ -225,6 +636,10 @@ public class MangaMetadataChanger(
                     CurrentUpscaledPath = currentUpscaledPath,
                     NewUpscaledPath = newUpscaledPath,
                     ExistingMetadata = existingMetadata,
+                    CurrentRelativePath = Path.GetRelativePath(
+                        manga.Library.NotUpscaledLibraryPath,
+                        currentChapterPath
+                    ),
                     NewRelativePath = Path.GetRelativePath(
                         manga.Library.NotUpscaledLibraryPath,
                         newChapterPath
@@ -282,10 +697,19 @@ public class MangaMetadataChanger(
         }
 
         // Step 3: If database transaction succeeded, perform file operations
+        IReadOnlyCollection<string> ownedSeriesTitles =
+            await MangaOwnership.LoadOwnedSeriesTitlesAsync(
+                dbContext,
+                manga,
+                logger,
+                cancellationToken,
+                newTitle
+            );
         var movedChapters = 0;
         foreach (var operation in renameOperations)
         {
             movedChapters++;
+            protectedOriginals = RefreshProtectedOriginals();
             progress?.Report(
                 new MangaRenameProgress(
                     renameOperations.Count,
@@ -295,75 +719,245 @@ public class MangaMetadataChanger(
                 )
             );
 
+            var sourceDir = Path.GetDirectoryName(operation.CurrentPath);
+            bool originalReady = false;
+
             try
             {
-                // Create target directory if it doesn't exist
-                var targetDir = Path.GetDirectoryName(operation.NewPath);
-                if (targetDir != null && !Directory.Exists(targetDir))
-                {
-                    fileSystem.CreateDirectory(targetDir);
-                }
+                bool sourceExists =
+                    fileSystem.FileExists(operation.CurrentPath)
+                    || File.Exists(operation.CurrentPath);
+                bool targetExists =
+                    fileSystem.FileExists(operation.NewPath) || File.Exists(operation.NewPath);
 
-                // Update metadata in the source file before moving
-                await metadataHandling.WriteComicInfoAsync(
-                    operation.CurrentPath,
-                    operation.ExistingMetadata with
+                if (!sourceExists && targetExists)
+                {
+                    // A concurrent mover/adopter already placed the original at the canonical path;
+                    // reconcile its metadata without touching either file. The target must be proven
+                    // distinct from every recorded original archive before its metadata is rewritten.
+                    ArchiveDecision targetDecision = protectedOriginals.Evaluate(
+                        operation.NewPath,
+                        operation.Chapter.Id,
+                        operationTargetsOwnOriginal: false,
+                        logger
+                    );
+                    if (targetDecision.Action != ArchiveMutationDecision.Proceed)
                     {
-                        Series = newTitle,
+                        throw new InvalidOperationException(targetDecision.Reason);
                     }
-                );
 
-                // Move the main chapter file
-                fileSystem.Move(operation.CurrentPath, operation.NewPath);
-                _ = chapterChangedNotifier.Notify(operation.Chapter, false);
-
-                // Handle upscaled file if it exists
-                if (operation.CurrentUpscaledPath != null && operation.NewUpscaledPath != null)
-                {
-                    try
-                    {
-                        var upscaledTargetDir = Path.GetDirectoryName(operation.NewUpscaledPath);
-                        if (upscaledTargetDir != null && !Directory.Exists(upscaledTargetDir))
-                        {
-                            fileSystem.CreateDirectory(upscaledTargetDir);
-                        }
-
-                        // Update metadata in upscaled file before moving
-                        await metadataHandling.WriteComicInfoAsync(
-                            operation.CurrentUpscaledPath,
-                            await metadataHandling.GetSeriesAndTitleFromComicInfoAsync(
-                                operation.CurrentUpscaledPath
-                            ) with
-                            {
-                                Series = newTitle,
-                            }
+                    MetadataEnsureResult metadataResult =
+                        await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
+                            metadataHandling,
+                            logger,
+                            operation.NewPath,
+                            newTitle,
+                            cancellationToken,
+                            protectedOriginals,
+                            operation.Chapter.Id,
+                            operationTargetsOwnOriginal: false
                         );
-
-                        // Move the upscaled file
-                        fileSystem.Move(operation.CurrentUpscaledPath, operation.NewUpscaledPath);
-                        _ = chapterChangedNotifier.Notify(operation.Chapter, true);
+                    if (!metadataResult.IsSatisfied)
+                    {
+                        throw new InvalidOperationException(
+                            metadataResult.Reason ?? "metadata update failed"
+                        );
                     }
-                    catch (Exception ex)
+
+                    RecordProtectedOriginalEntry(operation.Chapter.Id, operation.NewPath);
+                    protectedOriginalSnapshotDirty = true;
+                    protectedOriginals = RefreshProtectedOriginals();
+                    originalReady = true;
+                    logger.LogInformation(
+                        "Chapter {FileName} was already moved to {TargetPath} by a concurrent operation.",
+                        operation.Chapter.FileName,
+                        operation.NewPath
+                    );
+                    _ = chapterChangedNotifier.Notify(operation.Chapter, false);
+                }
+                else if (!sourceExists)
+                {
+                    // The source vanished after pre-flight; leave a recovery signal for integrity.
+                    logger.LogWarning(
+                        "Chapter file {SourcePath} disappeared after rename pre-flight; cannot move it to {TargetPath}.",
+                        operation.CurrentPath,
+                        operation.NewPath
+                    );
+                    requiresIntegrityRecovery = true;
+                }
+                else if (targetExists)
+                {
+                    // A concurrent rename created the target after pre-flight. Page-name equality is
+                    // not enough to delete data: only a byte-for-byte identical duplicate may be
+                    // removed. Anything else is preserved for integrity recovery.
+                    if (
+                        UpscaledChapterFileHelper.FilesAreByteIdentical(
+                            operation.CurrentPath,
+                            operation.NewPath
+                        )
+                    )
+                    {
+                        ArchiveDecision sourceDecision = protectedOriginals.Evaluate(
+                            operation.CurrentPath,
+                            operation.Chapter.Id,
+                            operationTargetsOwnOriginal: true,
+                            logger
+                        );
+                        ArchiveDecision targetDecision = protectedOriginals.Evaluate(
+                            operation.NewPath,
+                            operation.Chapter.Id,
+                            operationTargetsOwnOriginal: false,
+                            logger
+                        );
+                        if (
+                            sourceDecision.Action != ArchiveMutationDecision.Proceed
+                            || targetDecision.Action != ArchiveMutationDecision.Proceed
+                        )
+                        {
+                            string reason =
+                                sourceDecision.Action != ArchiveMutationDecision.Proceed
+                                    ? sourceDecision.Reason
+                                    : targetDecision.Reason;
+                            logger.LogWarning(
+                                "Preserved byte-identical chapter file {SourcePath} and target {TargetPath} without deleting either or updating metadata: {Reason}",
+                                operation.CurrentPath,
+                                operation.NewPath,
+                                reason
+                            );
+                            requiresIntegrityRecovery = true;
+                        }
+                        else if (
+                            !ArchiveMutationBoundary.TryDeleteDuplicateFile(
+                                operation.CurrentPath,
+                                operation.NewPath,
+                                logger,
+                                protectedOriginals,
+                                operation.Chapter.Id,
+                                operationTargetsOwnOriginal: true,
+                                cancellationToken: cancellationToken,
+                                preservedTargetTargetsOwnOriginal: false
+                            )
+                        )
+                        {
+                            // Same physical file through a symlinked directory/file alias, or the
+                            // duplicate could not be removed: preserve both, do not touch target
+                            // metadata, and recover later.
+                            logger.LogWarning(
+                                "Preserved byte-identical chapter file {SourcePath} and target {TargetPath} without deleting either or updating metadata because they could not be proven physically distinct or the duplicate could not be removed.",
+                                operation.CurrentPath,
+                                operation.NewPath
+                            );
+                            requiresIntegrityRecovery = true;
+                        }
+                        else
+                        {
+                            protectedOriginalEntries.RemoveAll(entry =>
+                                entry.ChapterId == operation.Chapter.Id
+                                && ArchiveFileSafety.PathsAreExactlyEqual(
+                                    entry.Path,
+                                    operation.CurrentPath
+                                )
+                            );
+                            RecordProtectedOriginalEntry(operation.Chapter.Id, operation.NewPath);
+                            protectedOriginalSnapshotDirty = true;
+                            protectedOriginals = RefreshProtectedOriginals();
+                            MetadataEnsureResult metadataResult =
+                                await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
+                                    metadataHandling,
+                                    logger,
+                                    operation.NewPath,
+                                    newTitle,
+                                    cancellationToken,
+                                    protectedOriginals,
+                                    operation.Chapter.Id,
+                                    operationTargetsOwnOriginal: true
+                                );
+                            if (!metadataResult.IsSatisfied)
+                            {
+                                throw new InvalidOperationException(
+                                    metadataResult.Reason ?? "metadata update failed"
+                                );
+                            }
+
+                            originalReady = true;
+                            _ = chapterChangedNotifier.Notify(operation.Chapter, false);
+                        }
+                    }
+                    else
                     {
                         logger.LogError(
-                            ex,
-                            "Failed to move upscaled chapter {FileName} from {SourcePath} to {TargetPath}. Database changes have been committed.",
-                            operation.Chapter.FileName,
-                            operation.CurrentUpscaledPath,
-                            operation.NewUpscaledPath
+                            "Chapter file already exists at target path: {TargetPath} and its bytes differ from {SourcePath}. Leaving both files untouched.",
+                            operation.NewPath,
+                            operation.CurrentPath
                         );
+                        requiresIntegrityRecovery = true;
                     }
                 }
-
-                // Clean up empty source directory
-                var sourceDir = Path.GetDirectoryName(operation.CurrentPath);
-                if (sourceDir != null)
+                else
                 {
-                    FileSystemHelpers.DeleteIfEmpty(sourceDir, logger);
+                    // Create target directory if it doesn't exist
+                    var targetDir = Path.GetDirectoryName(operation.NewPath);
+                    if (targetDir != null && !Directory.Exists(targetDir))
+                    {
+                        fileSystem.CreateDirectory(targetDir);
+                    }
+
+                    // Update metadata in the source file before moving. This writes the chapter's own
+                    // original, so the index must prove the path is that chapter's original and
+                    // distinct from every other chapter's original; a failed update is never success.
+                    MetadataEnsureResult originalMetadataResult =
+                        await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
+                            metadataHandling,
+                            logger,
+                            operation.CurrentPath,
+                            newTitle,
+                            cancellationToken,
+                            protectedOriginals,
+                            operation.Chapter.Id,
+                            operationTargetsOwnOriginal: true
+                        );
+                    if (!originalMetadataResult.IsSatisfied)
+                    {
+                        throw new InvalidOperationException(
+                            $"Metadata update failed for original chapter file '{operation.CurrentPath}': {originalMetadataResult.Reason}"
+                        );
+                    }
+
+                    // Move the main chapter file through the guarded boundary: re-validates the
+                    // source as this chapter's own original and the target as distinct from every
+                    // protected original inside the alias-aware gate, never overwrites, and
+                    // verifies the resulting state.
+                    ArchiveDecision moveDecision =
+                        await ArchiveMutationBoundary.MoveOwnedOriginalFileAsync(
+                            fileSystem,
+                            operation.CurrentPath,
+                            operation.NewPath,
+                            notUpscaledLibraryRoot,
+                            notUpscaledLibraryRoot,
+                            logger,
+                            protectedOriginals,
+                            protectedOriginals,
+                            operation.Chapter.Id,
+                            cancellationToken
+                        );
+                    if (moveDecision.Action != ArchiveMutationDecision.Proceed)
+                    {
+                        throw new InvalidOperationException(
+                            $"Failed to move original chapter file '{operation.CurrentPath}' to '{operation.NewPath}': {moveDecision.Reason}"
+                        );
+                    }
+
+                    RecordProtectedOriginalEntry(operation.Chapter.Id, operation.NewPath);
+                    protectedOriginalSnapshotDirty = true;
+                    protectedOriginals = RefreshProtectedOriginals();
+                    originalReady = true;
+
+                    _ = chapterChangedNotifier.Notify(operation.Chapter, false);
                 }
             }
             catch (Exception ex)
             {
+                requiresIntegrityRecovery = true;
                 logger.LogError(
                     ex,
                     "Failed to move chapter {FileName} from {SourcePath} to {TargetPath}. Database changes have been committed.",
@@ -372,6 +966,123 @@ public class MangaMetadataChanger(
                     operation.NewPath
                 );
             }
+
+            if (!originalReady)
+            {
+                // The original did not reach the canonical path. Never move the upscaled archive in
+                // this state. Only roll the row back to the old path when the old original still
+                // exists; otherwise the row stays canonical and the old upscale is left untouched
+                // (recovery may drop the dead row, but the preserved old archive remains intact).
+                requiresIntegrityRecovery = true;
+                bool oldOriginalStillExists =
+                    File.Exists(operation.CurrentPath)
+                    || fileSystem.FileExists(operation.CurrentPath);
+                if (oldOriginalStillExists)
+                {
+                    bool restored = await TryRestoreChapterRelativePathAsync(
+                        operation.Chapter,
+                        operation.CurrentRelativePath
+                    );
+                    if (!restored)
+                    {
+                        logger.LogError(
+                            "Chapter {FileName} relative path rollback failed; chapter {ChapterId} remains at canonical path {RelativePath} while the preserved original is at {SourcePath}. Old upscaled archive {UpscaledPath} was left untouched for manual/integrity recovery.",
+                            operation.Chapter.FileName,
+                            operation.Chapter.Id,
+                            operation.Chapter.RelativePath,
+                            operation.CurrentPath,
+                            operation.CurrentUpscaledPath
+                        );
+                    }
+                }
+                else
+                {
+                    logger.LogError(
+                        "Original chapter file {SourcePath} did not reach canonical target {TargetPath} and no preserved old original exists; leaving chapter {ChapterId} at relative path {RelativePath} and leaving old upscaled archive {UpscaledPath} untouched for integrity recovery.",
+                        operation.CurrentPath,
+                        operation.NewPath,
+                        operation.Chapter.Id,
+                        operation.Chapter.RelativePath,
+                        operation.CurrentUpscaledPath
+                    );
+                }
+            }
+            else if (operation.CurrentUpscaledPath != null && operation.NewUpscaledPath != null)
+            {
+                // Handle upscaled file independently of the original move: a failure on one must not
+                // strand the other under the old title.
+                try
+                {
+                    protectedOriginals = RefreshProtectedOriginals();
+                    UpscaledFileReconciliationResult moveResult =
+                        await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
+                            fileSystem,
+                            metadataHandling,
+                            logger,
+                            operation.Chapter,
+                            operation.CurrentUpscaledPath,
+                            operation.NewUpscaledPath,
+                            newTitle,
+                            cancellationToken,
+                            ownedSeriesTitles,
+                            protectedOriginals
+                        );
+                    bool handled =
+                        moveResult.IsSatisfied
+                        && !string.IsNullOrWhiteSpace(moveResult.FinalPath)
+                        && ArchiveFileSafety.PathsAreExactlyEqual(
+                            moveResult.FinalPath,
+                            operation.NewUpscaledPath
+                        );
+                    if (handled)
+                    {
+                        protectedOriginalSnapshotDirty = true;
+                        _ = chapterChangedNotifier.Notify(operation.Chapter, true);
+                    }
+
+                    bool upscaledTargetExists =
+                        fileSystem.FileExists(operation.NewUpscaledPath)
+                        || File.Exists(operation.NewUpscaledPath);
+                    if (!handled || moveResult.RecoveryNeeded || !upscaledTargetExists)
+                    {
+                        requiresIntegrityRecovery = true;
+                    }
+                    if (!handled && moveResult.Reason is not null)
+                    {
+                        logger.LogWarning(
+                            "Upscaled chapter {FileName} at {SourcePath} was not reconciled to {TargetPath}: {Reason}",
+                            operation.Chapter.FileName,
+                            operation.CurrentUpscaledPath,
+                            operation.NewUpscaledPath,
+                            moveResult.Reason
+                        );
+                    }
+                }
+                catch (Exception ex)
+                {
+                    requiresIntegrityRecovery = true;
+                    logger.LogError(
+                        ex,
+                        "Failed to move upscaled chapter {FileName} from {SourcePath} to {TargetPath}. Database changes have been committed.",
+                        operation.Chapter.FileName,
+                        operation.CurrentUpscaledPath,
+                        operation.NewUpscaledPath
+                    );
+                }
+            }
+
+            // Clean up empty source directory
+            if (sourceDir != null)
+            {
+                FileSystemHelpers.DeleteIfEmpty(sourceDir, logger);
+            }
+        }
+
+        // Best-effort recovery signal when a post-commit file operation left files stranded or
+        // differing; the integrity checker owns reconciling the library state.
+        if (requiresIntegrityRecovery)
+        {
+            await TryEnqueueIntegrityRecoveryAsync(manga.Library);
         }
 
         // Clean up empty subdirectories in library paths
@@ -409,38 +1120,120 @@ public class MangaMetadataChanger(
         await dbContext.Entry(chapter).Reference(c => c.Manga).LoadAsync();
         await dbContext.Entry(chapter.Manga).Reference(m => m.Library).LoadAsync();
 
+        Library? library = chapter.Manga?.Library;
+        if (library is null)
+        {
+            logger.LogWarning(
+                "Refusing to update chapter {ChapterId} metadata: the chapter has no library.",
+                chapter.Id
+            );
+            return;
+        }
+
         try
         {
-            await metadataHandling.WriteComicInfoAsync(
-                chapter.NotUpscaledFullPath,
-                await metadataHandling.GetSeriesAndTitleFromComicInfoAsync(
-                    chapter.NotUpscaledFullPath
-                ) with
-                {
-                    ChapterTitle = newTitle,
-                }
-            );
-
-            if (chapter.IsUpscaled)
+            OriginalArchiveIndex protectedOriginals =
+                await OriginalArchiveIndex.LoadForLibraryAsync(
+                    dbContext,
+                    library,
+                    CancellationToken.None
+                );
+            if (!protectedOriginals.IsComplete)
             {
-                if (chapter.UpscaledFullPath == null)
+                logger.LogWarning(
+                    "Refusing to update chapter {ChapterId} metadata because the original archive index is incomplete: {Reason}. No metadata was changed.",
+                    chapter.Id,
+                    protectedOriginals.FailureReason
+                );
+                return;
+            }
+
+            // The original archive is this chapter's own original: the index must prove the path
+            // matches that chapter's recorded original and is distinct from every other chapter's
+            // originals before its metadata is rewritten.
+            bool originalWritten = await TryWriteChapterTitleMetadataAsync(
+                protectedOriginals,
+                chapter,
+                chapter.NotUpscaledFullPath,
+                newTitle,
+                operationTargetsOwnOriginal: true
+            );
+            if (!originalWritten)
+            {
+                return;
+            }
+
+            if (chapter.IsUpscaled && chapter.UpscaledFullPath == null)
+            {
+                logger.LogWarning(
+                    "Upscaled chapter file not found: {ChapterPath}",
+                    chapter.UpscaledFullPath
+                );
+                return;
+            }
+
+            bool hasUpscaledFile =
+                chapter.UpscaledFullPath != null
+                && (
+                    chapter.IsUpscaled
+                    || File.Exists(chapter.UpscaledFullPath)
+                    || fileSystem.FileExists(chapter.UpscaledFullPath)
+                );
+
+            if (hasUpscaledFile)
+            {
+                bool rootsAliased =
+                    (
+                        await ArchiveFileSafety.EvaluateLibraryRootAliasesAsync(
+                            library.NotUpscaledLibraryPath,
+                            library.UpscaledLibraryPath,
+                            logger
+                        )
+                    ).Action != ArchiveMutationDecision.Proceed;
+                string upscaledPath = chapter.UpscaledFullPath!;
+                bool upscaledAliasesOriginal =
+                    ArchiveFileSafety.ClassifyPathIdentity(
+                        chapter.NotUpscaledFullPath,
+                        upscaledPath
+                    ) != PathIdentity.Different;
+                // An upscaled path that resolves to any recorded original (including an internal
+                // symlink pointing at another chapter's original) must never be rewritten.
+                ArchiveDecision upscaledOriginalDecision = protectedOriginals.Evaluate(
+                    upscaledPath,
+                    chapter.Id,
+                    operationTargetsOwnOriginal: false,
+                    logger
+                );
+                if (
+                    rootsAliased
+                    || upscaledAliasesOriginal
+                    || upscaledOriginalDecision.Action != ArchiveMutationDecision.Proceed
+                )
                 {
                     logger.LogWarning(
-                        "Upscaled chapter file not found: {ChapterPath}",
-                        chapter.UpscaledFullPath
+                        "Refusing to update upscaled chapter metadata at {UpscaledPath} for chapter {ChapterId} because its path aliases the original chapter {OriginalPath} (library roots aliased: {RootsAliased}, protected original refusal: {ProtectedReason}). The original metadata was updated once at {OriginalPath}; the aliased upscaled path was left untouched to avoid rewriting the original through an alias.",
+                        upscaledPath,
+                        chapter.Id,
+                        chapter.NotUpscaledFullPath,
+                        rootsAliased,
+                        upscaledOriginalDecision.Action != ArchiveMutationDecision.Proceed
+                            ? upscaledOriginalDecision.Reason
+                            : "none",
+                        chapter.NotUpscaledFullPath
                     );
-                    return;
                 }
-
-                await metadataHandling.WriteComicInfoAsync(
-                    chapter.UpscaledFullPath,
-                    await metadataHandling.GetSeriesAndTitleFromComicInfoAsync(
-                        chapter.UpscaledFullPath
-                    ) with
-                    {
-                        ChapterTitle = newTitle,
-                    }
-                );
+                else
+                {
+                    // The upscaled file exists on disk even when the row is not marked upscaled;
+                    // keep its ComicInfo.xml in sync with the chapter title too.
+                    await TryWriteChapterTitleMetadataAsync(
+                        protectedOriginals,
+                        chapter,
+                        upscaledPath,
+                        newTitle,
+                        operationTargetsOwnOriginal: false
+                    );
+                }
             }
         }
         catch (XmlException ex)
@@ -463,19 +1256,236 @@ public class MangaMetadataChanger(
         }
     }
 
-    private async Task UpdateChapterTitle(string newTitle, string origChapterPath)
+    private async Task<bool> TryWriteChapterTitleMetadataAsync(
+        OriginalArchiveIndex protectedOriginals,
+        Chapter chapter,
+        string path,
+        string newTitle,
+        bool operationTargetsOwnOriginal,
+        CancellationToken cancellationToken = default
+    )
     {
-        if (!fileSystem.FileExists(origChapterPath))
+        ArchiveDecision preDecision = protectedOriginals.Evaluate(
+            path,
+            chapter.Id,
+            operationTargetsOwnOriginal,
+            logger
+        );
+        if (preDecision.Action != ArchiveMutationDecision.Proceed)
         {
-            logger.LogWarning("Chapter file not found: {ChapterPath}", origChapterPath);
-            return;
+            logger.LogWarning(
+                "Refusing to update chapter {ChapterId} metadata at {ChapterPath}: {Reason}. No metadata was changed.",
+                chapter.Id,
+                path,
+                preDecision.Reason
+            );
+            return false;
         }
 
-        ExtractedMetadata metadata = await metadataHandling.GetSeriesAndTitleFromComicInfoAsync(
-            origChapterPath
-        );
-        var newMetadata = metadata with { Series = newTitle };
-        await metadataHandling.WriteComicInfoAsync(origChapterPath, newMetadata);
+        IDisposable gate = await ChapterArchiveWriteGate.AcquireAsync([path], cancellationToken);
+        IDisposable? permit = null;
+        try
+        {
+            permit = ArchiveMutationPermit.CreateScope([path]);
+            ArchiveDecision lockedDecision = protectedOriginals.Evaluate(
+                path,
+                chapter.Id,
+                operationTargetsOwnOriginal,
+                logger
+            );
+            if (lockedDecision.Action != ArchiveMutationDecision.Proceed)
+            {
+                logger.LogWarning(
+                    "Refusing to update chapter {ChapterId} metadata at {ChapterPath} after acquiring its gate: {Reason}. No metadata was changed.",
+                    chapter.Id,
+                    path,
+                    lockedDecision.Reason
+                );
+                return false;
+            }
+
+            ExtractedMetadata metadata = await metadataHandling.GetSeriesAndTitleFromComicInfoAsync(
+                path
+            ) with
+            {
+                ChapterTitle = newTitle,
+            };
+            await metadataHandling.WriteComicInfoAsync(path, metadata);
+            return true;
+        }
+        finally
+        {
+            permit?.Dispose();
+            gate.Dispose();
+        }
+    }
+
+    private async Task<bool> TryRestoreChapterRelativePathAsync(
+        Chapter chapter,
+        string relativePath
+    )
+    {
+        if (string.Equals(chapter.RelativePath, relativePath, StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        chapter.RelativePath = relativePath;
+        for (int attempt = 1; attempt <= 2; attempt++)
+        {
+            try
+            {
+                var entry = dbContext.Entry(chapter);
+                if (entry.State == EntityState.Detached)
+                {
+                    dbContext.Chapters.Attach(chapter);
+                    entry = dbContext.Entry(chapter);
+                    entry.Property(c => c.RelativePath).IsModified = true;
+                }
+
+                await dbContext.SaveChangesAsync();
+                return true;
+            }
+            catch (Exception ex)
+            {
+                if (attempt < 2)
+                {
+                    logger.LogWarning(
+                        ex,
+                        "Failed to restore relative path of chapter {ChapterId} to {RelativePath} on attempt {Attempt}; retrying.",
+                        chapter.Id,
+                        relativePath,
+                        attempt
+                    );
+                }
+                else
+                {
+                    logger.LogError(
+                        ex,
+                        "Failed to restore relative path of chapter {ChapterId} to {RelativePath} after {Attempts} attempts; the row remains at its canonical path and the preserved original at the old path may be unassociated until manual recovery.",
+                        chapter.Id,
+                        relativePath,
+                        2
+                    );
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private async Task TryEnqueueIntegrityRecoveryAsync(Library library)
+    {
+        // Recovery scheduling is best-effort: a failure to resolve the task queue, query persisted
+        // tasks or enqueue must never break the rename/reconcile caller that already preserved files.
+        try
+        {
+            await LibraryIntegrityRecoveryScheduler.TryEnqueueAsync(
+                dbContext,
+                taskQueue,
+                library,
+                logger
+            );
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(
+                ex,
+                "Could not enqueue library integrity recovery for library {LibraryId}; preserved files remain for the integrity checker.",
+                library?.Id
+            );
+        }
+    }
+
+    internal sealed record UscaledSourceLibrary(Library Library, string Root);
+
+    /// <summary>
+    /// Finds the configured library (other than <paramref name="currentLibrary" />) whose upscaled
+    /// root strictly contains <paramref name="upscaledPath" />, choosing the most specific matching
+    /// root when several are nested. Returns null when no configured library owns the path.
+    /// </summary>
+    internal static async Task<UscaledSourceLibrary?> TryResolveUpscaledSourceLibraryAsync(
+        ApplicationDbContext dbContext,
+        Library currentLibrary,
+        string upscaledPath,
+        CancellationToken cancellationToken = default
+    )
+    {
+        if (dbContext is null || string.IsNullOrWhiteSpace(upscaledPath))
+        {
+            return null;
+        }
+
+        List<Library> candidates = await dbContext
+            .Libraries.AsNoTracking()
+            .Where(l =>
+                l.Id != currentLibrary.Id
+                && l.UpscaledLibraryPath != null
+                && l.UpscaledLibraryPath != ""
+            )
+            .ToListAsync(cancellationToken);
+
+        Library? bestLibrary = null;
+        string? bestRoot = null;
+        string bestNormalizedRoot = string.Empty;
+        foreach (Library candidate in candidates)
+        {
+            string? root = candidate.UpscaledLibraryPath;
+            if (string.IsNullOrWhiteSpace(root))
+            {
+                continue;
+            }
+
+            if (
+                !ArchiveFileSafety.IsStrictlyUnderDirectory(upscaledPath, root)
+                && !IsLexicallyUnderDirectory(upscaledPath, root)
+            )
+            {
+                continue;
+            }
+
+            if (!PhysicalPathResolver.TryNormalizeFullPath(root, out string normalizedRoot))
+            {
+                continue;
+            }
+
+            if (bestLibrary is null || normalizedRoot.Length > bestNormalizedRoot.Length)
+            {
+                bestLibrary = candidate;
+                bestRoot = root;
+                bestNormalizedRoot = normalizedRoot;
+            }
+        }
+
+        return bestLibrary is null || bestRoot is null
+            ? null
+            : new UscaledSourceLibrary(bestLibrary, bestRoot);
+    }
+
+    /// <summary>
+    /// Lexical (symlink-unresolved) strict containment check used only to identify which configured
+    /// library owns a cross-library source path: a symlink inside a library's upscaled root that
+    /// resolves outside it still belongs to that source root for index combination, so the combined
+    /// original index refuses it before any mutation.
+    /// </summary>
+    private static bool IsLexicallyUnderDirectory(string path, string root)
+    {
+        if (
+            !PhysicalPathResolver.TryNormalizeFullPath(path, out string normalizedPath)
+            || !PhysicalPathResolver.TryNormalizeFullPath(root, out string normalizedRoot)
+        )
+        {
+            return false;
+        }
+
+        StringComparison comparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+        string prefix = normalizedRoot.EndsWith(Path.DirectorySeparatorChar)
+            ? normalizedRoot
+            : normalizedRoot + Path.DirectorySeparatorChar;
+        return normalizedPath.Length > prefix.Length
+            && normalizedPath.StartsWith(prefix, comparison);
     }
 
     private class ChapterRenameOperation
@@ -486,6 +1496,7 @@ public class MangaMetadataChanger(
         public required string? CurrentUpscaledPath { get; set; }
         public required string? NewUpscaledPath { get; set; }
         public required ExtractedMetadata ExistingMetadata { get; set; }
+        public required string CurrentRelativePath { get; set; }
         public required string NewRelativePath { get; set; }
     }
 }

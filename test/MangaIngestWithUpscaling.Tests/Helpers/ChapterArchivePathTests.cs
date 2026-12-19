@@ -71,6 +71,32 @@ public class ChapterArchivePathTests
         );
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    [Trait("Category", "Unit")]
+    public void UpscaledFullPath_WhenUpscaledLibraryPathMissing_ReturnsNull(string? upscaledRoot)
+    {
+        var library = new Library
+        {
+            NotUpscaledLibraryPath = "/library",
+            UpscaledLibraryPath = upscaledRoot,
+        };
+        var chapter = new Chapter
+        {
+            FileName = "Chapter 1.cbz",
+            RelativePath = Path.Combine("Series", "Chapter 1.cbz"),
+            Manga = new Manga { PrimaryTitle = "Series", Library = library },
+        };
+
+        Assert.Null(chapter.UpscaledFullPath);
+        Assert.Equal(
+            Path.Combine("/library", "Series", "Chapter 1.cbz"),
+            chapter.NotUpscaledFullPath
+        );
+    }
+
     [Fact]
     [Trait("Category", "Unit")]
     public void In_WhenStoredPathDisagreesWithTitle_ResolvesTheStoredPath()
@@ -87,6 +113,134 @@ public class ChapterArchivePathTests
         string path = ChapterArchivePath.In(chapter, "/library");
 
         Assert.Equal(Path.Combine("/library", "Fate", "stay night", "Chapter 1.cbz"), path);
+    }
+
+    [Theory]
+    [InlineData("/etc/passwd")]
+    [InlineData("\\server\\share\\chapter.cbz")]
+    [InlineData("C:\\Windows\\chapter.cbz")]
+    [InlineData("C:chapter.cbz")]
+    [InlineData("../escape.cbz")]
+    [InlineData("Series/../../escape.cbz")]
+    [InlineData("Series\\..\\..\\escape.cbz")]
+    [InlineData("Series/./chapter.cbz")]
+    [InlineData(".")]
+    [InlineData("..")]
+    [InlineData("")]
+    [InlineData("   ")]
+    [InlineData(null)]
+    [Trait("Category", "Unit")]
+    public void TryResolveForMutation_RejectsRootedTraversingAndEmptyRelativePaths(
+        string? relativePath
+    )
+    {
+        string root = Path.Combine(Path.GetTempPath(), "miwu-chapter-path-mutation-root");
+
+        bool resolved = ChapterArchivePath.TryResolveForMutation(
+            root,
+            relativePath!,
+            out string fullPath,
+            out string error
+        );
+
+        Assert.False(resolved);
+        Assert.Equal(string.Empty, fullPath);
+        Assert.False(string.IsNullOrWhiteSpace(error));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    [Trait("Category", "Unit")]
+    public void TryResolveForMutation_RejectsMissingLibraryRoot(string? libraryRoot)
+    {
+        bool resolved = ChapterArchivePath.TryResolveForMutation(
+            libraryRoot!,
+            Path.Combine("Series", "chapter.cbz"),
+            out string fullPath,
+            out string error
+        );
+
+        Assert.False(resolved);
+        Assert.Equal(string.Empty, fullPath);
+        Assert.Contains("root", error);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void TryResolveForMutation_WhenValidNesting_ResolvesCanonicalFullPath()
+    {
+        string root = Path.Combine(
+            Path.GetTempPath(),
+            "miwu-chapter-path-valid-" + Guid.NewGuid().ToString("N")
+        );
+        string relative = Path.Combine("Series", "Chapter 1.cbz");
+
+        bool resolved = ChapterArchivePath.TryResolveForMutation(
+            root,
+            relative,
+            out string fullPath,
+            out string error
+        );
+
+        Assert.True(resolved, error);
+        Assert.Equal(string.Empty, error);
+        Assert.Equal(Path.Combine(root, relative), fullPath);
+        Assert.True(Path.IsPathFullyQualified(fullPath));
+
+        var chapter = new Chapter
+        {
+            FileName = "Chapter 1.cbz",
+            RelativePath = relative,
+            Manga = new Manga { PrimaryTitle = "Series" },
+        };
+        bool chapterResolved = ChapterArchivePath.TryResolveForMutation(
+            chapter,
+            root,
+            out string chapterFullPath,
+            out string chapterError
+        );
+        Assert.True(chapterResolved, chapterError);
+        Assert.Equal(fullPath, chapterFullPath);
+
+        string throwingPath = ChapterArchivePath.ResolveForMutation(chapter, root);
+        Assert.Equal(fullPath, throwingPath);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void TryResolveForMutation_WhenChapterRowEscapesRoot_Rejects()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "miwu-chapter-path-escape-root");
+        var chapter = new Chapter
+        {
+            FileName = "chapter.cbz",
+            RelativePath = Path.Combine("..", "outside.cbz"),
+            Manga = new Manga { PrimaryTitle = "Series" },
+        };
+
+        bool resolved = ChapterArchivePath.TryResolveForMutation(
+            chapter,
+            root,
+            out string fullPath,
+            out string error
+        );
+
+        Assert.False(resolved);
+        Assert.Equal(string.Empty, fullPath);
+        Assert.Contains("..", error);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void ResolveForMutation_WhenRelativePathIsRooted_ThrowsInvalidOperationException()
+    {
+        InvalidOperationException ex = Assert.Throws<InvalidOperationException>(() =>
+            ChapterArchivePath.ResolveForMutation("/library", "/etc/passwd")
+        );
+
+        Assert.Contains("rooted", ex.Message);
     }
 
     [Fact]
@@ -213,6 +367,10 @@ public class ChapterArchivePathTests
             db.Libraries.Add(library);
             await db.SaveChangesAsync(TestContext.Current.CancellationToken);
 
+            var manga = new Manga { PrimaryTitle = title, Library = library };
+            db.MangaSeries.Add(manga);
+            await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+
             string orphanedPath = Path.Combine(tempRoot, "Wrong Place", fileName);
             Directory.CreateDirectory(Path.GetDirectoryName(orphanedPath)!);
             await CreateArchiveAsync(orphanedPath);
@@ -232,10 +390,15 @@ public class ChapterArchivePathTests
                     }.ToAsyncEnumerable()
                 );
 
+            var metadataHandling = Substitute.For<IMetadataHandlingService>();
+            metadataHandling
+                .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
+                .Returns(Task.FromResult(new ExtractedMetadata(title, "Chapter 1", "1")));
+
             var checker = new LibraryIntegrityChecker(
                 db,
                 new SingleDatabaseContextFactory(database),
-                Substitute.For<IMetadataHandlingService>(),
+                metadataHandling,
                 chapterRecognition,
                 new ChapterProcessingService(
                     db,

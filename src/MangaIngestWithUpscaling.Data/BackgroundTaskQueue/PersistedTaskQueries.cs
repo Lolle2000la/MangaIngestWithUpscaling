@@ -57,6 +57,47 @@ public static class PersistedTaskQueries
     }
 
     /// <summary>
+    /// Returns the persisted tasks of the given concrete type that target the given library.
+    /// </summary>
+    public static IQueryable<PersistedTask> ForTaskTypeAndLibrary<TTask>(
+        ApplicationDbContext context,
+        int libraryId,
+        IReadOnlyCollection<PersistedTaskStatus>? statuses = null
+    )
+        where TTask : BaseTask
+    {
+        bool postgres = IsPostgres(context);
+
+        // SQLite's ->> returns the native JSON type (an integer here), while PostgreSQL's returns
+        // text, so the library id parameter has to match the provider's representation.
+        var parameters = new List<object>
+        {
+            typeof(TTask).Name,
+            postgres ? libraryId.ToString(CultureInfo.InvariantCulture) : libraryId,
+        };
+
+        // Derive the placeholder offset from the parameters already collected, so inserting a new
+        // filter above cannot silently misalign the status clause's placeholders.
+        string statusClause = BuildStatusClause(statuses, parameters, parameters.Count);
+
+        string sql = postgres
+            ? """
+                SELECT * FROM "PersistedTasks"
+                WHERE "Data"->>'$type' = {0}
+                  AND "Data"->>'LibraryId' = {1}
+                """
+            : """
+                SELECT * FROM "PersistedTasks"
+                WHERE "Data"->>'$.$type' = {0}
+                  AND "Data"->>'$.LibraryId' = {1}
+                """;
+
+        return context.PersistedTasks.FromSql(
+            FormattableStringFactory.Create(sql + statusClause, parameters.ToArray())
+        );
+    }
+
+    /// <summary>
     /// Returns the persisted tasks whose concrete type is one of <paramref name="taskTypes"/> and
     /// that target one of <paramref name="chapterIds"/>.
     /// </summary>

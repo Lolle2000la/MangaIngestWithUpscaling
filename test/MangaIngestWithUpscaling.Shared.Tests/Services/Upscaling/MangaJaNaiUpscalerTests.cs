@@ -395,6 +395,54 @@ public class MangaJaNaiUpscalerTests : IDisposable
 
     [Fact]
     [Trait("Category", "Unit")]
+    public async Task Upscale_WithExistingDifferingOutput_DoesNotOverwriteAndThrows()
+    {
+        var inputPath = Path.Combine(_tempDir, "input.cbz");
+        var outputPath = Path.Combine(_tempDir, "output.cbz");
+        await File.WriteAllTextAsync(
+            inputPath,
+            "dummy content",
+            TestContext.Current.CancellationToken
+        );
+        await File.WriteAllTextAsync(
+            outputPath,
+            "existing differing output",
+            TestContext.Current.CancellationToken
+        );
+
+        var profile = new UpscalerProfile
+        {
+            Name = "Test Profile",
+            ScalingFactor = ScaleFactor.TwoX,
+            CompressionFormat = CompressionFormat.Png,
+            Quality = 80,
+        };
+
+        _mockMetadataHandling
+            .PagesEqualAsync(inputPath, outputPath)
+            .Returns(Task.FromResult(false));
+
+        IOException exception = await Assert.ThrowsAsync<IOException>(() =>
+            _upscaler.Upscale(inputPath, outputPath, profile, TestContext.Current.CancellationToken)
+        );
+
+        Assert.Contains("Refusing to overwrite", exception.Message);
+        Assert.Equal(
+            "existing differing output",
+            await File.ReadAllTextAsync(outputPath, TestContext.Current.CancellationToken)
+        );
+        await _mockWorkerClient
+            .DidNotReceive()
+            .RunJobAsync(
+                Arg.Any<UpscaleJobRequest>(),
+                Arg.Any<IProgress<UpscaleProgress>?>(),
+                Arg.Any<CancellationToken>(),
+                Arg.Any<TimeSpan?>()
+            );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public async Task Upscale_WithCancellation_ShouldPropagateCancellation()
     {
         // Arrange
@@ -516,6 +564,42 @@ public class MangaJaNaiUpscalerTests : IDisposable
                 Arg.Any<IProgress<UpscaleProgress>?>(),
                 cancellationToken,
                 Arg.Any<TimeSpan?>()
+            );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task Upscale_PublishesProfileThroughTheChapterSafeWriter()
+    {
+        var inputPath = Path.Combine(_tempDir, "input.cbz");
+        var outputPath = Path.Combine(_tempDir, "output.cbz");
+        await File.WriteAllTextAsync(
+            inputPath,
+            "dummy content",
+            TestContext.Current.CancellationToken
+        );
+        var profile = new UpscalerProfile
+        {
+            Name = "Test Profile",
+            ScalingFactor = ScaleFactor.TwoX,
+            CompressionFormat = CompressionFormat.Png,
+            Quality = 80,
+        };
+        var cancellationToken = TestContext.Current.CancellationToken;
+
+        await _upscaler.Upscale(inputPath, outputPath, profile, cancellationToken);
+
+        // A live output chapter must go through the gated publish writer, not the raw in-place or
+        // staging writers.
+        await _mockJsonHandling
+            .Received(1)
+            .WriteUpscalerJsonToChapterAsync(outputPath, profile, cancellationToken);
+        await _mockJsonHandling
+            .DidNotReceive()
+            .WriteUpscalerJsonToStagingFileAsync(
+                Arg.Any<string>(),
+                Arg.Any<UpscalerProfile>(),
+                Arg.Any<CancellationToken>()
             );
     }
 

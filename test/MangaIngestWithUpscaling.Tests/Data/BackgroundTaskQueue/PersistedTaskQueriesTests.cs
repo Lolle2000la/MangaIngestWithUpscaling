@@ -96,6 +96,52 @@ public class PersistedTaskQueriesTests : IAsyncDisposable
         Assert.Empty(result);
     }
 
+    [Fact]
+    public async Task ForTaskTypeAndLibrary_ReturnsOnlyMatchingLibraryAndType()
+    {
+        await SeedAsync();
+
+        List<PersistedTask> result = await PersistedTaskQueries
+            .ForTaskTypeAndLibrary<LibraryIntegrityCheckTask>(_db, libraryId: 1)
+            .ToListAsync(TestContext.Current.CancellationToken);
+
+        Assert.Equal(3, result.Count);
+        Assert.All(result, task =>
+        {
+            var check = Assert.IsType<LibraryIntegrityCheckTask>(task.Data);
+            Assert.Equal(1, check.LibraryId);
+        });
+    }
+
+    [Fact]
+    public async Task ForTaskTypeAndLibrary_AppliesStatusFilter()
+    {
+        await SeedAsync();
+
+        List<PersistedTask> result = await PersistedTaskQueries
+            .ForTaskTypeAndLibrary<LibraryIntegrityCheckTask>(
+                _db,
+                libraryId: 1,
+                [PersistedTaskStatus.Pending, PersistedTaskStatus.Processing]
+            )
+            .ToListAsync(TestContext.Current.CancellationToken);
+
+        Assert.Equal(2, result.Count);
+        Assert.DoesNotContain(result, t => t.Status == PersistedTaskStatus.Completed);
+    }
+
+    [Fact]
+    public async Task ForTaskTypeAndLibrary_ReturnsEmptyWhenLibraryDoesNotMatch()
+    {
+        await SeedAsync();
+
+        List<PersistedTask> result = await PersistedTaskQueries
+            .ForTaskTypeAndLibrary<LibraryIntegrityCheckTask>(_db, libraryId: 999)
+            .ToListAsync(TestContext.Current.CancellationToken);
+
+        Assert.Empty(result);
+    }
+
     private async Task SeedAsync()
     {
         _db.PersistedTasks.AddRange(
@@ -128,6 +174,36 @@ public class PersistedTaskQueriesTests : IAsyncDisposable
                 Data = new ApplySplitsTask(chapterId: 2, detectorVersion: 1),
                 Status = PersistedTaskStatus.Pending,
                 Order = 5,
+            },
+            new PersistedTask
+            {
+                Data = new LibraryIntegrityCheckTask { LibraryId = 1, LibraryName = "Library 1" },
+                Status = PersistedTaskStatus.Pending,
+                Order = 6,
+            },
+            new PersistedTask
+            {
+                Data = new LibraryIntegrityCheckTask { LibraryId = 1, LibraryName = "Library 1" },
+                Status = PersistedTaskStatus.Processing,
+                Order = 7,
+            },
+            new PersistedTask
+            {
+                Data = new LibraryIntegrityCheckTask { LibraryId = 1, LibraryName = "Library 1" },
+                Status = PersistedTaskStatus.Completed,
+                Order = 8,
+            },
+            new PersistedTask
+            {
+                Data = new LibraryIntegrityCheckTask { LibraryId = 2, LibraryName = "Library 2" },
+                Status = PersistedTaskStatus.Pending,
+                Order = 9,
+            },
+            new PersistedTask
+            {
+                Data = new ScanIngestTask { LibraryId = 1, LibraryName = "Library 1" },
+                Status = PersistedTaskStatus.Pending,
+                Order = 10,
             }
         );
 

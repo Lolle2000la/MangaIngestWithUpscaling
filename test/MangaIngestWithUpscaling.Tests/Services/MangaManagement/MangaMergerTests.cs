@@ -1,12 +1,20 @@
+using System.Collections.Concurrent;
+using System.IO.Compression;
+using System.Text;
+using System.Xml.Linq;
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Helpers;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.Integrations;
 using MangaIngestWithUpscaling.Services.MangaManagement;
 using MangaIngestWithUpscaling.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
+using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging;
+using MudBlazor;
 using NSubstitute;
 
 namespace MangaIngestWithUpscaling.Tests.Services.MangaManagement;
@@ -29,12 +37,54 @@ public class MangaMergerTests : IAsyncDisposable
         _testDb = TestDatabaseHelper.CreateDatabase();
         _dbContext = _testDb.Context;
 
-        // Create mocks
+        // Create mocks. Original moves now run through the guarded cross-root boundary, which
+        // verifies the target exists and the source is gone afterwards, so let recorded mock moves
+        // perform real file moves (routing the boundary's no-overwrite 3-argument overload through
+        // the recorded 2-argument call).
         _mockMetadataHandling = Substitute.For<IMetadataHandlingService>();
         _mockMetadataChanger = Substitute.For<IMangaMetadataChanger>();
         _mockLogger = Substitute.For<ILogger<MangaMerger>>();
         _mockFileSystem = Substitute.For<IFileSystem>();
         _mockChapterChangedNotifier = Substitute.For<IChapterChangedNotifier>();
+        var realFileSystem = new GenericFileSystem();
+        _mockFileSystem
+            .When(x => x.Move(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<bool>()))
+            .Do(call =>
+            {
+                if (call.ArgAt<bool>(2))
+                {
+                    throw new InvalidOperationException(
+                        "The guarded boundary must never move with overwrite enabled."
+                    );
+                }
+
+                _mockFileSystem.Move(call.ArgAt<string>(0), call.ArgAt<string>(1));
+            });
+        _mockFileSystem
+            .When(x => x.Move(Arg.Any<string>(), Arg.Any<string>()))
+            .Do(call => realFileSystem.Move(call.ArgAt<string>(0), call.ArgAt<string>(1)));
+
+        var writtenMetadata = new ConcurrentDictionary<string, ExtractedMetadata>(
+            StringComparer.Ordinal
+        );
+        _mockMetadataHandling
+            .When(m => m.WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>()))
+            .Do(call =>
+                writtenMetadata[NormalizeMetadataPath(call.ArgAt<string>(0))] =
+                    call.ArgAt<ExtractedMetadata>(1)
+            );
+        _mockMetadataHandling
+            .ReadComicInfoAsync(Arg.Any<string>())
+            .Returns(call =>
+                Task.FromResult(
+                    writtenMetadata.TryGetValue(
+                        NormalizeMetadataPath(call.ArgAt<string>(0)),
+                        out ExtractedMetadata? written
+                    )
+                        ? new ComicInfoReadResult(true, written)
+                        : default(ComicInfoReadResult)
+                )
+            );
 
         _tempDir = Path.Combine(Path.GetTempPath(), $"merger_test_{Guid.NewGuid()}");
         Directory.CreateDirectory(_tempDir);
@@ -133,6 +183,44 @@ public class MangaMergerTests : IAsyncDisposable
 
         // Verify notifications
         await _mockChapterChangedNotifier.Received(2).Notify(Arg.Any<Chapter>(), false);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task MergeAsync_WhenTargetLibraryRootsAreAliased_RefusesWithoutDatabaseOrFileChanges()
+    {
+        var library = CreateTestLibrary();
+        library.UpscaledLibraryPath = library.NotUpscaledLibraryPath;
+        var primaryManga = CreateTestManga(library, "Primary Manga");
+        var mergedManga = CreateTestManga(library, "Merged Manga");
+        var chapter = CreateTestChapter(mergedManga, "chapter1.cbz");
+
+        await _dbContext.Libraries.AddAsync(library, TestContext.Current.CancellationToken);
+        await _dbContext.MangaSeries.AddRangeAsync(primaryManga, mergedManga);
+        await _dbContext.Chapters.AddAsync(chapter, TestContext.Current.CancellationToken);
+        await _dbContext.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        string chapterPath = Path.Combine(library.NotUpscaledLibraryPath, chapter.RelativePath);
+        Directory.CreateDirectory(Path.GetDirectoryName(chapterPath)!);
+        await File.WriteAllTextAsync(
+            chapterPath,
+            "chapter content",
+            TestContext.Current.CancellationToken
+        );
+
+        await _mangaMerger.MergeAsync(
+            primaryManga,
+            [mergedManga],
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.Contains(mergedManga, _dbContext.MangaSeries);
+        Assert.Empty(primaryManga.Chapters);
+        Assert.False(chapter.IsUpscaled);
+        _mockFileSystem.DidNotReceive().Move(Arg.Any<string>(), Arg.Any<string>());
+        await _mockMetadataHandling
+            .DidNotReceive()
+            .WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>());
     }
 
     [Fact]
@@ -458,6 +546,284 @@ public class MangaMergerTests : IAsyncDisposable
 
         // Verify no operations occurred
         _mockFileSystem.DidNotReceive().Move(Arg.Any<string>(), Arg.Any<string>());
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task MergeAsync_WhenSourceAndPrimaryLibrariesCrossAliasRoots_RefusesWithoutDatabaseOrFileChanges()
+    {
+        var primaryLibrary = CreateTestLibrary();
+        var sourceLibrary = new Library
+        {
+            Id = TestIds.Next(),
+            Name = "Source Library",
+            // Equal not-upscaled root across the two libraries: originals could move onto themselves.
+            NotUpscaledLibraryPath = primaryLibrary.NotUpscaledLibraryPath,
+            UpscaledLibraryPath = primaryLibrary.UpscaledLibraryPath,
+        };
+        var primaryManga = CreateTestManga(primaryLibrary, "Primary Manga");
+        var mergedManga = CreateTestManga(sourceLibrary, "Merged Manga");
+        var chapter = CreateTestChapter(mergedManga, "chapter1.cbz");
+
+        await _dbContext.Libraries.AddRangeAsync(primaryLibrary, sourceLibrary);
+        await _dbContext.MangaSeries.AddRangeAsync(primaryManga, mergedManga);
+        await _dbContext.Chapters.AddAsync(chapter, TestContext.Current.CancellationToken);
+        await _dbContext.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        string chapterPath = Path.Combine(
+            sourceLibrary.NotUpscaledLibraryPath,
+            chapter.RelativePath
+        );
+        Directory.CreateDirectory(Path.GetDirectoryName(chapterPath)!);
+        await File.WriteAllTextAsync(
+            chapterPath,
+            "chapter content",
+            TestContext.Current.CancellationToken
+        );
+        string originalRelative = chapter.RelativePath;
+
+        await _mangaMerger.MergeAsync(
+            primaryManga,
+            [mergedManga],
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.Contains(mergedManga, _dbContext.MangaSeries);
+        Assert.Equal(mergedManga.Id, chapter.MangaId);
+        Assert.Equal(originalRelative, chapter.RelativePath);
+        Assert.Equal(
+            "chapter content",
+            await File.ReadAllTextAsync(chapterPath, TestContext.Current.CancellationToken)
+        );
+        _mockFileSystem.DidNotReceive().Move(Arg.Any<string>(), Arg.Any<string>());
+        await _mockMetadataHandling
+            .DidNotReceive()
+            .WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>());
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task MergeAsync_WhenTargetPathIsInternalSymlinkToAnotherChapterOriginal_RefusesAndPreservesFiles()
+    {
+        Assert.SkipWhen(
+            OperatingSystem.IsWindows(),
+            "Symbolic links require elevated privileges on Windows."
+        );
+
+        var library = CreateTestLibrary();
+        var primaryManga = CreateTestManga(library, "Primary Manga");
+        var mergedManga = CreateTestManga(library, "Merged Manga");
+        var existingPrimaryChapter = CreateTestChapter(primaryManga, "existing.cbz");
+        var chapter = CreateTestChapter(mergedManga, "chapter1.cbz");
+
+        await _dbContext.Libraries.AddAsync(library, TestContext.Current.CancellationToken);
+        await _dbContext.MangaSeries.AddRangeAsync(primaryManga, mergedManga);
+        await _dbContext.Chapters.AddRangeAsync(existingPrimaryChapter, chapter);
+        await _dbContext.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        string existingOriginalPath = Path.Combine(
+            library.NotUpscaledLibraryPath,
+            existingPrimaryChapter.RelativePath
+        );
+        string sourcePath = Path.Combine(library.NotUpscaledLibraryPath, chapter.RelativePath);
+        string targetPath = Path.Combine(
+            library.NotUpscaledLibraryPath,
+            "Primary Manga",
+            chapter.FileName
+        );
+        Directory.CreateDirectory(Path.GetDirectoryName(existingOriginalPath)!);
+        Directory.CreateDirectory(Path.GetDirectoryName(sourcePath)!);
+        Directory.CreateDirectory(Path.GetDirectoryName(targetPath)!);
+        await File.WriteAllTextAsync(
+            existingOriginalPath,
+            "existing-primary-original",
+            TestContext.Current.CancellationToken
+        );
+        await File.WriteAllTextAsync(
+            sourcePath,
+            "source-chapter-content",
+            TestContext.Current.CancellationToken
+        );
+        try
+        {
+            // An internal symlink at the planned target resolving to another chapter's original.
+            File.CreateSymbolicLink(targetPath, existingOriginalPath);
+        }
+        catch (Exception ex)
+            when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            Assert.Skip("Symbolic links are not supported in this environment.");
+        }
+
+        await _mangaMerger.MergeAsync(
+            primaryManga,
+            [mergedManga],
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.Contains(mergedManga, _dbContext.MangaSeries);
+        Assert.Equal(mergedManga.Id, chapter.MangaId);
+        Assert.Equal(
+            "existing-primary-original",
+            await File.ReadAllTextAsync(existingOriginalPath, TestContext.Current.CancellationToken)
+        );
+        Assert.Equal(
+            "source-chapter-content",
+            await File.ReadAllTextAsync(sourcePath, TestContext.Current.CancellationToken)
+        );
+        _mockFileSystem.DidNotReceive().Move(Arg.Any<string>(), Arg.Any<string>());
+        await _mockMetadataHandling
+            .DidNotReceive()
+            .WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>());
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task MergeAsync_WhenCrossLibraryUpscaledSourceExists_RelocatesToPrimaryCanonicalPathAndUpdatesSeries()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Library primaryLibrary = CreateNamedLibrary("primary_merge_library");
+        Library sourceLibrary = CreateNamedLibrary("source_merge_library");
+        Manga primaryManga = CreateTestManga(primaryLibrary, "Primary Manga");
+        Manga mergedManga = CreateTestManga(sourceLibrary, "Merged Manga");
+        Chapter chapter = CreateTestChapter(mergedManga, "chapter1.cbz", isUpscaled: true);
+        mergedManga.Chapters.Add(chapter);
+
+        await _dbContext.Libraries.AddRangeAsync([primaryLibrary, sourceLibrary], ct);
+        await _dbContext.MangaSeries.AddRangeAsync([primaryManga, mergedManga], ct);
+        await _dbContext.SaveChangesAsync(ct);
+
+        string sourceOriginal = Path.Combine(
+            sourceLibrary.NotUpscaledLibraryPath,
+            chapter.RelativePath
+        );
+        CreateCbz(sourceOriginal, ["001.png"], ComicInfoXml("Merged Manga", "Chapter 1", "1"));
+        string sourceUpscaled = Path.Combine(
+            sourceLibrary.UpscaledLibraryPath!,
+            chapter.RelativePath
+        );
+        CreateCbz(sourceUpscaled, ["001.png"], ComicInfoXml("Merged Manga", "Chapter 1", "2"));
+        string expectedOriginal = Path.Combine(
+            primaryLibrary.NotUpscaledLibraryPath,
+            ChapterArchivePath.Relative("Primary Manga", chapter.FileName)
+        );
+        string expectedUpscaled = Path.Combine(
+            primaryLibrary.UpscaledLibraryPath!,
+            ChapterArchivePath.Relative("Primary Manga", chapter.FileName)
+        );
+
+        var realMetadataHandling = new MetadataHandlingService(
+            Substitute.For<ILogger<MetadataHandlingService>>(),
+            new GenericFileSystem()
+        );
+        var realMetadataChanger = new MangaMetadataChanger(
+            realMetadataHandling,
+            _dbContext,
+            Substitute.For<IDialogService>(),
+            Substitute.For<ILogger<MangaMetadataChanger>>(),
+            Substitute.For<ITaskQueue>(),
+            new GenericFileSystem(),
+            _mockChapterChangedNotifier,
+            Substitute.For<IStringLocalizer<MangaMetadataChanger>>()
+        );
+        var merger = new MangaMerger(
+            _dbContext,
+            realMetadataHandling,
+            realMetadataChanger,
+            _mockLogger,
+            new GenericFileSystem(),
+            _mockChapterChangedNotifier
+        );
+
+        await merger.MergeAsync(primaryManga, [mergedManga], ct);
+
+        Assert.False(File.Exists(sourceOriginal));
+        Assert.True(File.Exists(expectedOriginal));
+        Assert.False(File.Exists(sourceUpscaled));
+        Assert.True(File.Exists(expectedUpscaled));
+        ComicInfoReadResult movedMetadata = await realMetadataHandling.ReadComicInfoAsync(
+            expectedUpscaled
+        );
+        Assert.True(movedMetadata.HasComicInfo);
+        Assert.Equal("Primary Manga", movedMetadata.Metadata.Series);
+        await _mockChapterChangedNotifier.Received(1).Notify(chapter, false);
+        _mockLogger
+            .DidNotReceive()
+            .Log(
+                LogLevel.Error,
+                Arg.Any<EventId>(),
+                Arg.Any<object>(),
+                Arg.Any<Exception>(),
+                Arg.Any<Func<object, Exception?, string>>()
+            );
+    }
+
+    private static string NormalizeMetadataPath(string path)
+    {
+        try
+        {
+            return Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        }
+        catch
+        {
+            return path;
+        }
+    }
+
+    private Library CreateNamedLibrary(string name)
+    {
+        string notUpscaledPath = Path.Combine(_tempDir, $"{name}_not_upscaled");
+        string upscaledPath = Path.Combine(_tempDir, $"{name}_upscaled");
+        Directory.CreateDirectory(notUpscaledPath);
+        Directory.CreateDirectory(upscaledPath);
+        return new Library
+        {
+            Id = TestIds.Next(),
+            Name = name,
+            NotUpscaledLibraryPath = notUpscaledPath,
+            UpscaledLibraryPath = upscaledPath,
+        };
+    }
+
+    private static string ComicInfoXml(string? series, string? title, string? number)
+    {
+        var root = new XElement("ComicInfo");
+        if (series is not null)
+        {
+            root.Add(new XElement("Series", series));
+        }
+
+        if (title is not null)
+        {
+            root.Add(new XElement("Title", title));
+        }
+
+        if (number is not null)
+        {
+            root.Add(new XElement("Number", number));
+        }
+
+        return new XDocument(root).ToString(SaveOptions.DisableFormatting);
+    }
+
+    private static void CreateCbz(string path, IReadOnlyList<string> pages, string? comicInfoXml)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        using FileStream stream = File.Create(path);
+        using var archive = new ZipArchive(stream, ZipArchiveMode.Create);
+        foreach (string page in pages)
+        {
+            ZipArchiveEntry entry = archive.CreateEntry(page);
+            using Stream entryStream = entry.Open();
+            entryStream.Write([1, 2, 3]);
+        }
+
+        if (comicInfoXml is not null)
+        {
+            ZipArchiveEntry entry = archive.CreateEntry("ComicInfo.xml");
+            using Stream entryStream = entry.Open();
+            entryStream.Write(Encoding.UTF8.GetBytes(comicInfoXml));
+        }
     }
 
     private Library CreateTestLibrary()

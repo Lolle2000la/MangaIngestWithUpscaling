@@ -172,6 +172,11 @@ public partial class ChapterProcessingService(
     /// <summary>
     /// Moves an upscaled file to the correct upscaled library location.
     /// </summary>
+    /// <remarks>
+    /// Explicitly deferred residual publish path outside <c>ArchiveMutationBoundary</c>: the
+    /// checker-selected relocation relies on caller-side validation rather than the central
+    /// boundary, and is intentionally left outside it for now.
+    /// </remarks>
     /// <param name="sourcePath">Source file path</param>
     /// <param name="library">The library</param>
     /// <param name="targetRelativePath">Target relative path in upscaled library</param>
@@ -201,7 +206,8 @@ public partial class ChapterProcessingService(
                 Directory.CreateDirectory(targetDirectory);
             }
 
-            // Move the file
+            // Explicitly deferred residual publish path outside ArchiveMutationBoundary; the
+            // caller validates the relocation. Do not assume boundary ownership here.
             fileSystem.Move(sourcePath, targetPath);
 
             logger.LogInformation(

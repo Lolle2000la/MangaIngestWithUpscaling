@@ -2,6 +2,7 @@
 @using MangaIngestWithUpscaling.Data.LibraryManagement
 @using MangaIngestWithUpscaling.Services.BackgroundTaskQueue
 @using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks
+@using MangaIngestWithUpscaling.Services.LibraryIntegrity
 @using MangaIngestWithUpscaling.Shared.Helpers
 @using Humanizer
 @using System.Globalization
@@ -264,6 +265,7 @@
         {
             DbContext.Libraries.Remove(library);
             await DbContext.SaveChangesAsync();
+            LibraryIntegrityRecoveryScheduler.ForgetLibrary(library.Id);
         }
 
         await OnLibraryChanged();

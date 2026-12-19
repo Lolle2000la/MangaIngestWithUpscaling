@@ -33,7 +33,7 @@ public class Chapter : IHasCreatedAt, IHasModifiedAt
     {
         get
         {
-            if (Manga.Library.UpscaledLibraryPath == null)
+            if (string.IsNullOrWhiteSpace(Manga.Library.UpscaledLibraryPath))
                 return null;
             return Path.Combine(Manga.Library.UpscaledLibraryPath, RelativePath);
         }

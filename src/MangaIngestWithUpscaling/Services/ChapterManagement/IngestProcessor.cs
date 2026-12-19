@@ -15,6 +15,7 @@ using MangaIngestWithUpscaling.Services.Integrations;
 using MangaIngestWithUpscaling.Services.LibraryFiltering;
 using MangaIngestWithUpscaling.Shared.Data.Analysis;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.Analysis;
 using MangaIngestWithUpscaling.Shared.Services.CbzConversion;
 using MangaIngestWithUpscaling.Shared.Services.ChapterRecognition;
@@ -238,9 +239,39 @@ public partial class IngestProcessor(
 
             List<ProcessedChapterInfo> finalProcessedItems = processedItems;
             ChapterMergeResult? mergeResult = null;
+            var pendingIngestPartDeletions = new List<PendingIngestPartDeletion>();
+            OriginalArchiveIndex? ingestMergeOriginals = null;
+
+            if (shouldMergeChapterParts && chapterPartMerger != null)
+            {
+                if (await TryValidateIngestMergeRootsAsync(library, cancellationToken))
+                {
+                    OriginalArchiveIndex candidate = await OriginalArchiveIndex.LoadForLibraryAsync(
+                        dbContext,
+                        library,
+                        cancellationToken
+                    );
+                    if (!candidate.IsComplete || candidate.IsStale)
+                    {
+                        logger.LogError(
+                            "Refusing to merge ingested chapter parts for series {SeriesTitle}: the original archive index is incomplete ({Reason}). All input parts were preserved.",
+                            seriesEntity.PrimaryTitle,
+                            candidate.FailureReason ?? "index is stale"
+                        );
+                    }
+                    else
+                    {
+                        ingestMergeOriginals = candidate;
+                    }
+                }
+            }
 
             // Apply chapter part merging if enabled
-            if (shouldMergeChapterParts && chapterPartMerger != null)
+            if (
+                shouldMergeChapterParts
+                && chapterPartMerger != null
+                && ingestMergeOriginals is not null
+            )
             {
                 // Get all chapter numbers including existing ones and new ones
                 HashSet<string> existingChapterNumbers = seriesEntity
@@ -306,15 +337,38 @@ public partial class IngestProcessor(
                 fileSystem.CreateDirectory(seriesDirectoryPath);
 
                 // Process chapter merging using the new simplified approach
-                mergeResult = await chapterPartMerger.ProcessChapterMergingAsync(
-                    processedItems.Where(p => !p.IsUpscaled).Select(p => p.Renamed).ToList(),
-                    firstItem.IngestRootPath,
-                    seriesDirectoryPath, // Use series directory for merged chapter output
-                    seriesEntity.PrimaryTitle!,
-                    allChapterNumbers,
-                    getActualFilePath,
-                    cancellationToken
+                MergePublishGuard ingestMergePublishGuard = new(
+                    library.NotUpscaledLibraryPath,
+                    ingestMergeOriginals!,
+                    OwnerChapterId: 0,
+                    OperationTargetsOwnOriginal: false,
+                    ReloadProtectedOriginals: ct =>
+                        OriginalArchiveIndex.LoadForLibraryAsync(dbContext, library, ct)
                 );
+                List<FoundChapter> chaptersToMerge = processedItems
+                    .Where(p => !p.IsUpscaled)
+                    .Select(p => p.Renamed)
+                    .ToList();
+                mergeResult = chapterPartMerger is IChapterPartMergerGuarded guardedMerger
+                    ? await guardedMerger.ProcessChapterMergingAsync(
+                        chaptersToMerge,
+                        firstItem.IngestRootPath,
+                        seriesDirectoryPath, // Use series directory for merged chapter output
+                        seriesEntity.PrimaryTitle!,
+                        allChapterNumbers,
+                        getActualFilePath,
+                        cancellationToken,
+                        ingestMergePublishGuard
+                    )
+                    : await chapterPartMerger.ProcessChapterMergingAsync(
+                        chaptersToMerge,
+                        firstItem.IngestRootPath,
+                        seriesDirectoryPath, // Use series directory for merged chapter output
+                        seriesEntity.PrimaryTitle!,
+                        allChapterNumbers,
+                        getActualFilePath,
+                        cancellationToken
+                    );
 
                 // Filter out merge results that would conflict with existing merged chapters
                 if (mergeResult.MergeInformation.Any())
@@ -343,31 +397,85 @@ public partial class IngestProcessor(
                             )
                         );
 
-                        // Clean up any files that were created for the conflicting merges
+                        // Clean up any files that were created for the conflicting merges, through the
+                        // guarded mutation boundary (never raw File.Delete).
+                        OriginalArchiveIndex conflictIndex = ingestMergeOriginals!;
                         foreach (MergeInfo conflictingMerge in conflictingMergeInfos)
                         {
                             string conflictingMergedFile = Path.Combine(
                                 seriesDirectoryPath,
                                 conflictingMerge.MergedChapter.FileName
                             );
-                            if (File.Exists(conflictingMergedFile))
+                            if (!File.Exists(conflictingMergedFile))
                             {
-                                try
-                                {
-                                    File.Delete(conflictingMergedFile);
-                                    logger.LogInformation(
-                                        "Deleted conflicting merged file: {FileName}",
-                                        conflictingMergedFile
+                                continue;
+                            }
+
+                            if (conflictIndex.IsStale)
+                            {
+                                OriginalArchiveIndex? reloaded =
+                                    await OriginalArchiveIndex.LoadForLibraryAsync(
+                                        dbContext,
+                                        library,
+                                        cancellationToken
                                     );
-                                }
-                                catch (Exception ex)
+                                if (!reloaded.IsComplete || reloaded.IsStale)
                                 {
                                     logger.LogError(
-                                        ex,
-                                        "Failed to delete conflicting merged file: {FileName}",
+                                        "Preserving conflicting merged file {FileName}: original archive index reload failed.",
                                         conflictingMergedFile
                                     );
+                                    continue;
                                 }
+
+                                conflictIndex = reloaded;
+                            }
+
+                            string relativeConflictPath = Path.GetRelativePath(
+                                library.NotUpscaledLibraryPath,
+                                conflictingMergedFile
+                            );
+                            if (
+                                !ChapterArchivePath.TryResolveForMutation(
+                                    library.NotUpscaledLibraryPath,
+                                    relativeConflictPath,
+                                    out string validatedConflictPath,
+                                    out string conflictPathError
+                                )
+                            )
+                            {
+                                logger.LogError(
+                                    "Preserving conflicting merged file {FileName}: {Error}",
+                                    conflictingMergedFile,
+                                    conflictPathError
+                                );
+                                continue;
+                            }
+
+                            ArchiveDecision conflictDelete =
+                                await ArchiveMutationBoundary.DeleteFileAsync(
+                                    validatedConflictPath,
+                                    library.NotUpscaledLibraryPath,
+                                    logger,
+                                    conflictIndex,
+                                    ownerChapterId: 0,
+                                    operationTargetsOwnOriginal: false,
+                                    cancellationToken: cancellationToken
+                                );
+                            if (conflictDelete.Action == ArchiveMutationDecision.Proceed)
+                            {
+                                logger.LogInformation(
+                                    "Deleted conflicting merged file: {FileName}",
+                                    conflictingMergedFile
+                                );
+                            }
+                            else
+                            {
+                                logger.LogError(
+                                    "Conflicting merged file {FileName} was preserved: {Reason}",
+                                    conflictingMergedFile,
+                                    conflictDelete.Reason
+                                );
                             }
                         }
                     }
@@ -377,6 +485,30 @@ public partial class IngestProcessor(
                         mergeResult.ProcessedChapters,
                         validMergeInfos
                     );
+
+                    // Schedule the consumed ingest input parts for deletion only after the DB save
+                    // below succeeds. The merger itself no longer deletes input files.
+                    foreach (MergeInfo validMerge in validMergeInfos)
+                    {
+                        foreach (OriginalChapterPart originalPart in validMerge.OriginalParts)
+                        {
+                            ProcessedChapterInfo? sourceItem = processedItems.FirstOrDefault(p =>
+                                !p.IsUpscaled && p.Renamed.FileName == originalPart.FileName
+                            );
+                            if (sourceItem is null)
+                            {
+                                continue;
+                            }
+
+                            pendingIngestPartDeletions.Add(
+                                new PendingIngestPartDeletion(
+                                    sourceItem.IngestRootPath,
+                                    sourceItem.Original.RelativePath,
+                                    originalPart.FileName
+                                )
+                            );
+                        }
+                    }
                 }
 
                 // Convert merged chapters back to ProcessedChapterInfo format and add merge info
@@ -689,6 +821,12 @@ public partial class IngestProcessor(
                     RelativePath = relativeDbPath,
                     IsUpscaled = false,
                 };
+                // Explicitly deferred residual publish path outside ArchiveMutationBoundary: this
+                // original-ingest placement into a fresh library location is validated by the
+                // target-absence/DB checks above and is intentionally not routed through the
+                // central boundary yet. Along with
+                // ChapterProcessingService.MoveUpscaledFileToLibrary, it remains a deferred
+                // residual publish path; do not assume boundary ownership for either.
                 fileSystem.Move(convertedChapterPath, targetPath);
 
                 // Apply image filters if configured
@@ -868,6 +1006,13 @@ public partial class IngestProcessor(
             }
 
             await dbContext.SaveChangesAsync(cancellationToken);
+
+            // Only after the database changes persist may the merged ingest input parts be deleted.
+            await DeletePendingIngestPartFilesAsync(
+                pendingIngestPartDeletions,
+                library,
+                cancellationToken
+            );
         }
 
         var chaptersDeferredForSplit = new HashSet<int>();
@@ -929,6 +1074,163 @@ public partial class IngestProcessor(
         foreach (string ingestPath in ingestPaths)
         {
             FileSystemHelpers.DeleteEmptySubfolders(ingestPath, logger);
+        }
+    }
+
+    private sealed record PendingIngestPartDeletion(
+        string IngestRootPath,
+        string RelativePath,
+        string FileName
+    );
+
+    /// <summary>
+    ///     Root availability/alias policy for the ingest-merge path: refuses when the library's roots
+    ///     are missing, equal or aliased, or cannot be verified, before any merge mutation runs.
+    /// </summary>
+    private async Task<bool> TryValidateIngestMergeRootsAsync(
+        Library library,
+        CancellationToken cancellationToken
+    )
+    {
+        if (library is null)
+        {
+            logger.LogError(
+                "Refusing to merge ingested chapter parts: the library is unavailable. All input parts were preserved."
+            );
+            return false;
+        }
+
+        if (!string.IsNullOrWhiteSpace(library.UpscaledLibraryPath))
+        {
+            ArchiveDecision decision = await ArchiveFileSafety.EvaluateLibraryRootAliasesAsync(
+                library.NotUpscaledLibraryPath,
+                library.UpscaledLibraryPath,
+                logger,
+                cancellationToken
+            );
+            if (decision.Action != ArchiveMutationDecision.Proceed)
+            {
+                logger.LogError(
+                    "Refusing to merge ingested chapter parts for library {LibraryId}: roots are equal, aliased or unavailable: {Reason}. All input parts were preserved.",
+                    library.Id,
+                    decision.Reason
+                );
+                return false;
+            }
+
+            return true;
+        }
+
+        if (
+            string.IsNullOrWhiteSpace(library.NotUpscaledLibraryPath)
+            || !Directory.Exists(library.NotUpscaledLibraryPath)
+        )
+        {
+            logger.LogError(
+                "Refusing to merge ingested chapter parts for library {LibraryId}: not-upscaled root '{Root}' is not configured or unavailable. All input parts were preserved.",
+                library.Id,
+                library.NotUpscaledLibraryPath
+            );
+            return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    ///     Deletes the ingest input parts consumed by a merge, after the database save succeeded. Each
+    ///     delete is validated under its own ingest root against a freshly reloaded protected-original
+    ///     index, so an internal symlink resolving to any recorded library original is refused and
+    ///     preserved. Failures are logged and leave the part recoverable.
+    /// </summary>
+    private async Task DeletePendingIngestPartFilesAsync(
+        List<PendingIngestPartDeletion> pendingDeletions,
+        Library library,
+        CancellationToken cancellationToken
+    )
+    {
+        if (pendingDeletions.Count == 0)
+        {
+            return;
+        }
+
+        OriginalArchiveIndex index = await OriginalArchiveIndex.LoadForLibraryAsync(
+            dbContext,
+            library,
+            cancellationToken
+        );
+        if (!index.IsComplete || index.IsStale)
+        {
+            logger.LogError(
+                "Preserving {Count} consumed ingest chapter part file(s): could not load a complete fresh original archive index ({Reason}).",
+                pendingDeletions.Count,
+                index.FailureReason ?? "index is stale"
+            );
+            return;
+        }
+
+        foreach (PendingIngestPartDeletion pending in pendingDeletions)
+        {
+            if (index.IsStale)
+            {
+                OriginalArchiveIndex reloaded = await OriginalArchiveIndex.LoadForLibraryAsync(
+                    dbContext,
+                    library,
+                    cancellationToken
+                );
+                if (!reloaded.IsComplete || reloaded.IsStale)
+                {
+                    logger.LogError(
+                        "Preserving remaining consumed ingest chapter part files: original archive index reload failed ({Reason}).",
+                        reloaded.FailureReason ?? "index is stale"
+                    );
+                    return;
+                }
+
+                index = reloaded;
+            }
+
+            if (
+                !ChapterArchivePath.TryResolveForMutation(
+                    pending.IngestRootPath,
+                    pending.RelativePath,
+                    out string partFilePath,
+                    out string error
+                )
+            )
+            {
+                logger.LogError(
+                    "Preserving ingest chapter part file {FileName}: {Error}",
+                    pending.FileName,
+                    error
+                );
+                continue;
+            }
+
+            ArchiveDecision decision = await ArchiveMutationBoundary.DeleteFileAsync(
+                partFilePath,
+                pending.IngestRootPath,
+                logger,
+                index,
+                ownerChapterId: 0,
+                operationTargetsOwnOriginal: false,
+                cancellationToken: cancellationToken
+            );
+            if (decision.Action == ArchiveMutationDecision.Proceed)
+            {
+                logger.LogInformation(
+                    "Deleted consumed ingest chapter part file: {FilePath}",
+                    partFilePath
+                );
+            }
+            else
+            {
+                logger.LogError(
+                    "Ingest chapter part file {FilePath} was preserved: {Reason}",
+                    partFilePath,
+                    decision.Reason
+                );
+            }
         }
     }
 
@@ -1304,21 +1606,93 @@ public partial class IngestProcessor(
             return null;
         }
 
-        var upscaleTargetFolder = ChapterArchivePath.SeriesDirectory(
-            library.UpscaledLibraryPath!,
-            seriesEntity.PrimaryTitle!
+        ArchiveDecision rootDecision = await ArchiveFileSafety.EvaluateLibraryRootAliasesAsync(
+            library.NotUpscaledLibraryPath,
+            library.UpscaledLibraryPath,
+            logger,
+            cancellationToken
         );
+        if (rootDecision.Action != ArchiveMutationDecision.Proceed)
+        {
+            logger.LogError(
+                "Refusing to move ingest upscaled chapter {FileName} into library {LibraryName}: {Reason}. The ingest file was left in place and no chapter state was changed.",
+                renamedUpscaled.FileName,
+                library.Name,
+                rootDecision.Reason
+            );
+            return null;
+        }
 
-        if (!Directory.Exists(upscaleTargetFolder))
-            fileSystem.CreateDirectory(upscaleTargetFolder);
+        if (string.IsNullOrWhiteSpace(seriesEntity.PrimaryTitle))
+        {
+            logger.LogError(
+                "Refusing to publish ingest upscaled chapter {FileName}: the series has no title to resolve its target path. The ingest file was left in place and no chapter state was changed.",
+                renamedUpscaled.FileName
+            );
+            return null;
+        }
 
-        var upscaleTargetPath = Path.Combine(
-            upscaleTargetFolder,
-            PathEscaper.EscapeFileName(nonUpscaledChapter.FileName)
+        string relativeUpscaledPath = ChapterArchivePath.Relative(
+            seriesEntity.PrimaryTitle,
+            nonUpscaledChapter.FileName
         );
+        if (
+            !ChapterArchivePath.TryResolveForMutation(
+                library.UpscaledLibraryPath!,
+                relativeUpscaledPath,
+                out string upscaleTargetPath,
+                out string upscalePathError
+            )
+        )
+        {
+            logger.LogError(
+                "Refusing to publish ingest upscaled chapter {FileName} to '{RelativePath}': {Error}. The ingest file was left in place and no chapter state was changed.",
+                renamedUpscaled.FileName,
+                relativeUpscaledPath,
+                upscalePathError
+            );
+            return null;
+        }
 
-        // if the file already exists, we don't need to do anything
-        if (File.Exists(upscaleTargetPath))
+        OriginalArchiveIndex protectedOriginals = await OriginalArchiveIndex.LoadForLibraryAsync(
+            dbContext,
+            library,
+            cancellationToken
+        );
+        if (!protectedOriginals.IsComplete || protectedOriginals.IsStale)
+        {
+            logger.LogError(
+                "Refusing to publish ingest upscaled chapter {FileName} to {TargetPath}: the original archive index is incomplete or stale ({Reason}). The ingest file was left in place and no chapter state was changed.",
+                renamedUpscaled.FileName,
+                upscaleTargetPath,
+                protectedOriginals.FailureReason ?? "the original archive index is stale"
+            );
+            return null;
+        }
+
+        ArchiveDecision targetProtection = protectedOriginals.Evaluate(
+            upscaleTargetPath,
+            nonUpscaledChapter.Id,
+            operationTargetsOwnOriginal: false,
+            logger
+        );
+        if (targetProtection.Action != ArchiveMutationDecision.Proceed)
+        {
+            logger.LogError(
+                "Refusing to publish ingest upscaled chapter {FileName} to {TargetPath}: {Reason}. The ingest file was left in place and no chapter state was changed.",
+                renamedUpscaled.FileName,
+                upscaleTargetPath,
+                targetProtection.Reason
+            );
+            return null;
+        }
+
+        // Never overwrite an existing target directory entry (a file, directory, or symlink alias,
+        // including a broken link) and preserve the ingest source untouched.
+        if (
+            PathEntryExists(upscaleTargetPath)
+            || FileSystemEntryExists(fileSystem, upscaleTargetPath)
+        )
         {
             logger.LogWarning(
                 "Upscaled chapter {FoundFileName} already exists in the target path {TargetPath}. Skipping.",
@@ -1328,29 +1702,670 @@ public partial class IngestProcessor(
             return null;
         }
 
+        string upscaleTargetFolder = Path.GetDirectoryName(upscaleTargetPath)!;
+        if (
+            !ChapterArchivePath.TryResolveForMutation(
+                library.UpscaledLibraryPath!,
+                Path.GetRelativePath(library.UpscaledLibraryPath!, upscaleTargetFolder),
+                out string validatedTargetFolder,
+                out string targetFolderError
+            )
+        )
+        {
+            logger.LogError(
+                "Refusing to publish ingest upscaled chapter {FileName}: the target directory '{TargetFolder}' is invalid ({Error}). The ingest file was left in place and no chapter state was changed.",
+                renamedUpscaled.FileName,
+                upscaleTargetFolder,
+                targetFolderError
+            );
+            return null;
+        }
+
+        string stagedPath = string.Empty;
         try
         {
-            fileSystem.Move(cbzPath, upscaleTargetPath);
+            if (!Directory.Exists(validatedTargetFolder))
+            {
+                fileSystem.CreateDirectory(validatedTargetFolder);
+            }
+
+            string candidateStagedPath = TempSiblingPath.For(upscaleTargetPath, "ingestupscale");
+            if (
+                !ChapterArchivePath.TryResolveForMutation(
+                    library.UpscaledLibraryPath!,
+                    Path.GetRelativePath(library.UpscaledLibraryPath!, candidateStagedPath),
+                    out string validatedStagedPath,
+                    out string stagedPathError
+                )
+            )
+            {
+                logger.LogError(
+                    "Refusing to publish ingest upscaled chapter {FileName}: the staging path '{StagedPath}' is invalid ({Error}). The ingest file was left in place and no chapter state was changed.",
+                    renamedUpscaled.FileName,
+                    candidateStagedPath,
+                    stagedPathError
+                );
+                return null;
+            }
+
+            stagedPath = validatedStagedPath;
+
+            // Stage the ingest source as a sibling of the destination (so the publish is a
+            // same-directory rename), then publish exclusively through the central boundary. An
+            // existing target found by the boundary is preserved and the new output staged durably;
+            // this callback never authorises overwriting or adopting an existing target.
+            fileSystem.Move(cbzPath, stagedPath);
+
+            bool stagedEntryPresent =
+                PathEntryExists(stagedPath) || FileSystemEntryExists(fileSystem, stagedPath);
+            if (!stagedEntryPresent)
+            {
+                logger.LogError(
+                    "Refusing to publish ingest upscaled chapter {FileName}: the staging path '{StagedPath}' was not created by moving the ingest source. No chapter state was changed.",
+                    renamedUpscaled.FileName,
+                    stagedPath
+                );
+                TryRestoreIngestStagedSource(stagedPath, cbzPath, null);
+                return null;
+            }
+
+            // The normal move consumes the source, so a source that exists now must be a duplicate
+            // left by a non-consuming file system. Capture its exact state so the success path can
+            // only delete that proven duplicate, never a source re-delivered while publish waited.
+            SourceDuplicateSnapshot? sourceDuplicateSnapshot = CaptureSourceDuplicateSnapshot(
+                cbzPath,
+                stagedPath
+            );
+
+            ArchivePublishRequest publishRequest = new(
+                stagedPath,
+                upscaleTargetPath,
+                library.UpscaledLibraryPath!,
+                protectedOriginals,
+                nonUpscaledChapter.Id,
+                (existingTarget, _) =>
+                    Task.FromResult(
+                        ArchivePublishTargetDecision.PreserveAndStage(
+                            $"an existing target '{existingTarget}' was found while publishing ingest upscaled chapter '{originalUpscaled.FileName}'; preserving the existing target and staging the new output durably"
+                        )
+                    )
+            );
+
+            UpscaledFileReconciliationResult publishResult =
+                await ArchiveMutationBoundary.PublishStagedArchiveAsync(
+                    publishRequest,
+                    fileSystem,
+                    logger,
+                    cancellationToken
+                );
+
+            bool targetPresent =
+                PathEntryExists(upscaleTargetPath)
+                || FileSystemEntryExists(fileSystem, upscaleTargetPath);
+            bool stagedRemaining =
+                PathEntryExists(stagedPath) || FileSystemEntryExists(fileSystem, stagedPath);
+            bool targetReadable = targetPresent && IsReadableArchiveEntry(upscaleTargetPath);
+
+            if (
+                publishResult.Status == UpscaledReconciliationStatus.Success
+                && targetPresent
+                && !stagedRemaining
+                && targetReadable
+            )
+            {
+                // The verified destination now holds the upscaled archive. Only a duplicate source
+                // that the staging move itself left behind, and that is still exactly that file,
+                // may be removed; a re-delivered source is preserved untouched.
+                RemoveVerifiedDuplicateIngestSource(
+                    cbzPath,
+                    upscaleTargetPath,
+                    stagedPath,
+                    sourceDuplicateSnapshot,
+                    renamedUpscaled.FileName
+                );
+
+                nonUpscaledChapter.IsUpscaled = true;
+                if (profileToUse != null)
+                {
+                    nonUpscaledChapter.UpscalerProfileId = profileToUse.Id;
+                    nonUpscaledChapter.UpscalerProfile = profileToUse;
+                }
+
+                logger.LogInformation(
+                    "Published ingest upscaled chapter {FileName} to {TargetPath} through the archive mutation boundary.",
+                    renamedUpscaled.FileName,
+                    upscaleTargetPath
+                );
+                return nonUpscaledChapter;
+            }
+
+            logger.LogWarning(
+                "Refusing to publish ingest upscaled chapter {FileName} to {TargetPath} ({Status}): {Reason}. The target and ingest source are preserved and no chapter state was changed.",
+                renamedUpscaled.FileName,
+                upscaleTargetPath,
+                publishResult.Status,
+                publishResult.Reason
+            );
+
+            if (
+                publishResult.Status == UpscaledReconciliationStatus.Success
+                && (!targetPresent || stagedRemaining || !targetReadable)
+            )
+            {
+                logger.LogError(
+                    "Publishing ingest upscaled chapter {FileName} could not be verified (target exists: {TargetExists}, readable: {TargetReadable}, staging remains: {StagedRemaining}). No chapter state was changed.",
+                    renamedUpscaled.FileName,
+                    targetPresent,
+                    targetReadable,
+                    stagedRemaining
+                );
+            }
+
+            RestoreIngestSourceAfterRefusal(publishResult, stagedPath, cbzPath, upscaleTargetPath);
+            return null;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            if (!string.IsNullOrWhiteSpace(stagedPath))
+            {
+                TryRestoreIngestStagedSource(stagedPath, cbzPath, upscaleTargetPath);
+            }
+
+            throw;
         }
         catch (Exception ex)
         {
             logger.LogError(
                 ex,
-                "Error moving upscaled chapter {FoundFileName} to target path {TargetPath}.",
+                "Error publishing ingest upscaled chapter {FoundFileName} to target path {TargetPath}. The ingest source and target are preserved and no chapter state was changed.",
                 originalUpscaled.FileName,
                 upscaleTargetPath
             );
+            if (!string.IsNullOrWhiteSpace(stagedPath))
+            {
+                TryRestoreIngestStagedSource(stagedPath, cbzPath, upscaleTargetPath);
+            }
+
             return null;
         }
+    }
 
-        nonUpscaledChapter.IsUpscaled = true;
-        if (profileToUse != null)
+    private static bool PathEntryExists(string path)
+    {
+        // Detects files, directories, and symlinks whose target is missing or loops, and fails
+        // closed when entry presence cannot be inspected.
+        return ArchiveFileSafety.IsExistingDirectoryEntryOrLink(path);
+    }
+
+    private static bool IsRegularFileWithoutLink(string path)
+    {
+        try
         {
-            nonUpscaledChapter.UpscalerProfileId = profileToUse.Id;
-            nonUpscaledChapter.UpscalerProfile = profileToUse;
+            var info = new FileInfo(path);
+            if (!info.Exists || info.LinkTarget is not null)
+            {
+                return false;
+            }
+
+            FileAttributes attributes = File.GetAttributes(path);
+            return (attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) == 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Captures the file state of <paramref name="sourcePath"/> only when the staging move left a
+    /// byte-identical duplicate behind: both entries must be regular files, proven distinct
+    /// directory entries, and byte-identical. Any other state (including a non-identical or
+    /// symlinked source) returns null and is never treated as disposable.
+    /// </summary>
+    private static SourceDuplicateSnapshot? CaptureSourceDuplicateSnapshot(
+        string sourcePath,
+        string stagedPath
+    )
+    {
+        try
+        {
+            if (
+                !PathEntryExists(sourcePath)
+                || !PathEntryExists(stagedPath)
+                || !IsRegularFileWithoutLink(sourcePath)
+                || !IsRegularFileWithoutLink(stagedPath)
+                || ArchiveFileSafety.ClassifyPathIdentity(sourcePath, stagedPath)
+                    != PathIdentity.Different
+                || !ArchiveFileSafety.FilesAreByteIdentical(sourcePath, stagedPath)
+            )
+            {
+                return null;
+            }
+
+            var sourceInfo = new FileInfo(sourcePath);
+            return new SourceDuplicateSnapshot(
+                sourceInfo.Length,
+                sourceInfo.LastWriteTimeUtc,
+                sourceInfo.CreationTimeUtc
+            );
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Removes the source at <paramref name="sourcePath"/> after a verified publish only when it is
+    /// still the exact byte-identical duplicate captured immediately after the staging move. A
+    /// source that was recreated, replaced, or was never left behind by the move is preserved and
+    /// reported.
+    /// </summary>
+    private void RemoveVerifiedDuplicateIngestSource(
+        string sourcePath,
+        string targetPath,
+        string stagedPath,
+        SourceDuplicateSnapshot? snapshot,
+        string chapterFileName
+    )
+    {
+        if (!PathEntryExists(sourcePath) && !FileSystemEntryExists(fileSystem, sourcePath))
+        {
+            return;
         }
 
-        return nonUpscaledChapter;
+        if (snapshot is null)
+        {
+            logger.LogWarning(
+                "Published ingest upscaled chapter {FileName} to {TargetPath}, but a new ingest source appeared at {SourcePath} after the staging move consumed the original. Leaving the re-delivered source untouched and preserving both archives.",
+                chapterFileName,
+                targetPath,
+                sourcePath
+            );
+            return;
+        }
+
+        if (
+            !snapshot.MatchesCurrentState(sourcePath)
+            || ArchiveFileSafety.ClassifyPathIdentity(sourcePath, targetPath)
+                != PathIdentity.Different
+            || ArchiveFileSafety.ClassifyPathIdentity(sourcePath, stagedPath)
+                != PathIdentity.Different
+            || !ArchiveFileSafety.FilesAreByteIdentical(sourcePath, targetPath)
+        )
+        {
+            logger.LogWarning(
+                "Published ingest upscaled chapter {FileName} to {TargetPath}, but the ingest source at {SourcePath} no longer matches the verified duplicate left by the staging move (it may have been re-delivered or replaced). Leaving the source untouched and preserving both archives.",
+                chapterFileName,
+                targetPath,
+                sourcePath
+            );
+            return;
+        }
+
+        // Route the actual removal through the central quarantine-move/re-verify/delete protocol
+        // under its alias-aware exclusive gate instead of a raw File.Delete, so a source replaced
+        // by a watcher between the precheck and deletion is restored/preserved rather than lost.
+        try
+        {
+            bool deleted = ArchiveMutationBoundary.TryDeleteDuplicateFile(
+                sourcePath,
+                targetPath,
+                logger,
+                protectedOriginals: null,
+                ownerChapterId: null,
+                operationTargetsOwnOriginal: false,
+                cancellationToken: CancellationToken.None,
+                preservedTargetTargetsOwnOriginal: null,
+                fileSystem: fileSystem
+            );
+            if (!deleted)
+            {
+                logger.LogWarning(
+                    "Published ingest upscaled chapter {FileName} to {TargetPath}, but the verified duplicate cleanup of ingest source {SourcePath} was not completed by the archive mutation boundary; the source bytes were preserved (restored to the source path or left at a quarantine path reported by the boundary). Re-check the ingest source before reprocessing.",
+                    chapterFileName,
+                    targetPath,
+                    sourcePath
+                );
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(
+                ex,
+                "Published ingest upscaled chapter {FileName} to {TargetPath} but could not complete verified duplicate cleanup of ingest source {SourcePath}; source bytes were preserved for safety.",
+                chapterFileName,
+                targetPath,
+                sourcePath
+            );
+        }
+    }
+
+    private static bool FileSystemEntryExists(IFileSystem fileSystem, string path)
+    {
+        try
+        {
+            return fileSystem.FileExists(path);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool IsReadableArchiveEntry(string path)
+    {
+        if (!File.Exists(path))
+        {
+            // A substituted file system may report an entry that does not exist as an OS file;
+            // only a real file is opened for the readability probe.
+            return !PathEntryExists(path);
+        }
+
+        try
+        {
+            using FileStream probe = new(
+                path,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete
+            );
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Restores the ingest source after a refused/ambiguous publish. When the source is absent, the
+    /// still-present staging temp or a durable <c>.miwu-staged-*</c> recovery artifact the boundary
+    /// preserved is moved back to the source path without overwriting. When the source exists
+    /// again (for example a watcher re-delivered it), both the new source and the previous staged
+    /// archive are preserved: a transient staging temp is durably staged next to the target and a
+    /// durable recovery artifact is left untouched. Nothing is deleted here.
+    /// </summary>
+    private void RestoreIngestSourceAfterRefusal(
+        UpscaledFileReconciliationResult publishResult,
+        string stagedPath,
+        string sourcePath,
+        string targetPath
+    )
+    {
+        string? recoveryPath = publishResult.RecoveryPath;
+        bool sourcePresent =
+            PathEntryExists(sourcePath) || FileSystemEntryExists(fileSystem, sourcePath);
+        if (sourcePresent)
+        {
+            if (
+                !string.IsNullOrWhiteSpace(recoveryPath)
+                && !PathEntryEquals(recoveryPath, stagedPath)
+                && (
+                    PathEntryExists(recoveryPath) || FileSystemEntryExists(fileSystem, recoveryPath)
+                )
+            )
+            {
+                logger.LogWarning(
+                    "Preserved both the re-delivered ingest upscaled source {SourcePath} and the previous ingest archive at durable recovery path {RecoveryPath}; both are left in place.",
+                    sourcePath,
+                    recoveryPath
+                );
+            }
+
+            PreserveIngestSourceAfterRefusal(stagedPath, sourcePath, targetPath);
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(recoveryPath))
+        {
+            TryRestoreIngestStagedSource(stagedPath, sourcePath, targetPath);
+            return;
+        }
+
+        bool recoveryIsUsable =
+            PathEntryEquals(recoveryPath, stagedPath) || IsDurableStagedRecovery(recoveryPath);
+        bool recoveryExists =
+            PathEntryExists(recoveryPath) || FileSystemEntryExists(fileSystem, recoveryPath);
+        if (recoveryIsUsable && recoveryExists)
+        {
+            TryRestoreIngestStagedSource(recoveryPath, sourcePath, targetPath);
+            if (!PathEntryEquals(recoveryPath, stagedPath))
+            {
+                PreserveIngestSourceAfterRefusal(stagedPath, sourcePath, targetPath);
+            }
+
+            return;
+        }
+
+        if (PathEntryExists(stagedPath) || FileSystemEntryExists(fileSystem, stagedPath))
+        {
+            TryRestoreIngestStagedSource(stagedPath, sourcePath, targetPath);
+        }
+    }
+
+    /// <summary>
+    /// Preserves a previous ingest archive still present in staging when the source path exists
+    /// again. A transient staging temp is moved (without overwriting) to a durable
+    /// <c>.miwu-staged-&lt;guid&gt;</c> sibling next to the target; an already durable artifact is
+    /// left in place. The source is never touched and nothing is deleted.
+    /// </summary>
+    private void PreserveIngestSourceAfterRefusal(
+        string? stagedPath,
+        string sourcePath,
+        string? targetPath
+    )
+    {
+        if (
+            string.IsNullOrWhiteSpace(stagedPath)
+            || (targetPath is not null && PathEntryEquals(stagedPath, targetPath))
+            || (!PathEntryExists(stagedPath) && !FileSystemEntryExists(fileSystem, stagedPath))
+        )
+        {
+            return;
+        }
+
+        if (IsDurableStagedRecovery(stagedPath))
+        {
+            logger.LogWarning(
+                "Preserved the ingest upscaled source {SourcePath} and the previous ingest archive at durable recovery path {RecoveryPath}; both are left in place.",
+                sourcePath,
+                stagedPath
+            );
+            return;
+        }
+
+        string? directory = targetPath is not null
+            ? Path.GetDirectoryName(targetPath)
+            : Path.GetDirectoryName(stagedPath);
+        if (string.IsNullOrWhiteSpace(directory))
+        {
+            logger.LogWarning(
+                "Preserved the ingest upscaled source {SourcePath} and the previous ingest archive at transient staging path {StagedPath}; no durable recovery directory could be resolved, so the staging file was left in place.",
+                sourcePath,
+                stagedPath
+            );
+            return;
+        }
+
+        string extension = targetPath is not null
+            ? Path.GetExtension(targetPath)
+            : Path.GetExtension(stagedPath);
+        if (string.IsNullOrEmpty(extension))
+        {
+            extension = ".cbz";
+        }
+
+        string durableStagedPath = Path.Combine(
+            directory,
+            $"{TempSiblingPath.StagedSafetyPrefix}{Guid.NewGuid():N}{extension}"
+        );
+        if (
+            PathEntryExists(durableStagedPath)
+            || FileSystemEntryExists(fileSystem, durableStagedPath)
+        )
+        {
+            logger.LogWarning(
+                "Preserved the ingest upscaled source {SourcePath} and the previous ingest archive at transient staging path {StagedPath}; durable recovery path {RecoveryPath} already exists, so the staging file was left in place.",
+                sourcePath,
+                stagedPath,
+                durableStagedPath
+            );
+            return;
+        }
+
+        try
+        {
+            fileSystem.Move(stagedPath, durableStagedPath, overwrite: false);
+            logger.LogWarning(
+                "Preserved the ingest upscaled source {SourcePath} and durably staged the previous ingest archive at {RecoveryPath}; both archives are left in place.",
+                sourcePath,
+                durableStagedPath
+            );
+        }
+        catch (Exception ex)
+        {
+            bool durablePresent =
+                PathEntryExists(durableStagedPath)
+                || FileSystemEntryExists(fileSystem, durableStagedPath);
+            bool stagedStillPresent =
+                PathEntryExists(stagedPath) || FileSystemEntryExists(fileSystem, stagedPath);
+            if (durablePresent && !stagedStillPresent)
+            {
+                logger.LogWarning(
+                    ex,
+                    "Preserved the ingest upscaled source {SourcePath}; the previous ingest archive was moved to durable recovery path {RecoveryPath} despite the move error and is left in place.",
+                    sourcePath,
+                    durableStagedPath
+                );
+                return;
+            }
+
+            logger.LogWarning(
+                ex,
+                "Preserved the ingest upscaled source {SourcePath}; could not move the previous ingest archive {StagedPath} to durable recovery path {RecoveryPath} (staged still exists: {StagedStillExists}, durable exists: {DurableExists}). Leaving the original staging path in place.",
+                sourcePath,
+                stagedPath,
+                durableStagedPath,
+                stagedStillPresent,
+                durablePresent
+            );
+        }
+    }
+
+    private void TryRestoreIngestStagedSource(
+        string? stagedPath,
+        string sourcePath,
+        string? targetPath
+    )
+    {
+        if (PathEntryExists(sourcePath) || FileSystemEntryExists(fileSystem, sourcePath))
+        {
+            PreserveIngestSourceAfterRefusal(stagedPath, sourcePath, targetPath);
+            return;
+        }
+
+        if (
+            string.IsNullOrWhiteSpace(stagedPath)
+            || (!PathEntryExists(stagedPath) && !FileSystemEntryExists(fileSystem, stagedPath))
+        )
+        {
+            return;
+        }
+
+        if (targetPath is not null && PathEntryEquals(stagedPath, targetPath))
+        {
+            return;
+        }
+
+        // Re-check right before the no-overwrite move: a source that appeared since the check
+        // above must be preserved together with the staged archive instead of overwritten.
+        if (PathEntryExists(sourcePath) || FileSystemEntryExists(fileSystem, sourcePath))
+        {
+            PreserveIngestSourceAfterRefusal(stagedPath, sourcePath, targetPath);
+            return;
+        }
+
+        try
+        {
+            fileSystem.Move(stagedPath, sourcePath, overwrite: false);
+            logger.LogInformation(
+                "Restored ingest upscaled source {SourcePath} from preserved staging path {StagedPath}.",
+                sourcePath,
+                stagedPath
+            );
+        }
+        catch (Exception ex)
+        {
+            if (PathEntryExists(sourcePath) || FileSystemEntryExists(fileSystem, sourcePath))
+            {
+                logger.LogWarning(
+                    ex,
+                    "Could not restore ingest upscaled source {SourcePath} from staging path {StagedPath} without overwriting a source present again; preserving both the source and the previous ingest archive.",
+                    sourcePath,
+                    stagedPath
+                );
+                PreserveIngestSourceAfterRefusal(stagedPath, sourcePath, targetPath);
+                return;
+            }
+
+            logger.LogError(
+                ex,
+                "Could not restore ingest upscaled source {SourcePath} from staging path {StagedPath}; the staged archive is preserved for recovery.",
+                sourcePath,
+                stagedPath
+            );
+        }
+    }
+
+    private static bool IsDurableStagedRecovery(string path) =>
+        Path.GetFileName(path)
+            .StartsWith(TempSiblingPath.StagedSafetyPrefix, StringComparison.Ordinal);
+
+    private static bool PathEntryEquals(string first, string second)
+    {
+        try
+        {
+            return string.Equals(
+                Path.GetFullPath(first),
+                Path.GetFullPath(second),
+                OperatingSystem.IsWindows()
+                    ? StringComparison.OrdinalIgnoreCase
+                    : StringComparison.Ordinal
+            );
+        }
+        catch
+        {
+            return string.Equals(first, second, StringComparison.Ordinal);
+        }
+    }
+
+    private sealed record SourceDuplicateSnapshot(
+        long Length,
+        DateTime LastWriteTimeUtc,
+        DateTime CreationTimeUtc
+    )
+    {
+        public bool MatchesCurrentState(string path)
+        {
+            try
+            {
+                if (!IsRegularFileWithoutLink(path))
+                {
+                    return false;
+                }
+
+                var info = new FileInfo(path);
+                return info.Exists
+                    && info.Length == Length
+                    && info.LastWriteTimeUtc == LastWriteTimeUtc
+                    && info.CreationTimeUtc == CreationTimeUtc;
+            }
+            catch
+            {
+                return false;
+            }
+        }
     }
 
     private record ProcessedChapterInfo(

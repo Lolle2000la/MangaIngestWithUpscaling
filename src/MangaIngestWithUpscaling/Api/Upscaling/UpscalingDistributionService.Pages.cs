@@ -7,11 +7,13 @@ using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Services.Upscaling;
 using MangaIngestWithUpscaling.Shared.Configuration;
 using MangaIngestWithUpscaling.Shared.Constants;
 using MangaIngestWithUpscaling.Shared.Data.Analysis;
 using MangaIngestWithUpscaling.Shared.Helpers;
+using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.ImageProcessing;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using Microsoft.EntityFrameworkCore;
@@ -1412,7 +1414,175 @@ public partial class UpscalingDistributionService
             return;
         }
 
-        string destination = pageContext.Chapter.UpscaledFullPath!;
+        // A rename can land while the pages are streaming: reload the chapter and its manga so the
+        // archive is assembled at the chapter's current path with the current series metadata.
+        Chapter chapter = pageContext.Chapter;
+
+        async Task ReloadChapterContextAsync(CancellationToken token)
+        {
+            if (dbContext.Entry(chapter).State != EntityState.Detached)
+            {
+                await dbContext.Entry(chapter).ReloadAsync(token);
+                if (chapter.Manga is not null)
+                {
+                    if (dbContext.Entry(chapter.Manga).State != EntityState.Detached)
+                    {
+                        await dbContext.Entry(chapter.Manga).ReloadAsync(token);
+                    }
+
+                    if (
+                        chapter.Manga.Library is not null
+                        && dbContext.Entry(chapter.Manga.Library).State != EntityState.Detached
+                    )
+                    {
+                        await dbContext.Entry(chapter.Manga.Library).ReloadAsync(token);
+                    }
+                }
+            }
+        }
+
+        await ReloadChapterContextAsync(CancellationToken.None);
+
+        string? destination = chapter.UpscaledFullPath;
+        if (destination is null)
+        {
+            string message =
+                $"Refusing to assemble upscaled output for task {pageContext.Task.Id}: the chapter has no configured upscaled library root. The original archive was preserved.";
+            _logger.LogError(message);
+            await MarkTaskFailedQuietlyAsync(pageContext.Task.Id, message);
+            return;
+        }
+
+        string sourcePath = pageContext.SourcePath;
+        if (!File.Exists(sourcePath) && File.Exists(chapter.NotUpscaledFullPath))
+        {
+            // The original archive was moved by a rename after the manifest was resolved; it holds
+            // the same pages, so assemble from its new path instead of failing/restarting.
+            sourcePath = chapter.NotUpscaledFullPath;
+        }
+
+        Library? library = chapter.Manga?.Library;
+        if (library is null || string.IsNullOrWhiteSpace(library.UpscaledLibraryPath))
+        {
+            string message =
+                $"Refusing to assemble upscaled output for task {pageContext.Task.Id}: the chapter has no configured upscaled library root. The original archive was preserved.";
+            _logger.LogError(message);
+            await MarkTaskFailedQuietlyAsync(pageContext.Task.Id, message);
+            return;
+        }
+
+        ArchiveDecision rootDecision = await ArchiveFileSafety.EvaluateLibraryRootAliasesAsync(
+            library.NotUpscaledLibraryPath,
+            library.UpscaledLibraryPath,
+            _logger,
+            CancellationToken.None
+        );
+        if (rootDecision.Action != ArchiveMutationDecision.Proceed)
+        {
+            // A library whose upscaled root equals its not-upscaled root (or resolves there through
+            // symlinks or a bind mount) would have the worker assemble over the only original
+            // archive. A configured root that is missing/unreadable is likewise unavailable; treat
+            // every non-Proceed decision as a refusal before any equality check, metadata rewrite,
+            // assembly or recovery scheduling.
+            string message =
+                $"Refusing to assemble upscaled output for task {pageContext.Task.Id}: {rootDecision.Reason}. The original archive was preserved.";
+            _logger.LogError(message);
+            await MarkTaskFailedQuietlyAsync(pageContext.Task.Id, message);
+            return;
+        }
+
+        if (
+            ArchiveFileSafety.ClassifyPathIdentity(sourcePath, destination)
+            != PathIdentity.Different
+        )
+        {
+            // Even with distinct library roots, a file-level symlink or unverifiable path could make
+            // the source and destination the same physical archive. Refuse before any equality
+            // check, metadata rewrite or assembly; preserve the original bytes and fail the task
+            // without scheduling recovery.
+            string message =
+                $"Refusing to assemble upscaled output for task {pageContext.Task.Id}: source {sourcePath} and destination {destination} resolve to the same physical file or their identity could not be verified as distinct. The original archive was preserved.";
+            _logger.LogError(message);
+            await MarkTaskFailedQuietlyAsync(pageContext.Task.Id, message);
+            return;
+        }
+
+        OriginalArchiveIndex protectedOriginals = await OriginalArchiveIndex.LoadForLibraryAsync(
+            dbContext,
+            library,
+            CancellationToken.None
+        );
+        ArchiveDecision destinationProtection = protectedOriginals.Evaluate(
+            destination,
+            chapter.Id,
+            operationTargetsOwnOriginal: false,
+            _logger
+        );
+        if (destinationProtection.Action != ArchiveMutationDecision.Proceed)
+        {
+            string message =
+                $"Refusing to assemble upscaled output for task {pageContext.Task.Id}: destination {destination} was refused by the original archive protection: {destinationProtection.Reason}. The original archives were preserved.";
+            _logger.LogError(message);
+            await MarkTaskFailedQuietlyAsync(pageContext.Task.Id, message);
+            return;
+        }
+
+        IReadOnlyCollection<string> ownedSeriesTitles =
+            await MangaOwnership.LoadOwnedSeriesTitlesAsync(
+                dbContext,
+                chapter,
+                _logger,
+                CancellationToken.None
+            );
+
+        bool intentionalReupscale =
+            pageContext.Task.Data is UpscaleTask upscaleTask && upscaleTask.UpdateIfProfileNew;
+        string expectedSeries = chapter.Manga?.PrimaryTitle ?? string.Empty;
+
+        async Task<ArchivePublishTargetDecision> ClassifyExistingTargetAsync(
+            string existingTarget,
+            CancellationToken cancellationToken
+        )
+        {
+            (bool verified, string? failureReason) =
+                await UpscaledChapterFileHelper.TryVerifyAdoptableTargetAsync(
+                    fileSystem,
+                    metadataHandling,
+                    _logger,
+                    chapter,
+                    sourcePath,
+                    existingTarget,
+                    expectedSeries,
+                    ownedSeriesTitles,
+                    cancellationToken,
+                    protectedOriginals,
+                    sourcePath
+                );
+            if (!verified)
+            {
+                string reason = failureReason
+                    ?? "the existing target could not be verified as this chapter's upscaled archive";
+                _logger.LogWarning(
+                    "Existing destination {DestinationPath} for task {TaskId} could not be strictly verified as this chapter's upscaled archive: {Reason}. Preserving it and staging the new output for integrity recovery.",
+                    existingTarget,
+                    pageContext.Task.Id,
+                    reason
+                );
+                return ArchivePublishTargetDecision.PreserveAndStage(reason);
+            }
+
+            if (intentionalReupscale)
+            {
+                return ArchivePublishTargetDecision.ReplaceVerifiedPrevious(
+                    "the existing destination was verified as this chapter's previous upscaled archive and an intentional profile update was requested"
+                );
+            }
+
+            return ArchivePublishTargetDecision.AdoptExisting(
+                "the existing destination was verified as this chapter's upscaled archive"
+            );
+        }
+
         string? destinationDirectory = Path.GetDirectoryName(destination);
         if (destinationDirectory is not null)
         {
@@ -1436,24 +1606,178 @@ public partial class UpscalingDistributionService
         pageStreamSpool.Assemble(
             session,
             pageContext.Identity,
-            pageContext.SourcePath,
+            sourcePath,
             pageContext.Pages,
             replacement.TempPath
         );
-        await upscalerJsonHandlingService.WriteUpscalerJsonAsync(
+        await upscalerJsonHandlingService.WriteUpscalerJsonToStagingFileAsync(
             replacement.TempPath,
             pageContext.Profile!,
             CancellationToken.None
         );
         fileSystem.ApplyPermissions(replacement.TempPath);
 
-        replacement.Commit(fileSystem);
+        // The publish boundary acquires the alias-aware exclusive gate for the staged output and
+        // destination, re-evaluates original-archive protection under the lock, publishes to a
+        // missing destination exclusively, and routes every existing destination through the strict
+        // classifier below. It never overwrites an existing destination automatically: verified
+        // targets may be adopted (or replaced with a durable backup for an intentional profile
+        // update) while unverified targets are preserved and the new output is staged durably.
+        var publishRequest = new ArchivePublishRequest(
+            replacement.TempPath,
+            destination,
+            library.UpscaledLibraryPath!,
+            protectedOriginals,
+            chapter.Id,
+            ClassifyExistingTargetAsync
+        );
+        UpscaledFileReconciliationResult publishResult =
+            await ArchiveMutationBoundary.PublishStagedArchiveAsync(
+                publishRequest,
+                fileSystem,
+                _logger,
+                CancellationToken.None
+            );
 
-        pageContext.Chapter.IsUpscaled = true;
-        pageContext.Chapter.UpscalerProfileId = pageContext.Profile!.Id;
-        await dbContext.SaveChangesAsync();
+        if (!publishResult.IsSatisfied)
+        {
+            if (publishResult.Status == UpscaledReconciliationStatus.Refused)
+            {
+                if (!string.IsNullOrWhiteSpace(publishResult.RecoveryPath))
+                {
+                    // The boundary preserved the built archive but could not move it into place
+                    // (for example a storage failure at the destination). Surface it as a transient
+                    // storage error so the finalizer keeps the spool and the worker retries instead of
+                    // terminally failing the chapter.
+                    _logger.LogWarning(
+                        "Publishing upscaled output for task {TaskId} hit a storage failure: {Reason} The spool is kept for retry.",
+                        pageContext.Task.Id,
+                        publishResult.Reason
+                    );
+                    throw new IOException(
+                        publishResult.Reason
+                            ?? $"publishing upscaled output for task {pageContext.Task.Id} failed"
+                    );
+                }
+
+                string message =
+                    $"Refusing to publish upscaled output for task {pageContext.Task.Id}: {publishResult.Reason} All existing files were preserved.";
+                _logger.LogError(message);
+                await MarkTaskFailedQuietlyAsync(pageContext.Task.Id, message);
+                return;
+            }
+
+            // A NeedsRecovery result may only complete with recovery when a durable
+            // `.miwu-staged-*`/`.miwu-backup-*` artifact actually exists and is not the caller's
+            // transient build temp (which AtomicFileReplacement.Dispose would delete). Anything else
+            // is a storage failure: throw so the finalizer keeps the spool and retries without
+            // marking the task completed.
+            if (
+                !IsDurableRecoveryArtifact(
+                    fileSystem,
+                    publishResult.RecoveryPath,
+                    replacement.TempPath
+                )
+            )
+            {
+                _logger.LogWarning(
+                    "Publishing upscaled output for task {TaskId} returned NeedsRecovery without a durable staged/backup artifact (reported recovery path: '{RecoveryPath}'): {Reason} The spool is kept for retry.",
+                    pageContext.Task.Id,
+                    publishResult.RecoveryPath ?? "(none)",
+                    publishResult.Reason
+                );
+                throw new IOException(
+                    publishResult.Reason
+                        ?? $"publishing upscaled output for task {pageContext.Task.Id} failed without a durable recovery artifact"
+                );
+            }
+
+            _logger.LogWarning(
+                "Publishing upscaled output for task {TaskId} preserved a durable recovery artifact at '{RecoveryPath}': {Reason}",
+                pageContext.Task.Id,
+                publishResult.RecoveryPath,
+                publishResult.Reason
+            );
+        }
+
+        UpscaledFileReconciliationResult? reconciliation = null;
+        if (publishResult.IsSatisfied)
+        {
+            string committedPath = publishResult.FinalPath ?? destination;
+            // A rename may commit after the assembly destination was resolved, or while this publish
+            // is finishing. Reconcile the committed/adopted archive with the chapter's current row
+            // path/series instead of assuming it landed at the final canonical location.
+            try
+            {
+                reconciliation =
+                    await UpscaledChapterFileHelper.ReconcileCommittedUpscaledOutputAsync(
+                        fileSystem,
+                        metadataHandling,
+                        _logger,
+                        chapter,
+                        committedPath,
+                        ReloadChapterContextAsync,
+                        CancellationToken.None,
+                        ownedSeriesTitles,
+                        protectedOriginals,
+                        token =>
+                            OriginalArchiveIndex.LoadForLibraryAsync(
+                                dbContext,
+                                chapter.Manga?.Library ?? library,
+                                token
+                            )
+                    );
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(
+                    ex,
+                    "Reconciling committed upscaled output for task {TaskId} failed unexpectedly; preserving all files and leaving the chapter without marking it upscaled for integrity recovery.",
+                    pageContext.Task.Id
+                );
+                reconciliation = null;
+            }
+
+            if (reconciliation is { IsSatisfied: true })
+            {
+                chapter.IsUpscaled = true;
+                chapter.UpscalerProfileId = pageContext.Profile!.Id;
+                await dbContext.SaveChangesAsync();
+                await taskProcessor.TaskCompleted(pageContext.Task.Id);
+                _ = chapterChangedNotifier.Notify(chapter, true);
+                return;
+            }
+        }
+
+        // Never falsely mark the chapter upscaled on a conflict/unreconciled/staged-only result. Keep
+        // the database flags as they actually are, preserve every file, and hand it to integrity
+        // recovery before completing the task without claiming success.
+        string nonSuccessReason = publishResult.IsSatisfied
+            ? reconciliation?.Reason ?? "the reconciliation helper returned no result"
+            : publishResult.Reason ?? "the publish boundary did not complete the publish";
+
+        try
+        {
+            await ReloadChapterContextAsync(CancellationToken.None);
+        }
+        catch (Exception reloadEx)
+        {
+            _logger.LogWarning(
+                reloadEx,
+                "Could not reload chapter {ChapterId} after reconciliation did not complete for task {TaskId}; scheduling integrity recovery with the current tracked library.",
+                chapter.Id,
+                pageContext.Task.Id
+            );
+        }
+
+        _logger.LogWarning(
+            "Upscaled chapter output for task {TaskId} could not be published/reconciled: {Reason} All files were preserved and the chapter was left for integrity recovery.",
+            pageContext.Task.Id,
+            nonSuccessReason
+        );
+        await taskProcessor.EnqueueIntegrityRecoveryAsync(chapter.Manga?.Library);
         await taskProcessor.TaskCompleted(pageContext.Task.Id);
-        _ = chapterChangedNotifier.Notify(pageContext.Chapter, true);
+        _ = chapterChangedNotifier.Notify(chapter, true);
     }
 
     /// <summary>
@@ -1884,7 +2208,44 @@ public partial class UpscalingDistributionService
             );
         }
 
+        Chapter chapter = pageContext.Chapter;
+        Library? library = chapter.Manga?.Library;
+        ArchiveDecision rootDecision = await ArchiveFileSafety.EvaluateLibraryRootAliasesAsync(
+            library?.NotUpscaledLibraryPath,
+            library?.UpscaledLibraryPath,
+            _logger,
+            CancellationToken.None
+        );
+        if (library is null || rootDecision.Action != ArchiveMutationDecision.Proceed)
+        {
+            string message =
+                $"Refusing to assemble repaired output for task {pageContext.Task.Id}: {(library is null ? "the chapter has no library" : rootDecision.Reason)}. All files were preserved.";
+            _logger.LogError(message);
+            await MarkTaskFailedQuietlyAsync(pageContext.Task.Id, message);
+            return;
+        }
+
         string destination = repairState.UpscaledMissingPagesCbzPath;
+        OriginalArchiveIndex protectedOriginals = await OriginalArchiveIndex.LoadForLibraryAsync(
+            dbContext,
+            library,
+            CancellationToken.None
+        );
+        ArchiveDecision destinationProtection = protectedOriginals.Evaluate(
+            destination,
+            chapter.Id,
+            operationTargetsOwnOriginal: false,
+            _logger
+        );
+        if (destinationProtection.Action != ArchiveMutationDecision.Proceed)
+        {
+            string message =
+                $"Refusing to assemble repaired output for task {pageContext.Task.Id}: destination {destination} was refused by the original archive protection: {destinationProtection.Reason}. All files were preserved.";
+            _logger.LogError(message);
+            await MarkTaskFailedQuietlyAsync(pageContext.Task.Id, message);
+            return;
+        }
+
         string? destinationDirectory = Path.GetDirectoryName(destination);
         if (destinationDirectory is not null)
         {
@@ -1910,11 +2271,105 @@ public partial class UpscalingDistributionService
             replacement.TempPath
         );
 
-        replacement.Commit(fileSystem);
+        // The repair work CBZ is committed under the alias-aware chapter gate with a permit, and
+        // never overwrites an existing differing temp: a same-path retry may keep a byte-identical
+        // archive, but anything else refuses and preserves the existing file instead of clobbering
+        // another attempt's output.
+        IDisposable gate = await ChapterArchiveWriteGate.AcquireExclusiveAsync(
+            [destination],
+            CancellationToken.None
+        );
+        IDisposable permit;
+        try
+        {
+            permit = ArchiveMutationPermit.CreateScope([destination]);
+        }
+        catch
+        {
+            gate.Dispose();
+            throw;
+        }
+
+        using (ArchiveMutationLease lease = new(gate, permit))
+        {
+            if (File.Exists(destination) || fileSystem.FileExists(destination))
+            {
+                if (!ArchiveFileSafety.FilesAreByteIdentical(replacement.TempPath, destination))
+                {
+                    string message =
+                        $"Refusing to overwrite the existing differing repair work archive '{destination}' for task {pageContext.Task.Id}; the existing archive was preserved.";
+                    _logger.LogError(message);
+                    throw new IOException(message);
+                }
+
+                _logger.LogInformation(
+                    "Repair work archive {Destination} for task {TaskId} already exists with identical bytes; keeping it.",
+                    destination,
+                    pageContext.Task.Id
+                );
+            }
+            else
+            {
+                replacement.CommitExclusive(fileSystem);
+                if (
+                    !File.Exists(destination)
+                    || File.Exists(replacement.TempPath)
+                    || fileSystem.FileExists(replacement.TempPath)
+                )
+                {
+                    throw new IOException(
+                        $"Committing the repair work archive to '{destination}' for task {pageContext.Task.Id} could not be verified."
+                    );
+                }
+            }
+        }
 
         // Runs HandleRepairTaskCompletion, which merges the missing pages into the existing
         // upscaled CBZ and marks the task complete.
         await taskProcessor.TaskCompleted(pageContext.Task.Id);
+    }
+
+    /// <summary>
+    /// True only when <paramref name="recoveryPath" /> names an existing durable
+    /// <c>.miwu-staged-*</c>/<c>.miwu-backup-*</c> artifact that is distinct from the caller's
+    /// transient build temp. The transient temp is owned by <see cref="AtomicFileReplacement" /> and
+    /// would be deleted on dispose, so it must never be treated as a durable recovery artifact.
+    /// </summary>
+    private static bool IsDurableRecoveryArtifact(
+        IFileSystem fileSystem,
+        string? recoveryPath,
+        string transientTempPath
+    )
+    {
+        if (string.IsNullOrWhiteSpace(recoveryPath) || string.IsNullOrWhiteSpace(transientTempPath))
+        {
+            return false;
+        }
+
+        try
+        {
+            string fullRecovery = Path.GetFullPath(recoveryPath);
+            string fullTemp = Path.GetFullPath(transientTempPath);
+            if (string.Equals(fullRecovery, fullTemp, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            string name = Path.GetFileName(fullRecovery);
+            if (
+                !TempSiblingPath.IsStagedSafetyName(name)
+                && !TempSiblingPath.IsBackupSafetyName(name)
+            )
+            {
+                return false;
+            }
+
+            return fileSystem.FileExists(fullRecovery) || File.Exists(fullRecovery);
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private async Task<Chapter?> LoadChapterAsync(int chapterId, CancellationToken ct) =>

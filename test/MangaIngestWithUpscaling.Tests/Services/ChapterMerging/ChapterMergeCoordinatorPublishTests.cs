@@ -67,13 +67,28 @@ public class ChapterMergeCoordinatorPublishTests : IDisposable
 
         await InvokeAddPartsAsync(coordinator);
 
-        (string source, string destination) = Assert.Single(moves);
+        (string source, string destination) = Assert.Single(moves, move =>
+            move.Destination == _mergedPath
+        );
         // A staging file under the system temp directory makes the publish a cross-device copy that
         // rewrites the chapter in place; beside the chapter it is a rename.
-        Assert.Equal(_mergedPath, destination);
         Assert.Equal(_seriesDir, Path.GetDirectoryName(source));
         Assert.StartsWith(".Chapter 12.merge.", Path.GetFileName(source));
         Assert.EndsWith(".tmp", source, StringComparison.Ordinal);
+
+        // The previous merged archive is preserved recoverably as a durable backup before publish;
+        // a failed publish can restore it, and on success it stays as the recovery copy.
+        (string backupSource, string backupDestination) = Assert.Single(moves, move =>
+            move.Destination != _mergedPath
+        );
+        Assert.Equal(_mergedPath, backupSource);
+        Assert.Equal(_seriesDir, Path.GetDirectoryName(backupDestination));
+        Assert.StartsWith(
+            TempSiblingPath.BackupSafetyPrefix,
+            Path.GetFileName(backupDestination),
+            StringComparison.Ordinal
+        );
+        Assert.True(File.Exists(backupDestination));
         AssertNoTempSibling();
 
         using var archive = ZipFile.OpenRead(_mergedPath);
@@ -81,8 +96,9 @@ public class ChapterMergeCoordinatorPublishTests : IDisposable
             ["0001.png", "0002.png", "0003.png", "0004.png"],
             archive.Entries.Select(e => e.FullName).OrderBy(n => n, StringComparer.Ordinal)
         );
-        // The parts were consumed exactly as before: the new part is gone and its pages were copied.
-        Assert.False(File.Exists(_newPartPath));
+        // The new part's pages were copied into the merged archive. Its file is only deleted by the
+        // caller after the database save succeeds, so it still exists here.
+        Assert.True(File.Exists(_newPartPath));
     }
 
     [Fact]
@@ -139,6 +155,89 @@ public class ChapterMergeCoordinatorPublishTests : IDisposable
         Assert.Equal(2, archive.Entries.Count);
     }
 
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task AddPartsToExistingMergedChapter_WhenProtectedMergedPathAliasesAnotherOriginal_RefusesAndPreserves()
+    {
+        Assert.SkipWhen(
+            OperatingSystem.IsWindows(),
+            "Symbolic links require elevated privileges on Windows."
+        );
+        CreateChapter(_newPartPath, "0001.png");
+        string otherOriginalPath = Path.Combine(_seriesDir, "Other.cbz");
+        CreateChapter(otherOriginalPath, "0001.png");
+        byte[] otherBefore = File.ReadAllBytes(otherOriginalPath);
+        try
+        {
+            File.CreateSymbolicLink(_mergedPath, otherOriginalPath);
+        }
+        catch (Exception ex)
+            when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            Assert.Skip("Symbolic links are not supported in this environment.");
+        }
+
+        byte[] mergedBefore = File.ReadAllBytes(_mergedPath);
+        Chapter chapter = CreateChapterEntity(_mergedPath, "Test Manga");
+        OriginalArchiveIndex index = OriginalArchiveIndex.FromEntries([
+            new OriginalArchiveEntry(chapter.Id, _mergedPath),
+            new OriginalArchiveEntry(chapter.Id + 1, otherOriginalPath),
+        ]);
+        ChapterMergeCoordinator coordinator = CreateCoordinator(
+            CreateRecordingFileSystem(new List<(string, string)>())
+        );
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            InvokeAddPartsAsync(coordinator, chapter, protectedOriginals: index)
+        );
+
+        Assert.Equal(mergedBefore, File.ReadAllBytes(_mergedPath));
+        Assert.Equal(otherBefore, File.ReadAllBytes(otherOriginalPath));
+        Assert.Empty(Directory.GetFiles(_seriesDir, TempSiblingPath.BackupSafetyPrefix + "*"));
+        AssertNoTempSibling();
+        Assert.True(File.Exists(_newPartPath));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task AddPartsToExistingMergedChapter_WhenIndexBecomesStaleWhileWaitingForGate_RefusesWithoutOverwriting()
+    {
+        CreateChapter(_mergedPath, "0001.png");
+        CreateChapter(_newPartPath, "0001.png");
+        byte[] before = File.ReadAllBytes(_mergedPath);
+        Chapter chapter = CreateChapterEntity(_mergedPath, "Test Manga");
+        OriginalArchiveIndex index = OriginalArchiveIndex.FromEntries([
+            new OriginalArchiveEntry(chapter.Id, _mergedPath),
+        ]);
+        ChapterMergeCoordinator coordinator = CreateCoordinator(
+            CreateRecordingFileSystem(new List<(string, string)>())
+        );
+        using IDisposable held = await ChapterArchiveWriteGate.AcquireExclusiveAsync(
+            [_mergedPath],
+            TestContext.Current.CancellationToken
+        );
+
+        Task merge = Task.Run(
+            () => InvokeAddPartsAsync(coordinator, chapter, protectedOriginals: index),
+            TestContext.Current.CancellationToken
+        );
+        await Task.Delay(TimeSpan.FromMilliseconds(300), TestContext.Current.CancellationToken);
+        Assert.False(merge.IsCompleted);
+
+        // The index goes stale while the merge sits behind the gate; the in-lock re-evaluation must
+        // reload (here impossible without a database) and refuse rather than overwrite the chapter.
+        index.Invalidate();
+        held.Dispose();
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            merge.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken)
+        );
+        Assert.Equal(before, File.ReadAllBytes(_mergedPath));
+        Assert.Empty(Directory.GetFiles(_seriesDir, TempSiblingPath.BackupSafetyPrefix + "*"));
+        AssertNoTempSibling();
+        Assert.True(File.Exists(_newPartPath));
+    }
+
     private ChapterMergeCoordinator CreateCoordinator(IFileSystem fileSystem) =>
         new(
             null!,
@@ -193,7 +292,7 @@ public class ChapterMergeCoordinatorPublishTests : IDisposable
         );
 
         // The same string the revert acquires its gate on.
-        (_, string destination) = Assert.Single(moves);
+        (_, string destination) = Assert.Single(moves, move => move.Destination == mergedPath);
         Assert.Equal(ChapterArchivePath.In(chapter, _library.NotUpscaledLibraryPath), destination);
         using var archive = ZipFile.OpenRead(mergedPath);
         Assert.Equal(2, archive.Entries.Count);
@@ -202,6 +301,7 @@ public class ChapterMergeCoordinatorPublishTests : IDisposable
     private Chapter CreateChapterEntity(string path, string mangaTitle) =>
         new()
         {
+            Id = 42,
             FileName = Path.GetFileName(path),
             RelativePath = Path.GetRelativePath(_libraryRoot, path),
             Manga = new Manga { PrimaryTitle = mangaTitle },
@@ -210,7 +310,8 @@ public class ChapterMergeCoordinatorPublishTests : IDisposable
     private async Task InvokeAddPartsAsync(
         ChapterMergeCoordinator coordinator,
         Chapter? chapter = null,
-        IEnumerable<OriginalChapterPart>? newParts = null
+        IEnumerable<OriginalChapterPart>? newParts = null,
+        OriginalArchiveIndex? protectedOriginals = null
     )
     {
         chapter ??= CreateChapterEntity(_mergedPath, "Test Manga");
@@ -221,6 +322,10 @@ public class ChapterMergeCoordinatorPublishTests : IDisposable
             "AddPartsToExistingMergedChapterAsync",
             BindingFlags.NonPublic | BindingFlags.Instance
         ) ?? throw new InvalidOperationException("AddPartsToExistingMergedChapterAsync is gone");
+
+        protectedOriginals ??= OriginalArchiveIndex.FromEntries([
+            new OriginalArchiveEntry(chapter.Id, ChapterArchivePath.In(chapter, _libraryRoot)),
+        ]);
 
         var task = (Task)
             method.Invoke(
@@ -235,8 +340,9 @@ public class ChapterMergeCoordinatorPublishTests : IDisposable
                     // the title, which is the spelling this test exists to keep out of the gate key.
                     Path.Combine(
                         _libraryRoot,
-                        PathEscaper.EscapeFileName(chapter.Manga.PrimaryTitle!)
+                        PathEscaper.EscapeDirectoryName(chapter.Manga.PrimaryTitle!)
                     ),
+                    protectedOriginals,
                     TestContext.Current.CancellationToken,
                 }
             )!;

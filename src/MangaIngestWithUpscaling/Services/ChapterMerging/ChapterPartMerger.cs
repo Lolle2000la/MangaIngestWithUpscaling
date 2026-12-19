@@ -3,6 +3,7 @@ using System.Text.RegularExpressions;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Shared.Constants;
+using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.ChapterRecognition;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
@@ -10,12 +11,71 @@ using Microsoft.Extensions.Localization;
 
 namespace MangaIngestWithUpscaling.Services.ChapterMerging;
 
+/// <summary>
+///     Publish-time safety context threaded from a caller that owns the database/library graph into the
+///     part merger. When present the merged archive is only published under the exclusive chapter gate
+///     after the destination has been validated under the library root and against the protected
+///     original archive index (reloaded when stale), and never overwrites an existing entry.
+/// </summary>
+public sealed record MergePublishGuard(
+    string LibraryRoot,
+    OriginalArchiveIndex? ProtectedOriginals,
+    int OwnerChapterId = 0,
+    bool OperationTargetsOwnOriginal = false,
+    Func<CancellationToken, Task<OriginalArchiveIndex>>? ReloadProtectedOriginals = null
+);
+
+/// <summary>
+///     Guarded overloads of <see cref="IChapterPartMerger" />. Kept as a separate interface so callers can
+///     pass the protected-original context without changing the established <see cref="IChapterPartMerger" />
+///     signatures that test substitutes target.
+/// </summary>
+public interface IChapterPartMergerGuarded : IChapterPartMerger
+{
+    Task<ChapterMergeResult> ProcessChapterMergingAsync(
+        List<FoundChapter> chapters,
+        string basePath,
+        string outputPath,
+        string seriesTitle,
+        HashSet<string> existingChapterNumbers,
+        Func<FoundChapter, string>? getActualFilePath,
+        CancellationToken cancellationToken,
+        MergePublishGuard? publishGuard
+    );
+
+    Task<ChapterMergeResult> ProcessExistingChapterPartsAsync(
+        List<Chapter> existingChapters,
+        string libraryPath,
+        string seriesTitle,
+        HashSet<string> existingChapterNumbers,
+        HashSet<int> excludeMergedChapterIds,
+        HashSet<string> existingMergedBaseNumbers,
+        Dictionary<string, List<string>> existingMergedParts,
+        CancellationToken cancellationToken,
+        MergePublishGuard? publishGuard
+    );
+
+    Task<(
+        FoundChapter mergedChapter,
+        List<OriginalChapterPart> originalParts
+    )> MergeChapterPartsAsync(
+        List<FoundChapter> chapterParts,
+        string basePath,
+        string outputPath,
+        string baseChapterNumber,
+        ExtractedMetadata targetMetadata,
+        Func<FoundChapter, string>? getActualFilePath,
+        CancellationToken cancellationToken,
+        MergePublishGuard? publishGuard
+    );
+}
+
 [RegisterScoped]
 public partial class ChapterPartMerger(
     IMetadataHandlingService metadataHandling,
     IStringLocalizer<ChapterPartMerger> localizer,
     ILogger<ChapterPartMerger> logger
-) : IChapterPartMerger
+) : IChapterPartMergerGuarded
 {
     private const decimal ChapterPartIncrement = 0.1m;
     private const decimal DecimalComparisonTolerance = 0.001m;
@@ -277,7 +337,7 @@ public partial class ChapterPartMerger(
         return result;
     }
 
-    public async Task<ChapterMergeResult> ProcessChapterMergingAsync(
+    public Task<ChapterMergeResult> ProcessChapterMergingAsync(
         List<FoundChapter> chapters,
         string basePath,
         string outputPath,
@@ -285,6 +345,27 @@ public partial class ChapterPartMerger(
         HashSet<string> existingChapterNumbers,
         Func<FoundChapter, string>? getActualFilePath = null,
         CancellationToken cancellationToken = default
+    ) =>
+        ProcessChapterMergingAsync(
+            chapters,
+            basePath,
+            outputPath,
+            seriesTitle,
+            existingChapterNumbers,
+            getActualFilePath,
+            cancellationToken,
+            publishGuard: null
+        );
+
+    public async Task<ChapterMergeResult> ProcessChapterMergingAsync(
+        List<FoundChapter> chapters,
+        string basePath,
+        string outputPath,
+        string seriesTitle,
+        HashSet<string> existingChapterNumbers,
+        Func<FoundChapter, string>? getActualFilePath,
+        CancellationToken cancellationToken,
+        MergePublishGuard? publishGuard
     )
     {
         try
@@ -308,7 +389,6 @@ public partial class ChapterPartMerger(
             var processedChapters = new List<FoundChapter>();
             var mergeInformation = new List<MergeInfo>();
             var processedChapterPaths = new HashSet<string>();
-            var originalFilesToDelete = new List<string>();
 
             logger.LogInformation(
                 "Processing {GroupCount} groups of chapter parts for merging",
@@ -346,20 +426,18 @@ public partial class ChapterPartMerger(
                         baseNumber,
                         targetMetadata,
                         getActualFilePath,
-                        cancellationToken
+                        cancellationToken,
+                        publishGuard
                     );
 
                     processedChapters.Add(mergedChapter);
                     mergeInformation.Add(new MergeInfo(mergedChapter, originalParts, baseNumber));
 
-                    // Mark these chapter parts as processed and schedule for deletion
+                    // Mark these chapter parts as processed. The input part files are left intact here:
+                    // the caller deletes them only after the database changes persist.
                     foreach (FoundChapter part in chapterParts)
                     {
                         processedChapterPaths.Add(part.RelativePath);
-                        // Use the same path resolution logic that was used for reading the file
-                        string actualFilePath = getActualFilePath?.Invoke(part)
-                            ?? Path.Combine(basePath, part.RelativePath);
-                        originalFilesToDelete.Add(actualFilePath);
                     }
 
                     logger.LogInformation(
@@ -397,37 +475,6 @@ public partial class ChapterPartMerger(
                 }
             }
 
-            // Delete original chapter part files after successful merging
-            foreach (string filePath in originalFilesToDelete)
-            {
-                try
-                {
-                    if (File.Exists(filePath))
-                    {
-                        File.Delete(filePath);
-                        logger.LogInformation(
-                            "Deleted original chapter part file: {FilePath}",
-                            filePath
-                        );
-                    }
-                    else
-                    {
-                        logger.LogWarning(
-                            "Original chapter part file not found for deletion: {FilePath}",
-                            filePath
-                        );
-                    }
-                }
-                catch (Exception ex)
-                {
-                    logger.LogError(
-                        ex,
-                        "Failed to delete original chapter part file: {FilePath}",
-                        filePath
-                    );
-                }
-            }
-
             logger.LogInformation(
                 "Chapter merging completed. Processed {OriginalCount} chapters, resulted in {FinalCount} chapters with {MergeCount} merges performed",
                 chapters.Count,
@@ -444,7 +491,7 @@ public partial class ChapterPartMerger(
         }
     }
 
-    public async Task<ChapterMergeResult> ProcessExistingChapterPartsAsync(
+    public Task<ChapterMergeResult> ProcessExistingChapterPartsAsync(
         List<Chapter> existingChapters,
         string libraryPath,
         string seriesTitle,
@@ -453,6 +500,29 @@ public partial class ChapterPartMerger(
         HashSet<string> existingMergedBaseNumbers,
         Dictionary<string, List<string>> existingMergedParts,
         CancellationToken cancellationToken = default
+    ) =>
+        ProcessExistingChapterPartsAsync(
+            existingChapters,
+            libraryPath,
+            seriesTitle,
+            existingChapterNumbers,
+            excludeMergedChapterIds,
+            existingMergedBaseNumbers,
+            existingMergedParts,
+            cancellationToken,
+            publishGuard: null
+        );
+
+    public async Task<ChapterMergeResult> ProcessExistingChapterPartsAsync(
+        List<Chapter> existingChapters,
+        string libraryPath,
+        string seriesTitle,
+        HashSet<string> existingChapterNumbers,
+        HashSet<int> excludeMergedChapterIds,
+        HashSet<string> existingMergedBaseNumbers,
+        Dictionary<string, List<string>> existingMergedParts,
+        CancellationToken cancellationToken,
+        MergePublishGuard? publishGuard
     )
     {
         try
@@ -567,7 +637,8 @@ public partial class ChapterPartMerger(
                         baseNumber,
                         targetMetadata,
                         null, // For existing chapter merging, paths should be correct already
-                        cancellationToken
+                        cancellationToken,
+                        publishGuard
                     );
 
                     // Fix the RelativePath to be relative to library root instead of series directory.
@@ -686,7 +757,7 @@ public partial class ChapterPartMerger(
         }
     }
 
-    public async Task<(
+    public Task<(
         FoundChapter mergedChapter,
         List<OriginalChapterPart> originalParts
     )> MergeChapterPartsAsync(
@@ -697,6 +768,30 @@ public partial class ChapterPartMerger(
         ExtractedMetadata targetMetadata,
         Func<FoundChapter, string>? getActualFilePath = null,
         CancellationToken cancellationToken = default
+    ) =>
+        MergeChapterPartsAsync(
+            chapterParts,
+            basePath,
+            outputPath,
+            baseChapterNumber,
+            targetMetadata,
+            getActualFilePath,
+            cancellationToken,
+            publishGuard: null
+        );
+
+    public async Task<(
+        FoundChapter mergedChapter,
+        List<OriginalChapterPart> originalParts
+    )> MergeChapterPartsAsync(
+        List<FoundChapter> chapterParts,
+        string basePath,
+        string outputPath,
+        string baseChapterNumber,
+        ExtractedMetadata targetMetadata,
+        Func<FoundChapter, string>? getActualFilePath,
+        CancellationToken cancellationToken,
+        MergePublishGuard? publishGuard
     )
     {
         if (!chapterParts.Any())
@@ -722,9 +817,48 @@ public partial class ChapterPartMerger(
             throw new ArgumentException("No valid chapter parts found", nameof(chapterParts));
         }
 
+        // Normalise through the same correction the metadata writer applies, so the written
+        // ComicInfo.xml and the returned chapter metadata agree on the corrected chapter number.
+        targetMetadata = targetMetadata.CheckAndCorrect();
+
         var originalParts = new List<OriginalChapterPart>();
         string mergedFileName = GenerateMergedFileName(chapterParts.First(), baseChapterNumber);
         string finalMergedFilePath = Path.Combine(outputPath, mergedFileName);
+
+        if (publishGuard is not null)
+        {
+            if (
+                string.IsNullOrWhiteSpace(publishGuard.LibraryRoot)
+                || !PhysicalPathResolver.TryNormalizeFullPath(
+                    publishGuard.LibraryRoot,
+                    out string normalizedRoot
+                )
+                || !Directory.Exists(normalizedRoot)
+            )
+            {
+                throw new InvalidOperationException(
+                    $"Refusing to publish merged chapter '{mergedFileName}': the library root '{publishGuard.LibraryRoot}' is missing or invalid. No files were changed."
+                );
+            }
+
+            string relativeOutput = Path.GetRelativePath(normalizedRoot, finalMergedFilePath);
+            if (
+                !ChapterArchivePath.TryResolveForMutation(
+                    normalizedRoot,
+                    relativeOutput,
+                    out string validatedOutput,
+                    out string validationError
+                )
+            )
+            {
+                throw new InvalidOperationException(
+                    $"Refusing to publish merged chapter '{finalMergedFilePath}': {validationError}. No files were changed."
+                );
+            }
+
+            finalMergedFilePath = validatedOutput;
+            outputPath = Path.GetDirectoryName(finalMergedFilePath) ?? outputPath;
+        }
 
         logger.LogInformation(
             "Attempting to create merged file: {MergedFileName} at path: {MergedFilePath}",
@@ -732,7 +866,10 @@ public partial class ChapterPartMerger(
             finalMergedFilePath
         );
 
-        if (File.Exists(finalMergedFilePath))
+        if (
+            File.Exists(finalMergedFilePath)
+            || new FileInfo(finalMergedFilePath).LinkTarget is not null
+        )
         {
             logger.LogWarning(
                 "Merge-target file {MergedFile} already exists at {MergedFilePath}. "
@@ -753,16 +890,19 @@ public partial class ChapterPartMerger(
             );
         }
 
-        // Create temporary directory for merge operation
-        string tempDirectory = Path.Combine(Path.GetTempPath(), $"manga_merge_{Guid.NewGuid():N}");
-        string tempMergedFilePath = Path.Combine(tempDirectory, mergedFileName);
+        // Build the replacement beside the destination so the publish is a same-directory rename,
+        // never a cross-device copy from the system temp directory.
+        Directory.CreateDirectory(outputPath);
+        string tempMergedFilePath = TempSiblingPath.For(finalMergedFilePath, "merge");
 
         try
         {
-            // The directory holds a whole merged chapter's private page bytes; create it owner-only
-            // rather than letting Directory.CreateDirectory honour the process umask.
-            DirectoryPermissions.CreateDirectoryRestricted(tempDirectory, logger);
-            logger.LogDebug("Created temporary merge directory: {TempDirectory}", tempDirectory);
+            using AtomicFileReplacement replacement = AtomicFileReplacement.BeginWithTempPath(
+                finalMergedFilePath,
+                tempMergedFilePath,
+                logger
+            );
+            tempMergedFilePath = replacement.TempPath;
 
             // Create the merged CBZ file in temporary location
             await using (
@@ -900,16 +1040,173 @@ public partial class ChapterPartMerger(
                 }
             }
 
-            // Update the merged CBZ's ComicInfo.xml with the target metadata
-            await metadataHandling.WriteComicInfoAsync(tempMergedFilePath, targetMetadata);
+            // Update the merged CBZ's ComicInfo.xml with the target metadata. The staging temp is
+            // a recognised archive path in the metadata service (a sibling `.cbz.tmp` replacement),
+            // so a real metadata service writes into it instead of silently ignoring the path.
+            Task? writeTask = metadataHandling.WriteComicInfoAsync(
+                tempMergedFilePath,
+                targetMetadata
+            );
+            if (writeTask is null)
+            {
+                throw new InvalidOperationException(
+                    $"Could not write metadata for merged chapter '{mergedFileName}': the metadata write returned no task. No merged archive was published."
+                );
+            }
 
-            // Ensure the output directory exists
-            Directory.CreateDirectory(outputPath);
+            await writeTask;
 
-            // Move the successfully created file from temp to final location
-            File.Move(tempMergedFilePath, finalMergedFilePath);
+            // Verify the metadata rewrite left the staging archive readable before publishing it.
+            try
+            {
+                await using ZipArchive metadataCheck = await ZipFile.OpenReadAsync(
+                    tempMergedFilePath,
+                    cancellationToken
+                );
+                _ = metadataCheck.Entries.Count;
+            }
+            catch (Exception ex) when (ex is InvalidDataException or IOException)
+            {
+                throw new InvalidOperationException(
+                    $"The merged chapter '{mergedFileName}' staging archive '{tempMergedFilePath}' could not be read after writing its metadata: {ex.Message}. No merged archive was published.",
+                    ex
+                );
+            }
+
+            // The real metadata service is expected to persist exactly the normalised target
+            // metadata; never publish a merged archive whose metadata write silently did nothing.
+            if (metadataHandling is MetadataHandlingService)
+            {
+                ComicInfoReadResult written = await metadataHandling.ReadComicInfoAsync(
+                    tempMergedFilePath
+                );
+                bool matches =
+                    written.HasComicInfo
+                    && string.Equals(
+                        written.Metadata.Series ?? string.Empty,
+                        targetMetadata.Series ?? string.Empty,
+                        StringComparison.Ordinal
+                    )
+                    && string.Equals(
+                        written.Metadata.ChapterTitle ?? string.Empty,
+                        targetMetadata.ChapterTitle ?? string.Empty,
+                        StringComparison.Ordinal
+                    )
+                    && string.Equals(
+                        written.Metadata.Number ?? string.Empty,
+                        targetMetadata.Number ?? string.Empty,
+                        StringComparison.Ordinal
+                    );
+                if (!matches)
+                {
+                    throw new InvalidOperationException(
+                        $"The merged chapter '{mergedFileName}' staging archive '{tempMergedFilePath}' does not carry the expected metadata after the write (expected Series='{targetMetadata.Series}', Title='{targetMetadata.ChapterTitle}', Number='{targetMetadata.Number}'). No merged archive was published."
+                    );
+                }
+            }
+
+            // Publish under the alias-aware exclusive chapter gate, re-validating the protected
+            // originals under the lock, and never overwriting an existing/differing destination.
+            using IDisposable gate = await ChapterArchiveWriteGate.AcquireExclusiveAsync(
+                [finalMergedFilePath, tempMergedFilePath],
+                cancellationToken
+            );
+            using IDisposable permit = ArchiveMutationPermit.CreateScope([
+                finalMergedFilePath,
+                tempMergedFilePath,
+            ]);
+
+            if (publishGuard is not null)
+            {
+                OriginalArchiveIndex? protectedOriginals = publishGuard.ProtectedOriginals;
+                if (protectedOriginals is null || protectedOriginals.IsStale)
+                {
+                    if (publishGuard.ReloadProtectedOriginals is not null)
+                    {
+                        protectedOriginals = await publishGuard.ReloadProtectedOriginals(
+                            cancellationToken
+                        );
+                    }
+                }
+
+                if (
+                    protectedOriginals is null
+                    || !protectedOriginals.IsComplete
+                    || protectedOriginals.IsStale
+                )
+                {
+                    throw new InvalidOperationException(
+                        $"Refusing to publish merged chapter '{finalMergedFilePath}': the original archive index is incomplete or stale ({protectedOriginals?.FailureReason ?? "reload failed"}). No files were changed."
+                    );
+                }
+
+                ArchiveDecision decision = protectedOriginals.Evaluate(
+                    finalMergedFilePath,
+                    publishGuard.OwnerChapterId,
+                    publishGuard.OperationTargetsOwnOriginal,
+                    logger
+                );
+                if (decision.Action != ArchiveMutationDecision.Proceed)
+                {
+                    throw new InvalidOperationException(
+                        $"Refusing to publish merged chapter '{finalMergedFilePath}': {decision.Reason}. No files were changed."
+                    );
+                }
+            }
+
+            if (
+                File.Exists(finalMergedFilePath)
+                || new FileInfo(finalMergedFilePath).LinkTarget is not null
+            )
+            {
+                throw new InvalidOperationException(
+                    localizer[
+                        "Error_MergeTargetFileExists",
+                        mergedFileName,
+                        finalMergedFilePath,
+                        Path.GetDirectoryName(finalMergedFilePath) ?? "Unknown directory"
+                    ]
+                );
+            }
+
+            if (
+                ArchiveFileSafety.ClassifyPathIdentity(finalMergedFilePath, tempMergedFilePath)
+                != PathIdentity.Different
+            )
+            {
+                throw new InvalidOperationException(
+                    $"Refusing to publish merged chapter '{finalMergedFilePath}': the destination and its staging temp could not be proven distinct. No files were changed."
+                );
+            }
+
+            // Exclusive publish: fails if anything appeared at the destination.
+            replacement.CommitExclusive();
+
+            bool publishedExists = File.Exists(finalMergedFilePath);
+            bool tempStillExists = File.Exists(tempMergedFilePath);
+            bool readable = false;
+            if (publishedExists)
+            {
+                try
+                {
+                    using FileStream probe = File.OpenRead(finalMergedFilePath);
+                    readable = probe.ReadByte() >= 0 || probe.Length == 0;
+                }
+                catch
+                {
+                    readable = false;
+                }
+            }
+
+            if (!publishedExists || !readable || tempStillExists)
+            {
+                throw new InvalidOperationException(
+                    $"Publishing merged chapter '{finalMergedFilePath}' could not be verified (exists: {publishedExists}, readable: {readable}, source temp remains: {tempStillExists}); the destination was not overwritten and recovery is required."
+                );
+            }
+
             logger.LogDebug(
-                "Moved merged file from temporary location to final path: {FinalPath}",
+                "Published merged file from sibling temp to final path: {FinalPath}",
                 finalMergedFilePath
             );
 
@@ -937,29 +1234,6 @@ public partial class ChapterPartMerger(
             );
             throw;
         }
-        finally
-        {
-            // Clean up temporary directory and any files that may have been created
-            try
-            {
-                if (Directory.Exists(tempDirectory))
-                {
-                    Directory.Delete(tempDirectory, true);
-                    logger.LogDebug(
-                        "Cleaned up temporary merge directory: {TempDirectory}",
-                        tempDirectory
-                    );
-                }
-            }
-            catch (Exception cleanupEx)
-            {
-                logger.LogWarning(
-                    cleanupEx,
-                    "Failed to clean up temporary merge directory: {TempDirectory}",
-                    tempDirectory
-                );
-            }
-        }
     }
 
     public async Task<List<FoundChapter>> RestoreChapterPartsAsync(
@@ -969,6 +1243,21 @@ public partial class ChapterPartMerger(
         CancellationToken cancellationToken = default
     )
     {
+        if (
+            string.IsNullOrWhiteSpace(outputDirectory)
+            || !Path.IsPathRooted(outputDirectory)
+            || !PhysicalPathResolver.TryNormalizeFullPath(
+                outputDirectory,
+                out string normalizedOutputDirectory
+            )
+            || !Directory.Exists(normalizedOutputDirectory)
+        )
+        {
+            throw new InvalidOperationException(
+                $"Refusing to restore chapter parts: the output directory '{outputDirectory}' is empty, not absolute, invalid or missing. No files were changed."
+            );
+        }
+
         var restoredChapters = new List<FoundChapter>();
 
         await using (
@@ -980,15 +1269,57 @@ public partial class ChapterPartMerger(
         {
             foreach (OriginalChapterPart originalPart in originalParts)
             {
-                string partPath = Path.Combine(outputDirectory, originalPart.FileName);
+                if (
+                    !ChapterArchivePath.TryResolveForMutation(
+                        normalizedOutputDirectory,
+                        originalPart.FileName,
+                        out string partPath,
+                        out string partPathError
+                    )
+                )
+                {
+                    throw new InvalidOperationException(
+                        $"Refusing to restore chapter part '{originalPart.FileName}': {partPathError}. No files were changed."
+                    );
+                }
 
-                // Not gated: Create opens with FileMode.CreateNew, so an existing part fails the restore
-                // instead of being truncated, and the only writer of a fresh part path is the revert,
-                // which holds the merged chapter's gate.
-                // Create the individual part CBZ
+                // Build the restored part in a sibling staging temp and publish it exclusively;
+                // the live path is never opened for writing, so an existing part is preserved and
+                // a failure cannot leave a truncated/partial live archive.
+                using AtomicFileReplacement replacement = AtomicFileReplacement.Begin(
+                    partPath,
+                    "restore",
+                    logger
+                );
+                string stagedPartPath = replacement.TempPath;
+
+                using IDisposable gate = await ChapterArchiveWriteGate.AcquireExclusiveAsync(
+                    [partPath, stagedPartPath],
+                    cancellationToken
+                );
+                using IDisposable permit = ArchiveMutationPermit.CreateScope([
+                    partPath,
+                    stagedPartPath,
+                ]);
+
+                if (PathEntryExists(partPath))
+                {
+                    throw new IOException(
+                        $"Refusing to restore chapter part '{partPath}': the path already exists and will not be overwritten."
+                    );
+                }
+
+                if (PathEntryExists(stagedPartPath))
+                {
+                    throw new IOException(
+                        $"Refusing to restore chapter part '{partPath}': the staging path '{stagedPartPath}' already exists."
+                    );
+                }
+
+                // Create the individual part CBZ in the staging temp.
                 await using (
                     ZipArchive partArchive = await ZipFile.OpenAsync(
-                        partPath,
+                        stagedPartPath,
                         ZipArchiveMode.Create,
                         cancellationToken
                     )
@@ -1087,10 +1418,37 @@ public partial class ChapterPartMerger(
                     }
                 }
 
+                // Verify the staged archive is a complete readable ZIP before publishing.
+                try
+                {
+                    await using ZipArchive stagedCheck = await ZipFile.OpenReadAsync(
+                        stagedPartPath,
+                        cancellationToken
+                    );
+                    _ = stagedCheck.Entries.Count;
+                }
+                catch (Exception ex) when (ex is InvalidDataException or IOException)
+                {
+                    throw new IOException(
+                        $"Refusing to publish restored chapter part '{partPath}': the staged archive '{stagedPartPath}' is not readable: {ex.Message}",
+                        ex
+                    );
+                }
+
+                // Exclusive publish: fails if anything appeared at the destination.
+                replacement.CommitExclusive();
+
+                if (!File.Exists(partPath) || PathEntryExists(stagedPartPath))
+                {
+                    throw new IOException(
+                        $"Publishing restored chapter part '{partPath}' could not be verified (target exists: {File.Exists(partPath)}, staging temp remains: {PathEntryExists(stagedPartPath)})."
+                    );
+                }
+
                 restoredChapters.Add(
                     new FoundChapter(
                         originalPart.FileName,
-                        Path.GetRelativePath(outputDirectory, partPath),
+                        Path.GetRelativePath(normalizedOutputDirectory, partPath),
                         ChapterStorageType.Cbz,
                         originalPart.Metadata
                     )
@@ -1105,6 +1463,24 @@ public partial class ChapterPartMerger(
         );
 
         return restoredChapters;
+    }
+
+    private static bool PathEntryExists(string path)
+    {
+        try
+        {
+            if (File.Exists(path) || Directory.Exists(path))
+            {
+                return true;
+            }
+
+            return new FileInfo(path).LinkTarget is not null;
+        }
+        catch
+        {
+            // Fail closed: an entry that cannot be inspected is not proven absent.
+            return true;
+        }
     }
 
     /// <summary>

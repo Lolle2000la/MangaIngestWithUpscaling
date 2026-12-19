@@ -54,7 +54,42 @@ public class UpscalerJsonHandlingService(
         return null;
     }
 
-    public async Task WriteUpscalerJsonAsync(
+    /// <inheritdoc />
+    public async Task WriteUpscalerJsonToStagingFileAsync(
+        string stagingFilePath,
+        UpscalerProfile profile,
+        CancellationToken cancellationToken
+    )
+    {
+        if (!IsStagingFilePath(stagingFilePath))
+        {
+            throw new ArgumentException(
+                "WriteUpscalerJsonToStagingFileAsync only accepts a dot-prefixed .tmp staging sibling; "
+                    + "use WriteUpscalerJsonToChapterAsync for a live chapter archive.",
+                nameof(stagingFilePath)
+            );
+        }
+
+        if (!File.Exists(stagingFilePath))
+        {
+            return;
+        }
+
+        await using ZipArchive archive = await ZipFile.OpenAsync(
+            stagingFilePath,
+            ZipArchiveMode.Update,
+            cancellationToken
+        );
+        await WriteUpscalerJsonAsync(archive, profile, cancellationToken);
+    }
+
+    /// <summary>
+    ///     Raw in-place rewrite. Kept internal so callers outside Shared cannot bypass publication
+    ///     safety on a live chapter; staging callers use
+    ///     <see cref="WriteUpscalerJsonToStagingFileAsync" /> and live chapter writers use
+    ///     <see cref="WriteUpscalerJsonToChapterAsync" />.
+    /// </summary>
+    internal async Task WriteUpscalerJsonAsync(
         string cbzFilePath,
         UpscalerProfile profile,
         CancellationToken cancellationToken
@@ -71,6 +106,19 @@ public class UpscalerJsonHandlingService(
             cancellationToken
         );
         await WriteUpscalerJsonAsync(archive, profile, cancellationToken);
+    }
+
+    private static bool IsStagingFilePath(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return false;
+        }
+
+        string name = Path.GetFileName(path);
+        return name.StartsWith('.')
+            && name.EndsWith(".tmp", StringComparison.Ordinal)
+            && !name.EndsWith(".cbz", StringComparison.OrdinalIgnoreCase);
     }
 
     /// <inheritdoc />

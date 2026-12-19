@@ -4,6 +4,7 @@ using System.Threading.Channels;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Services.LibraryFiltering;
 using MangaIngestWithUpscaling.Shared.Constants;
+using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.ChapterRecognition;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 
@@ -272,6 +273,14 @@ public class ChapterInIngestRecognitionService(
         {
             foreach (FileSystemInfo entry in directory.EnumerateFileSystemInfos())
             {
+                if (IsExcludedEntryName(entry.Name))
+                {
+                    // Safety artifacts and stale replacement temps belong to an interrupted
+                    // publish or recovery flow, never a chapter. Skipping the whole entry keeps
+                    // both the artifact and any directory it sits in out of recognition.
+                    continue;
+                }
+
                 if (entry is DirectoryInfo child)
                 {
                     // Never follow links: a linked folder must not become a chapter.
@@ -323,6 +332,10 @@ public class ChapterInIngestRecognitionService(
         );
         return subtreeHasImage;
     }
+
+    private static bool IsExcludedEntryName(string name) =>
+        name.StartsWith(TempSiblingPath.SafetyTempPrefix, StringComparison.Ordinal)
+        || TempSiblingPath.IsReplacementName(name);
 
     private static bool HasSelectedAncestor(string relativePath, HashSet<string> selectedPaths)
     {

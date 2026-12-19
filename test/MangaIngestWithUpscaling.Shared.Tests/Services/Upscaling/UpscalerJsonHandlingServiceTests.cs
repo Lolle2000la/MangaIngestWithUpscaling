@@ -153,6 +153,51 @@ public class UpscalerJsonHandlingServiceTests : IDisposable
         Assert.Contains(archive.Entries, e => e.FullName == "upscaler.json");
     }
 
+    [Fact]
+    public async Task WriteUpscalerJsonToStagingFileAsync_WhenGivenALiveCbzPath_Refuses()
+    {
+        CreateChapter();
+
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            _service.WriteUpscalerJsonToStagingFileAsync(
+                _chapterPath,
+                CreateProfile("Test Profile"),
+                TestContext.Current.CancellationToken
+            )
+        );
+
+        // A live chapter must only be touched through the gated publish path, never an in-place write.
+        using var archive = ZipFile.OpenRead(_chapterPath);
+        Assert.DoesNotContain(archive.Entries, e => e.FullName == "upscaler.json");
+        AssertNoTempSibling();
+    }
+
+    [Fact]
+    public async Task WriteUpscalerJsonToStagingFileAsync_WritesTheStagingArchiveInPlace()
+    {
+        string stagingPath = Path.Combine(_chapterDir, ".Chapter 1.upscaled.abc123.cbz.tmp");
+        using (var archive = ZipFile.Open(stagingPath, ZipArchiveMode.Create))
+        using (Stream page = archive.CreateEntry("page001.jpg").Open())
+        {
+            page.Write(PageBytes);
+        }
+
+        await _service.WriteUpscalerJsonToStagingFileAsync(
+            stagingPath,
+            CreateProfile("Test Profile"),
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.True(File.Exists(stagingPath));
+        Assert.Empty(_fileSystem.Moves);
+        using var written = ZipFile.OpenRead(stagingPath);
+        Assert.Equal(["page001.jpg", "upscaler.json"], written.Entries.Select(e => e.FullName));
+        using Stream json = written.GetEntry("upscaler.json")!.Open();
+        using var reader = new StreamReader(json);
+        string text = await reader.ReadToEndAsync(TestContext.Current.CancellationToken);
+        Assert.Contains("Test Profile", text, StringComparison.Ordinal);
+    }
+
     private void CreateChapter(params (string Name, byte[] Data)[] extraEntries)
     {
         using var archive = ZipFile.Open(_chapterPath, ZipArchiveMode.Create);

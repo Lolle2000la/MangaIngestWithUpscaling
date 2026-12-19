@@ -1,0 +1,1602 @@
+using System.Globalization;
+using System.IO.Compression;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
+using MangaIngestWithUpscaling.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Helpers;
+using MangaIngestWithUpscaling.Shared.Constants;
+using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Shared.Helpers;
+using MangaIngestWithUpscaling.Shared.Services.FileSystem;
+using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
+using Microsoft.Extensions.Logging;
+
+namespace MangaIngestWithUpscaling.Services.MetadataHandling;
+
+/// <summary>
+/// Keeps an upscaled chapter archive in line with the series title and relative path recorded on
+/// its <see cref="Chapter"/> row. A rename can race an ongoing local or remote upscale, leaving a
+/// stale <c>ComicInfo.xml</c> or an archive stranded under the old title directory; these helpers
+/// reconcile those files without overwriting a valid archive at the canonical target path.
+/// </summary>
+public static class UpscaledChapterFileHelper
+{
+    /// <summary>
+    /// Ensures the archive's ComicInfo.xml carries <paramref name="expectedSeries"/> and has a
+    /// corrected chapter number. Delegates to the mutation boundary so the write runs under the
+    /// alias-aware chapter gate. Returns a structured result: a null read task/result, null write
+    /// task or any read/write exception is <see cref="MetadataEnsureStatus.Failed" />, never
+    /// <see cref="MetadataEnsureStatus.AlreadyCorrect" /> or <see cref="MetadataEnsureStatus.Updated" />.
+    /// When <paramref name="protectedOriginals" /> is provided, the path is evaluated against the
+    /// original archive index before and inside the gate.
+    /// </summary>
+    public static Task<MetadataEnsureResult> EnsureSeriesMetadataAsync(
+        IMetadataHandlingService metadataHandling,
+        ILogger logger,
+        string filePath,
+        string expectedSeries,
+        CancellationToken cancellationToken = default,
+        OriginalArchiveIndex? protectedOriginals = null,
+        int? ownerChapterId = null,
+        bool operationTargetsOwnOriginal = false
+    ) =>
+        ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
+            metadataHandling,
+            logger,
+            filePath,
+            expectedSeries,
+            cancellationToken,
+            protectedOriginals,
+            ownerChapterId,
+            operationTargetsOwnOriginal
+        );
+
+    /// <summary>
+    /// Moves an upscaled archive from <paramref name="sourcePath"/> to <paramref name="targetPath"/>
+    /// and reconciles metadata through the mutation boundary: containment/original-archive
+    /// protection, an exclusive gate plus permit, identity classification, and structured outcomes.
+    /// The helper never overwrites an existing path and never claims success for failed metadata,
+    /// unverified targets, aliased paths or differing bytes.
+    /// </summary>
+    public static async Task<UpscaledFileReconciliationResult> MoveUpscaledFileWithReconciliationAsync(
+        IFileSystem fileSystem,
+        IMetadataHandlingService metadataHandling,
+        ILogger logger,
+        Chapter chapter,
+        string sourcePath,
+        string targetPath,
+        string expectedSeries,
+        CancellationToken cancellationToken = default,
+        IReadOnlyCollection<string>? ownedSeriesTitles = null,
+        OriginalArchiveIndex? protectedOriginals = null,
+        string? sourceLibraryRootOverride = null
+    )
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (string.IsNullOrWhiteSpace(sourcePath) || string.IsNullOrWhiteSpace(targetPath))
+        {
+            string reason =
+                $"the source or target path is empty (source: '{sourcePath}', target: '{targetPath}')";
+            logger.LogWarning(
+                "Refusing to reconcile upscaled chapter {ChapterId} because {Reason}.",
+                chapter.Id,
+                reason
+            );
+            return UpscaledFileReconciliationResult.Refused(reason);
+        }
+
+        OriginalArchiveIndex originals = protectedOriginals
+            ?? OriginalArchiveIndex.FromSingleChapter(chapter);
+        int ownerChapterId = chapter.Id;
+
+        ArchiveDecision sourcePre = originals.Evaluate(
+            sourcePath,
+            ownerChapterId,
+            operationTargetsOwnOriginal: false,
+            logger
+        );
+        if (sourcePre.Action != ArchiveMutationDecision.Proceed)
+        {
+            return UpscaledFileReconciliationResult.Refused(sourcePre.Reason);
+        }
+
+        ArchiveDecision targetPre = originals.Evaluate(
+            targetPath,
+            ownerChapterId,
+            operationTargetsOwnOriginal: false,
+            logger
+        );
+        if (targetPre.Action != ArchiveMutationDecision.Proceed)
+        {
+            return UpscaledFileReconciliationResult.Refused(targetPre.Reason);
+        }
+
+        string? upscaledRoot = chapter.Manga?.Library?.UpscaledLibraryPath;
+        string? sourceRoot = upscaledRoot;
+        string? sourceRootOverrideRefusal = null;
+        if (sourceLibraryRootOverride is not null)
+        {
+            if (
+                string.IsNullOrWhiteSpace(sourceLibraryRootOverride)
+                || !Path.IsPathRooted(sourceLibraryRootOverride)
+            )
+            {
+                sourceRootOverrideRefusal =
+                    $"the source library root override '{sourceLibraryRootOverride}' is not an absolute path";
+                logger.LogWarning(
+                    "Refusing to reconcile upscaled chapter {ChapterId}: {Reason}.",
+                    chapter.Id,
+                    sourceRootOverrideRefusal
+                );
+            }
+            else
+            {
+                sourceRoot = sourceLibraryRootOverride;
+            }
+        }
+
+        string? rootRefusal = sourceRootOverrideRefusal;
+        if (rootRefusal is null)
+        {
+            rootRefusal = ValidateUnderConfiguredRoot(
+                sourcePath,
+                sourceRoot,
+                "source",
+                chapter.Id,
+                logger
+            );
+        }
+
+        if (rootRefusal is null)
+        {
+            rootRefusal = ValidateUnderConfiguredRoot(
+                targetPath,
+                upscaledRoot,
+                "target",
+                chapter.Id,
+                logger
+            );
+        }
+
+        if (rootRefusal is not null)
+        {
+            return UpscaledFileReconciliationResult.Refused(rootRefusal);
+        }
+
+        IDisposable gate = await ChapterArchiveWriteGate.AcquireExclusiveAsync(
+            [sourcePath, targetPath],
+            cancellationToken
+        );
+        IDisposable permit;
+        try
+        {
+            permit = ArchiveMutationPermit.CreateScope([sourcePath, targetPath]);
+        }
+        catch
+        {
+            gate.Dispose();
+            throw;
+        }
+
+        using ArchiveMutationLease lease = new(gate, permit);
+        try
+        {
+            ArchiveDecision sourceLocked = originals.Evaluate(
+                sourcePath,
+                ownerChapterId,
+                operationTargetsOwnOriginal: false,
+                logger
+            );
+            if (sourceLocked.Action != ArchiveMutationDecision.Proceed)
+            {
+                return UpscaledFileReconciliationResult.Refused(sourceLocked.Reason);
+            }
+
+            ArchiveDecision targetLocked = originals.Evaluate(
+                targetPath,
+                ownerChapterId,
+                operationTargetsOwnOriginal: false,
+                logger
+            );
+            if (targetLocked.Action != ArchiveMutationDecision.Proceed)
+            {
+                return UpscaledFileReconciliationResult.Refused(targetLocked.Reason);
+            }
+
+            if (ArchiveFileSafety.PathsAreExactlyEqual(sourcePath, targetPath))
+            {
+                MetadataEnsureResult metadata = await EnsureSeriesMetadataUnderLeaseAsync(
+                    metadataHandling,
+                    logger,
+                    targetPath,
+                    expectedSeries,
+                    originals,
+                    ownerChapterId,
+                    cancellationToken
+                );
+                if (metadata.Status == MetadataEnsureStatus.Failed)
+                {
+                    originals.Invalidate();
+                    return UpscaledFileReconciliationResult.NeedsRecovery(
+                        $"metadata could not be ensured for '{targetPath}': {metadata.Reason}",
+                        recoveryPath: targetPath
+                    );
+                }
+
+                if (metadata.Status == MetadataEnsureStatus.Updated)
+                {
+                    originals.Invalidate();
+                    return UpscaledFileReconciliationResult.Success(
+                        targetPath,
+                        $"metadata updated at '{targetPath}'"
+                    );
+                }
+
+                return UpscaledFileReconciliationResult.AlreadySatisfied(
+                    targetPath,
+                    $"metadata already matches at '{targetPath}'"
+                );
+            }
+
+            PathIdentity identity = ArchiveFileSafety.ClassifyPathIdentity(sourcePath, targetPath);
+
+            if (identity == PathIdentity.Unknown)
+            {
+                logger.LogWarning(
+                    "Upscaled chapter source {SourcePath} and target {TargetPath} could not be verified as distinct physical files (invalid path, broken/looping symlink or inaccessible location). Refusing to overwrite, delete or rewrite either path; preserving both for integrity recovery.",
+                    sourcePath,
+                    targetPath
+                );
+                return UpscaledFileReconciliationResult.NeedsRecovery(
+                    $"source '{sourcePath}' and target '{targetPath}' could not be verified as distinct physical files"
+                );
+            }
+
+            if (identity == PathIdentity.PossibleAlias)
+            {
+                return UpscaledFileReconciliationResult.NeedsRecovery(
+                    $"source '{sourcePath}' and target '{targetPath}' may alias the same physical file (case-only path difference that could not be disproved); preserving both"
+                );
+            }
+
+            if (identity == PathIdentity.Same)
+            {
+                // Old-title and new-title paths can resolve to the same file through a symlinked
+                // directory or file. Never delete either alias or overwrite the sole physical archive.
+                // Metadata is written to the resolved physical file: WriteComicInfoAsync replaces the
+                // path it is given, so writing through a file-symlink alias would replace the symlink
+                // itself and split it from the physical archive. Even when metadata succeeds the
+                // move is still unverified for recovery and the caller must not treat it as relocated.
+                logger.LogWarning(
+                    "Upscaled chapter source {SourcePath} and target {TargetPath} resolve to the same physical file (for example through a symlinked directory or file alias). Refusing to overwrite or delete either path; preserving the physical file and both paths for integrity recovery.",
+                    sourcePath,
+                    targetPath
+                );
+                string resolvedPhysicalPath;
+                try
+                {
+                    string resolved = ArchiveFileSafety.ResolvePhysicalPath(targetPath);
+                    resolvedPhysicalPath = string.IsNullOrEmpty(resolved) ? targetPath : resolved;
+                }
+                catch
+                {
+                    resolvedPhysicalPath = targetPath;
+                }
+
+                ArchiveDecision resolvedDecision = originals.Evaluate(
+                    resolvedPhysicalPath,
+                    ownerChapterId,
+                    operationTargetsOwnOriginal: false,
+                    logger
+                );
+                if (resolvedDecision.Action != ArchiveMutationDecision.Proceed)
+                {
+                    return UpscaledFileReconciliationResult.NeedsRecovery(
+                        $"source '{sourcePath}' and target '{targetPath}' alias the same physical entry '{resolvedPhysicalPath}', and metadata was refused: {resolvedDecision.Reason}",
+                        recoveryPath: targetPath
+                    );
+                }
+
+                MetadataEnsureResult metadata = await EnsureSeriesMetadataUnderLeaseAsync(
+                    metadataHandling,
+                    logger,
+                    resolvedPhysicalPath,
+                    expectedSeries,
+                    originals,
+                    ownerChapterId,
+                    cancellationToken
+                );
+                if (metadata.Status != MetadataEnsureStatus.AlreadyCorrect)
+                {
+                    originals.Invalidate();
+                }
+
+                string aliasReason =
+                    $"source '{sourcePath}' and target '{targetPath}' resolve to the same physical entry '{resolvedPhysicalPath}'; neither spelling was moved or deleted and both spellings were preserved for integrity recovery"
+                    + (
+                        metadata.Status == MetadataEnsureStatus.Failed
+                            ? $"; metadata could not be ensured: {metadata.Reason}"
+                            : $"; metadata at the physical entry is {metadata.Status}"
+                    );
+                return UpscaledFileReconciliationResult.NeedsRecovery(
+                    aliasReason,
+                    recoveryPath: targetPath
+                );
+            }
+
+            bool sourceExists = FileExists(fileSystem, sourcePath);
+            bool targetExists = FileExists(fileSystem, targetPath);
+
+            if (!sourceExists)
+            {
+                if (!targetExists)
+                {
+                    return UpscaledFileReconciliationResult.Refused(
+                        $"neither source '{sourcePath}' nor target '{targetPath}' exists"
+                    );
+                }
+
+                // The source is gone and a file sits at the chapter's expected path. Adopt it only
+                // when every property of this chapter's upscaled archive can be verified from the
+                // files themselves; anything uncertain preserves the target for integrity recovery.
+                (bool verified, string? adoptionFailure) = await TryVerifyAdoptableTargetAsync(
+                    fileSystem,
+                    metadataHandling,
+                    logger,
+                    chapter,
+                    sourcePath,
+                    targetPath,
+                    expectedSeries,
+                    ownedSeriesTitles,
+                    cancellationToken
+                );
+                if (!verified)
+                {
+                    return UpscaledFileReconciliationResult.NeedsRecovery(
+                        adoptionFailure
+                            ?? "the existing target could not be verified as this chapter's upscaled archive"
+                    );
+                }
+
+                MetadataEnsureResult metadata = await EnsureSeriesMetadataUnderLeaseAsync(
+                    metadataHandling,
+                    logger,
+                    targetPath,
+                    expectedSeries,
+                    originals,
+                    ownerChapterId,
+                    cancellationToken
+                );
+                if (metadata.Status == MetadataEnsureStatus.Failed)
+                {
+                    originals.Invalidate();
+                    return UpscaledFileReconciliationResult.NeedsRecovery(
+                        $"metadata could not be ensured for adopted target '{targetPath}': {metadata.Reason}",
+                        recoveryPath: targetPath
+                    );
+                }
+
+                if (metadata.Status == MetadataEnsureStatus.Updated)
+                {
+                    originals.Invalidate();
+                    return UpscaledFileReconciliationResult.Success(
+                        targetPath,
+                        $"adopted verified target '{targetPath}' and updated metadata"
+                    );
+                }
+
+                return UpscaledFileReconciliationResult.AlreadySatisfied(
+                    targetPath,
+                    $"adopted verified target '{targetPath}' whose metadata already matches"
+                );
+            }
+
+            if (!targetExists)
+            {
+                // Normal case: bring the source metadata forward before moving it. A corrupt/unreadable
+                // source archive must not prevent the move itself, but the failed metadata is still
+                // reported as needing recovery rather than success.
+                MetadataEnsureResult metadata = await EnsureSeriesMetadataUnderLeaseAsync(
+                    metadataHandling,
+                    logger,
+                    sourcePath,
+                    expectedSeries,
+                    originals,
+                    ownerChapterId,
+                    cancellationToken
+                );
+
+                EnsureTargetDirectory(fileSystem, targetPath);
+                fileSystem.Move(sourcePath, targetPath, overwrite: false);
+                originals.Invalidate();
+
+                bool targetAfter = FileExists(fileSystem, targetPath);
+                bool sourceAfter = FileExists(fileSystem, sourcePath);
+                if (!targetAfter || sourceAfter)
+                {
+                    string stateReason =
+                        $"moving '{sourcePath}' to '{targetPath}' could not be verified (source exists: {sourceAfter}, target exists: {targetAfter})";
+                    return UpscaledFileReconciliationResult.NeedsRecovery(
+                        stateReason,
+                        recoveryPath: targetAfter ? targetPath : sourcePath
+                    );
+                }
+
+                CleanupEmptySourceDirectory(chapter, sourcePath, logger);
+                if (metadata.Status == MetadataEnsureStatus.Failed)
+                {
+                    return UpscaledFileReconciliationResult.NeedsRecovery(
+                        $"metadata failed for '{sourcePath}' before moving it to '{targetPath}': {metadata.Reason}",
+                        recoveryPath: targetPath
+                    );
+                }
+
+                return UpscaledFileReconciliationResult.Success(
+                    targetPath,
+                    $"moved '{sourcePath}' to '{targetPath}'"
+                );
+            }
+
+            // Both files exist and the paths differ. Only a byte-for-byte identical duplicate may be
+            // removed: page-name equality does not prove the bytes (or upscaler profile) match, and an
+            // unreadable/locked target must never be treated as safe to replace.
+            if (!FilesAreByteIdentical(sourcePath, targetPath))
+            {
+                logger.LogWarning(
+                    "Upscaled chapter source {SourcePath} and existing target {TargetPath} both exist but are not byte-identical (or could not be read to verify identity). Refusing to overwrite or delete either file. Leaving both files untouched for integrity recovery.",
+                    sourcePath,
+                    targetPath
+                );
+                return UpscaledFileReconciliationResult.NeedsRecovery(
+                    $"source '{sourcePath}' and existing target '{targetPath}' both exist but are not byte-identical (or could not be read to verify identity); preserving both"
+                );
+            }
+
+            if (!ArchiveFileSafety.TryDeleteDuplicateFile(sourcePath, targetPath, logger))
+            {
+                // Same physical file through an alias, or the duplicate could not be removed:
+                // preserve both and let callers schedule recovery instead of claiming a move.
+                // Metadata on the target is not touched until the duplicate is gone.
+                originals.Invalidate();
+                return UpscaledFileReconciliationResult.NeedsRecovery(
+                    $"source '{sourcePath}' is a byte-identical duplicate of target '{targetPath}' but could not be deleted; preserving both",
+                    recoveryPath: targetPath
+                );
+            }
+
+            CleanupEmptySourceDirectory(chapter, sourcePath, logger);
+            MetadataEnsureResult targetMetadata = await EnsureSeriesMetadataUnderLeaseAsync(
+                metadataHandling,
+                logger,
+                targetPath,
+                expectedSeries,
+                originals,
+                ownerChapterId,
+                cancellationToken
+            );
+            originals.Invalidate();
+            if (targetMetadata.Status == MetadataEnsureStatus.Failed)
+            {
+                return UpscaledFileReconciliationResult.NeedsRecovery(
+                    $"removed duplicate source '{sourcePath}' but metadata could not be ensured for target '{targetPath}': {targetMetadata.Reason}",
+                    recoveryPath: targetPath
+                );
+            }
+
+            return UpscaledFileReconciliationResult.Success(
+                targetPath,
+                $"kept target '{targetPath}' and removed byte-identical duplicate source '{sourcePath}'"
+            );
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            originals.Invalidate();
+            string reason =
+                $"Moving upscaled chapter file '{sourcePath}' to '{targetPath}' failed unexpectedly: {ex.Message}";
+            logger.LogWarning(
+                ex,
+                "Upscaled chapter source {SourcePath} target {TargetPath} was not reconciled: {Reason}. Preserving all files for integrity recovery.",
+                sourcePath,
+                targetPath,
+                reason
+            );
+            return UpscaledFileReconciliationResult.NeedsRecovery(
+                reason,
+                recoveryPath: FileExists(fileSystem, targetPath) ? targetPath : sourcePath
+            );
+        }
+    }
+
+    /// <summary>
+    /// Reconciles a just-committed upscaled output with the chapter's current row, following a
+    /// rename that may commit before, during, or after assembly. Each iteration reloads the chapter
+    /// and recomputes the canonical path/title, moves the output there through the structured
+    /// reconciliation helper when needed, ensures <c>Series</c> under the alias-aware gate when the
+    /// output is already at the canonical spelling, and reloads again to confirm the row did not
+    /// change underneath it. A conflicting target (differing bytes), failed metadata, missing
+    /// canonical output or unconverged row is reported as non-satisfied with every file preserved, so
+    /// callers never mark the chapter upscaled on an unverified result.
+    /// </summary>
+    public static async Task<UpscaledFileReconciliationResult> ReconcileCommittedUpscaledOutputAsync(
+        IFileSystem fileSystem,
+        IMetadataHandlingService metadataHandling,
+        ILogger logger,
+        Chapter chapter,
+        string committedOutputPath,
+        Func<CancellationToken, Task> reloadContextAsync,
+        CancellationToken cancellationToken = default,
+        IReadOnlyCollection<string>? ownedSeriesTitles = null,
+        OriginalArchiveIndex? protectedOriginals = null,
+        Func<CancellationToken, Task<OriginalArchiveIndex>>? reloadProtectedOriginalsAsync = null,
+        string? sourceLibraryRootOverride = null
+    )
+    {
+        const int maxConvergenceAttempts = 4;
+        string currentOutputPath = committedOutputPath;
+        bool anyMutation = false;
+
+        for (int attempt = 0; attempt < maxConvergenceAttempts; attempt++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            try
+            {
+                await reloadContextAsync(cancellationToken);
+
+                string? canonicalPath = chapter.UpscaledFullPath;
+                string? seriesTitle = chapter.Manga?.PrimaryTitle;
+                if (canonicalPath is null || string.IsNullOrEmpty(seriesTitle))
+                {
+                    string reason = "The chapter row has no current upscaled path or series title.";
+                    logger.LogWarning(
+                        "Cannot reconcile committed upscaled output {OutputPath}: {Reason}",
+                        currentOutputPath,
+                        reason
+                    );
+                    return UpscaledFileReconciliationResult.NeedsRecovery(
+                        $"{reason} (output: '{currentOutputPath}')"
+                    );
+                }
+
+                if (
+                    reloadProtectedOriginalsAsync is not null
+                    && (protectedOriginals is null || protectedOriginals.IsStale)
+                )
+                {
+                    protectedOriginals = await reloadProtectedOriginalsAsync(cancellationToken);
+                }
+
+                OriginalArchiveIndex originals = protectedOriginals
+                    ?? OriginalArchiveIndex.FromSingleChapter(chapter);
+                ArchiveDecision currentDecision = originals.Evaluate(
+                    currentOutputPath,
+                    chapter.Id,
+                    operationTargetsOwnOriginal: false,
+                    logger
+                );
+                ArchiveDecision canonicalDecision =
+                    currentDecision.Action == ArchiveMutationDecision.Proceed
+                        ? originals.Evaluate(
+                            canonicalPath,
+                            chapter.Id,
+                            operationTargetsOwnOriginal: false,
+                            logger
+                        )
+                        : currentDecision;
+                if (
+                    currentDecision.Action != ArchiveMutationDecision.Proceed
+                    || canonicalDecision.Action != ArchiveMutationDecision.Proceed
+                )
+                {
+                    string refusalReason =
+                        currentDecision.Action != ArchiveMutationDecision.Proceed
+                            ? currentDecision.Reason
+                            : canonicalDecision.Reason;
+                    string reason =
+                        $"The committed output '{currentOutputPath}' or canonical path '{canonicalPath}' is not verified as physically distinct from the chapter's original archive: {refusalReason}.";
+                    logger.LogWarning(
+                        "Committed upscaled output for chapter {ChapterId} was not reconciled: {Reason} Leaving all files untouched for integrity recovery.",
+                        chapter.Id,
+                        reason
+                    );
+                    return UpscaledFileReconciliationResult.Refused(reason);
+                }
+
+                // Exact spelling comparison keeps alias moves on the structured refusal/recovery
+                // path below instead of treating two spellings that resolve to one physical file as
+                // already canonical.
+                if (!ArchiveFileSafety.PathsAreExactlyEqual(currentOutputPath, canonicalPath))
+                {
+                    UpscaledFileReconciliationResult moveResult =
+                        await MoveUpscaledFileWithReconciliationAsync(
+                            fileSystem,
+                            metadataHandling,
+                            logger,
+                            chapter,
+                            currentOutputPath,
+                            canonicalPath,
+                            seriesTitle,
+                            cancellationToken,
+                            ownedSeriesTitles,
+                            protectedOriginals,
+                            sourceLibraryRootOverride
+                        );
+
+                    if (!moveResult.IsSatisfied)
+                    {
+                        string reason =
+                            $"The committed output at '{currentOutputPath}' could not be moved to '{canonicalPath}': {moveResult.Reason}";
+                        logger.LogWarning(
+                            "Committed upscaled output for chapter {ChapterId} was not reconciled: {Reason} Leaving all files untouched for integrity recovery.",
+                            chapter.Id,
+                            reason
+                        );
+                        return moveResult.Status == UpscaledReconciliationStatus.Refused
+                            ? UpscaledFileReconciliationResult.Refused(
+                                reason,
+                                moveResult.RecoveryPath
+                            )
+                            : UpscaledFileReconciliationResult.NeedsRecovery(
+                                reason,
+                                moveResult.RecoveryPath
+                            );
+                    }
+
+                    currentOutputPath = moveResult.FinalPath ?? canonicalPath;
+                    if (moveResult.Status == UpscaledReconciliationStatus.Success)
+                    {
+                        anyMutation = true;
+                    }
+
+                    // Re-read the row after moving/writing: a rename that committed while we worked
+                    // makes the path/title we just used stale, so the loop has to converge on the
+                    // newest values.
+                    await reloadContextAsync(cancellationToken);
+
+                    string? refreshedCanonicalPath = chapter.UpscaledFullPath;
+                    string? refreshedSeriesTitle = chapter.Manga?.PrimaryTitle;
+                    if (
+                        refreshedCanonicalPath is null
+                        || string.IsNullOrEmpty(refreshedSeriesTitle)
+                    )
+                    {
+                        string reason =
+                            "The chapter row lost its upscaled path or series title during reconciliation.";
+                        logger.LogWarning(
+                            "Committed upscaled output for chapter {ChapterId} was not reconciled: {Reason}",
+                            chapter.Id,
+                            reason
+                        );
+                        return UpscaledFileReconciliationResult.NeedsRecovery(
+                            $"{reason} (output: '{currentOutputPath}')"
+                        );
+                    }
+
+                    if (
+                        ArchiveFileSafety.PathsAreExactlyEqual(
+                            refreshedCanonicalPath,
+                            canonicalPath
+                        )
+                        && string.Equals(
+                            refreshedSeriesTitle,
+                            seriesTitle,
+                            StringComparison.Ordinal
+                        )
+                    )
+                    {
+                        if (!FileExists(fileSystem, canonicalPath))
+                        {
+                            string reason =
+                                $"The committed upscaled output is missing at the chapter's canonical path '{canonicalPath}'.";
+                            logger.LogWarning(
+                                "Committed upscaled output for chapter {ChapterId} was not reconciled: {Reason}",
+                                chapter.Id,
+                                reason
+                            );
+                            return UpscaledFileReconciliationResult.NeedsRecovery(
+                                reason,
+                                recoveryPath: canonicalPath
+                            );
+                        }
+
+                        return anyMutation
+                            ? UpscaledFileReconciliationResult.Success(
+                                canonicalPath,
+                                $"reconciled committed upscaled output at '{canonicalPath}'"
+                            )
+                            : UpscaledFileReconciliationResult.AlreadySatisfied(
+                                canonicalPath,
+                                $"committed upscaled output already at '{canonicalPath}' with matching metadata"
+                            );
+                    }
+
+                    // A rename committed while we worked. Track where our archive actually is so the
+                    // next iteration moves it to the new canonical path (or adopts it when the rename
+                    // already moved it there).
+                    currentOutputPath =
+                        !FileExists(fileSystem, canonicalPath)
+                        && FileExists(fileSystem, refreshedCanonicalPath)
+                            ? refreshedCanonicalPath
+                            : canonicalPath;
+                    continue;
+                }
+
+                // The committed output is already spelled exactly like the canonical path. Take the
+                // same exclusive gate + permit the move helper uses so metadata writes cannot race a
+                // rename or another writer, re-check original protection under the held gate, then
+                // ensure metadata on the canonical path.
+                IDisposable gate = await ChapterArchiveWriteGate.AcquireExclusiveAsync(
+                    [currentOutputPath, canonicalPath],
+                    cancellationToken
+                );
+                IDisposable permit;
+                try
+                {
+                    permit = ArchiveMutationPermit.CreateScope([currentOutputPath, canonicalPath]);
+                }
+                catch
+                {
+                    gate.Dispose();
+                    throw;
+                }
+
+                MetadataEnsureResult metadata;
+                using (ArchiveMutationLease lease = new(gate, permit))
+                {
+                    ArchiveDecision currentLocked = originals.Evaluate(
+                        currentOutputPath,
+                        chapter.Id,
+                        operationTargetsOwnOriginal: false,
+                        logger
+                    );
+                    ArchiveDecision canonicalLocked =
+                        currentLocked.Action == ArchiveMutationDecision.Proceed
+                            ? originals.Evaluate(
+                                canonicalPath,
+                                chapter.Id,
+                                operationTargetsOwnOriginal: false,
+                                logger
+                            )
+                            : currentLocked;
+                    if (
+                        currentLocked.Action != ArchiveMutationDecision.Proceed
+                        || canonicalLocked.Action != ArchiveMutationDecision.Proceed
+                    )
+                    {
+                        string lockedReason =
+                            currentLocked.Action != ArchiveMutationDecision.Proceed
+                                ? currentLocked.Reason
+                                : canonicalLocked.Reason;
+                        string reason =
+                            $"The committed output '{currentOutputPath}' or canonical path '{canonicalPath}' was refused after acquiring its gate: {lockedReason}.";
+                        logger.LogWarning(
+                            "Committed upscaled output for chapter {ChapterId} was not reconciled: {Reason} Leaving all files untouched for integrity recovery.",
+                            chapter.Id,
+                            reason
+                        );
+                        return UpscaledFileReconciliationResult.Refused(reason);
+                    }
+
+                    metadata = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
+                        metadataHandling,
+                        logger,
+                        canonicalPath,
+                        seriesTitle,
+                        cancellationToken,
+                        protectedOriginals: originals,
+                        ownerChapterId: chapter.Id,
+                        operationTargetsOwnOriginal: false
+                    );
+                }
+
+                if (metadata.Status == MetadataEnsureStatus.Failed)
+                {
+                    string reason =
+                        $"The committed upscaled output at '{canonicalPath}' could not have its metadata ensured: {metadata.Reason}";
+                    logger.LogWarning(
+                        "Committed upscaled output for chapter {ChapterId} was not reconciled: {Reason} Leaving all files untouched for integrity recovery.",
+                        chapter.Id,
+                        reason
+                    );
+                    return UpscaledFileReconciliationResult.NeedsRecovery(
+                        reason,
+                        recoveryPath: canonicalPath
+                    );
+                }
+
+                if (metadata.Status == MetadataEnsureStatus.Updated)
+                {
+                    anyMutation = true;
+                    originals.Invalidate();
+                }
+
+                // Re-read the row after writing: a rename that committed while we worked makes the
+                // path/title we just used stale, so the loop has to converge on the newest values.
+                await reloadContextAsync(cancellationToken);
+
+                string? refreshedCanonicalPathAfterMetadata = chapter.UpscaledFullPath;
+                string? refreshedSeriesTitleAfterMetadata = chapter.Manga?.PrimaryTitle;
+                if (
+                    refreshedCanonicalPathAfterMetadata is null
+                    || string.IsNullOrEmpty(refreshedSeriesTitleAfterMetadata)
+                )
+                {
+                    string reason =
+                        "The chapter row lost its upscaled path or series title during reconciliation.";
+                    logger.LogWarning(
+                        "Committed upscaled output for chapter {ChapterId} was not reconciled: {Reason}",
+                        chapter.Id,
+                        reason
+                    );
+                    return UpscaledFileReconciliationResult.NeedsRecovery(
+                        $"{reason} (output: '{currentOutputPath}')"
+                    );
+                }
+
+                if (
+                    ArchiveFileSafety.PathsAreExactlyEqual(
+                        refreshedCanonicalPathAfterMetadata,
+                        canonicalPath
+                    )
+                    && string.Equals(
+                        refreshedSeriesTitleAfterMetadata,
+                        seriesTitle,
+                        StringComparison.Ordinal
+                    )
+                )
+                {
+                    if (!FileExists(fileSystem, canonicalPath))
+                    {
+                        string reason =
+                            $"The committed upscaled output is missing at the chapter's canonical path '{canonicalPath}'.";
+                        logger.LogWarning(
+                            "Committed upscaled output for chapter {ChapterId} was not reconciled: {Reason}",
+                            chapter.Id,
+                            reason
+                        );
+                        return UpscaledFileReconciliationResult.NeedsRecovery(
+                            reason,
+                            recoveryPath: canonicalPath
+                        );
+                    }
+
+                    return anyMutation
+                        ? UpscaledFileReconciliationResult.Success(
+                            canonicalPath,
+                            $"reconciled committed upscaled output at '{canonicalPath}'"
+                        )
+                        : UpscaledFileReconciliationResult.AlreadySatisfied(
+                            canonicalPath,
+                            $"committed upscaled output already at '{canonicalPath}' with matching metadata"
+                        );
+                }
+
+                // A rename committed while the metadata was being written. Track where our archive
+                // actually is so the next iteration moves it to the new canonical path (or adopts it
+                // when the rename already moved it there).
+                currentOutputPath =
+                    !FileExists(fileSystem, canonicalPath)
+                    && FileExists(fileSystem, refreshedCanonicalPathAfterMetadata)
+                        ? refreshedCanonicalPathAfterMetadata
+                        : canonicalPath;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                string reason =
+                    $"Reconciling committed upscaled output failed unexpectedly: {ex.Message}";
+                logger.LogWarning(
+                    ex,
+                    "Committed upscaled output for chapter {ChapterId} at {OutputPath} was not reconciled: {Reason} Preserving all files for integrity recovery.",
+                    chapter.Id,
+                    currentOutputPath,
+                    reason
+                );
+                return UpscaledFileReconciliationResult.NeedsRecovery(
+                    $"{reason} (output: '{currentOutputPath}')"
+                );
+            }
+        }
+
+        string exhaustedReason =
+            $"The chapter's title/path kept changing while reconciling the committed upscaled output (output: '{currentOutputPath}').";
+        logger.LogWarning(
+            "Committed upscaled output for chapter {ChapterId} was not reconciled after {Attempts} attempts: {Reason} Preserving all files for integrity recovery.",
+            chapter.Id,
+            maxConvergenceAttempts,
+            exhaustedReason
+        );
+        return UpscaledFileReconciliationResult.NeedsRecovery(exhaustedReason);
+    }
+
+    private static readonly JsonSerializerOptions UpscalerMarkerJsonOptions = new()
+    {
+        PropertyNameCaseInsensitive = true,
+        Converters = { new JsonStringEnumConverter() },
+    };
+
+    private static Regex? _chapterNumberFallbackRegex;
+    private static Regex ChapterNumberFallbackRegex =>
+        _chapterNumberFallbackRegex ??= new Regex(
+            @"\d+(?:\.\d+)?",
+            RegexOptions.CultureInvariant | RegexOptions.Compiled
+        );
+
+    internal static async Task<(bool Verified, string? Reason)> TryVerifyAdoptableTargetAsync(
+        IFileSystem fileSystem,
+        IMetadataHandlingService metadataHandling,
+        ILogger logger,
+        Chapter chapter,
+        string sourcePath,
+        string targetPath,
+        string expectedSeries,
+        IReadOnlyCollection<string>? ownedSeriesTitles,
+        CancellationToken cancellationToken,
+        OriginalArchiveIndex? protectedOriginals = null,
+        string? originalArchivePathOverride = null
+    )
+    {
+        string? failureReason = null;
+        void Refuse(string reason, Exception? exception = null)
+        {
+            failureReason = reason;
+            string message =
+                "Upscaled chapter source {SourcePath} is missing and existing target {TargetPath} could not be verified as this chapter's upscaled archive: {Reason}. Preserving the target and refusing to report success; leaving recovery to the integrity checker.";
+            if (exception is not null)
+            {
+                logger.LogWarning(exception, message, sourcePath, targetPath, reason);
+            }
+            else
+            {
+                logger.LogWarning(message, sourcePath, targetPath, reason);
+            }
+        }
+
+        try
+        {
+            Library? library = chapter.Manga?.Library;
+            string? upscaledRoot = library?.UpscaledLibraryPath;
+            if (chapter.Manga is null || library is null || string.IsNullOrWhiteSpace(upscaledRoot))
+            {
+                Refuse("the chapter has no non-empty upscaled library root");
+                return (false, failureReason);
+            }
+
+            string currentExpected;
+            string canonicalExpected;
+            try
+            {
+                currentExpected = Path.Combine(upscaledRoot, chapter.RelativePath);
+                canonicalExpected = Path.Combine(
+                    upscaledRoot,
+                    ChapterArchivePath.Relative(expectedSeries, chapter.FileName)
+                );
+            }
+            catch (Exception ex)
+            {
+                Refuse("the chapter's expected upscaled path could not be constructed", ex);
+                return (false, failureReason);
+            }
+
+            if (
+                !ArchiveFileSafety.IsProvenSameEntry(targetPath, currentExpected)
+                && !ArchiveFileSafety.IsProvenSameEntry(targetPath, canonicalExpected)
+            )
+            {
+                Refuse(
+                    $"the target is not at the chapter's expected upscaled path ('{currentExpected}' or '{canonicalExpected}')"
+                );
+                return (false, failureReason);
+            }
+
+            if (
+                !ArchiveFileSafety.PathsAreLexicallyEqual(currentExpected, canonicalExpected)
+                && FileExists(fileSystem, currentExpected)
+                && FileExists(fileSystem, canonicalExpected)
+            )
+            {
+                Refuse(
+                    $"both expected candidate paths exist ('{currentExpected}' and '{canonicalExpected}'), so the target competes with another candidate"
+                );
+                return (false, failureReason);
+            }
+
+            if (!IsPathStrictlyUnderRoot(targetPath, upscaledRoot))
+            {
+                Refuse($"the target is not inside the upscaled library root '{upscaledRoot}'");
+                return (false, failureReason);
+            }
+
+            if (protectedOriginals is not null)
+            {
+                ArchiveDecision targetOriginalsDecision = protectedOriginals.Evaluate(
+                    targetPath,
+                    chapter.Id,
+                    operationTargetsOwnOriginal: false,
+                    logger
+                );
+                if (targetOriginalsDecision.Action != ArchiveMutationDecision.Proceed)
+                {
+                    Refuse(
+                        $"the target is not verified as distinct from every protected original archive: {targetOriginalsDecision.Reason}"
+                    );
+                    return (false, failureReason);
+                }
+            }
+
+            string? originalPath =
+                !string.IsNullOrWhiteSpace(originalArchivePathOverride)
+                && FileExists(fileSystem, originalArchivePathOverride)
+                    ? originalArchivePathOverride
+                    : TryGetOriginalPath(chapter);
+            if (string.IsNullOrWhiteSpace(originalPath) || !FileExists(fileSystem, originalPath))
+            {
+                Refuse("the original archive is missing");
+                return (false, failureReason);
+            }
+
+            if (
+                ArchiveFileSafety.ClassifyPathIdentity(originalPath, targetPath)
+                != PathIdentity.Different
+            )
+            {
+                Refuse(
+                    $"the original archive '{originalPath}' is the same path/physical file as the target or its identity could not be verified as distinct"
+                );
+                return (false, failureReason);
+            }
+
+            ComicInfoReadResult originalRead;
+            try
+            {
+                originalRead = await metadataHandling.ReadComicInfoAsync(originalPath);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                Refuse("the original archive metadata could not be read", ex);
+                return (false, failureReason);
+            }
+
+            if (!originalRead.HasComicInfo)
+            {
+                Refuse("the original archive has no ComicInfo.xml metadata");
+                return (false, failureReason);
+            }
+
+            ComicInfoReadResult targetRead;
+            try
+            {
+                targetRead = await metadataHandling.ReadComicInfoAsync(targetPath);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                Refuse("the target archive metadata could not be read", ex);
+                return (false, failureReason);
+            }
+
+            if (!targetRead.HasComicInfo)
+            {
+                Refuse("the target archive has no ComicInfo.xml metadata");
+                return (false, failureReason);
+            }
+
+            ExtractedMetadata originalMetadata = originalRead.Metadata;
+            string? expectedTitle = !string.IsNullOrWhiteSpace(originalMetadata.ChapterTitle)
+                ? originalMetadata.ChapterTitle
+                : Path.GetFileNameWithoutExtension(chapter.FileName);
+            if (string.IsNullOrWhiteSpace(expectedTitle))
+            {
+                Refuse(
+                    "the expected chapter title could not be established from the original archive or chapter filename"
+                );
+                return (false, failureReason);
+            }
+
+            if (
+                !TryExtractExpectedChapterNumber(
+                    originalMetadata,
+                    chapter.FileName,
+                    out decimal expectedNumber
+                )
+            )
+            {
+                Refuse(
+                    "the expected chapter number could not be reliably established from the original archive or chapter filename"
+                );
+                return (false, failureReason);
+            }
+
+            HashSet<string> ownedSeries = BuildOwnedSeriesTitles(chapter, ownedSeriesTitles);
+            string targetSeries = targetRead.Metadata.Series;
+            if (string.IsNullOrWhiteSpace(targetSeries) || !ownedSeries.Contains(targetSeries))
+            {
+                Refuse(
+                    $"the target archive's series '{targetSeries}' is empty or not owned by this manga"
+                );
+                return (false, failureReason);
+            }
+
+            string? targetTitle = targetRead.Metadata.ChapterTitle;
+            if (
+                string.IsNullOrWhiteSpace(targetTitle)
+                || !string.Equals(targetTitle, expectedTitle, StringComparison.Ordinal)
+            )
+            {
+                Refuse(
+                    $"the target archive chapter title '{targetTitle}' does not match expected chapter title '{expectedTitle}'"
+                );
+                return (false, failureReason);
+            }
+
+            if (!TryNormalizeChapterNumber(targetRead.Metadata.Number, out decimal targetNumber))
+            {
+                Refuse(
+                    $"the target archive chapter number '{targetRead.Metadata.Number}' is missing or not a valid number"
+                );
+                return (false, failureReason);
+            }
+
+            if (targetNumber != expectedNumber)
+            {
+                Refuse(
+                    $"the target archive chapter number '{targetRead.Metadata.Number}' does not match expected number '{expectedNumber.ToString(CultureInfo.InvariantCulture)}'"
+                );
+                return (false, failureReason);
+            }
+
+            if (
+                !TryReadArchivePageStems(
+                    targetPath,
+                    out List<string> targetPages,
+                    out string targetPageFailure
+                )
+            )
+            {
+                Refuse($"the target archive page structure is invalid: {targetPageFailure}");
+                return (false, failureReason);
+            }
+
+            if (
+                !TryReadArchivePageStems(
+                    originalPath,
+                    out List<string> originalPages,
+                    out string originalPageFailure
+                )
+            )
+            {
+                Refuse(
+                    $"the original archive page structure could not be verified: {originalPageFailure}"
+                );
+                return (false, failureReason);
+            }
+
+            if (!targetPages.SequenceEqual(originalPages, StringComparer.Ordinal))
+            {
+                Refuse(
+                    "the target archive's page stems do not match the original archive's page stems"
+                );
+                return (false, failureReason);
+            }
+
+            if (!TryReadUpscalerProfileMarker(targetPath, out _, out string markerFailure))
+            {
+                Refuse(
+                    $"the target archive has no valid recognized upscaler.json marker: {markerFailure}"
+                );
+                return (false, failureReason);
+            }
+
+            return (true, null);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            Refuse("verification threw an unexpected error", ex);
+            return (false, failureReason);
+        }
+    }
+
+    private static HashSet<string> BuildOwnedSeriesTitles(
+        Chapter chapter,
+        IReadOnlyCollection<string>? ownedSeriesTitles
+    ) => MangaOwnership.BuildOwnedSeriesTitles(chapter, ownedSeriesTitles);
+
+    private static bool TryNormalizeChapterNumber(string? raw, out decimal value)
+    {
+        value = 0;
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return false;
+        }
+
+        return decimal.TryParse(
+            raw.Trim(),
+            NumberStyles.AllowLeadingSign
+                | NumberStyles.AllowDecimalPoint
+                | NumberStyles.AllowLeadingWhite
+                | NumberStyles.AllowTrailingWhite,
+            CultureInfo.InvariantCulture,
+            out value
+        );
+    }
+
+    private static bool TryExtractExpectedChapterNumber(
+        ExtractedMetadata originalMetadata,
+        string fileName,
+        out decimal value
+    )
+    {
+        if (TryNormalizeChapterNumber(originalMetadata.Number, out value))
+        {
+            return true;
+        }
+
+        try
+        {
+            ExtractedMetadata corrected = originalMetadata.CheckAndCorrect();
+            if (TryNormalizeChapterNumber(corrected.Number, out value))
+            {
+                return true;
+            }
+        }
+        catch
+        {
+            // Fall through to filename-based extraction.
+        }
+
+        string stem = Path.GetFileNameWithoutExtension(fileName);
+        if (!string.IsNullOrWhiteSpace(stem))
+        {
+            try
+            {
+                ExtractedMetadata corrected = new ExtractedMetadata(
+                    originalMetadata.Series ?? string.Empty,
+                    stem,
+                    null
+                ).CheckAndCorrect();
+                if (TryNormalizeChapterNumber(corrected.Number, out value))
+                {
+                    return true;
+                }
+            }
+            catch
+            {
+                // Fall through to a conservative numeric-token extraction.
+            }
+
+            var distinctNumbers = new HashSet<decimal>();
+            foreach (Match match in ChapterNumberFallbackRegex.Matches(stem))
+            {
+                if (TryNormalizeChapterNumber(match.Value, out decimal parsed))
+                {
+                    distinctNumbers.Add(parsed);
+                }
+            }
+
+            if (distinctNumbers.Count == 1)
+            {
+                value = distinctNumbers.Single();
+                return true;
+            }
+        }
+
+        value = 0;
+        return false;
+    }
+
+    private static bool IsPathStrictlyUnderRoot(string path, string root) =>
+        ArchiveFileSafety.IsStrictlyUnderDirectory(path, root);
+
+    private static bool TryReadArchivePageStems(
+        string archivePath,
+        out List<string> pageStems,
+        out string failureReason
+    )
+    {
+        pageStems = [];
+        failureReason = string.Empty;
+        try
+        {
+            using ZipArchive archive = ZipFile.OpenRead(archivePath);
+            var seenStems = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (ZipArchiveEntry entry in archive.Entries)
+            {
+                string fullName = entry.FullName;
+                if (string.IsNullOrEmpty(fullName) || fullName.Contains('\0'))
+                {
+                    failureReason = "archive contains an entry with an empty or invalid name";
+                    return false;
+                }
+
+                string normalized = fullName.Replace('\\', '/');
+                if (normalized.StartsWith('/') || IsDriveQualifiedPath(normalized))
+                {
+                    failureReason = $"archive entry '{fullName}' has a rooted or unsafe path";
+                    return false;
+                }
+
+                string[] segments = normalized.Split('/', StringSplitOptions.RemoveEmptyEntries);
+                if (
+                    segments.Length == 0
+                    || segments.Any(segment => segment == "." || segment == "..")
+                )
+                {
+                    failureReason =
+                        $"archive entry '{fullName}' has an empty, relative or unsafe path segment";
+                    return false;
+                }
+
+                bool isDirectory = normalized.EndsWith('/') || string.IsNullOrEmpty(entry.Name);
+                if (isDirectory)
+                {
+                    continue;
+                }
+
+                string extension = Path.GetExtension(normalized);
+                if (!ImageConstants.IsSupportedImageExtension(extension))
+                {
+                    continue;
+                }
+
+                string stem = Path.GetFileNameWithoutExtension(normalized);
+                if (string.IsNullOrWhiteSpace(stem) || stem == "." || stem == "..")
+                {
+                    failureReason = $"image entry '{fullName}' has an empty or invalid page stem";
+                    return false;
+                }
+
+                if (!seenStems.Add(stem))
+                {
+                    failureReason = $"archive contains duplicate page stem '{stem}'";
+                    return false;
+                }
+
+                pageStems.Add(stem);
+            }
+
+            if (pageStems.Count == 0)
+            {
+                failureReason = "archive contains no supported image pages";
+                return false;
+            }
+
+            pageStems.Sort(StringComparer.Ordinal);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            pageStems = [];
+            failureReason = $"could not read archive entries ({ex.GetType().Name})";
+            return false;
+        }
+    }
+
+    private static bool IsDriveQualifiedPath(string normalizedPath) =>
+        normalizedPath.Length >= 2 && char.IsLetter(normalizedPath[0]) && normalizedPath[1] == ':';
+
+    private static bool TryReadUpscalerProfileMarker(
+        string archivePath,
+        out UpscalerProfileJsonDto? profile,
+        out string failureReason
+    )
+    {
+        profile = null;
+        failureReason = string.Empty;
+        try
+        {
+            using ZipArchive archive = ZipFile.OpenRead(archivePath);
+            var markerEntries = archive
+                .Entries.Where(entry =>
+                    string.Equals(entry.FullName, "upscaler.json", StringComparison.Ordinal)
+                )
+                .ToList();
+            if (markerEntries.Count == 0)
+            {
+                failureReason = "upscaler.json entry is missing";
+                return false;
+            }
+
+            if (markerEntries.Count > 1)
+            {
+                failureReason = "archive contains multiple upscaler.json entries";
+                return false;
+            }
+
+            using Stream stream = markerEntries[0].Open();
+            UpscalerProfileJsonDto? dto = JsonSerializer.Deserialize<UpscalerProfileJsonDto>(
+                stream,
+                UpscalerMarkerJsonOptions
+            );
+            if (dto is null)
+            {
+                failureReason = "upscaler.json deserialized to null";
+                return false;
+            }
+
+            if (string.IsNullOrWhiteSpace(dto.Name))
+            {
+                failureReason = "upscaler.json has an empty Name";
+                return false;
+            }
+
+            if (!Enum.IsDefined(dto.UpscalerMethod))
+            {
+                failureReason = "upscaler.json has an undefined UpscalerMethod";
+                return false;
+            }
+
+            if (dto.ScalingFactor <= 0)
+            {
+                failureReason = "upscaler.json has a non-positive ScalingFactor";
+                return false;
+            }
+
+            if (!Enum.IsDefined(dto.CompressionFormat))
+            {
+                failureReason = "upscaler.json has an undefined CompressionFormat";
+                return false;
+            }
+
+            if (dto.Quality < 0)
+            {
+                failureReason = "upscaler.json has a negative Quality";
+                return false;
+            }
+
+            profile = dto;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            failureReason = $"upscaler.json could not be parsed as a valid profile ({ex.Message})";
+            return false;
+        }
+    }
+
+    /// <summary>
+    ///     Compares two files byte-for-byte through <see cref="ArchiveFileSafety"/>; read errors report
+    ///     false so deletions are never based on unreadable archives.
+    /// </summary>
+    public static bool FilesAreByteIdentical(string leftPath, string rightPath) =>
+        ArchiveFileSafety.FilesAreByteIdentical(leftPath, rightPath);
+
+    private static bool FileExists(IFileSystem fileSystem, string path) =>
+        fileSystem.FileExists(path) || File.Exists(path);
+
+    private static void EnsureTargetDirectory(IFileSystem fileSystem, string targetPath)
+    {
+        string? targetDirectory = Path.GetDirectoryName(targetPath);
+        if (targetDirectory is not null && !Directory.Exists(targetDirectory))
+        {
+            fileSystem.CreateDirectory(targetDirectory);
+        }
+    }
+
+    internal static void CleanupEmptySourceDirectory(
+        Chapter chapter,
+        string sourcePath,
+        ILogger logger
+    )
+    {
+        string? directory = Path.GetDirectoryName(sourcePath);
+        if (directory is null)
+        {
+            return;
+        }
+
+        Library? library = chapter.Manga?.Library;
+        // Never remove the library root itself, even if it happens to be empty. The fail-closed
+        // comparison refuses cleanup when the directory is the root, an alias of it, or cannot be
+        // proven distinct from it (unknown identity also refuses), so a symlink or unreadable root
+        // can never let the cleanup delete the root.
+        if (
+            library is not null
+            && (
+                ArchiveFileSafety.MayReferToSamePath(directory, library.UpscaledLibraryPath)
+                || ArchiveFileSafety.MayReferToSamePath(directory, library.NotUpscaledLibraryPath)
+            )
+        )
+        {
+            return;
+        }
+
+        FileSystemHelpers.DeleteIfEmpty(directory, logger);
+    }
+
+    private static string? TryGetOriginalPath(Chapter chapter)
+    {
+        try
+        {
+            return chapter.Manga?.Library is null ? null : chapter.NotUpscaledFullPath;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static string? ValidateUnderConfiguredRoot(
+        string path,
+        string? upscaledRoot,
+        string role,
+        int chapterId,
+        ILogger logger
+    )
+    {
+        if (string.IsNullOrWhiteSpace(upscaledRoot))
+        {
+            return null;
+        }
+
+        if (string.IsNullOrWhiteSpace(path) || !Path.IsPathRooted(path))
+        {
+            string reason = $"the {role} path '{path}' is not an absolute path";
+            logger.LogWarning(
+                "Refusing to reconcile upscaled chapter {ChapterId}: {Reason}.",
+                chapterId,
+                reason
+            );
+            return reason;
+        }
+
+        if (!ArchiveFileSafety.IsStrictlyUnderDirectory(path, upscaledRoot))
+        {
+            string reason =
+                $"the {role} path '{path}' is not strictly inside the upscaled library root '{upscaledRoot}'";
+            logger.LogWarning(
+                "Refusing to reconcile upscaled chapter {ChapterId}: {Reason}.",
+                chapterId,
+                reason
+            );
+            return reason;
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Ensures metadata for a path covered by the caller's already-held gate/permit. Delegates to
+    /// <see cref="ArchiveMutationBoundary.EnsureSeriesMetadataAsync" /> with the protected original
+    /// index; the boundary's gate acquisition is permit-aware so this cannot deadlock against the
+    /// caller's lease.
+    /// </summary>
+    private static Task<MetadataEnsureResult> EnsureSeriesMetadataUnderLeaseAsync(
+        IMetadataHandlingService metadataHandling,
+        ILogger logger,
+        string filePath,
+        string expectedSeries,
+        OriginalArchiveIndex protectedOriginals,
+        int ownerChapterId,
+        CancellationToken cancellationToken
+    ) =>
+        ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
+            metadataHandling,
+            logger,
+            filePath,
+            expectedSeries,
+            cancellationToken,
+            protectedOriginals,
+            ownerChapterId,
+            operationTargetsOwnOriginal: false
+        );
+}
