@@ -624,12 +624,312 @@ public static class ArchiveFileSafety
     /// Any refusal or IO error preserves the bytes and returns false.
     /// </summary>
     /// <remarks>
-    /// The operation runs inside the alias-aware chapter write gate for the source and target, so a
-    /// concurrent writer cannot move the target between classification, byte comparison and delete.
-    /// Refuses (<see cref="PathIdentity.Same" />, <see cref="PathIdentity.PossibleAlias" /> or
-    /// <see cref="PathIdentity.Unknown" />) without mutating either entry.
+    ///     A duplicate deletion is a destructive library mutation, so the public contract requires a
+    ///     non-empty <paramref name="libraryRoot" />, a currently held covering
+    ///     <paramref name="heldLibraryBatch" /> (not disposed), and a current complete versioned
+    ///     <paramref name="protectedOriginals" /> snapshot covering that root; without them the call
+    ///     refuses before touching any file. Both paths are evaluated against the snapshot (using
+    ///     <paramref name="sourceProtection" /> and <paramref name="preservedTargetProtection" />)
+    ///     before and inside the alias-aware chapter write gate, and the held batch is marked
+    ///     immediately before the first write so the eventual disposal publishes its mutation
+    ///     version. Nothing here acquires the library gate: the caller owns the held batch and its
+    ///     publication.
     /// </remarks>
     public static bool TryDeleteDuplicateFile(
+        string sourcePath,
+        string preservedTargetPath,
+        ILogger logger,
+        string? libraryRoot,
+        LibraryMutationBatch? heldLibraryBatch,
+        OriginalArchiveIndex? protectedOriginals,
+        int ownerChapterId = 0,
+        ArchiveMutationProtectionMode sourceProtection = ArchiveMutationProtectionMode.Distinct,
+        ArchiveMutationProtectionMode? preservedTargetProtection = null,
+        bool invalidateProtectedOriginalsOnDelete = true,
+        CancellationToken cancellationToken = default
+    )
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (
+            !ValidateDuplicateDeleteContext(
+                sourcePath,
+                preservedTargetPath,
+                libraryRoot,
+                heldLibraryBatch,
+                protectedOriginals,
+                out string? contextFailure
+            )
+        )
+        {
+            logger.LogWarning(
+                "Refusing to delete duplicate archive {SourcePath}: {Reason}",
+                sourcePath,
+                contextFailure
+            );
+            return false;
+        }
+
+        ArchiveMutationProtectionMode targetProtection = preservedTargetProtection
+            ?? sourceProtection;
+        if (
+            !EvaluateDuplicateDeletePaths(
+                protectedOriginals!,
+                sourcePath,
+                preservedTargetPath,
+                ownerChapterId,
+                sourceProtection,
+                targetProtection,
+                logger,
+                out string? evaluationFailure
+            )
+        )
+        {
+            logger.LogWarning(
+                "Refusing to delete duplicate archive {SourcePath}: {Reason}",
+                sourcePath,
+                evaluationFailure
+            );
+            return false;
+        }
+
+        using IDisposable gate = ChapterArchiveWriteGate.Acquire([sourcePath, preservedTargetPath]);
+
+        if (
+            !ValidateDuplicateDeleteContext(
+                sourcePath,
+                preservedTargetPath,
+                libraryRoot,
+                heldLibraryBatch,
+                protectedOriginals,
+                out contextFailure
+            )
+        )
+        {
+            logger.LogWarning(
+                "Refusing to delete duplicate archive {SourcePath} after acquiring the chapter write gate: {Reason}",
+                sourcePath,
+                contextFailure
+            );
+            return false;
+        }
+
+        if (
+            !EvaluateDuplicateDeletePaths(
+                protectedOriginals!,
+                sourcePath,
+                preservedTargetPath,
+                ownerChapterId,
+                sourceProtection,
+                targetProtection,
+                logger,
+                out evaluationFailure
+            )
+        )
+        {
+            logger.LogWarning(
+                "Refusing to delete duplicate archive {SourcePath} after acquiring the chapter write gate: {Reason}",
+                sourcePath,
+                evaluationFailure
+            );
+            return false;
+        }
+
+        bool deleted = TryDeleteDuplicateFileCore(
+            sourcePath,
+            preservedTargetPath,
+            logger,
+            File.Move,
+            File.Delete,
+            File.Exists,
+            FilesAreByteIdentical,
+            () => heldLibraryBatch!.MarkMutationStarting()
+        );
+        if (invalidateProtectedOriginalsOnDelete && (deleted || !File.Exists(sourcePath)))
+        {
+            protectedOriginals!.Invalidate();
+        }
+
+        return deleted;
+    }
+
+    private static bool ValidateDuplicateDeleteContext(
+        string sourcePath,
+        string preservedTargetPath,
+        string? libraryRoot,
+        LibraryMutationBatch? heldLibraryBatch,
+        OriginalArchiveIndex? protectedOriginals,
+        out string? failureReason
+    )
+    {
+        failureReason = null;
+        if (string.IsNullOrWhiteSpace(libraryRoot))
+        {
+            failureReason =
+                "a library root is required for a duplicate archive deletion so the library mutation gate and version are enforced";
+            return false;
+        }
+
+        if (heldLibraryBatch is null || heldLibraryBatch.IsDisposed)
+        {
+            failureReason =
+                "a held library mutation batch is required for a duplicate archive deletion";
+            return false;
+        }
+
+        if (!heldLibraryBatch.Covers(libraryRoot))
+        {
+            failureReason =
+                $"the held library mutation batch does not cover library root '{libraryRoot}'";
+            return false;
+        }
+
+        if (protectedOriginals is null)
+        {
+            failureReason =
+                "a complete versioned original archive snapshot covering the library root is required for a duplicate archive deletion";
+            return false;
+        }
+
+        string? staleReason = protectedOriginals.GetMutationStaleReason();
+        if (staleReason is not null)
+        {
+            failureReason = staleReason;
+            return false;
+        }
+
+        if (protectedOriginals.LibraryMutationVersions.Count == 0)
+        {
+            failureReason =
+                "the protected original archive index is not versioned for the current library mutation state";
+            return false;
+        }
+
+        if (
+            !LibraryArchiveMutationGate.MutationVersionsCoverRoots(
+                protectedOriginals.LibraryMutationVersions,
+                [libraryRoot]
+            )
+        )
+        {
+            failureReason =
+                $"the protected original archive index does not carry mutation versions for library root '{libraryRoot}'";
+            return false;
+        }
+
+        bool underRoot =
+            (
+                !string.IsNullOrWhiteSpace(sourcePath)
+                && IsSameOrUnderDirectory(sourcePath, libraryRoot)
+            )
+            || (
+                !string.IsNullOrWhiteSpace(preservedTargetPath)
+                && IsSameOrUnderDirectory(preservedTargetPath, libraryRoot)
+            );
+        if (!underRoot)
+        {
+            failureReason =
+                $"neither the duplicate source nor the preserved target lies under library root '{libraryRoot}'";
+            return false;
+        }
+
+        return true;
+    }
+
+    private static bool EvaluateDuplicateDeletePaths(
+        OriginalArchiveIndex index,
+        string sourcePath,
+        string preservedTargetPath,
+        int ownerChapterId,
+        ArchiveMutationProtectionMode sourceProtection,
+        ArchiveMutationProtectionMode targetProtection,
+        ILogger logger,
+        out string? failureReason
+    )
+    {
+        failureReason = null;
+        ArchiveDecision source = EvaluateDuplicateDeletePath(
+            index,
+            sourcePath,
+            ownerChapterId,
+            sourceProtection,
+            logger
+        );
+        if (source.Action != ArchiveMutationDecision.Proceed)
+        {
+            failureReason = source.Reason;
+            return false;
+        }
+
+        ArchiveDecision target = EvaluateDuplicateDeletePath(
+            index,
+            preservedTargetPath,
+            ownerChapterId,
+            targetProtection,
+            logger
+        );
+        if (target.Action != ArchiveMutationDecision.Proceed)
+        {
+            failureReason = $"the preserved target was refused: {target.Reason}";
+            return false;
+        }
+
+        return true;
+    }
+
+    private static ArchiveDecision EvaluateDuplicateDeletePath(
+        OriginalArchiveIndex index,
+        string path,
+        int ownerChapterId,
+        ArchiveMutationProtectionMode protection,
+        ILogger logger
+    )
+    {
+        if (protection != ArchiveMutationProtectionMode.OwnOriginalOrDistinct)
+        {
+            return index.Evaluate(
+                path,
+                ownerChapterId,
+                operationTargetsOwnOriginal: protection
+                    == ArchiveMutationProtectionMode.OwnOriginal,
+                logger
+            );
+        }
+
+        ArchiveDecision own = index.Evaluate(
+            path,
+            ownerChapterId,
+            operationTargetsOwnOriginal: true,
+            logger
+        );
+        if (own.Action == ArchiveMutationDecision.Proceed)
+        {
+            return own;
+        }
+
+        ArchiveDecision distinct = index.Evaluate(
+            path,
+            ownerChapterId,
+            operationTargetsOwnOriginal: false,
+            logger
+        );
+        if (distinct.Action == ArchiveMutationDecision.Proceed)
+        {
+            return distinct;
+        }
+
+        return new ArchiveDecision(
+            ArchiveMutationDecision.Refuse,
+            $"candidate could not be proven safe ({own.Reason}; {distinct.Reason})"
+        );
+    }
+
+    /// <summary>
+    /// Legacy chapter-gate-only duplicate deletion helper retained for internal protocol tests and
+    /// LIC's already-validated epoch path callers; production callers must use the library-gated
+    /// overload so a duplicate original cannot be deleted without a held library mutation batch and
+    /// a current versioned snapshot.
+    /// </summary>
+    internal static bool TryDeleteDuplicateFile(
         string sourcePath,
         string preservedTargetPath,
         ILogger logger

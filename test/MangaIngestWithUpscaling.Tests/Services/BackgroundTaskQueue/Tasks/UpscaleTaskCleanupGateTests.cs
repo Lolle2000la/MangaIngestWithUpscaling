@@ -154,15 +154,11 @@ public sealed class UpscaleTaskCleanupGateTests : IAsyncDisposable
                         CancellationToken.None
                     );
                 });
-                DateTime deadline = DateTime.UtcNow.AddSeconds(5);
-                while (
-                    LibraryArchiveMutationGate.ReferencesFor(upscaledRoot) < 2
-                    && DateTime.UtcNow < deadline
-                )
-                {
-                    Thread.Sleep(5);
-                }
-
+                LibraryArchiveMutationGate
+                    .WaitForReferencesAtLeastAsync(upscaledRoot, expected: 2, ct)
+                    .WaitAsync(TimeSpan.FromSeconds(5), ct)
+                    .GetAwaiter()
+                    .GetResult();
                 Assert.True(LibraryArchiveMutationGate.ReferencesFor(upscaledRoot) >= 2);
                 throw new IOException("injected publish move failure");
             }

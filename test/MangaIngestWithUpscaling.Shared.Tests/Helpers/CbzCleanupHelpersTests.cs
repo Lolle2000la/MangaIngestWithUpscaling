@@ -36,6 +36,7 @@ public class CbzCleanupHelpersTests : IDisposable
     public async Task TryRemoveImageByNameAsync_RemovesOnlyTheNamedEntryAndKeepsTheRestIntact()
     {
         CreateChapter(("page001.jpg", FirstPageBytes), ("page002.jpg", SecondPageBytes));
+        HashSet<string> scratchBefore = CaptureCleanupScratchDirectories();
 
         bool removed = await CbzCleanupHelpers.TryRemoveImageByNameAsync(
             _cbzPath,
@@ -50,6 +51,7 @@ public class CbzCleanupHelpersTests : IDisposable
         // The surviving page keeps its exact bytes: the rewrite must not re-encode or drop pages.
         Assert.Equal(SecondPageBytes, ReadEntry(archive.Entries.Single()));
         AssertNoTempSibling();
+        AssertNoNewCleanupScratchDirectories(scratchBefore);
     }
 
     [Fact]
@@ -57,6 +59,7 @@ public class CbzCleanupHelpersTests : IDisposable
     {
         CreateChapter(("page001.jpg", FirstPageBytes), ("page002.jpg", SecondPageBytes));
         byte[] before = File.ReadAllBytes(_cbzPath);
+        HashSet<string> scratchBefore = CaptureCleanupScratchDirectories();
 
         bool removed = await CbzCleanupHelpers.TryRemoveImageByNameAsync(
             _cbzPath,
@@ -70,6 +73,7 @@ public class CbzCleanupHelpersTests : IDisposable
         // same file, byte for byte.
         Assert.Equal(before, File.ReadAllBytes(_cbzPath));
         AssertNoTempSibling();
+        AssertNoNewCleanupScratchDirectories(scratchBefore);
     }
 
     [Fact]
@@ -77,6 +81,7 @@ public class CbzCleanupHelpersTests : IDisposable
     {
         byte[] notAZip = "not a zip archive"u8.ToArray();
         await File.WriteAllBytesAsync(_cbzPath, notAZip, TestContext.Current.CancellationToken);
+        HashSet<string> scratchBefore = CaptureCleanupScratchDirectories();
 
         bool removed = await CbzCleanupHelpers.TryRemoveImageByNameAsync(
             _cbzPath,
@@ -89,12 +94,14 @@ public class CbzCleanupHelpersTests : IDisposable
         // The doomed rewrite ran against a copy, so the chapter still holds the bytes that were there.
         Assert.Equal(notAZip, File.ReadAllBytes(_cbzPath));
         AssertNoTempSibling();
+        AssertNoNewCleanupScratchDirectories(scratchBefore);
     }
 
     [Fact]
     public async Task TryRemoveImageByBaseNameAsync_RemovesTheEntryWhoseExtensionChanged()
     {
         CreateChapter(("page003.jpg", FirstPageBytes), ("page004.jpg", SecondPageBytes));
+        HashSet<string> scratchBefore = CaptureCleanupScratchDirectories();
 
         bool removed = await CbzCleanupHelpers.TryRemoveImageByBaseNameAsync(
             _cbzPath,
@@ -108,6 +115,7 @@ public class CbzCleanupHelpersTests : IDisposable
         Assert.Equal(["page004.jpg"], archive.Entries.Select(e => e.FullName).OrderBy(n => n));
         Assert.Equal(SecondPageBytes, ReadEntry(archive.Entries.Single()));
         AssertNoTempSibling();
+        AssertNoNewCleanupScratchDirectories(scratchBefore);
     }
 
     [Fact]
@@ -137,6 +145,7 @@ public class CbzCleanupHelpersTests : IDisposable
     {
         CreateChapter(("page001.jpg", FirstPageBytes), ("page002.jpg", SecondPageBytes));
         byte[] before = File.ReadAllBytes(_cbzPath);
+        HashSet<string> scratchBefore = CaptureCleanupScratchDirectories();
         _fileSystem.FailOnMove = true;
 
         bool removed = await CbzCleanupHelpers.TryRemoveImageByNameAsync(
@@ -152,6 +161,7 @@ public class CbzCleanupHelpersTests : IDisposable
         // ...and neither the copy nor a gate reference is left behind.
         AssertNoTempSibling();
         Assert.False(ChapterArchiveWriteGate.IsTracked(_cbzPath));
+        AssertNoNewCleanupScratchDirectories(scratchBefore);
     }
 
     [Fact]
@@ -352,5 +362,21 @@ public class CbzCleanupHelpersTests : IDisposable
             .ToArray();
         Assert.Empty(strays);
         Assert.Single(Directory.GetFiles(_chapterDir));
+    }
+
+    private static HashSet<string> CaptureCleanupScratchDirectories() =>
+        Directory
+            .GetDirectories(Path.GetTempPath(), "miwu-cbz-cleanup-*")
+            .Select(Path.GetFullPath)
+            .ToHashSet(StringComparer.Ordinal);
+
+    private static void AssertNoNewCleanupScratchDirectories(HashSet<string> before)
+    {
+        string[] created = Directory
+            .GetDirectories(Path.GetTempPath(), "miwu-cbz-cleanup-*")
+            .Select(Path.GetFullPath)
+            .Where(path => !before.Contains(path))
+            .ToArray();
+        Assert.Empty(created);
     }
 }

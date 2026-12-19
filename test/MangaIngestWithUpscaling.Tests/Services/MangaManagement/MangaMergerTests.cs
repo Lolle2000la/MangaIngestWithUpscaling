@@ -1007,9 +1007,10 @@ public class MangaMergerTests : IAsyncDisposable
             .GetSeriesAndTitleFromComicInfoAsync(sourcePath)
             .Returns(Task.FromResult(new ExtractedMetadata("Merged Manga", "Chapter 1", "1")));
 
+        var writeFailureInterceptor = new ThrowingWriteCommandInterceptor();
         await using ApplicationDbContext db = MutationGateTestSupport.CreateContextWithInterceptor(
             database,
-            new ThrowingWriteCommandInterceptor()
+            writeFailureInterceptor
         );
         Manga trackedPrimary = await db
             .MangaSeries.Include(m => m.Library)
@@ -1035,10 +1036,19 @@ public class MangaMergerTests : IAsyncDisposable
             library.UpscaledLibraryPath
         );
 
-        await Assert.ThrowsAnyAsync<Exception>(() =>
+        Exception thrown = await Assert.ThrowsAnyAsync<Exception>(() =>
             merger.MergeAsync(trackedPrimary, [trackedMerged], ct)
         );
 
+        Assert.True(
+            writeFailureInterceptor.WriteAttempts > 0,
+            "The injected write interceptor must have observed the merge write attempt."
+        );
+        Assert.Contains(
+            "injected merge database failure",
+            thrown.ToString(),
+            StringComparison.Ordinal
+        );
         Assert.Equal(
             versionBefore,
             MutationGateTestSupport.Version(
@@ -1059,6 +1069,10 @@ public class MangaMergerTests : IAsyncDisposable
 
     private sealed class ThrowingWriteCommandInterceptor : DbCommandInterceptor
     {
+        private int _writeAttempts;
+
+        public int WriteAttempts => Volatile.Read(ref _writeAttempts);
+
         public override ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(
             DbCommand command,
             CommandEventData eventData,
@@ -1101,7 +1115,7 @@ public class MangaMergerTests : IAsyncDisposable
             return result;
         }
 
-        private static void ThrowIfWrite(DbCommand command)
+        private void ThrowIfWrite(DbCommand command)
         {
             string text = command.CommandText;
             if (
@@ -1110,6 +1124,7 @@ public class MangaMergerTests : IAsyncDisposable
                 || text.Contains("INSERT", StringComparison.OrdinalIgnoreCase)
             )
             {
+                Interlocked.Increment(ref _writeAttempts);
                 throw new InvalidOperationException("injected merge database failure");
             }
         }

@@ -1903,6 +1903,32 @@ public partial class LibraryIntegrityChecker(
         }
     }
 
+    private static string? ResolveDuplicateDeleteLibraryRoot(
+        Library library,
+        string sourcePath,
+        string preservedTargetPath
+    )
+    {
+        string?[] roots = [library.UpscaledLibraryPath, library.NotUpscaledLibraryPath];
+        foreach (string? root in roots)
+        {
+            if (string.IsNullOrWhiteSpace(root))
+            {
+                continue;
+            }
+
+            if (
+                ArchiveFileSafety.IsSameOrUnderDirectory(sourcePath, root)
+                || ArchiveFileSafety.IsSameOrUnderDirectory(preservedTargetPath, root)
+            )
+            {
+                return root;
+            }
+        }
+
+        return null;
+    }
+
     /// <summary>
     /// Guarded duplicate deletion under the alias-aware chapter write gate: the root mutation
     /// policy and both archive paths are evaluated (own-original vs distinct semantics per path)
@@ -2021,11 +2047,42 @@ public partial class LibraryIntegrityChecker(
                 return false;
             }
 
+            string? duplicateLibraryRoot = ResolveDuplicateDeleteLibraryRoot(
+                library,
+                sourcePath,
+                preservedTargetPath
+            );
+            if (duplicateLibraryRoot is null)
+            {
+                logger.LogWarning(
+                    "Refusing {Operation} of '{SourcePath}': no configured library root contains the duplicate source or preserved target.",
+                    operation,
+                    sourcePath
+                );
+                scanCache?.InvalidateFilenameIndexesForPaths(sourcePath, preservedTargetPath);
+                epoch.InvalidateFilenameMapsForPaths(sourcePath, preservedTargetPath);
+                return false;
+            }
+
+            ArchiveMutationProtectionMode sourceProtection = sourceTargetsOwnOriginal
+                ? ArchiveMutationProtectionMode.OwnOriginalOrDistinct
+                : ArchiveMutationProtectionMode.Distinct;
+            ArchiveMutationProtectionMode targetProtection = preservedTargetTargetsOwnOriginal
+                ? ArchiveMutationProtectionMode.OwnOriginal
+                : ArchiveMutationProtectionMode.Distinct;
+
             epoch.Batch.MarkMutationStarting();
             bool deleted = ArchiveFileSafety.TryDeleteDuplicateFile(
                 sourcePath,
                 preservedTargetPath,
-                logger
+                logger,
+                duplicateLibraryRoot,
+                epoch.Batch,
+                currentIndex,
+                ownerChapterId: ownerChapterId,
+                sourceProtection: sourceProtection,
+                preservedTargetProtection: targetProtection,
+                invalidateProtectedOriginalsOnDelete: false
             );
             MarkSafetyArtifactsDirty(library, scanCache);
             if (deleted)

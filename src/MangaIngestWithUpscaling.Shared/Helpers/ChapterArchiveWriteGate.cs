@@ -71,6 +71,10 @@ public static class ChapterArchiveWriteGate
     // serialise names differing only by case elsewhere.
     private static readonly Dictionary<string, Entry> Gates = new(StringComparer.OrdinalIgnoreCase);
 
+    // Test/diagnostic signal so tests can await a queued waiter deterministically instead of
+    // sleeping. Replaced under Sync whenever a gate entry's reference count changes.
+    private static TaskCompletionSource _referencesChanged = CreateReferencesChangedSignal();
+
     /// <summary>
     ///     Whether a gate entry exists for the lexical key of <paramref name="destinationPath" />
     ///     (matched case-insensitively, like every gate key); tests use it to prove the entry is
@@ -253,6 +257,55 @@ public static class ChapterArchiveWriteGate
         }
     }
 
+    /// <summary>
+    ///     Waits until any of <paramref name="paths" /> has at least
+    ///     <paramref name="expected" /> gate references (holders plus waiters). Tests use this to
+    ///     observe a queued waiter without timing sleeps.
+    /// </summary>
+    internal static async Task WaitForReferencesAtLeastAsync(
+        IReadOnlyCollection<string> paths,
+        int expected,
+        CancellationToken cancellationToken = default
+    )
+    {
+        ArgumentNullException.ThrowIfNull(paths);
+        string[] keys = GetSortedKeys(paths);
+        while (true)
+        {
+            Task signal;
+            lock (Sync)
+            {
+                int references = 0;
+                foreach (string key in keys)
+                {
+                    if (Gates.TryGetValue(key, out Entry? entry) && entry.References > references)
+                    {
+                        references = entry.References;
+                    }
+                }
+
+                if (references >= expected)
+                {
+                    return;
+                }
+
+                signal = _referencesChanged.Task;
+            }
+
+            await signal.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private static TaskCompletionSource CreateReferencesChangedSignal() =>
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    private static void SignalReferencesChangedLocked()
+    {
+        TaskCompletionSource previous = _referencesChanged;
+        _referencesChanged = CreateReferencesChangedSignal();
+        previous.TrySetResult();
+    }
+
     private static bool IsCoveredByCurrentPermit(IReadOnlyCollection<string> paths)
     {
         ArchiveMutationPermit? permit = ArchiveMutationPermit.Current;
@@ -305,6 +358,7 @@ public static class ChapterArchiveWriteGate
             }
 
             entry.References++;
+            SignalReferencesChangedLocked();
             return entry;
         }
     }
@@ -317,6 +371,8 @@ public static class ChapterArchiveWriteGate
             {
                 Gates.Remove(key);
             }
+
+            SignalReferencesChangedLocked();
         }
     }
 }

@@ -142,13 +142,7 @@ public class ChapterProcessingServiceHeldBatchGateTests : IAsyncDisposable
         );
         try
         {
-            await WaitForChapterGateWaiterAsync(
-                sourcePath,
-                targetPath,
-                expectedReferences: 2,
-                moveTask,
-                ct
-            );
+            await WaitForChapterGateWaiterAsync(sourcePath, targetPath, expectedReferences: 2, ct);
             Assert.False(moveTask.IsCompleted);
             Assert.True(File.Exists(sourcePath));
             Assert.False(File.Exists(targetPath));
@@ -183,29 +177,16 @@ public class ChapterProcessingServiceHeldBatchGateTests : IAsyncDisposable
         string sourcePath,
         string targetPath,
         int expectedReferences,
-        Task moveTask,
         CancellationToken cancellationToken
     )
     {
-        DateTime deadline = DateTime.UtcNow.AddSeconds(5);
-        int MaximumReferences() =>
-            Math.Max(
-                ChapterArchiveWriteGate.ReferencesFor(sourcePath),
-                ChapterArchiveWriteGate.ReferencesFor(targetPath)
-            );
-        while (MaximumReferences() < expectedReferences)
-        {
-            if (DateTime.UtcNow > deadline)
-            {
-                throw new TimeoutException(
-                    $"Timed out waiting for {expectedReferences} chapter gate references on '{sourcePath}'/'{targetPath}' "
-                        + $"(task status: {moveTask.Status}, exception: {moveTask.Exception}, "
-                        + $"references: {MaximumReferences()})."
-                );
-            }
-
-            await Task.Delay(10, cancellationToken);
-        }
+        await ChapterArchiveWriteGate
+            .WaitForReferencesAtLeastAsync(
+                [sourcePath, targetPath],
+                expectedReferences,
+                cancellationToken
+            )
+            .WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
     }
 
     private async Task<Library> SeedLibraryAsync(ApplicationDbContext db, string name)
