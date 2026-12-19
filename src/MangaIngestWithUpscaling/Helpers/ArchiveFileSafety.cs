@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using Microsoft.Extensions.Logging;
@@ -85,6 +86,12 @@ public readonly record struct ArchiveDecision(ArchiveMutationDecision Action, st
 /// </summary>
 public static class ArchiveFileSafety
 {
+    /// <summary>
+    /// Test-only scope hook recording mutation-probe invocations as marker names. Null in
+    /// production so the hook has no behavioural effect.
+    /// </summary>
+    internal static AsyncLocal<ConcurrentBag<string>?> MutationProbeLog { get; } = new();
+
     /// <summary>
     /// Exact normalized full-path comparison: normalizes both paths to full paths (trimming trailing
     /// directory separators) and compares them with <see cref="StringComparison.Ordinal" />. Null
@@ -232,6 +239,66 @@ public static class ArchiveFileSafety
     /// <summary>True only when both paths are proven to name the same directory entry.</summary>
     public static bool IsProvenSameEntry(string? left, string? right) =>
         ClassifyPathIdentity(left, right) == PathIdentity.Same;
+
+    /// <summary>
+    /// Pre-resolved-candidate overload of <see cref="ClassifyPathIdentity" />. The candidate's
+    /// normalized and resolved forms are computed once by the caller and reused against many
+    /// other paths; the classification semantics (including case-only differences and
+    /// unverifiable inputs) are identical.
+    /// </summary>
+    internal static PathIdentity ClassifyPathIdentityWithPrecomputedCandidate(
+        string? candidatePath,
+        bool candidateNormalized,
+        string normalizedCandidate,
+        bool candidateResolved,
+        string resolvedCandidate,
+        string? otherPath
+    )
+    {
+        if (string.IsNullOrWhiteSpace(candidatePath) || string.IsNullOrWhiteSpace(otherPath))
+        {
+            return PathIdentity.Unknown;
+        }
+
+        try
+        {
+            if (
+                !candidateNormalized
+                || !PhysicalPathResolver.TryNormalizeFullPath(otherPath, out string normalizedOther)
+            )
+            {
+                return PathIdentity.Unknown;
+            }
+
+            if (string.Equals(normalizedCandidate, normalizedOther, StringComparison.Ordinal))
+            {
+                return PathIdentity.Same;
+            }
+
+            if (!candidateResolved || !TryResolvePhysicalPath(otherPath, out string resolvedOther))
+            {
+                return PathIdentity.Unknown;
+            }
+
+            if (string.Equals(resolvedCandidate, resolvedOther, StringComparison.Ordinal))
+            {
+                return PathIdentity.Same;
+            }
+
+            if (
+                !string.Equals(resolvedCandidate, resolvedOther, StringComparison.OrdinalIgnoreCase)
+            )
+            {
+                return PathIdentity.Different;
+            }
+
+            return ClassifyCaseOnlyDifference(resolvedCandidate, resolvedOther);
+        }
+        catch
+        {
+            return PathIdentity.Unknown;
+        }
+    }
 
     /// <summary>
     /// Fail-closed "may be the same" check: true unless the paths are proven distinct directory
@@ -1128,6 +1195,7 @@ public static class ArchiveFileSafety
         CancellationToken cancellationToken
     )
     {
+        MutationProbeLog.Value?.Add(markerName);
         string leftMarker = Path.Combine(notUpscaledRoot, markerName);
         string rightMarker = Path.Combine(upscaledRoot, markerName);
         bool leftMarkerCreated = false;
@@ -1228,6 +1296,42 @@ public static class ArchiveFileSafety
             && PhysicalPathResolver.TryNormalizeFullPath(preservedTargetPath, out _);
     }
 
+    /// <summary>
+    /// Containment test over already-resolved physical paths, avoiding a second symlink
+    /// resolution of the roots per candidate. Uses the same separator-boundary comparison and
+    /// platform casing as <see cref="IsSameOrUnderDirectory" />.
+    /// </summary>
+    internal static bool IsSameOrUnderResolvedDirectory(
+        string? resolvedPath,
+        string? resolvedDirectory
+    )
+    {
+        if (string.IsNullOrWhiteSpace(resolvedPath) || string.IsNullOrWhiteSpace(resolvedDirectory))
+        {
+            return false;
+        }
+
+        try
+        {
+            if (
+                !PhysicalPathResolver.TryNormalizeFullPath(resolvedPath, out string fullPath)
+                || !PhysicalPathResolver.TryNormalizeFullPath(
+                    resolvedDirectory,
+                    out string fullDirectory
+                )
+            )
+            {
+                return false;
+            }
+
+            return IsUnderNormalizedDirectory(fullPath, fullDirectory, allowEqual: true);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private static bool IsUnderDirectoryCore(string path, string directory, bool allowEqual)
     {
         if (string.IsNullOrWhiteSpace(path) || string.IsNullOrWhiteSpace(directory))
@@ -1256,23 +1360,32 @@ public static class ArchiveFileSafety
                 return false;
             }
 
-            StringComparison comparison = OperatingSystem.IsWindows()
-                ? StringComparison.OrdinalIgnoreCase
-                : StringComparison.Ordinal;
-            if (string.Equals(fullPath, fullDirectory, comparison))
-            {
-                return allowEqual;
-            }
-
-            string prefix = fullDirectory.EndsWith(Path.DirectorySeparatorChar)
-                ? fullDirectory
-                : fullDirectory + Path.DirectorySeparatorChar;
-            return fullPath.Length > prefix.Length && fullPath.StartsWith(prefix, comparison);
+            return IsUnderNormalizedDirectory(fullPath, fullDirectory, allowEqual);
         }
         catch
         {
             return false;
         }
+    }
+
+    private static bool IsUnderNormalizedDirectory(
+        string fullPath,
+        string fullDirectory,
+        bool allowEqual
+    )
+    {
+        StringComparison comparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+        if (string.Equals(fullPath, fullDirectory, comparison))
+        {
+            return allowEqual;
+        }
+
+        string prefix = fullDirectory.EndsWith(Path.DirectorySeparatorChar)
+            ? fullDirectory
+            : fullDirectory + Path.DirectorySeparatorChar;
+        return fullPath.Length > prefix.Length && fullPath.StartsWith(prefix, comparison);
     }
 
     private static PathIdentity ClassifyCaseOnlyDifference(

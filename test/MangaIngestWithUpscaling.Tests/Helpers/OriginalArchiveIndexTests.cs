@@ -2,6 +2,7 @@ using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace MangaIngestWithUpscaling.Tests.Helpers;
@@ -149,6 +150,125 @@ public class OriginalArchiveIndexTests
 
         OriginalArchiveIndex incomplete = OriginalArchiveIndex.FromSingleChapter(chapter, " ");
         Assert.False(incomplete.IsComplete);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void EvaluateAndOwnedMoveTarget_ConcurrentInvalidationBeforeProceed_RefusesStaleWithExactWarning()
+    {
+        string root = Path.Combine(
+            Path.GetTempPath(),
+            "original-index-stale-proceed-" + Guid.NewGuid().ToString("N")
+        );
+        string ownOriginal = Path.Combine(root, "Series", "Ch1.cbz");
+        string otherOriginal = Path.Combine(root, "Series", "Ch2.cbz");
+        string newCandidate = Path.Combine(root, "Series", "New.cbz");
+
+        var cases = new List<(
+            string Name,
+            string CandidatePath,
+            Func<OriginalArchiveIndex> CreateIndex,
+            Func<OriginalArchiveIndex, ILogger, ArchiveDecision> Invoke
+        )>
+        {
+            (
+                "Evaluate own original",
+                ownOriginal,
+                () => OriginalArchiveIndex.FromEntries([new OriginalArchiveEntry(1, ownOriginal)]),
+                (index, logger) =>
+                    index.Evaluate(ownOriginal, 1, operationTargetsOwnOriginal: true, logger)
+            ),
+            (
+                "Evaluate distinct candidate",
+                newCandidate,
+                () =>
+                    OriginalArchiveIndex.FromEntries([new OriginalArchiveEntry(2, otherOriginal)]),
+                (index, logger) =>
+                    index.Evaluate(newCandidate, 1, operationTargetsOwnOriginal: false, logger)
+            ),
+            (
+                "EvaluateOwnedMoveTarget own entry",
+                ownOriginal,
+                () => OriginalArchiveIndex.FromEntries([new OriginalArchiveEntry(1, ownOriginal)]),
+                (index, logger) => index.EvaluateOwnedMoveTarget(ownOriginal, 1, logger)
+            ),
+            (
+                "EvaluateOwnedMoveTarget new path",
+                newCandidate,
+                () =>
+                    OriginalArchiveIndex.FromEntries([new OriginalArchiveEntry(2, otherOriginal)]),
+                (index, logger) => index.EvaluateOwnedMoveTarget(newCandidate, 1, logger)
+            ),
+        };
+
+        Action<OriginalArchiveIndex>? previous = OriginalArchiveIndex.BeforeProceedCheck.Value;
+        try
+        {
+            foreach (var scenario in cases)
+            {
+                OriginalArchiveIndex index = scenario.CreateIndex();
+                var logger = new RecordingLogger();
+                int hookCalls = 0;
+                OriginalArchiveIndex.BeforeProceedCheck.Value = current =>
+                {
+                    hookCalls++;
+                    current.Invalidate();
+                };
+
+                ArchiveDecision refused = scenario.Invoke(index, logger);
+
+                Assert.Equal(1, hookCalls);
+                Assert.Equal(ArchiveMutationDecision.Refuse, refused.Action);
+                Assert.Equal(
+                    "the original archive index is stale because the library changed after it was loaded",
+                    refused.Reason
+                );
+                Assert.Contains(logger.Entries, entry =>
+                    entry.Level == LogLevel.Warning
+                    && entry.Message.Contains(scenario.CandidatePath, StringComparison.Ordinal)
+                    && entry.Message.Contains(
+                        "the original archive index is stale because the library changed after it was loaded",
+                        StringComparison.Ordinal
+                    )
+                    && entry.Message.Contains(
+                        "Reload the index before mutating",
+                        StringComparison.Ordinal
+                    )
+                );
+
+                OriginalArchiveIndex normalIndex = scenario.CreateIndex();
+                int normalHookCalls = 0;
+                OriginalArchiveIndex.BeforeProceedCheck.Value = _ => normalHookCalls++;
+                ArchiveDecision allowed = scenario.Invoke(normalIndex, NullLogger.Instance);
+                Assert.Equal(1, normalHookCalls);
+                Assert.Equal(ArchiveMutationDecision.Proceed, allowed.Action);
+            }
+        }
+        finally
+        {
+            OriginalArchiveIndex.BeforeProceedCheck.Value = previous;
+        }
+    }
+
+    private sealed class RecordingLogger : ILogger
+    {
+        public List<(LogLevel Level, string Message)> Entries { get; } = [];
+
+        public IDisposable? BeginScope<TState>(TState state)
+            where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(
+            LogLevel logLevel,
+            EventId eventId,
+            TState state,
+            Exception? exception,
+            Func<TState, Exception?, string> formatter
+        )
+        {
+            Entries.Add((logLevel, formatter(state, exception)));
+        }
     }
 
     [Fact]
@@ -493,6 +613,1130 @@ public class OriginalArchiveIndexTests
         finally
         {
             Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void Evaluate_LargeIndex_DistinctCandidate_ProceedsWithoutFullEntryClassification()
+    {
+        string root = Path.Combine(
+            Path.GetTempPath(),
+            "original-index-large-distinct-" + Guid.NewGuid().ToString("N")
+        );
+        var entries = new List<OriginalArchiveEntry>(5000);
+        for (int i = 0; i < 5000; i++)
+        {
+            entries.Add(
+                new OriginalArchiveEntry(
+                    (i / 4) + 1,
+                    Path.Combine(root, $"Series{i % 50}", $"Ch{i}.cbz")
+                )
+            );
+        }
+
+        OriginalArchiveIndex index = OriginalArchiveIndex.FromEntries(entries);
+        Assert.True(index.IsComplete, index.FailureReason);
+        Assert.Equal(5000, index.Entries.Count);
+
+        ArchiveDecision decision = index.Evaluate(
+            Path.Combine(root, "NewSeries", "NewChapter.cbz"),
+            1,
+            operationTargetsOwnOriginal: false,
+            NullLogger.Instance
+        );
+
+        Assert.Equal(ArchiveMutationDecision.Proceed, decision.Action);
+        Assert.Contains("5000", decision.Reason);
+        Assert.Equal(0, index.ClassifyPathIdentityCallCount);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void Evaluate_LargeIndex_OwnOriginalProceedsAndOtherChapterConflictRefuses()
+    {
+        string root = Path.Combine(
+            Path.GetTempPath(),
+            "original-index-large-own-" + Guid.NewGuid().ToString("N")
+        );
+        var entries = new List<OriginalArchiveEntry>(5000);
+        for (int i = 0; i < 5000; i++)
+        {
+            entries.Add(
+                new OriginalArchiveEntry(
+                    (i / 4) + 1,
+                    Path.Combine(root, $"Series{i % 50}", $"Ch{i}.cbz")
+                )
+            );
+        }
+
+        OriginalArchiveEntry ownEntry = entries.First(entry => entry.ChapterId == 1);
+        OriginalArchiveEntry otherEntry = entries.First(entry => entry.ChapterId == 2);
+        OriginalArchiveIndex index = OriginalArchiveIndex.FromEntries(entries);
+        Assert.True(index.IsComplete, index.FailureReason);
+
+        ArchiveDecision own = index.Evaluate(
+            ownEntry.Path,
+            1,
+            operationTargetsOwnOriginal: true,
+            NullLogger.Instance
+        );
+        Assert.Equal(ArchiveMutationDecision.Proceed, own.Action);
+        Assert.Contains("owned by chapter 1", own.Reason);
+
+        ArchiveDecision conflict = index.Evaluate(
+            otherEntry.Path,
+            1,
+            operationTargetsOwnOriginal: true,
+            NullLogger.Instance
+        );
+        Assert.Equal(ArchiveMutationDecision.Refuse, conflict.Action);
+        Assert.Contains("chapter 2", conflict.Reason);
+
+        Assert.Equal(0, index.ClassifyPathIdentityCallCount);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void Evaluate_LargeIndex_SymlinkAliasOfIndexedOriginalRefuses()
+    {
+        string temp = Directory.CreateTempSubdirectory("original-index-large-alias-").FullName;
+        try
+        {
+            string original = Path.Combine(temp, "real", "Ch42.cbz");
+            Directory.CreateDirectory(Path.GetDirectoryName(original)!);
+            File.WriteAllBytes(original, "original-bytes"u8.ToArray());
+            string alias = Path.Combine(temp, "alias-ch42.cbz");
+            try
+            {
+                File.CreateSymbolicLink(alias, original);
+            }
+            catch (Exception ex)
+                when (ex
+                        is IOException
+                            or UnauthorizedAccessException
+                            or PlatformNotSupportedException
+                            or System.Security.SecurityException
+                )
+            {
+                Assert.Skip("Symbolic links are not supported in this environment.");
+            }
+
+            var entries = new List<OriginalArchiveEntry>(5001);
+            for (int i = 0; i < 5000; i++)
+            {
+                entries.Add(
+                    new OriginalArchiveEntry(
+                        (i / 4) + 1,
+                        Path.Combine(temp, $"Series{i % 50}", $"Ch{i}.cbz")
+                    )
+                );
+            }
+
+            entries.Insert(2500, new OriginalArchiveEntry(42, original));
+            OriginalArchiveIndex index = OriginalArchiveIndex.FromEntries(entries);
+            Assert.True(index.IsComplete, index.FailureReason);
+
+            ArchiveDecision decision = index.Evaluate(
+                alias,
+                1,
+                operationTargetsOwnOriginal: false,
+                NullLogger.Instance
+            );
+
+            Assert.Equal(ArchiveMutationDecision.Refuse, decision.Action);
+            Assert.Contains("same as", decision.Reason);
+            Assert.Contains("chapter 42", decision.Reason);
+            Assert.Equal(0, index.ClassifyPathIdentityCallCount);
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void Evaluate_LargeIndex_CaseOnlyCollision_UsesFullClassificationAndRefuses()
+    {
+        string temp = Directory.CreateTempSubdirectory("original-index-large-case-").FullName;
+        try
+        {
+            string entryPath = Path.Combine(temp, "chapter.cbz");
+            string candidatePath = Path.Combine(temp, "Chapter.cbz");
+            PathIdentity expectedIdentity = ArchiveFileSafety.ClassifyPathIdentity(
+                candidatePath,
+                entryPath
+            );
+            Assert.Equal(PathIdentity.PossibleAlias, expectedIdentity);
+
+            var entries = new List<OriginalArchiveEntry>(5001);
+            for (int i = 0; i < 5000; i++)
+            {
+                entries.Add(
+                    new OriginalArchiveEntry(
+                        (i / 4) + 1,
+                        Path.Combine(temp, $"Series{i % 50}", $"Ch{i}.cbz")
+                    )
+                );
+            }
+
+            entries.Insert(2500, new OriginalArchiveEntry(2, entryPath));
+            OriginalArchiveIndex index = OriginalArchiveIndex.FromEntries(entries);
+            Assert.True(index.IsComplete, index.FailureReason);
+
+            ArchiveDecision decision = index.Evaluate(
+                candidatePath,
+                1,
+                operationTargetsOwnOriginal: false,
+                NullLogger.Instance
+            );
+
+            Assert.Equal(ArchiveMutationDecision.Refuse, decision.Action);
+            Assert.Contains("may be an alias of", decision.Reason);
+            Assert.Contains("chapter 2", decision.Reason);
+            Assert.Equal(1, index.ClassifyPathIdentityCallCount);
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void Evaluate_LargeIndex_ConflictingDuplicateEntriesAcrossChapters_Refuse()
+    {
+        string root = Path.Combine(
+            Path.GetTempPath(),
+            "original-index-large-duplicate-" + Guid.NewGuid().ToString("N")
+        );
+        var entries = new List<OriginalArchiveEntry>(5002);
+        for (int i = 0; i < 5000; i++)
+        {
+            entries.Add(
+                new OriginalArchiveEntry(
+                    (i / 4) + 1,
+                    Path.Combine(root, $"Series{i % 50}", $"Ch{i}.cbz")
+                )
+            );
+        }
+
+        string sharedPath = Path.Combine(root, "Duplicate", "Shared.cbz");
+        entries.Insert(1200, new OriginalArchiveEntry(7, sharedPath));
+        entries.Insert(4301, new OriginalArchiveEntry(8, sharedPath));
+        OriginalArchiveIndex index = OriginalArchiveIndex.FromEntries(entries);
+        Assert.True(index.IsComplete, index.FailureReason);
+
+        ArchiveDecision own = index.Evaluate(
+            sharedPath,
+            7,
+            operationTargetsOwnOriginal: true,
+            NullLogger.Instance
+        );
+        Assert.Equal(ArchiveMutationDecision.Refuse, own.Action);
+        Assert.Contains("chapter 8", own.Reason);
+
+        ArchiveDecision auxiliary = index.Evaluate(
+            sharedPath,
+            1,
+            operationTargetsOwnOriginal: false,
+            NullLogger.Instance
+        );
+        Assert.Equal(ArchiveMutationDecision.Refuse, auxiliary.Action);
+        Assert.Contains("chapter 7", auxiliary.Reason);
+        Assert.Equal(0, index.ClassifyPathIdentityCallCount);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void FindSameOrAliasPath_ExclusionKeepsOtherChapterDuplicateAndReturnsEarliestMatch()
+    {
+        string shared = Path.Combine(
+            Path.GetTempPath(),
+            "original-index-alias-exclude-" + Guid.NewGuid().ToString("N"),
+            "Ch1.cbz"
+        );
+        var first = new OriginalArchiveEntry(1, shared);
+        var second = new OriginalArchiveEntry(2, shared);
+        OriginalArchiveIndex index = OriginalArchiveIndex.FromEntries([first, second]);
+
+        OriginalAliasResult excludedFirst = index.FindSameOrAliasPath(shared, excludedChapterId: 1);
+        Assert.Equal(OriginalAliasStatus.Match, excludedFirst.Status);
+        Assert.Equal(second, excludedFirst.MatchedEntry);
+
+        OriginalAliasResult excludedSecond = index.FindSameOrAliasPath(
+            shared,
+            excludedChapterId: 2
+        );
+        Assert.Equal(OriginalAliasStatus.Match, excludedSecond.Status);
+        Assert.Equal(first, excludedSecond.MatchedEntry);
+        Assert.Equal(0, index.ClassifyPathIdentityCallCount);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void FindSameOrAliasPath_OnlyExcludedChapterEntry_ReturnsNoMatch()
+    {
+        string path = Path.Combine(
+            Path.GetTempPath(),
+            "original-index-alias-only-excluded-" + Guid.NewGuid().ToString("N"),
+            "Ch1.cbz"
+        );
+        OriginalArchiveIndex index = OriginalArchiveIndex.FromEntries([
+            new OriginalArchiveEntry(7, path),
+        ]);
+
+        OriginalAliasResult result = index.FindSameOrAliasPath(path, excludedChapterId: 7);
+        Assert.Equal(OriginalAliasStatus.NoMatch, result.Status);
+        Assert.Null(result.MatchedEntry);
+        Assert.Null(result.UnverifiableReason);
+        Assert.Equal(0, index.ClassifyPathIdentityCallCount);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void FindSameOrAliasPath_EmptyWhitespaceAndWhitespaceEntrySemantics()
+    {
+        string root = Path.Combine(
+            Path.GetTempPath(),
+            "original-index-alias-whitespace-" + Guid.NewGuid().ToString("N")
+        );
+        string normalPath = Path.Combine(root, "Series", "Ch1.cbz");
+        var normalEntry = new OriginalArchiveEntry(1, normalPath);
+        OriginalArchiveIndex normalIndex = OriginalArchiveIndex.FromEntries([normalEntry]);
+
+        Assert.Equal(
+            OriginalAliasStatus.NoMatch,
+            normalIndex.FindSameOrAliasPath(null, excludedChapterId: null).Status
+        );
+        Assert.Equal(
+            OriginalAliasStatus.NoMatch,
+            normalIndex.FindSameOrAliasPath(string.Empty, excludedChapterId: null).Status
+        );
+
+        OriginalAliasResult whitespaceCandidate = normalIndex.FindSameOrAliasPath(
+            "   ",
+            excludedChapterId: null
+        );
+        Assert.Equal(OriginalAliasStatus.Match, whitespaceCandidate.Status);
+        Assert.Equal(normalEntry, whitespaceCandidate.MatchedEntry);
+
+        var whitespaceEntry = new OriginalArchiveEntry(2, "   ");
+        OriginalArchiveIndex whitespaceEntryIndex = OriginalArchiveIndex.FromEntries([
+            whitespaceEntry,
+        ]);
+        OriginalAliasResult whitespaceEntryMatch = whitespaceEntryIndex.FindSameOrAliasPath(
+            normalPath,
+            excludedChapterId: null
+        );
+        Assert.Equal(OriginalAliasStatus.Match, whitespaceEntryMatch.Status);
+        Assert.Equal(whitespaceEntry, whitespaceEntryMatch.MatchedEntry);
+
+        var emptyEntry = new OriginalArchiveEntry(3, string.Empty);
+        var laterEntry = new OriginalArchiveEntry(4, normalPath);
+        OriginalArchiveIndex mixedIndex = OriginalArchiveIndex.FromEntries([
+            emptyEntry,
+            laterEntry,
+        ]);
+        OriginalAliasResult mixedMatch = mixedIndex.FindSameOrAliasPath(
+            normalPath,
+            excludedChapterId: null
+        );
+        Assert.Equal(OriginalAliasStatus.Match, mixedMatch.Status);
+        Assert.Equal(laterEntry, mixedMatch.MatchedEntry);
+        Assert.Equal(0, mixedIndex.ClassifyPathIdentityCallCount);
+
+        OriginalArchiveIndex onlyEmptyIndex = OriginalArchiveIndex.FromEntries([emptyEntry]);
+        OriginalAliasResult onlyEmpty = onlyEmptyIndex.FindSameOrAliasPath(
+            normalPath,
+            excludedChapterId: null
+        );
+        Assert.Equal(OriginalAliasStatus.NoMatch, onlyEmpty.Status);
+        Assert.Null(onlyEmpty.MatchedEntry);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void FindSameOrAliasPath_SymlinkAliasOfIndexedOriginal_Matches()
+    {
+        string temp = Directory.CreateTempSubdirectory("original-index-alias-link-").FullName;
+        try
+        {
+            string original = Path.Combine(temp, "real", "Ch12.cbz");
+            Directory.CreateDirectory(Path.GetDirectoryName(original)!);
+            File.WriteAllBytes(original, "original-bytes"u8.ToArray());
+            string alias = Path.Combine(temp, "alias-ch12.cbz");
+            try
+            {
+                File.CreateSymbolicLink(alias, original);
+            }
+            catch (Exception ex)
+                when (ex
+                        is IOException
+                            or UnauthorizedAccessException
+                            or PlatformNotSupportedException
+                            or System.Security.SecurityException
+                )
+            {
+                Assert.Skip("Symbolic links are not supported in this environment.");
+            }
+
+            var entry = new OriginalArchiveEntry(12, original);
+            OriginalArchiveIndex index = OriginalArchiveIndex.FromEntries([entry]);
+
+            OriginalAliasResult result = index.FindSameOrAliasPath(alias, excludedChapterId: null);
+            Assert.Equal(OriginalAliasStatus.Match, result.Status);
+            Assert.Equal(entry, result.MatchedEntry);
+            Assert.Equal(0, index.ClassifyPathIdentityCallCount);
+
+            OriginalAliasResult excluded = index.FindSameOrAliasPath(alias, excludedChapterId: 12);
+            Assert.Equal(OriginalAliasStatus.NoMatch, excluded.Status);
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void FindSameOrAliasPath_CaseOnlyCollision_MatchesAndUsesFullClassification()
+    {
+        string temp = Directory.CreateTempSubdirectory("original-index-alias-case-").FullName;
+        try
+        {
+            string entryPath = Path.Combine(temp, "chapter.cbz");
+            string candidatePath = Path.Combine(temp, "Chapter.cbz");
+            Assert.Equal(
+                PathIdentity.PossibleAlias,
+                ArchiveFileSafety.ClassifyPathIdentity(entryPath, candidatePath)
+            );
+            var entry = new OriginalArchiveEntry(5, entryPath);
+            OriginalArchiveIndex index = OriginalArchiveIndex.FromEntries([entry]);
+
+            OriginalAliasResult result = index.FindSameOrAliasPath(
+                candidatePath,
+                excludedChapterId: null
+            );
+
+            Assert.Equal(OriginalAliasStatus.Match, result.Status);
+            Assert.Equal(entry, result.MatchedEntry);
+            Assert.Equal(1, index.ClassifyPathIdentityCallCount);
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void FindSameOrAliasPath_StaleOrIncompleteIndex_ReturnsUnverifiable()
+    {
+        string path = Path.Combine(
+            Path.GetTempPath(),
+            "original-index-alias-unverifiable-" + Guid.NewGuid().ToString("N"),
+            "Ch1.cbz"
+        );
+        OriginalArchiveIndex stale = OriginalArchiveIndex.FromEntries([
+            new OriginalArchiveEntry(1, path),
+        ]);
+        stale.Invalidate();
+
+        OriginalAliasResult staleResult = stale.FindSameOrAliasPath(path, excludedChapterId: null);
+        Assert.Equal(OriginalAliasStatus.Unverifiable, staleResult.Status);
+        Assert.Null(staleResult.MatchedEntry);
+        Assert.Equal("stale", staleResult.UnverifiableReason);
+
+        OriginalAliasResult staleEmpty = stale.FindSameOrAliasPath(
+            string.Empty,
+            excludedChapterId: null
+        );
+        Assert.Equal(OriginalAliasStatus.Unverifiable, staleEmpty.Status);
+
+        OriginalArchiveIndex incomplete = OriginalArchiveIndex.FromEntries(
+            [new OriginalArchiveEntry(1, path)],
+            isComplete: false,
+            failureReason: "database unavailable"
+        );
+        OriginalAliasResult incompleteResult = incomplete.FindSameOrAliasPath(
+            path,
+            excludedChapterId: null
+        );
+        Assert.Equal(OriginalAliasStatus.Unverifiable, incompleteResult.Status);
+        Assert.Null(incompleteResult.MatchedEntry);
+        Assert.Equal("database unavailable", incompleteResult.UnverifiableReason);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void FindSameOrAliasPath_LargeIndex_DistinctUsesNoClassifierAndCaseBucketIsBounded()
+    {
+        string root = Path.Combine(
+            Path.GetTempPath(),
+            "original-index-alias-large-" + Guid.NewGuid().ToString("N")
+        );
+        var entries = new List<OriginalArchiveEntry>(5000);
+        for (int i = 0; i < 5000; i++)
+        {
+            entries.Add(
+                new OriginalArchiveEntry(
+                    (i / 4) + 1,
+                    Path.Combine(root, $"Series{i % 50}", $"Ch{i}.cbz")
+                )
+            );
+        }
+
+        OriginalArchiveIndex index = OriginalArchiveIndex.FromEntries(entries);
+        Assert.True(index.IsComplete, index.FailureReason);
+
+        OriginalAliasResult distinct = index.FindSameOrAliasPath(
+            Path.Combine(root, "Unknown", "Distinct.cbz"),
+            excludedChapterId: null
+        );
+        Assert.Equal(OriginalAliasStatus.NoMatch, distinct.Status);
+        Assert.Null(distinct.MatchedEntry);
+        Assert.Equal(0, index.ClassifyPathIdentityCallCount);
+
+        string caseCandidate = Path.Combine(root, "Series0", "ch0.cbz");
+        OriginalAliasResult caseMatch = index.FindSameOrAliasPath(
+            caseCandidate,
+            excludedChapterId: null
+        );
+        Assert.Equal(OriginalAliasStatus.Match, caseMatch.Status);
+        Assert.Equal(entries[0], caseMatch.MatchedEntry);
+        Assert.Equal(1, index.ClassifyPathIdentityCallCount);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void TryBuildChapterEntryPaths_OrdersRowThenTitlesAndRequiresMetadata()
+    {
+        string root = Path.Combine(
+            Path.GetTempPath(),
+            "original-index-build-paths-" + Guid.NewGuid().ToString("N")
+        );
+        var library = new Library { Name = "BuildPaths", NotUpscaledLibraryPath = root };
+        var manga = new Manga
+        {
+            Id = 4,
+            PrimaryTitle = "Series",
+            Library = library,
+            OtherTitles =
+            [
+                new MangaAlternativeTitle { Title = "Alt/Title" },
+                new MangaAlternativeTitle { Title = "Alias" },
+            ],
+        };
+        var chapter = new Chapter
+        {
+            Id = 9,
+            MangaId = 4,
+            FileName = "Ch1.cbz",
+            RelativePath = Path.Combine("Old", "Ch1.cbz"),
+            Manga = manga,
+        };
+
+        OriginalArchiveIndex index = OriginalArchiveIndex.FromSingleChapter(chapter);
+        Assert.True(index.IsComplete, index.FailureReason);
+        string[] expected =
+        [
+            Path.Combine(root, "Old", "Ch1.cbz"),
+            Path.Combine(root, ChapterArchivePath.Relative("Series", "Ch1.cbz")),
+            Path.Combine(root, ChapterArchivePath.Relative("Alt/Title", "Ch1.cbz")),
+            Path.Combine(root, ChapterArchivePath.Relative("Alias", "Ch1.cbz")),
+        ];
+        Assert.Equal(expected, index.Entries.Select(entry => entry.Path).ToArray());
+
+        Assert.True(
+            index.TryBuildChapterEntryPaths(
+                4,
+                Path.Combine("Old", "Ch1.cbz"),
+                "Ch1.cbz",
+                out IReadOnlyList<string> built
+            )
+        );
+        Assert.Equal(expected, built);
+
+        Assert.True(
+            index.TryBuildChapterEntryPaths(4, string.Empty, "Ch1.cbz", out var canonicalOnly)
+        );
+        Assert.Equal(expected.Skip(1), canonicalOnly);
+
+        Assert.True(
+            index.TryBuildChapterEntryPaths(
+                4,
+                Path.Combine("Old", "Ch1.cbz"),
+                string.Empty,
+                out var rowOnly
+            )
+        );
+        Assert.Equal([expected[0]], rowOnly);
+
+        Assert.False(
+            index.TryBuildChapterEntryPaths(
+                99,
+                Path.Combine("Old", "Ch1.cbz"),
+                "Ch1.cbz",
+                out IReadOnlyList<string> unknownManga
+            )
+        );
+        Assert.Empty(unknownManga);
+
+        OriginalArchiveIndex fromEntries = OriginalArchiveIndex.FromEntries([
+            new OriginalArchiveEntry(9, expected[0]),
+        ]);
+        Assert.False(
+            fromEntries.TryBuildChapterEntryPaths(
+                4,
+                Path.Combine("Old", "Ch1.cbz"),
+                "Ch1.cbz",
+                out _
+            )
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void TryReplaceChapterEntries_InvalidStaleIncompleteOrMissingMetadata_ReturnsNull()
+    {
+        string root = Path.Combine(
+            Path.GetTempPath(),
+            "original-index-delta-invalid-" + Guid.NewGuid().ToString("N")
+        );
+        var library = new Library { Name = "DeltaInvalid", NotUpscaledLibraryPath = root };
+        var manga = new Manga
+        {
+            Id = 21,
+            PrimaryTitle = "Series",
+            Library = library,
+        };
+        var chapter = new Chapter
+        {
+            Id = 5,
+            MangaId = 21,
+            FileName = "Ch.cbz",
+            RelativePath = Path.Combine("Old", "Ch.cbz"),
+            Manga = manga,
+        };
+        OriginalArchiveIndex valid = OriginalArchiveIndex.FromSingleChapter(chapter);
+        Assert.True(valid.IsComplete, valid.FailureReason);
+        int initialCount = valid.Entries.Count;
+
+        Assert.Null(valid.TryReplaceChapterEntries(5, [string.Empty]));
+        Assert.Null(valid.TryReplaceChapterEntries(5, ["   "]));
+        Assert.Null(
+            valid.TryReplaceChapterEntries(5, [Path.Combine(root, "Old", "Ch.cbz"), string.Empty])
+        );
+        Assert.Equal(initialCount, valid.Entries.Count);
+        Assert.False(valid.IsStale);
+
+        OriginalArchiveIndex missingMetadata = OriginalArchiveIndex.FromEntries([
+            new OriginalArchiveEntry(5, Path.Combine(root, "Old", "Ch.cbz")),
+        ]);
+        Assert.Null(
+            missingMetadata.TryReplaceChapterEntries(5, [Path.Combine(root, "New", "Ch.cbz")])
+        );
+
+        OriginalArchiveIndex incomplete = OriginalArchiveIndex.FromEntries(
+            [new OriginalArchiveEntry(5, Path.Combine(root, "Old", "Ch.cbz"))],
+            isComplete: false,
+            failureReason: "database unavailable"
+        );
+        Assert.Null(incomplete.TryReplaceChapterEntries(5, [Path.Combine(root, "New", "Ch.cbz")]));
+
+        OriginalArchiveIndex combined = OriginalArchiveIndex.Combine(
+            OriginalArchiveIndex.FromSingleChapter(chapter),
+            OriginalArchiveIndex.FromSingleChapter(chapter)
+        );
+        Assert.Null(combined.TryReplaceChapterEntries(5, [Path.Combine(root, "New", "Ch.cbz")]));
+
+        valid.Invalidate();
+        Assert.Null(valid.TryReplaceChapterEntries(5, [Path.Combine(root, "New", "Ch.cbz")]));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task TryReplaceChapterEntries_LargeLibraryIndex_ReusesUnchangedEntriesAndUpdatesOwnership()
+    {
+        await using TestDatabase database = TestDatabaseFactory.Create();
+        await using ApplicationDbContext db = await database.CreateContextAsync(
+            TestContext.Current.CancellationToken
+        );
+        string root = Directory.CreateTempSubdirectory("original-index-delta-large-").FullName;
+        try
+        {
+            var library = new Library { Name = "DeltaLib", NotUpscaledLibraryPath = root };
+            var manga = new Manga { PrimaryTitle = "Series", Library = library };
+            var chapters = new List<Chapter>(2500);
+            for (int i = 0; i < 2500; i++)
+            {
+                string fileName = i is 0 or 1 ? "Conflict.cbz" : $"Ch{i}.cbz";
+                var chapter = new Chapter
+                {
+                    FileName = fileName,
+                    RelativePath = Path.Combine("Old", $"Ch{i}.cbz"),
+                    Manga = manga,
+                };
+                chapters.Add(chapter);
+                manga.Chapters.Add(chapter);
+            }
+
+            library.MangaSeries.Add(manga);
+            db.Libraries.Add(library);
+            await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+            OriginalArchiveIndex original = await OriginalArchiveIndex.LoadForLibraryAsync(
+                db,
+                library,
+                TestContext.Current.CancellationToken
+            );
+            Assert.True(original.IsComplete, original.FailureReason);
+            Assert.Equal(5000, original.Entries.Count);
+            Assert.Equal(5000, original.ResolvedEntryPathCallCount);
+            Assert.Equal(5000, original.IndexedEntryOperationsCount);
+
+            Chapter targetChapter = chapters[1234];
+            int targetChapterId = targetChapter.Id;
+            Assert.NotEqual(0, targetChapterId);
+            string oldRowPath = Path.Combine(root, "Old", "Ch1234.cbz");
+            string targetCanonicalPath = Path.Combine(
+                root,
+                ChapterArchivePath.Relative("Series", "Ch1234.cbz")
+            );
+            string conflictCanonicalPath = Path.Combine(
+                root,
+                ChapterArchivePath.Relative("Series", "Conflict.cbz")
+            );
+            string otherChapterRowPath = Path.Combine(root, "Old", "Ch100.cbz");
+
+            Assert.Equal(2, original.Entries.Count(entry => entry.Path == conflictCanonicalPath));
+            Assert.Contains(original.Entries, entry =>
+                entry.ChapterId == targetChapterId && entry.Path == oldRowPath
+            );
+            Assert.Contains(original.Entries, entry =>
+                entry.ChapterId == targetChapterId && entry.Path == targetCanonicalPath
+            );
+            Assert.True(
+                original.TryBuildChapterEntryPaths(
+                    manga.Id,
+                    targetChapter.RelativePath,
+                    targetChapter.FileName,
+                    out IReadOnlyList<string> builtTargetPaths
+                )
+            );
+            Assert.Equal([oldRowPath, targetCanonicalPath], builtTargetPaths);
+
+            string newRowPath = Path.Combine(root, "Moved", "Ch1234.cbz");
+            string[] newPaths = [newRowPath, targetCanonicalPath];
+            OriginalArchiveIndex? updated = original.TryReplaceChapterEntries(
+                targetChapterId,
+                newPaths
+            );
+
+            Assert.NotNull(updated);
+            Assert.True(updated!.IsComplete, updated.FailureReason);
+            Assert.False(updated.IsStale);
+            Assert.Equal(5000, updated.Entries.Count);
+            Assert.Equal(2, updated.ResolvedEntryPathCallCount);
+            Assert.True(updated.ResolvedEntryPathCallCount < original.Entries.Count);
+            Assert.InRange(updated.IndexedEntryOperationsCount, 1, 16);
+            Assert.Equal(4, updated.IndexedEntryOperationsCount);
+
+            var expectedUpdated = original
+                .Entries.Where(entry => entry.ChapterId != targetChapterId)
+                .ToList();
+            int firstRemovedIndex = original
+                .Entries.ToList()
+                .FindIndex(entry => entry.ChapterId == targetChapterId);
+            expectedUpdated.InsertRange(
+                firstRemovedIndex,
+                [
+                    new OriginalArchiveEntry(targetChapterId, newRowPath),
+                    new OriginalArchiveEntry(targetChapterId, targetCanonicalPath),
+                ]
+            );
+            Assert.Equal(expectedUpdated, updated.Entries);
+            Assert.Equal(2, updated.Entries.Count(entry => entry.Path == conflictCanonicalPath));
+            Assert.Contains(updated.Entries, entry =>
+                entry.Path == otherChapterRowPath && entry.ChapterId != targetChapterId
+            );
+
+            Assert.Equal(
+                OriginalAliasStatus.NoMatch,
+                updated.FindSameOrAliasPath(oldRowPath, excludedChapterId: null).Status
+            );
+            OriginalAliasResult newRowMatch = updated.FindSameOrAliasPath(
+                newRowPath,
+                excludedChapterId: null
+            );
+            Assert.Equal(OriginalAliasStatus.Match, newRowMatch.Status);
+            Assert.Equal(targetChapterId, newRowMatch.MatchedEntry!.ChapterId);
+            OriginalAliasResult canonicalMatch = updated.FindSameOrAliasPath(
+                targetCanonicalPath,
+                excludedChapterId: null
+            );
+            Assert.Equal(OriginalAliasStatus.Match, canonicalMatch.Status);
+            Assert.Equal(targetChapterId, canonicalMatch.MatchedEntry!.ChapterId);
+
+            Assert.Equal(5000, original.ResolvedEntryPathCallCount);
+            Assert.Equal(
+                OriginalAliasStatus.Match,
+                original.FindSameOrAliasPath(oldRowPath, excludedChapterId: null).Status
+            );
+
+            OriginalArchiveIndex? removed = updated.TryReplaceChapterEntries(
+                targetChapterId,
+                Array.Empty<string>()
+            );
+            Assert.NotNull(removed);
+            var expectedRemoved = original
+                .Entries.Where(entry => entry.ChapterId != targetChapterId)
+                .ToList();
+            Assert.Equal(expectedRemoved, removed!.Entries);
+            Assert.Equal(0, removed.ResolvedEntryPathCallCount);
+            Assert.InRange(removed.IndexedEntryOperationsCount, 1, 16);
+            Assert.Equal(2, removed.IndexedEntryOperationsCount);
+            Assert.DoesNotContain(removed.Entries, entry => entry.ChapterId == targetChapterId);
+            Assert.Equal(
+                OriginalAliasStatus.NoMatch,
+                removed.FindSameOrAliasPath(targetCanonicalPath, excludedChapterId: null).Status
+            );
+            OriginalAliasResult conflictMatch = removed.FindSameOrAliasPath(
+                conflictCanonicalPath,
+                excludedChapterId: null
+            );
+            Assert.Equal(OriginalAliasStatus.Match, conflictMatch.Status);
+            Assert.Equal(conflictCanonicalPath, conflictMatch.MatchedEntry!.Path);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void FallbackEntry_LargeIndex_EvaluateRefusesFailClosedAndFindMatchesWithoutClassification()
+    {
+        string root = Path.Combine(
+            Path.GetTempPath(),
+            "original-index-fallback-large-" + Guid.NewGuid().ToString("N")
+        );
+        var entries = new List<OriginalArchiveEntry>(5001);
+        for (int i = 0; i < 5000; i++)
+        {
+            entries.Add(
+                new OriginalArchiveEntry(
+                    (i / 4) + 1,
+                    Path.Combine(root, $"Series{i % 50}", $"Ch{i}.cbz")
+                )
+            );
+        }
+
+        var fallbackEntry = new OriginalArchiveEntry(777, "   ");
+        entries.Insert(2500, fallbackEntry);
+        OriginalArchiveIndex index = OriginalArchiveIndex.FromEntries(entries);
+        Assert.True(index.IsComplete, index.FailureReason);
+        Assert.Equal(5001, index.Entries.Count);
+        Assert.Equal(5001, index.ResolvedEntryPathCallCount);
+        Assert.Equal(5001, index.IndexedEntryOperationsCount);
+
+        string candidate = Path.Combine(root, "New", "Distinct.cbz");
+        long examinedBeforeEvaluate = index.EvaluationEntriesExaminedCount;
+        ArchiveDecision nonOwn = index.Evaluate(
+            candidate,
+            1,
+            operationTargetsOwnOriginal: false,
+            NullLogger.Instance
+        );
+        Assert.Equal(ArchiveMutationDecision.Refuse, nonOwn.Action);
+        Assert.Contains("could not be verified distinct from", nonOwn.Reason);
+        Assert.Contains("chapter 777", nonOwn.Reason);
+        Assert.Equal(0, index.ClassifyPathIdentityCallCount);
+        Assert.InRange(index.EvaluationEntriesExaminedCount - examinedBeforeEvaluate, 1, 2);
+
+        long examinedBeforeOwn = index.EvaluationEntriesExaminedCount;
+        ArchiveDecision own = index.Evaluate(
+            candidate,
+            1,
+            operationTargetsOwnOriginal: true,
+            NullLogger.Instance
+        );
+        Assert.Equal(ArchiveMutationDecision.Refuse, own.Action);
+        Assert.Contains("chapter 777", own.Reason);
+        Assert.Equal(0, index.ClassifyPathIdentityCallCount);
+        Assert.InRange(index.EvaluationEntriesExaminedCount - examinedBeforeOwn, 1, 2);
+
+        long examinedBeforeFind = index.EvaluationEntriesExaminedCount;
+        OriginalAliasResult alias = index.FindSameOrAliasPath(candidate, excludedChapterId: null);
+        Assert.Equal(OriginalAliasStatus.Match, alias.Status);
+        Assert.Equal(fallbackEntry, alias.MatchedEntry);
+        Assert.Equal(0, index.ClassifyPathIdentityCallCount);
+        Assert.InRange(index.EvaluationEntriesExaminedCount - examinedBeforeFind, 1, 2);
+
+        long examinedBeforeExcluded = index.EvaluationEntriesExaminedCount;
+        OriginalAliasResult excluded = index.FindSameOrAliasPath(candidate, excludedChapterId: 777);
+        Assert.Equal(OriginalAliasStatus.NoMatch, excluded.Status);
+        Assert.Equal(0, index.ClassifyPathIdentityCallCount);
+        Assert.InRange(index.EvaluationEntriesExaminedCount - examinedBeforeExcluded, 1, 2);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void FallbackEntries_ManyWhitespaceEntries_EvaluateAndFindUseEarliestEntryWithoutClassification()
+    {
+        var entries = Enumerable
+            .Range(1, 5000)
+            .Select(chapterId => new OriginalArchiveEntry(chapterId, "   "))
+            .ToList();
+        OriginalArchiveIndex index = OriginalArchiveIndex.FromEntries(entries);
+        Assert.True(index.IsComplete, index.FailureReason);
+        Assert.Equal(5000, index.IndexedEntryOperationsCount);
+
+        string candidate = Path.Combine(
+            Path.GetTempPath(),
+            "original-index-fallback-many-" + Guid.NewGuid().ToString("N"),
+            "Distinct.cbz"
+        );
+        long examinedBeforeEvaluate = index.EvaluationEntriesExaminedCount;
+        ArchiveDecision decision = index.Evaluate(
+            candidate,
+            9999,
+            operationTargetsOwnOriginal: false,
+            NullLogger.Instance
+        );
+        Assert.Equal(ArchiveMutationDecision.Refuse, decision.Action);
+        Assert.Contains("chapter 1", decision.Reason);
+        Assert.Equal(0, index.ClassifyPathIdentityCallCount);
+        Assert.InRange(index.EvaluationEntriesExaminedCount - examinedBeforeEvaluate, 1, 2);
+
+        long examinedBeforeFind = index.EvaluationEntriesExaminedCount;
+        OriginalAliasResult alias = index.FindSameOrAliasPath(candidate, excludedChapterId: null);
+        Assert.Equal(OriginalAliasStatus.Match, alias.Status);
+        Assert.Equal(entries[0], alias.MatchedEntry);
+        Assert.Equal(0, index.ClassifyPathIdentityCallCount);
+        Assert.InRange(index.EvaluationEntriesExaminedCount - examinedBeforeFind, 1, 2);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void FallbackEntry_BrokenSymlink_NormalizedOnlyIdentitySemantics()
+    {
+        string temp = Directory.CreateTempSubdirectory("original-index-fallback-link-").FullName;
+        try
+        {
+            string brokenLink = Path.Combine(temp, "broken-link.cbz");
+            string missingTarget = Path.Combine(temp, "missing-target.cbz");
+            try
+            {
+                File.CreateSymbolicLink(brokenLink, missingTarget);
+            }
+            catch (Exception ex)
+                when (ex
+                        is IOException
+                            or UnauthorizedAccessException
+                            or PlatformNotSupportedException
+                            or System.Security.SecurityException
+                )
+            {
+                Assert.Skip("Symbolic links are not supported in this environment.");
+            }
+
+            var entry = new OriginalArchiveEntry(3, brokenLink);
+            OriginalArchiveIndex index = OriginalArchiveIndex.FromEntries([entry]);
+            Assert.True(index.IsComplete, index.FailureReason);
+            Assert.Equal(1, index.ResolvedEntryPathCallCount);
+
+            string distinctCandidate = Path.Combine(temp, "other.cbz");
+            ArchiveDecision distinct = index.Evaluate(
+                distinctCandidate,
+                1,
+                operationTargetsOwnOriginal: false,
+                NullLogger.Instance
+            );
+            Assert.Equal(ArchiveMutationDecision.Refuse, distinct.Action);
+            Assert.Contains("could not be verified distinct from", distinct.Reason);
+            Assert.Contains("chapter 3", distinct.Reason);
+            Assert.Equal(0, index.ClassifyPathIdentityCallCount);
+
+            OriginalAliasResult alias = index.FindSameOrAliasPath(
+                distinctCandidate,
+                excludedChapterId: null
+            );
+            Assert.Equal(OriginalAliasStatus.Match, alias.Status);
+            Assert.Equal(entry, alias.MatchedEntry);
+            Assert.Equal(0, index.ClassifyPathIdentityCallCount);
+
+            File.Delete(brokenLink);
+            File.WriteAllBytes(brokenLink, "repaired"u8.ToArray());
+            ArchiveDecision own = index.Evaluate(
+                brokenLink,
+                ownerChapterId: 3,
+                operationTargetsOwnOriginal: true,
+                NullLogger.Instance
+            );
+            Assert.Equal(ArchiveMutationDecision.Proceed, own.Action);
+            Assert.Contains("owned by chapter 3", own.Reason);
+            Assert.Equal(0, index.ClassifyPathIdentityCallCount);
+
+            ArchiveDecision sameOther = index.Evaluate(
+                brokenLink,
+                ownerChapterId: 1,
+                operationTargetsOwnOriginal: true,
+                NullLogger.Instance
+            );
+            Assert.Equal(ArchiveMutationDecision.Refuse, sameOther.Action);
+            Assert.Contains("is the same as", sameOther.Reason);
+            Assert.Contains("chapter 3", sameOther.Reason);
+            Assert.Equal(0, index.ClassifyPathIdentityCallCount);
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task TryReplaceChapterEntries_PreservesUnrelatedFallbackEntryAndLookupsStayClassifiedZero()
+    {
+        string root = Directory.CreateTempSubdirectory("original-index-delta-fallback-").FullName;
+        try
+        {
+            string brokenSeriesDirectory = Path.Combine(root, "BrokenSeries");
+            try
+            {
+                File.CreateSymbolicLink(
+                    brokenSeriesDirectory,
+                    Path.Combine(root, "missing-series-target")
+                );
+            }
+            catch (Exception ex)
+                when (ex
+                        is IOException
+                            or UnauthorizedAccessException
+                            or PlatformNotSupportedException
+                            or System.Security.SecurityException
+                )
+            {
+                Assert.Skip("Symbolic links are not supported in this environment.");
+            }
+
+            await using TestDatabase database = TestDatabaseFactory.Create();
+            await using ApplicationDbContext db = await database.CreateContextAsync(
+                TestContext.Current.CancellationToken
+            );
+            var library = new Library { Name = "DeltaFallbackLib", NotUpscaledLibraryPath = root };
+            var brokenManga = new Manga { PrimaryTitle = "BrokenSeries", Library = library };
+            var brokenChapter = new Chapter
+            {
+                FileName = "ChB.cbz",
+                RelativePath = Path.Combine("Old", "ChB.cbz"),
+                Manga = brokenManga,
+            };
+            brokenManga.Chapters.Add(brokenChapter);
+            var healthyManga = new Manga { PrimaryTitle = "Series", Library = library };
+            var targetChapter = new Chapter
+            {
+                FileName = "ChA.cbz",
+                RelativePath = Path.Combine("Old", "ChA.cbz"),
+                Manga = healthyManga,
+            };
+            healthyManga.Chapters.Add(targetChapter);
+            library.MangaSeries.Add(brokenManga);
+            library.MangaSeries.Add(healthyManga);
+            db.Libraries.Add(library);
+            await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+            OriginalArchiveIndex index = await OriginalArchiveIndex.LoadForLibraryAsync(
+                db,
+                library,
+                TestContext.Current.CancellationToken
+            );
+            Assert.True(index.IsComplete, index.FailureReason);
+            Assert.Equal(4, index.Entries.Count);
+            Assert.Equal(4, index.ResolvedEntryPathCallCount);
+
+            string brokenCanonicalPath = Path.Combine(
+                root,
+                ChapterArchivePath.Relative("BrokenSeries", "ChB.cbz")
+            );
+            string brokenRowPath = Path.Combine(root, "Old", "ChB.cbz");
+            OriginalArchiveEntry fallbackEntry = Assert.Single(index.Entries, item =>
+                item.ChapterId == brokenChapter.Id && item.Path == brokenCanonicalPath
+            );
+            Assert.Contains(index.Entries, item =>
+                item.ChapterId == brokenChapter.Id && item.Path == brokenRowPath
+            );
+
+            string distinctCandidate = Path.Combine(root, "Unrelated", "Distinct.cbz");
+            ArchiveDecision before = index.Evaluate(
+                distinctCandidate,
+                targetChapter.Id,
+                operationTargetsOwnOriginal: false,
+                NullLogger.Instance
+            );
+            Assert.Equal(ArchiveMutationDecision.Refuse, before.Action);
+            Assert.Contains("could not be verified distinct from", before.Reason);
+            Assert.Equal(0, index.ClassifyPathIdentityCallCount);
+
+            OriginalAliasResult beforeAlias = index.FindSameOrAliasPath(
+                distinctCandidate,
+                excludedChapterId: null
+            );
+            Assert.Equal(OriginalAliasStatus.Match, beforeAlias.Status);
+            Assert.Equal(fallbackEntry, beforeAlias.MatchedEntry);
+            Assert.Equal(0, index.ClassifyPathIdentityCallCount);
+
+            string oldTargetRowPath = Path.Combine(root, "Old", "ChA.cbz");
+            string newTargetRowPath = Path.Combine(root, "Moved", "ChA.cbz");
+            string targetCanonicalPath = Path.Combine(
+                root,
+                ChapterArchivePath.Relative("Series", "ChA.cbz")
+            );
+            OriginalArchiveIndex? updated = index.TryReplaceChapterEntries(
+                targetChapter.Id,
+                [newTargetRowPath, targetCanonicalPath]
+            );
+            Assert.NotNull(updated);
+            Assert.True(updated!.IsComplete, updated.FailureReason);
+            Assert.False(updated.IsStale);
+            Assert.Equal(4, updated.Entries.Count);
+            Assert.Equal(2, updated.ResolvedEntryPathCallCount);
+            Assert.InRange(updated.IndexedEntryOperationsCount, 1, 16);
+            Assert.Contains(updated.Entries, item =>
+                item.ChapterId == brokenChapter.Id && item.Path == brokenCanonicalPath
+            );
+            Assert.DoesNotContain(updated.Entries, item =>
+                item.ChapterId == targetChapter.Id && item.Path == oldTargetRowPath
+            );
+            Assert.Contains(updated.Entries, item =>
+                item.ChapterId == targetChapter.Id && item.Path == newTargetRowPath
+            );
+
+            ArchiveDecision after = updated.Evaluate(
+                distinctCandidate,
+                targetChapter.Id,
+                operationTargetsOwnOriginal: false,
+                NullLogger.Instance
+            );
+            Assert.Equal(ArchiveMutationDecision.Refuse, after.Action);
+            Assert.Contains("could not be verified distinct from", after.Reason);
+            Assert.Equal(0, updated.ClassifyPathIdentityCallCount);
+
+            OriginalAliasResult afterAlias = updated.FindSameOrAliasPath(
+                distinctCandidate,
+                excludedChapterId: null
+            );
+            Assert.Equal(OriginalAliasStatus.Match, afterAlias.Status);
+            Assert.Equal(fallbackEntry, afterAlias.MatchedEntry);
+            Assert.Equal(0, updated.ClassifyPathIdentityCallCount);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
         }
     }
 }

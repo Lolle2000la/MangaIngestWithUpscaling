@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Helpers;
@@ -13,6 +14,24 @@ namespace MangaIngestWithUpscaling.Helpers;
 /// </summary>
 public sealed record OriginalArchiveEntry(int ChapterId, string Path);
 
+/// <summary>Result of querying an <see cref="OriginalArchiveIndex" /> for a same-or-alias entry.</summary>
+internal enum OriginalAliasStatus
+{
+    NoMatch,
+    Match,
+    Unverifiable,
+}
+
+/// <summary>
+/// Match result of <see cref="OriginalArchiveIndex.FindSameOrAliasPath" />, including the earliest
+/// matching entry or the reason the index could not answer.
+/// </summary>
+internal sealed record OriginalAliasResult(
+    OriginalAliasStatus Status,
+    OriginalArchiveEntry? MatchedEntry = null,
+    string? UnverifiableReason = null
+);
+
 /// <summary>
 /// Library-wide conflict-aware index of original archive paths, used to decide whether a candidate
 /// path may be treated as a chapter's own original or must be protected from an upscaled/auxiliary
@@ -20,22 +39,220 @@ public sealed record OriginalArchiveEntry(int ChapterId, string Path);
 /// </summary>
 public sealed class OriginalArchiveIndex
 {
-    private readonly IReadOnlyList<OriginalArchiveEntry> _entries;
+    /// <summary>
+    /// Test-only hook invoked immediately before a successful evaluation returns
+    /// <see cref="ArchiveMutationDecision.Proceed" />, so tests can simulate a concurrent
+    /// invalidation of the snapshot between evaluation and the stale re-check. Null in production.
+    /// </summary>
+    internal static AsyncLocal<Action<OriginalArchiveIndex>?> BeforeProceedCheck { get; } = new();
+
+    private readonly ImmutableDictionary<string, EntryBucket> _entriesByNormalizedPath;
+    private readonly ImmutableDictionary<string, EntryBucket> _entriesByResolvedPath;
+    private readonly ImmutableDictionary<string, EntryBucket> _entriesByResolvedPathIgnoreCase;
+    private readonly ImmutableDictionary<int, EntryBucket> _entriesByChapter;
+    private readonly ImmutableSortedSet<IndexedEntry> _fallbackEntries;
+    private readonly int _entryCount;
+    private readonly long _maxOrderBucket;
+    private readonly string? _notRoot;
+    private readonly IReadOnlyDictionary<int, IReadOnlyList<string>>? _titlesByMangaId;
+    private long _classifyPathIdentityCalls;
+    private long _evaluationEntriesExamined;
+    private long _resolvedEntryPathCalls;
+    private long _entryOperations;
     private int _stale;
+    private IReadOnlyList<OriginalArchiveEntry>? _materializedEntries;
 
     private OriginalArchiveIndex(
         IReadOnlyList<OriginalArchiveEntry> entries,
         bool isComplete,
-        string? failureReason
+        string? failureReason,
+        string? notRoot = null,
+        IReadOnlyDictionary<int, IReadOnlyList<string>>? titlesByMangaId = null
+    )
+        : this(CreateInitialState(entries, isComplete, failureReason, notRoot, titlesByMangaId)) { }
+
+    private OriginalArchiveIndex(IndexedState state)
+    {
+        _entriesByNormalizedPath = state.EntriesByNormalizedPath;
+        _entriesByResolvedPath = state.EntriesByResolvedPath;
+        _entriesByResolvedPathIgnoreCase = state.EntriesByResolvedPathIgnoreCase;
+        _entriesByChapter = state.EntriesByChapter;
+        _fallbackEntries = state.FallbackEntries;
+        _entryCount = state.EntryCount;
+        _maxOrderBucket = state.MaxOrderBucket;
+        _notRoot = state.NotRoot;
+        _titlesByMangaId = state.TitlesByMangaId;
+        IsComplete = state.IsComplete;
+        FailureReason = state.FailureReason;
+        _resolvedEntryPathCalls = state.ResolvedEntryPathCallCount;
+        _entryOperations = state.EntryOperationsCount;
+    }
+
+    /// <summary>Test-only counter of full path-identity classifications done by this index.</summary>
+    internal long ClassifyPathIdentityCallCount => Interlocked.Read(ref _classifyPathIdentityCalls);
+
+    /// <summary>Test-only counter of entries examined during evaluation queries on this index.</summary>
+    internal long EvaluationEntriesExaminedCount =>
+        Interlocked.Read(ref _evaluationEntriesExamined);
+
+    /// <summary>Test-only counter of entry paths normalized and physically resolved by this index.</summary>
+    internal long ResolvedEntryPathCallCount => Volatile.Read(ref _resolvedEntryPathCalls);
+
+    /// <summary>Test-only counter of entries added, removed or indexed for this snapshot.</summary>
+    internal long IndexedEntryOperationsCount => Volatile.Read(ref _entryOperations);
+
+    private static IndexedState CreateInitialState(
+        IReadOnlyList<OriginalArchiveEntry> entries,
+        bool isComplete,
+        string? failureReason,
+        string? notRoot,
+        IReadOnlyDictionary<int, IReadOnlyList<string>>? titlesByMangaId
     )
     {
-        _entries = entries;
-        IsComplete = isComplete;
-        FailureReason = failureReason;
+        var byNormalized = ImmutableDictionary.CreateBuilder<string, EntryBucket>(
+            StringComparer.Ordinal
+        );
+        var byResolved = ImmutableDictionary.CreateBuilder<string, EntryBucket>(
+            StringComparer.Ordinal
+        );
+        var byResolvedIgnoreCase = ImmutableDictionary.CreateBuilder<string, EntryBucket>(
+            StringComparer.OrdinalIgnoreCase
+        );
+        var byChapter = ImmutableDictionary.CreateBuilder<int, EntryBucket>();
+        ImmutableSortedSet<IndexedEntry> fallbackEntries = ImmutableSortedSet<IndexedEntry>.Empty;
+        long resolvedEntryPathCalls = 0;
+
+        for (int index = 0; index < entries.Count; index++)
+        {
+            resolvedEntryPathCalls++;
+            var order = new OrderKey(index, 0);
+            IndexedEntry indexed = ResolveEntry(entries[index], order);
+            AddBucketEntry(byChapter, indexed.Entry.ChapterId, indexed);
+            if (indexed.ResolvedPath is string resolvedPath)
+            {
+                AddBucketEntry(byNormalized, indexed.NormalizedPath!, indexed);
+                AddBucketEntry(byResolved, resolvedPath, indexed);
+                AddBucketEntry(byResolvedIgnoreCase, resolvedPath, indexed);
+            }
+            else
+            {
+                fallbackEntries = fallbackEntries.Add(indexed);
+            }
+        }
+
+        return new IndexedState(
+            byNormalized.ToImmutable(),
+            byResolved.ToImmutable(),
+            byResolvedIgnoreCase.ToImmutable(),
+            byChapter.ToImmutable(),
+            fallbackEntries,
+            EntryCount: entries.Count,
+            MaxOrderBucket: entries.Count - 1,
+            NotRoot: notRoot,
+            TitlesByMangaId: titlesByMangaId,
+            IsComplete: isComplete,
+            FailureReason: failureReason,
+            ResolvedEntryPathCallCount: resolvedEntryPathCalls,
+            EntryOperationsCount: entries.Count
+        );
+    }
+
+    private static IndexedEntry ResolveEntry(OriginalArchiveEntry entry, OrderKey order)
+    {
+        string? entryPath = entry.Path;
+        if (
+            string.IsNullOrWhiteSpace(entryPath)
+            || !PhysicalPathResolver.TryNormalizeFullPath(entryPath, out string normalized)
+        )
+        {
+            return new IndexedEntry(order, entry, NormalizedPath: null, ResolvedPath: null);
+        }
+
+        if (!PhysicalPathResolver.TryResolvePhysicalPath(entryPath, out string resolved))
+        {
+            return new IndexedEntry(order, entry, NormalizedPath: normalized, ResolvedPath: null);
+        }
+
+        return new IndexedEntry(order, entry, normalized, resolved);
+    }
+
+    private static void AddBucketEntry<TKey>(
+        ImmutableDictionary<TKey, EntryBucket>.Builder builder,
+        TKey key,
+        IndexedEntry entry
+    )
+        where TKey : notnull
+    {
+        EntryBucket bucket = builder.TryGetValue(key, out EntryBucket existing)
+            ? existing
+            : EntryBucket.Empty;
+        builder[key] = bucket.Add(entry);
+    }
+
+    private static ImmutableDictionary<TKey, EntryBucket> AddBucketEntry<TKey>(
+        ImmutableDictionary<TKey, EntryBucket> buckets,
+        TKey key,
+        IndexedEntry entry
+    )
+        where TKey : notnull
+    {
+        EntryBucket bucket = buckets.TryGetValue(key, out EntryBucket existing)
+            ? existing
+            : EntryBucket.Empty;
+        return buckets.SetItem(key, bucket.Add(entry));
+    }
+
+    private static ImmutableDictionary<TKey, EntryBucket> RemoveBucketEntry<TKey>(
+        ImmutableDictionary<TKey, EntryBucket> buckets,
+        TKey key,
+        IndexedEntry entry
+    )
+        where TKey : notnull
+    {
+        if (!buckets.TryGetValue(key, out EntryBucket bucket))
+        {
+            return buckets;
+        }
+
+        EntryBucket updated = bucket.Remove(entry);
+        return updated.IsEmpty ? buckets.Remove(key) : buckets.SetItem(key, updated);
     }
 
     /// <summary>All recorded original archive paths, including conflicting entries.</summary>
-    public IReadOnlyList<OriginalArchiveEntry> Entries => _entries;
+    public IReadOnlyList<OriginalArchiveEntry> Entries
+    {
+        get
+        {
+            IReadOnlyList<OriginalArchiveEntry>? cached = Volatile.Read(ref _materializedEntries);
+            if (cached is not null)
+            {
+                return cached;
+            }
+
+            var orderedIndexedEntries = new List<IndexedEntry>(_entryCount);
+            foreach (EntryBucket bucket in _entriesByChapter.Values)
+            {
+                foreach (IndexedEntry indexed in bucket.Enumerate())
+                {
+                    orderedIndexedEntries.Add(indexed);
+                }
+            }
+
+            orderedIndexedEntries.Sort(static (left, right) => left.Order.CompareTo(right.Order));
+            var materialized = new OriginalArchiveEntry[orderedIndexedEntries.Count];
+            for (int index = 0; index < materialized.Length; index++)
+            {
+                materialized[index] = orderedIndexedEntries[index].Entry;
+            }
+
+            IReadOnlyList<OriginalArchiveEntry>? existing = Interlocked.CompareExchange(
+                ref _materializedEntries,
+                materialized,
+                comparand: null
+            );
+            return existing ?? materialized;
+        }
+    }
 
     /// <summary>False when the library graph could not be loaded completely; evaluation refuses.</summary>
     public bool IsComplete { get; }
@@ -59,10 +276,43 @@ public sealed class OriginalArchiveIndex
     /// alternative titles. On any load/root failure returns an index marked incomplete so callers
     /// fail closed instead of receiving an empty complete index that would permit deletion.
     /// </summary>
-    public static async Task<OriginalArchiveIndex> LoadForLibraryAsync(
+    public static Task<OriginalArchiveIndex> LoadForLibraryAsync(
         ApplicationDbContext dbContext,
         Library library,
         CancellationToken cancellationToken = default
+    ) =>
+        LoadForLibraryCoreAsync(
+            dbContext,
+            library,
+            preloadedLibraryMangas: null,
+            cancellationToken
+        );
+
+    /// <summary>
+    /// Internal overload reusing a scan-cached, no-tracking library manga graph (with
+    /// <c>OtherTitles</c> loaded) so the index and the scan share one library-graph query.
+    /// </summary>
+    internal static Task<OriginalArchiveIndex> LoadForLibraryAsync(
+        ApplicationDbContext dbContext,
+        Library library,
+        IReadOnlyList<Manga> preloadedLibraryMangas,
+        CancellationToken cancellationToken = default
+    )
+    {
+        ArgumentNullException.ThrowIfNull(preloadedLibraryMangas);
+        return LoadForLibraryCoreAsync(
+            dbContext,
+            library,
+            preloadedLibraryMangas,
+            cancellationToken
+        );
+    }
+
+    private static async Task<OriginalArchiveIndex> LoadForLibraryCoreAsync(
+        ApplicationDbContext dbContext,
+        Library library,
+        IReadOnlyList<Manga>? preloadedLibraryMangas,
+        CancellationToken cancellationToken
     )
     {
         if (dbContext is null)
@@ -95,11 +345,12 @@ public sealed class OriginalArchiveIndex
 
         try
         {
-            List<Manga> libraryMangas = await dbContext
-                .MangaSeries.Include(m => m.OtherTitles)
-                .AsNoTracking()
-                .Where(m => m.LibraryId == library.Id)
-                .ToListAsync(cancellationToken);
+            IReadOnlyList<Manga> libraryMangas = preloadedLibraryMangas
+                ?? await dbContext
+                    .MangaSeries.Include(m => m.OtherTitles)
+                    .AsNoTracking()
+                    .Where(m => m.LibraryId == library.Id)
+                    .ToListAsync(cancellationToken);
             List<int> mangaIds = libraryMangas.Select(m => m.Id).ToList();
             var storedAlternativeTitles = new List<(int MangaId, string Title)>();
             if (mangaIds.Count > 0)
@@ -142,6 +393,12 @@ public sealed class OriginalArchiveIndex
                 }
             }
 
+            Dictionary<int, IReadOnlyList<string>> storedTitlesByMangaId =
+                titlesByMangaId.ToDictionary(
+                    pair => pair.Key,
+                    pair => (IReadOnlyList<string>)pair.Value.ToArray()
+                );
+
             List<ChapterRow> chapterRows = await dbContext
                 .Chapters.AsNoTracking()
                 .Where(c => c.Manga.LibraryId == library.Id)
@@ -150,10 +407,16 @@ public sealed class OriginalArchiveIndex
 
             List<OriginalArchiveEntry> entries = BuildEntries(
                 notRoot,
-                titlesByMangaId,
+                storedTitlesByMangaId,
                 chapterRows
             );
-            return new OriginalArchiveIndex(entries, isComplete: true, failureReason: null);
+            return new OriginalArchiveIndex(
+                entries,
+                isComplete: true,
+                failureReason: null,
+                notRoot: notRoot,
+                titlesByMangaId: storedTitlesByMangaId
+            );
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -221,15 +484,25 @@ public sealed class OriginalArchiveIndex
         var entries = new List<OriginalArchiveEntry> { new(chapter.Id, rowPath) };
         var seenPaths = new HashSet<string>(StringComparer.Ordinal) { rowPath };
         Manga? manga = chapter.Manga;
-        if (
-            manga is not null
-            && !string.IsNullOrWhiteSpace(chapter.FileName)
-            && !string.IsNullOrWhiteSpace(manga.PrimaryTitle)
-        )
+        IReadOnlyDictionary<int, IReadOnlyList<string>>? titlesByMangaId = null;
+        if (manga is not null)
         {
             var titles = new List<string>();
-            EnumerateMangaTitles(manga, titles);
-            foreach (string title in titles)
+            if (
+                !string.IsNullOrWhiteSpace(chapter.FileName)
+                && !string.IsNullOrWhiteSpace(manga.PrimaryTitle)
+            )
+            {
+                EnumerateMangaTitles(manga, titles);
+            }
+
+            IReadOnlyList<string> titleSnapshot = titles.ToArray();
+            var storedTitles = new Dictionary<int, IReadOnlyList<string>>();
+            storedTitles[manga.Id] = titleSnapshot;
+            storedTitles[chapter.MangaId] = titleSnapshot;
+            titlesByMangaId = storedTitles;
+
+            foreach (string title in titleSnapshot)
             {
                 try
                 {
@@ -249,7 +522,13 @@ public sealed class OriginalArchiveIndex
             }
         }
 
-        return new OriginalArchiveIndex(entries, isComplete: true, failureReason: null);
+        return new OriginalArchiveIndex(
+            entries,
+            isComplete: true,
+            failureReason: null,
+            notRoot: normalizedRoot,
+            titlesByMangaId: titlesByMangaId
+        );
     }
 
     /// <summary>Builds an index from explicit entries (mostly for tests).</summary>
@@ -312,11 +591,11 @@ public sealed class OriginalArchiveIndex
             return Incomplete("the second original archive index is stale");
         }
 
-        var entries = new List<OriginalArchiveEntry>(first._entries);
+        var entries = new List<OriginalArchiveEntry>(first.Entries);
         var seen = new HashSet<(int ChapterId, string Path)>(
             entries.Select(entry => (entry.ChapterId, entry.Path))
         );
-        foreach (OriginalArchiveEntry entry in second._entries)
+        foreach (OriginalArchiveEntry entry in second.Entries)
         {
             if (seen.Add((entry.ChapterId, entry.Path)))
             {
@@ -374,7 +653,9 @@ public sealed class OriginalArchiveIndex
         ArchiveDecision? invalidCandidate = ValidateCandidatePath(
             candidatePath,
             ownerChapterId,
-            logger
+            logger,
+            out string normalizedCandidate,
+            out string resolvedCandidate
         );
         if (invalidCandidate is ArchiveDecision invalidDecision)
         {
@@ -384,11 +665,20 @@ public sealed class OriginalArchiveIndex
         if (operationTargetsOwnOriginal)
         {
             bool matchedOwn = false;
-            foreach (OriginalArchiveEntry entry in _entries)
+            foreach (
+                IndexedEntry indexed in EnumerateOrderedCandidateEntries(
+                    normalizedCandidate,
+                    resolvedCandidate
+                )
+            )
             {
-                PathIdentity identity = ArchiveFileSafety.ClassifyPathIdentity(
+                Interlocked.Increment(ref _evaluationEntriesExamined);
+                OriginalArchiveEntry entry = indexed.Entry;
+                PathIdentity identity = ClassifyCandidateAgainstEntry(
+                    indexed,
                     candidatePath,
-                    entry.Path
+                    normalizedCandidate,
+                    resolvedCandidate
                 );
                 if (entry.ChapterId == ownerChapterId)
                 {
@@ -438,34 +728,65 @@ public sealed class OriginalArchiveIndex
                 return new ArchiveDecision(ArchiveMutationDecision.Refuse, noOwnReason);
             }
 
+            ArchiveDecision? staleOwnDecision = RefuseIfStaleBeforeProceed(
+                candidatePath,
+                ownerChapterId,
+                logger
+            );
+            if (staleOwnDecision is ArchiveDecision staleOwnRefusal)
+            {
+                return staleOwnRefusal;
+            }
+
             return new ArchiveDecision(
                 ArchiveMutationDecision.Proceed,
                 $"candidate '{candidatePath}' is the original archive owned by chapter {ownerChapterId} and is distinct from every other recorded original archive path"
             );
         }
 
-        foreach (OriginalArchiveEntry entry in _entries)
+        foreach (
+            IndexedEntry indexed in EnumerateOrderedCandidateEntries(
+                normalizedCandidate,
+                resolvedCandidate
+            )
+        )
         {
-            PathIdentity identity = ArchiveFileSafety.ClassifyPathIdentity(
+            Interlocked.Increment(ref _evaluationEntriesExamined);
+            PathIdentity identity = ClassifyCandidateAgainstEntry(
+                indexed,
                 candidatePath,
-                entry.Path
+                normalizedCandidate,
+                resolvedCandidate
             );
-            if (identity != PathIdentity.Different)
+            if (identity == PathIdentity.Different)
             {
-                string conflictReason =
-                    $"candidate '{candidatePath}' {DescribeConflict(identity)} original archive path '{entry.Path}' owned by chapter {entry.ChapterId}; this operation does not target the owner's original archive";
-                logger.LogWarning(
-                    "Refusing archive operation for chapter {OwnerChapterId}: {Reason}. No file was changed.",
-                    ownerChapterId,
-                    conflictReason
-                );
-                return new ArchiveDecision(ArchiveMutationDecision.Refuse, conflictReason);
+                continue;
             }
+
+            OriginalArchiveEntry entry = indexed.Entry;
+            string conflictReason =
+                $"candidate '{candidatePath}' {DescribeConflict(identity)} original archive path '{entry.Path}' owned by chapter {entry.ChapterId}; this operation does not target the owner's original archive";
+            logger.LogWarning(
+                "Refusing archive operation for chapter {OwnerChapterId}: {Reason}. No file was changed.",
+                ownerChapterId,
+                conflictReason
+            );
+            return new ArchiveDecision(ArchiveMutationDecision.Refuse, conflictReason);
+        }
+
+        ArchiveDecision? staleDistinctDecision = RefuseIfStaleBeforeProceed(
+            candidatePath,
+            ownerChapterId,
+            logger
+        );
+        if (staleDistinctDecision is ArchiveDecision staleDistinctRefusal)
+        {
+            return staleDistinctRefusal;
         }
 
         return new ArchiveDecision(
             ArchiveMutationDecision.Proceed,
-            $"candidate '{candidatePath}' is proven distinct from all {_entries.Count} recorded original archive paths"
+            $"candidate '{candidatePath}' is proven distinct from all {_entryCount} recorded original archive paths"
         );
     }
 
@@ -497,7 +818,9 @@ public sealed class OriginalArchiveIndex
         ArchiveDecision? invalidCandidate = ValidateCandidatePath(
             candidatePath,
             ownerChapterId,
-            logger
+            logger,
+            out string normalizedCandidate,
+            out string resolvedCandidate
         );
         if (invalidCandidate is ArchiveDecision invalidDecision)
         {
@@ -506,10 +829,7 @@ public sealed class OriginalArchiveIndex
 
         if (sourcePath is not null)
         {
-            PathIdentity sourceIdentity = ArchiveFileSafety.ClassifyPathIdentity(
-                candidatePath,
-                sourcePath
-            );
+            PathIdentity sourceIdentity = ClassifyPathIdentity(candidatePath, sourcePath);
             if (sourceIdentity != PathIdentity.Different)
             {
                 string sourceReason =
@@ -524,12 +844,21 @@ public sealed class OriginalArchiveIndex
         }
 
         bool matchedOwn = false;
-        foreach (OriginalArchiveEntry entry in _entries)
+        foreach (
+            IndexedEntry indexed in EnumerateOrderedCandidateEntries(
+                normalizedCandidate,
+                resolvedCandidate
+            )
+        )
         {
-            PathIdentity identity = ArchiveFileSafety.ClassifyPathIdentity(
+            Interlocked.Increment(ref _evaluationEntriesExamined);
+            PathIdentity identity = ClassifyCandidateAgainstEntry(
+                indexed,
                 candidatePath,
-                entry.Path
+                normalizedCandidate,
+                resolvedCandidate
             );
+            OriginalArchiveEntry entry = indexed.Entry;
             if (entry.ChapterId == ownerChapterId)
             {
                 if (identity == PathIdentity.Same)
@@ -568,29 +897,354 @@ public sealed class OriginalArchiveIndex
 
         if (matchedOwn)
         {
+            ArchiveDecision? staleMatchedOwnDecision = RefuseIfStaleBeforeProceed(
+                candidatePath,
+                ownerChapterId,
+                logger
+            );
+            if (staleMatchedOwnDecision is ArchiveDecision staleMatchedOwnRefusal)
+            {
+                return staleMatchedOwnRefusal;
+            }
+
             return new ArchiveDecision(
                 ArchiveMutationDecision.Proceed,
                 $"the move target '{candidatePath}' matches an original archive path owned by chapter {ownerChapterId} and is proven distinct from every other chapter's original archive path and from the move source"
             );
         }
 
+        ArchiveDecision? staleNewTargetDecision = RefuseIfStaleBeforeProceed(
+            candidatePath,
+            ownerChapterId,
+            logger
+        );
+        if (staleNewTargetDecision is ArchiveDecision staleNewTargetRefusal)
+        {
+            return staleNewTargetRefusal;
+        }
+
         return new ArchiveDecision(
             ArchiveMutationDecision.Proceed,
-            $"the move target '{candidatePath}' is proven distinct from all {_entries.Count} recorded original archive paths and from the move source"
+            $"the move target '{candidatePath}' is proven distinct from all {_entryCount} recorded original archive paths and from the move source"
         );
     }
 
-    private ArchiveDecision? ValidateCandidatePath(
+    /// <summary>
+    /// Finds the earliest indexed original archive path owned by a chapter other than
+    /// <paramref name="excludedChapterId" /> that is the same as or a possible alias of
+    /// <paramref name="candidatePath" /> (identity Same, PossibleAlias or Unknown), mirroring the
+    /// legacy sequential <c>IsSameOrAliasPath</c> check. Empty candidate/entry paths never match;
+    /// whitespace paths classify as Unknown and therefore match.
+    /// </summary>
+    internal OriginalAliasResult FindSameOrAliasPath(string? candidatePath, int? excludedChapterId)
+    {
+        if (IsStale)
+        {
+            return new OriginalAliasResult(
+                OriginalAliasStatus.Unverifiable,
+                UnverifiableReason: "stale"
+            );
+        }
+
+        if (!IsComplete)
+        {
+            return new OriginalAliasResult(
+                OriginalAliasStatus.Unverifiable,
+                UnverifiableReason: FailureReason
+            );
+        }
+
+        if (string.IsNullOrEmpty(candidatePath))
+        {
+            return new OriginalAliasResult(OriginalAliasStatus.NoMatch);
+        }
+
+        string normalizedCandidatePath = string.Empty;
+        string resolvedCandidatePath = string.Empty;
+        bool normalizedCandidate = PhysicalPathResolver.TryNormalizeFullPath(
+            candidatePath,
+            out normalizedCandidatePath
+        );
+        bool resolvedCandidate =
+            normalizedCandidate
+            && PhysicalPathResolver.TryResolvePhysicalPath(
+                candidatePath,
+                out resolvedCandidatePath
+            );
+
+        OriginalAliasResult? match = null;
+        if (!normalizedCandidate || !resolvedCandidate)
+        {
+            // An invalid/whitespace/unresolvable candidate cannot be proven Different from any
+            // non-empty path (invalid/whitespace paths classify Unknown; same-normalized paths
+            // classify Same), so the earliest eligible non-empty entry matches.
+            foreach (OriginalArchiveEntry entry in Entries)
+            {
+                Interlocked.Increment(ref _evaluationEntriesExamined);
+                if (excludedChapterId is int excluded && entry.ChapterId == excluded)
+                {
+                    continue;
+                }
+
+                if (string.IsNullOrEmpty(entry.Path))
+                {
+                    continue;
+                }
+
+                match = new OriginalAliasResult(OriginalAliasStatus.Match, entry);
+                break;
+            }
+        }
+        else
+        {
+            foreach (
+                IndexedEntry indexed in EnumerateOrderedCandidateEntries(
+                    normalizedCandidatePath,
+                    resolvedCandidatePath
+                )
+            )
+            {
+                Interlocked.Increment(ref _evaluationEntriesExamined);
+                OriginalArchiveEntry entry = indexed.Entry;
+                if (excludedChapterId is int excluded && entry.ChapterId == excluded)
+                {
+                    continue;
+                }
+
+                if (string.IsNullOrEmpty(entry.Path))
+                {
+                    continue;
+                }
+
+                PathIdentity identity = ClassifyCandidateAgainstEntry(
+                    indexed,
+                    candidatePath,
+                    normalizedCandidatePath,
+                    resolvedCandidatePath
+                );
+                if (identity != PathIdentity.Different)
+                {
+                    match = new OriginalAliasResult(OriginalAliasStatus.Match, entry);
+                    break;
+                }
+            }
+        }
+
+        if (match is not null)
+        {
+            return match;
+        }
+
+        if (IsStale)
+        {
+            return new OriginalAliasResult(
+                OriginalAliasStatus.Unverifiable,
+                UnverifiableReason: "stale"
+            );
+        }
+
+        return new OriginalAliasResult(OriginalAliasStatus.NoMatch);
+    }
+
+    /// <summary>
+    /// Builds the deterministic entry paths for a chapter from this index's stored root and titles:
+    /// the row path first (when non-empty), then canonical title paths in title order, deduplicated
+    /// per chapter. Returns false when the index does not carry library root/title metadata or does
+    /// not know <paramref name="mangaId" />.
+    /// </summary>
+    internal bool TryBuildChapterEntryPaths(
+        int mangaId,
+        string? relativePath,
+        string? fileName,
+        out IReadOnlyList<string> paths
+    )
+    {
+        paths = Array.Empty<string>();
+        if (_notRoot is null || _titlesByMangaId is null)
+        {
+            return false;
+        }
+
+        if (!_titlesByMangaId.TryGetValue(mangaId, out IReadOnlyList<string>? titles))
+        {
+            return false;
+        }
+
+        paths = BuildChapterEntryPaths(_notRoot, relativePath, fileName, titles);
+        return true;
+    }
+
+    /// <summary>
+    /// Returns a new complete, non-stale snapshot replacing every entry owned by
+    /// <paramref name="chapterId" /> with entries for <paramref name="newPaths" />, inserting them
+    /// at the first removed entry's position (or appending when the chapter had no entries).
+    /// Returns null when the current index is stale/incomplete/unverifiable or lacks library
+    /// metadata, or when any new path cannot be normalized and physically resolved. Unchanged
+    /// entries reuse their already-resolved paths without touching the filesystem.
+    /// </summary>
+    internal OriginalArchiveIndex? TryReplaceChapterEntries(
+        int chapterId,
+        IReadOnlyList<string> newPaths
+    )
+    {
+        if (
+            IsStale
+            || !IsComplete
+            || _notRoot is null
+            || _titlesByMangaId is null
+            || newPaths is null
+        )
+        {
+            return null;
+        }
+
+        _entriesByChapter.TryGetValue(chapterId, out EntryBucket oldChapterBucket);
+        bool hasOldChapterEntries = !oldChapterBucket.IsEmpty;
+        int oldChapterEntryCount = oldChapterBucket.Count;
+        long newOrderBucket = hasOldChapterEntries
+            ? oldChapterBucket.FirstEntry!.Order.Bucket
+            : _maxOrderBucket + 1;
+        long maxOrderBucket = _maxOrderBucket;
+        if (hasOldChapterEntries && newPaths.Count > 0)
+        {
+            maxOrderBucket = Math.Max(maxOrderBucket, newOrderBucket);
+        }
+        else if (!hasOldChapterEntries && newPaths.Count > 0)
+        {
+            maxOrderBucket = newOrderBucket;
+        }
+
+        var newEntries = new List<IndexedEntry>(newPaths.Count);
+        for (int newIndex = 0; newIndex < newPaths.Count; newIndex++)
+        {
+            var order = new OrderKey(newOrderBucket, newIndex);
+            IndexedEntry indexed = ResolveEntry(
+                new OriginalArchiveEntry(chapterId, newPaths[newIndex]),
+                order
+            );
+            if (!indexed.IsHealthy)
+            {
+                return null;
+            }
+
+            newEntries.Add(indexed);
+        }
+
+        ImmutableDictionary<string, EntryBucket> byNormalized = _entriesByNormalizedPath;
+        ImmutableDictionary<string, EntryBucket> byResolved = _entriesByResolvedPath;
+        ImmutableDictionary<string, EntryBucket> byResolvedIgnoreCase =
+            _entriesByResolvedPathIgnoreCase;
+        ImmutableDictionary<int, EntryBucket> byChapter = _entriesByChapter;
+        ImmutableSortedSet<IndexedEntry> fallbackEntries = _fallbackEntries;
+        long entryOperations = 0;
+
+        if (hasOldChapterEntries)
+        {
+            foreach (IndexedEntry oldEntry in oldChapterBucket.Enumerate())
+            {
+                if (oldEntry.ResolvedPath is string oldResolvedPath)
+                {
+                    byNormalized = RemoveBucketEntry(
+                        byNormalized,
+                        oldEntry.NormalizedPath!,
+                        oldEntry
+                    );
+                    byResolved = RemoveBucketEntry(byResolved, oldResolvedPath, oldEntry);
+                    byResolvedIgnoreCase = RemoveBucketEntry(
+                        byResolvedIgnoreCase,
+                        oldResolvedPath,
+                        oldEntry
+                    );
+                }
+                else
+                {
+                    fallbackEntries = fallbackEntries.Remove(oldEntry);
+                }
+
+                entryOperations++;
+            }
+
+            byChapter = byChapter.Remove(chapterId);
+        }
+
+        if (newEntries.Count > 0)
+        {
+            EntryBucket chapterEntries = EntryBucket.Empty;
+            foreach (IndexedEntry newEntry in newEntries)
+            {
+                byNormalized = AddBucketEntry(byNormalized, newEntry.NormalizedPath!, newEntry);
+                byResolved = AddBucketEntry(byResolved, newEntry.ResolvedPath!, newEntry);
+                byResolvedIgnoreCase = AddBucketEntry(
+                    byResolvedIgnoreCase,
+                    newEntry.ResolvedPath!,
+                    newEntry
+                );
+                chapterEntries = chapterEntries.Add(newEntry);
+                entryOperations++;
+            }
+
+            byChapter = byChapter.SetItem(chapterId, chapterEntries);
+        }
+
+        return new OriginalArchiveIndex(
+            new IndexedState(
+                byNormalized,
+                byResolved,
+                byResolvedIgnoreCase,
+                byChapter,
+                fallbackEntries,
+                EntryCount: _entryCount - oldChapterEntryCount + newEntries.Count,
+                MaxOrderBucket: maxOrderBucket,
+                NotRoot: _notRoot,
+                TitlesByMangaId: _titlesByMangaId,
+                IsComplete: true,
+                FailureReason: null,
+                ResolvedEntryPathCallCount: newPaths.Count,
+                EntryOperationsCount: entryOperations
+            )
+        );
+    }
+
+    private ArchiveDecision? RefuseIfStaleBeforeProceed(
         string candidatePath,
         int ownerChapterId,
         ILogger logger
     )
     {
+        BeforeProceedCheck.Value?.Invoke(this);
+        if (!IsStale)
+        {
+            return null;
+        }
+
+        string reason =
+            "the original archive index is stale because the library changed after it was loaded";
+        logger.LogWarning(
+            "Refusing archive operation for chapter {OwnerChapterId} on candidate {CandidatePath}: {Reason}. Reload the index before mutating.",
+            ownerChapterId,
+            candidatePath,
+            reason
+        );
+        return new ArchiveDecision(ArchiveMutationDecision.Refuse, reason);
+    }
+
+    private ArchiveDecision? ValidateCandidatePath(
+        string candidatePath,
+        int ownerChapterId,
+        ILogger logger,
+        out string normalizedCandidate,
+        out string resolvedCandidate
+    )
+    {
+        normalizedCandidate = string.Empty;
+        resolvedCandidate = string.Empty;
+
         if (
             string.IsNullOrWhiteSpace(candidatePath)
-            || !PhysicalPathResolver.TryNormalizeFullPath(candidatePath, out _)
+            || !PhysicalPathResolver.TryNormalizeFullPath(candidatePath, out normalizedCandidate)
         )
         {
+            normalizedCandidate = string.Empty;
             string reason = $"the candidate path '{candidatePath}' is empty or invalid";
             logger.LogWarning(
                 "Refusing archive operation for chapter {OwnerChapterId}: {Reason}. No file was changed.",
@@ -626,8 +1280,9 @@ public sealed class OriginalArchiveIndex
             return new ArchiveDecision(ArchiveMutationDecision.Refuse, reason);
         }
 
-        if (!PhysicalPathResolver.TryResolvePhysicalPath(candidatePath, out _))
+        if (!PhysicalPathResolver.TryResolvePhysicalPath(candidatePath, out resolvedCandidate))
         {
+            resolvedCandidate = string.Empty;
             string reason =
                 $"the candidate path '{candidatePath}' could not be resolved (broken or looping symlink or inaccessible component)";
             logger.LogWarning(
@@ -639,6 +1294,133 @@ public sealed class OriginalArchiveIndex
         }
 
         return null;
+    }
+
+    private PathIdentity ClassifyPathIdentity(string candidatePath, string entryPath)
+    {
+        Interlocked.Increment(ref _classifyPathIdentityCalls);
+        return ArchiveFileSafety.ClassifyPathIdentity(candidatePath, entryPath);
+    }
+
+    private List<IndexedEntry> CollectHealthyCandidateEntries(
+        string normalizedCandidate,
+        string resolvedCandidate
+    )
+    {
+        var candidates = new List<IndexedEntry>();
+        AddBucketEntries(_entriesByNormalizedPath, normalizedCandidate, candidates);
+        AddBucketEntries(_entriesByResolvedPath, resolvedCandidate, candidates);
+        AddBucketEntries(_entriesByResolvedPathIgnoreCase, resolvedCandidate, candidates);
+        if (candidates.Count <= 1)
+        {
+            return candidates;
+        }
+
+        candidates.Sort(static (left, right) => left.Order.CompareTo(right.Order));
+        int writeIndex = 1;
+        for (int readIndex = 1; readIndex < candidates.Count; readIndex++)
+        {
+            if (candidates[readIndex].Order.CompareTo(candidates[writeIndex - 1].Order) != 0)
+            {
+                candidates[writeIndex++] = candidates[readIndex];
+            }
+        }
+
+        if (writeIndex < candidates.Count)
+        {
+            candidates.RemoveRange(writeIndex, candidates.Count - writeIndex);
+        }
+
+        return candidates;
+    }
+
+    private static void AddBucketEntries<TKey>(
+        ImmutableDictionary<TKey, EntryBucket> buckets,
+        TKey key,
+        List<IndexedEntry> target
+    )
+        where TKey : notnull
+    {
+        if (buckets.TryGetValue(key, out EntryBucket bucket))
+        {
+            if (bucket.Single is IndexedEntry single)
+            {
+                target.Add(single);
+            }
+            else if (bucket.Multiple is not null)
+            {
+                target.AddRange(bucket.Multiple);
+            }
+        }
+    }
+
+    private IEnumerable<IndexedEntry> EnumerateOrderedCandidateEntries(
+        string normalizedCandidate,
+        string resolvedCandidate
+    )
+    {
+        List<IndexedEntry> healthyCandidates = CollectHealthyCandidateEntries(
+            normalizedCandidate,
+            resolvedCandidate
+        );
+        int healthyIndex = 0;
+        using var fallbackEnumerator = _fallbackEntries.GetEnumerator();
+        bool hasFallback = fallbackEnumerator.MoveNext();
+        while (healthyIndex < healthyCandidates.Count || hasFallback)
+        {
+            if (
+                healthyIndex < healthyCandidates.Count
+                && (
+                    !hasFallback
+                    || healthyCandidates[healthyIndex]
+                        .Order.CompareTo(fallbackEnumerator.Current.Order) < 0
+                )
+            )
+            {
+                yield return healthyCandidates[healthyIndex++];
+                continue;
+            }
+
+            IndexedEntry fallback = fallbackEnumerator.Current;
+            hasFallback = fallbackEnumerator.MoveNext();
+            yield return fallback;
+        }
+    }
+
+    private PathIdentity ClassifyCandidateAgainstEntry(
+        IndexedEntry indexed,
+        string candidatePath,
+        string normalizedCandidate,
+        string resolvedCandidate
+    )
+    {
+        if (indexed.ResolvedPath is string resolvedEntry)
+        {
+            if (
+                string.Equals(indexed.NormalizedPath, normalizedCandidate, StringComparison.Ordinal)
+                || string.Equals(resolvedEntry, resolvedCandidate, StringComparison.Ordinal)
+            )
+            {
+                return PathIdentity.Same;
+            }
+
+            // Healthy entries outside the lexical/exact buckets only reach here for a
+            // case-only collision in the ignore-case resolved bucket.
+            return ClassifyPathIdentity(candidatePath, indexed.Entry.Path);
+        }
+
+        // Fallback entry: identity is derivable without filesystem classification. A
+        // lexically-normalized path that could not be physically resolved is Same only on exact
+        // normalized equality; every other fallback case is Unknown.
+        if (
+            indexed.NormalizedPath is string normalizedEntry
+            && string.Equals(normalizedEntry, normalizedCandidate, StringComparison.Ordinal)
+        )
+        {
+            return PathIdentity.Same;
+        }
+
+        return PathIdentity.Unknown;
     }
 
     private static string DescribeConflict(PathIdentity identity) =>
@@ -681,47 +1463,26 @@ public sealed class OriginalArchiveIndex
 
     private static List<OriginalArchiveEntry> BuildEntries(
         string notRoot,
-        Dictionary<int, List<string>> titlesByMangaId,
+        IReadOnlyDictionary<int, IReadOnlyList<string>> titlesByMangaId,
         IReadOnlyList<ChapterRow> chapterRows
     )
     {
         var entries = new List<OriginalArchiveEntry>();
         foreach (ChapterRow row in chapterRows)
         {
-            var paths = new HashSet<string>(StringComparer.Ordinal);
-            if (!string.IsNullOrEmpty(row.RelativePath))
-            {
-                try
-                {
-                    paths.Add(Path.Combine(notRoot, row.RelativePath));
-                }
-                catch
-                {
-                    // An invalid stored path cannot identify a real archive.
-                }
-            }
-
-            if (
+            IReadOnlyList<string>? rowTitles =
                 !string.IsNullOrEmpty(row.FileName)
-                && titlesByMangaId.TryGetValue(row.MangaId, out List<string>? rowTitles)
+                && titlesByMangaId.TryGetValue(row.MangaId, out IReadOnlyList<string>? foundTitles)
+                    ? foundTitles
+                    : null;
+            foreach (
+                string path in BuildChapterEntryPaths(
+                    notRoot,
+                    row.RelativePath,
+                    row.FileName,
+                    rowTitles
+                )
             )
-            {
-                foreach (string title in rowTitles)
-                {
-                    try
-                    {
-                        paths.Add(
-                            Path.Combine(notRoot, ChapterArchivePath.Relative(title, row.FileName))
-                        );
-                    }
-                    catch
-                    {
-                        // An unconstructable canonical path cannot identify a real archive.
-                    }
-                }
-            }
-
-            foreach (string path in paths)
             {
                 entries.Add(new OriginalArchiveEntry(row.Id, path));
             }
@@ -730,5 +1491,170 @@ public sealed class OriginalArchiveIndex
         return entries;
     }
 
+    private static IReadOnlyList<string> BuildChapterEntryPaths(
+        string notRoot,
+        string? relativePath,
+        string? fileName,
+        IReadOnlyList<string>? titles
+    )
+    {
+        var paths = new List<string>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        if (!string.IsNullOrEmpty(relativePath))
+        {
+            try
+            {
+                string rowPath = Path.Combine(notRoot, relativePath);
+                if (seen.Add(rowPath))
+                {
+                    paths.Add(rowPath);
+                }
+            }
+            catch
+            {
+                // An invalid stored path cannot identify a real archive.
+            }
+        }
+
+        if (!string.IsNullOrEmpty(fileName) && titles is not null)
+        {
+            foreach (string title in titles)
+            {
+                try
+                {
+                    string canonical = Path.Combine(
+                        notRoot,
+                        ChapterArchivePath.Relative(title, fileName)
+                    );
+                    if (seen.Add(canonical))
+                    {
+                        paths.Add(canonical);
+                    }
+                }
+                catch
+                {
+                    // An unconstructable canonical path cannot identify a real archive.
+                }
+            }
+        }
+
+        return paths;
+    }
+
     private sealed record ChapterRow(int Id, int MangaId, string? RelativePath, string? FileName);
+
+    private readonly record struct OrderKey(long Bucket, int Position) : IComparable<OrderKey>
+    {
+        public int CompareTo(OrderKey other)
+        {
+            int bucketComparison = Bucket.CompareTo(other.Bucket);
+            return bucketComparison != 0 ? bucketComparison : Position.CompareTo(other.Position);
+        }
+    }
+
+    private sealed record IndexedEntry(
+        OrderKey Order,
+        OriginalArchiveEntry Entry,
+        string? NormalizedPath,
+        string? ResolvedPath
+    ) : IComparable<IndexedEntry>
+    {
+        public bool IsHealthy => ResolvedPath is not null;
+
+        public int CompareTo(IndexedEntry? other) =>
+            other is null ? 1 : Order.CompareTo(other.Order);
+    }
+
+    /// <summary>
+    /// Compact immutable bucket: a unique path/chapter holds a single inline entry without a tree
+    /// allocation, growing to a sorted set only when several entries share the key and collapsing
+    /// back to the inline form when removals leave one entry.
+    /// </summary>
+    private readonly record struct EntryBucket(
+        IndexedEntry? Single,
+        ImmutableSortedSet<IndexedEntry>? Multiple
+    )
+    {
+        public static EntryBucket Empty => default;
+
+        public bool IsEmpty => Single is null && Multiple is null;
+
+        public int Count => Single is not null ? 1 : Multiple?.Count ?? 0;
+
+        public IndexedEntry? FirstEntry => Single ?? Multiple?.FirstOrDefault();
+
+        public EntryBucket Add(IndexedEntry entry)
+        {
+            if (Single is IndexedEntry single)
+            {
+                return new EntryBucket(
+                    Single: null,
+                    Multiple: ImmutableSortedSet<IndexedEntry>.Empty.Add(single).Add(entry)
+                );
+            }
+
+            if (Multiple is not null)
+            {
+                return new EntryBucket(null, Multiple.Add(entry));
+            }
+
+            return new EntryBucket(entry, null);
+        }
+
+        public EntryBucket Remove(IndexedEntry entry)
+        {
+            if (Single is IndexedEntry single)
+            {
+                return single.Order.CompareTo(entry.Order) == 0 ? Empty : this;
+            }
+
+            if (Multiple is null)
+            {
+                return this;
+            }
+
+            ImmutableSortedSet<IndexedEntry> remaining = Multiple.Remove(entry);
+            if (remaining.IsEmpty)
+            {
+                return Empty;
+            }
+
+            return remaining.Count == 1
+                ? new EntryBucket(remaining.First(), null)
+                : new EntryBucket(null, remaining);
+        }
+
+        public IEnumerable<IndexedEntry> Enumerate()
+        {
+            if (Single is IndexedEntry single)
+            {
+                yield return single;
+                yield break;
+            }
+
+            if (Multiple is not null)
+            {
+                foreach (IndexedEntry entry in Multiple)
+                {
+                    yield return entry;
+                }
+            }
+        }
+    }
+
+    private sealed record IndexedState(
+        ImmutableDictionary<string, EntryBucket> EntriesByNormalizedPath,
+        ImmutableDictionary<string, EntryBucket> EntriesByResolvedPath,
+        ImmutableDictionary<string, EntryBucket> EntriesByResolvedPathIgnoreCase,
+        ImmutableDictionary<int, EntryBucket> EntriesByChapter,
+        ImmutableSortedSet<IndexedEntry> FallbackEntries,
+        int EntryCount,
+        long MaxOrderBucket,
+        string? NotRoot,
+        IReadOnlyDictionary<int, IReadOnlyList<string>>? TitlesByMangaId,
+        bool IsComplete,
+        string? FailureReason,
+        long ResolvedEntryPathCallCount,
+        long EntryOperationsCount
+    );
 }

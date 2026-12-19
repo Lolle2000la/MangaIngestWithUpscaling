@@ -32,16 +32,23 @@ internal static class LibraryIntegrityFileOperations
     /// in the escaped directory of the current primary title (so a file-name casing difference does
     /// not trigger a case-only rename), otherwise rebuild it from the row file name.
     /// </summary>
-    internal static string ComputeCanonicalRelativePath(Manga manga, Chapter chapter)
+    internal static string ComputeCanonicalRelativePath(Manga manga, Chapter chapter) =>
+        ComputeCanonicalRelativePath(manga, chapter.RelativePath, chapter.FileName);
+
+    internal static string ComputeCanonicalRelativePath(
+        Manga manga,
+        string relativePath,
+        string fileName
+    )
     {
         string canonicalDirectory = PathEscaper.EscapeDirectoryName(manga.PrimaryTitle);
-        string currentDirectory = Path.GetDirectoryName(chapter.RelativePath) ?? string.Empty;
+        string currentDirectory = Path.GetDirectoryName(relativePath) ?? string.Empty;
         if (string.Equals(currentDirectory, canonicalDirectory, StringComparison.Ordinal))
         {
-            return chapter.RelativePath;
+            return relativePath;
         }
 
-        return ChapterArchivePath.Relative(manga.PrimaryTitle, chapter.FileName);
+        return ChapterArchivePath.Relative(manga.PrimaryTitle, fileName);
     }
 
     internal static bool FilesAreByteIdentical(string leftPath, string rightPath) =>
