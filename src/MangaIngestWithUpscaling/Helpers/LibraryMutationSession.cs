@@ -1,0 +1,370 @@
+using MangaIngestWithUpscaling.Shared.Helpers;
+using MangaIngestWithUpscaling.Shared.Services.FileSystem;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+
+namespace MangaIngestWithUpscaling.Helpers;
+
+/// <summary>
+///     Library-gate mutation session for flows that perform their own file operations outside
+///     <see cref="ArchiveMutationBoundary" /> (for example ingest, repair, merge or helper-driven
+///     flows) while keeping their existing chapter gate/permit. Acquiring a session takes a
+///     <see cref="LibraryMutationBatch" /> for every supplied library root, then obtains and
+///     validates one fresh complete versioned <see cref="OriginalArchiveIndex" /> under that held
+///     gate (from a fresh loader or a supplied versioned snapshot). The flow calls
+///     <see cref="MarkMutationStarting" /> immediately before its first destructive write and the
+///     session publishes the mutation version while still holding the library gate when it is
+///     disposed, even on exceptions or partial outcomes after marking.
+/// </summary>
+public sealed class LibraryMutationSession : IDisposable, IAsyncDisposable
+{
+    private const string UnversionedSnapshotReason =
+        "the original archive index is not versioned for the current library mutation state; load it under the library mutation gate";
+
+    private const string UncoveredSnapshotRootReason =
+        "the original archive index does not carry mutation versions for the required library root(s)";
+
+    private readonly string?[] _libraryRoots;
+
+    private LibraryMutationSession(
+        LibraryMutationBatch batch,
+        OriginalArchiveIndex index,
+        string?[] libraryRoots
+    )
+    {
+        Batch = batch;
+        Index = index;
+        _libraryRoots = libraryRoots;
+    }
+
+    /// <summary>The gate lease and mutation-version publication capability owned by this session.</summary>
+    public LibraryMutationBatch Batch { get; }
+
+    /// <summary>The validated complete versioned snapshot obtained under the held library gate.</summary>
+    public OriginalArchiveIndex Index { get; }
+
+    /// <summary>Library roots covered by this session's batch.</summary>
+    public IReadOnlyCollection<string?> LibraryRoots => _libraryRoots;
+
+    /// <summary>True when this session's batch covers <paramref name="libraryRoot" />.</summary>
+    public bool CoversRoot(string? libraryRoot) => Batch.Covers(libraryRoot);
+
+    /// <summary>
+    ///     Records that the flow is about to perform its first destructive write. Does not advance the
+    ///     mutation version yet so nested held-gate evaluations still see the session's snapshot as
+    ///     current.
+    /// </summary>
+    public void MarkMutationStarting() => Batch.MarkMutationStarting();
+
+    /// <summary>Publishes the session's mutation version bump while the gate is still held.</summary>
+    public void PublishMutationVersion() => Batch.PublishMutationVersion();
+
+    /// <summary>
+    ///     Asynchronously acquires the library mutation batch for <paramref name="libraryRoots" />
+    ///     and validates a fresh complete versioned index under that held gate. Returns null (and
+    ///     releases the gate without bumping any version) when acquisition or validation fails closed.
+    /// </summary>
+    public static async Task<LibraryMutationSession?> TryAcquireAsync(
+        IEnumerable<string?> libraryRoots,
+        OriginalArchiveIndex? snapshot,
+        FreshOriginalArchiveIndexLoader? freshOriginalsLoader,
+        ILogger? logger = null,
+        CancellationToken cancellationToken = default
+    )
+    {
+        ArgumentNullException.ThrowIfNull(libraryRoots);
+        ILogger effectiveLogger = logger ?? NullLogger.Instance;
+        string?[] roots = libraryRoots.ToArray();
+        LibraryMutationBatch batch = await LibraryArchiveMutationGate.AcquireBatchAsync(
+            roots,
+            cancellationToken
+        );
+        return await ValidateOrReleaseAsync(
+            batch,
+            roots,
+            snapshot,
+            freshOriginalsLoader,
+            effectiveLogger,
+            cancellationToken
+        );
+    }
+
+    /// <summary>
+    ///     Non-blocking, fail-closed synchronous acquisition for flows that cannot await (for
+    ///     example synchronous repair paths). Returns null when a root is busy or the snapshot
+    ///     cannot be validated.
+    /// </summary>
+    public static LibraryMutationSession? TryAcquire(
+        IEnumerable<string?> libraryRoots,
+        OriginalArchiveIndex? snapshot,
+        Func<OriginalArchiveIndex?>? freshOriginalsLoader = null,
+        ILogger? logger = null
+    )
+    {
+        ArgumentNullException.ThrowIfNull(libraryRoots);
+        ILogger effectiveLogger = logger ?? NullLogger.Instance;
+        string?[] roots = libraryRoots.ToArray();
+        LibraryMutationBatch? batch = LibraryArchiveMutationGate.TryAcquireBatch(roots);
+        if (batch is null)
+        {
+            effectiveLogger.LogWarning(
+                "Refusing library mutation session: a library-wide mutation is already in progress for the requested roots"
+            );
+            return null;
+        }
+
+        OriginalArchiveIndex? index = snapshot;
+        if (freshOriginalsLoader is not null)
+        {
+            try
+            {
+                index = freshOriginalsLoader();
+            }
+            catch (Exception ex)
+            {
+                batch.Dispose();
+                effectiveLogger.LogWarning(
+                    ex,
+                    "Refusing library mutation session: the fresh original archive index loader failed"
+                );
+                return null;
+            }
+        }
+
+        if (!ValidateSnapshot(index, roots, effectiveLogger, out string? failureReason))
+        {
+            batch.Dispose();
+            return null;
+        }
+
+        return new LibraryMutationSession(batch, index!, roots);
+    }
+
+    /// <summary>
+    ///     Blocking synchronous acquisition, symmetrical with <see cref="TryAcquireAsync" />. The
+    ///     library gate wait is context-free (<see cref="SemaphoreSlim.Wait()" />), so synchronous
+    ///     flows such as a repair path do not deadlock on a captured synchronization context. Throws
+    ///     <see cref="InvalidOperationException" /> when the snapshot cannot be validated.
+    /// </summary>
+    public static LibraryMutationSession Acquire(
+        IEnumerable<string?> libraryRoots,
+        OriginalArchiveIndex? snapshot,
+        Func<OriginalArchiveIndex?>? freshOriginalsLoader = null,
+        ILogger? logger = null
+    )
+    {
+        ArgumentNullException.ThrowIfNull(libraryRoots);
+        ILogger effectiveLogger = logger ?? NullLogger.Instance;
+        string?[] roots = libraryRoots.ToArray();
+        LibraryMutationBatch batch = LibraryArchiveMutationGate.AcquireBatch(roots);
+        OriginalArchiveIndex? index = snapshot;
+        if (freshOriginalsLoader is not null)
+        {
+            try
+            {
+                index = freshOriginalsLoader();
+            }
+            catch (Exception ex)
+            {
+                batch.Dispose();
+                throw new InvalidOperationException(
+                    "the fresh original archive index loader failed",
+                    ex
+                );
+            }
+        }
+
+        if (!ValidateSnapshot(index, roots, effectiveLogger, out string? failureReason))
+        {
+            batch.Dispose();
+            throw new InvalidOperationException(failureReason);
+        }
+
+        return new LibraryMutationSession(batch, index!, roots);
+    }
+
+    /// <summary>Disposes the batch, publishing any marked mutation version before releasing the gate.</summary>
+    public void Dispose() => Batch.Dispose();
+
+    /// <summary>Publishes any marked mutation version while still holding the gate, then releases it.</summary>
+    public ValueTask DisposeAsync()
+    {
+        Dispose();
+        return ValueTask.CompletedTask;
+    }
+
+    /// <summary>
+    ///     Invokes the held-library-gate move boundary core with this session's batch and validated
+    ///     index. The caller keeps whatever chapter gate/permit protocol its flow already uses.
+    /// </summary>
+    public Task<ArchiveDecision> MoveFileWithHeldGateAsync(
+        IFileSystem fileSystem,
+        string sourcePath,
+        string targetPath,
+        string libraryRoot,
+        ILogger logger,
+        int ownerChapterId,
+        bool operationTargetsOwnOriginal,
+        CancellationToken cancellationToken = default,
+        ArchiveMutationProtectionMode? sourceProtection = null,
+        ArchiveMutationProtectionMode? targetProtection = null,
+        bool invalidateProtectedOriginals = true
+    ) =>
+        ArchiveMutationBoundary.MoveFileWithHeldLibraryGateAsync(
+            Batch,
+            fileSystem,
+            sourcePath,
+            targetPath,
+            libraryRoot,
+            logger,
+            Index,
+            ownerChapterId,
+            operationTargetsOwnOriginal,
+            cancellationToken,
+            sourceProtection,
+            targetProtection,
+            invalidateProtectedOriginals
+        );
+
+    /// <summary>
+    ///     Invokes the held-library-gate delete boundary core with this session's batch and validated
+    ///     index.
+    /// </summary>
+    public Task<ArchiveDecision> DeleteFileWithHeldGateAsync(
+        string path,
+        string libraryRoot,
+        ILogger logger,
+        int ownerChapterId,
+        bool operationTargetsOwnOriginal,
+        Action<string>? deleteFile = null,
+        CancellationToken cancellationToken = default,
+        bool invalidateProtectedOriginals = true
+    ) =>
+        ArchiveMutationBoundary.DeleteFileWithHeldLibraryGateAsync(
+            Batch,
+            path,
+            libraryRoot,
+            logger,
+            Index,
+            ownerChapterId,
+            operationTargetsOwnOriginal,
+            deleteFile,
+            cancellationToken,
+            invalidateProtectedOriginals
+        );
+
+    private static async Task<LibraryMutationSession?> ValidateOrReleaseAsync(
+        LibraryMutationBatch batch,
+        string?[] roots,
+        OriginalArchiveIndex? snapshot,
+        FreshOriginalArchiveIndexLoader? freshOriginalsLoader,
+        ILogger logger,
+        CancellationToken cancellationToken
+    )
+    {
+        OriginalArchiveIndex? index = snapshot;
+        if (freshOriginalsLoader is not null)
+        {
+            Task<OriginalArchiveIndex>? loadTask;
+            try
+            {
+                loadTask = freshOriginalsLoader(cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                await batch.DisposeAsync();
+                throw;
+            }
+            catch (Exception ex)
+            {
+                await batch.DisposeAsync();
+                logger.LogWarning(
+                    ex,
+                    "Refusing library mutation session: the fresh original archive index loader failed"
+                );
+                return null;
+            }
+
+            if (loadTask is null)
+            {
+                await batch.DisposeAsync();
+                logger.LogWarning(
+                    "Refusing library mutation session: the fresh original archive index loader returned no task"
+                );
+                return null;
+            }
+
+            try
+            {
+                index = await loadTask.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                await batch.DisposeAsync();
+                throw;
+            }
+            catch (Exception ex)
+            {
+                await batch.DisposeAsync();
+                logger.LogWarning(
+                    ex,
+                    "Refusing library mutation session: the fresh original archive index loader failed"
+                );
+                return null;
+            }
+        }
+
+        if (!ValidateSnapshot(index, roots, logger, out string? failureReason))
+        {
+            await batch.DisposeAsync();
+            logger.LogWarning("Refusing library mutation session: {Reason}.", failureReason);
+            return null;
+        }
+
+        return new LibraryMutationSession(batch, index!, roots);
+    }
+
+    private static bool ValidateSnapshot(
+        OriginalArchiveIndex? index,
+        IReadOnlyCollection<string?> requiredLibraryRoots,
+        ILogger logger,
+        out string? failureReason
+    )
+    {
+        if (index is null)
+        {
+            failureReason =
+                "a fresh or provided original archive index is required for a library mutation session";
+            logger.LogWarning("Refusing library mutation session: {Reason}.", failureReason);
+            return false;
+        }
+
+        failureReason = index.GetMutationStaleReason();
+        if (failureReason is not null)
+        {
+            logger.LogWarning("Refusing library mutation session: {Reason}.", failureReason);
+            return false;
+        }
+
+        if (index.LibraryMutationVersions.Count == 0)
+        {
+            failureReason = UnversionedSnapshotReason;
+            logger.LogWarning("Refusing library mutation session: {Reason}.", failureReason);
+            return false;
+        }
+
+        if (
+            !LibraryArchiveMutationGate.MutationVersionsCoverRoots(
+                index.LibraryMutationVersions,
+                requiredLibraryRoots
+            )
+        )
+        {
+            failureReason = UncoveredSnapshotRootReason;
+            logger.LogWarning("Refusing library mutation session: {Reason}.", failureReason);
+            return false;
+        }
+
+        return true;
+    }
+}

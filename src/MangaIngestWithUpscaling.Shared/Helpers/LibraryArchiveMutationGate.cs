@@ -100,6 +100,10 @@ public static class LibraryArchiveMutationGate
 
     private static readonly Dictionary<string, Entry> Gates = new(StringComparer.OrdinalIgnoreCase);
 
+    // Test/diagnostic signal so tests can await a queued waiter deterministically instead of
+    // sleeping. Replaced under Sync whenever a gate entry's reference count changes.
+    private static TaskCompletionSource _referencesChanged = CreateReferencesChangedSignal();
+
     // Monotonic per-gate-key mutation versions guarded by Sync. Kept separately from Gates so a
     // version survives after the last holder releases a gate entry. Marking roots increments each
     // distinct normalized gate key once, keeping unrelated libraries independent.
@@ -259,6 +263,40 @@ public static class LibraryArchiveMutationGate
     }
 
     /// <summary>
+    ///     Acquires a <see cref="LibraryMutationBatch" /> for every valid library root in
+    ///     <paramref name="libraryRoots" />, waiting when another mutation holds a root.
+    /// </summary>
+    public static async Task<LibraryMutationBatch> AcquireBatchAsync(
+        IEnumerable<string?> libraryRoots,
+        CancellationToken cancellationToken = default
+    )
+    {
+        string?[] roots = libraryRoots.ToArray();
+        LibraryArchiveMutationLease lease = await AcquireAsync(roots, cancellationToken)
+            .ConfigureAwait(false);
+        return new LibraryMutationBatch(roots, lease);
+    }
+
+    /// <summary>Blocking batch acquisition, symmetrical with <see cref="AcquireBatchAsync" />.</summary>
+    public static LibraryMutationBatch AcquireBatch(IEnumerable<string?> libraryRoots)
+    {
+        string?[] roots = libraryRoots.ToArray();
+        LibraryArchiveMutationLease lease = Acquire(roots);
+        return new LibraryMutationBatch(roots, lease);
+    }
+
+    /// <summary>
+    ///     Non-blocking batch acquisition. Returns null when any required library root is busy,
+    ///     releasing every partially acquired key first.
+    /// </summary>
+    public static LibraryMutationBatch? TryAcquireBatch(IEnumerable<string?> libraryRoots)
+    {
+        string?[] roots = libraryRoots.ToArray();
+        LibraryArchiveMutationLease? lease = TryAcquire(roots);
+        return lease is null ? null : new LibraryMutationBatch(roots, lease);
+    }
+
+    /// <summary>
     ///     Returns a deterministic combined mutation version for the normalized gate keys derived
     ///     from <paramref name="libraryRoots" /> (sum of per-key monotonic versions in sorted key
     ///     order), or zero when no valid root is supplied. Unrelated libraries have independent
@@ -286,12 +324,6 @@ public static class LibraryArchiveMutationGate
 
         return combined;
     }
-
-    /// <summary>
-    ///     Deprecated compatibility shim: there is no global mutation version, so this returns 0.
-    ///     Use the root-scoped <see cref="GetMutationVersion(IEnumerable{string?})" /> overload.
-    /// </summary>
-    public static long GetMutationVersion() => 0;
 
     /// <summary>
     ///     Marks the library roots in <paramref name="libraryRoots" /> as having completed a
@@ -377,6 +409,74 @@ public static class LibraryArchiveMutationGate
     }
 
     /// <summary>
+    ///     Whether <paramref name="capturedVersions" /> contains an entry for every gate key derived
+    ///     from every valid root in <paramref name="libraryRoots" />. A snapshot that does not cover
+    ///     the required roots cannot detect a completed mutation on them.
+    /// </summary>
+    public static bool MutationVersionsCoverRoots(
+        IReadOnlyDictionary<string, long> capturedVersions,
+        IEnumerable<string?> libraryRoots
+    )
+    {
+        ArgumentNullException.ThrowIfNull(capturedVersions);
+        ArgumentNullException.ThrowIfNull(libraryRoots);
+
+        string[] keys = GetSortedKeys(libraryRoots);
+        if (keys.Length == 0)
+        {
+            return true;
+        }
+
+        foreach (string key in keys)
+        {
+            if (!capturedVersions.ContainsKey(key))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    ///     Waits until the gate reference count for <paramref name="libraryRoot" /> is at least
+    ///     <paramref name="expected" />. Tests use this to observe a queued waiter without timing
+    ///     sleeps.
+    /// </summary>
+    internal static async Task WaitForReferencesAtLeastAsync(
+        string? libraryRoot,
+        int expected,
+        CancellationToken cancellationToken = default
+    )
+    {
+        while (true)
+        {
+            Task signal;
+            lock (Sync)
+            {
+                if (ReferencesFor(libraryRoot) >= expected)
+                {
+                    return;
+                }
+
+                signal = _referencesChanged.Task;
+            }
+
+            await signal.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private static TaskCompletionSource CreateReferencesChangedSignal() =>
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    private static void SignalReferencesChangedLocked()
+    {
+        TaskCompletionSource previous = _referencesChanged;
+        _referencesChanged = CreateReferencesChangedSignal();
+        previous.TrySetResult();
+    }
+
+    /// <summary>
     ///     Whether any gate key derived from <paramref name="libraryRoot" /> currently has a tracked
     ///     entry. Tests use it to prove the entry is dropped once its last holder releases it.
     /// </summary>
@@ -428,6 +528,10 @@ public static class LibraryArchiveMutationGate
             return references;
         }
     }
+
+    internal static IReadOnlyCollection<string> GetGateKeysForRoots(
+        IEnumerable<string?> libraryRoots
+    ) => GetSortedKeys(libraryRoots);
 
     private static string[] GetSortedKeys(IEnumerable<string?> libraryRoots)
     {
@@ -485,6 +589,7 @@ public static class LibraryArchiveMutationGate
             }
 
             entry.References++;
+            SignalReferencesChangedLocked();
             return entry;
         }
     }
@@ -497,6 +602,8 @@ public static class LibraryArchiveMutationGate
             {
                 Gates.Remove(key);
             }
+
+            SignalReferencesChangedLocked();
         }
     }
 }

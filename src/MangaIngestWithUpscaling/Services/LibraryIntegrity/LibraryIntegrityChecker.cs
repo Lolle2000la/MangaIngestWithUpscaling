@@ -1812,6 +1812,7 @@ public partial class LibraryIntegrityChecker(
             try
             {
                 decision = await ArchiveMutationBoundary.MoveFileWithHeldLibraryGateAsync(
+                    epoch.Batch,
                     new GenericFileSystem(),
                     sourcePath,
                     targetPath,
@@ -2001,6 +2002,7 @@ public partial class LibraryIntegrityChecker(
         try
         {
             decision = await ArchiveMutationBoundary.DeleteFileWithHeldLibraryGateAsync(
+                epoch.Batch,
                 path,
                 libraryRoot,
                 logger,
@@ -3728,7 +3730,7 @@ public partial class LibraryIntegrityChecker(
             private readonly LibraryScanCache? _cache;
             private readonly Library _library;
             private readonly IntegrityCounters _counters;
-            private readonly LibraryArchiveMutationLease _lease;
+            private readonly LibraryMutationBatch _libraryBatch;
             private readonly object _rootMapsSync = new();
             private readonly Dictionary<string, EpochRootFilenameState> _rootMaps = new(
                 StringComparer.Ordinal
@@ -3761,7 +3763,7 @@ public partial class LibraryIntegrityChecker(
                 LibraryScanCache? cache,
                 Library library,
                 IntegrityCounters counters,
-                LibraryArchiveMutationLease lease,
+                LibraryMutationBatch libraryBatch,
                 OriginalArchiveIndex index,
                 RowPathInventory rowPathInventory
             )
@@ -3769,7 +3771,7 @@ public partial class LibraryIntegrityChecker(
                 _cache = cache;
                 _library = library;
                 _counters = counters;
-                _lease = lease;
+                _libraryBatch = libraryBatch;
                 _index = index;
                 RowPathByChapter = rowPathInventory.Paths;
                 RowMangaIdByChapter = rowPathInventory.MangaIds;
@@ -3779,6 +3781,8 @@ public partial class LibraryIntegrityChecker(
             public bool IsTransient { get; }
 
             public int LibraryId => _library.Id;
+
+            internal LibraryMutationBatch Batch => _libraryBatch;
 
             public bool IsDisposed
             {
@@ -3838,10 +3842,10 @@ public partial class LibraryIntegrityChecker(
                 CancellationToken cancellationToken
             )
             {
-                LibraryArchiveMutationLease lease;
+                LibraryMutationBatch batch;
                 try
                 {
-                    lease = await LibraryArchiveMutationGate.AcquireAsync(
+                    batch = await LibraryArchiveMutationGate.AcquireBatchAsync(
                         [library.NotUpscaledLibraryPath, library.UpscaledLibraryPath],
                         cancellationToken
                     );
@@ -3868,20 +3872,17 @@ public partial class LibraryIntegrityChecker(
                     }
 
                     leaseReleasedAndMarked = true;
-                    // Mark while the lease still holds the library gate so a waiting boundary cannot
+                    // Mark while the batch still holds the library gate so a waiting boundary cannot
                     // acquire the gate and validate a stale snapshot against the old version; the
-                    // lease is still released even if marking throws. The local flag ensures inner
+                    // batch is still disposed even if marking throws. The local flag ensures inner
                     // handlers plus the outer catch never double-mark a failed epoch creation.
                     try
                     {
-                        LibraryArchiveMutationGate.MarkLibraryMutated([
-                            library.NotUpscaledLibraryPath,
-                            library.UpscaledLibraryPath,
-                        ]);
+                        batch.MarkMutationStarting();
                     }
                     finally
                     {
-                        await lease.DisposeAsync();
+                        await batch.DisposeAsync();
                     }
                 }
 
@@ -3962,7 +3963,7 @@ public partial class LibraryIntegrityChecker(
                         cache,
                         library,
                         counters,
-                        lease,
+                        batch,
                         loaded,
                         rowPaths
                     );
@@ -4458,7 +4459,7 @@ public partial class LibraryIntegrityChecker(
                         return false;
                     }
 
-                    _index = updated;
+                    _index = RefreshCapturedBaselineLocked(updated);
                     current.Invalidate();
                     if (newPaths.Count > 0)
                     {
@@ -4507,7 +4508,7 @@ public partial class LibraryIntegrityChecker(
                         return false;
                     }
 
-                    _index = updated;
+                    _index = RefreshCapturedBaselineLocked(updated);
                     current.Invalidate();
                     if (
                         RowPathByChapter.TryGetValue(chapterId, out string? mappedRowPath)
@@ -4538,7 +4539,7 @@ public partial class LibraryIntegrityChecker(
                         return false;
                     }
 
-                    _index = updated;
+                    _index = RefreshCapturedBaselineLocked(updated);
                     current.Invalidate();
                     if (
                         RowPathByChapter.TryGetValue(chapterId, out string? mappedRowPath)
@@ -4616,7 +4617,7 @@ public partial class LibraryIntegrityChecker(
                         return false;
                     }
 
-                    _index = updated;
+                    _index = RefreshCapturedBaselineLocked(updated);
                     current.Invalidate();
                     RemoveMappedRowPathLocked(chapterId, path);
                     return true;
@@ -4640,7 +4641,7 @@ public partial class LibraryIntegrityChecker(
                         return false;
                     }
 
-                    _index = updated;
+                    _index = RefreshCapturedBaselineLocked(updated);
                     current.Invalidate();
                     return true;
                 }
@@ -4683,6 +4684,18 @@ public partial class LibraryIntegrityChecker(
                 }
 
                 return current;
+            }
+
+            private OriginalArchiveIndex RefreshCapturedBaselineLocked(OriginalArchiveIndex updated)
+            {
+                // The epoch holds the library mutation gate while applying its own deltas; re-capture
+                // the current version baseline so its own under-gate snapshot stays current if this
+                // batch has published (or a future per-batch worker publishes) a version bump.
+                updated.RefreshMutationVersionBaseline([
+                    _library.NotUpscaledLibraryPath,
+                    _library.UpscaledLibraryPath,
+                ]);
+                return updated;
             }
 
             public void Poison()
@@ -5021,18 +5034,15 @@ public partial class LibraryIntegrityChecker(
                         _rootMaps.Clear();
                         _cache?.PoisonActiveMutationEpochIfSame(_library.Id, this);
 
-                        // Advance the per-library gate-key mutation versions while this epoch still holds
-                        // the library gate so no waiter can acquire the gate and validate a
-                        // pre-epoch snapshot against the old version. Idempotent: once per epoch.
-                        LibraryArchiveMutationGate.MarkLibraryMutated([
-                            _library.NotUpscaledLibraryPath,
-                            _library.UpscaledLibraryPath,
-                        ]);
+                        // Mark the epoch mutation as started while the batch still holds the library
+                        // gate; disposing the batch below advances the per-library gate-key versions
+                        // before releasing the gate. Idempotent: once per epoch.
+                        _libraryBatch.MarkMutationStarting();
                     }
                 }
                 finally
                 {
-                    _lease.Dispose();
+                    _libraryBatch.Dispose();
                 }
             }
 

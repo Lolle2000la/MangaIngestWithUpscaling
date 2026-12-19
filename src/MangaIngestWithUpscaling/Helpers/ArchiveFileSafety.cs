@@ -707,7 +707,8 @@ public static class ArchiveFileSafety
         Action<string, string, bool> moveFile,
         Action<string> deleteFile,
         Func<string, bool> fileExists,
-        Func<string, string, bool> filesAreByteIdentical
+        Func<string, string, bool> filesAreByteIdentical,
+        Action? beforeFirstWrite = null
     )
     {
         if (string.IsNullOrWhiteSpace(sourcePath) || string.IsNullOrWhiteSpace(preservedTargetPath))
@@ -800,6 +801,7 @@ public static class ArchiveFileSafety
                 sourceDirectory,
                 $"{TempSiblingPath.DeleteQuarantinePrefix}{Guid.NewGuid():N}.tmp"
             );
+            beforeFirstWrite?.Invoke();
             moveFile(sourcePath, candidateTempPath, false);
             tempPath = candidateTempPath;
             sourceMoved = true;

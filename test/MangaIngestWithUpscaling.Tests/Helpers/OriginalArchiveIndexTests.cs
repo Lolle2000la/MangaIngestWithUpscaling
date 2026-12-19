@@ -1,6 +1,7 @@
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
+using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -1955,6 +1956,155 @@ public class OriginalArchiveIndexTests
         OriginalArchiveIndex stale = OriginalArchiveIndex.FromSingleChapter(chapter);
         stale.Invalidate();
         Assert.Null(stale.TryAddChapterPaths(6, [addedA]));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void VersionStaleSnapshot_AllEvaluatorsAndDeltaHelpersRefuseAndInvalidateFreshSucceeds()
+    {
+        string root = Path.Combine(
+            Path.GetTempPath(),
+            "original-index-version-stale-" + Guid.NewGuid().ToString("N")
+        );
+        Chapter chapter = CreateChapter(root, chapterId: 5, mangaId: 4, title: "Series");
+        string ownRow = Path.Combine(root, "Old", "Ch.cbz");
+        string newPath = Path.Combine(root, "New", "Ch.cbz");
+
+        OriginalArchiveIndex staleEvaluateOwn = OriginalArchiveIndex.FromSingleChapter(chapter);
+        OriginalArchiveIndex staleEvaluateDistinct = OriginalArchiveIndex.FromSingleChapter(
+            chapter
+        );
+        OriginalArchiveIndex staleOwnedTarget = OriginalArchiveIndex.FromSingleChapter(chapter);
+        OriginalArchiveIndex staleAlias = OriginalArchiveIndex.FromSingleChapter(chapter);
+        OriginalArchiveIndex staleReplace = OriginalArchiveIndex.FromSingleChapter(chapter);
+        OriginalArchiveIndex staleMove = OriginalArchiveIndex.FromSingleChapter(chapter);
+        OriginalArchiveIndex staleRemove = OriginalArchiveIndex.FromSingleChapter(chapter);
+        OriginalArchiveIndex staleAdd = OriginalArchiveIndex.FromSingleChapter(chapter);
+
+        LibraryArchiveMutationGate.MarkLibraryMutated([root]);
+
+        ArchiveDecision ownDecision = staleEvaluateOwn.Evaluate(
+            ownRow,
+            5,
+            operationTargetsOwnOriginal: true,
+            NullLogger.Instance
+        );
+        Assert.Equal(ArchiveMutationDecision.Refuse, ownDecision.Action);
+        Assert.Contains("predates a completed library-wide mutation", ownDecision.Reason);
+        Assert.True(staleEvaluateOwn.IsStale);
+
+        ArchiveDecision distinctDecision = staleEvaluateDistinct.Evaluate(
+            newPath,
+            5,
+            operationTargetsOwnOriginal: false,
+            NullLogger.Instance
+        );
+        Assert.Equal(ArchiveMutationDecision.Refuse, distinctDecision.Action);
+        Assert.Contains("predates a completed library-wide mutation", distinctDecision.Reason);
+        Assert.True(staleEvaluateDistinct.IsStale);
+
+        ArchiveDecision ownedDecision = staleOwnedTarget.EvaluateOwnedMoveTarget(
+            ownRow,
+            5,
+            NullLogger.Instance
+        );
+        Assert.Equal(ArchiveMutationDecision.Refuse, ownedDecision.Action);
+        Assert.Contains("predates a completed library-wide mutation", ownedDecision.Reason);
+        Assert.True(staleOwnedTarget.IsStale);
+
+        OriginalAliasResult aliasResult = staleAlias.FindSameOrAliasPath(
+            ownRow,
+            excludedChapterId: null
+        );
+        Assert.Equal(OriginalAliasStatus.Unverifiable, aliasResult.Status);
+        Assert.Contains(
+            "predates a completed library-wide mutation",
+            aliasResult.UnverifiableReason
+        );
+        Assert.True(staleAlias.IsStale);
+
+        Assert.Null(staleReplace.TryReplaceChapterEntries(5, [newPath]));
+        Assert.True(staleReplace.IsStale);
+        Assert.Null(staleMove.TryMoveChapterPath(5, ownRow, newPath));
+        Assert.True(staleMove.IsStale);
+        Assert.Null(staleRemove.TryRemoveChapterPath(5, ownRow));
+        Assert.True(staleRemove.IsStale);
+        Assert.Null(staleAdd.TryAddChapterPaths(6, [newPath]));
+        Assert.True(staleAdd.IsStale);
+
+        OriginalArchiveIndex fresh = OriginalArchiveIndex.FromSingleChapter(chapter);
+        Assert.Null(fresh.GetMutationStaleReason());
+        Assert.Equal(
+            ArchiveMutationDecision.Proceed,
+            fresh.Evaluate(ownRow, 5, operationTargetsOwnOriginal: true, NullLogger.Instance).Action
+        );
+        Assert.Equal(
+            ArchiveMutationDecision.Proceed,
+            fresh
+                .Evaluate(newPath, 5, operationTargetsOwnOriginal: false, NullLogger.Instance)
+                .Action
+        );
+        Assert.Equal(
+            ArchiveMutationDecision.Proceed,
+            fresh.EvaluateOwnedMoveTarget(newPath, 5, NullLogger.Instance).Action
+        );
+        Assert.Equal(
+            OriginalAliasStatus.NoMatch,
+            fresh.FindSameOrAliasPath(Path.Combine(root, "Other", "None.cbz"), null).Status
+        );
+        Assert.NotNull(fresh.TryReplaceChapterEntries(5, [newPath]));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void FromSingleChapter_CapturesBothNotUpscaledAndKnownUpscaledRootVersions()
+    {
+        string root = Path.Combine(
+            Path.GetTempPath(),
+            "original-index-root-versions-" + Guid.NewGuid().ToString("N")
+        );
+        string upscaledRoot = root + "-upscaled";
+        var library = new Library
+        {
+            Name = "TwoRoots",
+            NotUpscaledLibraryPath = root,
+            UpscaledLibraryPath = upscaledRoot,
+        };
+        var manga = new Manga
+        {
+            Id = 4,
+            PrimaryTitle = "Series",
+            Library = library,
+        };
+        var chapter = new Chapter
+        {
+            Id = 5,
+            MangaId = 4,
+            FileName = "Ch.cbz",
+            RelativePath = Path.Combine("Old", "Ch.cbz"),
+            Manga = manga,
+        };
+
+        OriginalArchiveIndex snapshot = OriginalArchiveIndex.FromSingleChapter(chapter);
+        Assert.True(
+            LibraryArchiveMutationGate.MutationVersionsCoverRoots(
+                snapshot.LibraryMutationVersions,
+                [root, upscaledRoot]
+            )
+        );
+
+        LibraryArchiveMutationGate.MarkLibraryMutated([upscaledRoot]);
+        Assert.True(
+            LibraryArchiveMutationGate.HasMutationVersionChanged(snapshot.LibraryMutationVersions)
+        );
+        Assert.NotNull(snapshot.GetMutationStaleReason());
+        Assert.True(snapshot.IsStale);
+
+        OriginalArchiveIndex fresh = OriginalArchiveIndex.FromSingleChapter(chapter);
+        Assert.Null(fresh.GetMutationStaleReason());
+        LibraryArchiveMutationGate.MarkLibraryMutated([root]);
+        Assert.NotNull(fresh.GetMutationStaleReason());
+        Assert.True(fresh.IsStale);
     }
 
     private static Chapter CreateChapter(string root, int chapterId, int mangaId, string title)

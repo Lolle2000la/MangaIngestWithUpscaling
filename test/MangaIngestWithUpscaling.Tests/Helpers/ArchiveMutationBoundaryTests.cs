@@ -215,7 +215,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
     {
         byte[] bytes = "original-archive-bytes"u8.ToArray();
         string originalPath = CreateFile("protected/orig/Series/chapter.cbz", bytes);
-        OriginalArchiveIndex index = CreateIndex((1, originalPath));
+        OriginalArchiveIndex index = CreateIndex(_tempDir, (1, originalPath));
         _metadata
             .GetSeriesAndTitleFromComicInfoAsync(originalPath)
             .Returns(Task.FromResult(new ExtractedMetadata("Old", "Chapter 5", "5")));
@@ -249,7 +249,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
             originalPath,
             "Series",
             TestContext.Current.CancellationToken,
-            protectedOriginals: CreateIndex((1, originalPath)),
+            protectedOriginals: CreateIndex(_tempDir, (1, originalPath)),
             ownerChapterId: 1,
             operationTargetsOwnOriginal: true
         );
@@ -346,7 +346,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
         string originalPath = CreateFile("move-ok/orig/Series/Ch1.cbz", "original"u8.ToArray());
         string sourcePath = CreateFile("move-ok/up/Series/Old.cbz", "upscaled"u8.ToArray());
         string targetPath = Path.Combine(root, "up", "Series", "New.cbz");
-        OriginalArchiveIndex index = CreateIndex((1, originalPath));
+        OriginalArchiveIndex index = CreateIndex(root, (1, originalPath));
 
         ArchiveDecision decision = await ArchiveMutationBoundary.MoveFileAsync(
             new GenericFileSystem(),
@@ -390,7 +390,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
             existingTarget,
             root,
             _logger,
-            CreateIndex((1, originalPath)),
+            CreateIndex(root, (1, originalPath)),
             ownerChapterId: 1,
             operationTargetsOwnOriginal: false,
             TestContext.Current.CancellationToken
@@ -408,7 +408,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
             outsideTarget,
             root,
             _logger,
-            CreateIndex((1, originalPath)),
+            CreateIndex(root, (1, originalPath)),
             ownerChapterId: 1,
             operationTargetsOwnOriginal: false,
             TestContext.Current.CancellationToken
@@ -417,7 +417,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
         Assert.True(File.Exists(sourcePath));
         Assert.False(File.Exists(outsideTarget));
 
-        OriginalArchiveIndex staleIndex = CreateIndex((1, originalPath));
+        OriginalArchiveIndex staleIndex = CreateIndex(root, (1, originalPath));
         staleIndex.Invalidate();
         string staleTarget = Path.Combine(root, "up", "Series", "Stale.cbz");
         ArchiveDecision staleDecision = await ArchiveMutationBoundary.MoveFileAsync(
@@ -461,7 +461,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
         }
 
         string targetPath = Path.Combine(root, "up", "Series", "target.cbz");
-        OriginalArchiveIndex index = CreateIndex((1, originalPath));
+        OriginalArchiveIndex index = CreateIndex(root, (1, originalPath));
 
         ArchiveDecision decision = await ArchiveMutationBoundary.MoveFileAsync(
             new GenericFileSystem(),
@@ -518,7 +518,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
             upscaledPath,
             root,
             _logger,
-            CreateIndex((1, originalPath)),
+            CreateIndex(root, (1, originalPath)),
             ownerChapterId: 1,
             operationTargetsOwnOriginal: false,
             cancellationToken: TestContext.Current.CancellationToken
@@ -531,7 +531,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
             aliasPath,
             root,
             _logger,
-            CreateIndex((1, originalPath)),
+            CreateIndex(root, (1, originalPath)),
             ownerChapterId: 1,
             operationTargetsOwnOriginal: false,
             cancellationToken: TestContext.Current.CancellationToken
@@ -544,7 +544,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
             outsidePath,
             root,
             _logger,
-            CreateIndex((1, originalPath)),
+            CreateIndex(root, (1, originalPath)),
             ownerChapterId: 1,
             operationTargetsOwnOriginal: false,
             cancellationToken: TestContext.Current.CancellationToken
@@ -552,7 +552,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
         Assert.Equal(ArchiveMutationDecision.Refuse, outsideDecision.Action);
         Assert.True(File.Exists(outsidePath));
 
-        OriginalArchiveIndex stale = CreateIndex((1, originalPath));
+        OriginalArchiveIndex stale = CreateIndex(root, (1, originalPath));
         stale.Invalidate();
         string stalePath = CreateFile("delete-guards/up/Series/Stale.cbz", "stale"u8.ToArray());
         ArchiveDecision staleDecision = ArchiveMutationBoundary.DeleteFile(
@@ -572,7 +572,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
             Path.Combine(root, "up", "Series", "missing.cbz"),
             root,
             _logger,
-            CreateIndex((1, originalPath)),
+            CreateIndex(root, (1, originalPath)),
             ownerChapterId: 1,
             operationTargetsOwnOriginal: false,
             cancellationToken: TestContext.Current.CancellationToken
@@ -601,7 +601,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
             stagedPath,
             destinationPath,
             root,
-            CreateIndex((1, originalPath)),
+            CreateIndex(root, (1, originalPath)),
             OwnerChapterId: 1,
             (_, _) =>
             {
@@ -646,7 +646,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
             stagedPath,
             destinationPath,
             root,
-            CreateIndex((1, originalPath)),
+            CreateIndex(root, (1, originalPath)),
             OwnerChapterId: 1,
             (path, _) =>
             {
@@ -694,7 +694,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
             stagedPath,
             destinationPath,
             root,
-            CreateIndex((1, originalPath)),
+            CreateIndex(root, (1, originalPath)),
             OwnerChapterId: 1,
             (_, _) =>
                 Task.FromResult(
@@ -750,7 +750,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
             stagedPath,
             destinationPath,
             root,
-            CreateIndex((1, originalPath)),
+            CreateIndex(root, (1, originalPath)),
             OwnerChapterId: 1,
             (_, _) =>
                 Task.FromResult(
@@ -813,7 +813,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
             stagedPath,
             destinationPath,
             root,
-            CreateIndex((1, originalPath)),
+            CreateIndex(root, (1, originalPath)),
             OwnerChapterId: 1,
             (_, _) =>
                 Task.FromResult(
@@ -878,7 +878,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
             stagedPath,
             destinationPath,
             root,
-            CreateIndex((1, originalPath)),
+            CreateIndex(root, (1, originalPath)),
             OwnerChapterId: 1,
             (_, _) =>
                 Task.FromResult(
@@ -929,7 +929,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
             stagedPath,
             originalPath,
             root,
-            CreateIndex((1, originalPath)),
+            CreateIndex(root, (1, originalPath)),
             OwnerChapterId: 1,
             (_, _) =>
             {
@@ -1001,8 +1001,13 @@ public class ArchiveMutationBoundaryTests : IDisposable
         );
         string targetPath = Path.Combine(targetRoot, "New Series", "Ch1.cbz");
         Directory.CreateDirectory(Path.GetDirectoryName(targetPath)!);
-        OriginalArchiveIndex sourceIndex = CreateIndex((1, sourcePath), (2, otherSourcePath));
+        OriginalArchiveIndex sourceIndex = CreateIndex(
+            sourceRoot,
+            (1, sourcePath),
+            (2, otherSourcePath)
+        );
         OriginalArchiveIndex targetIndex = CreateIndex(
+            targetRoot,
             (3, Path.Combine(targetRoot, "Existing", "Ch3.cbz"))
         );
 
@@ -1048,11 +1053,13 @@ public class ArchiveMutationBoundaryTests : IDisposable
             "other-original"u8.ToArray()
         );
         OriginalArchiveIndex sourceIndex = CreateIndex(
+            sourceRoot,
             (1, sourcePath),
             (1, ownCanonical),
             (2, otherOriginal)
         );
         OriginalArchiveIndex targetIndex = CreateIndex(
+            targetRoot,
             (1, ownCanonical),
             (2, Path.Combine(targetRoot, "Other", "Ch2.cbz"))
         );
@@ -1093,8 +1100,8 @@ public class ArchiveMutationBoundaryTests : IDisposable
         );
         string otherTarget = Path.Combine(targetRoot, "Other", "Ch2.cbz");
         Directory.CreateDirectory(Path.GetDirectoryName(otherTarget)!);
-        OriginalArchiveIndex sourceIndex = CreateIndex((1, sourcePath));
-        OriginalArchiveIndex targetIndex = CreateIndex((2, otherTarget));
+        OriginalArchiveIndex sourceIndex = CreateIndex(sourceRoot, (1, sourcePath));
+        OriginalArchiveIndex targetIndex = CreateIndex(targetRoot, (2, otherTarget));
 
         ArchiveDecision decision = await ArchiveMutationBoundary.MoveOwnedOriginalFileAsync(
             new GenericFileSystem(),
@@ -1137,7 +1144,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
         (int, string)[] sourceEntries = [(1, sourcePath), (2, otherSourcePath)];
         (int, string)[] targetEntries = [(3, existingTarget)];
 
-        OriginalArchiveIndex sourceIndex = CreateIndex(sourceEntries);
+        OriginalArchiveIndex sourceIndex = CreateIndex(sourceRoot, sourceEntries);
         ArchiveDecision unowned = await ArchiveMutationBoundary.MoveOwnedOriginalFileAsync(
             fs,
             otherSourcePath,
@@ -1146,7 +1153,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
             targetRoot,
             _logger,
             sourceIndex,
-            CreateIndex(targetEntries),
+            CreateIndex(targetRoot, targetEntries),
             ownerChapterId: 1,
             TestContext.Current.CancellationToken
         );
@@ -1158,7 +1165,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
         Directory.CreateDirectory(Path.GetDirectoryName(targetPath)!);
         string existingBytesTarget = Path.Combine(targetRoot, "New Series", "Ch1.cbz");
         CreateFile("owned-guard-target/New Series/Ch1.cbz", "already-there"u8.ToArray());
-        OriginalArchiveIndex sourceIndex2 = CreateIndex(sourceEntries);
+        OriginalArchiveIndex sourceIndex2 = CreateIndex(sourceRoot, sourceEntries);
         ArchiveDecision existing = await ArchiveMutationBoundary.MoveOwnedOriginalFileAsync(
             fs,
             sourcePath,
@@ -1167,7 +1174,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
             targetRoot,
             _logger,
             sourceIndex2,
-            CreateIndex(targetEntries),
+            CreateIndex(targetRoot, targetEntries),
             ownerChapterId: 1,
             TestContext.Current.CancellationToken
         );
@@ -1195,7 +1202,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
             Assert.Skip("Symbolic links are not supported in this environment.");
         }
 
-        OriginalArchiveIndex sourceIndex3 = CreateIndex(sourceEntries);
+        OriginalArchiveIndex sourceIndex3 = CreateIndex(sourceRoot, sourceEntries);
         ArchiveDecision alias = await ArchiveMutationBoundary.MoveOwnedOriginalFileAsync(
             fs,
             sourcePath,
@@ -1204,7 +1211,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
             targetRoot,
             _logger,
             sourceIndex3,
-            CreateIndex(targetEntries),
+            CreateIndex(targetRoot, targetEntries),
             ownerChapterId: 1,
             TestContext.Current.CancellationToken
         );
@@ -1220,8 +1227,8 @@ public class ArchiveMutationBoundaryTests : IDisposable
             sourceRoot,
             targetRoot,
             _logger,
-            CreateIndex(sourceEntries),
-            CreateIndex(targetEntries),
+            CreateIndex(sourceRoot, sourceEntries),
+            CreateIndex(targetRoot, targetEntries),
             ownerChapterId: 1,
             TestContext.Current.CancellationToken
         );
@@ -1229,7 +1236,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
         Assert.True(File.Exists(sourcePath));
         Assert.False(File.Exists(outsideTarget));
 
-        OriginalArchiveIndex staleSourceIndex = CreateIndex(sourceEntries);
+        OriginalArchiveIndex staleSourceIndex = CreateIndex(sourceRoot, sourceEntries);
         staleSourceIndex.Invalidate();
         string staleTarget = Path.Combine(targetRoot, "New Series", "stale.cbz");
         ArchiveDecision stale = await ArchiveMutationBoundary.MoveOwnedOriginalFileAsync(
@@ -1240,7 +1247,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
             targetRoot,
             _logger,
             staleSourceIndex,
-            CreateIndex(targetEntries),
+            CreateIndex(targetRoot, targetEntries),
             ownerChapterId: 1,
             TestContext.Current.CancellationToken
         );
@@ -1262,8 +1269,9 @@ public class ArchiveMutationBoundaryTests : IDisposable
         );
         string targetPath = Path.Combine(targetRoot, "Series", "Ch1.cbz");
         Directory.CreateDirectory(Path.GetDirectoryName(targetPath)!);
-        OriginalArchiveIndex sourceIndex = CreateIndex((1, sourcePath));
+        OriginalArchiveIndex sourceIndex = CreateIndex(sourceRoot, (1, sourcePath));
         OriginalArchiveIndex targetIndex = CreateIndex(
+            targetRoot,
             (2, Path.Combine(targetRoot, "Other", "Ch2.cbz"))
         );
         var fileSystem = new MoveThenThrowFileSystem(new GenericFileSystem());
@@ -1301,8 +1309,13 @@ public class ArchiveMutationBoundaryTests : IDisposable
             "owned-restore-old/Other/Ch2.cbz",
             "other-original"u8.ToArray()
         );
-        OriginalArchiveIndex oldIndex = CreateIndex((1, originalPath), (2, otherOldOriginal));
+        OriginalArchiveIndex oldIndex = CreateIndex(
+            oldRoot,
+            (1, originalPath),
+            (2, otherOldOriginal)
+        );
         OriginalArchiveIndex newIndex = CreateIndex(
+            newRoot,
             (3, Path.Combine(newRoot, "Existing", "Ch3.cbz"))
         );
         var fs = new GenericFileSystem();
@@ -1332,8 +1345,13 @@ public class ArchiveMutationBoundaryTests : IDisposable
 
         // Refuse to overwrite a file that already exists at the original path.
         string movedAgain = CreateFile("owned-restore-new/Series/Ch1.cbz", "new-bytes"u8.ToArray());
-        OriginalArchiveIndex oldIndex2 = CreateIndex((1, originalPath), (2, otherOldOriginal));
+        OriginalArchiveIndex oldIndex2 = CreateIndex(
+            oldRoot,
+            (1, originalPath),
+            (2, otherOldOriginal)
+        );
         OriginalArchiveIndex newIndex2 = CreateIndex(
+            newRoot,
             (3, Path.Combine(newRoot, "Existing", "Ch3.cbz"))
         );
         ArchiveDecision refused = await ArchiveMutationBoundary.RestoreMovedOriginalFileAsync(
@@ -1386,7 +1404,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
 
         string indexedAliasPath = Path.Combine(swap, "Ch.cbz");
         // Cached index resolves swap/Ch.cbz under realX while swap points at realX.
-        OriginalArchiveIndex cachedIndex = CreateIndex((2, indexedAliasPath));
+        OriginalArchiveIndex cachedIndex = CreateIndex(root, (2, indexedAliasPath));
         Directory.Delete(swap);
         Directory.CreateSymbolicLink(swap, realY);
 
@@ -1409,7 +1427,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
             {
                 loaderCalled = true;
                 // Reloading sees swap now pointing at realY, so the entry aliases the target.
-                return Task.FromResult(CreateIndex((2, indexedAliasPath)));
+                return Task.FromResult(CreateIndex(root, (2, indexedAliasPath)));
             }
         );
 
@@ -1450,7 +1468,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
         }
 
         string indexedAliasPath = Path.Combine(swap, "Ch.cbz");
-        OriginalArchiveIndex cachedIndex = CreateIndex((2, indexedAliasPath));
+        OriginalArchiveIndex cachedIndex = CreateIndex(root, (2, indexedAliasPath));
         Directory.Delete(swap);
         Directory.CreateSymbolicLink(swap, realY);
         string candidatePath = CreateFile("fresh-delete-swap/realY/Ch.cbz", "original"u8.ToArray());
@@ -1471,7 +1489,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
                 loaderCalled = true;
                 libraryGateHeld = LibraryArchiveMutationGate.ReferencesFor(root) >= 1;
                 pathGateHeld = ChapterArchiveWriteGate.ReferencesFor(candidatePath) >= 1;
-                return Task.FromResult(CreateIndex((2, indexedAliasPath)));
+                return Task.FromResult(CreateIndex(root, (2, indexedAliasPath)));
             }
         );
 
@@ -1498,7 +1516,6 @@ public class ArchiveMutationBoundaryTests : IDisposable
             "own-or-distinct/orig/Other/Ch2.cbz",
             "other"u8.ToArray()
         );
-        OriginalArchiveIndex index = CreateIndex((1, ownOriginal), (2, otherOriginal));
         var fs = new GenericFileSystem();
 
         string orphanSource = CreateFile(
@@ -1512,7 +1529,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
             newTarget,
             root,
             _logger,
-            CreateIndex((1, ownOriginal), (2, otherOriginal)),
+            CreateIndex(root, (1, ownOriginal), (2, otherOriginal)),
             ownerChapterId: 1,
             operationTargetsOwnOriginal: false,
             cancellationToken: TestContext.Current.CancellationToken,
@@ -1530,7 +1547,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
             refusedTarget,
             root,
             _logger,
-            index,
+            CreateIndex(root, (1, ownOriginal), (2, otherOriginal)),
             ownerChapterId: 1,
             operationTargetsOwnOriginal: false,
             cancellationToken: TestContext.Current.CancellationToken,
@@ -1566,7 +1583,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
             Path.Combine(root, "up", "Other", "alias-target.cbz"),
             root,
             _logger,
-            CreateIndex((1, ownOriginal), (2, otherOriginal)),
+            CreateIndex(root, (1, ownOriginal), (2, otherOriginal)),
             ownerChapterId: 1,
             operationTargetsOwnOriginal: false,
             cancellationToken: TestContext.Current.CancellationToken,
@@ -1588,7 +1605,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
             ownTarget,
             root,
             _logger,
-            CreateIndex((1, ownOriginal), (2, otherOriginal)),
+            CreateIndex(root, (1, ownOriginal), (2, otherOriginal)),
             ownerChapterId: 1,
             operationTargetsOwnOriginal: false,
             cancellationToken: TestContext.Current.CancellationToken,
@@ -1622,23 +1639,25 @@ public class ArchiveMutationBoundaryTests : IDisposable
         );
         bool libraryGateHeld = false;
         bool pathGateHeld = false;
+        int referencesWhileFirstHeld = -1;
         Task<ArchiveDecision> firstTask = ArchiveMutationBoundary.MoveFileAsync(
             new GenericFileSystem(),
             sourceOne,
             targetOne,
             root,
             _logger,
-            CreateIndex((3, protectedOriginal)),
+            CreateIndex(root, (3, protectedOriginal)),
             ownerChapterId: 1,
             operationTargetsOwnOriginal: false,
             cancellationToken: TestContext.Current.CancellationToken,
             freshOriginalsLoader: async ct =>
             {
-                libraryGateHeld = LibraryArchiveMutationGate.ReferencesFor(root) >= 1;
+                referencesWhileFirstHeld = LibraryArchiveMutationGate.ReferencesFor(root);
+                libraryGateHeld = referencesWhileFirstHeld >= 1;
                 pathGateHeld = ChapterArchiveWriteGate.ReferencesFor(targetOne) >= 1;
                 loaderEntered.SetResult();
                 await releaseLoader.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
-                return CreateIndex((3, protectedOriginal));
+                return CreateIndex(root, (3, protectedOriginal));
             }
         );
 
@@ -1648,6 +1667,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
         );
         Assert.True(libraryGateHeld);
         Assert.True(pathGateHeld);
+        Assert.Equal(1, referencesWhileFirstHeld);
 
         Task<ArchiveDecision> secondTask = ArchiveMutationBoundary.MoveFileAsync(
             new GenericFileSystem(),
@@ -1655,14 +1675,19 @@ public class ArchiveMutationBoundaryTests : IDisposable
             targetTwo,
             root,
             _logger,
-            CreateIndex((3, protectedOriginal)),
+            CreateIndex(root, (3, protectedOriginal)),
             ownerChapterId: 1,
             operationTargetsOwnOriginal: false,
-            cancellationToken: TestContext.Current.CancellationToken
+            cancellationToken: TestContext.Current.CancellationToken,
+            freshOriginalsLoader: _ => Task.FromResult(CreateIndex(root, (3, protectedOriginal)))
         );
 
-        // The second boundary must wait on the same library root before touching its own files.
-        await Task.Delay(TimeSpan.FromMilliseconds(100), TestContext.Current.CancellationToken);
+        // The second boundary must queue on the same library root before touching its own files.
+        // Wait for the gate's reference count to include the queued waiter (first holder + waiter)
+        // instead of relying on a timing sleep.
+        await LibraryArchiveMutationGate
+            .WaitForReferencesAtLeastAsync(root, expected: 2, TestContext.Current.CancellationToken)
+            .WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
         Assert.False(secondTask.IsCompleted);
         Assert.True(File.Exists(sourceTwo));
         Assert.False(File.Exists(targetTwo));
@@ -1894,7 +1919,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
 
     [Fact]
     [Trait("Category", "Unit")]
-    public async Task FromEntriesIsUnversionedAndStillMutates_FromSingleChapterCapturesRootVersion()
+    public async Task FromEntriesIsUnversionedAndBoundaryRefusesWhileFreshLoaderSucceeds_FromSingleChapterCapturesRootVersion()
     {
         string root = CreateLibraryRoot("version-normal");
         string originalPath = CreateFileUnderRoot(
@@ -1939,7 +1964,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
             "source"u8.ToArray()
         );
         string target = Path.Combine(root, "Series", "FreshFromEntriesTarget.cbz");
-        ArchiveDecision moveDecision = await ArchiveMutationBoundary.MoveFileAsync(
+        ArchiveDecision refusedMove = await ArchiveMutationBoundary.MoveFileAsync(
             new GenericFileSystem(),
             source,
             target,
@@ -1950,7 +1975,25 @@ public class ArchiveMutationBoundaryTests : IDisposable
             operationTargetsOwnOriginal: false,
             cancellationToken: TestContext.Current.CancellationToken
         );
-        Assert.Equal(ArchiveMutationDecision.Proceed, moveDecision.Action);
+        Assert.Equal(ArchiveMutationDecision.Refuse, refusedMove.Action);
+        Assert.Contains("not versioned", refusedMove.Reason, StringComparison.Ordinal);
+        Assert.True(File.Exists(source));
+        Assert.False(File.Exists(target));
+
+        ArchiveDecision loadedMove = await ArchiveMutationBoundary.MoveFileAsync(
+            new GenericFileSystem(),
+            source,
+            target,
+            root,
+            _logger,
+            unversionedFromEntries,
+            ownerChapterId: chapter.Id,
+            operationTargetsOwnOriginal: false,
+            cancellationToken: TestContext.Current.CancellationToken,
+            freshOriginalsLoader: _ =>
+                Task.FromResult(OriginalArchiveIndex.FromSingleChapter(chapter, root))
+        );
+        Assert.Equal(ArchiveMutationDecision.Proceed, loadedMove.Action);
         Assert.False(File.Exists(source));
         Assert.True(File.Exists(target));
     }
@@ -2741,7 +2784,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
         LibraryArchiveMutationGate.MarkLibraryMutated([root]);
         OriginalArchiveIndex currentDeleteSnapshot = VersionedHeld();
         OriginalArchiveIndex currentMoveSnapshot = VersionedHeld();
-        using LibraryArchiveMutationLease held = await LibraryArchiveMutationGate.AcquireAsync(
+        await using LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
             [root],
             TestContext.Current.CancellationToken
         );
@@ -2754,6 +2797,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
         );
         ArchiveDecision staleDeleteDecision = await ArchiveMutationBoundary
             .DeleteFileWithHeldLibraryGateAsync(
+                held,
                 staleDeleteVictim,
                 root,
                 _logger,
@@ -2779,6 +2823,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
         );
         ArchiveDecision currentDeleteDecision = await ArchiveMutationBoundary
             .DeleteFileWithHeldLibraryGateAsync(
+                held,
                 currentDeleteVictim,
                 root,
                 _logger,
@@ -2799,6 +2844,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
         string staleMoveTarget = Path.Combine(root, "Series", "StaleHeldMoveTarget.cbz");
         ArchiveDecision staleMoveDecision = await ArchiveMutationBoundary
             .MoveFileWithHeldLibraryGateAsync(
+                held,
                 new GenericFileSystem(),
                 staleMoveSource,
                 staleMoveTarget,
@@ -2828,6 +2874,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
         string currentMoveTarget = Path.Combine(root, "Series", "CurrentHeldMoveTarget.cbz");
         ArchiveDecision currentMoveDecision = await ArchiveMutationBoundary
             .MoveFileWithHeldLibraryGateAsync(
+                held,
                 new GenericFileSystem(),
                 currentMoveSource,
                 currentMoveTarget,
@@ -2848,6 +2895,519 @@ public class ArchiveMutationBoundaryTests : IDisposable
         held.Dispose();
         Assert.False(LibraryArchiveMutationGate.IsTracked(root));
         Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(root));
+
+        // Releasing the batch published the mutation version before releasing the library gate.
+        Assert.True(held.MutationVersionPublished);
+        Assert.True(
+            LibraryArchiveMutationGate.GetMutationVersion([root])
+                > currentDeleteSnapshot.LibraryMutationVersion
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task BoundaryMoveDeleteAndPublish_BumpCapturedRootVersionAndStaleExternalSnapshotsRefuse()
+    {
+        string root = CreateLibraryRoot("protocol-move-delete-publish");
+        string unrelatedRoot = CreateLibraryRoot("protocol-unrelated");
+        string originalPath = CreateFileUnderRoot(
+            root,
+            Path.Combine("Series", "Original.cbz"),
+            "original"u8.ToArray()
+        );
+        Chapter chapter = CreateVersionedChapter(root, 1, "Series", "Original.cbz");
+        long unrelatedBefore = LibraryArchiveMutationGate.GetMutationVersion([unrelatedRoot]);
+        var fs = new GenericFileSystem();
+
+        // Move boundary: complete mutation bumps the captured root version and makes an external
+        // snapshot stale for the next destructive call.
+        OriginalArchiveIndex moveSnapshot = OriginalArchiveIndex.FromSingleChapter(chapter, root);
+        OriginalArchiveIndex externalAfterMove = OriginalArchiveIndex.FromSingleChapter(
+            chapter,
+            root
+        );
+        long beforeMove = LibraryArchiveMutationGate.GetMutationVersion([root]);
+        string moveSource = CreateFileUnderRoot(
+            root,
+            Path.Combine("up", "Source.cbz"),
+            "source"u8.ToArray()
+        );
+        string moveTarget = Path.Combine(root, "up", "Target.cbz");
+        ArchiveDecision moveDecision = await ArchiveMutationBoundary.MoveFileAsync(
+            fs,
+            moveSource,
+            moveTarget,
+            root,
+            _logger,
+            moveSnapshot,
+            ownerChapterId: chapter.Id,
+            operationTargetsOwnOriginal: false,
+            cancellationToken: TestContext.Current.CancellationToken
+        );
+        Assert.Equal(ArchiveMutationDecision.Proceed, moveDecision.Action);
+        Assert.True(LibraryArchiveMutationGate.GetMutationVersion([root]) > beforeMove);
+        Assert.Equal(
+            unrelatedBefore,
+            LibraryArchiveMutationGate.GetMutationVersion([unrelatedRoot])
+        );
+
+        string staleVictim = CreateFileUnderRoot(
+            root,
+            Path.Combine("up", "StaleAfterMove.cbz"),
+            "victim"u8.ToArray()
+        );
+        ArchiveDecision staleMoveRefusal = await ArchiveMutationBoundary.DeleteFileAsync(
+            staleVictim,
+            root,
+            _logger,
+            externalAfterMove,
+            ownerChapterId: chapter.Id,
+            operationTargetsOwnOriginal: false,
+            cancellationToken: TestContext.Current.CancellationToken
+        );
+        Assert.Equal(ArchiveMutationDecision.Refuse, staleMoveRefusal.Action);
+        Assert.Contains("predates a completed library-wide mutation", staleMoveRefusal.Reason);
+        Assert.True(externalAfterMove.IsStale);
+        Assert.True(File.Exists(staleVictim));
+
+        // Delete boundary with deterministic observer proving the version was published before the
+        // gate was released to a queued waiter.
+        long deleteBefore = LibraryArchiveMutationGate.GetMutationVersion([root]);
+        string deleteVictim = CreateFileUnderRoot(
+            root,
+            Path.Combine("archive", "DeleteVictim.cbz"),
+            "victim"u8.ToArray()
+        );
+        long versionObservedByWaiter = -1;
+        Task? waiterTask = null;
+        OriginalArchiveIndex deleteSnapshot = OriginalArchiveIndex.FromSingleChapter(chapter, root);
+        ArchiveDecision deleteDecision = await ArchiveMutationBoundary.DeleteFileAsync(
+            deleteVictim,
+            root,
+            _logger,
+            deleteSnapshot,
+            ownerChapterId: chapter.Id,
+            operationTargetsOwnOriginal: false,
+            deleteFile: path =>
+            {
+                waiterTask = Task.Run(
+                    async () =>
+                    {
+                        await using LibraryMutationBatch waiter =
+                            await LibraryArchiveMutationGate.AcquireBatchAsync(
+                                [root],
+                                TestContext.Current.CancellationToken
+                            );
+                        versionObservedByWaiter = LibraryArchiveMutationGate.GetMutationVersion([
+                            root,
+                        ]);
+                    },
+                    TestContext.Current.CancellationToken
+                );
+                LibraryArchiveMutationGate
+                    .WaitForReferencesAtLeastAsync(
+                        root,
+                        expected: 2,
+                        TestContext.Current.CancellationToken
+                    )
+                    .GetAwaiter()
+                    .GetResult();
+                File.Delete(path);
+            },
+            cancellationToken: TestContext.Current.CancellationToken
+        );
+        Assert.Equal(ArchiveMutationDecision.Proceed, deleteDecision.Action);
+        Assert.NotNull(waiterTask);
+        await waiterTask!.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        Assert.True(LibraryArchiveMutationGate.GetMutationVersion([root]) > deleteBefore);
+        Assert.Equal(
+            LibraryArchiveMutationGate.GetMutationVersion([root]),
+            versionObservedByWaiter
+        );
+        Assert.False(File.Exists(deleteVictim));
+
+        // Publish boundary: destination-missing publish bumps the version too.
+        long publishBefore = LibraryArchiveMutationGate.GetMutationVersion([root]);
+        string stagedPath = CreateFileUnderRoot(
+            root,
+            Path.Combine("up", "PublishStaged.cbz"),
+            "new"u8.ToArray()
+        );
+        string destinationPath = Path.Combine(root, "up", "Published.cbz");
+        OriginalArchiveIndex publishSnapshot = OriginalArchiveIndex.FromSingleChapter(
+            chapter,
+            root
+        );
+        var publishRequest = new ArchivePublishRequest(
+            stagedPath,
+            destinationPath,
+            root,
+            publishSnapshot,
+            OwnerChapterId: chapter.Id,
+            (_, _) => Task.FromResult(ArchivePublishTargetDecision.AdoptExisting())
+        );
+        UpscaledFileReconciliationResult publishResult =
+            await ArchiveMutationBoundary.PublishStagedArchiveAsync(
+                publishRequest,
+                fs,
+                _logger,
+                TestContext.Current.CancellationToken
+            );
+        Assert.True(publishResult.IsSatisfied, publishResult.Reason);
+        Assert.True(LibraryArchiveMutationGate.GetMutationVersion([root]) > publishBefore);
+        Assert.Equal(
+            unrelatedBefore,
+            LibraryArchiveMutationGate.GetMutationVersion([unrelatedRoot])
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task BoundaryOwnedMoveAndRestore_BumpBothRootVersionsAndStaleExternalSnapshotsRefuse()
+    {
+        string sourceRoot = CreateLibraryRoot("protocol-owned-source");
+        string targetRoot = CreateLibraryRoot("protocol-owned-target");
+        string unrelatedRoot = CreateLibraryRoot("protocol-owned-unrelated");
+        string sourcePath = CreateFileUnderRoot(
+            sourceRoot,
+            Path.Combine("Series", "Ch1.cbz"),
+            "owned original"u8.ToArray()
+        );
+        Directory.CreateDirectory(Path.Combine(targetRoot, "Series"));
+        string targetPath = Path.Combine(targetRoot, "Series", "Ch1.cbz");
+        Chapter sourceChapter = CreateVersionedChapter(sourceRoot, 1, "Series", "Ch1.cbz");
+        Chapter targetChapter = CreateVersionedChapter(targetRoot, 2, "Series", "Ch2.cbz");
+        var fs = new GenericFileSystem();
+        long sourceBefore = LibraryArchiveMutationGate.GetMutationVersion([sourceRoot]);
+        long targetBefore = LibraryArchiveMutationGate.GetMutationVersion([targetRoot]);
+        long unrelatedBefore = LibraryArchiveMutationGate.GetMutationVersion([unrelatedRoot]);
+
+        OriginalArchiveIndex sourceSnapshot = OriginalArchiveIndex.FromSingleChapter(
+            sourceChapter,
+            sourceRoot
+        );
+        OriginalArchiveIndex targetSnapshot = OriginalArchiveIndex.FromSingleChapter(
+            targetChapter,
+            targetRoot
+        );
+        OriginalArchiveIndex externalTargetSnapshot = OriginalArchiveIndex.FromSingleChapter(
+            targetChapter,
+            targetRoot
+        );
+        ArchiveDecision moveDecision = await ArchiveMutationBoundary.MoveOwnedOriginalFileAsync(
+            fs,
+            sourcePath,
+            targetPath,
+            sourceRoot,
+            targetRoot,
+            _logger,
+            sourceSnapshot,
+            targetSnapshot,
+            ownerChapterId: 1,
+            cancellationToken: TestContext.Current.CancellationToken
+        );
+        Assert.Equal(ArchiveMutationDecision.Proceed, moveDecision.Action);
+        Assert.True(LibraryArchiveMutationGate.GetMutationVersion([sourceRoot]) > sourceBefore);
+        Assert.True(LibraryArchiveMutationGate.GetMutationVersion([targetRoot]) > targetBefore);
+        Assert.Equal(
+            unrelatedBefore,
+            LibraryArchiveMutationGate.GetMutationVersion([unrelatedRoot])
+        );
+
+        string targetVictim = CreateFileUnderRoot(
+            targetRoot,
+            Path.Combine("Series", "StaleVictim.cbz"),
+            "victim"u8.ToArray()
+        );
+        ArchiveDecision staleTargetRefusal = await ArchiveMutationBoundary.DeleteFileAsync(
+            targetVictim,
+            targetRoot,
+            _logger,
+            externalTargetSnapshot,
+            ownerChapterId: 2,
+            operationTargetsOwnOriginal: false,
+            cancellationToken: TestContext.Current.CancellationToken
+        );
+        Assert.Equal(ArchiveMutationDecision.Refuse, staleTargetRefusal.Action);
+        Assert.True(externalTargetSnapshot.IsStale);
+        Assert.True(File.Exists(targetVictim));
+
+        // Restore back to the source root and assert both roots bump again.
+        long sourceBeforeRestore = LibraryArchiveMutationGate.GetMutationVersion([sourceRoot]);
+        long targetBeforeRestore = LibraryArchiveMutationGate.GetMutationVersion([targetRoot]);
+        OriginalArchiveIndex restoreOriginalSnapshot = OriginalArchiveIndex.FromSingleChapter(
+            sourceChapter,
+            sourceRoot
+        );
+        OriginalArchiveIndex restoreMovedSnapshot = OriginalArchiveIndex.FromSingleChapter(
+            targetChapter,
+            targetRoot
+        );
+        ArchiveDecision restoreDecision =
+            await ArchiveMutationBoundary.RestoreMovedOriginalFileAsync(
+                fs,
+                targetPath,
+                sourcePath,
+                targetRoot,
+                sourceRoot,
+                _logger,
+                restoreOriginalSnapshot,
+                restoreMovedSnapshot,
+                ownerChapterId: 1,
+                cancellationToken: TestContext.Current.CancellationToken
+            );
+        Assert.Equal(ArchiveMutationDecision.Proceed, restoreDecision.Action);
+        Assert.True(
+            LibraryArchiveMutationGate.GetMutationVersion([sourceRoot]) > sourceBeforeRestore
+        );
+        Assert.True(
+            LibraryArchiveMutationGate.GetMutationVersion([targetRoot]) > targetBeforeRestore
+        );
+        Assert.False(File.Exists(targetPath));
+        Assert.True(File.Exists(sourcePath));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task BoundaryPartialMutationAfterMarkStarting_StillAdvancesVersionAndReleasesGate()
+    {
+        string root = CreateLibraryRoot("protocol-partial");
+        string sourcePath = CreateFileUnderRoot(
+            root,
+            Path.Combine("up", "PartialSource.cbz"),
+            "source"u8.ToArray()
+        );
+        string targetPath = Path.Combine(root, "up", "PartialTarget.cbz");
+        Chapter chapter = CreateVersionedChapter(root);
+        OriginalArchiveIndex snapshot = OriginalArchiveIndex.FromSingleChapter(chapter, root);
+        long before = LibraryArchiveMutationGate.GetMutationVersion([root]);
+
+        ArchiveDecision decision = await ArchiveMutationBoundary.MoveFileAsync(
+            new MoveThenThrowFileSystem(new GenericFileSystem()),
+            sourcePath,
+            targetPath,
+            root,
+            _logger,
+            snapshot,
+            ownerChapterId: chapter.Id,
+            operationTargetsOwnOriginal: false,
+            cancellationToken: TestContext.Current.CancellationToken
+        );
+
+        Assert.Equal(ArchiveMutationDecision.Preserve, decision.Action);
+        Assert.True(LibraryArchiveMutationGate.GetMutationVersion([root]) > before);
+        Assert.False(LibraryArchiveMutationGate.IsTracked(root));
+        Assert.True(File.Exists(targetPath));
+        Assert.False(File.Exists(sourcePath));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task HeldLibraryGateBoundary_RefusesWrongRootBatchWithoutMutating()
+    {
+        string batchRoot = CreateLibraryRoot("protocol-batch-root");
+        string otherRoot = CreateLibraryRoot("protocol-other-root");
+        CreateFileUnderRoot(
+            otherRoot,
+            Path.Combine("Series", "Original.cbz"),
+            "original"u8.ToArray()
+        );
+        string victim = CreateFileUnderRoot(
+            otherRoot,
+            Path.Combine("Series", "Victim.cbz"),
+            "victim"u8.ToArray()
+        );
+        Chapter chapter = CreateVersionedChapter(otherRoot, 1, "Series", "Original.cbz");
+        await using LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
+            [batchRoot],
+            TestContext.Current.CancellationToken
+        );
+
+        ArchiveDecision decision = await ArchiveMutationBoundary
+            .DeleteFileWithHeldLibraryGateAsync(
+                held,
+                victim,
+                otherRoot,
+                _logger,
+                OriginalArchiveIndex.FromSingleChapter(chapter, otherRoot),
+                ownerChapterId: 1,
+                operationTargetsOwnOriginal: false,
+                cancellationToken: TestContext.Current.CancellationToken
+            )
+            .WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+        Assert.Equal(ArchiveMutationDecision.Refuse, decision.Action);
+        Assert.Contains("does not cover library root", decision.Reason);
+        Assert.False(held.MutationStarted);
+        Assert.True(File.Exists(victim));
+        Assert.Equal(1, LibraryArchiveMutationGate.ReferencesFor(batchRoot));
+        Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(otherRoot));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task BoundaryWithFreshLoader_SkipsPreGateEvaluationOfStalePassedSnapshot()
+    {
+        string root = CreateLibraryRoot("protocol-stale-loader");
+        CreateFileUnderRoot(root, Path.Combine("Series", "Original.cbz"), "original"u8.ToArray());
+        string sourcePath = CreateFileUnderRoot(
+            root,
+            Path.Combine("up", "LoaderSource.cbz"),
+            "source"u8.ToArray()
+        );
+        string targetPath = Path.Combine(root, "up", "LoaderTarget.cbz");
+        Chapter chapter = CreateVersionedChapter(root);
+        OriginalArchiveIndex stalePassed = OriginalArchiveIndex.FromSingleChapter(chapter, root);
+        LibraryArchiveMutationGate.MarkLibraryMutated([root]);
+        Assert.False(stalePassed.IsStale);
+        Assert.True(
+            LibraryArchiveMutationGate.HasMutationVersionChanged(
+                stalePassed.LibraryMutationVersions
+            )
+        );
+        bool libraryGateHeldInLoader = false;
+        int loaderCalls = 0;
+
+        ArchiveDecision decision = await ArchiveMutationBoundary.MoveFileAsync(
+            new GenericFileSystem(),
+            sourcePath,
+            targetPath,
+            root,
+            _logger,
+            stalePassed,
+            ownerChapterId: chapter.Id,
+            operationTargetsOwnOriginal: false,
+            cancellationToken: TestContext.Current.CancellationToken,
+            freshOriginalsLoader: _ =>
+            {
+                Interlocked.Increment(ref loaderCalls);
+                libraryGateHeldInLoader = LibraryArchiveMutationGate.ReferencesFor(root) >= 1;
+                return Task.FromResult(OriginalArchiveIndex.FromSingleChapter(chapter, root));
+            }
+        );
+
+        Assert.Equal(ArchiveMutationDecision.Proceed, decision.Action);
+        Assert.Equal(1, loaderCalls);
+        Assert.True(libraryGateHeldInLoader);
+        Assert.True(stalePassed.IsStale);
+        Assert.False(File.Exists(sourcePath));
+        Assert.True(File.Exists(targetPath));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task EnsureSeriesMetadataAsync_WithLibraryRoot_MarksVersionOnlyWhenWriteOccurs()
+    {
+        string root = CreateLibraryRoot("protocol-metadata");
+        string path = CreateFileUnderRoot(
+            root,
+            Path.Combine("Series", "Ch1.cbz"),
+            "archive"u8.ToArray()
+        );
+        Chapter chapter = CreateVersionedChapter(root);
+        long before = LibraryArchiveMutationGate.GetMutationVersion([root]);
+
+        _metadata
+            .GetSeriesAndTitleFromComicInfoAsync(path)
+            .Returns(Task.FromResult(new ExtractedMetadata("New Series", "Chapter 1", "1")));
+        MetadataEnsureResult noOp = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
+            _metadata,
+            _logger,
+            path,
+            "New Series",
+            TestContext.Current.CancellationToken,
+            protectedOriginals: OriginalArchiveIndex.FromSingleChapter(chapter, root),
+            ownerChapterId: chapter.Id,
+            operationTargetsOwnOriginal: true,
+            libraryRoots: [root]
+        );
+        Assert.Equal(MetadataEnsureStatus.AlreadyCorrect, noOp.Status);
+        Assert.Equal(before, LibraryArchiveMutationGate.GetMutationVersion([root]));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(root));
+
+        _metadata
+            .GetSeriesAndTitleFromComicInfoAsync(path)
+            .Returns(Task.FromResult(new ExtractedMetadata("Old Series", "Chapter 1", "1")));
+        ConfigureWriteWithConfirmedReadback(path);
+        MetadataEnsureResult updated = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
+            _metadata,
+            _logger,
+            path,
+            "New Series",
+            TestContext.Current.CancellationToken,
+            protectedOriginals: OriginalArchiveIndex.FromSingleChapter(chapter, root),
+            ownerChapterId: chapter.Id,
+            operationTargetsOwnOriginal: true,
+            libraryRoots: [root]
+        );
+        Assert.Equal(MetadataEnsureStatus.Updated, updated.Status);
+        Assert.True(LibraryArchiveMutationGate.GetMutationVersion([root]) > before);
+        Assert.False(LibraryArchiveMutationGate.IsTracked(root));
+
+        long afterUpdate = LibraryArchiveMutationGate.GetMutationVersion([root]);
+        MetadataEnsureResult unversioned = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
+            _metadata,
+            _logger,
+            path,
+            "New Series",
+            TestContext.Current.CancellationToken,
+            protectedOriginals: OriginalArchiveIndex.FromEntries([
+                new OriginalArchiveEntry(chapter.Id, path),
+            ]),
+            ownerChapterId: chapter.Id,
+            operationTargetsOwnOriginal: true,
+            libraryRoots: [root]
+        );
+        Assert.Equal(MetadataEnsureStatus.Failed, unversioned.Status);
+        Assert.Equal(afterUpdate, LibraryArchiveMutationGate.GetMutationVersion([root]));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(root));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task EnsureSeriesMetadataAsync_WithHeldBatch_SharesHeldGateWithoutDeadlock()
+    {
+        string root = CreateLibraryRoot("protocol-metadata-held-batch");
+        string path = CreateFileUnderRoot(
+            root,
+            Path.Combine("Series", "Ch1.cbz"),
+            "archive"u8.ToArray()
+        );
+        Chapter chapter = CreateVersionedChapter(root);
+        _metadata
+            .GetSeriesAndTitleFromComicInfoAsync(path)
+            .Returns(Task.FromResult(new ExtractedMetadata("Old", "Chapter 1", "1")));
+        ConfigureWriteWithConfirmedReadback(path);
+        long before = LibraryArchiveMutationGate.GetMutationVersion([root]);
+
+        await using LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
+            [root],
+            TestContext.Current.CancellationToken
+        );
+        MetadataEnsureResult result = await ArchiveMutationBoundary
+            .EnsureSeriesMetadataAsync(
+                _metadata,
+                _logger,
+                path,
+                "New Series",
+                TestContext.Current.CancellationToken,
+                protectedOriginals: OriginalArchiveIndex.FromSingleChapter(chapter, root),
+                ownerChapterId: chapter.Id,
+                operationTargetsOwnOriginal: true,
+                libraryRoots: [root],
+                heldLibraryMutationBatch: held
+            )
+            .WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+        Assert.Equal(MetadataEnsureStatus.Updated, result.Status);
+        Assert.True(held.MutationStarted);
+        Assert.Equal(1, LibraryArchiveMutationGate.ReferencesFor(root));
+        Assert.Equal(before, LibraryArchiveMutationGate.GetMutationVersion([root]));
+
+        held.Dispose();
+        Assert.True(held.MutationVersionPublished);
+        Assert.True(LibraryArchiveMutationGate.GetMutationVersion([root]) > before);
+        Assert.False(LibraryArchiveMutationGate.IsTracked(root));
     }
 
     private Chapter CreateVersionedChapter(
@@ -2940,10 +3500,12 @@ public class ArchiveMutationBoundaryTests : IDisposable
     }
 
     private static OriginalArchiveIndex CreateIndex(
+        string root,
         params (int ChapterId, string Path)[] entries
     ) =>
         OriginalArchiveIndex.FromEntries(
-            entries.Select(entry => new OriginalArchiveEntry(entry.ChapterId, entry.Path))
+            entries.Select(entry => new OriginalArchiveEntry(entry.ChapterId, entry.Path)),
+            libraryRoots: [root]
         );
 
     private sealed class GateAcquiringMetadataService : IMetadataHandlingService

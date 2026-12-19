@@ -110,7 +110,72 @@ public sealed class OriginalArchiveIndex
     /// unversioned synthetic indexes). A boundary mutation compares this map with the current
     /// per-key versions so only completed epochs on this library's roots invalidate the snapshot.
     /// </summary>
-    internal IReadOnlyDictionary<string, long> LibraryMutationVersions { get; }
+    internal IReadOnlyDictionary<string, long> LibraryMutationVersions { get; private set; }
+
+    internal const string StaleIndexReason =
+        "the original archive index is stale because the library changed after it was loaded";
+
+    internal const string StaleLibraryMutationReason =
+        "the protected original archive index predates a completed library-wide mutation; reload the index before mutating";
+
+    /// <summary>
+    /// Returns null when this snapshot may authorize a mutation: it is complete, not explicitly
+    /// stale, and every captured library mutation version still matches the gate. A version
+    /// mismatch invalidates this snapshot and returns the canonical stale-mutation reason.
+    /// </summary>
+    public string? GetMutationStaleReason()
+    {
+        if (IsStale)
+        {
+            return StaleIndexReason;
+        }
+
+        if (!IsComplete)
+        {
+            return $"the original archive index is incomplete ({FailureReason ?? "unknown load failure"})";
+        }
+
+        if (LibraryArchiveMutationGate.HasMutationVersionChanged(LibraryMutationVersions))
+        {
+            Invalidate();
+            return StaleLibraryMutationReason;
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Returns true when <see cref="GetMutationStaleReason" /> is null; otherwise logs the refusal
+    /// reason as a warning and returns false.
+    /// </summary>
+    public bool EnsureCurrentForMutation(ILogger logger, out string? reason)
+    {
+        ArgumentNullException.ThrowIfNull(logger);
+        reason = GetMutationStaleReason();
+        if (reason is null)
+        {
+            return true;
+        }
+
+        logger.LogWarning("Refusing archive mutation: {Reason}.", reason);
+        return false;
+    }
+
+    /// <summary>
+    /// Internal-only seam for a caller that holds the library mutation gate and has just applied
+    /// its own mutation deltas to this snapshot: re-captures the current per-key versions for the
+    /// supplied roots so its own under-gate snapshot stays current. Never exposed publicly.
+    /// </summary>
+    internal bool RefreshMutationVersionBaseline(IEnumerable<string?> libraryRoots)
+    {
+        if (IsStale || !IsComplete || libraryRoots is null)
+        {
+            return false;
+        }
+
+        LibraryMutationVersions = LibraryArchiveMutationGate.GetMutationVersions(libraryRoots);
+        return true;
+    }
 
     /// <summary>
     /// Compatibility projection: summed captured version, or -1 for an unversioned snapshot.
@@ -499,7 +564,10 @@ public sealed class OriginalArchiveIndex
         }
 
         IReadOnlyDictionary<string, long> mutationVersions =
-            LibraryArchiveMutationGate.GetMutationVersions([normalizedRoot]);
+            LibraryArchiveMutationGate.GetMutationVersions([
+                normalizedRoot,
+                chapter.Manga?.Library?.UpscaledLibraryPath,
+            ]);
         string rowPath;
         try
         {
@@ -570,18 +638,30 @@ public sealed class OriginalArchiveIndex
         );
     }
 
-    /// <summary>Builds an index from explicit entries (mostly for tests).</summary>
+    /// <summary>
+    /// Builds an index from explicit entries (mostly for tests). Without
+    /// <paramref name="libraryRoots" /> the snapshot carries an empty mutation-version map, which
+    /// production boundary/session APIs refuse because it cannot detect a completed library
+    /// mutation; pass the owning roots to capture their current versions.
+    /// </summary>
     public static OriginalArchiveIndex FromEntries(
         IEnumerable<OriginalArchiveEntry> entries,
         bool isComplete = true,
-        string? failureReason = null
+        string? failureReason = null,
+        IEnumerable<string?>? libraryRoots = null
     )
     {
         ArgumentNullException.ThrowIfNull(entries);
+        IReadOnlyDictionary<string, long>? mutationVersions = libraryRoots is null
+            ? null
+            : LibraryArchiveMutationGate.GetMutationVersions(libraryRoots);
         return new OriginalArchiveIndex(
             entries.ToList(),
             isComplete,
-            isComplete ? failureReason : failureReason ?? "the original archive index is incomplete"
+            isComplete
+                ? failureReason
+                : failureReason ?? "the original archive index is incomplete",
+            libraryMutationVersions: mutationVersions
         );
     }
 
@@ -732,6 +812,16 @@ public sealed class OriginalArchiveIndex
     )
     {
         ArgumentNullException.ThrowIfNull(logger);
+
+        ArchiveDecision? notCurrent = RefuseIfNotCurrentForMutation(
+            candidatePath,
+            ownerChapterId,
+            logger
+        );
+        if (notCurrent is ArchiveDecision notCurrentRefusal)
+        {
+            return notCurrentRefusal;
+        }
 
         ArchiveDecision? invalidCandidate = ValidateCandidatePath(
             candidatePath,
@@ -898,6 +988,16 @@ public sealed class OriginalArchiveIndex
     {
         ArgumentNullException.ThrowIfNull(logger);
 
+        ArchiveDecision? notCurrent = RefuseIfNotCurrentForMutation(
+            candidatePath,
+            ownerChapterId,
+            logger
+        );
+        if (notCurrent is ArchiveDecision notCurrentRefusal)
+        {
+            return notCurrentRefusal;
+        }
+
         ArchiveDecision? invalidCandidate = ValidateCandidatePath(
             candidatePath,
             ownerChapterId,
@@ -1021,20 +1121,10 @@ public sealed class OriginalArchiveIndex
     /// </summary>
     internal OriginalAliasResult FindSameOrAliasPath(string? candidatePath, int? excludedChapterId)
     {
-        if (IsStale)
+        OriginalAliasResult? notCurrent = UnverifiableIfNotCurrent();
+        if (notCurrent is not null)
         {
-            return new OriginalAliasResult(
-                OriginalAliasStatus.Unverifiable,
-                UnverifiableReason: "stale"
-            );
-        }
-
-        if (!IsComplete)
-        {
-            return new OriginalAliasResult(
-                OriginalAliasStatus.Unverifiable,
-                UnverifiableReason: FailureReason
-            );
+            return notCurrent;
         }
 
         if (string.IsNullOrEmpty(candidatePath))
@@ -1118,6 +1208,17 @@ public sealed class OriginalArchiveIndex
             return match;
         }
 
+        OriginalAliasResult? staleAfterScan = UnverifiableIfNotCurrent();
+        if (staleAfterScan is not null)
+        {
+            return staleAfterScan;
+        }
+
+        return new OriginalAliasResult(OriginalAliasStatus.NoMatch);
+    }
+
+    private OriginalAliasResult? UnverifiableIfNotCurrent()
+    {
         if (IsStale)
         {
             return new OriginalAliasResult(
@@ -1126,7 +1227,24 @@ public sealed class OriginalArchiveIndex
             );
         }
 
-        return new OriginalAliasResult(OriginalAliasStatus.NoMatch);
+        if (!IsComplete)
+        {
+            return new OriginalAliasResult(
+                OriginalAliasStatus.Unverifiable,
+                UnverifiableReason: FailureReason
+            );
+        }
+
+        if (LibraryArchiveMutationGate.HasMutationVersionChanged(LibraryMutationVersions))
+        {
+            Invalidate();
+            return new OriginalAliasResult(
+                OriginalAliasStatus.Unverifiable,
+                UnverifiableReason: StaleLibraryMutationReason
+            );
+        }
+
+        return null;
     }
 
     /// <summary>
@@ -1161,7 +1279,7 @@ public sealed class OriginalArchiveIndex
     )
     {
         paths = Array.Empty<string>();
-        if (IsStale || !IsComplete || _notRoot is null || _titlesByMangaId is null)
+        if (GetMutationStaleReason() is not null || _notRoot is null || _titlesByMangaId is null)
         {
             return false;
         }
@@ -1189,8 +1307,7 @@ public sealed class OriginalArchiveIndex
     )
     {
         if (
-            IsStale
-            || !IsComplete
+            GetMutationStaleReason() is not null
             || _notRoot is null
             || _titlesByMangaId is null
             || newPaths is null
@@ -1370,8 +1487,7 @@ public sealed class OriginalArchiveIndex
     )
     {
         if (
-            IsStale
-            || !IsComplete
+            GetMutationStaleReason() is not null
             || _notRoot is null
             || _titlesByMangaId is null
             || !_entriesByChapter.TryGetValue(chapterId, out EntryBucket chapterBucket)
@@ -1415,8 +1531,7 @@ public sealed class OriginalArchiveIndex
     internal OriginalArchiveIndex? TryRemoveChapterPath(int chapterId, string path)
     {
         if (
-            IsStale
-            || !IsComplete
+            GetMutationStaleReason() is not null
             || _notRoot is null
             || _titlesByMangaId is null
             || !_entriesByChapter.TryGetValue(chapterId, out EntryBucket chapterBucket)
@@ -1459,7 +1574,12 @@ public sealed class OriginalArchiveIndex
     /// </summary>
     internal OriginalArchiveIndex? TryAddChapterPaths(int chapterId, IReadOnlyList<string> paths)
     {
-        if (IsStale || !IsComplete || _notRoot is null || _titlesByMangaId is null || paths is null)
+        if (
+            GetMutationStaleReason() is not null
+            || _notRoot is null
+            || _titlesByMangaId is null
+            || paths is null
+        )
         {
             return null;
         }
@@ -1523,13 +1643,21 @@ public sealed class OriginalArchiveIndex
     )
     {
         BeforeProceedCheck?.Invoke(this);
-        if (!IsStale)
+        return RefuseIfNotCurrentForMutation(candidatePath, ownerChapterId, logger);
+    }
+
+    private ArchiveDecision? RefuseIfNotCurrentForMutation(
+        string candidatePath,
+        int ownerChapterId,
+        ILogger logger
+    )
+    {
+        string? reason = GetMutationStaleReason();
+        if (reason is null)
         {
             return null;
         }
 
-        string reason =
-            "the original archive index is stale because the library changed after it was loaded";
         logger.LogWarning(
             "Refusing archive operation for chapter {OwnerChapterId} on candidate {CandidatePath}: {Reason}. Reload the index before mutating.",
             ownerChapterId,

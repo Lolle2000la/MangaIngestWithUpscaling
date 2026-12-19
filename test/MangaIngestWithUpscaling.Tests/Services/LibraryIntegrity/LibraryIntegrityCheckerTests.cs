@@ -14760,9 +14760,13 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 chapter,
                 notRoot
             );
-            Assert.Equal(
-                LibraryArchiveMutationGate.GetMutationVersion([notRoot]),
-                postEpoch.LibraryMutationVersion
+            Assert.False(
+                LibraryArchiveMutationGate.HasMutationVersionChanged(
+                    postEpoch.LibraryMutationVersions
+                )
+            );
+            Assert.True(
+                LibraryArchiveMutationGate.GetMutationVersion([notRoot]) > rootVersionBefore
             );
             Assert.False(postEpoch.IsStale);
             string victim3 = Path.Combine(notRoot, "Series", "Victim3.cbz");
@@ -15076,7 +15080,14 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
 
             OriginalArchiveIndex firstSnapshotAfterSecondEpoch =
                 OriginalArchiveIndex.FromSingleChapter(firstChapter, firstNotRoot);
-            Assert.Equal(firstVersionBefore, firstSnapshotAfterSecondEpoch.LibraryMutationVersion);
+            Assert.True(
+                LibraryArchiveMutationGate.GetMutationVersion([firstNotRoot]) > firstVersionBefore
+            );
+            Assert.False(
+                LibraryArchiveMutationGate.HasMutationVersionChanged(
+                    firstSnapshotAfterSecondEpoch.LibraryMutationVersions
+                )
+            );
             LibraryArchiveMutationGate.MarkLibraryMutated([firstNotRoot]);
             Assert.True(
                 LibraryArchiveMutationGate.GetMutationVersion([firstNotRoot]) > firstVersionBefore

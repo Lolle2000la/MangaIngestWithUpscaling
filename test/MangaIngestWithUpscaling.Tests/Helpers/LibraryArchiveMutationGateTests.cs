@@ -279,7 +279,10 @@ public class LibraryArchiveMutationGateTests : IDisposable
             string file = Path.Combine(root, "Series", "Ch1.cbz");
             Directory.CreateDirectory(Path.GetDirectoryName(file)!);
             File.WriteAllText(file, "bytes");
-            OriginalArchiveIndex emptyIndex = OriginalArchiveIndex.FromEntries([]);
+            OriginalArchiveIndex emptyIndex = OriginalArchiveIndex.FromEntries(
+                [],
+                libraryRoots: [root]
+            );
             CancellationToken ct = TestContext.Current.CancellationToken;
             var logger = new RecordingLogger();
             using LibraryArchiveMutationLease held = await LibraryArchiveMutationGate.AcquireAsync(
@@ -352,6 +355,134 @@ public class LibraryArchiveMutationGateTests : IDisposable
         finally
         {
             DeleteRoot(root);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task LibraryMutationBatch_MarksAndPublishesVersionAtomicallyBeforeReleasingGate()
+    {
+        string root = CreateRoot("batch-version");
+        try
+        {
+            long before = LibraryArchiveMutationGate.GetMutationVersion([root]);
+            var waiterAcquired = new TaskCompletionSource<long>(
+                TaskCreationOptions.RunContinuationsAsynchronously
+            );
+            LibraryMutationBatch batch = await LibraryArchiveMutationGate.AcquireBatchAsync(
+                [root],
+                TestContext.Current.CancellationToken
+            );
+
+            batch.MarkMutationStarting();
+            batch.MarkMutationStarting();
+            Assert.True(batch.MutationStarted);
+            Assert.False(batch.MutationVersionPublished);
+            Assert.Equal(before, LibraryArchiveMutationGate.GetMutationVersion([root]));
+
+            Task waiterTask = Task.Run(
+                async () =>
+                {
+                    await using LibraryMutationBatch waiter =
+                        await LibraryArchiveMutationGate.AcquireBatchAsync(
+                            [root],
+                            TestContext.Current.CancellationToken
+                        );
+                    waiterAcquired.SetResult(LibraryArchiveMutationGate.GetMutationVersion([root]));
+                },
+                TestContext.Current.CancellationToken
+            );
+            await LibraryArchiveMutationGate
+                .WaitForReferencesAtLeastAsync(
+                    root,
+                    expected: 2,
+                    TestContext.Current.CancellationToken
+                )
+                .WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+            batch.Dispose();
+            batch.Dispose();
+            long observedAfterRelease = await waiterAcquired.Task.WaitAsync(
+                TimeSpan.FromSeconds(5),
+                TestContext.Current.CancellationToken
+            );
+            await waiterTask.WaitAsync(
+                TimeSpan.FromSeconds(5),
+                TestContext.Current.CancellationToken
+            );
+
+            Assert.True(batch.MutationVersionPublished);
+            Assert.True(observedAfterRelease > before);
+            Assert.Equal(
+                observedAfterRelease,
+                LibraryArchiveMutationGate.GetMutationVersion([root])
+            );
+            Assert.False(LibraryArchiveMutationGate.IsTracked(root));
+        }
+        finally
+        {
+            DeleteRoot(root);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task LibraryMutationBatch_PartialFailureAfterMarkStillPublishesVersionAndReleasesGate()
+    {
+        string root = CreateRoot("batch-partial");
+        try
+        {
+            long before = LibraryArchiveMutationGate.GetMutationVersion([root]);
+            LibraryMutationBatch batch = await LibraryArchiveMutationGate.AcquireBatchAsync(
+                [root],
+                TestContext.Current.CancellationToken
+            );
+            batch.MarkMutationStarting();
+            try
+            {
+                // Simulate an operation that threw after starting its mutation.
+                throw new IOException("injected failure after mutation start");
+            }
+            catch (IOException)
+            {
+                // Expected; cleanup must still publish the version below.
+            }
+            finally
+            {
+                batch.Dispose();
+            }
+
+            Assert.True(batch.MutationVersionPublished);
+            Assert.True(LibraryArchiveMutationGate.GetMutationVersion([root]) > before);
+            Assert.False(LibraryArchiveMutationGate.IsTracked(root));
+        }
+        finally
+        {
+            DeleteRoot(root);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void LibraryMutationBatch_CoversOnlyItsRootsAndTryAcquireBatchFailsWhileHeld()
+    {
+        string rootA = CreateRoot("batch-a");
+        string rootB = CreateRoot("batch-b");
+        try
+        {
+            LibraryMutationBatch batch = LibraryArchiveMutationGate.AcquireBatch([rootA]);
+            Assert.True(batch.Covers(rootA));
+            Assert.False(batch.Covers(rootB));
+            Assert.False(batch.CoversAll([rootA, rootB]));
+            Assert.Null(LibraryArchiveMutationGate.TryAcquireBatch([rootA]));
+            Assert.Null(LibraryArchiveMutationGate.TryAcquireBatch([rootB, rootA]));
+            batch.Dispose();
+            Assert.False(LibraryArchiveMutationGate.IsTracked(rootA));
+        }
+        finally
+        {
+            DeleteRoot(rootA);
+            DeleteRoot(rootB);
         }
     }
 
