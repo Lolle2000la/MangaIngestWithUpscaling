@@ -995,12 +995,330 @@ public class ImageFilterServiceMutationGateTests : IDisposable
         AssertNoTempSiblings();
     }
 
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ApplyFiltersToChapterAsync_LibraryMode_SymlinkLexicallyOutsideRootResolvingInside_RefusesWithoutWriteOrBump()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string root = Path.Combine(_tempDir, "library-root");
+        string outside = Path.Combine(_tempDir, "outside-root");
+        Directory.CreateDirectory(root);
+        Directory.CreateDirectory(outside);
+        string realInside = Path.Combine(root, "chapter1.cbz");
+        string linkOutside = Path.Combine(outside, "chapter1-link.cbz");
+        CreateCbz(
+            realInside,
+            ("blocked.jpg", BlockedBytes),
+            ("keep.jpg", CreateValidImageBytes(variant: 1))
+        );
+        CreateSymlinkOrSkip(linkOutside, realInside, directory: false);
+        byte[] beforeBytes = File.ReadAllBytes(realInside);
+        string?[] roots = [root];
+        OriginalArchiveIndex versioned = OriginalArchiveIndex.FromEntries(
+            [],
+            isComplete: true,
+            libraryRoots: roots
+        );
+        long before = MutationGateTestSupport.Version(roots);
+        ImageFilterService service = CreateService(new GenericFileSystem());
+        LibraryMutationBatch batch = await LibraryArchiveMutationGate.AcquireBatchAsync(roots, ct);
+        try
+        {
+            ImageFilterResult result = await service
+                .ApplyFiltersToChapterAsync(
+                    linkOutside,
+                    null,
+                    _filters,
+                    new ImageFilterLibraryMutationScope
+                    {
+                        LibraryRoots = roots,
+                        OriginalLibraryRoots = roots,
+                        Originals = versioned,
+                        HeldLibraryMutationBatch = batch,
+                        OwnerChapterId = 0,
+                        OriginalIsNewlyPlaced = true,
+                    },
+                    ct
+                )
+                .WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+            Assert.Equal(0, result.FilteredCount);
+            Assert.Contains(result.ErrorMessages, message =>
+                message.Contains("original archive", StringComparison.OrdinalIgnoreCase)
+                && message.Contains("not strictly under", StringComparison.OrdinalIgnoreCase)
+            );
+            Assert.False(batch.MutationStarted);
+            Assert.False(batch.MutationVersionPublished);
+            Assert.Equal(before, MutationGateTestSupport.Version(roots));
+            Assert.Equal(beforeBytes, File.ReadAllBytes(realInside));
+            Assert.Equal(realInside, new FileInfo(linkOutside).LinkTarget);
+            AssertNoTempSiblings();
+        }
+        finally
+        {
+            batch.Dispose();
+        }
+
+        Assert.False(batch.MutationVersionPublished);
+        Assert.Equal(before, MutationGateTestSupport.Version(roots));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(root));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ApplyFiltersToChapterAsync_LibraryMode_SymlinkLexicallyInsideRootResolvingOutside_RefusesWithoutWriteOrBump()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string root = Path.Combine(_tempDir, "library-root");
+        string outside = Path.Combine(_tempDir, "outside-root");
+        Directory.CreateDirectory(root);
+        Directory.CreateDirectory(outside);
+        string realOutside = Path.Combine(outside, "chapter1.cbz");
+        string linkInside = Path.Combine(root, "chapter1-link.cbz");
+        CreateCbz(
+            realOutside,
+            ("blocked.jpg", BlockedBytes),
+            ("keep.jpg", CreateValidImageBytes(variant: 1))
+        );
+        CreateSymlinkOrSkip(linkInside, realOutside, directory: false);
+        byte[] beforeBytes = File.ReadAllBytes(realOutside);
+        string?[] roots = [root];
+        OriginalArchiveIndex versioned = OriginalArchiveIndex.FromEntries(
+            [],
+            isComplete: true,
+            libraryRoots: roots
+        );
+        long before = MutationGateTestSupport.Version(roots);
+        ImageFilterService service = CreateService(new GenericFileSystem());
+        LibraryMutationBatch batch = await LibraryArchiveMutationGate.AcquireBatchAsync(roots, ct);
+        try
+        {
+            ImageFilterResult result = await service
+                .ApplyFiltersToChapterAsync(
+                    linkInside,
+                    null,
+                    _filters,
+                    new ImageFilterLibraryMutationScope
+                    {
+                        LibraryRoots = roots,
+                        OriginalLibraryRoots = roots,
+                        Originals = versioned,
+                        HeldLibraryMutationBatch = batch,
+                        OwnerChapterId = 0,
+                        OriginalIsNewlyPlaced = true,
+                    },
+                    ct
+                )
+                .WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+            Assert.Equal(0, result.FilteredCount);
+            Assert.Contains(result.ErrorMessages, message =>
+                message.Contains("original archive", StringComparison.OrdinalIgnoreCase)
+                && message.Contains("not strictly under", StringComparison.OrdinalIgnoreCase)
+            );
+            Assert.False(batch.MutationStarted);
+            Assert.False(batch.MutationVersionPublished);
+            Assert.Equal(before, MutationGateTestSupport.Version(roots));
+            Assert.Equal(beforeBytes, File.ReadAllBytes(realOutside));
+            Assert.Equal(realOutside, new FileInfo(linkInside).LinkTarget);
+            AssertNoTempSiblings();
+        }
+        finally
+        {
+            batch.Dispose();
+        }
+
+        Assert.False(batch.MutationVersionPublished);
+        Assert.Equal(before, MutationGateTestSupport.Version(roots));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(root));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ApplyFiltersToChapterAsync_ScratchMode_SymlinkLexicallyInsideRootResolvingOutside_RefusesWithoutWriteOrBump()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string root = Path.Combine(_tempDir, "library-root");
+        string outside = Path.Combine(_tempDir, "outside-root");
+        Directory.CreateDirectory(root);
+        Directory.CreateDirectory(outside);
+        string realOutside = Path.Combine(outside, "chapter1.cbz");
+        string linkInside = Path.Combine(root, "chapter1-link.cbz");
+        CreateCbz(
+            realOutside,
+            ("blocked.jpg", BlockedBytes),
+            ("keep.jpg", CreateValidImageBytes(variant: 1))
+        );
+        CreateSymlinkOrSkip(linkInside, realOutside, directory: false);
+        byte[] beforeBytes = File.ReadAllBytes(realOutside);
+        long before = MutationGateTestSupport.Version(root);
+        ImageFilterService service = CreateService(new GenericFileSystem());
+
+        ImageFilterResult result = await service
+            .ApplyFiltersToChapterAsync(
+                linkInside,
+                null,
+                _filters,
+                new ImageFilterLibraryMutationScope
+                {
+                    Mode = ImageFilterMutationScopeMode.ScratchOutsideLibraryRoots,
+                    LibraryRoots = [root],
+                },
+                ct
+            )
+            .WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+        Assert.Equal(0, result.FilteredCount);
+        Assert.Contains(result.ErrorMessages, message =>
+            message.Contains("lies inside library root", StringComparison.OrdinalIgnoreCase)
+        );
+        Assert.Equal(before, MutationGateTestSupport.Version(root));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(root));
+        Assert.Equal(beforeBytes, File.ReadAllBytes(realOutside));
+        Assert.Equal(realOutside, new FileInfo(linkInside).LinkTarget);
+        AssertNoTempSiblings();
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ApplyFiltersToChapterAsync_ScratchMode_SymlinkLexicallyOutsideRootResolvingInside_RefusesWithoutWriteOrBump()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string root = Path.Combine(_tempDir, "library-root");
+        string outside = Path.Combine(_tempDir, "outside-root");
+        Directory.CreateDirectory(root);
+        Directory.CreateDirectory(outside);
+        string realInside = Path.Combine(root, "chapter1.cbz");
+        string linkOutside = Path.Combine(outside, "chapter1-link.cbz");
+        CreateCbz(
+            realInside,
+            ("blocked.jpg", BlockedBytes),
+            ("keep.jpg", CreateValidImageBytes(variant: 1))
+        );
+        CreateSymlinkOrSkip(linkOutside, realInside, directory: false);
+        byte[] beforeBytes = File.ReadAllBytes(realInside);
+        long before = MutationGateTestSupport.Version(root);
+        ImageFilterService service = CreateService(new GenericFileSystem());
+
+        ImageFilterResult result = await service
+            .ApplyFiltersToChapterAsync(
+                linkOutside,
+                null,
+                _filters,
+                new ImageFilterLibraryMutationScope
+                {
+                    Mode = ImageFilterMutationScopeMode.ScratchOutsideLibraryRoots,
+                    LibraryRoots = [root],
+                },
+                ct
+            )
+            .WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+        Assert.Equal(0, result.FilteredCount);
+        Assert.Contains(result.ErrorMessages, message =>
+            message.Contains("lies inside library root", StringComparison.OrdinalIgnoreCase)
+        );
+        Assert.Equal(before, MutationGateTestSupport.Version(root));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(root));
+        Assert.Equal(beforeBytes, File.ReadAllBytes(realInside));
+        Assert.Equal(realInside, new FileInfo(linkOutside).LinkTarget);
+        AssertNoTempSiblings();
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ApplyFiltersToChapterAsync_LibraryMode_WithSymlinkedRootAlias_RewritesAliasPathAndPublishesVersion()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string realRoot = Path.Combine(_tempDir, "real-root");
+        string aliasRoot = Path.Combine(_tempDir, "alias-root");
+        Directory.CreateDirectory(realRoot);
+        CreateSymlinkOrSkip(aliasRoot, realRoot, directory: true);
+        string archivePath = Path.Combine(aliasRoot, "chapter1.cbz");
+        CreateCbz(
+            archivePath,
+            ("blocked.jpg", BlockedBytes),
+            ("keep.jpg", CreateValidImageBytes(variant: 1))
+        );
+        string?[] roots = [aliasRoot];
+        OriginalArchiveIndex versioned = OriginalArchiveIndex.FromEntries(
+            [new OriginalArchiveEntry(1, archivePath)],
+            isComplete: true,
+            libraryRoots: roots
+        );
+        long before = MutationGateTestSupport.Version(roots);
+        ImageFilterService service = CreateService(new GenericFileSystem());
+        LibraryMutationBatch batch = await LibraryArchiveMutationGate.AcquireBatchAsync(roots, ct);
+        try
+        {
+            ImageFilterResult result = await service
+                .ApplyFiltersToChapterAsync(
+                    archivePath,
+                    null,
+                    _filters,
+                    new ImageFilterLibraryMutationScope
+                    {
+                        LibraryRoots = roots,
+                        OriginalLibraryRoots = roots,
+                        Originals = versioned,
+                        HeldLibraryMutationBatch = batch,
+                        OwnerChapterId = 1,
+                    },
+                    ct
+                )
+                .WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+            Assert.Equal(1, result.FilteredCount);
+            Assert.Empty(result.ErrorMessages);
+            Assert.Equal(["keep.jpg"], ReadEntryNames(archivePath));
+            Assert.True(batch.MutationStarted);
+            Assert.False(batch.MutationVersionPublished);
+            Assert.Equal(before, MutationGateTestSupport.Version(roots));
+            AssertNoTempSiblings();
+        }
+        finally
+        {
+            batch.Dispose();
+        }
+
+        Assert.True(batch.MutationVersionPublished);
+        // The held alias root covers both its lexical alias key and resolved physical key.
+        Assert.Equal(before + 2, MutationGateTestSupport.Version(roots));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(realRoot));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(aliasRoot));
+    }
+
     private static ImageFilterService CreateService(IFileSystem fileSystem) =>
         new(
             NullLogger<ImageFilterService>.Instance,
             Substitute.For<IStringLocalizer<ImageFilterService>>(),
             fileSystem
         );
+
+    private static void CreateSymlinkOrSkip(string linkPath, string targetPath, bool directory)
+    {
+        try
+        {
+            if (directory)
+            {
+                Directory.CreateSymbolicLink(linkPath, targetPath);
+            }
+            else
+            {
+                File.CreateSymbolicLink(linkPath, targetPath);
+            }
+        }
+        catch (Exception ex)
+            when (ex
+                    is IOException
+                        or UnauthorizedAccessException
+                        or PlatformNotSupportedException
+                        or System.Security.SecurityException
+            )
+        {
+            Assert.Skip($"Symbolic links are not supported in this environment: {ex.Message}");
+        }
+    }
 
     private static byte[] CreateValidImageBytes(int variant)
     {

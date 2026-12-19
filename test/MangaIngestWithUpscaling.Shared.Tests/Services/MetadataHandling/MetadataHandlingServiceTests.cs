@@ -376,6 +376,10 @@ public class MetadataHandlingServiceTests : IDisposable
         // A copy-rename publish does not lock the chapter, so without the gate one of these two
         // rewrites is silently discarded and the chapter keeps only one of the effects.
         const string metadataTitle = "Chapter 1";
+        string libraryRoot = Path.Combine(_chapterDir, "library-root");
+        Directory.CreateDirectory(libraryRoot);
+        CbzCleanupMutationScope cleanupScope =
+            CbzCleanupMutationScope.ForScratchOutsideLibraryRoots([libraryRoot]);
         for (int round = 0; round < 10; round++)
         {
             string roundDir = Path.Combine(_chapterDir, $"round{round}");
@@ -396,6 +400,7 @@ public class MetadataHandlingServiceTests : IDisposable
                     cbz,
                     "page001.jpg",
                     _fileSystem,
+                    cleanupScope,
                     NullLogger.Instance
                 )
             );

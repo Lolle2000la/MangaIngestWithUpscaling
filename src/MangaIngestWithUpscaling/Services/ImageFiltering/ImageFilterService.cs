@@ -186,11 +186,16 @@ public class ImageFilterService : IImageFilterService
                     return result;
                 }
 
+                CbzCleanupMutationScope cleanupScope =
+                    CbzCleanupMutationScope.ForScratchOutsideLibraryRoots(
+                        NormalizeContainmentRoots(CollectLibraryMutationRoots(libraryMutationScope))
+                    );
                 await ApplyFilterRemovalsAsync(
                     originalCbzPath,
                     upscaledCbzPath,
                     imagesToRemove,
-                    heldLibraryMutationBatch: null,
+                    cleanupScope,
+                    cleanupScope,
                     result
                 );
                 return result;
@@ -384,11 +389,24 @@ public class ImageFilterService : IImageFilterService
                 }
             }
 
+            CbzCleanupMutationScope originalCleanupScope =
+                CbzCleanupMutationScope.ForLibraryMutation(
+                    NormalizeContainmentRoots(scope.OriginalLibraryRoots),
+                    effectiveBatch
+                );
+            CbzCleanupMutationScope? upscaledCleanupScope = string.IsNullOrEmpty(upscaledCbzPath)
+                ? null
+                : CbzCleanupMutationScope.ForLibraryMutation(
+                    NormalizeContainmentRoots(scope.UpscaledLibraryRoots),
+                    effectiveBatch
+                );
+
             await ApplyFilterRemovalsAsync(
                 originalCbzPath,
                 upscaledCbzPath,
                 imagesToRemove,
-                effectiveBatch,
+                originalCleanupScope,
+                upscaledCleanupScope,
                 result
             );
         }
@@ -404,7 +422,8 @@ public class ImageFilterService : IImageFilterService
         string originalCbzPath,
         string? upscaledCbzPath,
         List<string> imagesToRemove,
-        LibraryMutationBatch? heldLibraryMutationBatch,
+        CbzCleanupMutationScope originalCleanupScope,
+        CbzCleanupMutationScope? upscaledCleanupScope,
         ImageFilterResult result
     )
     {
@@ -418,8 +437,8 @@ public class ImageFilterService : IImageFilterService
                         originalCbzPath,
                         imageToRemove,
                         _fileSystem,
-                        _logger,
-                        heldLibraryMutationBatch
+                        originalCleanupScope,
+                        _logger
                     )
                 )
                 {
@@ -449,8 +468,8 @@ public class ImageFilterService : IImageFilterService
                             upscaledCbzPath,
                             imageToRemove,
                             _fileSystem,
-                            _logger,
-                            heldLibraryMutationBatch
+                            upscaledCleanupScope!,
+                            _logger
                         )
                     )
                     {
@@ -676,9 +695,42 @@ public class ImageFilterService : IImageFilterService
             return false;
         }
 
+        if (
+            !PhysicalPathResolver.TryNormalizeFullPath(archivePath, out string normalizedArchive)
+            || !PhysicalPathResolver.TryResolvePhysicalPath(archivePath, out string resolvedArchive)
+        )
+        {
+            RefuseFilterMutation(
+                result,
+                $"the {role} archive '{archivePath}' could not be normalized and symlink-resolved, so it cannot be proven strictly under a configured {role} library root ({stage})"
+            );
+            return false;
+        }
+
         foreach (string root in roots)
         {
-            if (ArchiveFileSafety.IsStrictlyUnderDirectory(archivePath, root))
+            if (
+                !PhysicalPathResolver.TryNormalizeFullPath(root, out string normalizedRoot)
+                || !PhysicalPathResolver.TryResolvePhysicalPath(root, out string resolvedRoot)
+            )
+            {
+                RefuseFilterMutation(
+                    result,
+                    $"the configured {role} library root '{root}' could not be normalized and symlink-resolved, so the {role} archive '{archivePath}' cannot be proven strictly under it ({stage})"
+                );
+                return false;
+            }
+
+            if (
+                ArchiveFileSafety.IsStrictlyUnderNormalizedDirectory(
+                    normalizedArchive,
+                    normalizedRoot
+                )
+                && ArchiveFileSafety.IsStrictlyUnderNormalizedDirectory(
+                    resolvedArchive,
+                    resolvedRoot
+                )
+            )
             {
                 return true;
             }
@@ -686,7 +738,7 @@ public class ImageFilterService : IImageFilterService
 
         RefuseFilterMutation(
             result,
-            $"the {role} archive '{archivePath}' is not strictly under a configured {role} library root ({stage})"
+            $"the {role} archive '{archivePath}' is not strictly under a configured {role} library root in both its normalized lexical path and its symlink-resolved physical path ({stage})"
         );
         return false;
     }
@@ -747,31 +799,43 @@ public class ImageFilterService : IImageFilterService
         string stage
     )
     {
-        if (!PhysicalPathResolver.TryResolvePhysicalPath(archivePath, out _))
+        if (
+            !PhysicalPathResolver.TryNormalizeFullPath(archivePath, out string normalizedArchive)
+            || !PhysicalPathResolver.TryResolvePhysicalPath(archivePath, out string resolvedArchive)
+        )
         {
             RefuseFilterMutation(
                 result,
-                $"the scratch {role} archive '{archivePath}' could not be resolved, so it cannot be proven outside every library root ({stage})"
+                $"the scratch {role} archive '{archivePath}' could not be normalized and symlink-resolved, so it cannot be proven outside every library root ({stage})"
             );
             return false;
         }
 
         foreach (string root in roots)
         {
-            if (!PhysicalPathResolver.TryResolvePhysicalPath(root, out _))
+            if (
+                !PhysicalPathResolver.TryNormalizeFullPath(root, out string normalizedRoot)
+                || !PhysicalPathResolver.TryResolvePhysicalPath(root, out string resolvedRoot)
+            )
             {
                 RefuseFilterMutation(
                     result,
-                    $"library root '{root}' could not be resolved, so the scratch {role} archive '{archivePath}' cannot be proven outside it ({stage})"
+                    $"library root '{root}' could not be normalized and symlink-resolved, so the scratch {role} archive '{archivePath}' cannot be proven outside it ({stage})"
                 );
                 return false;
             }
 
-            if (ArchiveFileSafety.IsSameOrUnderDirectory(archivePath, root))
+            if (
+                ArchiveFileSafety.IsSameOrUnderNormalizedDirectory(
+                    normalizedArchive,
+                    normalizedRoot
+                )
+                || ArchiveFileSafety.IsSameOrUnderNormalizedDirectory(resolvedArchive, resolvedRoot)
+            )
             {
                 RefuseFilterMutation(
                     result,
-                    $"the scratch {role} archive '{archivePath}' lies inside library root '{root}' ({stage})"
+                    $"the scratch {role} archive '{archivePath}' lies inside library root '{root}' in its normalized lexical path or its symlink-resolved physical path ({stage})"
                 );
                 return false;
             }

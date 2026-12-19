@@ -1918,8 +1918,8 @@ public partial class LibraryIntegrityChecker(
             }
 
             if (
-                ArchiveFileSafety.IsSameOrUnderDirectory(sourcePath, root)
-                || ArchiveFileSafety.IsSameOrUnderDirectory(preservedTargetPath, root)
+                ArchiveFileSafety.IsStrictlyUnderDirectoryBothWays(sourcePath, root)
+                && ArchiveFileSafety.IsStrictlyUnderDirectoryBothWays(preservedTargetPath, root)
             )
             {
                 return root;
@@ -2055,7 +2055,7 @@ public partial class LibraryIntegrityChecker(
             if (duplicateLibraryRoot is null)
             {
                 logger.LogWarning(
-                    "Refusing {Operation} of '{SourcePath}': no configured library root contains the duplicate source or preserved target.",
+                    "Refusing {Operation} of '{SourcePath}': no configured library root strictly contains both the duplicate source and preserved target in their normalized lexical and symlink-resolved physical paths.",
                     operation,
                     sourcePath
                 );

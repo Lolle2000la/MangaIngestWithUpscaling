@@ -400,6 +400,112 @@ public static class ArchiveFileSafety
         IsUnderDirectoryCore(path, root, allowEqual: false);
 
     /// <summary>
+    /// True only when both the normalized lexical path and the symlink-resolved physical path of
+    /// <paramref name="path" /> lie strictly under the corresponding normalized lexical and
+    /// resolved physical paths of <paramref name="root" />. A lexical/resolved mismatch or an
+    /// unresolvable path fails closed (returns false). Never throws.
+    /// </summary>
+    internal static bool IsStrictlyUnderDirectoryBothWays(string? path, string? root)
+    {
+        if (string.IsNullOrWhiteSpace(path) || string.IsNullOrWhiteSpace(root))
+        {
+            return false;
+        }
+
+        try
+        {
+            if (
+                !PhysicalPathResolver.TryNormalizeFullPath(path, out string normalizedPath)
+                || !PhysicalPathResolver.TryNormalizeFullPath(root, out string normalizedRoot)
+                || !IsUnderNormalizedDirectory(normalizedPath, normalizedRoot, allowEqual: false)
+            )
+            {
+                return false;
+            }
+
+            if (
+                !TryResolvePhysicalPath(path, out string resolvedPath)
+                || !TryResolvePhysicalPath(root, out string resolvedRoot)
+            )
+            {
+                return false;
+            }
+
+            return IsStrictlyUnderNormalizedDirectory(resolvedPath, resolvedRoot);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Strictly-under containment test over already-normalized lexical or resolved paths using the
+    /// same separator-boundary and platform-casing rules as <see cref="IsStrictlyUnderDirectory" />.
+    /// Never throws.
+    /// </summary>
+    internal static bool IsStrictlyUnderNormalizedDirectory(
+        string? normalizedPath,
+        string? normalizedRoot
+    )
+    {
+        if (string.IsNullOrWhiteSpace(normalizedPath) || string.IsNullOrWhiteSpace(normalizedRoot))
+        {
+            return false;
+        }
+
+        try
+        {
+            if (
+                !PhysicalPathResolver.TryNormalizeFullPath(normalizedPath, out string fullPath)
+                || !PhysicalPathResolver.TryNormalizeFullPath(normalizedRoot, out string fullRoot)
+            )
+            {
+                return false;
+            }
+
+            return IsUnderNormalizedDirectory(fullPath, fullRoot, allowEqual: false);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Same-or-under containment test over already-normalized lexical or resolved paths using the
+    /// same separator-boundary and platform-casing rules as <see cref="IsSameOrUnderDirectory" />.
+    /// Never throws.
+    /// </summary>
+    internal static bool IsSameOrUnderNormalizedDirectory(
+        string? normalizedPath,
+        string? normalizedRoot
+    )
+    {
+        if (string.IsNullOrWhiteSpace(normalizedPath) || string.IsNullOrWhiteSpace(normalizedRoot))
+        {
+            return false;
+        }
+
+        try
+        {
+            if (
+                !PhysicalPathResolver.TryNormalizeFullPath(normalizedPath, out string fullPath)
+                || !PhysicalPathResolver.TryNormalizeFullPath(normalizedRoot, out string fullRoot)
+            )
+            {
+                return false;
+            }
+
+            return IsUnderNormalizedDirectory(fullPath, fullRoot, allowEqual: true);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
     /// True when <paramref name="path" /> names an existing directory entry, including a symlink
     /// whose target is missing or loops (which <see cref="File.Exists" /> /
     /// <see cref="Directory.Exists" /> report as absent), or when entry presence could not be
@@ -628,12 +734,15 @@ public static class ArchiveFileSafety
     ///     non-empty <paramref name="libraryRoot" />, a currently held covering
     ///     <paramref name="heldLibraryBatch" /> (not disposed), and a current complete versioned
     ///     <paramref name="protectedOriginals" /> snapshot covering that root; without them the call
-    ///     refuses before touching any file. Both paths are evaluated against the snapshot (using
-    ///     <paramref name="sourceProtection" /> and <paramref name="preservedTargetProtection" />)
-    ///     before and inside the alias-aware chapter write gate, and the held batch is marked
-    ///     immediately before the first write so the eventual disposal publishes its mutation
-    ///     version. Nothing here acquires the library gate: the caller owns the held batch and its
-    ///     publication.
+    ///     refuses before touching any file. Both the mutated source and the preserved target must
+    ///     also lie strictly under <paramref name="libraryRoot" /> in both their normalized lexical
+    ///     paths and their symlink-resolved physical paths; a path outside that covered root refuses
+    ///     before any mutation mark or version publication. Both paths are evaluated against the
+    ///     snapshot (using <paramref name="sourceProtection" /> and
+    ///     <paramref name="preservedTargetProtection" />) before and inside the alias-aware chapter
+    ///     write gate, and the held batch is marked immediately before the first write so the
+    ///     eventual disposal publishes its mutation version. Nothing here acquires the library gate:
+    ///     the caller owns the held batch and its publication.
     /// </remarks>
     public static bool TryDeleteDuplicateFile(
         string sourcePath,
@@ -816,19 +925,23 @@ public static class ArchiveFileSafety
             return false;
         }
 
-        bool underRoot =
-            (
-                !string.IsNullOrWhiteSpace(sourcePath)
-                && IsSameOrUnderDirectory(sourcePath, libraryRoot)
-            )
-            || (
-                !string.IsNullOrWhiteSpace(preservedTargetPath)
-                && IsSameOrUnderDirectory(preservedTargetPath, libraryRoot)
-            );
-        if (!underRoot)
+        bool sourceUnderRoot =
+            !string.IsNullOrWhiteSpace(sourcePath)
+            && IsStrictlyUnderDirectoryBothWays(sourcePath, libraryRoot);
+        if (!sourceUnderRoot)
         {
             failureReason =
-                $"neither the duplicate source nor the preserved target lies under library root '{libraryRoot}'";
+                $"the duplicate source '{sourcePath}' is not strictly under library root '{libraryRoot}' in both its normalized lexical and symlink-resolved physical paths";
+            return false;
+        }
+
+        bool preservedTargetUnderRoot =
+            !string.IsNullOrWhiteSpace(preservedTargetPath)
+            && IsStrictlyUnderDirectoryBothWays(preservedTargetPath, libraryRoot);
+        if (!preservedTargetUnderRoot)
+        {
+            failureReason =
+                $"the preserved target '{preservedTargetPath}' is not strictly under library root '{libraryRoot}' in both its normalized lexical and symlink-resolved physical paths";
             return false;
         }
 
@@ -924,10 +1037,11 @@ public static class ArchiveFileSafety
     }
 
     /// <summary>
-    /// Legacy chapter-gate-only duplicate deletion helper retained for internal protocol tests and
-    /// LIC's already-validated epoch path callers; production callers must use the library-gated
-    /// overload so a duplicate original cannot be deleted without a held library mutation batch and
-    /// a current versioned snapshot.
+    /// Legacy chapter-gate-only duplicate deletion helper retained only for internal protocol
+    /// tests and the injected-operations test seam. No production caller uses it; production
+    /// callers must use the library-gated overload so a duplicate original cannot be deleted
+    /// without a held library mutation batch, a current versioned snapshot covering the root, and
+    /// both paths proven strictly inside that root.
     /// </summary>
     internal static bool TryDeleteDuplicateFile(
         string sourcePath,
