@@ -4,6 +4,7 @@ using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.ChapterMerging;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
+using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging.Abstractions;
 using NSubstitute;
@@ -55,7 +56,7 @@ public class ChapterPartMergerRestoreGateOrderingTests : IDisposable
             ReloadProtectedOriginals: null,
             LibraryRoots: roots
         );
-        long versionBefore = LibraryArchiveMutationGate.GetMutationVersion(roots);
+        long versionBefore = MutationGateTestSupport.Version(roots);
         ChapterPartMerger merger = CreateMerger(new NoOpMetadataService());
 
         await Assert.ThrowsAsync<IOException>(() =>
@@ -70,7 +71,7 @@ public class ChapterPartMergerRestoreGateOrderingTests : IDisposable
 
         Assert.Equal(existingBytes, await File.ReadAllBytesAsync(existingPartPath, ct));
         Assert.True(File.Exists(staleTemp));
-        Assert.Equal(versionBefore, LibraryArchiveMutationGate.GetMutationVersion(roots));
+        Assert.Equal(versionBefore, MutationGateTestSupport.Version(roots));
         Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(_tempDir));
         Assert.False(ChapterArchiveWriteGate.IsTracked(existingPartPath));
     }
@@ -95,7 +96,7 @@ public class ChapterPartMergerRestoreGateOrderingTests : IDisposable
             ReloadProtectedOriginals: null,
             LibraryRoots: roots
         );
-        long versionBefore = LibraryArchiveMutationGate.GetMutationVersion(roots);
+        long versionBefore = MutationGateTestSupport.Version(roots);
         bool staleTempGoneDuringWrite = false;
         bool batchMarkedDuringWrite = false;
         bool chapterGateHeldDuringWrite = false;
@@ -112,7 +113,7 @@ public class ChapterPartMergerRestoreGateOrderingTests : IDisposable
             chapterGateHeldDuringWrite = ChapterArchiveWriteGate.IsTracked(firstPartPath);
             versionNotPublishedDuringWrite =
                 !held.MutationVersionPublished
-                && LibraryArchiveMutationGate.GetMutationVersion(roots) == versionBefore;
+                && MutationGateTestSupport.Version(roots) == versionBefore;
         });
         ChapterPartMerger merger = CreateMerger(metadata);
 
@@ -136,13 +137,13 @@ public class ChapterPartMergerRestoreGateOrderingTests : IDisposable
         Assert.False(File.Exists(staleTemp));
         Assert.False(File.Exists(firstPartPath));
         Assert.Empty(Directory.GetFiles(outputDir));
-        Assert.Equal(versionBefore, LibraryArchiveMutationGate.GetMutationVersion(roots));
+        Assert.Equal(versionBefore, MutationGateTestSupport.Version(roots));
 
         await held.DisposeAsync();
         Assert.True(held.MutationVersionPublished);
         Assert.Equal(
             versionBefore + ChapterMergeMutationTestSupport.VersionIncrement(roots),
-            LibraryArchiveMutationGate.GetMutationVersion(roots)
+            MutationGateTestSupport.Version(roots)
         );
         Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(_tempDir));
         Assert.False(ChapterArchiveWriteGate.IsTracked(firstPartPath));

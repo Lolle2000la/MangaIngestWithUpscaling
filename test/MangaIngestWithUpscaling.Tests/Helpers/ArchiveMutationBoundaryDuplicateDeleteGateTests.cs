@@ -1,6 +1,7 @@
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
+using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.Extensions.Logging;
 using NSubstitute;
 
@@ -51,7 +52,7 @@ public class ArchiveMutationBoundaryDuplicateDeleteGateTests : IDisposable
             Path.Combine("Series", "DuplicateB.cbz"),
             "duplicate"u8.ToArray()
         );
-        long versionBefore = LibraryArchiveMutationGate.GetMutationVersion([root]);
+        long versionBefore = MutationGateTestSupport.Version([root]);
 
         await using LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
             [root],
@@ -78,12 +79,12 @@ public class ArchiveMutationBoundaryDuplicateDeleteGateTests : IDisposable
         Assert.True(File.Exists(originalPath));
         Assert.False(held.MutationStarted);
         Assert.Equal(referencesBefore, LibraryArchiveMutationGate.ReferencesFor(root));
-        Assert.Equal(versionBefore, LibraryArchiveMutationGate.GetMutationVersion([root]));
+        Assert.Equal(versionBefore, MutationGateTestSupport.Version([root]));
         Assert.False(held.MutationVersionPublished);
 
         await held.DisposeAsync();
         Assert.False(held.MutationVersionPublished);
-        Assert.Equal(versionBefore, LibraryArchiveMutationGate.GetMutationVersion([root]));
+        Assert.Equal(versionBefore, MutationGateTestSupport.Version([root]));
         Assert.False(LibraryArchiveMutationGate.IsTracked(root));
     }
 
@@ -110,7 +111,7 @@ public class ArchiveMutationBoundaryDuplicateDeleteGateTests : IDisposable
         );
         OriginalArchiveIndex staleSnapshot = CreateIndex(root, originalPath);
         LibraryArchiveMutationGate.MarkLibraryMutated([root]);
-        long versionAfterEpoch = LibraryArchiveMutationGate.GetMutationVersion([root]);
+        long versionAfterEpoch = MutationGateTestSupport.Version([root]);
 
         await using LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
             [root],
@@ -134,10 +135,10 @@ public class ArchiveMutationBoundaryDuplicateDeleteGateTests : IDisposable
         Assert.False(held.MutationStarted);
         Assert.True(File.Exists(source));
         Assert.True(File.Exists(target));
-        Assert.Equal(versionAfterEpoch, LibraryArchiveMutationGate.GetMutationVersion([root]));
+        Assert.Equal(versionAfterEpoch, MutationGateTestSupport.Version([root]));
 
         await held.DisposeAsync();
-        Assert.Equal(versionAfterEpoch, LibraryArchiveMutationGate.GetMutationVersion([root]));
+        Assert.Equal(versionAfterEpoch, MutationGateTestSupport.Version([root]));
     }
 
     [Fact]
@@ -161,7 +162,7 @@ public class ArchiveMutationBoundaryDuplicateDeleteGateTests : IDisposable
             Path.Combine("Series", "FreshB.cbz"),
             "duplicate"u8.ToArray()
         );
-        long versionBefore = LibraryArchiveMutationGate.GetMutationVersion([root]);
+        long versionBefore = MutationGateTestSupport.Version([root]);
         bool libraryGateHeldInLoader = false;
         bool chapterGateHeldInLoader = false;
 
@@ -196,12 +197,12 @@ public class ArchiveMutationBoundaryDuplicateDeleteGateTests : IDisposable
         Assert.False(File.Exists(source));
         Assert.True(File.Exists(target));
         Assert.Equal("duplicate"u8.ToArray(), File.ReadAllBytes(target));
-        Assert.Equal(versionBefore, LibraryArchiveMutationGate.GetMutationVersion([root]));
+        Assert.Equal(versionBefore, MutationGateTestSupport.Version([root]));
         Assert.False(held.MutationVersionPublished);
 
         await held.DisposeAsync();
         Assert.True(held.MutationVersionPublished);
-        Assert.Equal(versionBefore + 1, LibraryArchiveMutationGate.GetMutationVersion([root]));
+        Assert.Equal(versionBefore + 1, MutationGateTestSupport.Version([root]));
         Assert.False(LibraryArchiveMutationGate.IsTracked(root));
     }
 
@@ -226,7 +227,7 @@ public class ArchiveMutationBoundaryDuplicateDeleteGateTests : IDisposable
             Path.Combine("Series", "PartialB.cbz"),
             "duplicate"u8.ToArray()
         );
-        long versionBefore = LibraryArchiveMutationGate.GetMutationVersion([root]);
+        long versionBefore = MutationGateTestSupport.Version([root]);
         IFileSystem failingMove = Substitute.For<IFileSystem>();
         failingMove
             .When(fs => fs.Move(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<bool>()))
@@ -249,7 +250,7 @@ public class ArchiveMutationBoundaryDuplicateDeleteGateTests : IDisposable
         Assert.False(deleted);
         Assert.True(File.Exists(source));
         Assert.True(File.Exists(target));
-        Assert.Equal(versionBefore + 1, LibraryArchiveMutationGate.GetMutationVersion([root]));
+        Assert.Equal(versionBefore + 1, MutationGateTestSupport.Version([root]));
         Assert.False(LibraryArchiveMutationGate.IsTracked(root));
     }
 
@@ -276,7 +277,7 @@ public class ArchiveMutationBoundaryDuplicateDeleteGateTests : IDisposable
             "duplicate"u8.ToArray()
         );
         OriginalArchiveIndex snapshot = CreateIndex(root, originalPath);
-        long otherVersionBefore = LibraryArchiveMutationGate.GetMutationVersion([otherRoot]);
+        long otherVersionBefore = MutationGateTestSupport.Version([otherRoot]);
 
         await using LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
             [otherRoot],
@@ -299,15 +300,9 @@ public class ArchiveMutationBoundaryDuplicateDeleteGateTests : IDisposable
         Assert.False(held.MutationStarted);
         Assert.True(File.Exists(source));
         Assert.True(File.Exists(target));
-        Assert.Equal(
-            otherVersionBefore,
-            LibraryArchiveMutationGate.GetMutationVersion([otherRoot])
-        );
+        Assert.Equal(otherVersionBefore, MutationGateTestSupport.Version([otherRoot]));
         await held.DisposeAsync();
-        Assert.Equal(
-            otherVersionBefore,
-            LibraryArchiveMutationGate.GetMutationVersion([otherRoot])
-        );
+        Assert.Equal(otherVersionBefore, MutationGateTestSupport.Version([otherRoot]));
     }
 
     [Fact]

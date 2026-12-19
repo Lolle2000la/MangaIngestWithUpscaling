@@ -2,6 +2,7 @@ using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
+using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace MangaIngestWithUpscaling.Tests.Helpers;
@@ -34,7 +35,7 @@ public class LibraryMutationSessionTests : IDisposable
             TestContext.Current.CancellationToken
         );
         Chapter chapter = CreateChapter(root);
-        long before = LibraryArchiveMutationGate.GetMutationVersion([root]);
+        long before = MutationGateTestSupport.Version([root]);
 
         LibraryMutationSession? session = await LibraryMutationSession.TryAcquireAsync(
             [root],
@@ -48,7 +49,7 @@ public class LibraryMutationSessionTests : IDisposable
         Assert.NotNull(session);
         Assert.True(LibraryArchiveMutationGate.IsTracked(root));
         Assert.Equal(1, LibraryArchiveMutationGate.ReferencesFor(root));
-        Assert.Equal(before, LibraryArchiveMutationGate.GetMutationVersion([root]));
+        Assert.Equal(before, MutationGateTestSupport.Version([root]));
         Assert.False(session!.Index.IsStale);
         Assert.True(session.CoversRoot(root));
         Assert.Null(session.Index.GetMutationStaleReason());
@@ -57,12 +58,12 @@ public class LibraryMutationSessionTests : IDisposable
 
         session.MarkMutationStarting();
         Assert.True(session.Batch.MutationStarted);
-        Assert.Equal(before, LibraryArchiveMutationGate.GetMutationVersion([root]));
+        Assert.Equal(before, MutationGateTestSupport.Version([root]));
 
         await session.DisposeAsync();
 
         Assert.True(session.Batch.MutationVersionPublished);
-        Assert.True(LibraryArchiveMutationGate.GetMutationVersion([root]) > before);
+        Assert.True(MutationGateTestSupport.Version([root]) > before);
         Assert.False(LibraryArchiveMutationGate.IsTracked(root));
     }
 
@@ -73,7 +74,7 @@ public class LibraryMutationSessionTests : IDisposable
         string root = Path.Combine(_tempDir, "session-no-mark");
         Directory.CreateDirectory(root);
         Chapter chapter = CreateChapter(root);
-        long before = LibraryArchiveMutationGate.GetMutationVersion([root]);
+        long before = MutationGateTestSupport.Version([root]);
 
         LibraryMutationSession? session = await LibraryMutationSession.TryAcquireAsync(
             [root],
@@ -86,7 +87,7 @@ public class LibraryMutationSessionTests : IDisposable
         await session!.DisposeAsync();
 
         Assert.False(session.Batch.MutationVersionPublished);
-        Assert.Equal(before, LibraryArchiveMutationGate.GetMutationVersion([root]));
+        Assert.Equal(before, MutationGateTestSupport.Version([root]));
         Assert.False(LibraryArchiveMutationGate.IsTracked(root));
     }
 
@@ -219,7 +220,7 @@ public class LibraryMutationSessionTests : IDisposable
         string victimPath = Path.Combine(root, "Series", "Victim.cbz");
         await File.WriteAllTextAsync(victimPath, "victim", TestContext.Current.CancellationToken);
         Chapter chapter = CreateChapter(root, originalPath);
-        long before = LibraryArchiveMutationGate.GetMutationVersion([root]);
+        long before = MutationGateTestSupport.Version([root]);
 
         LibraryMutationSession? session = await LibraryMutationSession.TryAcquireAsync(
             [root],
@@ -263,11 +264,11 @@ public class LibraryMutationSessionTests : IDisposable
             .WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
         Assert.Equal(ArchiveMutationDecision.Proceed, delete.Action);
         Assert.Equal(1, LibraryArchiveMutationGate.ReferencesFor(root));
-        Assert.Equal(before, LibraryArchiveMutationGate.GetMutationVersion([root]));
+        Assert.Equal(before, MutationGateTestSupport.Version([root]));
 
         session.Dispose();
         Assert.False(LibraryArchiveMutationGate.IsTracked(root));
-        Assert.Equal(before + 1, LibraryArchiveMutationGate.GetMutationVersion([root]));
+        Assert.Equal(before + 1, MutationGateTestSupport.Version([root]));
     }
 
     private Chapter CreateChapter(string root, string? originalPath = null)

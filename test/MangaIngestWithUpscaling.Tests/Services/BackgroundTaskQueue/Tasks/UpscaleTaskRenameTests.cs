@@ -1582,10 +1582,7 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
                 return Task.CompletedTask;
             });
 
-        long versionBefore = LibraryArchiveMutationGate.GetMutationVersion([
-            notUpscaledRoot,
-            upscaledRoot,
-        ]);
+        long versionBefore = MutationGateTestSupport.Version([notUpscaledRoot, upscaledRoot]);
         await using LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
             [notUpscaledRoot, upscaledRoot],
             ct
@@ -1607,8 +1604,7 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
         Assert.True(upscalerCalled);
         Assert.True(File.Exists(targetPath));
         Assert.True(
-            LibraryArchiveMutationGate.GetMutationVersion([notUpscaledRoot, upscaledRoot])
-                > versionBefore
+            MutationGateTestSupport.Version([notUpscaledRoot, upscaledRoot]) > versionBefore
         );
         await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
         Chapter verified = await verify

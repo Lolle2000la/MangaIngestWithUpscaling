@@ -5,6 +5,7 @@ using MangaIngestWithUpscaling.Services.ChapterMerging;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.ChapterRecognition;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
+using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging.Abstractions;
 using NSubstitute;
@@ -174,7 +175,7 @@ public class ChapterPartMergerRestoreSafetyTests : IDisposable
             ReloadProtectedOriginals: null,
             LibraryRoots: roots
         );
-        long versionBefore = LibraryArchiveMutationGate.GetMutationVersion(roots);
+        long versionBefore = MutationGateTestSupport.Version(roots);
         using LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
             roots,
             ct
@@ -196,7 +197,7 @@ public class ChapterPartMergerRestoreSafetyTests : IDisposable
         Assert.Equal(2, restored.Count);
         Assert.Equal(
             versionBefore + ChapterMergeMutationTestSupport.VersionIncrement(roots),
-            LibraryArchiveMutationGate.GetMutationVersion(roots)
+            MutationGateTestSupport.Version(roots)
         );
         Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(_tempDir));
         foreach (OriginalChapterPart part in parts)
@@ -230,13 +231,13 @@ public class ChapterPartMergerRestoreSafetyTests : IDisposable
             ReloadProtectedOriginals: null,
             LibraryRoots: roots
         );
-        long versionAfterEpoch = LibraryArchiveMutationGate.GetMutationVersion(roots);
+        long versionAfterEpoch = MutationGateTestSupport.Version(roots);
 
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
             merger.RestoreChapterPartsAsync(mergedPath, parts, outputDir, ct, guard)
         );
 
-        Assert.Equal(versionAfterEpoch, LibraryArchiveMutationGate.GetMutationVersion(roots));
+        Assert.Equal(versionAfterEpoch, MutationGateTestSupport.Version(roots));
         Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(_tempDir));
         Assert.Empty(Directory.GetFiles(outputDir));
         Assert.Empty(Directory.GetFiles(outputDir, "*.tmp"));
@@ -262,7 +263,7 @@ public class ChapterPartMergerRestoreSafetyTests : IDisposable
         ChapterPartMerger merger = CreateMerger(
             new ThrowingArchiveMetadataService(new IOException("injected restore write failure"))
         );
-        long versionBefore = LibraryArchiveMutationGate.GetMutationVersion([_tempDir]);
+        long versionBefore = MutationGateTestSupport.Version([_tempDir]);
 
         await Assert.ThrowsAsync<IOException>(() =>
             merger.RestoreChapterPartsAsync(
@@ -276,7 +277,7 @@ public class ChapterPartMergerRestoreSafetyTests : IDisposable
 
         Assert.Equal(
             versionBefore + ChapterMergeMutationTestSupport.VersionIncrement([_tempDir]),
-            LibraryArchiveMutationGate.GetMutationVersion([_tempDir])
+            MutationGateTestSupport.Version([_tempDir])
         );
         Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(_tempDir));
         Assert.Empty(Directory.GetFiles(outputDir));

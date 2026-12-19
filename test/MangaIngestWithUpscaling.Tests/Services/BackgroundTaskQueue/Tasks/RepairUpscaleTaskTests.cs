@@ -456,12 +456,12 @@ public class RepairUpscaleTaskTests : IAsyncDisposable
                 UpscalerProfileId = profileId,
             };
             string?[] roots = [notUpscaledRoot, upscaledRoot];
-            long versionBefore = LibraryArchiveMutationGate.GetMutationVersion(roots);
+            long versionBefore = MutationGateTestSupport.Version(roots);
 
             await task.ProcessAsync(_provider, ct);
 
             // The task routed the repair through the library mutation gate/session with roots.
-            Assert.True(LibraryArchiveMutationGate.GetMutationVersion(roots) > versionBefore);
+            Assert.True(MutationGateTestSupport.Version(roots) > versionBefore);
             Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(notUpscaledRoot));
             Assert.True(File.Exists(originalPath));
             Assert.True(File.Exists(upscaledPath));

@@ -5,6 +5,7 @@ using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Tests.Helpers;
+using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.Extensions.Logging;
 using NSubstitute;
 
@@ -47,8 +48,8 @@ public class UpscaledChapterFileHelperDirectoryGateTests : IDisposable
         ) = await CreateFixtureAsync("created-refusal", createTargetDirectory: false);
         string targetDirectory = Path.GetDirectoryName(targetPath)!;
         Assert.False(Directory.Exists(targetDirectory));
-        long upscaledBefore = LibraryArchiveMutationGate.GetMutationVersion([upscaledRoot]);
-        long notUpscaledBefore = LibraryArchiveMutationGate.GetMutationVersion([notRoot]);
+        long upscaledBefore = MutationGateTestSupport.Version([upscaledRoot]);
+        long notUpscaledBefore = MutationGateTestSupport.Version([notRoot]);
         var fileSystem = new HookedFileSystem
         {
             // A completed external mutation epoch right after directory creation makes the
@@ -78,14 +79,8 @@ public class UpscaledChapterFileHelperDirectoryGateTests : IDisposable
         Assert.False(Directory.Exists(targetDirectory));
         Assert.True(File.Exists(sourcePath));
         Assert.False(File.Exists(targetPath));
-        Assert.Equal(
-            upscaledBefore + 2,
-            LibraryArchiveMutationGate.GetMutationVersion([upscaledRoot])
-        );
-        Assert.Equal(
-            notUpscaledBefore + 2,
-            LibraryArchiveMutationGate.GetMutationVersion([notRoot])
-        );
+        Assert.Equal(upscaledBefore + 2, MutationGateTestSupport.Version([upscaledRoot]));
+        Assert.Equal(notUpscaledBefore + 2, MutationGateTestSupport.Version([notRoot]));
         Assert.False(LibraryArchiveMutationGate.IsTracked(upscaledRoot));
     }
 
@@ -103,7 +98,7 @@ public class UpscaledChapterFileHelperDirectoryGateTests : IDisposable
         ) = await CreateFixtureAsync("preexisting-failure", createTargetDirectory: true);
         string targetDirectory = Path.GetDirectoryName(targetPath)!;
         Assert.True(Directory.Exists(targetDirectory));
-        long upscaledBefore = LibraryArchiveMutationGate.GetMutationVersion([upscaledRoot]);
+        long upscaledBefore = MutationGateTestSupport.Version([upscaledRoot]);
         var fileSystem = new HookedFileSystem
         {
             OnMove = (_, _, _) => throw new IOException("injected move failure"),
@@ -129,10 +124,7 @@ public class UpscaledChapterFileHelperDirectoryGateTests : IDisposable
         Assert.True(Directory.Exists(targetDirectory));
         Assert.True(File.Exists(sourcePath));
         Assert.False(File.Exists(targetPath));
-        Assert.Equal(
-            upscaledBefore + 1,
-            LibraryArchiveMutationGate.GetMutationVersion([upscaledRoot])
-        );
+        Assert.Equal(upscaledBefore + 1, MutationGateTestSupport.Version([upscaledRoot]));
         Assert.False(LibraryArchiveMutationGate.IsTracked(upscaledRoot));
         Assert.False(ChapterArchiveWriteGate.IsTracked(targetPath));
     }

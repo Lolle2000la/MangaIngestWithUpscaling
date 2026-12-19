@@ -1821,8 +1821,111 @@ public partial class UpscalingDistributionService
 
             if (createdDestinationDirectory && !string.IsNullOrEmpty(destinationDirectory))
             {
+                await CleanupCreatedDestinationDirectoryAsync(library, destinationDirectory);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Removes a destination directory created by this run only while it is still empty. A directory
+    /// under a configured library root is removed under a held, marked library mutation batch (with
+    /// the emptiness re-checked under the gate) so the deletion is serialized with other library
+    /// writers and publishes a mutation version only when something is actually removed. Cleanup
+    /// failures are logged rather than thrown so they cannot mask the original error/cancellation.
+    /// </summary>
+    private async Task CleanupCreatedDestinationDirectoryAsync(
+        Library library,
+        string? destinationDirectory
+    )
+    {
+        if (string.IsNullOrEmpty(destinationDirectory))
+        {
+            return;
+        }
+
+        try
+        {
+            string[] roots = BuildLibraryRoots(
+                library.NotUpscaledLibraryPath,
+                library.UpscaledLibraryPath
+            );
+            if (!IsStrictlyUnderAnyRoot(destinationDirectory, roots))
+            {
+                // Outside every configured library root: scratch directory, removed only when empty.
+                FileSystemHelpers.DeleteIfEmpty(destinationDirectory, _logger);
+                return;
+            }
+
+            if (!IsDirectoryEmptyWithoutSafetyArtifacts(destinationDirectory))
+            {
+                return;
+            }
+
+            LibraryMutationBatch? batch = null;
+            try
+            {
+                batch = await LibraryArchiveMutationGate.AcquireBatchAsync(
+                    roots,
+                    CancellationToken.None
+                );
+                if (!IsDirectoryEmptyWithoutSafetyArtifacts(destinationDirectory))
+                {
+                    return;
+                }
+
+                batch.MarkMutationStarting();
                 FileSystemHelpers.DeleteIfEmpty(destinationDirectory, _logger);
             }
+            finally
+            {
+                if (batch is not null)
+                {
+                    await batch.DisposeAsync();
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(
+                ex,
+                "Could not clean up created destination directory {Directory} under the library mutation gate; leaving it in place.",
+                destinationDirectory
+            );
+        }
+    }
+
+    private static bool IsStrictlyUnderAnyRoot(string? path, string[] roots)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return false;
+        }
+
+        foreach (string root in roots)
+        {
+            if (
+                !string.IsNullOrWhiteSpace(root)
+                && ArchiveFileSafety.IsStrictlyUnderDirectory(path, root)
+            )
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsDirectoryEmptyWithoutSafetyArtifacts(string directory)
+    {
+        try
+        {
+            return Directory.Exists(directory)
+                && !TempSiblingPath.ContainsSafetyArtifact(directory)
+                && !Directory.EnumerateFileSystemEntries(directory).Any();
+        }
+        catch
+        {
+            return false;
         }
     }
 

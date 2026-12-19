@@ -8,6 +8,7 @@ using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Tests.Helpers;
+using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.Extensions.Logging;
 using NSubstitute;
 
@@ -3321,10 +3322,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
             chapter
         );
         LibraryArchiveMutationGate.MarkLibraryMutated([notRoot, upscaledRoot]);
-        long versionAfterEpoch = LibraryArchiveMutationGate.GetMutationVersion([
-            notRoot,
-            upscaledRoot,
-        ]);
+        long versionAfterEpoch = MutationGateTestSupport.Version([notRoot, upscaledRoot]);
 
         UpscaledFileReconciliationResult refused =
             await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
@@ -3345,10 +3343,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
         Assert.True(File.Exists(sourcePath));
         Assert.False(File.Exists(targetPath));
         Assert.Equal("upscaled-bytes", await File.ReadAllTextAsync(sourcePath, ct));
-        Assert.Equal(
-            versionAfterEpoch,
-            LibraryArchiveMutationGate.GetMutationVersion([notRoot, upscaledRoot])
-        );
+        Assert.Equal(versionAfterEpoch, MutationGateTestSupport.Version([notRoot, upscaledRoot]));
         Assert.False(staleSnapshot.GetMutationStaleReason() is null);
         Assert.True(staleSnapshot.IsStale);
 
@@ -3372,10 +3367,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
         Assert.Equal(UpscaledReconciliationStatus.Success, fresh.Status);
         Assert.False(File.Exists(sourcePath));
         Assert.Equal("upscaled-bytes", await File.ReadAllTextAsync(targetPath, ct));
-        Assert.True(
-            LibraryArchiveMutationGate.GetMutationVersion([notRoot, upscaledRoot])
-                > versionAfterEpoch
-        );
+        Assert.True(MutationGateTestSupport.Version([notRoot, upscaledRoot]) > versionAfterEpoch);
     }
 
     [Fact]
@@ -3412,7 +3404,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
         Directory.CreateDirectory(Path.GetDirectoryName(sourcePath)!);
         await File.WriteAllTextAsync(sourcePath, "upscaled-bytes", ct);
         var metadata = Substitute.For<IMetadataHandlingService>();
-        long versionBefore = LibraryArchiveMutationGate.GetMutationVersion([notRoot, upscaledRoot]);
+        long versionBefore = MutationGateTestSupport.Version([notRoot, upscaledRoot]);
 
         OriginalArchiveIndex unversioned = OriginalArchiveIndex.FromEntries([
             new OriginalArchiveEntry(chapter.Id, originalPath),
@@ -3468,10 +3460,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
             Assert.True(File.Exists(sourcePath), label);
             Assert.False(File.Exists(targetPath), label);
             Assert.Equal("upscaled-bytes", await File.ReadAllTextAsync(sourcePath, ct));
-            Assert.Equal(
-                versionBefore,
-                LibraryArchiveMutationGate.GetMutationVersion([notRoot, upscaledRoot])
-            );
+            Assert.Equal(versionBefore, MutationGateTestSupport.Version([notRoot, upscaledRoot]));
         }
     }
 
@@ -3539,7 +3528,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
             );
 
         OriginalArchiveIndex preSnapshot = VersionedOriginalArchiveIndexTestHelper.Create(chapter);
-        long before = LibraryArchiveMutationGate.GetMutationVersion([notRoot, upscaledRoot]);
+        long before = MutationGateTestSupport.Version([notRoot, upscaledRoot]);
 
         Task<UpscaledFileReconciliationResult> task = Task.Run(() =>
             UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
@@ -3557,10 +3546,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
             )
         );
         await writeStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
-        Assert.Equal(
-            before,
-            LibraryArchiveMutationGate.GetMutationVersion([notRoot, upscaledRoot])
-        );
+        Assert.Equal(before, MutationGateTestSupport.Version([notRoot, upscaledRoot]));
         Assert.Equal(1, LibraryArchiveMutationGate.ReferencesFor(notRoot));
 
         Task<LibraryMutationBatch> waiterTask = Task.Run(async () =>
@@ -3579,10 +3565,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
             LibraryMutationBatch waiter = await waiterTask.WaitAsync(TimeSpan.FromSeconds(10), ct)
         )
         {
-            observedByWaiter = LibraryArchiveMutationGate.GetMutationVersion([
-                notRoot,
-                upscaledRoot,
-            ]);
+            observedByWaiter = MutationGateTestSupport.Version([notRoot, upscaledRoot]);
         }
 
         Assert.True(result.IsSatisfied);
@@ -3593,7 +3576,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
         metadata
             .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
             .Returns(Task.FromResult(new ExtractedMetadata("New Series", "Chapter 1", "1")));
-        long beforeNoOp = LibraryArchiveMutationGate.GetMutationVersion([notRoot, upscaledRoot]);
+        long beforeNoOp = MutationGateTestSupport.Version([notRoot, upscaledRoot]);
         UpscaledFileReconciliationResult noOp =
             await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
                 new GenericFileSystem(),
@@ -3611,10 +3594,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
 
         Assert.True(noOp.IsSatisfied);
         Assert.Equal(UpscaledReconciliationStatus.AlreadySatisfied, noOp.Status);
-        Assert.Equal(
-            beforeNoOp,
-            LibraryArchiveMutationGate.GetMutationVersion([notRoot, upscaledRoot])
-        );
+        Assert.Equal(beforeNoOp, MutationGateTestSupport.Version([notRoot, upscaledRoot]));
     }
 
     [Fact]
@@ -3739,7 +3719,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
             .GetSeriesAndTitleFromComicInfoAsync(targetPath)
             .Returns(Task.FromResult(new ExtractedMetadata("Old Series", "Chapter 1", "1")));
         ConfigureWriteWithConfirmedReadback(targetPath);
-        long before = LibraryArchiveMutationGate.GetMutationVersion(libraryRoots);
+        long before = MutationGateTestSupport.Version(libraryRoots);
 
         MetadataEnsureResult updated = await UpscaledChapterFileHelper.EnsureSeriesMetadataAsync(
             _metadataHandling,
@@ -3756,7 +3736,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
         );
 
         Assert.Equal(MetadataEnsureStatus.Updated, updated.Status);
-        long afterWrite = LibraryArchiveMutationGate.GetMutationVersion(libraryRoots);
+        long afterWrite = MutationGateTestSupport.Version(libraryRoots);
         Assert.True(afterWrite > before);
         Assert.NotNull(index.GetMutationStaleReason());
 
@@ -3779,7 +3759,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
         );
 
         Assert.Equal(MetadataEnsureStatus.AlreadyCorrect, noOp.Status);
-        Assert.Equal(afterWrite, LibraryArchiveMutationGate.GetMutationVersion(libraryRoots));
+        Assert.Equal(afterWrite, MutationGateTestSupport.Version(libraryRoots));
     }
 
     [Fact]
@@ -3821,7 +3801,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
         metadata
             .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
             .Returns(Task.FromResult(new ExtractedMetadata("New Series", "Chapter 1", "1")));
-        long before = LibraryArchiveMutationGate.GetMutationVersion([notRoot, upscaledRoot]);
+        long before = MutationGateTestSupport.Version([notRoot, upscaledRoot]);
 
         UpscaledFileReconciliationResult result =
             await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
@@ -3842,9 +3822,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
         Assert.Equal(UpscaledReconciliationStatus.Success, result.Status);
         Assert.False(File.Exists(sourcePath));
         Assert.True(File.Exists(targetPath));
-        Assert.True(
-            LibraryArchiveMutationGate.GetMutationVersion([notRoot, upscaledRoot]) > before
-        );
+        Assert.True(MutationGateTestSupport.Version([notRoot, upscaledRoot]) > before);
     }
 
     private void ConfigureWriteWithConfirmedReadback(string path)

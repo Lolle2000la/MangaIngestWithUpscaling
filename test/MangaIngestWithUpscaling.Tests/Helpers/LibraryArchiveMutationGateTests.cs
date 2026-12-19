@@ -1,5 +1,6 @@
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Shared.Helpers;
+using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.Extensions.Logging;
 
 namespace MangaIngestWithUpscaling.Tests.Helpers;
@@ -43,7 +44,11 @@ public class LibraryArchiveMutationGateTests : IDisposable
                 TestContext.Current.CancellationToken
             );
 
-            await WaitForReferencesAsync(rootA, expected: 1, TestContext.Current.CancellationToken);
+            await LibraryArchiveMutationGate.WaitForReferencesAtLeastAsync(
+                rootA,
+                expected: 1,
+                TestContext.Current.CancellationToken
+            );
             // The waiter rents the entry too (holders plus waiters), so the held key shows two
             // references while the second caller is queued on it.
             Assert.False(secondTask.IsCompleted);
@@ -85,7 +90,11 @@ public class LibraryArchiveMutationGateTests : IDisposable
                 cancellation.Token
             );
 
-            await WaitForReferencesAsync(rootA, expected: 1, TestContext.Current.CancellationToken);
+            await LibraryArchiveMutationGate.WaitForReferencesAtLeastAsync(
+                rootA,
+                expected: 1,
+                TestContext.Current.CancellationToken
+            );
             await cancellation.CancelAsync();
 
             await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await blocked);
@@ -221,7 +230,7 @@ public class LibraryArchiveMutationGateTests : IDisposable
             );
 
             // The alias maps to the same physical gate key as the real root.
-            await WaitForReferencesAsync(
+            await LibraryArchiveMutationGate.WaitForReferencesAtLeastAsync(
                 realRoot,
                 expected: 2,
                 TestContext.Current.CancellationToken
@@ -365,7 +374,7 @@ public class LibraryArchiveMutationGateTests : IDisposable
         string root = CreateRoot("batch-version");
         try
         {
-            long before = LibraryArchiveMutationGate.GetMutationVersion([root]);
+            long before = MutationGateTestSupport.Version([root]);
             var waiterAcquired = new TaskCompletionSource<long>(
                 TaskCreationOptions.RunContinuationsAsynchronously
             );
@@ -378,7 +387,7 @@ public class LibraryArchiveMutationGateTests : IDisposable
             batch.MarkMutationStarting();
             Assert.True(batch.MutationStarted);
             Assert.False(batch.MutationVersionPublished);
-            Assert.Equal(before, LibraryArchiveMutationGate.GetMutationVersion([root]));
+            Assert.Equal(before, MutationGateTestSupport.Version([root]));
 
             Task waiterTask = Task.Run(
                 async () =>
@@ -388,7 +397,7 @@ public class LibraryArchiveMutationGateTests : IDisposable
                             [root],
                             TestContext.Current.CancellationToken
                         );
-                    waiterAcquired.SetResult(LibraryArchiveMutationGate.GetMutationVersion([root]));
+                    waiterAcquired.SetResult(MutationGateTestSupport.Version([root]));
                 },
                 TestContext.Current.CancellationToken
             );
@@ -413,10 +422,7 @@ public class LibraryArchiveMutationGateTests : IDisposable
 
             Assert.True(batch.MutationVersionPublished);
             Assert.True(observedAfterRelease > before);
-            Assert.Equal(
-                observedAfterRelease,
-                LibraryArchiveMutationGate.GetMutationVersion([root])
-            );
+            Assert.Equal(observedAfterRelease, MutationGateTestSupport.Version([root]));
             Assert.False(LibraryArchiveMutationGate.IsTracked(root));
         }
         finally
@@ -432,7 +438,7 @@ public class LibraryArchiveMutationGateTests : IDisposable
         string root = CreateRoot("batch-partial");
         try
         {
-            long before = LibraryArchiveMutationGate.GetMutationVersion([root]);
+            long before = MutationGateTestSupport.Version([root]);
             LibraryMutationBatch batch = await LibraryArchiveMutationGate.AcquireBatchAsync(
                 [root],
                 TestContext.Current.CancellationToken
@@ -453,7 +459,7 @@ public class LibraryArchiveMutationGateTests : IDisposable
             }
 
             Assert.True(batch.MutationVersionPublished);
-            Assert.True(LibraryArchiveMutationGate.GetMutationVersion([root]) > before);
+            Assert.True(MutationGateTestSupport.Version([root]) > before);
             Assert.False(LibraryArchiveMutationGate.IsTracked(root));
         }
         finally
@@ -693,26 +699,6 @@ public class LibraryArchiveMutationGateTests : IDisposable
         if (Directory.Exists(root))
         {
             Directory.Delete(root, recursive: true);
-        }
-    }
-
-    private static async Task WaitForReferencesAsync(
-        string root,
-        int expected,
-        CancellationToken cancellationToken
-    )
-    {
-        DateTime deadline = DateTime.UtcNow.AddSeconds(5);
-        while (LibraryArchiveMutationGate.ReferencesFor(root) != expected)
-        {
-            if (DateTime.UtcNow >= deadline)
-            {
-                throw new TimeoutException(
-                    $"Expected {expected} references for '{root}', observed {LibraryArchiveMutationGate.ReferencesFor(root)}."
-                );
-            }
-
-            await Task.Delay(TimeSpan.FromMilliseconds(10), cancellationToken);
         }
     }
 

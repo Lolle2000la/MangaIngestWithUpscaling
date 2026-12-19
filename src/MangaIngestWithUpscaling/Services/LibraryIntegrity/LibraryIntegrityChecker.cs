@@ -5435,17 +5435,16 @@ public partial class LibraryIntegrityChecker(
                         return false;
                     }
 
-                    bool present = false;
-                    foreach (OriginalArchiveEntry entry in current.Entries)
+                    // HasChapterPath reports "not indexed" for a mutation-stale snapshot, so refuse
+                    // before the absence shortcut would otherwise treat a stale snapshot as a
+                    // successful no-op instead of failing closed like TryRemoveChapterPath.
+                    if (current.GetMutationStaleReason() is not null)
                     {
-                        if (entry.ChapterId == chapterId && EpochPathsMatch(entry.Path, path))
-                        {
-                            present = true;
-                            break;
-                        }
+                        PoisonLocked();
+                        return false;
                     }
 
-                    if (!present)
+                    if (!current.HasChapterPath(chapterId, path))
                     {
                         return true;
                     }
@@ -8252,6 +8251,18 @@ public partial class LibraryIntegrityChecker(
             return;
         }
 
+        if (
+            !await EnsureRootAllowsMutationAsync(
+                library,
+                "canonical original path rebind",
+                scanCache,
+                cancellationToken
+            )
+        )
+        {
+            return;
+        }
+
         (
             OriginalArchiveIndex? rebindIndex,
             LibraryScanCache.LibraryMutationCommitEpoch? rebindEpoch
@@ -10422,8 +10433,8 @@ public partial class LibraryIntegrityChecker(
         }
         finally
         {
-            // Reflection-invoked tests call this method directly; release any epoch/gate the
-            // orphan scan acquired (and dispose a locally created cache) before returning.
+            // Callers or tests may invoke this method directly; release any epoch/gate it
+            // acquired (and dispose a locally created cache) before returning.
             try
             {
                 if (ownsOrphanScanCache)

@@ -121,7 +121,7 @@ public class ChapterMergeRevertGateTests : IAsyncDisposable
         (Chapter chapter, string mergedPath, ChapterMergeRevertService service) =
             await ArrangeAsync(upscaled: false);
         string?[] roots = [_notUpscaledDir, _upscaledDir];
-        long versionBefore = LibraryArchiveMutationGate.GetMutationVersion(roots);
+        long versionBefore = MutationGateTestSupport.Version(roots);
         using LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
             roots,
             TestContext.Current.CancellationToken
@@ -151,7 +151,7 @@ public class ChapterMergeRevertGateTests : IAsyncDisposable
         Assert.False(File.Exists(mergedPath));
         Assert.Equal(
             versionBefore + ChapterMergeMutationTestSupport.VersionIncrement(roots),
-            LibraryArchiveMutationGate.GetMutationVersion(roots)
+            MutationGateTestSupport.Version(roots)
         );
         Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(_notUpscaledDir));
     }
@@ -163,7 +163,7 @@ public class ChapterMergeRevertGateTests : IAsyncDisposable
         (Chapter chapter, string mergedPath, ChapterMergeRevertService service) =
             await ArrangeAsync(upscaled: false);
         string?[] roots = [_notUpscaledDir, _upscaledDir];
-        long versionBefore = LibraryArchiveMutationGate.GetMutationVersion(roots);
+        long versionBefore = MutationGateTestSupport.Version(roots);
         LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
             roots,
             TestContext.Current.CancellationToken
@@ -194,7 +194,7 @@ public class ChapterMergeRevertGateTests : IAsyncDisposable
         // One bump from the simulated completed writer epoch and one from revert's own mutation.
         Assert.Equal(
             versionBefore + (2 * ChapterMergeMutationTestSupport.VersionIncrement(roots)),
-            LibraryArchiveMutationGate.GetMutationVersion(roots)
+            MutationGateTestSupport.Version(roots)
         );
         Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(_notUpscaledDir));
     }
@@ -352,7 +352,7 @@ public class ChapterMergeRevertSaveAndSafetyTests : IAsyncDisposable
         ChapterMergeRevertService service = CreateService(failingContext);
 
         string?[] roots = [_notUpscaledDir, _upscaledDir];
-        long versionBefore = LibraryArchiveMutationGate.GetMutationVersion(roots);
+        long versionBefore = MutationGateTestSupport.Version(roots);
         await Assert.ThrowsAsync<IOException>(() =>
             service.RevertMergedChapterAsync(loadedChapter, TestContext.Current.CancellationToken)
         );
@@ -361,7 +361,7 @@ public class ChapterMergeRevertSaveAndSafetyTests : IAsyncDisposable
         // advance the mutation version and release the library gate.
         Assert.Equal(
             versionBefore + ChapterMergeMutationTestSupport.VersionIncrement(roots),
-            LibraryArchiveMutationGate.GetMutationVersion(roots)
+            MutationGateTestSupport.Version(roots)
         );
         Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(_notUpscaledDir));
         Assert.True(File.Exists(mergedPath));

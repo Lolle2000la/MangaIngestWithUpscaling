@@ -242,7 +242,7 @@ public class CbzCleanupHelpersTests : IDisposable
         CancellationToken ct = TestContext.Current.CancellationToken;
         CreateChapter(("page001.jpg", FirstPageBytes), ("page002.jpg", SecondPageBytes));
         string?[] roots = [_chapterDir];
-        long before = LibraryArchiveMutationGate.GetMutationVersion(roots);
+        long before = Version(roots);
         LibraryMutationBatch batch = await LibraryArchiveMutationGate.AcquireBatchAsync(roots, ct);
         try
         {
@@ -258,7 +258,7 @@ public class CbzCleanupHelpersTests : IDisposable
             Assert.True(batch.MutationStarted);
             Assert.False(batch.MutationVersionPublished);
             // The batch publishes only while its gate is still held, on dispose.
-            Assert.Equal(before, LibraryArchiveMutationGate.GetMutationVersion(roots));
+            Assert.Equal(before, Version(roots));
             using var archive = ZipFile.OpenRead(_cbzPath);
             Assert.Equal(["page002.jpg"], archive.Entries.Select(e => e.FullName).OrderBy(n => n));
             AssertNoTempSibling();
@@ -269,7 +269,7 @@ public class CbzCleanupHelpersTests : IDisposable
         }
 
         Assert.True(batch.MutationVersionPublished);
-        Assert.Equal(before + 1, LibraryArchiveMutationGate.GetMutationVersion(roots));
+        Assert.Equal(before + 1, Version(roots));
         Assert.False(LibraryArchiveMutationGate.IsTracked(_chapterDir));
     }
 
@@ -280,7 +280,7 @@ public class CbzCleanupHelpersTests : IDisposable
         CreateChapter(("page001.jpg", FirstPageBytes), ("page002.jpg", SecondPageBytes));
         byte[] beforeBytes = File.ReadAllBytes(_cbzPath);
         string?[] roots = [_chapterDir];
-        long beforeVersion = LibraryArchiveMutationGate.GetMutationVersion(roots);
+        long beforeVersion = Version(roots);
         LibraryMutationBatch batch = await LibraryArchiveMutationGate.AcquireBatchAsync(roots, ct);
         try
         {
@@ -296,7 +296,7 @@ public class CbzCleanupHelpersTests : IDisposable
             Assert.False(removed);
             Assert.False(batch.MutationStarted);
             Assert.False(batch.MutationVersionPublished);
-            Assert.Equal(beforeVersion, LibraryArchiveMutationGate.GetMutationVersion(roots));
+            Assert.Equal(beforeVersion, Version(roots));
             Assert.Equal(beforeBytes, File.ReadAllBytes(_cbzPath));
             AssertNoTempSibling();
         }
@@ -306,7 +306,7 @@ public class CbzCleanupHelpersTests : IDisposable
         }
 
         Assert.False(batch.MutationVersionPublished);
-        Assert.Equal(beforeVersion, LibraryArchiveMutationGate.GetMutationVersion(roots));
+        Assert.Equal(beforeVersion, Version(roots));
         Assert.False(LibraryArchiveMutationGate.IsTracked(_chapterDir));
     }
 
@@ -318,7 +318,7 @@ public class CbzCleanupHelpersTests : IDisposable
         byte[] beforeBytes = File.ReadAllBytes(_cbzPath);
         _fileSystem.FailOnMove = true;
         string?[] roots = [_chapterDir];
-        long beforeVersion = LibraryArchiveMutationGate.GetMutationVersion(roots);
+        long beforeVersion = Version(roots);
         LibraryMutationBatch batch = await LibraryArchiveMutationGate.AcquireBatchAsync(roots, ct);
         try
         {
@@ -335,7 +335,7 @@ public class CbzCleanupHelpersTests : IDisposable
             Assert.False(removed);
             Assert.True(batch.MutationStarted);
             Assert.False(batch.MutationVersionPublished);
-            Assert.Equal(beforeVersion, LibraryArchiveMutationGate.GetMutationVersion(roots));
+            Assert.Equal(beforeVersion, Version(roots));
             Assert.Equal(beforeBytes, File.ReadAllBytes(_cbzPath));
             AssertNoTempSibling();
         }
@@ -345,7 +345,7 @@ public class CbzCleanupHelpersTests : IDisposable
         }
 
         Assert.True(batch.MutationVersionPublished);
-        Assert.Equal(beforeVersion + 1, LibraryArchiveMutationGate.GetMutationVersion(roots));
+        Assert.Equal(beforeVersion + 1, Version(roots));
         Assert.False(LibraryArchiveMutationGate.IsTracked(_chapterDir));
     }
 
@@ -356,7 +356,7 @@ public class CbzCleanupHelpersTests : IDisposable
         CreateChapter(("page001.jpg", FirstPageBytes), ("page002.jpg", SecondPageBytes));
         byte[] beforeBytes = File.ReadAllBytes(_cbzPath);
         string?[] roots = [_libraryRoot];
-        long before = LibraryArchiveMutationGate.GetMutationVersion(roots);
+        long before = Version(roots);
         LibraryMutationBatch batch = await LibraryArchiveMutationGate.AcquireBatchAsync(roots, ct);
         try
         {
@@ -371,7 +371,7 @@ public class CbzCleanupHelpersTests : IDisposable
             Assert.False(removed);
             Assert.False(batch.MutationStarted);
             Assert.False(batch.MutationVersionPublished);
-            Assert.Equal(before, LibraryArchiveMutationGate.GetMutationVersion(roots));
+            Assert.Equal(before, Version(roots));
             Assert.Equal(beforeBytes, File.ReadAllBytes(_cbzPath));
             Assert.Empty(_fileSystem.Moves);
         }
@@ -381,7 +381,7 @@ public class CbzCleanupHelpersTests : IDisposable
         }
 
         Assert.False(batch.MutationVersionPublished);
-        Assert.Equal(before, LibraryArchiveMutationGate.GetMutationVersion(roots));
+        Assert.Equal(before, Version(roots));
     }
 
     [Fact]
@@ -389,7 +389,7 @@ public class CbzCleanupHelpersTests : IDisposable
     {
         CreateChapter(("page001.jpg", FirstPageBytes), ("page002.jpg", SecondPageBytes));
         byte[] beforeBytes = File.ReadAllBytes(_cbzPath);
-        long before = LibraryArchiveMutationGate.GetMutationVersion([_chapterDir]);
+        long before = Version([_chapterDir]);
 
         bool removed = await CbzCleanupHelpers.TryRemoveImageByNameAsync(
             _cbzPath,
@@ -400,7 +400,7 @@ public class CbzCleanupHelpersTests : IDisposable
         );
 
         Assert.False(removed);
-        Assert.Equal(before, LibraryArchiveMutationGate.GetMutationVersion([_chapterDir]));
+        Assert.Equal(before, Version([_chapterDir]));
         Assert.Equal(beforeBytes, File.ReadAllBytes(_cbzPath));
         Assert.Empty(_fileSystem.Moves);
         AssertNoTempSibling();
@@ -414,10 +414,10 @@ public class CbzCleanupHelpersTests : IDisposable
         CreateChapter(("page001.jpg", FirstPageBytes), ("page002.jpg", SecondPageBytes));
         byte[] beforeBytes = File.ReadAllBytes(_cbzPath);
         string?[] roots = [_chapterDir];
-        long before = LibraryArchiveMutationGate.GetMutationVersion(roots);
+        long before = Version(roots);
         LibraryMutationBatch batch = await LibraryArchiveMutationGate.AcquireBatchAsync(roots, ct);
         batch.Dispose();
-        long afterDispose = LibraryArchiveMutationGate.GetMutationVersion(roots);
+        long afterDispose = Version(roots);
 
         bool removed = await CbzCleanupHelpers.TryRemoveImageByNameAsync(
             _cbzPath,
@@ -428,13 +428,16 @@ public class CbzCleanupHelpersTests : IDisposable
         );
 
         Assert.False(removed);
-        Assert.Equal(afterDispose, LibraryArchiveMutationGate.GetMutationVersion(roots));
+        Assert.Equal(afterDispose, Version(roots));
         Assert.Equal(before, afterDispose);
         Assert.Equal(beforeBytes, File.ReadAllBytes(_cbzPath));
         Assert.Empty(_fileSystem.Moves);
         AssertNoTempSibling();
         Assert.False(ChapterArchiveWriteGate.IsTracked(_cbzPath));
     }
+
+    private static long Version(IEnumerable<string?> roots) =>
+        LibraryArchiveMutationGate.GetMutationVersions(roots).Values.Sum();
 
     private void CreateChapter(params (string Name, byte[] Data)[] entries)
     {

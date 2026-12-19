@@ -4,6 +4,7 @@ using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
+using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.Extensions.Logging;
 using NSubstitute;
 
@@ -1719,12 +1720,12 @@ public class ArchiveMutationBoundaryTests : IDisposable
         Chapter chapter = CreateVersionedChapter(root);
         OriginalArchiveIndex deleteSnapshot = OriginalArchiveIndex.FromSingleChapter(chapter, root);
         OriginalArchiveIndex moveSnapshot = OriginalArchiveIndex.FromSingleChapter(chapter, root);
-        long versionBefore = LibraryArchiveMutationGate.GetMutationVersion([root]);
+        long versionBefore = MutationGateTestSupport.Version([root]);
         Assert.Equal(versionBefore, deleteSnapshot.LibraryMutationVersion);
         Assert.Equal(versionBefore, moveSnapshot.LibraryMutationVersion);
 
         LibraryArchiveMutationGate.MarkLibraryMutated([root]);
-        Assert.True(LibraryArchiveMutationGate.GetMutationVersion([root]) > versionBefore);
+        Assert.True(MutationGateTestSupport.Version([root]) > versionBefore);
 
         string deleteVictim = CreateFileUnderRoot(
             root,
@@ -1930,7 +1931,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
         Chapter chapter = CreateVersionedChapter(root);
         LibraryArchiveMutationGate.MarkLibraryMutated([root]);
 
-        long currentRootVersion = LibraryArchiveMutationGate.GetMutationVersion([root]);
+        long currentRootVersion = MutationGateTestSupport.Version([root]);
         Assert.True(currentRootVersion > 0);
         OriginalArchiveIndex postMark = OriginalArchiveIndex.FromSingleChapter(chapter, root);
         Assert.Equal(currentRootVersion, postMark.LibraryMutationVersion);
@@ -2110,7 +2111,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
             root
         );
         Assert.Equal(
-            LibraryArchiveMutationGate.GetMutationVersion([root]),
+            MutationGateTestSupport.Version([root]),
             currentSnapshot.LibraryMutationVersion
         );
         Assert.False(currentSnapshot.IsStale);
@@ -2174,10 +2175,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
 
         Assert.True(combined.IsComplete);
         Assert.False(combined.IsStale);
-        Assert.Equal(
-            LibraryArchiveMutationGate.GetMutationVersion([root]),
-            combined.LibraryMutationVersion
-        );
+        Assert.Equal(MutationGateTestSupport.Version([root]), combined.LibraryMutationVersion);
         Assert.Contains(combined.Entries, entry => entry.Path == firstPath);
         Assert.Contains(combined.Entries, entry => entry.Path == secondPath);
         string victim = CreateFileUnderRoot(
@@ -2211,26 +2209,21 @@ public class ArchiveMutationBoundaryTests : IDisposable
             firstChapter,
             root
         );
-        long versionBefore = LibraryArchiveMutationGate.GetMutationVersion([root]);
+        long versionBefore = MutationGateTestSupport.Version([root]);
         LibraryArchiveMutationGate.MarkLibraryMutated([root]);
-        Assert.True(LibraryArchiveMutationGate.GetMutationVersion([root]) > versionBefore);
+        Assert.True(MutationGateTestSupport.Version([root]) > versionBefore);
         OriginalArchiveIndex currentSecond = OriginalArchiveIndex.FromSingleChapter(
             secondChapter,
             root
         );
-        Assert.Equal(
-            LibraryArchiveMutationGate.GetMutationVersion([root]),
-            currentSecond.LibraryMutationVersion
-        );
+        Assert.Equal(MutationGateTestSupport.Version([root]), currentSecond.LibraryMutationVersion);
 
         OriginalArchiveIndex combined = OriginalArchiveIndex.Combine(staleFirst, currentSecond);
 
         Assert.True(combined.IsComplete);
         Assert.False(combined.IsStale);
         Assert.Equal(staleFirst.LibraryMutationVersion, combined.LibraryMutationVersion);
-        Assert.True(
-            combined.LibraryMutationVersion < LibraryArchiveMutationGate.GetMutationVersion([root])
-        );
+        Assert.True(combined.LibraryMutationVersion < MutationGateTestSupport.Version([root]));
         string victim = CreateFileUnderRoot(
             root,
             Path.Combine("Series", "StaleCombinedVictim.cbz"),
@@ -2267,7 +2260,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
         );
         Chapter chapter = CreateVersionedChapter(root);
         LibraryArchiveMutationGate.MarkLibraryMutated([root]);
-        long rootVersion = LibraryArchiveMutationGate.GetMutationVersion([root]);
+        long rootVersion = MutationGateTestSupport.Version([root]);
 
         OriginalArchiveIndex unversioned = OriginalArchiveIndex.FromEntries([
             new OriginalArchiveEntry(chapter.Id, originalPath),
@@ -2323,15 +2316,15 @@ public class ArchiveMutationBoundaryTests : IDisposable
         OriginalArchiveIndex staleA = OriginalArchiveIndex.FromSingleChapter(chapterA, rootA);
         OriginalArchiveIndex bumpableA = OriginalArchiveIndex.FromSingleChapter(chapterA, rootA);
         OriginalArchiveIndex snapshotB = OriginalArchiveIndex.FromSingleChapter(chapterB, rootB);
-        long versionABefore = LibraryArchiveMutationGate.GetMutationVersion([rootA]);
-        long versionBBefore = LibraryArchiveMutationGate.GetMutationVersion([rootB]);
+        long versionABefore = MutationGateTestSupport.Version([rootA]);
+        long versionBBefore = MutationGateTestSupport.Version([rootB]);
         Assert.Equal(versionABefore, staleA.LibraryMutationVersion);
         Assert.Equal(versionBBefore, snapshotB.LibraryMutationVersion);
 
         LibraryArchiveMutationGate.MarkLibraryMutated([rootB]);
 
-        Assert.Equal(versionABefore, LibraryArchiveMutationGate.GetMutationVersion([rootA]));
-        Assert.True(LibraryArchiveMutationGate.GetMutationVersion([rootB]) > versionBBefore);
+        Assert.Equal(versionABefore, MutationGateTestSupport.Version([rootA]));
+        Assert.True(MutationGateTestSupport.Version([rootB]) > versionBBefore);
         Assert.False(
             LibraryArchiveMutationGate.HasMutationVersionChanged(staleA.LibraryMutationVersions)
         );
@@ -2375,7 +2368,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
         Assert.True(File.Exists(victimB));
 
         LibraryArchiveMutationGate.MarkLibraryMutated([rootA]);
-        Assert.True(LibraryArchiveMutationGate.GetMutationVersion([rootA]) > versionABefore);
+        Assert.True(MutationGateTestSupport.Version([rootA]) > versionABefore);
         Assert.True(
             LibraryArchiveMutationGate.HasMutationVersionChanged(bumpableA.LibraryMutationVersions)
         );
@@ -2899,8 +2892,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
         // Releasing the batch published the mutation version before releasing the library gate.
         Assert.True(held.MutationVersionPublished);
         Assert.True(
-            LibraryArchiveMutationGate.GetMutationVersion([root])
-                > currentDeleteSnapshot.LibraryMutationVersion
+            MutationGateTestSupport.Version([root]) > currentDeleteSnapshot.LibraryMutationVersion
         );
     }
 
@@ -2916,7 +2908,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
             "original"u8.ToArray()
         );
         Chapter chapter = CreateVersionedChapter(root, 1, "Series", "Original.cbz");
-        long unrelatedBefore = LibraryArchiveMutationGate.GetMutationVersion([unrelatedRoot]);
+        long unrelatedBefore = MutationGateTestSupport.Version([unrelatedRoot]);
         var fs = new GenericFileSystem();
 
         // Move boundary: complete mutation bumps the captured root version and makes an external
@@ -2926,7 +2918,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
             chapter,
             root
         );
-        long beforeMove = LibraryArchiveMutationGate.GetMutationVersion([root]);
+        long beforeMove = MutationGateTestSupport.Version([root]);
         string moveSource = CreateFileUnderRoot(
             root,
             Path.Combine("up", "Source.cbz"),
@@ -2945,11 +2937,8 @@ public class ArchiveMutationBoundaryTests : IDisposable
             cancellationToken: TestContext.Current.CancellationToken
         );
         Assert.Equal(ArchiveMutationDecision.Proceed, moveDecision.Action);
-        Assert.True(LibraryArchiveMutationGate.GetMutationVersion([root]) > beforeMove);
-        Assert.Equal(
-            unrelatedBefore,
-            LibraryArchiveMutationGate.GetMutationVersion([unrelatedRoot])
-        );
+        Assert.True(MutationGateTestSupport.Version([root]) > beforeMove);
+        Assert.Equal(unrelatedBefore, MutationGateTestSupport.Version([unrelatedRoot]));
 
         string staleVictim = CreateFileUnderRoot(
             root,
@@ -2972,7 +2961,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
 
         // Delete boundary with deterministic observer proving the version was published before the
         // gate was released to a queued waiter.
-        long deleteBefore = LibraryArchiveMutationGate.GetMutationVersion([root]);
+        long deleteBefore = MutationGateTestSupport.Version([root]);
         string deleteVictim = CreateFileUnderRoot(
             root,
             Path.Combine("archive", "DeleteVictim.cbz"),
@@ -2998,9 +2987,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
                                 [root],
                                 TestContext.Current.CancellationToken
                             );
-                        versionObservedByWaiter = LibraryArchiveMutationGate.GetMutationVersion([
-                            root,
-                        ]);
+                        versionObservedByWaiter = MutationGateTestSupport.Version([root]);
                     },
                     TestContext.Current.CancellationToken
                 );
@@ -3019,15 +3006,12 @@ public class ArchiveMutationBoundaryTests : IDisposable
         Assert.Equal(ArchiveMutationDecision.Proceed, deleteDecision.Action);
         Assert.NotNull(waiterTask);
         await waiterTask!.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
-        Assert.True(LibraryArchiveMutationGate.GetMutationVersion([root]) > deleteBefore);
-        Assert.Equal(
-            LibraryArchiveMutationGate.GetMutationVersion([root]),
-            versionObservedByWaiter
-        );
+        Assert.True(MutationGateTestSupport.Version([root]) > deleteBefore);
+        Assert.Equal(MutationGateTestSupport.Version([root]), versionObservedByWaiter);
         Assert.False(File.Exists(deleteVictim));
 
         // Publish boundary: destination-missing publish bumps the version too.
-        long publishBefore = LibraryArchiveMutationGate.GetMutationVersion([root]);
+        long publishBefore = MutationGateTestSupport.Version([root]);
         string stagedPath = CreateFileUnderRoot(
             root,
             Path.Combine("up", "PublishStaged.cbz"),
@@ -3054,11 +3038,8 @@ public class ArchiveMutationBoundaryTests : IDisposable
                 TestContext.Current.CancellationToken
             );
         Assert.True(publishResult.IsSatisfied, publishResult.Reason);
-        Assert.True(LibraryArchiveMutationGate.GetMutationVersion([root]) > publishBefore);
-        Assert.Equal(
-            unrelatedBefore,
-            LibraryArchiveMutationGate.GetMutationVersion([unrelatedRoot])
-        );
+        Assert.True(MutationGateTestSupport.Version([root]) > publishBefore);
+        Assert.Equal(unrelatedBefore, MutationGateTestSupport.Version([unrelatedRoot]));
     }
 
     [Fact]
@@ -3078,9 +3059,9 @@ public class ArchiveMutationBoundaryTests : IDisposable
         Chapter sourceChapter = CreateVersionedChapter(sourceRoot, 1, "Series", "Ch1.cbz");
         Chapter targetChapter = CreateVersionedChapter(targetRoot, 2, "Series", "Ch2.cbz");
         var fs = new GenericFileSystem();
-        long sourceBefore = LibraryArchiveMutationGate.GetMutationVersion([sourceRoot]);
-        long targetBefore = LibraryArchiveMutationGate.GetMutationVersion([targetRoot]);
-        long unrelatedBefore = LibraryArchiveMutationGate.GetMutationVersion([unrelatedRoot]);
+        long sourceBefore = MutationGateTestSupport.Version([sourceRoot]);
+        long targetBefore = MutationGateTestSupport.Version([targetRoot]);
+        long unrelatedBefore = MutationGateTestSupport.Version([unrelatedRoot]);
 
         OriginalArchiveIndex sourceSnapshot = OriginalArchiveIndex.FromSingleChapter(
             sourceChapter,
@@ -3107,12 +3088,9 @@ public class ArchiveMutationBoundaryTests : IDisposable
             cancellationToken: TestContext.Current.CancellationToken
         );
         Assert.Equal(ArchiveMutationDecision.Proceed, moveDecision.Action);
-        Assert.True(LibraryArchiveMutationGate.GetMutationVersion([sourceRoot]) > sourceBefore);
-        Assert.True(LibraryArchiveMutationGate.GetMutationVersion([targetRoot]) > targetBefore);
-        Assert.Equal(
-            unrelatedBefore,
-            LibraryArchiveMutationGate.GetMutationVersion([unrelatedRoot])
-        );
+        Assert.True(MutationGateTestSupport.Version([sourceRoot]) > sourceBefore);
+        Assert.True(MutationGateTestSupport.Version([targetRoot]) > targetBefore);
+        Assert.Equal(unrelatedBefore, MutationGateTestSupport.Version([unrelatedRoot]));
 
         string targetVictim = CreateFileUnderRoot(
             targetRoot,
@@ -3133,8 +3111,8 @@ public class ArchiveMutationBoundaryTests : IDisposable
         Assert.True(File.Exists(targetVictim));
 
         // Restore back to the source root and assert both roots bump again.
-        long sourceBeforeRestore = LibraryArchiveMutationGate.GetMutationVersion([sourceRoot]);
-        long targetBeforeRestore = LibraryArchiveMutationGate.GetMutationVersion([targetRoot]);
+        long sourceBeforeRestore = MutationGateTestSupport.Version([sourceRoot]);
+        long targetBeforeRestore = MutationGateTestSupport.Version([targetRoot]);
         OriginalArchiveIndex restoreOriginalSnapshot = OriginalArchiveIndex.FromSingleChapter(
             sourceChapter,
             sourceRoot
@@ -3157,12 +3135,8 @@ public class ArchiveMutationBoundaryTests : IDisposable
                 cancellationToken: TestContext.Current.CancellationToken
             );
         Assert.Equal(ArchiveMutationDecision.Proceed, restoreDecision.Action);
-        Assert.True(
-            LibraryArchiveMutationGate.GetMutationVersion([sourceRoot]) > sourceBeforeRestore
-        );
-        Assert.True(
-            LibraryArchiveMutationGate.GetMutationVersion([targetRoot]) > targetBeforeRestore
-        );
+        Assert.True(MutationGateTestSupport.Version([sourceRoot]) > sourceBeforeRestore);
+        Assert.True(MutationGateTestSupport.Version([targetRoot]) > targetBeforeRestore);
         Assert.False(File.Exists(targetPath));
         Assert.True(File.Exists(sourcePath));
     }
@@ -3180,7 +3154,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
         string targetPath = Path.Combine(root, "up", "PartialTarget.cbz");
         Chapter chapter = CreateVersionedChapter(root);
         OriginalArchiveIndex snapshot = OriginalArchiveIndex.FromSingleChapter(chapter, root);
-        long before = LibraryArchiveMutationGate.GetMutationVersion([root]);
+        long before = MutationGateTestSupport.Version([root]);
 
         ArchiveDecision decision = await ArchiveMutationBoundary.MoveFileAsync(
             new MoveThenThrowFileSystem(new GenericFileSystem()),
@@ -3195,7 +3169,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
         );
 
         Assert.Equal(ArchiveMutationDecision.Preserve, decision.Action);
-        Assert.True(LibraryArchiveMutationGate.GetMutationVersion([root]) > before);
+        Assert.True(MutationGateTestSupport.Version([root]) > before);
         Assert.False(LibraryArchiveMutationGate.IsTracked(root));
         Assert.True(File.Exists(targetPath));
         Assert.False(File.Exists(sourcePath));
@@ -3305,7 +3279,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
             "archive"u8.ToArray()
         );
         Chapter chapter = CreateVersionedChapter(root);
-        long before = LibraryArchiveMutationGate.GetMutationVersion([root]);
+        long before = MutationGateTestSupport.Version([root]);
 
         _metadata
             .GetSeriesAndTitleFromComicInfoAsync(path)
@@ -3322,7 +3296,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
             libraryRoots: [root]
         );
         Assert.Equal(MetadataEnsureStatus.AlreadyCorrect, noOp.Status);
-        Assert.Equal(before, LibraryArchiveMutationGate.GetMutationVersion([root]));
+        Assert.Equal(before, MutationGateTestSupport.Version([root]));
         Assert.False(LibraryArchiveMutationGate.IsTracked(root));
 
         _metadata
@@ -3341,10 +3315,10 @@ public class ArchiveMutationBoundaryTests : IDisposable
             libraryRoots: [root]
         );
         Assert.Equal(MetadataEnsureStatus.Updated, updated.Status);
-        Assert.True(LibraryArchiveMutationGate.GetMutationVersion([root]) > before);
+        Assert.True(MutationGateTestSupport.Version([root]) > before);
         Assert.False(LibraryArchiveMutationGate.IsTracked(root));
 
-        long afterUpdate = LibraryArchiveMutationGate.GetMutationVersion([root]);
+        long afterUpdate = MutationGateTestSupport.Version([root]);
         MetadataEnsureResult unversioned = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
             _metadata,
             _logger,
@@ -3359,7 +3333,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
             libraryRoots: [root]
         );
         Assert.Equal(MetadataEnsureStatus.Failed, unversioned.Status);
-        Assert.Equal(afterUpdate, LibraryArchiveMutationGate.GetMutationVersion([root]));
+        Assert.Equal(afterUpdate, MutationGateTestSupport.Version([root]));
         Assert.False(LibraryArchiveMutationGate.IsTracked(root));
     }
 
@@ -3378,7 +3352,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
             .GetSeriesAndTitleFromComicInfoAsync(path)
             .Returns(Task.FromResult(new ExtractedMetadata("Old", "Chapter 1", "1")));
         ConfigureWriteWithConfirmedReadback(path);
-        long before = LibraryArchiveMutationGate.GetMutationVersion([root]);
+        long before = MutationGateTestSupport.Version([root]);
 
         await using LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
             [root],
@@ -3402,11 +3376,11 @@ public class ArchiveMutationBoundaryTests : IDisposable
         Assert.Equal(MetadataEnsureStatus.Updated, result.Status);
         Assert.True(held.MutationStarted);
         Assert.Equal(1, LibraryArchiveMutationGate.ReferencesFor(root));
-        Assert.Equal(before, LibraryArchiveMutationGate.GetMutationVersion([root]));
+        Assert.Equal(before, MutationGateTestSupport.Version([root]));
 
         held.Dispose();
         Assert.True(held.MutationVersionPublished);
-        Assert.True(LibraryArchiveMutationGate.GetMutationVersion([root]) > before);
+        Assert.True(MutationGateTestSupport.Version([root]) > before);
         Assert.False(LibraryArchiveMutationGate.IsTracked(root));
     }
 

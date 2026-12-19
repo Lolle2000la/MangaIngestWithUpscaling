@@ -3897,7 +3897,7 @@ public class MangaMetadataChangerTests : IAsyncDisposable
                 referencesDuringWrite = LibraryArchiveMutationGate.ReferencesFor(
                     library.NotUpscaledLibraryPath
                 );
-                versionDuringWrite = LibraryArchiveMutationGate.GetMutationVersion([
+                versionDuringWrite = MutationGateTestSupport.Version([
                     library.NotUpscaledLibraryPath,
                     library.UpscaledLibraryPath,
                 ]);
@@ -3915,7 +3915,7 @@ public class MangaMetadataChangerTests : IAsyncDisposable
         var changer = CreateMetadataChanger(_mockFileSystem, metadata);
         string notRoot = library.NotUpscaledLibraryPath!;
         string upscaledRoot = library.UpscaledLibraryPath!;
-        long versionBefore = LibraryArchiveMutationGate.GetMutationVersion([notRoot, upscaledRoot]);
+        long versionBefore = MutationGateTestSupport.Version([notRoot, upscaledRoot]);
 
         await using LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
             [notRoot, upscaledRoot],
@@ -3939,9 +3939,7 @@ public class MangaMetadataChangerTests : IAsyncDisposable
         Assert.Equal(newTitle, manga.PrimaryTitle);
         Assert.Equal(1, referencesDuringWrite);
         Assert.Equal(versionBefore, versionDuringWrite);
-        Assert.True(
-            LibraryArchiveMutationGate.GetMutationVersion([notRoot, upscaledRoot]) > versionBefore
-        );
+        Assert.True(MutationGateTestSupport.Version([notRoot, upscaledRoot]) > versionBefore);
         _mockFileSystem.Received().Move(chapterPath, newChapterPath, false);
     }
 

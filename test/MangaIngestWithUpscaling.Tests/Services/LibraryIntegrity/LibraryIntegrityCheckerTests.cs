@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Data.Common;
 using System.IO.Compression;
+using System.Reflection;
 using System.Text;
 using MangaIngestWithUpscaling.Configuration;
 using MangaIngestWithUpscaling.Data;
@@ -6164,6 +6165,84 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
         await _metadata
             .DidNotReceive()
             .WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>());
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task EnsureChapterPathMatchesCanonicalAsync_RootPolicyRefusal_PreservesRowPathAndDoesNotAcquireEpoch()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using ApplicationDbContext ctx = _db.CreateContext();
+        string temp = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string notRoot = Path.Combine(temp, "orig");
+            string upscaledRoot = Path.Combine(temp, "up");
+            Directory.CreateDirectory(notRoot);
+            Directory.CreateDirectory(upscaledRoot);
+            var lib = new Library
+            {
+                Name = "Lib",
+                NotUpscaledLibraryPath = notRoot,
+                UpscaledLibraryPath = upscaledRoot,
+            };
+            var manga = new Manga { PrimaryTitle = "New Title", Library = lib };
+            manga.OtherTitles.Add(new MangaAlternativeTitle { Title = "Old Title", Manga = manga });
+            string oldRelative = Path.Combine("Old Title", "Ch1.cbz");
+            string canonicalRelative = Path.Combine("New Title", "Ch1.cbz");
+            string oldOriginal = Path.Combine(notRoot, oldRelative);
+            string canonicalOriginal = Path.Combine(notRoot, canonicalRelative);
+            Directory.CreateDirectory(Path.GetDirectoryName(oldOriginal)!);
+            Directory.CreateDirectory(Path.GetDirectoryName(canonicalOriginal)!);
+            await File.WriteAllTextAsync(oldOriginal, "same original", ct);
+            await File.WriteAllTextAsync(canonicalOriginal, "same original", ct);
+            var chapter = new Chapter
+            {
+                FileName = "Ch1.cbz",
+                RelativePath = oldRelative,
+                Manga = manga,
+                IsUpscaled = false,
+            };
+            manga.Chapters.Add(chapter);
+            lib.MangaSeries.Add(manga);
+            ctx.Libraries.Add(lib);
+            await ctx.SaveChangesAsync(ct);
+
+            // Make the mutation-time root policy refuse: the upscaled root is missing even though
+            // the identical old/canonical originals would otherwise allow the rebind.
+            Directory.Delete(upscaledRoot);
+            long versionBefore = MutationGateTestSupport.Version([notRoot, upscaledRoot]);
+            var logger = new CapturingLogger<LibraryIntegrityChecker>();
+            LibraryIntegrityChecker checker = CreateChecker(ctx, new GenericFileSystem(), logger);
+            MethodInfo? canonicalRebind = typeof(LibraryIntegrityChecker).GetMethod(
+                "EnsureChapterPathMatchesCanonicalAsync",
+                BindingFlags.Instance | BindingFlags.NonPublic
+            );
+            Assert.NotNull(canonicalRebind);
+
+            Task? invocation =
+                canonicalRebind!.Invoke(checker, [ctx, lib, chapter, canonicalRelative, null, ct])
+                as Task;
+            Assert.NotNull(invocation);
+            await invocation!;
+
+            Assert.Equal(oldRelative, chapter.RelativePath);
+            Assert.Equal(0, checker.MutationEpochCreateCount);
+            Assert.Equal(versionBefore, MutationGateTestSupport.Version([notRoot, upscaledRoot]));
+            Assert.True(File.Exists(oldOriginal));
+            Assert.True(File.Exists(canonicalOriginal));
+            Assert.Contains(logger.Entries, entry =>
+                entry.Level == LogLevel.Warning
+                && entry.Message.Contains(
+                    "Refusing canonical original path rebind",
+                    StringComparison.Ordinal
+                )
+            );
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
     }
 
     [Theory]
@@ -14681,10 +14760,8 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 .FindAllChaptersAt(upscaledRoot, null, Arg.Any<CancellationToken>())
                 .Returns(AsyncEnumerable.Empty<FoundChapter>());
 
-            long rootVersionBefore = LibraryArchiveMutationGate.GetMutationVersion([notRoot]);
-            long upscaledVersionBefore = LibraryArchiveMutationGate.GetMutationVersion([
-                upscaledRoot,
-            ]);
+            long rootVersionBefore = MutationGateTestSupport.Version([notRoot]);
+            long upscaledVersionBefore = MutationGateTestSupport.Version([upscaledRoot]);
             OriginalArchiveIndex preEpochNoLoader = OriginalArchiveIndex.FromSingleChapter(
                 chapter,
                 notRoot
@@ -14705,13 +14782,8 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
 
             Assert.True(changed);
             Assert.Equal(1, checker.MutationEpochCreateCount);
-            Assert.True(
-                LibraryArchiveMutationGate.GetMutationVersion([notRoot]) > rootVersionBefore
-            );
-            Assert.True(
-                LibraryArchiveMutationGate.GetMutationVersion([upscaledRoot])
-                    > upscaledVersionBefore
-            );
+            Assert.True(MutationGateTestSupport.Version([notRoot]) > rootVersionBefore);
+            Assert.True(MutationGateTestSupport.Version([upscaledRoot]) > upscaledVersionBefore);
 
             string victim1 = Path.Combine(notRoot, "Series", "Victim1.cbz");
             Directory.CreateDirectory(Path.GetDirectoryName(victim1)!);
@@ -14775,9 +14847,7 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                     postEpoch.LibraryMutationVersions
                 )
             );
-            Assert.True(
-                LibraryArchiveMutationGate.GetMutationVersion([notRoot]) > rootVersionBefore
-            );
+            Assert.True(MutationGateTestSupport.Version([notRoot]) > rootVersionBefore);
             Assert.False(postEpoch.IsStale);
             string victim3 = Path.Combine(notRoot, "Series", "Victim3.cbz");
             await File.WriteAllTextAsync(victim3, "victim three", ct);
@@ -14846,10 +14916,8 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 chapter,
                 notRoot
             );
-            long versionBefore = LibraryArchiveMutationGate.GetMutationVersion([notRoot]);
-            long upscaledVersionBefore = LibraryArchiveMutationGate.GetMutationVersion([
-                upscaledRoot,
-            ]);
+            long versionBefore = MutationGateTestSupport.Version([notRoot]);
+            long upscaledVersionBefore = MutationGateTestSupport.Version([upscaledRoot]);
             Assert.Equal(versionBefore, preEpochSnapshot.LibraryMutationVersion);
             var logger = new CapturingLogger<LibraryIntegrityChecker>();
             LibraryIntegrityChecker checker = CreateChecker(ctx, new GenericFileSystem(), logger);
@@ -14892,14 +14960,9 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 TimeSpan.FromSeconds(5),
                 ct
             );
-            long versionObservedAfterGateRelease = LibraryArchiveMutationGate.GetMutationVersion([
-                notRoot,
-            ]);
+            long versionObservedAfterGateRelease = MutationGateTestSupport.Version([notRoot]);
             Assert.True(versionObservedAfterGateRelease > versionBefore);
-            Assert.True(
-                LibraryArchiveMutationGate.GetMutationVersion([upscaledRoot])
-                    > upscaledVersionBefore
-            );
+            Assert.True(MutationGateTestSupport.Version([upscaledRoot]) > upscaledVersionBefore);
             Assert.False(preEpochSnapshot.IsStale);
             waiterLease.Dispose();
             Assert.False(LibraryArchiveMutationGate.IsTracked(notRoot));
@@ -15019,10 +15082,8 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                     .Returns(AsyncEnumerable.Empty<FoundChapter>());
             }
 
-            long firstVersionBefore = LibraryArchiveMutationGate.GetMutationVersion([firstNotRoot]);
-            long secondVersionBefore = LibraryArchiveMutationGate.GetMutationVersion([
-                secondNotRoot,
-            ]);
+            long firstVersionBefore = MutationGateTestSupport.Version([firstNotRoot]);
+            long secondVersionBefore = MutationGateTestSupport.Version([secondNotRoot]);
             OriginalArchiveIndex firstSnapshot = OriginalArchiveIndex.FromSingleChapter(
                 firstChapter,
                 firstNotRoot
@@ -15041,13 +15102,8 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
 
             Assert.True(changed);
             Assert.Equal(1, checker.MutationEpochCreateCount);
-            Assert.Equal(
-                firstVersionBefore,
-                LibraryArchiveMutationGate.GetMutationVersion([firstNotRoot])
-            );
-            Assert.True(
-                LibraryArchiveMutationGate.GetMutationVersion([secondNotRoot]) > secondVersionBefore
-            );
+            Assert.Equal(firstVersionBefore, MutationGateTestSupport.Version([firstNotRoot]));
+            Assert.True(MutationGateTestSupport.Version([secondNotRoot]) > secondVersionBefore);
             Assert.False(
                 LibraryArchiveMutationGate.HasMutationVersionChanged(
                     firstSnapshot.LibraryMutationVersions
@@ -15090,18 +15146,14 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
 
             OriginalArchiveIndex firstSnapshotAfterSecondEpoch =
                 OriginalArchiveIndex.FromSingleChapter(firstChapter, firstNotRoot);
-            Assert.True(
-                LibraryArchiveMutationGate.GetMutationVersion([firstNotRoot]) > firstVersionBefore
-            );
+            Assert.True(MutationGateTestSupport.Version([firstNotRoot]) > firstVersionBefore);
             Assert.False(
                 LibraryArchiveMutationGate.HasMutationVersionChanged(
                     firstSnapshotAfterSecondEpoch.LibraryMutationVersions
                 )
             );
             LibraryArchiveMutationGate.MarkLibraryMutated([firstNotRoot]);
-            Assert.True(
-                LibraryArchiveMutationGate.GetMutationVersion([firstNotRoot]) > firstVersionBefore
-            );
+            Assert.True(MutationGateTestSupport.Version([firstNotRoot]) > firstVersionBefore);
             Assert.True(
                 LibraryArchiveMutationGate.HasMutationVersionChanged(
                     firstSnapshotAfterSecondEpoch.LibraryMutationVersions
@@ -16009,9 +16061,33 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             bool waiterQueuedDuringWrite = false;
             bool gateHeldDuringWrite = false;
             int analysisCallbackRan = 0;
+            int initialAnalysisGateProbeRan = 0;
 
             async Task<ExtractedMetadata> ReadMetadataAsync(string path)
             {
+                if (
+                    Volatile.Read(ref writes) == 0
+                    && Interlocked.Exchange(ref initialAnalysisGateProbeRan, 1) == 0
+                )
+                {
+                    long versionBeforeProbe = MutationGateTestSupport.Version([
+                        notRoot,
+                        upscaledRoot,
+                    ]);
+                    LibraryMutationBatch? batch = LibraryArchiveMutationGate.TryAcquireBatch([
+                        notRoot,
+                        upscaledRoot,
+                    ]);
+                    Assert.NotNull(batch);
+                    batch.Dispose();
+                    Assert.False(LibraryArchiveMutationGate.IsTracked(notRoot));
+                    Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(notRoot));
+                    Assert.Equal(
+                        versionBeforeProbe,
+                        MutationGateTestSupport.Version([notRoot, upscaledRoot])
+                    );
+                }
+
                 if (
                     string.Equals(
                         NormalizePath(path),
@@ -16083,7 +16159,7 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             _chapterRecognition
                 .FindAllChaptersAt(upscaledRoot, null, Arg.Any<CancellationToken>())
                 .Returns(AsyncEnumerable.Empty<FoundChapter>());
-            long versionBefore = LibraryArchiveMutationGate.GetMutationVersion([notRoot]);
+            long versionBefore = MutationGateTestSupport.Version([notRoot]);
             var logger = new CapturingLogger<LibraryIntegrityChecker>();
             LibraryIntegrityChecker checker = CreateChecker(ctx, new GenericFileSystem(), logger);
 
@@ -16093,10 +16169,11 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             Assert.True(gateHeldDuringWrite);
             Assert.True(waiterQueuedDuringWrite);
             Assert.Equal(1, Volatile.Read(ref analysisCallbackRan));
+            Assert.Equal(1, Volatile.Read(ref initialAnalysisGateProbeRan));
             Assert.Equal(2, Volatile.Read(ref writes));
             Assert.Equal(1, checker.MutationEpochCreateCount);
             Assert.Equal(1L, checker.MutationEpochOriginalIndexLoadCount);
-            Assert.True(LibraryArchiveMutationGate.GetMutationVersion([notRoot]) > versionBefore);
+            Assert.True(MutationGateTestSupport.Version([notRoot]) > versionBefore);
             Assert.False(LibraryArchiveMutationGate.IsTracked(notRoot));
             Assert.False(LibraryArchiveMutationGate.IsTracked(upscaledRoot));
             Assert.DoesNotContain(logger.Entries, entry => entry.Level == LogLevel.Error);
@@ -16232,7 +16309,7 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             _chapterRecognition
                 .FindAllChaptersAt(upscaledRoot, null, Arg.Any<CancellationToken>())
                 .Returns(AsyncEnumerable.Empty<FoundChapter>());
-            long versionBefore = LibraryArchiveMutationGate.GetMutationVersion([notRoot]);
+            long versionBefore = MutationGateTestSupport.Version([notRoot]);
             LibraryIntegrityChecker checker = CreateChecker(ctx, new GenericFileSystem(), logger);
 
             bool changed = await checker.CheckIntegrity(library, ct);
@@ -16249,7 +16326,7 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 StringComparison.Ordinal
             );
             Assert.True(File.Exists(staleVictim));
-            Assert.True(LibraryArchiveMutationGate.GetMutationVersion([notRoot]) > versionBefore);
+            Assert.True(MutationGateTestSupport.Version([notRoot]) > versionBefore);
             Assert.DoesNotContain(logger.Entries, entry => entry.Level == LogLevel.Error);
         }
         finally
@@ -16324,7 +16401,7 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             var options = Options.Create(
                 new IntegrityCheckerConfig { MaxParallelism = 1, FixImageExtensions = true }
             );
-            long versionBefore = LibraryArchiveMutationGate.GetMutationVersion([notRoot]);
+            long versionBefore = MutationGateTestSupport.Version([notRoot]);
             var logger = new CapturingLogger<LibraryIntegrityChecker>();
             LibraryIntegrityChecker checker = CreateChecker(
                 ctx,
@@ -16338,7 +16415,7 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             Assert.True(changed);
             Assert.Equal(1, checker.MutationEpochCreateCount);
             Assert.True(checker.MutationEpochOriginalIndexLoadCount >= 2);
-            Assert.True(LibraryArchiveMutationGate.GetMutationVersion([notRoot]) > versionBefore);
+            Assert.True(MutationGateTestSupport.Version([notRoot]) > versionBefore);
             _cbzConverter.Received(1).FixImageExtensionsInCbz(originalPath);
             _cbzConverter.Received(1).FixImageExtensionsInCbz(upscaledPath);
         }
@@ -16410,10 +16487,7 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             var options = Options.Create(
                 new IntegrityCheckerConfig { MaxParallelism = 1, FixImageExtensions = true }
             );
-            long versionBefore = LibraryArchiveMutationGate.GetMutationVersion([
-                notRoot,
-                upscaledRoot,
-            ]);
+            long versionBefore = MutationGateTestSupport.Version([notRoot, upscaledRoot]);
             var logger = new CapturingLogger<LibraryIntegrityChecker>();
             LibraryIntegrityChecker checker = CreateChecker(
                 ctx,
@@ -16429,10 +16503,7 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             Assert.Equal(0L, checker.MutationEpochOriginalIndexLoadCount);
             Assert.Equal(0L, checker.MutationEpochFilenameMapBuildCount);
             Assert.Empty(checker.FilenameMapBuildCountsByRoot);
-            Assert.Equal(
-                versionBefore,
-                LibraryArchiveMutationGate.GetMutationVersion([notRoot, upscaledRoot])
-            );
+            Assert.Equal(versionBefore, MutationGateTestSupport.Version([notRoot, upscaledRoot]));
             _cbzConverter.DidNotReceiveWithAnyArgs().FixImageExtensionsInCbz(default!);
             Assert.DoesNotContain(logger.Entries, entry => entry.Level >= LogLevel.Warning);
         }
@@ -16506,10 +16577,7 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             var options = Options.Create(
                 new IntegrityCheckerConfig { MaxParallelism = 1, FixImageExtensions = true }
             );
-            long versionBefore = LibraryArchiveMutationGate.GetMutationVersion([
-                notRoot,
-                upscaledRoot,
-            ]);
+            long versionBefore = MutationGateTestSupport.Version([notRoot, upscaledRoot]);
             var logger = new CapturingLogger<LibraryIntegrityChecker>();
             LibraryIntegrityChecker checker = CreateChecker(
                 ctx,
@@ -16524,10 +16592,8 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             _cbzConverter.Received(1).FixImageExtensionsInCbz(originalPath);
             _cbzConverter.Received(1).FixImageExtensionsInCbz(upscaledPath);
             Assert.Equal(1, checker.MutationEpochCreateCount);
-            Assert.True(LibraryArchiveMutationGate.GetMutationVersion([notRoot]) > versionBefore);
-            Assert.True(
-                LibraryArchiveMutationGate.GetMutationVersion([upscaledRoot]) > versionBefore
-            );
+            Assert.True(MutationGateTestSupport.Version([notRoot]) > versionBefore);
+            Assert.True(MutationGateTestSupport.Version([upscaledRoot]) > versionBefore);
         }
         finally
         {
@@ -16584,10 +16650,8 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 .Returns(AsyncEnumerable.Empty<FoundChapter>());
             var logger = new CapturingLogger<LibraryIntegrityChecker>();
             LibraryIntegrityChecker checker = CreateChecker(ctx, new GenericFileSystem(), logger);
-            long versionBefore = LibraryArchiveMutationGate.GetMutationVersion([notRoot]);
-            long upscaledVersionBefore = LibraryArchiveMutationGate.GetMutationVersion([
-                upscaledRoot,
-            ]);
+            long versionBefore = MutationGateTestSupport.Version([notRoot]);
+            long upscaledVersionBefore = MutationGateTestSupport.Version([upscaledRoot]);
             int hookCalls = 0;
             bool targetDirectoryExistedAtHook = false;
             long versionAtHook = -1;
@@ -16597,7 +16661,7 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 {
                     Interlocked.Increment(ref hookCalls);
                     targetDirectoryExistedAtHook = Directory.Exists(targetDirectory);
-                    versionAtHook = LibraryArchiveMutationGate.GetMutationVersion([notRoot]);
+                    versionAtHook = MutationGateTestSupport.Version([notRoot]);
                     LibraryArchiveMutationGate.MarkLibraryMutated([notRoot]);
                 },
             };
@@ -16607,14 +16671,8 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             Assert.Equal(1, Volatile.Read(ref hookCalls));
             Assert.True(targetDirectoryExistedAtHook);
             Assert.Equal(versionBefore, versionAtHook);
-            Assert.Equal(
-                versionBefore + 2,
-                LibraryArchiveMutationGate.GetMutationVersion([notRoot])
-            );
-            Assert.True(
-                LibraryArchiveMutationGate.GetMutationVersion([upscaledRoot])
-                    > upscaledVersionBefore
-            );
+            Assert.Equal(versionBefore + 2, MutationGateTestSupport.Version([notRoot]));
+            Assert.True(MutationGateTestSupport.Version([upscaledRoot]) > upscaledVersionBefore);
             Assert.True(File.Exists(oldOriginal));
             Assert.False(File.Exists(canonicalOriginal));
             Assert.False(Directory.Exists(targetDirectory));
@@ -16888,10 +16946,8 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             _chapterRecognition
                 .FindAllChaptersAt(upscaledRoot, null, Arg.Any<CancellationToken>())
                 .Returns(AsyncEnumerable.Empty<FoundChapter>());
-            long versionBefore = LibraryArchiveMutationGate.GetMutationVersion([notRoot]);
-            long upscaledVersionBefore = LibraryArchiveMutationGate.GetMutationVersion([
-                upscaledRoot,
-            ]);
+            long versionBefore = MutationGateTestSupport.Version([notRoot]);
+            long upscaledVersionBefore = MutationGateTestSupport.Version([upscaledRoot]);
             long versionAtHook = -1;
             bool targetDirectoryExistedAtHook = false;
             var logger = new CapturingLogger<LibraryIntegrityChecker>();
@@ -16901,7 +16957,7 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 BeforeMoveBoundaryValidation = () =>
                 {
                     targetDirectoryExistedAtHook = Directory.Exists(targetDirectory);
-                    versionAtHook = LibraryArchiveMutationGate.GetMutationVersion([notRoot]);
+                    versionAtHook = MutationGateTestSupport.Version([notRoot]);
                     LibraryArchiveMutationGate.MarkLibraryMutated([notRoot]);
                 },
             };
@@ -16914,14 +16970,8 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             Assert.Empty(Directory.EnumerateFileSystemEntries(targetDirectory));
             Assert.True(File.Exists(oldOriginal));
             Assert.False(File.Exists(canonicalOriginal));
-            Assert.Equal(
-                versionAtHook + 1,
-                LibraryArchiveMutationGate.GetMutationVersion([notRoot])
-            );
-            Assert.Equal(
-                upscaledVersionBefore,
-                LibraryArchiveMutationGate.GetMutationVersion([upscaledRoot])
-            );
+            Assert.Equal(versionAtHook + 1, MutationGateTestSupport.Version([notRoot]));
+            Assert.Equal(upscaledVersionBefore, MutationGateTestSupport.Version([upscaledRoot]));
             Chapter reloaded = await ctx
                 .Chapters.AsNoTracking()
                 .FirstAsync(c => c.Id == chapter.Id, ct);
@@ -16984,10 +17034,8 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             _chapterRecognition
                 .FindAllChaptersAt(upscaledRoot, null, Arg.Any<CancellationToken>())
                 .Returns(AsyncEnumerable.Empty<FoundChapter>());
-            long versionBefore = LibraryArchiveMutationGate.GetMutationVersion([notRoot]);
-            long upscaledVersionBefore = LibraryArchiveMutationGate.GetMutationVersion([
-                upscaledRoot,
-            ]);
+            long versionBefore = MutationGateTestSupport.Version([notRoot]);
+            long upscaledVersionBefore = MutationGateTestSupport.Version([upscaledRoot]);
             using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(ct);
             bool targetDirectoryExistedAtHook = false;
             var logger = new CapturingLogger<LibraryIntegrityChecker>();
@@ -17028,11 +17076,8 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             Assert.False(Directory.Exists(targetDirectory));
             Assert.True(File.Exists(oldOriginal));
             Assert.False(File.Exists(canonicalOriginal));
-            Assert.True(LibraryArchiveMutationGate.GetMutationVersion([notRoot]) > versionBefore);
-            Assert.True(
-                LibraryArchiveMutationGate.GetMutationVersion([upscaledRoot])
-                    > upscaledVersionBefore
-            );
+            Assert.True(MutationGateTestSupport.Version([notRoot]) > versionBefore);
+            Assert.True(MutationGateTestSupport.Version([upscaledRoot]) > upscaledVersionBefore);
             Assert.False(LibraryArchiveMutationGate.IsTracked(notRoot));
             Assert.False(LibraryArchiveMutationGate.IsTracked(upscaledRoot));
             Chapter reloaded = await ctx
@@ -17093,10 +17138,8 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             _chapterRecognition
                 .FindAllChaptersAt(upscaledRoot, null, Arg.Any<CancellationToken>())
                 .Returns(AsyncEnumerable.Empty<FoundChapter>());
-            long versionBefore = LibraryArchiveMutationGate.GetMutationVersion([notRoot]);
-            long upscaledVersionBefore = LibraryArchiveMutationGate.GetMutationVersion([
-                upscaledRoot,
-            ]);
+            long versionBefore = MutationGateTestSupport.Version([notRoot]);
+            long upscaledVersionBefore = MutationGateTestSupport.Version([upscaledRoot]);
             string preservedFile = Path.Combine(targetDirectory, "concurrent.cbz");
             byte[] preservedBytes = "concurrent"u8.ToArray();
             int hookCalls = 0;
@@ -17139,11 +17182,8 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             Assert.Equal(preservedBytes, await File.ReadAllBytesAsync(preservedFile, ct));
             Assert.True(File.Exists(oldOriginal));
             Assert.False(File.Exists(canonicalOriginal));
-            Assert.True(LibraryArchiveMutationGate.GetMutationVersion([notRoot]) > versionBefore);
-            Assert.True(
-                LibraryArchiveMutationGate.GetMutationVersion([upscaledRoot])
-                    > upscaledVersionBefore
-            );
+            Assert.True(MutationGateTestSupport.Version([notRoot]) > versionBefore);
+            Assert.True(MutationGateTestSupport.Version([upscaledRoot]) > upscaledVersionBefore);
             Assert.False(LibraryArchiveMutationGate.IsTracked(notRoot));
             Assert.False(LibraryArchiveMutationGate.IsTracked(upscaledRoot));
             Chapter reloaded = await ctx
@@ -17199,10 +17239,7 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             {
                 Counters = counters,
             };
-            long versionBefore = LibraryArchiveMutationGate.GetMutationVersion([
-                notRoot,
-                upscaledRoot,
-            ]);
+            long versionBefore = MutationGateTestSupport.Version([notRoot, upscaledRoot]);
 
             LibraryMutationBatch firstBatch = await LibraryArchiveMutationGate.AcquireBatchAsync(
                 [notRoot, upscaledRoot],
@@ -17246,7 +17283,7 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             }
 
             Assert.True(firstBatch.MutationVersionPublished);
-            Assert.True(LibraryArchiveMutationGate.GetMutationVersion([notRoot]) > versionBefore);
+            Assert.True(MutationGateTestSupport.Version([notRoot]) > versionBefore);
 
             Chapter tracked = await ctx.Chapters.FirstAsync(c => c.Id == chapter.Id, ct);
             tracked.RelativePath = Path.Combine("Series", "RowB.cbz");
@@ -17373,6 +17410,91 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                         ownerChapterId: newChapterId
                     )
                 );
+            }
+            finally
+            {
+                await batch.DisposeAsync();
+            }
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CheckEpoch_TryRemoveChapterPathIfIndexed_VersionStaleSnapshotPoisonsAndReturnsFalse()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using ApplicationDbContext ctx = _db.CreateContext();
+        string temp = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string notRoot = Path.Combine(temp, "orig");
+            string upscaledRoot = Path.Combine(temp, "up");
+            Directory.CreateDirectory(notRoot);
+            Directory.CreateDirectory(upscaledRoot);
+            var library = new Library
+            {
+                Name = "Lib",
+                NotUpscaledLibraryPath = notRoot,
+                UpscaledLibraryPath = upscaledRoot,
+            };
+            var manga = new Manga { PrimaryTitle = "Series", Library = library };
+            string relative = Path.Combine("Series", "Ch1.cbz");
+            var chapter = new Chapter
+            {
+                FileName = "Ch1.cbz",
+                RelativePath = relative,
+                Manga = manga,
+                IsUpscaled = false,
+            };
+            manga.Chapters.Add(chapter);
+            library.MangaSeries.Add(manga);
+            ctx.Libraries.Add(library);
+            await ctx.SaveChangesAsync(ct);
+
+            var counters = new LibraryIntegrityChecker.IntegrityCounters();
+            await using var scanCache = new LibraryIntegrityChecker.LibraryScanCache
+            {
+                Counters = counters,
+            };
+            LibraryMutationBatch batch = await LibraryArchiveMutationGate.AcquireBatchAsync(
+                [notRoot, upscaledRoot],
+                ct
+            );
+            try
+            {
+                (
+                    OriginalArchiveIndex? index,
+                    LibraryIntegrityChecker.LibraryScanCache.LibraryMutationCommitEpoch? epoch
+                ) = await scanCache.AcquireEpochUnderHeldBatchAsync(ctx, library, counters, ct);
+                Assert.NotNull(index);
+                Assert.NotNull(epoch);
+                string originalPath = Path.Combine(notRoot, relative);
+                Assert.True(index!.HasChapterPath(chapter.Id, originalPath));
+
+                // A usable snapshot keeps the absent-path shortcut.
+                Assert.True(
+                    epoch!.TryRemoveChapterPathIfIndexed(
+                        chapter.Id,
+                        Path.Combine(notRoot, "Series", "Missing.cbz")
+                    )
+                );
+                Assert.False(epoch.IsPoisoned);
+                Assert.NotNull(epoch.CurrentIndex);
+
+                long versionBefore = MutationGateTestSupport.Version([notRoot]);
+                LibraryArchiveMutationGate.MarkLibraryMutated([notRoot]);
+                Assert.True(MutationGateTestSupport.Version([notRoot]) > versionBefore);
+
+                // The path is still indexed but the snapshot now predates a completed mutation:
+                // HasChapterPath answers false for it, so the absence shortcut must not run.
+                Assert.False(epoch.TryRemoveChapterPathIfIndexed(chapter.Id, originalPath));
+                Assert.True(epoch.IsPoisoned);
+                Assert.Null(epoch.CurrentIndex);
+                Assert.True(index.IsStale);
             }
             finally
             {
@@ -17872,7 +17994,7 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
                 .Returns(Task.FromResult(new ExtractedMetadata("New Title", "Chapter 1", "1")));
 
-            long versionBefore = LibraryArchiveMutationGate.GetMutationVersion([upscaledRoot]);
+            long versionBefore = MutationGateTestSupport.Version([upscaledRoot]);
             long versionAtCleanup = -1;
             bool gateTrackedAtCleanup = false;
             bool waiterCompletedDuringCleanup = true;
@@ -17890,9 +18012,7 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                     Interlocked.Increment(ref hookCalls);
                     Assert.Equal(stalePath, sourcePath);
                     gateTrackedAtCleanup = LibraryArchiveMutationGate.IsTracked(upscaledRoot);
-                    versionAtCleanup = LibraryArchiveMutationGate.GetMutationVersion([
-                        upscaledRoot,
-                    ]);
+                    versionAtCleanup = MutationGateTestSupport.Version([upscaledRoot]);
                     async Task ObserveGateReleaseAsync()
                     {
                         using LibraryArchiveMutationLease lease =
@@ -17901,9 +18021,7 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                                 CancellationToken.None
                             );
                         Interlocked.Exchange(ref waiterAcquired, 1);
-                        waiterSawVersion = LibraryArchiveMutationGate.GetMutationVersion([
-                            upscaledRoot,
-                        ]);
+                        waiterSawVersion = MutationGateTestSupport.Version([upscaledRoot]);
                         waiterSawOldDirectory = Directory.Exists(oldDirectory);
                     }
 
@@ -17921,9 +18039,7 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             Assert.Equal(versionBefore, versionAtCleanup);
             Assert.False(waiterCompletedDuringCleanup);
             Assert.False(Directory.Exists(oldDirectory));
-            Assert.True(
-                LibraryArchiveMutationGate.GetMutationVersion([upscaledRoot]) > versionBefore
-            );
+            Assert.True(MutationGateTestSupport.Version([upscaledRoot]) > versionBefore);
             Assert.NotNull(waiterTask);
             await waiterTask!.WaitAsync(TimeSpan.FromSeconds(5), ct);
             Assert.Equal(1, Volatile.Read(ref waiterAcquired));

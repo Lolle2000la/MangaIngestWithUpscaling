@@ -1918,7 +1918,7 @@ public class ChapterMergeCoordinator(
         }
     }
 
-    private async Task DeletePendingUpscaledPartFilesAsync(
+    internal async Task DeletePendingUpscaledPartFilesAsync(
         List<string> pendingDeletions,
         Library library,
         OriginalArchiveIndex protectedOriginals,

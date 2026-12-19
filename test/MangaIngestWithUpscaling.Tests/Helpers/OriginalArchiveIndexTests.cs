@@ -1906,6 +1906,56 @@ public class OriginalArchiveIndexTests
 
     [Fact]
     [Trait("Category", "Unit")]
+    public void HasChapterPath_MatchesOwnChapterBucketWithNormalizedPathAndRefusesUnusableSnapshots()
+    {
+        string root = Path.Combine(
+            Path.GetTempPath(),
+            "original-index-has-" + Guid.NewGuid().ToString("N")
+        );
+        Chapter chapter = CreateChapter(root, chapterId: 5, mangaId: 4, title: "Series");
+        OriginalArchiveIndex index = OriginalArchiveIndex.FromSingleChapter(chapter);
+        Assert.True(index.IsComplete, index.FailureReason);
+
+        string oldRow = Path.Combine(root, "Old", "Ch.cbz");
+        string canonical = Path.Combine(root, ChapterArchivePath.Relative("Series", "Ch.cbz"));
+        long operationsBefore = index.IndexedEntryOperationsCount;
+        long resolvedBefore = index.ResolvedEntryPathCallCount;
+
+        Assert.True(index.HasChapterPath(5, oldRow));
+        Assert.True(index.HasChapterPath(5, Path.Combine(root, "Old", ".", "Ch.cbz")));
+        Assert.True(index.HasChapterPath(5, canonical));
+        Assert.False(index.HasChapterPath(5, Path.Combine(root, "Missing.cbz")));
+        Assert.False(index.HasChapterPath(99, oldRow));
+        // Matching is lexical normalized-path equality, so a case-only difference does not match.
+        Assert.False(index.HasChapterPath(5, Path.Combine(root, "OLD", "Ch.cbz")));
+        Assert.Equal(operationsBefore, index.IndexedEntryOperationsCount);
+        Assert.Equal(resolvedBefore, index.ResolvedEntryPathCallCount);
+
+        OriginalArchiveIndex stale = OriginalArchiveIndex.FromSingleChapter(chapter);
+        stale.Invalidate();
+        Assert.False(stale.HasChapterPath(5, oldRow));
+        Assert.True(stale.IsStale);
+
+        OriginalArchiveIndex incomplete = OriginalArchiveIndex.FromSingleChapter(chapter, " ");
+        Assert.False(incomplete.IsComplete);
+        Assert.False(incomplete.HasChapterPath(5, oldRow));
+
+        OriginalArchiveIndex versionStale = OriginalArchiveIndex.FromSingleChapter(chapter);
+        LibraryArchiveMutationGate.MarkLibraryMutated([root]);
+        Assert.False(versionStale.HasChapterPath(5, oldRow));
+        Assert.True(versionStale.IsStale);
+
+        // An index built without library root/title metadata cannot answer mutation lookups,
+        // mirroring TryRemoveChapterPath's precondition.
+        OriginalArchiveIndex unbacked = OriginalArchiveIndex.FromEntries([
+            new OriginalArchiveEntry(5, oldRow),
+        ]);
+        Assert.False(unbacked.HasChapterPath(5, oldRow));
+        Assert.Null(unbacked.TryRemoveChapterPath(5, oldRow));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public void TryAddChapterPaths_AddsDedupedDeltaToExistingAndAppendsNewChapter()
     {
         string root = Path.Combine(

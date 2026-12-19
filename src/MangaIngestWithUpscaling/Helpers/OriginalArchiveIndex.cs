@@ -1564,6 +1564,38 @@ public sealed class OriginalArchiveIndex
     }
 
     /// <summary>
+    ///     Returns true when this snapshot may answer a chapter entry mutation query (complete,
+    ///     not stale, and backed by library metadata, mirroring the precondition of
+    ///     <see cref="TryRemoveChapterPath" /> and <see cref="TryMoveChapterPath" />) and
+    ///     <paramref name="chapterId" /> has an entry matching <paramref name="path" /> by
+    ///     normalized full path (falling back to an ordinal exact match). Inspects only the
+    ///     chapter's bucket and never materializes <see cref="Entries" />.
+    /// </summary>
+    internal bool HasChapterPath(int chapterId, string path)
+    {
+        if (
+            GetMutationStaleReason() is not null
+            || _notRoot is null
+            || _titlesByMangaId is null
+            || !_entriesByChapter.TryGetValue(chapterId, out EntryBucket chapterBucket)
+            || chapterBucket.IsEmpty
+        )
+        {
+            return false;
+        }
+
+        foreach (IndexedEntry entry in chapterBucket.Enumerate())
+        {
+            if (PathsMatch(entry.Entry.Path, path))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
     ///     Returns a new complete, non-stale snapshot adding <paramref name="paths" /> to
     ///     <paramref name="chapterId" />'s existing entries (deduplicated by normalized path when
     ///     possible, else exact path); when the chapter has no entries the new paths are appended at

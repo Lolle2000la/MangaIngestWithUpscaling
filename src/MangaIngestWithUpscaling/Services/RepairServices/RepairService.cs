@@ -124,6 +124,18 @@ public class RepairService(IFileSystem fileSystem) : IRepairService
         Func<OriginalArchiveIndex?>? freshOriginalsLoader = null
     )
     {
+        // The library mutation gate/version protocol is mandatory: without a root the protected
+        // original archive evaluation would be skipped and the destination could be mutated under
+        // only the chapter gate. Refuse before any filesystem write.
+        string[] roots = NormalizeLibraryRoots(libraryRoots);
+        if (roots.Length == 0)
+        {
+            string refusal =
+                "Refusing to publish repaired archive: library roots are required for the library mutation gate/version protocol so a protected original archive cannot be overwritten safely. The destination was not modified.";
+            logger.LogError(refusal);
+            throw new InvalidOperationException(refusal);
+        }
+
         if (context.HasMissingPages)
         {
             // Extract upscaled missing pages
@@ -171,39 +183,32 @@ public class RepairService(IFileSystem fileSystem) : IRepairService
         // session validates a versioned, current, root-covering snapshot under the held library gate
         // (reloading through the fresh loader when the supplied index is stale or pre-epoch) and
         // publishes its mutation version while still holding that gate on completion or failure.
-        LibraryMutationSession? librarySession = null;
-        if (libraryRoots is { Count: > 0 })
+        Func<OriginalArchiveIndex?> conditionalLoader = () =>
         {
-            string?[] roots = libraryRoots
-                .Where(root => !string.IsNullOrWhiteSpace(root))
-                .ToArray();
-            Func<OriginalArchiveIndex?> conditionalLoader = () =>
-            {
-                OriginalArchiveIndex? snapshot = protectedOriginals;
-                if (
-                    snapshot is not null
-                    && snapshot.GetMutationStaleReason() is null
-                    && snapshot.LibraryMutationVersions.Count > 0
-                    && LibraryArchiveMutationGate.MutationVersionsCoverRoots(
-                        snapshot.LibraryMutationVersions,
-                        roots
-                    )
+            OriginalArchiveIndex? snapshot = protectedOriginals;
+            if (
+                snapshot is not null
+                && snapshot.GetMutationStaleReason() is null
+                && snapshot.LibraryMutationVersions.Count > 0
+                && LibraryArchiveMutationGate.MutationVersionsCoverRoots(
+                    snapshot.LibraryMutationVersions,
+                    roots
                 )
-                {
-                    return snapshot;
-                }
+            )
+            {
+                return snapshot;
+            }
 
-                return freshOriginalsLoader?.Invoke() ?? snapshot;
-            };
-            // Blocking acquisition uses the context-free library gate wait, consistent with the
-            // synchronous repair flow, and fails closed when the snapshot cannot be validated.
-            librarySession = LibraryMutationSession.Acquire(
-                roots,
-                protectedOriginals,
-                conditionalLoader,
-                logger
-            );
-        }
+            return freshOriginalsLoader?.Invoke() ?? snapshot;
+        };
+        // Blocking acquisition uses the context-free library gate wait, consistent with the
+        // synchronous repair flow, and fails closed when the snapshot cannot be validated.
+        LibraryMutationSession librarySession = LibraryMutationSession.Acquire(
+            roots,
+            protectedOriginals,
+            conditionalLoader,
+            logger
+        );
 
         try
         {
@@ -216,36 +221,33 @@ public class RepairService(IFileSystem fileSystem) : IRepairService
                 .GetResult();
             using IDisposable permit = ArchiveMutationPermit.CreateScope([finalUpscaledPath]);
 
-            OriginalArchiveIndex? evaluationIndex = librarySession?.Index ?? protectedOriginals;
+            OriginalArchiveIndex evaluationIndex = librarySession.Index;
 
             // Re-evaluate original-archive protection under the held library + chapter gates
             // immediately before touching the destination: a symlink or chapter change that landed
             // after the caller's check must refuse without overwriting a protected original.
-            if (evaluationIndex is not null)
+            ArchiveDecision decision = evaluationIndex.Evaluate(
+                finalUpscaledPath,
+                ownerChapterId,
+                operationTargetsOwnOriginal: false,
+                logger
+            );
+            if (decision.Action != ArchiveMutationDecision.Proceed)
             {
-                ArchiveDecision decision = evaluationIndex.Evaluate(
-                    finalUpscaledPath,
-                    ownerChapterId,
-                    operationTargetsOwnOriginal: false,
-                    logger
-                );
-                if (decision.Action != ArchiveMutationDecision.Proceed)
-                {
-                    string refusal =
-                        $"Refusing to publish repaired archive to '{finalUpscaledPath}': {decision.Reason}. The existing archive was preserved.";
-                    logger.LogError(refusal);
-                    throw new InvalidOperationException(refusal);
-                }
+                string refusal =
+                    $"Refusing to publish repaired archive to '{finalUpscaledPath}': {decision.Reason}. The existing archive was preserved.";
+                logger.LogError(refusal);
+                throw new InvalidOperationException(refusal);
             }
 
             // Everything from the temp sibling creation through backup, publish and any restore is a
             // destructive mutation of the library; mark it before the first write so a partial
             // failure still invalidates stale snapshots while the library gate is held.
-            librarySession?.MarkMutationStarting();
+            librarySession.MarkMutationStarting();
             // A started mutation invalidates both the supplied snapshot and the session snapshot so
             // neither can authorize a later destructive operation even if this publish fails.
             protectedOriginals?.Invalidate();
-            librarySession?.Index.Invalidate();
+            librarySession.Index.Invalidate();
 
             using AtomicFileReplacement replacement = AtomicFileReplacement.Begin(
                 finalUpscaledPath,
@@ -386,8 +388,38 @@ public class RepairService(IFileSystem fileSystem) : IRepairService
         {
             // Batch disposal publishes the mutation version while the library gate is still held,
             // including when the publish partially mutated and then failed/restored.
-            librarySession?.Dispose();
+            librarySession.Dispose();
         }
+    }
+
+    private static string[] NormalizeLibraryRoots(IReadOnlyCollection<string?>? libraryRoots)
+    {
+        if (libraryRoots is null)
+        {
+            return [];
+        }
+
+        var distinct = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string? root in libraryRoots)
+        {
+            if (string.IsNullOrWhiteSpace(root))
+            {
+                continue;
+            }
+
+            if (!PhysicalPathResolver.TryNormalizeFullPath(root, out string normalized))
+            {
+                continue;
+            }
+
+            if (seen.Add(normalized))
+            {
+                distinct.Add(root);
+            }
+        }
+
+        return distinct.ToArray();
     }
 
     private bool FileExists(string path) => File.Exists(path) || fileSystem.FileExists(path);

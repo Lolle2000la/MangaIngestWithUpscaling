@@ -12,6 +12,7 @@ using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.ChapterRecognition;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
+using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging;
 using NSubstitute;
@@ -253,7 +254,7 @@ public class ChapterMergeCoordinatorPublishTests : IDisposable
             CreateRecordingFileSystem(new List<(string, string)>())
         );
         string?[] roots = ChapterMergeMutationTestSupport.Roots(_library);
-        long versionBefore = LibraryArchiveMutationGate.GetMutationVersion(roots);
+        long versionBefore = MutationGateTestSupport.Version(roots);
         using LibraryArchiveMutationBatchHolder holder =
             await LibraryArchiveMutationBatchHolder.AcquireAsync(
                 roots,
@@ -278,7 +279,7 @@ public class ChapterMergeCoordinatorPublishTests : IDisposable
 
         Assert.Equal(
             versionBefore + ChapterMergeMutationTestSupport.VersionIncrement(roots),
-            LibraryArchiveMutationGate.GetMutationVersion(roots)
+            MutationGateTestSupport.Version(roots)
         );
         Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(_libraryRoot));
         using var archive = ZipFile.OpenRead(_mergedPath);
@@ -303,7 +304,7 @@ public class ChapterMergeCoordinatorPublishTests : IDisposable
         {
             epoch.MarkMutationStarting();
         }
-        long versionBefore = LibraryArchiveMutationGate.GetMutationVersion(roots);
+        long versionBefore = MutationGateTestSupport.Version(roots);
         ChapterMergeCoordinator coordinator = CreateCoordinator(
             CreateRecordingFileSystem(new List<(string, string)>())
         );
@@ -313,7 +314,7 @@ public class ChapterMergeCoordinatorPublishTests : IDisposable
         );
 
         Assert.Equal(before, File.ReadAllBytes(_mergedPath));
-        Assert.Equal(versionBefore, LibraryArchiveMutationGate.GetMutationVersion(roots));
+        Assert.Equal(versionBefore, MutationGateTestSupport.Version(roots));
         Assert.Empty(Directory.GetFiles(_seriesDir, TempSiblingPath.BackupSafetyPrefix + "*"));
         AssertNoTempSibling();
         Assert.True(File.Exists(_newPartPath));
@@ -327,7 +328,7 @@ public class ChapterMergeCoordinatorPublishTests : IDisposable
         CreateChapter(_newPartPath, "0001.png");
         byte[] before = File.ReadAllBytes(_mergedPath);
         string?[] roots = ChapterMergeMutationTestSupport.Roots(_library);
-        long versionBefore = LibraryArchiveMutationGate.GetMutationVersion(roots);
+        long versionBefore = MutationGateTestSupport.Version(roots);
         var fileSystem = Substitute.For<IFileSystem>();
         fileSystem
             .When(f => f.Move(_mergedPath, Arg.Any<string>(), Arg.Any<bool>()))
@@ -339,7 +340,7 @@ public class ChapterMergeCoordinatorPublishTests : IDisposable
         Assert.Equal(before, File.ReadAllBytes(_mergedPath));
         Assert.Equal(
             versionBefore + ChapterMergeMutationTestSupport.VersionIncrement(roots),
-            LibraryArchiveMutationGate.GetMutationVersion(roots)
+            MutationGateTestSupport.Version(roots)
         );
         Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(_libraryRoot));
         AssertNoTempSibling();

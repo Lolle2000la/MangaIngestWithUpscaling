@@ -1,5 +1,6 @@
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Shared.Helpers;
+using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.Extensions.Logging;
 using NSubstitute;
 
@@ -470,7 +471,7 @@ public class ArchiveFileSafetyTests : IDisposable
         byte[] bytes = "identical"u8.ToArray();
         await File.WriteAllBytesAsync(source, bytes, ct);
         await File.WriteAllBytesAsync(target, bytes, ct);
-        long versionBefore = LibraryArchiveMutationGate.GetMutationVersion([root]);
+        long versionBefore = MutationGateTestSupport.Version([root]);
 
         await using LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
             [root],
@@ -501,12 +502,12 @@ public class ArchiveFileSafetyTests : IDisposable
         Assert.True(snapshot.IsStale);
         Assert.True(held.MutationStarted);
         Assert.False(held.MutationVersionPublished);
-        Assert.Equal(versionBefore, LibraryArchiveMutationGate.GetMutationVersion([root]));
+        Assert.Equal(versionBefore, MutationGateTestSupport.Version([root]));
 
         await held.DisposeAsync();
 
         Assert.True(held.MutationVersionPublished);
-        Assert.Equal(versionBefore + 1, LibraryArchiveMutationGate.GetMutationVersion([root]));
+        Assert.Equal(versionBefore + 1, MutationGateTestSupport.Version([root]));
         Assert.False(LibraryArchiveMutationGate.IsTracked(root));
     }
 
@@ -528,7 +529,7 @@ public class ArchiveFileSafetyTests : IDisposable
             libraryRoots: [root]
         );
         LibraryArchiveMutationGate.MarkLibraryMutated([root]);
-        long versionAfterEpoch = LibraryArchiveMutationGate.GetMutationVersion([root]);
+        long versionAfterEpoch = MutationGateTestSupport.Version([root]);
 
         await using LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
             [root],
@@ -550,7 +551,7 @@ public class ArchiveFileSafetyTests : IDisposable
         Assert.True(File.Exists(target));
         Assert.False(held.MutationStarted);
         Assert.False(held.MutationVersionPublished);
-        Assert.Equal(versionAfterEpoch, LibraryArchiveMutationGate.GetMutationVersion([root]));
+        Assert.Equal(versionAfterEpoch, MutationGateTestSupport.Version([root]));
     }
 
     [Fact]
@@ -572,7 +573,7 @@ public class ArchiveFileSafetyTests : IDisposable
             isComplete: true,
             libraryRoots: [root]
         );
-        long versionBefore = LibraryArchiveMutationGate.GetMutationVersion([root]);
+        long versionBefore = MutationGateTestSupport.Version([root]);
 
         await using LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
             [root],
@@ -595,12 +596,12 @@ public class ArchiveFileSafetyTests : IDisposable
         Assert.Equal(bytes, await File.ReadAllBytesAsync(target, ct));
         Assert.False(held.MutationStarted);
         Assert.False(held.MutationVersionPublished);
-        Assert.Equal(versionBefore, LibraryArchiveMutationGate.GetMutationVersion([root]));
+        Assert.Equal(versionBefore, MutationGateTestSupport.Version([root]));
         AssertWarningLoggedContainingAll("duplicate source", "not strictly under library root");
 
         await held.DisposeAsync();
         Assert.False(held.MutationVersionPublished);
-        Assert.Equal(versionBefore, LibraryArchiveMutationGate.GetMutationVersion([root]));
+        Assert.Equal(versionBefore, MutationGateTestSupport.Version([root]));
         Assert.False(LibraryArchiveMutationGate.IsTracked(root));
     }
 
@@ -623,7 +624,7 @@ public class ArchiveFileSafetyTests : IDisposable
             isComplete: true,
             libraryRoots: [root]
         );
-        long versionBefore = LibraryArchiveMutationGate.GetMutationVersion([root]);
+        long versionBefore = MutationGateTestSupport.Version([root]);
 
         await using LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
             [root],
@@ -646,12 +647,12 @@ public class ArchiveFileSafetyTests : IDisposable
         Assert.Equal(bytes, await File.ReadAllBytesAsync(target, ct));
         Assert.False(held.MutationStarted);
         Assert.False(held.MutationVersionPublished);
-        Assert.Equal(versionBefore, LibraryArchiveMutationGate.GetMutationVersion([root]));
+        Assert.Equal(versionBefore, MutationGateTestSupport.Version([root]));
         AssertWarningLoggedContainingAll("preserved target", "not strictly under library root");
 
         await held.DisposeAsync();
         Assert.False(held.MutationVersionPublished);
-        Assert.Equal(versionBefore, LibraryArchiveMutationGate.GetMutationVersion([root]));
+        Assert.Equal(versionBefore, MutationGateTestSupport.Version([root]));
         Assert.False(LibraryArchiveMutationGate.IsTracked(root));
     }
 

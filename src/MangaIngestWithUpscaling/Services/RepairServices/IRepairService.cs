@@ -28,9 +28,14 @@ public interface IRepairService
 
     /// <summary>
     /// Merges upscaled missing pages back into the upscaled directory and creates the final CBZ.
-    /// When <paramref name="protectedOriginals" /> is provided it is re-evaluated inside the
-    /// exclusive chapter gate immediately before building/publishing; a refusal or stale/incomplete
-    /// index throws without overwriting anything. The previous destination is backed up to a durable
+    /// At least one valid library root in <paramref name="libraryRoots" /> is required for the
+    /// library mutation gate/version protocol; without one the call throws
+    /// <see cref="InvalidOperationException" /> before touching the filesystem. The protected
+    /// original archive snapshot is re-evaluated under the held library and exclusive chapter gates
+    /// immediately before building/publishing, and must be a complete, current, versioned snapshot
+    /// covering every required root (or be replaced by a fresh loader invoked while the gate is
+    /// held). Missing, stale or unversioned snapshots, a busy gate or a protection refusal throw
+    /// without overwriting the destination. The previous destination is backed up to a durable
     /// <c>.miwu-backup-*</c> sibling and the published archive is verified after the commit.
     /// </summary>
     void MergeRepairResults(

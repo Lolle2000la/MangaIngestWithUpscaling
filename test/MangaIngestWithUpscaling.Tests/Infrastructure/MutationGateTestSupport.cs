@@ -15,7 +15,7 @@ namespace MangaIngestWithUpscaling.Tests.Infrastructure;
 public static class MutationGateTestSupport
 {
     public static long Version(params string?[] roots) =>
-        LibraryArchiveMutationGate.GetMutationVersion(roots);
+        LibraryArchiveMutationGate.GetMutationVersions(roots).Values.Sum();
 
     public static OriginalArchiveIndex VersionedIndex(
         IEnumerable<OriginalArchiveEntry> entries,

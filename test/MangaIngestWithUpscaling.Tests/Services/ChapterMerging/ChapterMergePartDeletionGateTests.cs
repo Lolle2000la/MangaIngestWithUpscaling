@@ -1,4 +1,3 @@
-using System.Reflection;
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
@@ -70,29 +69,19 @@ public class ChapterMergePartDeletionGateTests : IAsyncDisposable
         // trusting it.
         OriginalArchiveIndex preEpoch = ChapterMergeMutationTestSupport.VersionedIndex([], roots);
         LibraryArchiveMutationGate.MarkLibraryMutated(roots);
-        long versionBefore = LibraryArchiveMutationGate.GetMutationVersion(roots);
+        long versionBefore = MutationGateTestSupport.Version(roots);
 
         ChapterMergeCoordinator coordinator = CreateCoordinator(context);
         using LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
             roots,
             ct
         );
-        MethodInfo method = typeof(ChapterMergeCoordinator).GetMethod(
-            "DeletePendingUpscaledPartFilesAsync",
-            BindingFlags.NonPublic | BindingFlags.Instance
-        ) ?? throw new InvalidOperationException("DeletePendingUpscaledPartFilesAsync is gone");
-
-        Task deleteTask = (Task)
-            method.Invoke(
-                coordinator,
-                new object[]
-                {
-                    new List<string> { partPath },
-                    library,
-                    preEpoch,
-                    ct,
-                }
-            )!;
+        Task deleteTask = coordinator.DeletePendingUpscaledPartFilesAsync(
+            new List<string> { partPath },
+            library,
+            preEpoch,
+            ct
+        );
         await LibraryArchiveMutationGate.WaitForReferencesAtLeastAsync(
             _notUpscaledRoot,
             expected: 2,
@@ -108,7 +97,7 @@ public class ChapterMergePartDeletionGateTests : IAsyncDisposable
         Assert.False(File.Exists(partPath));
         Assert.Equal(
             versionBefore + ChapterMergeMutationTestSupport.VersionIncrement(roots),
-            LibraryArchiveMutationGate.GetMutationVersion(roots)
+            MutationGateTestSupport.Version(roots)
         );
         Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(_notUpscaledRoot));
     }

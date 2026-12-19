@@ -297,35 +297,6 @@ public static class LibraryArchiveMutationGate
     }
 
     /// <summary>
-    ///     Returns a deterministic combined mutation version for the normalized gate keys derived
-    ///     from <paramref name="libraryRoots" /> (sum of per-key monotonic versions in sorted key
-    ///     order), or zero when no valid root is supplied. Unrelated libraries have independent
-    ///     versions.
-    /// </summary>
-    public static long GetMutationVersion(IEnumerable<string?> libraryRoots)
-    {
-        string[] keys = GetSortedKeys(libraryRoots);
-        if (keys.Length == 0)
-        {
-            return 0;
-        }
-
-        long combined = 0;
-        lock (Sync)
-        {
-            foreach (string key in keys)
-            {
-                if (Versions.TryGetValue(key, out long version))
-                {
-                    combined = unchecked(combined + version);
-                }
-            }
-        }
-
-        return combined;
-    }
-
-    /// <summary>
     ///     Marks the library roots in <paramref name="libraryRoots" /> as having completed a
     ///     library-wide mutation epoch, incrementing each distinct derived gate key's monotonic
     ///     version once. Null/empty/invalid roots are a no-op.
