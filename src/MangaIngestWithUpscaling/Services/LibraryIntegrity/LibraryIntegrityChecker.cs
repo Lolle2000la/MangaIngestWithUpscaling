@@ -50,6 +50,12 @@ internal sealed class LibraryIntegrityCheckerTestHooks
     /// boundary refusal/state change at that point.
     /// </summary>
     public Action? BeforeMoveBoundaryValidation { get; set; }
+
+    /// <summary>
+    /// Invoked immediately before an empty-directory cleanup performed for a guarded mutation,
+    /// while the same mutation batch still holds the library gate.
+    /// </summary>
+    public Action<string>? BeforeGuardedEmptyDirectoryCleanup { get; set; }
 }
 
 [RegisterScoped]
@@ -1307,8 +1313,17 @@ public partial class LibraryIntegrityChecker(
         ActiveMutationBatch? existing = FindActiveMutationBatch(library.Id);
         if (existing is not null)
         {
+            // Reusing the active batch must only happen for a usable epoch snapshot. A poisoned or
+            // otherwise unavailable nested epoch refuses without taking an extra depth reference,
+            // so the outer operation's finally seam still finalizes and releases the one held batch.
+            OriginalArchiveIndex? existingIndex = existing.Epoch.CurrentIndex;
+            if (existingIndex is null)
+            {
+                return (null, null);
+            }
+
             existing.Depth++;
-            return (existing.Epoch.CurrentIndex, existing.Epoch);
+            return (existingIndex, existing.Epoch);
         }
 
         LibraryMutationBatch batch;
@@ -2026,6 +2041,7 @@ public partial class LibraryIntegrityChecker(
                 }
 
                 InvalidateSharedOriginalIndex(library, scanCache);
+                CleanupEmptyDirectoriesAfterGuardedMutation(library, sourcePath, libraryRoot: null);
                 return true;
             }
 
@@ -2185,6 +2201,10 @@ public partial class LibraryIntegrityChecker(
                 {
                     try
                     {
+                        // The target directory is the first filesystem write of this operation;
+                        // mark the held batch as mutated before creating it so a refusal or cleanup
+                        // afterwards still publishes a version covering that directory change.
+                        epoch.Batch.MarkMutationStarting();
                         Directory.CreateDirectory(targetDirectory);
                         createdTargetDirectory = true;
                     }
@@ -2262,6 +2282,7 @@ public partial class LibraryIntegrityChecker(
                     }
 
                     scanCache?.ApplySuccessfulFileMove(sourcePath, targetPath);
+                    CleanupEmptyDirectoriesAfterGuardedMutation(library, sourcePath, libraryRoot);
                     return true;
                 }
 
@@ -5405,6 +5426,15 @@ public partial class LibraryIntegrityChecker(
 
                     _index = RefreshCapturedBaselineLocked(updated);
                     current.Invalidate();
+                    // Keep the epoch row-path inventory consistent with the updated index: a
+                    // chapter without an indexed row path yet adopts its first added path. An
+                    // already tracked chapter keeps its existing DB row path (an added path is an
+                    // additional indexed original alias, not a row relocation).
+                    if (paths.Count > 0 && !RowPathByChapter.ContainsKey(chapterId))
+                    {
+                        SetRowPathLocked(chapterId, paths[0]);
+                    }
+
                     return true;
                 }
             }
@@ -6885,11 +6915,6 @@ public partial class LibraryIntegrityChecker(
                         )
                     )
                     {
-                        LibraryIntegrityFileOperations.CleanupEmptyDirectoriesUpward(
-                            orphanOriginalPath!,
-                            notRoot,
-                            logger
-                        );
                         logger.LogInformation(
                             "Deleted orphaned duplicate original file '{FileName}' at '{SourcePath}' (identical to the existing chapter archive).",
                             groupFileName ?? chapter.FileName,
@@ -6951,11 +6976,6 @@ public partial class LibraryIntegrityChecker(
                             )
                         )
                         {
-                            LibraryIntegrityFileOperations.CleanupEmptyDirectoriesUpward(
-                                oldPath,
-                                notRoot,
-                                logger
-                            );
                             finalRelative = targetRelative;
                             changed = true;
                             logger.LogInformation(
@@ -7001,11 +7021,6 @@ public partial class LibraryIntegrityChecker(
                     )
                 )
                 {
-                    LibraryIntegrityFileOperations.CleanupEmptyDirectoriesUpward(
-                        oldPath,
-                        notRoot,
-                        logger
-                    );
                     finalRelative = targetRelative;
                     changed = true;
                     logger.LogInformation(
@@ -7392,11 +7407,6 @@ public partial class LibraryIntegrityChecker(
                             )
                         )
                         {
-                            LibraryIntegrityFileOperations.CleanupEmptyDirectoriesUpward(
-                                sourcePath,
-                                notRoot,
-                                logger
-                            );
                             finalRelative = targetRelative;
                             changed = true;
                             logger.LogInformation(
@@ -7465,11 +7475,6 @@ public partial class LibraryIntegrityChecker(
                     )
                 )
                 {
-                    LibraryIntegrityFileOperations.CleanupEmptyDirectoriesUpward(
-                        sourcePath,
-                        notRoot,
-                        logger
-                    );
                     finalRelative = targetRelative;
                     changed = true;
                     logger.LogInformation(
@@ -7654,11 +7659,6 @@ public partial class LibraryIntegrityChecker(
                     )
                 )
                 {
-                    LibraryIntegrityFileOperations.CleanupEmptyDirectoriesUpward(
-                        oldUpscaledPath,
-                        upscaledRoot,
-                        logger
-                    );
                     logger.LogInformation(
                         "Relocated upscaled archive from '{OldPath}' to '{NewPath}' after original path change.",
                         oldRelative,
@@ -7682,7 +7682,7 @@ public partial class LibraryIntegrityChecker(
             )
             {
                 if (
-                    await TryDeleteDuplicateFileGuardedAsync(
+                    !await TryDeleteDuplicateFileGuardedAsync(
                         oldUpscaledPath,
                         newUpscaledPath,
                         context,
@@ -7695,14 +7695,6 @@ public partial class LibraryIntegrityChecker(
                         cancellationToken
                     )
                 )
-                {
-                    LibraryIntegrityFileOperations.CleanupEmptyDirectoriesUpward(
-                        oldUpscaledPath,
-                        upscaledRoot,
-                        logger
-                    );
-                }
-                else
                 {
                     logger.LogWarning(
                         "Could not delete duplicate upscaled archive '{OldPath}' while canonical archive '{NewPath}' exists. Preserving both files.",
@@ -8619,11 +8611,6 @@ public partial class LibraryIntegrityChecker(
                 return AlternateUpscaleOutcome.MoveFailed;
             }
 
-            LibraryIntegrityFileOperations.CleanupEmptyDirectoriesUpward(
-                sourcePath,
-                upscaledRoot,
-                logger
-            );
             logger.LogInformation(
                 "Relocated upscaled archive for chapter {chapterFileName} ({chapterId}) from '{SourcePath}' to canonical path '{CanonicalPath}'.",
                 chapter.FileName,
@@ -9502,6 +9489,7 @@ public partial class LibraryIntegrityChecker(
                 MarkSafetyArtifactsDirty(library, scanCache);
                 scanCache?.ApplySuccessfulFileMove(sourcePath, targetPath);
                 epoch.ApplyFileMove(sourcePath, targetPath);
+                CleanupEmptyDirectoriesAfterGuardedMutation(library, sourcePath, libraryRoot: null);
                 return true;
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -11681,37 +11669,45 @@ public partial class LibraryIntegrityChecker(
                 else
                 {
                     ActivateMutationBatchContext(rebindEpoch);
-                    orphanRebindAllowed = EvaluateOriginalGuard(
-                        rebindIndex,
-                        canonicalOriginalPath,
-                        chapter.Id,
-                        operationTargetsOwnOriginal: true,
-                        "orphan original canonical path rebind"
-                    );
-                    if (orphanRebindAllowed)
+                    bool handOffToOuterScope = false;
+                    try
                     {
-                        string? movedConflict = rebindEpoch.FindMovedOriginalConflict(
-                            canonicalOriginalPath,
+                        orphanRebindAllowed = EvaluateOriginalGuard(
                             rebindIndex,
-                            chapter.Id
+                            canonicalOriginalPath,
+                            chapter.Id,
+                            operationTargetsOwnOriginal: true,
+                            "orphan original canonical path rebind"
                         );
-                        if (movedConflict is not null)
+                        if (orphanRebindAllowed)
                         {
-                            logger.LogWarning(
-                                "Preserving archive during orphan original canonical path rebind: {Reason}.",
-                                movedConflict
+                            string? movedConflict = rebindEpoch.FindMovedOriginalConflict(
+                                canonicalOriginalPath,
+                                rebindIndex,
+                                chapter.Id
                             );
-                            orphanRebindAllowed = false;
+                            if (movedConflict is not null)
+                            {
+                                logger.LogWarning(
+                                    "Preserving archive during orphan original canonical path rebind: {Reason}.",
+                                    movedConflict
+                                );
+                                orphanRebindAllowed = false;
+                            }
+                        }
+
+                        if (orphanRebindAllowed)
+                        {
+                            orphanRebindEpoch = rebindEpoch;
+                            handOffToOuterScope = true;
                         }
                     }
-
-                    if (orphanRebindAllowed)
+                    finally
                     {
-                        orphanRebindEpoch = rebindEpoch;
-                    }
-                    else
-                    {
-                        await DisposeTransientEpochAsync(rebindEpoch);
+                        if (!handOffToOuterScope)
+                        {
+                            await DisposeTransientEpochAsync(rebindEpoch);
+                        }
                     }
                 }
             }
@@ -11844,11 +11840,6 @@ public partial class LibraryIntegrityChecker(
                                 )
                             )
                             {
-                                CleanupEmptyDirectoriesForSource(
-                                    library,
-                                    orphanUpscaledSource!,
-                                    logger
-                                );
                                 logger.LogInformation(
                                     "Deleted stale duplicate upscaled orphan file '{SourcePath}' for chapter '{FileName}' ({ChapterId}) because the canonical upscale exists at '{CanonicalPath}' and the files are byte-identical.",
                                     orphanUpscaledSource,
@@ -11937,11 +11928,6 @@ public partial class LibraryIntegrityChecker(
                                     )
                                 )
                                 {
-                                    CleanupEmptyDirectoriesForSource(
-                                        library,
-                                        orphanUpscaledSource!,
-                                        logger
-                                    );
                                     logger.LogInformation(
                                         "Deleted stale duplicate upscaled source '{SourcePath}' while adopting canonical upscale '{CanonicalPath}' for chapter '{FileName}' ({ChapterId}) because the files are byte-identical.",
                                         orphanUpscaledSource,
@@ -12086,11 +12072,6 @@ public partial class LibraryIntegrityChecker(
                         );
                         if (moved)
                         {
-                            CleanupEmptyDirectoriesForSource(
-                                library,
-                                orphanUpscaledSource!,
-                                logger
-                            );
                             logger.LogInformation(
                                 "Moved orphaned upscale '{SourcePath}' to canonical path '{CanonicalPath}' for chapter '{FileName}' ({ChapterId}).",
                                 orphanUpscaledSource,
@@ -12298,6 +12279,26 @@ public partial class LibraryIntegrityChecker(
         {
             LibraryIntegrityFileOperations.CleanupEmptyDirectoriesUpward(sourcePath, root, logger);
         }
+    }
+
+    private void CleanupEmptyDirectoriesAfterGuardedMutation(
+        Library library,
+        string sourcePath,
+        string? libraryRoot
+    )
+    {
+        TestHooks?.BeforeGuardedEmptyDirectoryCleanup?.Invoke(sourcePath);
+        if (!string.IsNullOrEmpty(libraryRoot))
+        {
+            LibraryIntegrityFileOperations.CleanupEmptyDirectoriesUpward(
+                sourcePath,
+                libraryRoot,
+                logger
+            );
+            return;
+        }
+
+        CleanupEmptyDirectoriesForSource(library, sourcePath, logger);
     }
 
     private async Task ApplyProfileFromDtoWithChapterServiceAsync(
@@ -12732,11 +12733,6 @@ public partial class LibraryIntegrityChecker(
                         return false;
                     }
 
-                    LibraryIntegrityFileOperations.CleanupEmptyDirectoriesUpward(
-                        sourceOriginalPath,
-                        notRoot,
-                        logger
-                    );
                     logger.LogInformation(
                         "Moved orphaned original file '{FileName}' to correct location '{TargetPath}'.",
                         originalChapter.FileName,
@@ -12901,7 +12897,6 @@ public partial class LibraryIntegrityChecker(
                             )
                         )
                         {
-                            CleanupEmptyDirectoriesForSource(library, sourceUpscaled!, logger);
                             logger.LogInformation(
                                 "Moved orphaned upscaled file '{FileName}' to canonical location '{TargetPath}'.",
                                 group.UpscaledChapter.FileName,
