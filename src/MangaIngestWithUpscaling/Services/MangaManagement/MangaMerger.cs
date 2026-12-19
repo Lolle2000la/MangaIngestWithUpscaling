@@ -1,6 +1,7 @@
 ﻿using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
+using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.Integrations;
 using MangaIngestWithUpscaling.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Helpers;
@@ -68,7 +69,7 @@ public class MangaMerger(
             primary.Library,
             cancellationToken
         );
-        if (!primaryOriginals.IsComplete)
+        if (!primaryOriginals.IsComplete || primaryOriginals.IsStale)
         {
             logger.LogError(
                 "Refusing to merge into manga {MangaId} ({PrimaryTitle}): the target library original archive index is incomplete ({Reason}). No files or database rows were changed.",
@@ -154,7 +155,7 @@ public class MangaMerger(
                     manga.Library,
                     cancellationToken
                 );
-                if (!sourceOriginals.IsComplete)
+                if (!sourceOriginals.IsComplete || sourceOriginals.IsStale)
                 {
                     logger.LogError(
                         "Refusing to merge source manga {MangaId} ({PrimaryTitle}): the source library original archive index is incomplete ({Reason}). Skipping this source and leaving its files untouched.",
@@ -479,26 +480,67 @@ public class MangaMerger(
         // Step 3: If database transaction succeeded, perform file operations and metadata updates
         foreach (var operation in mergeOperations)
         {
+            Library? sourceLibrary = operation.SourceManga.Library;
+            Library targetLibrary = primary.Library!;
+            string sourceRoot = operation.SourceNotUpscaledRoot ?? string.Empty;
+            string targetRoot = targetLibrary.NotUpscaledLibraryPath;
+            bool sameLibrary = AreSameLibrary(sourceLibrary, targetLibrary);
             foreach (var chapterMove in operation.ChapterMoves)
             {
                 try
                 {
-                    // Create target directory if it doesn't exist
+                    // Snapshot the complete pre-transaction entries plus any targets already moved
+                    // by an earlier chapter. The committed rows already point at the new primary
+                    // paths, so fresh loaders below validate the live database and then capture
+                    // these filesystem-truth entries with the current gate versions.
+                    IReadOnlyList<OriginalArchiveEntry> sourceEntriesSnapshot = sameLibrary
+                        ? CombineEntries(operation.SourceEntries, operation.TargetEntries)
+                        : CombineEntries(operation.SourceEntries);
+                    IReadOnlyList<OriginalArchiveEntry> targetEntriesSnapshot = sameLibrary
+                        ? CombineEntries(operation.TargetEntries, operation.SourceEntries)
+                        : CombineEntries(operation.TargetEntries);
+
                     var targetDir = Path.GetDirectoryName(chapterMove.TargetPath);
-                    if (targetDir != null && !Directory.Exists(targetDir))
+                    if (
+                        targetDir != null
+                        && !await EnsureMergeTargetDirectoryUnderGateAsync(
+                            targetLibrary,
+                            targetDir,
+                            targetEntriesSnapshot,
+                            cancellationToken
+                        )
+                    )
                     {
-                        Directory.CreateDirectory(targetDir);
+                        throw new InvalidOperationException(
+                            $"Could not create or validate the target directory '{targetDir}' under the library mutation gate."
+                        );
+                    }
+
+                    if (
+                        string.IsNullOrWhiteSpace(sourceRoot)
+                        || sourceLibrary is null
+                        || string.IsNullOrWhiteSpace(targetRoot)
+                    )
+                    {
+                        throw new InvalidOperationException(
+                            "Cannot resolve the source or target library root for the chapter file operation."
+                        );
                     }
 
                     // Rebuild complete protection indexes from the pre-transaction entries plus any
-                    // targets already moved by an earlier chapter; the committed rows already point
-                    // at the new primary paths, so a database reload would not protect the old
-                    // sources or permit the canonical targets.
+                    // targets already moved by an earlier chapter; the fresh loaders below supply the
+                    // authoritative under-gate snapshot and replace these passed snapshots.
                     operation.SourceOriginals = operation.SourceOriginals.WithEntries(
                         operation.SourceEntries
                     );
                     operation.TargetOriginals = operation.TargetOriginals.WithEntries(
                         operation.TargetEntries
+                    );
+
+                    FreshOriginalArchiveIndexLoader metadataLoader = CreateFreshSnapshotLoader(
+                        sourceLibrary,
+                        () => sourceEntriesSnapshot,
+                        [sourceRoot]
                     );
 
                     // Update metadata in the source file before moving. This rewrites the chapter's
@@ -512,9 +554,11 @@ public class MangaMerger(
                             chapterMove.SourcePath,
                             primary.PrimaryTitle!,
                             cancellationToken,
-                            operation.SourceOriginals,
-                            chapterMove.Chapter.Id,
-                            operationTargetsOwnOriginal: true
+                            protectedOriginals: operation.SourceOriginals,
+                            ownerChapterId: chapterMove.Chapter.Id,
+                            operationTargetsOwnOriginal: true,
+                            freshOriginalsLoader: metadataLoader,
+                            libraryRoots: [sourceRoot]
                         );
                     if (!metadataResult.IsSatisfied)
                     {
@@ -526,19 +570,31 @@ public class MangaMerger(
                     // Move the main chapter file through the guarded cross-root boundary: it
                     // re-validates the source as this chapter's own original and the target as
                     // distinct from every original of both libraries inside the alias-aware gate,
-                    // never overwrites an existing target and verifies the resulting state.
+                    // never overwrites an existing target and verifies the resulting state. Both
+                    // fresh loaders run under the boundary's library gate and replace the
+                    // pre-transaction snapshots, failing closed if stale/incomplete/unversioned.
                     ArchiveDecision moveDecision =
                         await ArchiveMutationBoundary.MoveOwnedOriginalFileAsync(
                             fileSystem,
                             chapterMove.SourcePath,
                             chapterMove.TargetPath,
-                            operation.SourceNotUpscaledRoot ?? string.Empty,
-                            primary.Library!.NotUpscaledLibraryPath,
+                            sourceRoot,
+                            targetRoot,
                             logger,
                             operation.SourceOriginals,
                             operation.TargetOriginals,
                             chapterMove.Chapter.Id,
-                            cancellationToken
+                            cancellationToken,
+                            freshSourceOriginalsLoader: CreateFreshSnapshotLoader(
+                                sourceLibrary,
+                                () => sourceEntriesSnapshot,
+                                [sourceRoot]
+                            ),
+                            freshTargetOriginalsLoader: CreateFreshSnapshotLoader(
+                                targetLibrary,
+                                () => targetEntriesSnapshot,
+                                [targetRoot]
+                            )
                         );
                     if (moveDecision.Action != ArchiveMutationDecision.Proceed)
                     {
@@ -597,7 +653,12 @@ public class MangaMerger(
                     operation.SourceManga.Library.NotUpscaledLibraryPath,
                     operation.SourceManga.PrimaryTitle
                 );
-                if (!FileSystemHelpers.DeleteIfEmpty(notUpscaledMangaDir, logger))
+                bool notUpscaledDeleted = await DeleteEmptyDirectoryUnderGateAsync(
+                    operation.SourceManga.Library,
+                    notUpscaledMangaDir,
+                    cancellationToken
+                );
+                if (!notUpscaledDeleted)
                 {
                     logger.LogWarning(
                         "Manga {MangaId} was removed but the folder {notUpscaledMangaDir} was not empty.",
@@ -612,33 +673,349 @@ public class MangaMerger(
                         operation.SourceManga.Library.UpscaledLibraryPath,
                         operation.SourceManga.PrimaryTitle
                     );
-                    FileSystemHelpers.DeleteIfEmpty(upscaledMangaDir, logger);
+                    await DeleteEmptyDirectoryUnderGateAsync(
+                        operation.SourceManga.Library,
+                        upscaledMangaDir,
+                        cancellationToken
+                    );
                 }
             }
         }
 
-        // Clean up empty subdirectories in all affected library paths
-        await Task.Run(
-            () =>
+        // Clean up empty subdirectories in all affected library paths, each under its library's
+        // mutation session with a fresh versioned index.
+        foreach (
+            Library uniqueLibrary in mergedInto
+                .Select(m => m.Library)
+                .Where(library => library is not null)
+                .Distinct()
+        )
+        {
+            await DeleteEmptySubfoldersUnderGateAsync(uniqueLibrary!, cancellationToken);
+        }
+    }
+
+    private static bool AreSameLibrary(Library? sourceLibrary, Library targetLibrary)
+    {
+        if (sourceLibrary is null)
+        {
+            return false;
+        }
+
+        if (
+            ReferenceEquals(sourceLibrary, targetLibrary)
+            || (sourceLibrary.Id != 0 && sourceLibrary.Id == targetLibrary.Id)
+        )
+        {
+            return true;
+        }
+
+        try
+        {
+            return string.Equals(
+                Path.GetFullPath(sourceLibrary.NotUpscaledLibraryPath),
+                Path.GetFullPath(targetLibrary.NotUpscaledLibraryPath),
+                OperatingSystem.IsWindows()
+                    ? StringComparison.OrdinalIgnoreCase
+                    : StringComparison.Ordinal
+            );
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static IReadOnlyList<OriginalArchiveEntry> CombineEntries(
+        params IEnumerable<OriginalArchiveEntry>[] sources
+    )
+    {
+        var entries = new List<OriginalArchiveEntry>();
+        var seen = new HashSet<(int ChapterId, string Path)>();
+        foreach (IEnumerable<OriginalArchiveEntry> source in sources)
+        {
+            foreach (OriginalArchiveEntry entry in source)
             {
-                foreach (
-                    var uniqueLibraryPath in mergedInto
-                        .SelectMany(m =>
-                            new[]
-                            {
-                                m.Library?.NotUpscaledLibraryPath,
-                                m.Library?.UpscaledLibraryPath,
-                            }
-                        )
-                        .Where(path => path is not null)
-                        .Distinct()
-                )
+                if (seen.Add((entry.ChapterId, entry.Path)))
                 {
-                    FileSystemHelpers.DeleteEmptySubfolders(uniqueLibraryPath!, logger);
+                    entries.Add(entry);
                 }
-            },
+            }
+        }
+
+        return entries;
+    }
+
+    /// <summary>
+    ///     Builds a fresh-load callback for the boundary: under the held library mutation gate it
+    ///     validates that a live complete index can still be loaded for <paramref name="library" />,
+    ///     then returns a complete snapshot carrying the caller's filesystem-truth entries (the
+    ///     committed rows already point at the post-move paths) with the current gate versions for
+    ///     <paramref name="roots" />. A stale/incomplete live load or missing versions fail closed.
+    /// </summary>
+    private FreshOriginalArchiveIndexLoader CreateFreshSnapshotLoader(
+        Library library,
+        Func<IReadOnlyList<OriginalArchiveEntry>> entriesProvider,
+        IReadOnlyList<string?> roots
+    )
+    {
+        return async ct =>
+        {
+            OriginalArchiveIndex live = await OriginalArchiveIndex.LoadForLibraryAsync(
+                dbContext,
+                library,
+                ct
+            );
+            if (!live.IsComplete || live.IsStale)
+            {
+                return live;
+            }
+
+            string? liveStaleReason = live.GetMutationStaleReason();
+            if (liveStaleReason is not null)
+            {
+                return live;
+            }
+
+            return OriginalArchiveIndex.FromEntries(
+                entriesProvider(),
+                isComplete: true,
+                failureReason: null,
+                libraryRoots: roots
+            );
+        };
+    }
+
+    private async Task<bool> EnsureMergeTargetDirectoryUnderGateAsync(
+        Library targetLibrary,
+        string targetDirectory,
+        IReadOnlyList<OriginalArchiveEntry> entries,
+        CancellationToken cancellationToken
+    )
+    {
+        if (Directory.Exists(targetDirectory))
+        {
+            return true;
+        }
+
+        if (
+            string.IsNullOrWhiteSpace(targetLibrary.NotUpscaledLibraryPath)
+            || !ArchiveFileSafety.IsStrictlyUnderDirectory(
+                targetDirectory,
+                targetLibrary.NotUpscaledLibraryPath
+            )
+        )
+        {
+            logger.LogError(
+                "Refusing to create target directory {DirectoryPath}: it is not strictly inside the primary library root.",
+                targetDirectory
+            );
+            return false;
+        }
+
+        string?[] roots = LibraryMutationValidation.ConfiguredRoots(targetLibrary);
+        LibraryMutationSession? session = await LibraryMutationSession.TryAcquireAsync(
+            roots,
+            snapshot: null,
+            freshOriginalsLoader: CreateFreshSnapshotLoader(targetLibrary, () => entries, roots),
+            logger,
             cancellationToken
         );
+        if (session is null)
+        {
+            return false;
+        }
+
+        await using (session)
+        {
+            ArchiveDecision decision = session.Index.Evaluate(
+                targetDirectory,
+                ownerChapterId: 0,
+                operationTargetsOwnOriginal: false,
+                logger
+            );
+            if (decision.Action != ArchiveMutationDecision.Proceed)
+            {
+                logger.LogError(
+                    "Refusing to create target directory {DirectoryPath}: {Reason}",
+                    targetDirectory,
+                    decision.Reason
+                );
+                return false;
+            }
+
+            if (Directory.Exists(targetDirectory))
+            {
+                return true;
+            }
+
+            session.MarkMutationStarting();
+            Directory.CreateDirectory(targetDirectory);
+            return true;
+        }
+    }
+
+    private async Task<bool> DeleteEmptyDirectoryUnderGateAsync(
+        Library library,
+        string directory,
+        CancellationToken cancellationToken
+    )
+    {
+        if (!IsDeletableEmptyDirectory(directory))
+        {
+            return false;
+        }
+
+        LibraryMutationSession? session = await AcquireLibrarySessionAsync(
+            library,
+            cancellationToken
+        );
+        if (session is null)
+        {
+            return false;
+        }
+
+        await using (session)
+        {
+            ArchiveDecision decision = session.Index.Evaluate(
+                directory,
+                ownerChapterId: 0,
+                operationTargetsOwnOriginal: false,
+                logger
+            );
+            if (decision.Action != ArchiveMutationDecision.Proceed)
+            {
+                logger.LogWarning(
+                    "Preserving empty source directory {DirectoryPath}: {Reason}",
+                    directory,
+                    decision.Reason
+                );
+                return false;
+            }
+
+            if (!IsDeletableEmptyDirectory(directory))
+            {
+                return false;
+            }
+
+            session.MarkMutationStarting();
+            return FileSystemHelpers.DeleteIfEmpty(directory, logger);
+        }
+    }
+
+    private async Task DeleteEmptySubfoldersUnderGateAsync(
+        Library library,
+        CancellationToken cancellationToken
+    )
+    {
+        string?[] roots = [library.NotUpscaledLibraryPath, library.UpscaledLibraryPath];
+        string[] rootsWithEmptySubfolders = roots
+            .Where(root => !string.IsNullOrWhiteSpace(root) && HasEmptySubdirectory(root!))
+            .Select(root => root!)
+            .ToArray();
+        if (rootsWithEmptySubfolders.Length == 0)
+        {
+            return;
+        }
+
+        LibraryMutationSession? session = await AcquireLibrarySessionAsync(
+            library,
+            cancellationToken
+        );
+        if (session is null)
+        {
+            return;
+        }
+
+        await using (session)
+        {
+            foreach (string root in rootsWithEmptySubfolders)
+            {
+                ArchiveDecision decision = session.Index.Evaluate(
+                    root,
+                    ownerChapterId: 0,
+                    operationTargetsOwnOriginal: false,
+                    logger
+                );
+                if (decision.Action != ArchiveMutationDecision.Proceed)
+                {
+                    logger.LogWarning(
+                        "Preserving empty subdirectories under library root {LibraryRoot}: {Reason}",
+                        root,
+                        decision.Reason
+                    );
+                    continue;
+                }
+
+                if (!HasEmptySubdirectory(root))
+                {
+                    continue;
+                }
+
+                session.MarkMutationStarting();
+                FileSystemHelpers.DeleteEmptySubfolders(root, logger);
+            }
+        }
+    }
+
+    private static bool HasEmptySubdirectory(string root)
+    {
+        try
+        {
+            if (!Directory.Exists(root))
+            {
+                return false;
+            }
+
+            foreach (string directory in Directory.GetDirectories(root))
+            {
+                if (HasEmptySubdirectory(directory))
+                {
+                    return true;
+                }
+
+                if (!Directory.EnumerateFileSystemEntries(directory).Any())
+                {
+                    return true;
+                }
+            }
+        }
+        catch
+        {
+            return false;
+        }
+
+        return false;
+    }
+
+    private async Task<LibraryMutationSession?> AcquireLibrarySessionAsync(
+        Library library,
+        CancellationToken cancellationToken
+    )
+    {
+        string?[] roots = LibraryMutationValidation.ConfiguredRoots(library);
+        return await LibraryMutationSession.TryAcquireAsync(
+            roots,
+            snapshot: null,
+            freshOriginalsLoader: ct =>
+                OriginalArchiveIndex.LoadForLibraryAsync(dbContext, library, ct),
+            logger,
+            cancellationToken
+        );
+    }
+
+    private static bool IsDeletableEmptyDirectory(string directory)
+    {
+        try
+        {
+            return Directory.Exists(directory)
+                && !TempSiblingPath.ContainsSafetyArtifact(directory)
+                && !Directory.EnumerateFileSystemEntries(directory).Any();
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private async Task<bool> TryValidateLibraryRootsAsync(

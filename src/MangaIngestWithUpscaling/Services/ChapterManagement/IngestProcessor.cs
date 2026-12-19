@@ -261,7 +261,45 @@ public partial class IngestProcessor(
                     }
                     else
                     {
-                        ingestMergeOriginals = candidate;
+                        string mergeSeriesDirectory = ChapterArchivePath.SeriesDirectory(
+                            library.NotUpscaledLibraryPath,
+                            seriesEntity.PrimaryTitle!
+                        );
+                        if (
+                            !await EnsureLibraryDirectoryUnderGateAsync(
+                                library,
+                                mergeSeriesDirectory,
+                                "merge output directory",
+                                cancellationToken
+                            )
+                        )
+                        {
+                            logger.LogError(
+                                "Refusing to merge ingested chapter parts for series {SeriesTitle}: the merged output directory could not be created or validated under the library mutation gate. All input parts were preserved.",
+                                seriesEntity.PrimaryTitle
+                            );
+                        }
+                        else
+                        {
+                            OriginalArchiveIndex refreshedCandidate =
+                                await OriginalArchiveIndex.LoadForLibraryAsync(
+                                    dbContext,
+                                    library,
+                                    cancellationToken
+                                );
+                            if (!refreshedCandidate.IsComplete || refreshedCandidate.IsStale)
+                            {
+                                logger.LogError(
+                                    "Refusing to merge ingested chapter parts for series {SeriesTitle}: the original archive index reload under the library mutation gate failed ({Reason}). All input parts were preserved.",
+                                    seriesEntity.PrimaryTitle,
+                                    refreshedCandidate.FailureReason ?? "index is stale"
+                                );
+                            }
+                            else
+                            {
+                                ingestMergeOriginals = refreshedCandidate;
+                            }
+                        }
                     }
                 }
             }
@@ -333,8 +371,8 @@ public partial class IngestProcessor(
                     seriesEntity.PrimaryTitle!
                 );
 
-                // Ensure the series directory exists
-                fileSystem.CreateDirectory(seriesDirectoryPath);
+                // The series directory was created and validated under the library mutation gate
+                // before this branch was entered.
 
                 // Process chapter merging using the new simplified approach
                 MergePublishGuard ingestMergePublishGuard = new(
@@ -460,7 +498,13 @@ public partial class IngestProcessor(
                                     conflictIndex,
                                     ownerChapterId: 0,
                                     operationTargetsOwnOriginal: false,
-                                    cancellationToken: cancellationToken
+                                    cancellationToken: cancellationToken,
+                                    freshOriginalsLoader: ct =>
+                                        OriginalArchiveIndex.LoadForLibraryAsync(
+                                            dbContext,
+                                            library,
+                                            ct
+                                        )
                                 );
                             if (conflictDelete.Action == ArchiveMutationDecision.Proceed)
                             {
@@ -773,25 +817,10 @@ public partial class IngestProcessor(
                     continue;
                 }
 
-                fileSystem.CreateDirectory(Path.GetDirectoryName(targetPath)!);
-
-                if (
-                    await dbContext.Chapters.AnyAsync(
-                        c => c.RelativePath == relativeDbPath && c.Manga.Id == seriesEntity.Id,
-                        cancellationToken
-                    )
-                )
-                {
-                    logger.LogWarning(
-                        "Chapter {File} already in DB. Skipping.",
-                        renamedChapter.FileName
-                    );
-                    continue;
-                }
-
                 // Validate the final archive: conversion and the in-place rewrites are done, so this
                 // cannot read a half-written file, and a pageless archive would otherwise become a
-                // permanently failing chapter.
+                // permanently failing chapter. This runs before any library directory or file
+                // mutation, so a refusal leaves no directory artifact behind.
                 if (
                     ChapterArchiveValidator.Validate(convertedChapterPath)
                     == ChapterArchiveValidationResult.NoUsablePages
@@ -799,7 +828,11 @@ public partial class IngestProcessor(
                 {
                     if (originalChapter.StorageType == ChapterStorageType.Cbz)
                     {
-                        RejectPagelessArchive(convertedChapterPath);
+                        await RejectPagelessArchiveAsync(
+                            convertedChapterPath,
+                            library,
+                            cancellationToken
+                        );
                         continue;
                     }
 
@@ -821,41 +854,132 @@ public partial class IngestProcessor(
                     RelativePath = relativeDbPath,
                     IsUpscaled = false,
                 };
-                // Explicitly deferred residual publish path outside ArchiveMutationBoundary: this
-                // original-ingest placement into a fresh library location is validated by the
-                // target-absence/DB checks above and is intentionally not routed through the
-                // central boundary yet. Along with
-                // ChapterProcessingService.MoveUpscaledFileToLibrary, it remains a deferred
-                // residual publish path; do not assume boundary ownership for either.
-                fileSystem.Move(convertedChapterPath, targetPath);
 
-                // Apply image filters if configured
-                if (library.FilteredImages.Any())
+                LibraryMutationSession? placementSession = await AcquireLibraryMutationSessionAsync(
+                    library,
+                    $"place original chapter '{renamedChapter.FileName}'",
+                    cancellationToken
+                );
+                if (placementSession is null)
                 {
-                    try
+                    logger.LogError(
+                        "Refusing to place original chapter {FileName} at {Target}: a current complete versioned original archive index could not be loaded under the library mutation gate. The converted source was left in place.",
+                        renamedChapter.FileName,
+                        targetPath
+                    );
+                    continue;
+                }
+
+                bool placedOriginal = false;
+                try
+                {
+                    await using (placementSession)
                     {
-                        var filterResult = await imageFilterService.ApplyFiltersToChapterAsync(
-                            targetPath,
-                            library.FilteredImages,
+                        // Canonical lock order: library roots (session) -> chapter paths -> permit.
+                        using IDisposable chapterGate = await ChapterArchiveWriteGate.AcquireAsync(
+                            [convertedChapterPath, targetPath],
                             cancellationToken
                         );
-                        if (filterResult.FilteredCount > 0)
+                        using IDisposable permit = ArchiveMutationPermit.CreateScope([
+                            convertedChapterPath,
+                            targetPath,
+                        ]);
+
+                        if (
+                            !ValidateOriginalPlacementPaths(
+                                placementSession.Index,
+                                convertedChapterPath,
+                                targetPath
+                            )
+                        )
                         {
-                            logger.LogInformation(
-                                "Filtered {Count} images from chapter {FileName} during ingest",
-                                filterResult.FilteredCount,
-                                chapterEntity.FileName
+                            continue;
+                        }
+
+                        if (
+                            PathEntryExists(targetPath)
+                            || FileSystemEntryExists(fileSystem, targetPath)
+                        )
+                        {
+                            logger.LogWarning(
+                                "Chapter {File} exists at {Target}. Skipping.",
+                                renamedChapter.FileName,
+                                targetPath
                             );
+                            continue;
+                        }
+
+                        if (
+                            await dbContext.Chapters.AnyAsync(
+                                c =>
+                                    c.RelativePath == relativeDbPath
+                                    && c.Manga.Id == seriesEntity.Id,
+                                cancellationToken
+                            )
+                        )
+                        {
+                            logger.LogWarning(
+                                "Chapter {File} already in DB. Skipping.",
+                                renamedChapter.FileName
+                            );
+                            continue;
+                        }
+
+                        placementSession.MarkMutationStarting();
+                        fileSystem.CreateDirectory(Path.GetDirectoryName(targetPath)!);
+                        fileSystem.Move(convertedChapterPath, targetPath);
+                        placedOriginal = true;
+
+                        // Apply image filters if configured. This mutates the newly placed archive
+                        // and therefore remains inside the held library mutation session.
+                        if (library.FilteredImages.Any())
+                        {
+                            try
+                            {
+                                var filterResult =
+                                    await imageFilterService.ApplyFiltersToChapterAsync(
+                                        targetPath,
+                                        library.FilteredImages,
+                                        cancellationToken
+                                    );
+                                if (filterResult.FilteredCount > 0)
+                                {
+                                    logger.LogInformation(
+                                        "Filtered {Count} images from chapter {FileName} during ingest",
+                                        filterResult.FilteredCount,
+                                        chapterEntity.FileName
+                                    );
+                                }
+                            }
+                            catch (Exception ex)
+                            {
+                                logger.LogError(
+                                    ex,
+                                    "Failed to apply image filters to {TargetPath}",
+                                    targetPath
+                                );
+                            }
                         }
                     }
-                    catch (Exception ex)
-                    {
-                        logger.LogError(
-                            ex,
-                            "Failed to apply image filters to {TargetPath}",
-                            targetPath
-                        );
-                    }
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    logger.LogError(
+                        ex,
+                        "Failed to place original chapter {FileName} at {Target}. The source archive was preserved and no chapter row was added.",
+                        renamedChapter.FileName,
+                        targetPath
+                    );
+                    continue;
+                }
+
+                if (!placedOriginal)
+                {
+                    continue;
                 }
 
                 seriesEntity.Chapters.Add(chapterEntity);
@@ -1073,7 +1197,7 @@ public partial class IngestProcessor(
         // Clean the ingest path of all empty directories recursively
         foreach (string ingestPath in ingestPaths)
         {
-            FileSystemHelpers.DeleteEmptySubfolders(ingestPath, logger);
+            await DeleteEmptyIngestSubfoldersAsync(library, ingestPath, cancellationToken);
         }
     }
 
@@ -1154,98 +1278,190 @@ public partial class IngestProcessor(
             return;
         }
 
-        OriginalArchiveIndex index = await OriginalArchiveIndex.LoadForLibraryAsync(
-            dbContext,
-            library,
+        string?[] roots = LibraryMutationValidation
+            .ConfiguredRoots(library)
+            .Concat(pendingDeletions.Select(p => (string?)p.IngestRootPath))
+            .Where(root => !string.IsNullOrWhiteSpace(root))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+
+        LibraryMutationSession? session = await LibraryMutationSession.TryAcquireAsync(
+            roots,
+            snapshot: null,
+            freshOriginalsLoader: ct => LoadOriginalIndexCoveringRootsAsync(library, roots, ct),
+            logger,
             cancellationToken
         );
-        if (!index.IsComplete || index.IsStale)
+        if (session is null)
         {
             logger.LogError(
-                "Preserving {Count} consumed ingest chapter part file(s): could not load a complete fresh original archive index ({Reason}).",
-                pendingDeletions.Count,
-                index.FailureReason ?? "index is stale"
+                "Preserving {Count} consumed ingest chapter part file(s): could not acquire a library mutation session with a complete fresh versioned original archive index covering the ingest roots.",
+                pendingDeletions.Count
             );
             return;
         }
 
-        foreach (PendingIngestPartDeletion pending in pendingDeletions)
+        await using (session)
         {
-            if (index.IsStale)
+            foreach (PendingIngestPartDeletion pending in pendingDeletions)
             {
-                OriginalArchiveIndex reloaded = await OriginalArchiveIndex.LoadForLibraryAsync(
-                    dbContext,
-                    library,
-                    cancellationToken
-                );
-                if (!reloaded.IsComplete || reloaded.IsStale)
+                if (
+                    !ChapterArchivePath.TryResolveForMutation(
+                        pending.IngestRootPath,
+                        pending.RelativePath,
+                        out string partFilePath,
+                        out string error
+                    )
+                )
                 {
                     logger.LogError(
-                        "Preserving remaining consumed ingest chapter part files: original archive index reload failed ({Reason}).",
-                        reloaded.FailureReason ?? "index is stale"
+                        "Preserving ingest chapter part file {FileName}: {Error}",
+                        pending.FileName,
+                        error
                     );
-                    return;
+                    continue;
                 }
 
-                index = reloaded;
-            }
-
-            if (
-                !ChapterArchivePath.TryResolveForMutation(
-                    pending.IngestRootPath,
-                    pending.RelativePath,
-                    out string partFilePath,
-                    out string error
-                )
-            )
-            {
-                logger.LogError(
-                    "Preserving ingest chapter part file {FileName}: {Error}",
-                    pending.FileName,
-                    error
-                );
-                continue;
-            }
-
-            ArchiveDecision decision = await ArchiveMutationBoundary.DeleteFileAsync(
-                partFilePath,
-                pending.IngestRootPath,
-                logger,
-                index,
-                ownerChapterId: 0,
-                operationTargetsOwnOriginal: false,
-                cancellationToken: cancellationToken
-            );
-            if (decision.Action == ArchiveMutationDecision.Proceed)
-            {
-                logger.LogInformation(
-                    "Deleted consumed ingest chapter part file: {FilePath}",
-                    partFilePath
-                );
-            }
-            else
-            {
-                logger.LogError(
-                    "Ingest chapter part file {FilePath} was preserved: {Reason}",
+                ArchiveDecision decision = await session.DeleteFileWithHeldGateAsync(
                     partFilePath,
-                    decision.Reason
+                    pending.IngestRootPath,
+                    logger,
+                    ownerChapterId: 0,
+                    operationTargetsOwnOriginal: false,
+                    cancellationToken: cancellationToken,
+                    invalidateProtectedOriginals: false
                 );
+                if (decision.Action == ArchiveMutationDecision.Proceed)
+                {
+                    logger.LogInformation(
+                        "Deleted consumed ingest chapter part file: {FilePath}",
+                        partFilePath
+                    );
+                }
+                else
+                {
+                    logger.LogError(
+                        "Ingest chapter part file {FilePath} was preserved: {Reason}",
+                        partFilePath,
+                        decision.Reason
+                    );
+                }
             }
         }
     }
 
     /// <summary>
-    /// Renames a pageless archive to <c>&lt;name&gt;.cbz.rejected</c> (or <c>.rejected.N</c>) so the
-    /// recursive ingest scan stops matching it. Existing rejected files are never overwritten.
+    ///     Loads a complete versioned original archive index under the held library mutation gate
+    ///     that also carries current mutation versions for every supplied root (for example an ingest
+    ///     root holding consumed input parts). Refuses an incomplete or stale library load.
     /// </summary>
-    private void RejectPagelessArchive(string archivePath)
+    private async Task<OriginalArchiveIndex> LoadOriginalIndexCoveringRootsAsync(
+        Library library,
+        IReadOnlyCollection<string?> requiredRoots,
+        CancellationToken cancellationToken
+    )
+    {
+        OriginalArchiveIndex loaded = await OriginalArchiveIndex.LoadForLibraryAsync(
+            dbContext,
+            library,
+            cancellationToken
+        );
+        if (!loaded.IsComplete || loaded.IsStale || loaded.GetMutationStaleReason() is not null)
+        {
+            return loaded;
+        }
+
+        if (
+            LibraryArchiveMutationGate.MutationVersionsCoverRoots(
+                loaded.LibraryMutationVersions,
+                requiredRoots
+            )
+        )
+        {
+            return loaded;
+        }
+
+        // Capture the current gate versions for the extra roots while the caller holds the
+        // library/ingest gate lease, retaining the complete entries just loaded from the database.
+        return OriginalArchiveIndex.FromEntries(
+            loaded.Entries,
+            isComplete: true,
+            failureReason: null,
+            libraryRoots: requiredRoots
+        );
+    }
+
+    /// <summary>
+    /// Renames a pageless archive to <c>&lt;name&gt;.cbz.rejected</c> (or <c>.rejected.N</c>) so the
+    /// recursive ingest scan stops matching it. Existing rejected files are never overwritten. When
+    /// the archive lives inside a configured library root (an ingest root overlapping the library
+    /// tree), the rename is routed through the library mutation gate/session; an archive outside the
+    /// library tree is an input-file quarantine rename and does not mutate a library archive.
+    /// </summary>
+    private async Task RejectPagelessArchiveAsync(
+        string archivePath,
+        Library library,
+        CancellationToken cancellationToken
+    )
     {
         logger.LogWarning("Rejecting chapter archive {File}: no usable image pages", archivePath);
 
         string rejectedPath = BuildRejectedPath(archivePath);
         try
         {
-            File.Move(archivePath, rejectedPath);
+            string? owningLibraryRoot = LibraryMutationValidation
+                .ConfiguredRoots(library)
+                .FirstOrDefault(root =>
+                    ArchiveFileSafety.IsStrictlyUnderDirectory(archivePath, root!)
+                );
+            if (owningLibraryRoot is null)
+            {
+                File.Move(archivePath, rejectedPath);
+                return;
+            }
+
+            LibraryMutationSession? session = await AcquireLibraryMutationSessionAsync(
+                library,
+                $"reject pageless archive '{archivePath}'",
+                cancellationToken
+            );
+            if (session is null)
+            {
+                logger.LogError(
+                    "Preserving pageless archive {File}: a current complete versioned original archive index could not be loaded under the library mutation gate.",
+                    archivePath
+                );
+                return;
+            }
+
+            await using (session)
+            {
+                using IDisposable chapterGate = await ChapterArchiveWriteGate.AcquireAsync(
+                    [archivePath, rejectedPath],
+                    cancellationToken
+                );
+                using IDisposable permit = ArchiveMutationPermit.CreateScope([
+                    archivePath,
+                    rejectedPath,
+                ]);
+                if (!ValidateOriginalPlacementPaths(session.Index, archivePath, rejectedPath))
+                {
+                    return;
+                }
+
+                if (PathEntryExists(rejectedPath))
+                {
+                    logger.LogError(
+                        "Preserving pageless archive {File}: the rejected path {RejectedPath} exists.",
+                        archivePath,
+                        rejectedPath
+                    );
+                    return;
+                }
+
+                session.MarkMutationStarting();
+                fileSystem.Move(archivePath, rejectedPath, overwrite: false);
+            }
         }
         catch (Exception ex)
         {
@@ -1654,54 +1870,6 @@ public partial class IngestProcessor(
             return null;
         }
 
-        OriginalArchiveIndex protectedOriginals = await OriginalArchiveIndex.LoadForLibraryAsync(
-            dbContext,
-            library,
-            cancellationToken
-        );
-        if (!protectedOriginals.IsComplete || protectedOriginals.IsStale)
-        {
-            logger.LogError(
-                "Refusing to publish ingest upscaled chapter {FileName} to {TargetPath}: the original archive index is incomplete or stale ({Reason}). The ingest file was left in place and no chapter state was changed.",
-                renamedUpscaled.FileName,
-                upscaleTargetPath,
-                protectedOriginals.FailureReason ?? "the original archive index is stale"
-            );
-            return null;
-        }
-
-        ArchiveDecision targetProtection = protectedOriginals.Evaluate(
-            upscaleTargetPath,
-            nonUpscaledChapter.Id,
-            operationTargetsOwnOriginal: false,
-            logger
-        );
-        if (targetProtection.Action != ArchiveMutationDecision.Proceed)
-        {
-            logger.LogError(
-                "Refusing to publish ingest upscaled chapter {FileName} to {TargetPath}: {Reason}. The ingest file was left in place and no chapter state was changed.",
-                renamedUpscaled.FileName,
-                upscaleTargetPath,
-                targetProtection.Reason
-            );
-            return null;
-        }
-
-        // Never overwrite an existing target directory entry (a file, directory, or symlink alias,
-        // including a broken link) and preserve the ingest source untouched.
-        if (
-            PathEntryExists(upscaleTargetPath)
-            || FileSystemEntryExists(fileSystem, upscaleTargetPath)
-        )
-        {
-            logger.LogWarning(
-                "Upscaled chapter {FoundFileName} already exists in the target path {TargetPath}. Skipping.",
-                originalUpscaled.FileName,
-                upscaleTargetPath
-            );
-            return null;
-        }
-
         string upscaleTargetFolder = Path.GetDirectoryName(upscaleTargetPath)!;
         if (
             !ChapterArchivePath.TryResolveForMutation(
@@ -1721,43 +1889,115 @@ public partial class IngestProcessor(
             return null;
         }
 
-        string stagedPath = string.Empty;
+        string candidateStagedPath = TempSiblingPath.For(upscaleTargetPath, "ingestupscale");
+        if (
+            !ChapterArchivePath.TryResolveForMutation(
+                library.UpscaledLibraryPath!,
+                Path.GetRelativePath(library.UpscaledLibraryPath!, candidateStagedPath),
+                out string validatedStagedPath,
+                out string stagedPathError
+            )
+        )
+        {
+            logger.LogError(
+                "Refusing to publish ingest upscaled chapter {FileName}: the staging path '{StagedPath}' is invalid ({Error}). The ingest file was left in place and no chapter state was changed.",
+                renamedUpscaled.FileName,
+                candidateStagedPath,
+                stagedPathError
+            );
+            return null;
+        }
+
+        string stagedPath = validatedStagedPath;
         try
         {
-            if (!Directory.Exists(validatedTargetFolder))
-            {
-                fileSystem.CreateDirectory(validatedTargetFolder);
-            }
-
-            string candidateStagedPath = TempSiblingPath.For(upscaleTargetPath, "ingestupscale");
-            if (
-                !ChapterArchivePath.TryResolveForMutation(
-                    library.UpscaledLibraryPath!,
-                    Path.GetRelativePath(library.UpscaledLibraryPath!, candidateStagedPath),
-                    out string validatedStagedPath,
-                    out string stagedPathError
-                )
-            )
+            // Stage the ingest source as a sibling of the destination (so the publish is a
+            // same-directory rename) under a library mutation session holding a fresh complete
+            // versioned index. The session is released before calling the public publish boundary,
+            // which acquires its own library gate; holding a batch across it would deadlock.
+            OriginalArchiveIndex? stagingIndex = null;
+            bool stagedEntryPresent;
+            LibraryMutationSession? stagingSession = await AcquireLibraryMutationSessionAsync(
+                library,
+                $"stage ingest upscaled chapter '{renamedUpscaled.FileName}'",
+                cancellationToken
+            );
+            if (stagingSession is null)
             {
                 logger.LogError(
-                    "Refusing to publish ingest upscaled chapter {FileName}: the staging path '{StagedPath}' is invalid ({Error}). The ingest file was left in place and no chapter state was changed.",
+                    "Refusing to publish ingest upscaled chapter {FileName} to {TargetPath}: a current complete versioned original archive index could not be loaded under the library mutation gate. The ingest file was left in place and no chapter state was changed.",
                     renamedUpscaled.FileName,
-                    candidateStagedPath,
-                    stagedPathError
+                    upscaleTargetPath
                 );
                 return null;
             }
 
-            stagedPath = validatedStagedPath;
+            await using (stagingSession)
+            {
+                if (
+                    !ValidateOriginalPlacementPaths(
+                        stagingSession.Index,
+                        cbzPath,
+                        upscaleTargetPath
+                    )
+                )
+                {
+                    logger.LogError(
+                        "Refusing to publish ingest upscaled chapter {FileName} to {TargetPath}: the target or ingest source is protected by the original archive index. The ingest file was left in place and no chapter state was changed.",
+                        renamedUpscaled.FileName,
+                        upscaleTargetPath
+                    );
+                    return null;
+                }
 
-            // Stage the ingest source as a sibling of the destination (so the publish is a
-            // same-directory rename), then publish exclusively through the central boundary. An
-            // existing target found by the boundary is preserved and the new output staged durably;
-            // this callback never authorises overwriting or adopting an existing target.
-            fileSystem.Move(cbzPath, stagedPath);
+                if (!ValidateOriginalPlacementPaths(stagingSession.Index, cbzPath, stagedPath))
+                {
+                    logger.LogError(
+                        "Refusing to publish ingest upscaled chapter {FileName}: the staging path '{StagedPath}' is protected by the original archive index. The ingest file was left in place and no chapter state was changed.",
+                        renamedUpscaled.FileName,
+                        stagedPath
+                    );
+                    return null;
+                }
 
-            bool stagedEntryPresent =
-                PathEntryExists(stagedPath) || FileSystemEntryExists(fileSystem, stagedPath);
+                // Never overwrite an existing target directory entry (a file, directory, or symlink
+                // alias, including a broken link) and preserve the ingest source untouched. The
+                // check is repeated under the held library gate before any directory or file write.
+                if (
+                    PathEntryExists(upscaleTargetPath)
+                    || FileSystemEntryExists(fileSystem, upscaleTargetPath)
+                )
+                {
+                    logger.LogWarning(
+                        "Upscaled chapter {FoundFileName} already exists in the target path {TargetPath}. Skipping.",
+                        originalUpscaled.FileName,
+                        upscaleTargetPath
+                    );
+                    return null;
+                }
+
+                if (PathEntryExists(stagedPath) || FileSystemEntryExists(fileSystem, stagedPath))
+                {
+                    logger.LogError(
+                        "Refusing to publish ingest upscaled chapter {FileName}: the staging path '{StagedPath}' already exists. The ingest file was left in place and no chapter state was changed.",
+                        renamedUpscaled.FileName,
+                        stagedPath
+                    );
+                    return null;
+                }
+
+                stagingSession.MarkMutationStarting();
+                if (!Directory.Exists(validatedTargetFolder))
+                {
+                    fileSystem.CreateDirectory(validatedTargetFolder);
+                }
+
+                fileSystem.Move(cbzPath, stagedPath);
+                stagedEntryPresent =
+                    PathEntryExists(stagedPath) || FileSystemEntryExists(fileSystem, stagedPath);
+                stagingIndex = stagingSession.Index;
+            }
+
             if (!stagedEntryPresent)
             {
                 logger.LogError(
@@ -1765,7 +2005,13 @@ public partial class IngestProcessor(
                     renamedUpscaled.FileName,
                     stagedPath
                 );
-                TryRestoreIngestStagedSource(stagedPath, cbzPath, null);
+                await TryRestoreIngestStagedSourceAsync(
+                    library,
+                    stagedPath,
+                    cbzPath,
+                    null,
+                    CancellationToken.None
+                );
                 return null;
             }
 
@@ -1781,14 +2027,16 @@ public partial class IngestProcessor(
                 stagedPath,
                 upscaleTargetPath,
                 library.UpscaledLibraryPath!,
-                protectedOriginals,
+                stagingIndex!,
                 nonUpscaledChapter.Id,
                 (existingTarget, _) =>
                     Task.FromResult(
                         ArchivePublishTargetDecision.PreserveAndStage(
                             $"an existing target '{existingTarget}' was found while publishing ingest upscaled chapter '{originalUpscaled.FileName}'; preserving the existing target and staging the new output durably"
                         )
-                    )
+                    ),
+                FreshOriginalsLoader: ct =>
+                    OriginalArchiveIndex.LoadForLibraryAsync(dbContext, library, ct)
             );
 
             UpscaledFileReconciliationResult publishResult =
@@ -1816,12 +2064,14 @@ public partial class IngestProcessor(
                 // The verified destination now holds the upscaled archive. Only a duplicate source
                 // that the staging move itself left behind, and that is still exactly that file,
                 // may be removed; a re-delivered source is preserved untouched.
-                RemoveVerifiedDuplicateIngestSource(
+                await RemoveVerifiedDuplicateIngestSourceAsync(
+                    library,
                     cbzPath,
                     upscaleTargetPath,
                     stagedPath,
                     sourceDuplicateSnapshot,
-                    renamedUpscaled.FileName
+                    renamedUpscaled.FileName,
+                    cancellationToken
                 );
 
                 nonUpscaledChapter.IsUpscaled = true;
@@ -1861,14 +2111,27 @@ public partial class IngestProcessor(
                 );
             }
 
-            RestoreIngestSourceAfterRefusal(publishResult, stagedPath, cbzPath, upscaleTargetPath);
+            await RestoreIngestSourceAfterRefusalAsync(
+                library,
+                publishResult,
+                stagedPath,
+                cbzPath,
+                upscaleTargetPath,
+                CancellationToken.None
+            );
             return null;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             if (!string.IsNullOrWhiteSpace(stagedPath))
             {
-                TryRestoreIngestStagedSource(stagedPath, cbzPath, upscaleTargetPath);
+                await TryRestoreIngestStagedSourceAsync(
+                    library,
+                    stagedPath,
+                    cbzPath,
+                    upscaleTargetPath,
+                    CancellationToken.None
+                );
             }
 
             throw;
@@ -1883,7 +2146,13 @@ public partial class IngestProcessor(
             );
             if (!string.IsNullOrWhiteSpace(stagedPath))
             {
-                TryRestoreIngestStagedSource(stagedPath, cbzPath, upscaleTargetPath);
+                await TryRestoreIngestStagedSourceAsync(
+                    library,
+                    stagedPath,
+                    cbzPath,
+                    upscaleTargetPath,
+                    CancellationToken.None
+                );
             }
 
             return null;
@@ -1959,14 +2228,18 @@ public partial class IngestProcessor(
     /// Removes the source at <paramref name="sourcePath"/> after a verified publish only when it is
     /// still the exact byte-identical duplicate captured immediately after the staging move. A
     /// source that was recreated, replaced, or was never left behind by the move is preserved and
-    /// reported.
+    /// reported. The removal runs as its own library mutation session/batch with a fresh versioned
+    /// original archive index and the owning library root, and the boundary marks/versions the
+    /// verified quarantine-delete protocol.
     /// </summary>
-    private void RemoveVerifiedDuplicateIngestSource(
+    private async Task RemoveVerifiedDuplicateIngestSourceAsync(
+        Library library,
         string sourcePath,
         string targetPath,
         string stagedPath,
         SourceDuplicateSnapshot? snapshot,
-        string chapterFileName
+        string chapterFileName,
+        CancellationToken cancellationToken
     )
     {
         if (!PathEntryExists(sourcePath) && !FileSystemEntryExists(fileSystem, sourcePath))
@@ -2008,25 +2281,62 @@ public partial class IngestProcessor(
         // by a watcher between the precheck and deletion is restored/preserved rather than lost.
         try
         {
-            bool deleted = ArchiveMutationBoundary.TryDeleteDuplicateFile(
-                sourcePath,
-                targetPath,
-                logger,
-                protectedOriginals: null,
-                ownerChapterId: null,
-                operationTargetsOwnOriginal: false,
-                cancellationToken: CancellationToken.None,
-                preservedTargetTargetsOwnOriginal: null,
-                fileSystem: fileSystem
-            );
-            if (!deleted)
+            if (string.IsNullOrWhiteSpace(library.UpscaledLibraryPath))
             {
                 logger.LogWarning(
-                    "Published ingest upscaled chapter {FileName} to {TargetPath}, but the verified duplicate cleanup of ingest source {SourcePath} was not completed by the archive mutation boundary; the source bytes were preserved (restored to the source path or left at a quarantine path reported by the boundary). Re-check the ingest source before reprocessing.",
+                    "Published ingest upscaled chapter {FileName} to {TargetPath}, but the owning library root is not configured for verified duplicate cleanup of ingest source {SourcePath}; source bytes were preserved.",
                     chapterFileName,
                     targetPath,
                     sourcePath
                 );
+                return;
+            }
+
+            string?[] roots = LibraryMutationValidation.ConfiguredRoots(library);
+            LibraryMutationSession? session = await LibraryMutationSession.TryAcquireAsync(
+                roots,
+                snapshot: null,
+                freshOriginalsLoader: ct =>
+                    OriginalArchiveIndex.LoadForLibraryAsync(dbContext, library, ct),
+                logger,
+                cancellationToken
+            );
+            if (session is null)
+            {
+                logger.LogWarning(
+                    "Published ingest upscaled chapter {FileName} to {TargetPath}, but the verified duplicate cleanup of ingest source {SourcePath} could not acquire a validated library mutation session; the source bytes were preserved.",
+                    chapterFileName,
+                    targetPath,
+                    sourcePath
+                );
+                return;
+            }
+
+            await using (session)
+            {
+                bool deleted = ArchiveMutationBoundary.TryDeleteDuplicateFile(
+                    sourcePath,
+                    targetPath,
+                    logger,
+                    protectedOriginals: session.Index,
+                    ownerChapterId: null,
+                    operationTargetsOwnOriginal: false,
+                    cancellationToken: cancellationToken,
+                    preservedTargetTargetsOwnOriginal: null,
+                    fileSystem: fileSystem,
+                    libraryRoot: library.UpscaledLibraryPath,
+                    freshOriginalsLoader: null,
+                    heldLibraryBatch: session.Batch
+                );
+                if (!deleted)
+                {
+                    logger.LogWarning(
+                        "Published ingest upscaled chapter {FileName} to {TargetPath}, but the verified duplicate cleanup of ingest source {SourcePath} was not completed by the archive mutation boundary; the source bytes were preserved (restored to the source path or left at a quarantine path reported by the boundary). Re-check the ingest source before reprocessing.",
+                        chapterFileName,
+                        targetPath,
+                        sourcePath
+                    );
+                }
             }
         }
         catch (Exception ex)
@@ -2086,11 +2396,13 @@ public partial class IngestProcessor(
     /// archive are preserved: a transient staging temp is durably staged next to the target and a
     /// durable recovery artifact is left untouched. Nothing is deleted here.
     /// </summary>
-    private void RestoreIngestSourceAfterRefusal(
+    private async Task RestoreIngestSourceAfterRefusalAsync(
+        Library library,
         UpscaledFileReconciliationResult publishResult,
         string stagedPath,
         string sourcePath,
-        string targetPath
+        string targetPath,
+        CancellationToken cancellationToken
     )
     {
         string? recoveryPath = publishResult.RecoveryPath;
@@ -2113,13 +2425,25 @@ public partial class IngestProcessor(
                 );
             }
 
-            PreserveIngestSourceAfterRefusal(stagedPath, sourcePath, targetPath);
+            await PreserveIngestSourceAfterRefusalAsync(
+                library,
+                stagedPath,
+                sourcePath,
+                targetPath,
+                cancellationToken
+            );
             return;
         }
 
         if (string.IsNullOrWhiteSpace(recoveryPath))
         {
-            TryRestoreIngestStagedSource(stagedPath, sourcePath, targetPath);
+            await TryRestoreIngestStagedSourceAsync(
+                library,
+                stagedPath,
+                sourcePath,
+                targetPath,
+                cancellationToken
+            );
             return;
         }
 
@@ -2129,10 +2453,22 @@ public partial class IngestProcessor(
             PathEntryExists(recoveryPath) || FileSystemEntryExists(fileSystem, recoveryPath);
         if (recoveryIsUsable && recoveryExists)
         {
-            TryRestoreIngestStagedSource(recoveryPath, sourcePath, targetPath);
+            await TryRestoreIngestStagedSourceAsync(
+                library,
+                recoveryPath,
+                sourcePath,
+                targetPath,
+                cancellationToken
+            );
             if (!PathEntryEquals(recoveryPath, stagedPath))
             {
-                PreserveIngestSourceAfterRefusal(stagedPath, sourcePath, targetPath);
+                await PreserveIngestSourceAfterRefusalAsync(
+                    library,
+                    stagedPath,
+                    sourcePath,
+                    targetPath,
+                    cancellationToken
+                );
             }
 
             return;
@@ -2140,7 +2476,13 @@ public partial class IngestProcessor(
 
         if (PathEntryExists(stagedPath) || FileSystemEntryExists(fileSystem, stagedPath))
         {
-            TryRestoreIngestStagedSource(stagedPath, sourcePath, targetPath);
+            await TryRestoreIngestStagedSourceAsync(
+                library,
+                stagedPath,
+                sourcePath,
+                targetPath,
+                cancellationToken
+            );
         }
     }
 
@@ -2150,10 +2492,12 @@ public partial class IngestProcessor(
     /// <c>.miwu-staged-&lt;guid&gt;</c> sibling next to the target; an already durable artifact is
     /// left in place. The source is never touched and nothing is deleted.
     /// </summary>
-    private void PreserveIngestSourceAfterRefusal(
+    private async Task PreserveIngestSourceAfterRefusalAsync(
+        Library library,
         string? stagedPath,
         string sourcePath,
-        string? targetPath
+        string? targetPath,
+        CancellationToken cancellationToken
     )
     {
         if (
@@ -2216,7 +2560,23 @@ public partial class IngestProcessor(
 
         try
         {
-            fileSystem.Move(stagedPath, durableStagedPath, overwrite: false);
+            bool moved = await TryMoveRecoveryFileUnderGateAsync(
+                library,
+                stagedPath,
+                durableStagedPath,
+                overwrite: false,
+                cancellationToken
+            );
+            if (!moved)
+            {
+                logger.LogWarning(
+                    "Preserved the ingest upscaled source {SourcePath} and the previous ingest archive at transient staging path {StagedPath}; the durable recovery move was refused without a validated library mutation gate.",
+                    sourcePath,
+                    stagedPath
+                );
+                return;
+            }
+
             logger.LogWarning(
                 "Preserved the ingest upscaled source {SourcePath} and durably staged the previous ingest archive at {RecoveryPath}; both archives are left in place.",
                 sourcePath,
@@ -2253,15 +2613,23 @@ public partial class IngestProcessor(
         }
     }
 
-    private void TryRestoreIngestStagedSource(
+    private async Task TryRestoreIngestStagedSourceAsync(
+        Library library,
         string? stagedPath,
         string sourcePath,
-        string? targetPath
+        string? targetPath,
+        CancellationToken cancellationToken
     )
     {
         if (PathEntryExists(sourcePath) || FileSystemEntryExists(fileSystem, sourcePath))
         {
-            PreserveIngestSourceAfterRefusal(stagedPath, sourcePath, targetPath);
+            await PreserveIngestSourceAfterRefusalAsync(
+                library,
+                stagedPath,
+                sourcePath,
+                targetPath,
+                cancellationToken
+            );
             return;
         }
 
@@ -2282,13 +2650,35 @@ public partial class IngestProcessor(
         // above must be preserved together with the staged archive instead of overwritten.
         if (PathEntryExists(sourcePath) || FileSystemEntryExists(fileSystem, sourcePath))
         {
-            PreserveIngestSourceAfterRefusal(stagedPath, sourcePath, targetPath);
+            await PreserveIngestSourceAfterRefusalAsync(
+                library,
+                stagedPath,
+                sourcePath,
+                targetPath,
+                cancellationToken
+            );
             return;
         }
 
         try
         {
-            fileSystem.Move(stagedPath, sourcePath, overwrite: false);
+            bool moved = await TryMoveRecoveryFileUnderGateAsync(
+                library,
+                stagedPath,
+                sourcePath,
+                overwrite: false,
+                cancellationToken
+            );
+            if (!moved)
+            {
+                logger.LogWarning(
+                    "Could not restore ingest upscaled source {SourcePath} from staging path {StagedPath}: the library mutation gate or original archive validation refused the move; the staged archive is preserved for recovery.",
+                    sourcePath,
+                    stagedPath
+                );
+                return;
+            }
+
             logger.LogInformation(
                 "Restored ingest upscaled source {SourcePath} from preserved staging path {StagedPath}.",
                 sourcePath,
@@ -2305,7 +2695,13 @@ public partial class IngestProcessor(
                     sourcePath,
                     stagedPath
                 );
-                PreserveIngestSourceAfterRefusal(stagedPath, sourcePath, targetPath);
+                await PreserveIngestSourceAfterRefusalAsync(
+                    library,
+                    stagedPath,
+                    sourcePath,
+                    targetPath,
+                    cancellationToken
+                );
                 return;
             }
 
@@ -2365,6 +2761,271 @@ public partial class IngestProcessor(
             {
                 return false;
             }
+        }
+    }
+
+    /// <summary>
+    ///     Acquires a library mutation session for every configured root of <paramref name="library" />
+    ///     and loads/validates a fresh complete versioned original archive index under that held gate.
+    ///     Returns null (after releasing the gate without bumping any version) on failure.
+    /// </summary>
+    private async Task<LibraryMutationSession?> AcquireLibraryMutationSessionAsync(
+        Library library,
+        string operation,
+        CancellationToken cancellationToken
+    )
+    {
+        string?[] roots = LibraryMutationValidation.ConfiguredRoots(library);
+        LibraryMutationSession? session = await LibraryMutationSession.TryAcquireAsync(
+            roots,
+            snapshot: null,
+            freshOriginalsLoader: ct =>
+                OriginalArchiveIndex.LoadForLibraryAsync(dbContext, library, ct),
+            logger,
+            cancellationToken
+        );
+        if (session is null)
+        {
+            logger.LogWarning(
+                "Could not acquire a validated library mutation session for {Operation}; the library roots are unchanged.",
+                operation
+            );
+        }
+
+        return session;
+    }
+
+    /// <summary>
+    ///     Validates that both the placement source and target are distinct from every recorded
+    ///     original archive in the fresh versioned index held under the library gate.
+    /// </summary>
+    private bool ValidateOriginalPlacementPaths(
+        OriginalArchiveIndex index,
+        string sourcePath,
+        string targetPath
+    )
+    {
+        ArchiveDecision sourceDecision = index.Evaluate(
+            sourcePath,
+            ownerChapterId: 0,
+            operationTargetsOwnOriginal: false,
+            logger
+        );
+        if (sourceDecision.Action != ArchiveMutationDecision.Proceed)
+        {
+            logger.LogWarning(
+                "Refusing archive placement from {SourcePath}: {Reason}. No file was changed.",
+                sourcePath,
+                sourceDecision.Reason
+            );
+            return false;
+        }
+
+        ArchiveDecision targetDecision = index.Evaluate(
+            targetPath,
+            ownerChapterId: 0,
+            operationTargetsOwnOriginal: false,
+            logger
+        );
+        if (targetDecision.Action != ArchiveMutationDecision.Proceed)
+        {
+            logger.LogWarning(
+                "Refusing archive placement to {TargetPath}: {Reason}. No file was changed.",
+                targetPath,
+                targetDecision.Reason
+            );
+            return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    ///     Ensures a directory under a configured library root exists, holding the library mutation
+    ///     session, validating a fresh complete versioned index and marking the mutation before the
+    ///     first write. An existing directory is left untouched without taking the gate or bumping
+    ///     the version.
+    /// </summary>
+    private async Task<bool> EnsureLibraryDirectoryUnderGateAsync(
+        Library library,
+        string directoryPath,
+        string description,
+        CancellationToken cancellationToken
+    )
+    {
+        if (Directory.Exists(directoryPath))
+        {
+            return true;
+        }
+
+        string? owningRoot = LibraryMutationValidation
+            .ConfiguredRoots(library)
+            .FirstOrDefault(root =>
+                ArchiveFileSafety.IsStrictlyUnderDirectory(directoryPath, root!)
+            );
+        if (owningRoot is null)
+        {
+            logger.LogError(
+                "Refusing to create {Description} '{DirectoryPath}': it is not strictly under a configured library root.",
+                description,
+                directoryPath
+            );
+            return false;
+        }
+
+        LibraryMutationSession? session = await AcquireLibraryMutationSessionAsync(
+            library,
+            $"create {description} '{directoryPath}'",
+            cancellationToken
+        );
+        if (session is null)
+        {
+            return false;
+        }
+
+        await using (session)
+        {
+            if (!ValidateOriginalPlacementPaths(session.Index, directoryPath, directoryPath))
+            {
+                return false;
+            }
+
+            // Re-check under the gate: another writer may have created it before we acquired it.
+            if (Directory.Exists(directoryPath))
+            {
+                return true;
+            }
+
+            session.MarkMutationStarting();
+            fileSystem.CreateDirectory(directoryPath);
+            return true;
+        }
+    }
+
+    /// <summary>
+    ///     Moves a staging/ingest recovery file under a library mutation session and chapter gate.
+    ///     The session loads and validates a fresh complete versioned index, both paths are
+    ///     evaluated as distinct from recorded originals, the mutation is marked and the session
+    ///     publishes the version on completion or failure. Returns false without changing files
+    ///     when the gate/snapshot cannot be obtained or validation refuses.
+    /// </summary>
+    private async Task<bool> TryMoveRecoveryFileUnderGateAsync(
+        Library library,
+        string sourcePath,
+        string targetPath,
+        bool overwrite,
+        CancellationToken cancellationToken
+    )
+    {
+        LibraryMutationSession? session = await AcquireLibraryMutationSessionAsync(
+            library,
+            $"recover ingest archive file '{sourcePath}' -> '{targetPath}'",
+            cancellationToken
+        );
+        if (session is null)
+        {
+            return false;
+        }
+
+        await using (session)
+        {
+            using IDisposable chapterGate = await ChapterArchiveWriteGate.AcquireAsync(
+                [sourcePath, targetPath],
+                cancellationToken
+            );
+            using IDisposable permit = ArchiveMutationPermit.CreateScope([sourcePath, targetPath]);
+            if (!ValidateOriginalPlacementPaths(session.Index, sourcePath, targetPath))
+            {
+                return false;
+            }
+
+            if (
+                !overwrite
+                && (PathEntryExists(targetPath) || FileSystemEntryExists(fileSystem, targetPath))
+            )
+            {
+                return false;
+            }
+
+            if (!PathEntryExists(sourcePath) && !FileSystemEntryExists(fileSystem, sourcePath))
+            {
+                return false;
+            }
+
+            session.MarkMutationStarting();
+            fileSystem.Move(sourcePath, targetPath, overwrite);
+            return true;
+        }
+    }
+
+    /// <summary>
+    ///     Recursively removes empty subdirectories under an ingest path. When the ingest path
+    ///     overlaps a configured library root that recursion would mutate the library tree, so the
+    ///     cleanup runs under a library mutation session with a fresh versioned index; a purely
+    ///     external ingest path is only ingest-input housekeeping.
+    /// </summary>
+    private async Task DeleteEmptyIngestSubfoldersAsync(
+        Library library,
+        string ingestPath,
+        CancellationToken cancellationToken
+    )
+    {
+        bool overlapsLibraryRoot = LibraryMutationValidation
+            .ConfiguredRoots(library)
+            .Any(root =>
+            {
+                if (string.IsNullOrWhiteSpace(root))
+                {
+                    return false;
+                }
+
+                try
+                {
+                    return string.Equals(
+                            Path.GetFullPath(ingestPath),
+                            Path.GetFullPath(root),
+                            OperatingSystem.IsWindows()
+                                ? StringComparison.OrdinalIgnoreCase
+                                : StringComparison.Ordinal
+                        )
+                        || ArchiveFileSafety.IsStrictlyUnderDirectory(ingestPath, root)
+                        || ArchiveFileSafety.IsStrictlyUnderDirectory(root, ingestPath);
+                }
+                catch
+                {
+                    return true;
+                }
+            });
+
+        if (!overlapsLibraryRoot)
+        {
+            FileSystemHelpers.DeleteEmptySubfolders(ingestPath, logger);
+            return;
+        }
+
+        LibraryMutationSession? session = await AcquireLibraryMutationSessionAsync(
+            library,
+            $"clean empty ingest subfolders under '{ingestPath}'",
+            cancellationToken
+        );
+        if (session is null)
+        {
+            logger.LogWarning(
+                "Skipping empty-directory cleanup for ingest path {IngestPath} because it overlaps a library root and no validated library mutation session could be acquired.",
+                ingestPath
+            );
+            return;
+        }
+
+        await using (session)
+        {
+            if (!ValidateOriginalPlacementPaths(session.Index, ingestPath, ingestPath))
+            {
+                return;
+            }
+
+            session.MarkMutationStarting();
+            FileSystemHelpers.DeleteEmptySubfolders(ingestPath, logger);
         }
     }
 

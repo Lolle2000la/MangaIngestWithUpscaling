@@ -1,5 +1,7 @@
 using MangaIngestWithUpscaling.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 
 namespace MangaIngestWithUpscaling.Services.ChapterManagement;
@@ -60,5 +62,21 @@ public interface IChapterProcessingService
         Library library,
         string targetRelativePath,
         CancellationToken cancellationToken
+    );
+
+    /// <summary>
+    /// Moves an upscaled file to the correct upscaled library location while a caller already holds
+    /// a library mutation batch covering the library's roots (for example the integrity checker's
+    /// mutation epoch) and has a fresh versioned original archive index loaded under that gate.
+    /// The supplied batch is marked before the first write and its owner publishes the mutation
+    /// version; this overload never acquires or releases the library gate itself.
+    /// </summary>
+    void MoveUpscaledFileToLibrary(
+        string sourcePath,
+        Library library,
+        string targetRelativePath,
+        CancellationToken cancellationToken,
+        LibraryMutationBatch? heldLibraryMutationBatch,
+        OriginalArchiveIndex? protectedOriginals = null
     );
 }

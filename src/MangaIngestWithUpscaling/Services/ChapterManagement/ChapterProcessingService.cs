@@ -1,7 +1,9 @@
 using System.Text.RegularExpressions;
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.ChapterRecognition;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
@@ -170,13 +172,9 @@ public partial class ChapterProcessingService(
     }
 
     /// <summary>
-    /// Moves an upscaled file to the correct upscaled library location.
+    /// Moves an upscaled file to the correct upscaled library location under the library mutation
+    /// gate, validating a fresh complete versioned original-archive snapshot before the first write.
     /// </summary>
-    /// <remarks>
-    /// Explicitly deferred residual publish path outside <c>ArchiveMutationBoundary</c>: the
-    /// checker-selected relocation relies on caller-side validation rather than the central
-    /// boundary, and is intentionally left outside it for now.
-    /// </remarks>
     /// <param name="sourcePath">Source file path</param>
     /// <param name="library">The library</param>
     /// <param name="targetRelativePath">Target relative path in upscaled library</param>
@@ -186,6 +184,33 @@ public partial class ChapterProcessingService(
         Library library,
         string targetRelativePath,
         CancellationToken cancellationToken
+    ) =>
+        MoveUpscaledFileToLibrary(
+            sourcePath,
+            library,
+            targetRelativePath,
+            cancellationToken,
+            heldLibraryMutationBatch: null,
+            protectedOriginals: null
+        );
+
+    /// <summary>
+    /// Moves an upscaled file to the correct upscaled library location. When
+    /// <paramref name="heldLibraryMutationBatch" /> is supplied the caller already owns the library
+    /// mutation gate and publication; the batch is validated to cover the library roots, the
+    /// supplied <paramref name="protectedOriginals" /> must be a current complete versioned snapshot
+    /// covering them, and the batch is marked before the first write without acquiring or releasing
+    /// the gate or publishing. Without a held batch this acquires a
+    /// <see cref="LibraryMutationSession" /> for the library roots, loads and validates a fresh
+    /// versioned index under the gate, marks before the first write, and publishes on dispose.
+    /// </summary>
+    public void MoveUpscaledFileToLibrary(
+        string sourcePath,
+        Library library,
+        string targetRelativePath,
+        CancellationToken cancellationToken,
+        LibraryMutationBatch? heldLibraryMutationBatch,
+        OriginalArchiveIndex? protectedOriginals = null
     )
     {
         if (string.IsNullOrEmpty(library.UpscaledLibraryPath))
@@ -195,20 +220,72 @@ public partial class ChapterProcessingService(
             );
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
+        string upscaledRoot = library.UpscaledLibraryPath;
+        string?[] roots = LibraryMutationValidation.ConfiguredRoots(library);
+        if (
+            !ChapterArchivePath.TryResolveForMutation(
+                upscaledRoot,
+                targetRelativePath,
+                out string targetPath,
+                out string targetPathError
+            )
+        )
+        {
+            throw new InvalidOperationException(targetPathError);
+        }
+
+        string targetDirectory = Path.GetDirectoryName(targetPath)!;
         try
         {
-            string targetPath = Path.Combine(library.UpscaledLibraryPath, targetRelativePath);
-            string targetDirectory = Path.GetDirectoryName(targetPath)!;
-
-            // Create target directory if it doesn't exist
-            if (!Directory.Exists(targetDirectory))
+            if (heldLibraryMutationBatch is not null)
             {
-                Directory.CreateDirectory(targetDirectory);
-            }
+                if (!heldLibraryMutationBatch.CoversAll(roots))
+                {
+                    throw new InvalidOperationException(
+                        "the held library mutation batch does not cover the library roots for the upscaled archive move"
+                    );
+                }
 
-            // Explicitly deferred residual publish path outside ArchiveMutationBoundary; the
-            // caller validates the relocation. Do not assume boundary ownership here.
-            fileSystem.Move(sourcePath, targetPath);
+                string? snapshotFailure = LibraryMutationValidation.ValidateVersionedSnapshot(
+                    protectedOriginals,
+                    roots
+                );
+                if (snapshotFailure is not null)
+                {
+                    throw new InvalidOperationException(
+                        $"refusing to move upscaled file '{sourcePath}': {snapshotFailure}"
+                    );
+                }
+
+                ValidateMovePaths(sourcePath, targetPath, protectedOriginals!);
+                heldLibraryMutationBatch.MarkMutationStarting();
+                CreateDirectoryAndMove(sourcePath, targetPath, targetDirectory);
+            }
+            else
+            {
+                LibraryMutationSession session = LibraryMutationSession.Acquire(
+                    roots,
+                    snapshot: null,
+                    freshOriginalsLoader: () => LoadOriginalIndex(library, cancellationToken),
+                    logger
+                );
+                using (session)
+                {
+                    // Canonical lock order: library roots (session) -> chapter paths -> permit.
+                    using IDisposable chapterGate = ChapterArchiveWriteGate.Acquire([
+                        sourcePath,
+                        targetPath,
+                    ]);
+                    using IDisposable permit = ArchiveMutationPermit.CreateScope([
+                        sourcePath,
+                        targetPath,
+                    ]);
+                    ValidateMovePaths(sourcePath, targetPath, session.Index);
+                    session.MarkMutationStarting();
+                    CreateDirectoryAndMove(sourcePath, targetPath, targetDirectory);
+                }
+            }
 
             logger.LogInformation(
                 "Moved upscaled file from '{SourcePath}' to '{TargetPath}' in library '{LibraryName}'",
@@ -229,6 +306,82 @@ public partial class ChapterProcessingService(
         }
     }
 
+    private OriginalArchiveIndex LoadOriginalIndex(
+        Library library,
+        CancellationToken cancellationToken
+    )
+    {
+        // This API is synchronous and can be reached from a synchronisation context; run the async
+        // index load off it so an EF continuation cannot be posted back to a blocked dispatcher.
+        return Task.Run(() =>
+                OriginalArchiveIndex.LoadForLibraryAsync(dbContext, library, cancellationToken)
+            )
+            .ConfigureAwait(false)
+            .GetAwaiter()
+            .GetResult();
+    }
+
+    private void ValidateMovePaths(string sourcePath, string targetPath, OriginalArchiveIndex index)
+    {
+        ArchiveDecision sourceDecision = index.Evaluate(
+            sourcePath,
+            ownerChapterId: 0,
+            operationTargetsOwnOriginal: false,
+            logger
+        );
+        if (sourceDecision.Action != ArchiveMutationDecision.Proceed)
+        {
+            throw new InvalidOperationException(
+                $"refusing to move upscaled file '{sourcePath}': {sourceDecision.Reason}"
+            );
+        }
+
+        ArchiveDecision targetDecision = index.Evaluate(
+            targetPath,
+            ownerChapterId: 0,
+            operationTargetsOwnOriginal: false,
+            logger
+        );
+        if (targetDecision.Action != ArchiveMutationDecision.Proceed)
+        {
+            throw new InvalidOperationException(
+                $"refusing to move upscaled file to '{targetPath}': {targetDecision.Reason}"
+            );
+        }
+
+        bool sourceExists = File.Exists(sourcePath) || fileSystem.FileExists(sourcePath);
+        if (!sourceExists)
+        {
+            throw new InvalidOperationException(
+                $"refusing to move upscaled file '{sourcePath}': the source archive does not exist"
+            );
+        }
+
+        if (
+            ArchiveFileSafety.IsExistingDirectoryEntryOrLink(targetPath)
+            || fileSystem.FileExists(targetPath)
+        )
+        {
+            throw new InvalidOperationException(
+                $"refusing to move upscaled file to '{targetPath}': the target already exists and would be overwritten"
+            );
+        }
+    }
+
+    private void CreateDirectoryAndMove(
+        string sourcePath,
+        string targetPath,
+        string targetDirectory
+    )
+    {
+        if (!Directory.Exists(targetDirectory))
+        {
+            Directory.CreateDirectory(targetDirectory);
+        }
+
+        fileSystem.Move(sourcePath, targetPath);
+    }
+
     /// <summary>
     /// Gets the canonical path by removing _upscaled folder components.
     /// </summary>
@@ -244,4 +397,53 @@ public partial class ChapterProcessingService(
     /// </summary>
     [GeneratedRegex(@"(?:^|[\\/])_upscaled(?=[\\/])")]
     private static partial Regex IsUpscaledChapterRegex();
+}
+
+/// <summary>
+/// Shared validation helpers for flows that mutate library archives under the library mutation
+/// gate: fail closed on missing, stale, incomplete, unversioned or root-uncovering snapshots.
+/// </summary>
+internal static class LibraryMutationValidation
+{
+    public static string?[] ConfiguredRoots(Library library)
+    {
+        ArgumentNullException.ThrowIfNull(library);
+        return new[] { library.NotUpscaledLibraryPath, library.UpscaledLibraryPath }
+            .Where(path => !string.IsNullOrWhiteSpace(path))
+            .ToArray();
+    }
+
+    public static string? ValidateVersionedSnapshot(
+        OriginalArchiveIndex? index,
+        IReadOnlyCollection<string?> requiredRoots
+    )
+    {
+        if (index is null)
+        {
+            return "a fresh or provided original archive index is required";
+        }
+
+        string? staleReason = index.GetMutationStaleReason();
+        if (staleReason is not null)
+        {
+            return staleReason;
+        }
+
+        if (index.LibraryMutationVersions.Count == 0)
+        {
+            return "the original archive index is not versioned for the current library mutation state";
+        }
+
+        if (
+            !LibraryArchiveMutationGate.MutationVersionsCoverRoots(
+                index.LibraryMutationVersions,
+                requiredRoots
+            )
+        )
+        {
+            return "the original archive index does not carry mutation versions for the required library root(s)";
+        }
+
+        return null;
+    }
 }

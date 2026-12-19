@@ -38,16 +38,14 @@ public class ChapterDeletion(ApplicationDbContext dbContext, ILogger<ChapterDele
             return;
         }
 
-        OriginalArchiveIndex protectedOriginals = LoadOriginalIndex(library);
-
         if (deleteNormalApplies)
         {
-            DeleteNormalArchive(chapter, library, ref protectedOriginals);
+            DeleteNormalArchive(chapter, library);
         }
 
         if (deleteUpscaledApplies)
         {
-            DeleteUpscaledArchive(chapter, library, ref protectedOriginals);
+            DeleteUpscaledArchive(chapter, library);
         }
 
         dbContext.Chapters.Remove(chapter);
@@ -97,11 +95,7 @@ public class ChapterDeletion(ApplicationDbContext dbContext, ILogger<ChapterDele
         }
     }
 
-    private void DeleteNormalArchive(
-        Chapter chapter,
-        Library library,
-        ref OriginalArchiveIndex protectedOriginals
-    )
+    private void DeleteNormalArchive(Chapter chapter, Library library)
     {
         if (
             !ChapterArchivePath.TryResolveForMutation(
@@ -120,39 +114,22 @@ public class ChapterDeletion(ApplicationDbContext dbContext, ILogger<ChapterDele
             return;
         }
 
-        // A normal archive is the chapter's own original: it may only be deleted when the index
-        // proves it matches that chapter's recorded original and is distinct from every other
-        // chapter's original.
-        ArchiveDecision ownDecision = protectedOriginals.Evaluate(
-            normalPath,
-            chapter.Id,
-            operationTargetsOwnOriginal: true,
-            logger
-        );
-        if (ownDecision.Action != ArchiveMutationDecision.Proceed)
-        {
-            logger.LogError(
-                "Refusing to delete normal chapter archive {NormalPath} for chapter {ChapterId}: {Reason}. The file was preserved.",
-                normalPath,
-                chapter.Id,
-                ownDecision.Reason
-            );
-            return;
-        }
-
         if (!File.Exists(normalPath))
         {
             return;
         }
 
-        protectedOriginals = RefreshIndex(protectedOriginals, library);
-        ArchiveDecision decision = ArchiveMutationBoundary.DeleteFile(
+        // A normal archive is the chapter's own original: it may only be deleted when a fresh
+        // versioned index loaded under the library mutation gate proves it matches that chapter's
+        // recorded original and is distinct from every other chapter's original. The session
+        // marks the mutation before deletion and publishes the version on partial failure too.
+        ArchiveDecision decision = DeleteArchiveUnderFreshSession(
             normalPath,
+            library,
             library.NotUpscaledLibraryPath,
-            logger,
-            protectedOriginals,
             chapter.Id,
-            operationTargetsOwnOriginal: true
+            operationTargetsOwnOriginal: true,
+            cleanupDirectory: Path.GetDirectoryName(normalPath)
         );
         if (decision.Action != ArchiveMutationDecision.Proceed)
         {
@@ -162,21 +139,10 @@ public class ChapterDeletion(ApplicationDbContext dbContext, ILogger<ChapterDele
                 chapter.Id,
                 decision.Reason
             );
-            return;
-        }
-
-        var normalDir = Path.GetDirectoryName(normalPath);
-        if (normalDir != null)
-        {
-            FileSystemHelpers.DeleteIfEmpty(normalDir, logger);
         }
     }
 
-    private void DeleteUpscaledArchive(
-        Chapter chapter,
-        Library library,
-        ref OriginalArchiveIndex protectedOriginals
-    )
+    private void DeleteUpscaledArchive(Chapter chapter, Library library)
     {
         if (string.IsNullOrEmpty(library.UpscaledLibraryPath))
         {
@@ -184,8 +150,6 @@ public class ChapterDeletion(ApplicationDbContext dbContext, ILogger<ChapterDele
         }
 
         string upscaledRoot = library.UpscaledLibraryPath;
-        // A preceding normal-archive delete invalidates the index it was evaluated with.
-        protectedOriginals = RefreshIndex(protectedOriginals, library);
 
         // An upscaled archive must never be deleted when the upscaled root could alias the
         // not-upscaled root (same directory, symlink, case-only alias, bind mount or unverifiable
@@ -221,39 +185,21 @@ public class ChapterDeletion(ApplicationDbContext dbContext, ILogger<ChapterDele
             return;
         }
 
-        // An upscaled archive is auxiliary content: it must be proven distinct from every recorded
-        // original (including an internal symlink under the upscaled root pointing at another
-        // chapter's original).
-        ArchiveDecision protectedDecision = protectedOriginals.Evaluate(
-            upscaledPath,
-            chapter.Id,
-            operationTargetsOwnOriginal: false,
-            logger
-        );
-        if (protectedDecision.Action != ArchiveMutationDecision.Proceed)
-        {
-            logger.LogError(
-                "Refusing to delete upscaled chapter archive {UpscaledPath} for chapter {ChapterId}: {Reason}. The file was preserved.",
-                upscaledPath,
-                chapter.Id,
-                protectedDecision.Reason
-            );
-            return;
-        }
-
         if (!File.Exists(upscaledPath))
         {
             return;
         }
 
-        protectedOriginals = RefreshIndex(protectedOriginals, library);
-        ArchiveDecision decision = ArchiveMutationBoundary.DeleteFile(
+        // An upscaled archive is auxiliary content: a fresh versioned index loaded under the
+        // library mutation gate must prove it distinct from every recorded original (including an
+        // internal symlink under the upscaled root pointing at another chapter's original).
+        ArchiveDecision decision = DeleteArchiveUnderFreshSession(
             upscaledPath,
+            library,
             upscaledRoot,
-            logger,
-            protectedOriginals,
             chapter.Id,
-            operationTargetsOwnOriginal: false
+            operationTargetsOwnOriginal: false,
+            cleanupDirectory: Path.GetDirectoryName(upscaledPath)
         );
         if (decision.Action != ArchiveMutationDecision.Proceed)
         {
@@ -263,14 +209,71 @@ public class ChapterDeletion(ApplicationDbContext dbContext, ILogger<ChapterDele
                 chapter.Id,
                 decision.Reason
             );
-            return;
         }
+    }
 
-        var upscaledDir = Path.GetDirectoryName(upscaledPath);
-        if (upscaledDir != null)
-        {
-            FileSystemHelpers.DeleteIfEmpty(upscaledDir, logger);
-        }
+    /// <summary>
+    ///     Deletes one archive under a library mutation session whose fresh complete versioned
+    ///     original archive index is loaded while the library gate is held, then removes the empty
+    ///     parent directory before the session publishes the mutation version. Runs off the caller's
+    ///     synchronization context because this API is synchronous and may be called from a UI
+    ///     dispatcher thread.
+    /// </summary>
+    private ArchiveDecision DeleteArchiveUnderFreshSession(
+        string path,
+        Library library,
+        string libraryRoot,
+        int ownerChapterId,
+        bool operationTargetsOwnOriginal,
+        string? cleanupDirectory
+    )
+    {
+        return Task.Run(() =>
+            {
+                string?[] roots = LibraryMutationValidation.ConfiguredRoots(library);
+                LibraryMutationSession? session = LibraryMutationSession.TryAcquire(
+                    roots,
+                    snapshot: null,
+                    freshOriginalsLoader: () => LoadOriginalIndex(library),
+                    logger
+                );
+                if (session is null)
+                {
+                    return new ArchiveDecision(
+                        ArchiveMutationDecision.Refuse,
+                        "a current complete versioned original archive index could not be loaded under the library mutation gate"
+                    );
+                }
+
+                using (session)
+                {
+                    ArchiveDecision decision = session
+                        .DeleteFileWithHeldGateAsync(
+                            path,
+                            libraryRoot,
+                            logger,
+                            ownerChapterId,
+                            operationTargetsOwnOriginal,
+                            cancellationToken: CancellationToken.None,
+                            invalidateProtectedOriginals: false
+                        )
+                        .ConfigureAwait(false)
+                        .GetAwaiter()
+                        .GetResult();
+                    if (
+                        decision.Action == ArchiveMutationDecision.Proceed
+                        && cleanupDirectory is not null
+                    )
+                    {
+                        FileSystemHelpers.DeleteIfEmpty(cleanupDirectory, logger);
+                    }
+
+                    return decision;
+                }
+            })
+            .ConfigureAwait(false)
+            .GetAwaiter()
+            .GetResult();
     }
 
     private ArchiveDecision EvaluateRootAliasPolicy(Library library)
@@ -308,20 +311,5 @@ public class ChapterDeletion(ApplicationDbContext dbContext, ILogger<ChapterDele
                 $"the not-upscaled root '{notUpscaledRoot}' and upscaled root '{upscaledRoot}' could not be verified as distinct ({ex.Message})"
             );
         }
-    }
-
-    /// <summary>
-    /// Returns a fresh index after a mutation invalidated it. A stale index is never rebuilt from
-    /// its own possibly outdated entries (which would launder stale uncertainty into a complete
-    /// index); it is reloaded from the database and fails closed when the reload is incomplete.
-    /// </summary>
-    private OriginalArchiveIndex RefreshIndex(OriginalArchiveIndex index, Library library)
-    {
-        if (!index.IsStale)
-        {
-            return index;
-        }
-
-        return LoadOriginalIndex(library);
     }
 }
