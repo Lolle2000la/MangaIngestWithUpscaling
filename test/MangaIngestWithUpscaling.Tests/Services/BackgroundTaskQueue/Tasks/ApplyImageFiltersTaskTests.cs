@@ -105,7 +105,9 @@ public class ApplyImageFiltersTaskTests : IAsyncDisposable
                     Arg.Any<IEnumerable<FilteredImage>>(),
                     Arg.Is<ImageFilterLibraryMutationScope>(scope =>
                         scope.OwnerChapterId == chapterId
+                        && scope.Mode == ImageFilterMutationScopeMode.Library
                         && scope.LibraryRoots.Contains(libraryRoot)
+                        && scope.OriginalLibraryRoots.Contains(libraryRoot)
                         && scope.FreshOriginalsLoader != null
                     ),
                     Arg.Any<CancellationToken>()

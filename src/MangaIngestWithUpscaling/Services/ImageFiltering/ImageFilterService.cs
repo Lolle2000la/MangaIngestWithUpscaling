@@ -32,32 +32,6 @@ public class ImageFilterService : IImageFilterService
     }
 
     public async Task<ImageFilterResult> ApplyFiltersToChapterAsync(
-        string cbzPath,
-        IEnumerable<FilteredImage> filters,
-        CancellationToken cancellationToken = default
-    )
-    {
-        // Delegate to the overload with null upscaled path
-        return await ApplyFiltersToChapterAsync(cbzPath, null, filters, cancellationToken);
-    }
-
-    public async Task<ImageFilterResult> ApplyFiltersToChapterAsync(
-        string originalCbzPath,
-        string? upscaledCbzPath,
-        IEnumerable<FilteredImage> filters,
-        CancellationToken cancellationToken = default
-    )
-    {
-        return await ApplyFiltersToChapterCoreAsync(
-            originalCbzPath,
-            upscaledCbzPath,
-            filters,
-            libraryMutationScope: null,
-            cancellationToken
-        );
-    }
-
-    public async Task<ImageFilterResult> ApplyFiltersToChapterAsync(
         string originalCbzPath,
         string? upscaledCbzPath,
         IEnumerable<FilteredImage> filters,
@@ -79,7 +53,7 @@ public class ImageFilterService : IImageFilterService
         string originalCbzPath,
         string? upscaledCbzPath,
         IEnumerable<FilteredImage> filters,
-        ImageFilterLibraryMutationScope? libraryMutationScope,
+        ImageFilterLibraryMutationScope libraryMutationScope,
         CancellationToken cancellationToken
     )
     {
@@ -195,8 +169,23 @@ public class ImageFilterService : IImageFilterService
             }
 
             // Second pass: remove the marked images from both original and upscaled CBZ files.
-            if (libraryMutationScope is null)
+            if (
+                libraryMutationScope.Mode == ImageFilterMutationScopeMode.ScratchOutsideLibraryRoots
+            )
             {
+                if (
+                    !ValidateScopeTargetContainment(
+                        libraryMutationScope,
+                        originalCbzPath,
+                        upscaledCbzPath,
+                        result,
+                        "in ingest scratch mode"
+                    )
+                )
+                {
+                    return result;
+                }
+
                 await ApplyFilterRemovalsAsync(
                     originalCbzPath,
                     upscaledCbzPath,
@@ -234,7 +223,7 @@ public class ImageFilterService : IImageFilterService
         CancellationToken cancellationToken
     )
     {
-        string?[] roots = NormalizeRoots(scope.LibraryRoots);
+        string?[] roots = CollectLibraryMutationRoots(scope);
         if (roots.Length == 0)
         {
             RefuseFilterMutation(
@@ -250,6 +239,19 @@ public class ImageFilterService : IImageFilterService
                 result,
                 "a positive owner chapter id is required to evaluate the chapter's original archive"
             );
+            return;
+        }
+
+        if (
+            !ValidateScopeTargetContainment(
+                scope,
+                originalCbzPath,
+                upscaledCbzPath,
+                result,
+                "before acquiring the library mutation gate"
+            )
+        )
+        {
             return;
         }
 
@@ -492,6 +494,11 @@ public class ImageFilterService : IImageFilterService
         string stage
     )
     {
+        if (!ValidateScopeTargetContainment(scope, originalCbzPath, upscaledCbzPath, result, stage))
+        {
+            return false;
+        }
+
         ArchiveDecision originalDecision = index.Evaluate(
             originalCbzPath,
             scope.OwnerChapterId,
@@ -563,6 +570,214 @@ public class ImageFilterService : IImageFilterService
         }
 
         return distinct.ToArray();
+    }
+
+    private static string?[] CollectLibraryMutationRoots(ImageFilterLibraryMutationScope scope)
+    {
+        var combined = new List<string?>();
+        combined.AddRange(scope.LibraryRoots);
+        combined.AddRange(scope.OriginalLibraryRoots);
+        combined.AddRange(scope.UpscaledLibraryRoots);
+        return NormalizeRoots(combined);
+    }
+
+    private static string[] NormalizeContainmentRoots(IEnumerable<string?>? roots)
+    {
+        if (roots is null)
+        {
+            return [];
+        }
+
+        var distinct = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string? root in roots)
+        {
+            if (
+                string.IsNullOrWhiteSpace(root)
+                || !PhysicalPathResolver.TryNormalizeFullPath(root, out string normalized)
+            )
+            {
+                continue;
+            }
+
+            if (seen.Add(normalized))
+            {
+                distinct.Add(normalized);
+            }
+        }
+
+        return distinct.ToArray();
+    }
+
+    private bool ValidateScopeTargetContainment(
+        ImageFilterLibraryMutationScope scope,
+        string originalCbzPath,
+        string? upscaledCbzPath,
+        ImageFilterResult result,
+        string stage
+    )
+    {
+        if (scope.Mode == ImageFilterMutationScopeMode.ScratchOutsideLibraryRoots)
+        {
+            return ValidateScratchTargetsOutsideLibraryRoots(
+                scope,
+                originalCbzPath,
+                upscaledCbzPath,
+                result,
+                stage
+            );
+        }
+
+        if (
+            !ValidateLibraryRoleContainment(
+                originalCbzPath,
+                scope.OriginalLibraryRoots,
+                "original",
+                result,
+                stage
+            )
+        )
+        {
+            return false;
+        }
+
+        if (
+            !string.IsNullOrEmpty(upscaledCbzPath)
+            && !ValidateLibraryRoleContainment(
+                upscaledCbzPath!,
+                scope.UpscaledLibraryRoots,
+                "upscaled",
+                result,
+                stage
+            )
+        )
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    private bool ValidateLibraryRoleContainment(
+        string archivePath,
+        IEnumerable<string?>? roleRoots,
+        string role,
+        ImageFilterResult result,
+        string stage
+    )
+    {
+        string[] roots = NormalizeContainmentRoots(roleRoots);
+        if (roots.Length == 0)
+        {
+            RefuseFilterMutation(
+                result,
+                $"no {role} library root is supplied to prove the {role} archive '{archivePath}' lies strictly inside a configured library root ({stage})"
+            );
+            return false;
+        }
+
+        foreach (string root in roots)
+        {
+            if (ArchiveFileSafety.IsStrictlyUnderDirectory(archivePath, root))
+            {
+                return true;
+            }
+        }
+
+        RefuseFilterMutation(
+            result,
+            $"the {role} archive '{archivePath}' is not strictly under a configured {role} library root ({stage})"
+        );
+        return false;
+    }
+
+    private bool ValidateScratchTargetsOutsideLibraryRoots(
+        ImageFilterLibraryMutationScope scope,
+        string originalCbzPath,
+        string? upscaledCbzPath,
+        ImageFilterResult result,
+        string stage
+    )
+    {
+        string[] roots = NormalizeContainmentRoots(CollectLibraryMutationRoots(scope));
+        if (roots.Length == 0)
+        {
+            RefuseFilterMutation(
+                result,
+                $"ingest scratch filtering requires at least one normalized library root to prove the rewritten archives lie outside every library root ({stage})"
+            );
+            return false;
+        }
+
+        if (
+            !ValidateScratchPathOutsideLibraryRoots(
+                originalCbzPath,
+                roots,
+                "original",
+                result,
+                stage
+            )
+        )
+        {
+            return false;
+        }
+
+        if (
+            !string.IsNullOrEmpty(upscaledCbzPath)
+            && !ValidateScratchPathOutsideLibraryRoots(
+                upscaledCbzPath!,
+                roots,
+                "upscaled",
+                result,
+                stage
+            )
+        )
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    private bool ValidateScratchPathOutsideLibraryRoots(
+        string archivePath,
+        IReadOnlyCollection<string> roots,
+        string role,
+        ImageFilterResult result,
+        string stage
+    )
+    {
+        if (!PhysicalPathResolver.TryResolvePhysicalPath(archivePath, out _))
+        {
+            RefuseFilterMutation(
+                result,
+                $"the scratch {role} archive '{archivePath}' could not be resolved, so it cannot be proven outside every library root ({stage})"
+            );
+            return false;
+        }
+
+        foreach (string root in roots)
+        {
+            if (!PhysicalPathResolver.TryResolvePhysicalPath(root, out _))
+            {
+                RefuseFilterMutation(
+                    result,
+                    $"library root '{root}' could not be resolved, so the scratch {role} archive '{archivePath}' cannot be proven outside it ({stage})"
+                );
+                return false;
+            }
+
+            if (ArchiveFileSafety.IsSameOrUnderDirectory(archivePath, root))
+            {
+                RefuseFilterMutation(
+                    result,
+                    $"the scratch {role} archive '{archivePath}' lies inside library root '{root}' ({stage})"
+                );
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static string? ValidateVersionedSnapshot(

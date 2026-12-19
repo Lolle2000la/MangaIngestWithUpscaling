@@ -89,6 +89,8 @@ public class ApplyImageFiltersTask : BaseTask
         }
             .Where(root => !string.IsNullOrWhiteSpace(root))
             .ToArray();
+        string?[] originalLibraryRoots = [library.NotUpscaledLibraryPath];
+        string?[] upscaledLibraryRoots = [library.UpscaledLibraryPath];
         FilteredImage[] libraryFilters = library.FilteredImages.ToArray();
 
         await Parallel.ForEachAsync(chapters, cancellationToken, async (chapter, token) =>
@@ -118,6 +120,8 @@ public class ApplyImageFiltersTask : BaseTask
                     var mutationScope = new ImageFilterLibraryMutationScope
                     {
                         LibraryRoots = libraryRoots,
+                        OriginalLibraryRoots = originalLibraryRoots,
+                        UpscaledLibraryRoots = upscaledLibraryRoots,
                         FreshOriginalsLoader = loaderToken =>
                             OriginalArchiveIndex.LoadForLibraryAsync(
                                 dbContext,

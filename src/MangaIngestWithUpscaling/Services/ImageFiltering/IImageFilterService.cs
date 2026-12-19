@@ -15,14 +15,64 @@ public class ImageFilterResult
 }
 
 /// <summary>
+/// How a destructive image-filter rewrite is proven to target the archives it is allowed to
+/// rewrite. Every public destructive call must supply a scope in one of these modes.
+/// </summary>
+public enum ImageFilterMutationScopeMode
+{
+    /// <summary>
+    /// The rewritten archive paths lie strictly under the scope's role-correct library roots, so
+    /// the rewrite runs under the library mutation gate (owned or held) with a validated versioned
+    /// original archive index.
+    /// </summary>
+    Library,
+
+    /// <summary>
+    /// The rewritten archive paths are ingest scratch strictly outside every normalized configured
+    /// library root. No library gate, index or mutation version is taken because no library archive
+    /// is mutated.
+    /// </summary>
+    ScratchOutsideLibraryRoots,
+}
+
+/// <summary>
 /// Library mutation context for a destructive image-filter rewrite of a chapter's original or
-/// upscaled archive. Supplying this scope routes the rewrite through the library mutation gate
-/// and validates the original archive index under that gate before any archive is written.
+/// upscaled archive. Supplying this scope routes a <see cref="ImageFilterMutationScopeMode.Library" />
+/// rewrite through the library mutation gate, validates the original archive index under that gate
+/// and requires every rewritten path to lie strictly under the scope's role-correct library roots
+/// before any archive is written. <see cref="ImageFilterMutationScopeMode.ScratchOutsideLibraryRoots" />
+/// requires the configured library roots and proves every rewritten path lies strictly outside all
+/// of them.
 /// </summary>
 public sealed class ImageFilterLibraryMutationScope
 {
-    /// <summary>Configured library roots owned by the mutation (original and upscaled roots).</summary>
+    /// <summary>
+    /// The library mutation mode that governs the destructive rewrite.
+    /// </summary>
+    public ImageFilterMutationScopeMode Mode { get; init; } = ImageFilterMutationScopeMode.Library;
+
+    /// <summary>
+    /// Configured library roots owned by the mutation (original and upscaled roots). In
+    /// <see cref="ImageFilterMutationScopeMode.Library" /> mode the mutation gate, held batch and
+    /// versioned index must cover every configured root; in
+    /// <see cref="ImageFilterMutationScopeMode.ScratchOutsideLibraryRoots" /> mode every rewritten
+    /// path must be proven strictly outside every normalized root.
+    /// </summary>
     public IReadOnlyCollection<string?> LibraryRoots { get; init; } = [];
+
+    /// <summary>
+    /// Library root(s) the rewritten original archive must lie strictly under in
+    /// <see cref="ImageFilterMutationScopeMode.Library" /> mode (the library's not-upscaled root).
+    /// Empty or mismatched roots fail closed without a write.
+    /// </summary>
+    public IReadOnlyCollection<string?> OriginalLibraryRoots { get; init; } = [];
+
+    /// <summary>
+    /// Library root(s) the rewritten upscaled archive must lie strictly under in
+    /// <see cref="ImageFilterMutationScopeMode.Library" /> mode (the library's upscaled root) when
+    /// an upscaled archive path is supplied. Empty or mismatched roots fail closed without a write.
+    /// </summary>
+    public IReadOnlyCollection<string?> UpscaledLibraryRoots { get; init; } = [];
 
     /// <summary>
     /// Fresh complete versioned original archive loader, invoked under the held library gate when
@@ -67,38 +117,11 @@ public sealed class ImageFilterLibraryMutationScope
 public interface IImageFilterService
 {
     /// <summary>
-    /// Applies the specified image filters to a CBZ chapter file
-    /// </summary>
-    /// <param name="cbzPath">Path to the CBZ file</param>
-    /// <param name="filters">List of filtered images to apply</param>
-    /// <param name="cancellationToken">Cancellation token</param>
-    /// <returns>Result containing information about filtered images</returns>
-    Task<ImageFilterResult> ApplyFiltersToChapterAsync(
-        string cbzPath,
-        IEnumerable<FilteredImage> filters,
-        CancellationToken cancellationToken = default
-    );
-
-    /// <summary>
-    /// Applies the specified image filters to both original and upscaled CBZ chapter files.
-    /// The filtering logic runs on the original file, and matching images are removed from both files.
-    /// </summary>
-    /// <param name="originalCbzPath">Path to the original CBZ file</param>
-    /// <param name="upscaledCbzPath">Path to the upscaled CBZ file (optional)</param>
-    /// <param name="filters">List of filtered images to apply</param>
-    /// <param name="cancellationToken">Cancellation token</param>
-    /// <returns>Result containing information about filtered images</returns>
-    Task<ImageFilterResult> ApplyFiltersToChapterAsync(
-        string originalCbzPath,
-        string? upscaledCbzPath,
-        IEnumerable<FilteredImage> filters,
-        CancellationToken cancellationToken = default
-    );
-
-    /// <summary>
     /// Applies the specified image filters to both original and upscaled CBZ chapter files while
-    /// holding the library mutation gate (or sharing a held library mutation batch) and validating
-    /// the original archive index under that gate before any destructive rewrite.
+    /// either holding the library mutation gate (or sharing a held library mutation batch) and
+    /// validating the original archive index and path containment under that gate, or proving the
+    /// targets are ingest scratch strictly outside every configured library root. There is no
+    /// un-scoped destructive overload.
     /// </summary>
     /// <param name="originalCbzPath">Path to the original CBZ file</param>
     /// <param name="upscaledCbzPath">Path to the upscaled CBZ file (optional)</param>

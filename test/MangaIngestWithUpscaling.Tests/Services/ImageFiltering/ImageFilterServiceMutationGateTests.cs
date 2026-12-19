@@ -77,6 +77,7 @@ public class ImageFilterServiceMutationGateTests : IDisposable
                     new ImageFilterLibraryMutationScope
                     {
                         LibraryRoots = roots,
+                        OriginalLibraryRoots = roots,
                         Originals = unversioned,
                         HeldLibraryMutationBatch = batch,
                         OwnerChapterId = 1,
@@ -131,6 +132,7 @@ public class ImageFilterServiceMutationGateTests : IDisposable
                     new ImageFilterLibraryMutationScope
                     {
                         LibraryRoots = roots,
+                        OriginalLibraryRoots = roots,
                         Originals = stale,
                         HeldLibraryMutationBatch = batch,
                         OwnerChapterId = 1,
@@ -183,6 +185,7 @@ public class ImageFilterServiceMutationGateTests : IDisposable
                     new ImageFilterLibraryMutationScope
                     {
                         LibraryRoots = roots,
+                        OriginalLibraryRoots = roots,
                         Originals = versioned,
                         HeldLibraryMutationBatch = batch,
                         OwnerChapterId = 1,
@@ -235,6 +238,7 @@ public class ImageFilterServiceMutationGateTests : IDisposable
                     new ImageFilterLibraryMutationScope
                     {
                         LibraryRoots = roots,
+                        OriginalLibraryRoots = roots,
                         Originals = conflicting,
                         HeldLibraryMutationBatch = batch,
                         OwnerChapterId = 1,
@@ -290,6 +294,7 @@ public class ImageFilterServiceMutationGateTests : IDisposable
                     new ImageFilterLibraryMutationScope
                     {
                         LibraryRoots = roots,
+                        OriginalLibraryRoots = roots,
                         Originals = versioned,
                         HeldLibraryMutationBatch = batch,
                         OwnerChapterId = 0,
@@ -350,6 +355,7 @@ public class ImageFilterServiceMutationGateTests : IDisposable
                     new ImageFilterLibraryMutationScope
                     {
                         LibraryRoots = roots,
+                        OriginalLibraryRoots = roots,
                         Originals = conflicting,
                         HeldLibraryMutationBatch = batch,
                         OwnerChapterId = 0,
@@ -404,6 +410,7 @@ public class ImageFilterServiceMutationGateTests : IDisposable
                     new ImageFilterLibraryMutationScope
                     {
                         LibraryRoots = roots,
+                        OriginalLibraryRoots = roots,
                         Originals = versioned,
                         HeldLibraryMutationBatch = batch,
                         OwnerChapterId = 0,
@@ -450,6 +457,7 @@ public class ImageFilterServiceMutationGateTests : IDisposable
                 new ImageFilterLibraryMutationScope
                 {
                     LibraryRoots = roots,
+                    OriginalLibraryRoots = roots,
                     OwnerChapterId = 1,
                     FreshOriginalsLoader = loaderCt =>
                     {
@@ -495,6 +503,7 @@ public class ImageFilterServiceMutationGateTests : IDisposable
                 new ImageFilterLibraryMutationScope
                 {
                     LibraryRoots = roots,
+                    OriginalLibraryRoots = roots,
                     OwnerChapterId = 1,
                     FreshOriginalsLoader = _ =>
                         Task.FromResult(
@@ -542,6 +551,7 @@ public class ImageFilterServiceMutationGateTests : IDisposable
                 new ImageFilterLibraryMutationScope
                 {
                     LibraryRoots = roots,
+                    OriginalLibraryRoots = roots,
                     OwnerChapterId = 1,
                     FreshOriginalsLoader = _ =>
                     {
@@ -559,6 +569,429 @@ public class ImageFilterServiceMutationGateTests : IDisposable
         Assert.Equal(before, MutationGateTestSupport.Version(_tempDir));
         Assert.Equal(beforeBytes, File.ReadAllBytes(_cbzPath));
         Assert.False(LibraryArchiveMutationGate.IsTracked(_tempDir));
+        AssertNoTempSiblings();
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ApplyFiltersToChapterAsync_WithScopeRootsNotCoveringOriginalPath_RefusesWithoutWriteOrBump()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string otherRoot = Path.Combine(_tempDir, "library-root");
+        Directory.CreateDirectory(otherRoot);
+        string?[] roots = [otherRoot];
+        OriginalArchiveIndex versioned = OriginalArchiveIndex.FromEntries(
+            [new OriginalArchiveEntry(1, _cbzPath)],
+            isComplete: true,
+            libraryRoots: roots
+        );
+        long before = MutationGateTestSupport.Version(otherRoot);
+        byte[] beforeBytes = File.ReadAllBytes(_cbzPath);
+        ImageFilterService service = CreateService(new GenericFileSystem());
+        LibraryMutationBatch batch = await LibraryArchiveMutationGate.AcquireBatchAsync(roots, ct);
+        try
+        {
+            ImageFilterResult result = await service
+                .ApplyFiltersToChapterAsync(
+                    _cbzPath,
+                    null,
+                    _filters,
+                    new ImageFilterLibraryMutationScope
+                    {
+                        LibraryRoots = roots,
+                        OriginalLibraryRoots = roots,
+                        Originals = versioned,
+                        HeldLibraryMutationBatch = batch,
+                        OwnerChapterId = 1,
+                    },
+                    ct
+                )
+                .WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+            Assert.Equal(0, result.FilteredCount);
+            Assert.Contains(result.ErrorMessages, message =>
+                message.Contains("not strictly under", StringComparison.OrdinalIgnoreCase)
+            );
+            Assert.False(batch.MutationStarted);
+            Assert.False(batch.MutationVersionPublished);
+            Assert.Equal(before, MutationGateTestSupport.Version(otherRoot));
+            Assert.Equal(beforeBytes, File.ReadAllBytes(_cbzPath));
+            AssertNoTempSiblings();
+        }
+        finally
+        {
+            batch.Dispose();
+        }
+
+        Assert.False(batch.MutationVersionPublished);
+        Assert.Equal(before, MutationGateTestSupport.Version(otherRoot));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(otherRoot));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ApplyFiltersToChapterAsync_WithUpscaledPathOutsideRoleRoot_RefusesWithoutWriteOrBump()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string originalRoot = Path.Combine(_tempDir, "original-root");
+        string upscaledRoot = Path.Combine(_tempDir, "upscaled-root");
+        string uncoveredRoot = Path.Combine(_tempDir, "other-root");
+        Directory.CreateDirectory(originalRoot);
+        Directory.CreateDirectory(upscaledRoot);
+        Directory.CreateDirectory(uncoveredRoot);
+        string originalPath = Path.Combine(originalRoot, "chapter1.cbz");
+        string upscaledPath = Path.Combine(uncoveredRoot, "chapter1.cbz");
+        CreateCbz(
+            originalPath,
+            ("blocked.jpg", BlockedBytes),
+            ("keep.jpg", CreateValidImageBytes(variant: 1))
+        );
+        CreateCbz(
+            upscaledPath,
+            ("blocked.png", BlockedBytes),
+            ("keep.png", CreateValidImageBytes(variant: 2))
+        );
+        string?[] roots = [originalRoot, upscaledRoot];
+        OriginalArchiveIndex versioned = OriginalArchiveIndex.FromEntries(
+            [new OriginalArchiveEntry(1, originalPath)],
+            isComplete: true,
+            libraryRoots: roots
+        );
+        long beforeOriginal = MutationGateTestSupport.Version(originalRoot);
+        long beforeUpscaled = MutationGateTestSupport.Version(upscaledRoot);
+        byte[] beforeOriginalBytes = File.ReadAllBytes(originalPath);
+        byte[] beforeUpscaledBytes = File.ReadAllBytes(upscaledPath);
+        ImageFilterService service = CreateService(new GenericFileSystem());
+        LibraryMutationBatch batch = await LibraryArchiveMutationGate.AcquireBatchAsync(roots, ct);
+        try
+        {
+            ImageFilterResult result = await service
+                .ApplyFiltersToChapterAsync(
+                    originalPath,
+                    upscaledPath,
+                    _filters,
+                    new ImageFilterLibraryMutationScope
+                    {
+                        LibraryRoots = roots,
+                        OriginalLibraryRoots = [originalRoot],
+                        UpscaledLibraryRoots = [upscaledRoot],
+                        Originals = versioned,
+                        HeldLibraryMutationBatch = batch,
+                        OwnerChapterId = 1,
+                    },
+                    ct
+                )
+                .WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+            Assert.Equal(0, result.FilteredCount);
+            Assert.Contains(result.ErrorMessages, message =>
+                message.Contains("upscaled archive", StringComparison.OrdinalIgnoreCase)
+                && message.Contains("not strictly under", StringComparison.OrdinalIgnoreCase)
+            );
+            Assert.False(batch.MutationStarted);
+            Assert.False(batch.MutationVersionPublished);
+            Assert.Equal(beforeOriginal, MutationGateTestSupport.Version(originalRoot));
+            Assert.Equal(beforeUpscaled, MutationGateTestSupport.Version(upscaledRoot));
+            Assert.Equal(beforeOriginalBytes, File.ReadAllBytes(originalPath));
+            Assert.Equal(beforeUpscaledBytes, File.ReadAllBytes(upscaledPath));
+            AssertNoTempSiblings();
+        }
+        finally
+        {
+            batch.Dispose();
+        }
+
+        Assert.Equal(beforeOriginal, MutationGateTestSupport.Version(originalRoot));
+        Assert.Equal(beforeUpscaled, MutationGateTestSupport.Version(upscaledRoot));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(originalRoot));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(upscaledRoot));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ApplyFiltersToChapterAsync_WithScopeMissingUpscaledRoleRoot_RefusesWithoutWriteOrBump()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string?[] roots = [_tempDir];
+        string upscaledRoot = Path.Combine(_tempDir, "upscaled");
+        Directory.CreateDirectory(upscaledRoot);
+        string upscaledPath = Path.Combine(upscaledRoot, "chapter1.cbz");
+        CreateCbz(
+            upscaledPath,
+            ("blocked.png", BlockedBytes),
+            ("keep.png", CreateValidImageBytes(variant: 2))
+        );
+        OriginalArchiveIndex versioned = OriginalArchiveIndex.FromEntries(
+            [new OriginalArchiveEntry(1, _cbzPath)],
+            isComplete: true,
+            libraryRoots: roots
+        );
+        long before = MutationGateTestSupport.Version(_tempDir);
+        byte[] beforeOriginalBytes = File.ReadAllBytes(_cbzPath);
+        byte[] beforeUpscaledBytes = File.ReadAllBytes(upscaledPath);
+        ImageFilterService service = CreateService(new GenericFileSystem());
+        LibraryMutationBatch batch = await LibraryArchiveMutationGate.AcquireBatchAsync(roots, ct);
+        try
+        {
+            ImageFilterResult result = await service
+                .ApplyFiltersToChapterAsync(
+                    _cbzPath,
+                    upscaledPath,
+                    _filters,
+                    new ImageFilterLibraryMutationScope
+                    {
+                        LibraryRoots = roots,
+                        OriginalLibraryRoots = roots,
+                        Originals = versioned,
+                        HeldLibraryMutationBatch = batch,
+                        OwnerChapterId = 1,
+                    },
+                    ct
+                )
+                .WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+            Assert.Equal(0, result.FilteredCount);
+            Assert.Contains(result.ErrorMessages, message =>
+                message.Contains("no upscaled library root", StringComparison.OrdinalIgnoreCase)
+            );
+            Assert.False(batch.MutationStarted);
+            Assert.False(batch.MutationVersionPublished);
+            Assert.Equal(before, MutationGateTestSupport.Version(_tempDir));
+            Assert.Equal(beforeOriginalBytes, File.ReadAllBytes(_cbzPath));
+            Assert.Equal(beforeUpscaledBytes, File.ReadAllBytes(upscaledPath));
+            AssertNoTempSiblings();
+        }
+        finally
+        {
+            batch.Dispose();
+        }
+
+        Assert.Equal(before, MutationGateTestSupport.Version(_tempDir));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(_tempDir));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ApplyFiltersToChapterAsync_WithMatchingRoleRootsForBothArchives_Succeeds()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string originalRoot = Path.Combine(_tempDir, "original-root");
+        string upscaledRoot = Path.Combine(_tempDir, "upscaled-root");
+        Directory.CreateDirectory(originalRoot);
+        Directory.CreateDirectory(upscaledRoot);
+        string originalPath = Path.Combine(originalRoot, "chapter1.cbz");
+        string upscaledPath = Path.Combine(upscaledRoot, "chapter1.cbz");
+        CreateCbz(
+            originalPath,
+            ("blocked.jpg", BlockedBytes),
+            ("keep.jpg", CreateValidImageBytes(variant: 1))
+        );
+        CreateCbz(
+            upscaledPath,
+            ("blocked.png", BlockedBytes),
+            ("keep.png", CreateValidImageBytes(variant: 2))
+        );
+        string?[] roots = [originalRoot, upscaledRoot];
+        OriginalArchiveIndex versioned = OriginalArchiveIndex.FromEntries(
+            [new OriginalArchiveEntry(1, originalPath)],
+            isComplete: true,
+            libraryRoots: roots
+        );
+        long beforeOriginal = MutationGateTestSupport.Version(originalRoot);
+        long beforeUpscaled = MutationGateTestSupport.Version(upscaledRoot);
+        ImageFilterService service = CreateService(new GenericFileSystem());
+        LibraryMutationBatch batch = await LibraryArchiveMutationGate.AcquireBatchAsync(roots, ct);
+        try
+        {
+            ImageFilterResult result = await service
+                .ApplyFiltersToChapterAsync(
+                    originalPath,
+                    upscaledPath,
+                    _filters,
+                    new ImageFilterLibraryMutationScope
+                    {
+                        LibraryRoots = roots,
+                        OriginalLibraryRoots = [originalRoot],
+                        UpscaledLibraryRoots = [upscaledRoot],
+                        Originals = versioned,
+                        HeldLibraryMutationBatch = batch,
+                        OwnerChapterId = 1,
+                    },
+                    ct
+                )
+                .WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+            Assert.Equal(1, result.FilteredCount);
+            Assert.Empty(result.ErrorMessages);
+            Assert.Equal(["keep.jpg"], ReadEntryNames(originalPath));
+            Assert.Equal(["keep.png"], ReadEntryNames(upscaledPath));
+            Assert.True(batch.MutationStarted);
+            Assert.False(batch.MutationVersionPublished);
+            Assert.Equal(beforeOriginal, MutationGateTestSupport.Version(originalRoot));
+            Assert.Equal(beforeUpscaled, MutationGateTestSupport.Version(upscaledRoot));
+            AssertNoTempSiblings();
+        }
+        finally
+        {
+            batch.Dispose();
+        }
+
+        Assert.True(batch.MutationVersionPublished);
+        Assert.Equal(beforeOriginal + 1, MutationGateTestSupport.Version(originalRoot));
+        Assert.Equal(beforeUpscaled + 1, MutationGateTestSupport.Version(upscaledRoot));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(originalRoot));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(upscaledRoot));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ApplyFiltersToChapterAsync_WithHeldBatchMissingRoleRoot_RefusesWithoutBump()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string rootA = Path.Combine(_tempDir, "root-a");
+        string rootB = Path.Combine(_tempDir, "root-b");
+        Directory.CreateDirectory(rootA);
+        Directory.CreateDirectory(rootB);
+        string originalPath = Path.Combine(rootA, "chapter1.cbz");
+        CreateCbz(
+            originalPath,
+            ("blocked.jpg", BlockedBytes),
+            ("keep.jpg", CreateValidImageBytes(variant: 1))
+        );
+        string?[] scopeRoots = [rootA, rootB];
+        OriginalArchiveIndex versioned = OriginalArchiveIndex.FromEntries(
+            [new OriginalArchiveEntry(1, originalPath)],
+            isComplete: true,
+            libraryRoots: scopeRoots
+        );
+        long beforeA = MutationGateTestSupport.Version(rootA);
+        long beforeB = MutationGateTestSupport.Version(rootB);
+        byte[] beforeBytes = File.ReadAllBytes(originalPath);
+        ImageFilterService service = CreateService(new GenericFileSystem());
+        LibraryMutationBatch batch = await LibraryArchiveMutationGate.AcquireBatchAsync(
+            [rootA],
+            ct
+        );
+        try
+        {
+            ImageFilterResult result = await service
+                .ApplyFiltersToChapterAsync(
+                    originalPath,
+                    null,
+                    _filters,
+                    new ImageFilterLibraryMutationScope
+                    {
+                        LibraryRoots = scopeRoots,
+                        OriginalLibraryRoots = [rootA],
+                        UpscaledLibraryRoots = [rootB],
+                        Originals = versioned,
+                        HeldLibraryMutationBatch = batch,
+                        OwnerChapterId = 1,
+                    },
+                    ct
+                )
+                .WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+            Assert.Equal(0, result.FilteredCount);
+            Assert.Contains(result.ErrorMessages, message =>
+                message.Contains("does not cover", StringComparison.OrdinalIgnoreCase)
+            );
+            Assert.False(batch.MutationStarted);
+            Assert.False(batch.MutationVersionPublished);
+            Assert.Equal(beforeA, MutationGateTestSupport.Version(rootA));
+            Assert.Equal(beforeB, MutationGateTestSupport.Version(rootB));
+            Assert.Equal(beforeBytes, File.ReadAllBytes(originalPath));
+            AssertNoTempSiblings();
+        }
+        finally
+        {
+            batch.Dispose();
+        }
+
+        Assert.Equal(beforeA, MutationGateTestSupport.Version(rootA));
+        Assert.Equal(beforeB, MutationGateTestSupport.Version(rootB));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(rootA));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(rootB));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ApplyFiltersToChapterAsync_WithScratchScopePathInsideLibraryRoot_RefusesWithoutWriteOrBump()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string root = Path.Combine(_tempDir, "library-root");
+        Directory.CreateDirectory(root);
+        string cbzPath = Path.Combine(root, "chapter1.cbz");
+        CreateCbz(
+            cbzPath,
+            ("blocked.jpg", BlockedBytes),
+            ("keep.jpg", CreateValidImageBytes(variant: 1))
+        );
+        long before = MutationGateTestSupport.Version(root);
+        byte[] beforeBytes = File.ReadAllBytes(cbzPath);
+        ImageFilterService service = CreateService(new GenericFileSystem());
+
+        ImageFilterResult result = await service
+            .ApplyFiltersToChapterAsync(
+                cbzPath,
+                null,
+                _filters,
+                new ImageFilterLibraryMutationScope
+                {
+                    Mode = ImageFilterMutationScopeMode.ScratchOutsideLibraryRoots,
+                    LibraryRoots = [root],
+                },
+                ct
+            )
+            .WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+        Assert.Equal(0, result.FilteredCount);
+        Assert.Contains(result.ErrorMessages, message =>
+            message.Contains("lies inside library root", StringComparison.OrdinalIgnoreCase)
+        );
+        Assert.Equal(before, MutationGateTestSupport.Version(root));
+        Assert.Equal(beforeBytes, File.ReadAllBytes(cbzPath));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(root));
+        AssertNoTempSiblings();
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ApplyFiltersToChapterAsync_WithScratchScopePathOutsideLibraryRoots_RewritesWithoutGateOrBump()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string root = Path.Combine(_tempDir, "library-root");
+        string scratchDir = Path.Combine(_tempDir, "ingest-scratch");
+        Directory.CreateDirectory(root);
+        Directory.CreateDirectory(scratchDir);
+        string cbzPath = Path.Combine(scratchDir, "chapter1.cbz");
+        CreateCbz(
+            cbzPath,
+            ("blocked.jpg", BlockedBytes),
+            ("keep.jpg", CreateValidImageBytes(variant: 1))
+        );
+        long before = MutationGateTestSupport.Version(root);
+        ImageFilterService service = CreateService(new GenericFileSystem());
+
+        ImageFilterResult result = await service
+            .ApplyFiltersToChapterAsync(
+                cbzPath,
+                null,
+                _filters,
+                new ImageFilterLibraryMutationScope
+                {
+                    Mode = ImageFilterMutationScopeMode.ScratchOutsideLibraryRoots,
+                    LibraryRoots = [root],
+                },
+                ct
+            )
+            .WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+        Assert.Equal(1, result.FilteredCount);
+        Assert.Empty(result.ErrorMessages);
+        Assert.Equal(["keep.jpg"], ReadEntryNames(cbzPath));
+        Assert.Equal(before, MutationGateTestSupport.Version(root));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(root));
         AssertNoTempSiblings();
     }
 

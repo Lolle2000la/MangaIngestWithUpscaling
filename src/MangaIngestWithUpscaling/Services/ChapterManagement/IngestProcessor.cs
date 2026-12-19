@@ -965,6 +965,8 @@ public partial class IngestProcessor(
                                         new ImageFilterLibraryMutationScope
                                         {
                                             LibraryRoots = placementSession.LibraryRoots,
+                                            OriginalLibraryRoots = [library.NotUpscaledLibraryPath],
+                                            UpscaledLibraryRoots = [library.UpscaledLibraryPath],
                                             Originals = placementSession.Index,
                                             HeldLibraryMutationBatch = placementSession.Batch,
                                             OwnerChapterId = chapterEntity.Id,
@@ -1839,11 +1841,18 @@ public partial class IngestProcessor(
                         // The ingest source is under an ingest root outside every configured
                         // library root, so filtering it is ingest-scratch work rather than a
                         // library archive mutation; publication into the library is gated later by
-                        // the staging session and publish boundary.
-                        // For upscaled chapters, we need to match by base filename since extensions might change
+                        // the staging session and publish boundary. The explicit scratch scope makes
+                        // the service prove the path lies strictly outside every configured root
+                        // and fail closed (no gate/index/version bump) if that proof does not hold.
                         filterResult = await imageFilterService.ApplyFiltersToChapterAsync(
                             cbzPath,
+                            null,
                             library.FilteredImages,
+                            new ImageFilterLibraryMutationScope
+                            {
+                                Mode = ImageFilterMutationScopeMode.ScratchOutsideLibraryRoots,
+                                LibraryRoots = LibraryMutationValidation.ConfiguredRoots(library),
+                            },
                             cancellationToken
                         );
                     }
@@ -1875,6 +1884,8 @@ public partial class IngestProcessor(
                                 new ImageFilterLibraryMutationScope
                                 {
                                     LibraryRoots = filterSession.LibraryRoots,
+                                    OriginalLibraryRoots = [owningLibraryRoot],
+                                    UpscaledLibraryRoots = [library.UpscaledLibraryPath],
                                     Originals = filterSession.Index,
                                     HeldLibraryMutationBatch = filterSession.Batch,
                                     OwnerChapterId = nonUpscaledChapter.Id,
