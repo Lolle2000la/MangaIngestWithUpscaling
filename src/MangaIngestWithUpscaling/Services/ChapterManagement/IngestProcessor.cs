@@ -3254,7 +3254,7 @@ public partial class IngestProcessor(
             }
 
             using ZipArchive archive = ZipFile.OpenRead(cbzPath);
-            Span<byte> header = stackalloc byte[16];
+            Span<byte> header = stackalloc byte[64];
             foreach (ZipArchiveEntry entry in archive.Entries)
             {
                 if (string.IsNullOrEmpty(entry.Name))

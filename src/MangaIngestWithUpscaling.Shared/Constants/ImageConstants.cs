@@ -139,7 +139,10 @@ public static class ImageConstants
     /// <summary>
     /// Detects the image format from the file header (magic bytes)
     /// </summary>
-    /// <param name="fileBytes">The first few bytes of the file (at least 12 bytes recommended)</param>
+    /// <param name="fileBytes">
+    /// The leading bytes of the file (at least 16 bytes for ISO-BMFF; include the full ftyp box so
+    /// AVIF files whose avif/avis brand is only a compatible brand can be detected)
+    /// </param>
     /// <returns>The detected format, or null if the format is not recognized</returns>
     public static ImageFormat? DetectImageFormatFromHeader(ReadOnlySpan<byte> fileBytes)
     {
@@ -228,29 +231,51 @@ public static class ImageConstants
                 fileBytes[7] == 0x70
             ) // p
             {
-                // Check for avif brand (bytes 8-11)
-                if (
-                    (
-                        fileBytes[8] == 0x61
-                        && fileBytes[9] == 0x76
-                        && fileBytes[10] == 0x69
-                        && fileBytes[11] == 0x66
-                    )
-                    || // avif
-                    (
-                        fileBytes.Length >= 16
-                        && fileBytes[12] == 0x61
-                        && fileBytes[13] == 0x76
-                        && fileBytes[14] == 0x69
-                        && fileBytes[15] == 0x66
-                    )
-                ) // avif in compatible brands
+                // Major brand (bytes 8-11)
+                if (IsAvifBrand(fileBytes.Slice(8, 4)))
                     return ImageFormat.Avif;
+
+                // ISO-BMFF ftyp layout: size (0-3), 'ftyp' (4-7), major brand (8-11),
+                // minor version (12-15), then 4-byte compatible brands from offset 16.
+                // The declared box size bounds the compatible-brand scan; 0 means to EOF
+                // and a size below the 16-byte header carries no compatible brands.
+                uint boxSize =
+                    ((uint)fileBytes[0] << 24)
+                    | ((uint)fileBytes[1] << 16)
+                    | ((uint)fileBytes[2] << 8)
+                    | fileBytes[3];
+                int scanEnd;
+                if (boxSize == 0)
+                {
+                    scanEnd = fileBytes.Length;
+                }
+                else if (boxSize < 16)
+                {
+                    scanEnd = 0;
+                }
+                else
+                {
+                    scanEnd = (int)Math.Min(boxSize, (uint)fileBytes.Length);
+                }
+
+                for (int offset = 16; offset + 4 <= scanEnd; offset += 4)
+                {
+                    if (IsAvifBrand(fileBytes.Slice(offset, 4)))
+                        return ImageFormat.Avif;
+                }
             }
         }
 
         return null;
     }
+
+    private static bool IsAvifBrand(ReadOnlySpan<byte> brand) =>
+        (
+            brand[0] == 0x61
+            && brand[1] == 0x76
+            && brand[2] == 0x69
+            && (brand[3] == 0x66 || brand[3] == 0x73)
+        ); // avif or avis
 
     /// <summary>
     /// Detects the image format from a file.
@@ -265,8 +290,20 @@ public static class ImageConstants
         try
         {
             using var fileStream = File.OpenRead(filePath);
-            Span<byte> header = stackalloc byte[16];
-            int bytesRead = fileStream.Read(header);
+            // 64 bytes covers the ftyp header plus compatible brands an AVIF file places at >= offset 16.
+            Span<byte> header = stackalloc byte[64];
+            int bytesRead = 0;
+            while (bytesRead < header.Length)
+            {
+                int chunk = fileStream.Read(header[bytesRead..]);
+                if (chunk <= 0)
+                {
+                    break;
+                }
+
+                bytesRead += chunk;
+            }
+
             return DetectImageFormatFromHeader(header[..bytesRead]);
         }
         catch

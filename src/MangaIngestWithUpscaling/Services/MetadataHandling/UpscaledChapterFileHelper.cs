@@ -8,6 +8,7 @@ using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Shared.Constants;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Helpers;
+using MangaIngestWithUpscaling.Shared.Services.ChapterRecognition;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using Microsoft.Extensions.Logging;
@@ -1170,6 +1171,14 @@ public static class UpscaledChapterFileHelper
             RegexOptions.CultureInvariant | RegexOptions.Compiled
         );
 
+    /// <summary>
+    /// Strongly verifies that the existing upscaled archive at <paramref name="targetPath" /> can
+    /// be adopted as <paramref name="chapter" />'s upscaled archive: expected canonical path,
+    /// metadata (series, title, number), page stems matching the original archive, a valid
+    /// recognized <c>upscaler.json</c> profile marker, and a strict usable-page payload check over
+    /// the target archive (non-empty, completely readable entries with recognized image headers).
+    /// Any failure preserves the target and returns the precise reason.
+    /// </summary>
     internal static async Task<(bool Verified, string? Reason)> TryVerifyAdoptableTargetAsync(
         IFileSystem fileSystem,
         IMetadataHandlingService metadataHandling,
@@ -1440,6 +1449,21 @@ public static class UpscaledChapterFileHelper
                 Refuse(
                     "the target archive's page stems do not match the original archive's page stems"
                 );
+                return (false, failureReason);
+            }
+
+            // Page stems alone do not prove the target holds usable image bytes: a valid
+            // ComicInfo/upscaler.json archive with empty, corrupt, truncated or non-image page
+            // entries must fail closed and never authorize adopting the target (or deleting a
+            // source in callers that treat verification as permission to clean up).
+            if (
+                !ChapterArchiveValidator.TryValidateAllUsablePages(
+                    targetPath,
+                    out string pagePayloadFailure
+                )
+            )
+            {
+                Refuse($"the target archive has unusable pages: {pagePayloadFailure}");
                 return (false, failureReason);
             }
 

@@ -78,16 +78,22 @@ public enum ArchiveMutationDecision
 public readonly record struct ArchiveDecision(ArchiveMutationDecision Action, string Reason);
 
 /// <summary>
-/// Outcome of the guarded superseded-upscaled-source deletion protocol. <see cref="Deleted" /> is
-/// true only when the source entry was removed after the preserved target passed strong
-/// verification both before and after the source move; <see cref="Verified" /> records whether the
-/// preserved target last passed that verification; <see cref="FailureReason" /> is null on success
-/// and carries the precise refusal/verification/restore reason otherwise.
+/// Outcome of the shared quarantine-then-delete protocol used by duplicate deletion and
+/// semantic superseded-upscaled deletion. <see cref="Deleted" /> is true only when the source
+/// entry was removed after the preserved target passed the required verification both before and
+/// after the source move; <see cref="Verified" /> records whether the preserved target last passed
+/// that verification; <see cref="FailureReason" /> is null on success and carries the precise
+/// refusal/verification/restore reason otherwise. <see cref="RemainingQuarantinePath" /> is set
+/// only when a durable <c>.miwu-delete-&lt;guid&gt;.tmp</c> quarantine copy was left on disk (for
+/// example a non-overwriting restore failed or the final temp delete failed), so callers can
+/// poison their mutation epoch and surface the artifact for recovery. On cancellation the core
+/// rethrows and callers must account for any remaining quarantine artifact themselves.
 /// </summary>
-internal readonly record struct SupersededDeleteCoreResult(
+internal readonly record struct QuarantineDeleteCoreResult(
     bool Deleted,
     bool Verified,
-    string? FailureReason
+    string? FailureReason,
+    string? RemainingQuarantinePath = null
 );
 
 /// <summary>
@@ -883,6 +889,35 @@ public static class ArchiveFileSafety
         out string? failureReason,
         string? sourceRoot = null,
         string? preservedTargetRoot = null
+    ) =>
+        ValidateQuarantineDeleteContext(
+            sourcePath,
+            preservedTargetPath,
+            libraryRoot,
+            heldLibraryBatch,
+            protectedOriginals,
+            out failureReason,
+            sourceRoot,
+            preservedTargetRoot
+        );
+
+    /// <summary>
+    /// Shared context validation for guarded quarantine-then-delete operations (duplicate delete
+    /// and semantic superseded-upscaled delete): requires a configured, valid, non-overlapping
+    /// source/target root pair, a held undisposed mutation batch covering every required root, a
+    /// current complete versioned original-archive snapshot covering them, and both paths strictly
+    /// under their roots in normalized lexical and symlink-resolved physical form. Fails closed
+    /// with the exact reason when any check is not met.
+    /// </summary>
+    internal static bool ValidateQuarantineDeleteContext(
+        string sourcePath,
+        string preservedTargetPath,
+        string? libraryRoot,
+        LibraryMutationBatch? heldLibraryBatch,
+        OriginalArchiveIndex? protectedOriginals,
+        out string? failureReason,
+        string? sourceRoot = null,
+        string? preservedTargetRoot = null
     )
     {
         failureReason = null;
@@ -1276,9 +1311,12 @@ public static class ArchiveFileSafety
     }
 
     /// <summary>
-    /// Protocol core for <see cref="TryDeleteDuplicateFile(string, string, ILogger)" />; the caller
-    /// must already hold the chapter write gate for both paths (or a covering
-    /// <see cref="ArchiveMutationPermit" />).
+    /// Synchronous protocol wrapper for byte-identical duplicate deletion used by the public and
+    /// injected-operations duplicate APIs and by <see cref="ArchiveMutationBoundary" />. The caller
+    /// must already hold the chapter write gate for both paths (or a covering permit). Delegates to
+    /// the shared quarantine/restore core with a byte-identity verifier comparing the candidate
+    /// (source before the move, quarantine temp after it) with the preserved target; all callbacks
+    /// complete synchronously so this never blocks on an incomplete task.
     /// </summary>
     internal static bool TryDeleteDuplicateFileCore(
         string sourcePath,
@@ -1289,241 +1327,34 @@ public static class ArchiveFileSafety
         Func<string, bool> fileExists,
         Func<string, string, bool> filesAreByteIdentical,
         Action? beforeFirstWrite = null
-    )
-    {
-        if (string.IsNullOrWhiteSpace(sourcePath) || string.IsNullOrWhiteSpace(preservedTargetPath))
-        {
-            logger.LogWarning(
-                "Refusing to delete a duplicate archive because the source or target path is empty (source: {SourcePath}, target: {TargetPath}).",
-                sourcePath,
-                preservedTargetPath
-            );
-            return false;
-        }
-
-        string? tempPath = null;
-        bool sourceMoved = false;
-        try
-        {
-            PathIdentity identity = ClassifyPathIdentity(sourcePath, preservedTargetPath);
-            if (identity != PathIdentity.Different)
-            {
-                if (identity == PathIdentity.Same)
-                {
-                    logger.LogWarning(
-                        "Refusing to delete source {SourcePath} because it is the same path as the preserved target {TargetPath} or resolves to the same physical file (for example through a symlinked directory or file alias). Preserving both paths.",
-                        sourcePath,
-                        preservedTargetPath
-                    );
-                }
-                else if (identity == PathIdentity.PossibleAlias)
-                {
-                    logger.LogWarning(
-                        "Refusing to delete source {SourcePath} because it could not be proven distinct from the preserved target {TargetPath} (possible alias through a case-only path difference). Preserving both paths.",
-                        sourcePath,
-                        preservedTargetPath
-                    );
-                }
-                else
-                {
-                    logger.LogWarning(
-                        "Refusing to delete source {SourcePath} because its physical identity could not be verified as distinct from the preserved target {TargetPath} (null, empty, invalid, broken/looping symlink or inaccessible path). Preserving both paths.",
-                        sourcePath,
-                        preservedTargetPath
-                    );
-                }
-
-                return false;
-            }
-
-            if (!fileExists(preservedTargetPath))
-            {
-                logger.LogWarning(
-                    "Refusing to delete source {SourcePath} because the preserved target {TargetPath} does not exist.",
-                    sourcePath,
-                    preservedTargetPath
-                );
-                return false;
-            }
-
-            if (!fileExists(sourcePath))
-            {
-                logger.LogWarning(
-                    "Refusing to delete source {SourcePath} because it is missing; preserved target {TargetPath} was left in place.",
-                    sourcePath,
-                    preservedTargetPath
-                );
-                return false;
-            }
-
-            if (!filesAreByteIdentical(sourcePath, preservedTargetPath))
-            {
-                logger.LogWarning(
-                    "Refusing to delete source {SourcePath} because it is missing, unreadable or not byte-identical to the preserved target {TargetPath}. Preserving both files.",
-                    sourcePath,
-                    preservedTargetPath
-                );
-                return false;
-            }
-
-            string? sourceDirectory = Path.GetDirectoryName(sourcePath);
-            if (string.IsNullOrEmpty(sourceDirectory) || !Directory.Exists(sourceDirectory))
-            {
-                logger.LogWarning(
-                    "Refusing to delete source {SourcePath} because its directory could not be determined; preserved target {TargetPath} was left in place.",
-                    sourcePath,
-                    preservedTargetPath
-                );
-                return false;
-            }
-
-            string candidateTempPath = Path.Combine(
-                sourceDirectory,
-                $"{TempSiblingPath.DeleteQuarantinePrefix}{Guid.NewGuid():N}.tmp"
-            );
-            beforeFirstWrite?.Invoke();
-            moveFile(sourcePath, candidateTempPath, false);
-            tempPath = candidateTempPath;
-            sourceMoved = true;
-
-            // Re-verify the target after moving the source entry: a bind mount or alias could have
-            // made the target disappear or change when the source directory entry was moved.
-            if (!fileExists(preservedTargetPath))
-            {
-                return RestoreSourceAfterTargetFailure(
-                    sourcePath,
-                    tempPath,
-                    preservedTargetPath,
-                    "the preserved target disappeared after moving the source entry (possible path alias or bind mount)",
-                    logger,
-                    moveFile,
-                    fileExists
-                );
-            }
-
-            if (!filesAreByteIdentical(tempPath, preservedTargetPath))
-            {
-                return RestoreSourceAfterTargetFailure(
-                    sourcePath,
-                    tempPath,
-                    preservedTargetPath,
-                    "the preserved target is no longer byte-identical to the moved source copy",
-                    logger,
-                    moveFile,
-                    fileExists
-                );
-            }
-
-            try
-            {
-                deleteFile(tempPath);
-            }
-            catch (Exception ex)
-            {
-                logger.LogWarning(
-                    ex,
-                    "Kept existing archive at {TargetPath} but could not delete the temporary duplicate copy {TempPath} of source {SourcePath}; leaving {TempPath} in place for recovery. The source entry was moved so the duplicate no longer sits at {SourcePath}.",
-                    preservedTargetPath,
-                    tempPath,
-                    sourcePath,
-                    tempPath,
-                    sourcePath
-                );
-                return false;
-            }
-
-            logger.LogInformation(
-                "Kept existing archive at {TargetPath} and removed byte-identical duplicate source {SourcePath}.",
-                preservedTargetPath,
-                sourcePath
-            );
-            return true;
-        }
-        catch (Exception ex)
-        {
-            if (sourceMoved && tempPath is not null)
-            {
-                logger.LogWarning(
-                    ex,
-                    "Could not complete deletion of byte-identical source {SourcePath} for preserved target {TargetPath}; the source entry now sits at temporary path {TempPath} and was left in place for recovery. No file was overwritten or deleted.",
-                    sourcePath,
-                    preservedTargetPath,
-                    tempPath
-                );
-            }
-            else
-            {
-                logger.LogWarning(
-                    ex,
-                    "Kept existing archive at {TargetPath} but could not delete byte-identical source {SourcePath}; leaving it in place. No file was overwritten or deleted (temporary path: {TempPath}).",
-                    preservedTargetPath,
-                    sourcePath,
-                    tempPath
-                );
-            }
-
-            return false;
-        }
-    }
-
-    /// <summary>
-    /// Injected-operations entry point for the superseded upscaled source deletion protocol: runs
-    /// <see cref="TryDeleteSupersededUpscaledSourceCoreAsync" /> under the alias-aware chapter write
-    /// gate when a gate can be acquired for both paths. Tests use this to exercise the protocol
-    /// without the production library mutation epoch; production callers must hold the library gate
-    /// and call the core directly.
-    /// </summary>
-    internal static async Task<SupersededDeleteCoreResult> TryDeleteSupersededUpscaledSourceAsync(
-        string sourcePath,
-        string preservedTargetPath,
-        ILogger logger,
-        Action<string, string, bool> moveFile,
-        Action<string> deleteFile,
-        Func<string, bool> fileExists,
-        Func<CancellationToken, Task<(bool Verified, string? Reason)>> verifyPreservedTargetAsync,
-        CancellationToken cancellationToken = default,
-        Action? afterSourceMoved = null
-    )
-    {
-        if (!CanAcquireGateFor(sourcePath, preservedTargetPath))
-        {
-            return await TryDeleteSupersededUpscaledSourceCoreAsync(
+    ) =>
+        TryDeleteQuarantinedSourceCoreAsync(
                 sourcePath,
                 preservedTargetPath,
                 logger,
+                (candidate, _) =>
+                    Task.FromResult(
+                        (filesAreByteIdentical(candidate, preservedTargetPath), (string?)null)
+                    ),
                 moveFile,
                 deleteFile,
                 fileExists,
-                verifyPreservedTargetAsync,
-                cancellationToken,
-                afterSourceMoved
-            );
-        }
-
-        using IDisposable gate = ChapterArchiveWriteGate.Acquire([sourcePath, preservedTargetPath]);
-        return await TryDeleteSupersededUpscaledSourceCoreAsync(
-            sourcePath,
-            preservedTargetPath,
-            logger,
-            moveFile,
-            deleteFile,
-            fileExists,
-            verifyPreservedTargetAsync,
-            cancellationToken,
-            afterSourceMoved
-        );
-    }
+                QuarantineDeleteProtocolPolicy.Duplicate,
+                cancellationToken: default,
+                beforeFirstWrite: beforeFirstWrite
+            )
+            .GetAwaiter()
+            .GetResult()
+            .Deleted;
 
     /// <summary>
-    /// Protocol core for deleting a superseded upscaled orphan source whose preserved canonical
-    /// target differs byte-wise. The caller must already hold the chapter write gate for both paths
-    /// (or a covering permit) and the library mutation epoch. Safety comes from strong verification
-    /// of the preserved target (never from byte identity): the target must verify before the source
-    /// is moved to a unique quarantine sibling and again after the move, and only then is the
-    /// quarantine copy deleted. Any refusal, verification failure, IO failure or cancellation
-    /// restores the source when it was already moved and never mutates the target.
+    /// Injected-operations entry point for the superseded upscaled source deletion protocol: runs
+    /// the shared quarantine-then-delete core with the semantic (strong-verification) policy under
+    /// the alias-aware chapter write gate when a gate can be acquired for both paths. Tests use this
+    /// to exercise the protocol without the production library mutation epoch; production callers
+    /// hold the library gate and call the shared core directly through the guarded helper.
     /// </summary>
-    internal static async Task<SupersededDeleteCoreResult> TryDeleteSupersededUpscaledSourceCoreAsync(
+    internal static async Task<QuarantineDeleteCoreResult> TryDeleteSupersededUpscaledSourceAsync(
         string sourcePath,
         string preservedTargetPath,
         ILogger logger,
@@ -1532,18 +1363,82 @@ public static class ArchiveFileSafety
         Func<string, bool> fileExists,
         Func<CancellationToken, Task<(bool Verified, string? Reason)>> verifyPreservedTargetAsync,
         CancellationToken cancellationToken = default,
+        Action? afterSourceMoved = null,
+        Action? beforeFirstWrite = null
+    )
+    {
+        Task<QuarantineDeleteCoreResult> RunCoreAsync() =>
+            TryDeleteQuarantinedSourceCoreAsync(
+                sourcePath,
+                preservedTargetPath,
+                logger,
+                (_, verificationCancellationToken) =>
+                    verifyPreservedTargetAsync(verificationCancellationToken),
+                moveFile,
+                deleteFile,
+                fileExists,
+                QuarantineDeleteProtocolPolicy.SupersededUpscaledSource,
+                cancellationToken,
+                beforeFirstWrite,
+                afterSourceMoved
+            );
+
+        if (!CanAcquireGateFor(sourcePath, preservedTargetPath))
+        {
+            return await RunCoreAsync();
+        }
+
+        using IDisposable gate = ChapterArchiveWriteGate.Acquire([sourcePath, preservedTargetPath]);
+        return await RunCoreAsync();
+    }
+
+    /// <summary>
+    /// Shared quarantine-then-delete protocol core for both byte-identical duplicate deletion and
+    /// semantic superseded-upscaled deletion. The caller must already hold the chapter write gate
+    /// for both paths (or a covering permit) and, for production callers, the library mutation
+    /// batch. The source must be proven physically distinct from the preserved target, both entries
+    /// must exist, the source directory must be determinable, and
+    /// <paramref name="verifyPreservedTargetAsync" /> must verify the preserved target before the
+    /// source is moved to a unique non-overwriting <c>.miwu-delete-&lt;guid&gt;.tmp</c> sibling and
+    /// again after the move. Only then is the quarantine copy deleted. Never mutates the preserved
+    /// target. <paramref name="beforeFirstWrite" /> is invoked exactly once immediately before the
+    /// source-to-quarantine move, after every pre-move validation, verification, path and
+    /// cancellation check (never on a pre-move refusal/failure/cancellation), so callers can mark
+    /// their mutation version starting before any filesystem write. Post-move verification failure,
+    /// target disappearance, IO failure or cancellation attempts a non-overwriting restore of the
+    /// source; because restore does not overwrite, if the source path exists again or the restore
+    /// move fails the quarantine copy stays on disk. On a returned failure that durable artifact is
+    /// surfaced in <see cref="QuarantineDeleteCoreResult.RemainingQuarantinePath" />; on the
+    /// exception/cancellation paths the core rethrows while leaving the same durable artifact, so
+    /// callers must detect and poison their epoch when needed. Generic exceptions after the move
+    /// restore first and then fail closed instead of leaving the source moved away.
+    /// </summary>
+    internal static async Task<QuarantineDeleteCoreResult> TryDeleteQuarantinedSourceCoreAsync(
+        string sourcePath,
+        string preservedTargetPath,
+        ILogger logger,
+        Func<
+            string,
+            CancellationToken,
+            Task<(bool Verified, string? Reason)>
+        > verifyPreservedTargetAsync,
+        Action<string, string, bool> moveFile,
+        Action<string> deleteFile,
+        Func<string, bool> fileExists,
+        QuarantineDeleteProtocolPolicy policy,
+        CancellationToken cancellationToken = default,
+        Action? beforeFirstWrite = null,
         Action? afterSourceMoved = null
     )
     {
         if (string.IsNullOrWhiteSpace(sourcePath) || string.IsNullOrWhiteSpace(preservedTargetPath))
         {
-            const string reason = "the superseded source or preserved target path is empty";
-            logger.LogWarning(
-                "Refusing to delete superseded upscaled source because the source or preserved target path is empty (source: {SourcePath}, target: {TargetPath}).",
-                sourcePath,
-                preservedTargetPath
+            policy.LogEmptyPaths(logger, sourcePath, preservedTargetPath);
+            return new QuarantineDeleteCoreResult(
+                false,
+                false,
+                policy.EmptyPathsFailureReason(sourcePath, preservedTargetPath)
             );
-            return new SupersededDeleteCoreResult(false, false, reason);
         }
 
         bool targetVerified = false;
@@ -1556,50 +1451,40 @@ public static class ArchiveFileSafety
             PathIdentity identity = ClassifyPathIdentity(sourcePath, preservedTargetPath);
             if (identity != PathIdentity.Different)
             {
-                string reason = identity switch
-                {
-                    PathIdentity.Same =>
-                        $"the superseded source '{sourcePath}' is the same path as the preserved target '{preservedTargetPath}' or resolves to the same physical file",
-                    PathIdentity.PossibleAlias =>
-                        $"the superseded source '{sourcePath}' could not be proven distinct from the preserved target '{preservedTargetPath}' (possible alias through a case-only path difference)",
-                    _ =>
-                        $"the superseded source '{sourcePath}' could not be verified as physically distinct from the preserved target '{preservedTargetPath}' (null, empty, invalid, broken/looping symlink or inaccessible path)",
-                };
-                logger.LogWarning(
-                    "Refusing to delete superseded upscaled source: {Reason}. Preserving both paths.",
-                    reason
+                policy.LogIdentityRefusal(logger, sourcePath, preservedTargetPath, identity);
+                return new QuarantineDeleteCoreResult(
+                    false,
+                    false,
+                    policy.IdentityFailureReason(sourcePath, preservedTargetPath, identity)
                 );
-                return new SupersededDeleteCoreResult(false, false, reason);
             }
 
             if (!fileExists(preservedTargetPath))
             {
-                string reason = $"the preserved target '{preservedTargetPath}' does not exist";
-                logger.LogWarning(
-                    "Refusing to delete superseded upscaled source {SourcePath}: {Reason}.",
-                    sourcePath,
-                    reason
+                policy.LogTargetMissing(logger, sourcePath, preservedTargetPath);
+                return new QuarantineDeleteCoreResult(
+                    false,
+                    false,
+                    policy.TargetMissingFailureReason(sourcePath, preservedTargetPath)
                 );
-                return new SupersededDeleteCoreResult(false, false, reason);
             }
 
             if (!fileExists(sourcePath))
             {
-                string reason = $"the superseded source '{sourcePath}' does not exist";
-                logger.LogWarning(
-                    "Refusing to delete superseded upscaled source {SourcePath}: {Reason}; preserved target {TargetPath} was left in place.",
-                    sourcePath,
-                    reason,
-                    preservedTargetPath
+                policy.LogSourceMissing(logger, sourcePath, preservedTargetPath);
+                return new QuarantineDeleteCoreResult(
+                    false,
+                    false,
+                    policy.SourceMissingFailureReason(sourcePath, preservedTargetPath)
                 );
-                return new SupersededDeleteCoreResult(false, false, reason);
             }
 
-            async Task<(bool Verified, string? Reason)> VerifyPreservedTargetAsync()
+            async Task<(bool Verified, string? Reason)> VerifyAsync(string candidateSource)
             {
                 try
                 {
                     (bool verified, string? reason) = await verifyPreservedTargetAsync(
+                        candidateSource,
                         cancellationToken
                     );
                     if (verified)
@@ -1610,7 +1495,7 @@ public static class ArchiveFileSafety
                     return (
                         false,
                         string.IsNullOrWhiteSpace(reason)
-                            ? "strong verification of the preserved target failed"
+                            ? policy.FallbackVerifyFailureReason
                             : reason
                     );
                 }
@@ -1620,24 +1505,20 @@ public static class ArchiveFileSafety
                 }
                 catch (Exception ex)
                 {
-                    return (
-                        false,
-                        $"strong verification of the preserved target threw an unexpected error ({ex.GetType().Name}: {ex.Message})"
-                    );
+                    return (false, policy.VerifyExceptionReason(ex));
                 }
             }
 
-            (bool preVerified, string? preReason) = await VerifyPreservedTargetAsync();
+            (bool preVerified, string? preReason) = await VerifyAsync(sourcePath);
             if (!preVerified)
             {
-                string reason = preReason ?? "strong verification of the preserved target failed";
-                logger.LogWarning(
-                    "Refusing to delete superseded upscaled source {SourcePath} because the preserved target {TargetPath} failed strong verification: {Reason}. Preserving both archives.",
-                    sourcePath,
-                    preservedTargetPath,
-                    reason
+                string reason = preReason ?? policy.FallbackVerifyFailureReason;
+                policy.LogPreVerifyFailure(logger, sourcePath, preservedTargetPath, reason);
+                return new QuarantineDeleteCoreResult(
+                    false,
+                    false,
+                    policy.PreVerifyFailureReason(sourcePath, preservedTargetPath, reason)
                 );
-                return new SupersededDeleteCoreResult(false, false, reason);
             }
 
             targetVerified = true;
@@ -1645,15 +1526,9 @@ public static class ArchiveFileSafety
             string? sourceDirectory = Path.GetDirectoryName(sourcePath);
             if (string.IsNullOrEmpty(sourceDirectory) || !Directory.Exists(sourceDirectory))
             {
-                string reason =
-                    $"the directory of superseded source '{sourcePath}' could not be determined";
-                logger.LogWarning(
-                    "Refusing to delete superseded upscaled source {SourcePath}: {Reason}; preserved target {TargetPath} was left in place.",
-                    sourcePath,
-                    reason,
-                    preservedTargetPath
-                );
-                return new SupersededDeleteCoreResult(false, false, reason);
+                string reason = policy.SourceDirectoryFailureReason(sourcePath);
+                policy.LogSourceDirectoryFailure(logger, sourcePath, preservedTargetPath, reason);
+                return new QuarantineDeleteCoreResult(false, false, reason);
             }
 
             string candidateTempPath = Path.Combine(
@@ -1661,47 +1536,59 @@ public static class ArchiveFileSafety
                 $"{TempSiblingPath.DeleteQuarantinePrefix}{Guid.NewGuid():N}.tmp"
             );
             cancellationToken.ThrowIfCancellationRequested();
+            beforeFirstWrite?.Invoke();
             moveFile(sourcePath, candidateTempPath, false);
             tempPath = candidateTempPath;
             sourceMoved = true;
 
             afterSourceMoved?.Invoke();
 
+            // Re-verify the target after moving the source entry: a bind mount or alias could have
+            // made the target disappear or change when the source directory entry was moved.
             cancellationToken.ThrowIfCancellationRequested();
             if (!fileExists(preservedTargetPath))
             {
-                string reason =
-                    "the preserved target disappeared after moving the source entry (possible path alias or bind mount)";
-                RestoreSupersededSourceAfterFailure(
+                string reason = policy.PostMoveTargetDisappearedReason;
+                bool tempRemains = RestoreQuarantinedSourceAfterFailure(
                     sourcePath,
                     tempPath,
                     preservedTargetPath,
                     reason,
                     logger,
                     moveFile,
-                    fileExists
+                    fileExists,
+                    policy
                 );
-                return new SupersededDeleteCoreResult(false, false, reason);
+                return new QuarantineDeleteCoreResult(
+                    false,
+                    false,
+                    reason,
+                    tempRemains ? tempPath : null
+                );
             }
 
-            // Re-verify the target after moving the source entry: the source move must not have
-            // changed or replaced the canonical target, and no competing copy may have appeared.
-            (bool postVerified, string? postReason) = await VerifyPreservedTargetAsync();
+            (bool postVerified, string? postReason) = await VerifyAsync(tempPath);
             if (!postVerified)
             {
-                string reason =
-                    $"strong verification of the preserved target failed after the source entry was moved: {postReason ?? "strong verification of the preserved target failed"}";
-                RestoreSupersededSourceAfterFailure(
+                string reason = policy.PostMoveVerifyFailureReason(
+                    postReason ?? policy.FallbackVerifyFailureReason
+                );
+                bool tempRemains = RestoreQuarantinedSourceAfterFailure(
                     sourcePath,
                     tempPath,
                     preservedTargetPath,
                     reason,
                     logger,
                     moveFile,
-                    fileExists
+                    fileExists,
+                    policy
                 );
-                targetVerified = false;
-                return new SupersededDeleteCoreResult(false, false, reason);
+                return new QuarantineDeleteCoreResult(
+                    false,
+                    false,
+                    reason,
+                    tempRemains ? tempPath : null
+                );
             }
 
             targetVerified = true;
@@ -1713,39 +1600,27 @@ public static class ArchiveFileSafety
             }
             catch (Exception ex)
             {
-                string reason =
-                    $"could not delete the temporary quarantine copy '{tempPath}' after verifying the preserved target; the bytes remain at '{tempPath}'";
-                logger.LogWarning(
-                    ex,
-                    "Kept existing archive at {TargetPath} but could not delete the temporary quarantine copy {TempPath} of superseded source {SourcePath}; leaving {TempPath} in place for recovery. The source entry was moved so the superseded copy no longer sits at {SourcePath}.",
-                    preservedTargetPath,
-                    tempPath,
-                    sourcePath,
-                    tempPath,
-                    sourcePath
-                );
-                return new SupersededDeleteCoreResult(false, targetVerified, reason);
+                string reason = policy.TempDeleteFailureReason(tempPath);
+                policy.LogTempDeleteFailure(logger, ex, sourcePath, preservedTargetPath, tempPath);
+                return new QuarantineDeleteCoreResult(false, targetVerified, reason, tempPath);
             }
 
-            logger.LogInformation(
-                "Kept verified archive at {TargetPath} and removed superseded upscaled source {SourcePath}.",
-                preservedTargetPath,
-                sourcePath
-            );
-            return new SupersededDeleteCoreResult(true, targetVerified, null);
+            policy.LogSuccess(logger, sourcePath, preservedTargetPath);
+            return new QuarantineDeleteCoreResult(true, targetVerified, null);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             if (sourceMoved && tempPath is not null)
             {
-                RestoreSupersededSourceAfterFailure(
+                RestoreQuarantinedSourceAfterFailure(
                     sourcePath,
                     tempPath,
                     preservedTargetPath,
                     "the operation was canceled after the source entry was moved",
                     logger,
                     moveFile,
-                    fileExists
+                    fileExists,
+                    policy
                 );
             }
 
@@ -1753,27 +1628,28 @@ public static class ArchiveFileSafety
         }
         catch (Exception ex)
         {
-            string reason =
-                $"the superseded archive deletion failed unexpectedly ({ex.GetType().Name}: {ex.Message})";
+            string reason = policy.UnexpectedFailureReason(ex);
+            bool tempRemains = false;
             if (sourceMoved && tempPath is not null)
             {
-                RestoreSupersededSourceAfterFailure(
+                tempRemains = RestoreQuarantinedSourceAfterFailure(
                     sourcePath,
                     tempPath,
                     preservedTargetPath,
                     reason,
                     logger,
                     moveFile,
-                    fileExists
+                    fileExists,
+                    policy
                 );
             }
             else
             {
-                logger.LogWarning(
+                policy.LogFailureBeforeSourceMoved(
+                    logger,
                     ex,
-                    "Kept existing archive at {TargetPath} but could not delete superseded upscaled source {SourcePath}; leaving it in place. No file was overwritten or deleted (temporary path: {TempPath}).",
-                    preservedTargetPath,
                     sourcePath,
+                    preservedTargetPath,
                     tempPath
                 );
             }
@@ -1783,24 +1659,31 @@ public static class ArchiveFileSafety
                 throw new OperationCanceledException(reason, ex, cancellationToken);
             }
 
-            return new SupersededDeleteCoreResult(false, targetVerified, reason);
+            return new QuarantineDeleteCoreResult(
+                false,
+                targetVerified,
+                reason,
+                tempRemains ? tempPath : null
+            );
         }
     }
 
     /// <summary>
-    /// Restores the superseded source from its quarantine sibling after a post-move refusal,
-    /// verification failure or cancellation. Non-overwriting: when the source path exists again or
-    /// the restore move fails, the quarantine copy is left in place and its path is surfaced in the
-    /// log for recovery. Never touches the preserved target.
+    /// Non-overwriting restore of a source entry quarantined at <paramref name="tempPath" /> after
+    /// a post-move refusal, verification failure, cancellation or generic failure. When the source
+    /// path exists again or the restore move throws, the quarantine copy is left in place and logged
+    /// with its path; the return value reports whether the durable quarantine copy remains on disk.
+    /// Never touches the preserved target.
     /// </summary>
-    private static void RestoreSupersededSourceAfterFailure(
+    private static bool RestoreQuarantinedSourceAfterFailure(
         string sourcePath,
         string tempPath,
         string preservedTargetPath,
         string reason,
         ILogger logger,
         Action<string, string, bool> moveFile,
-        Func<string, bool> fileExists
+        Func<string, bool> fileExists,
+        QuarantineDeleteProtocolPolicy policy
     )
     {
         try
@@ -1808,37 +1691,550 @@ public static class ArchiveFileSafety
             if (fileExists(sourcePath))
             {
                 logger.LogWarning(
-                    "Refusing to restore superseded upscaled source {SourcePath} from quarantine copy {TempPath} after {Reason} because the source path already exists again; leaving {TempPath} in place for recovery and preserving target {TargetPath}.",
+                    "Refusing to restore {RestoreSubject} {SourcePath} from {TempLabel} {TempPath} after {Reason} because the source path already exists again; leaving {TempPath} in place for recovery and preserving target {TargetPath}.",
+                    policy.RestoreSubject,
                     sourcePath,
+                    policy.TempLabel,
                     tempPath,
                     reason,
                     tempPath,
                     preservedTargetPath
                 );
-                return;
+                return true;
             }
 
             moveFile(tempPath, sourcePath, false);
             logger.LogWarning(
-                "Restored superseded upscaled source {SourcePath} from quarantine copy {TempPath} after {Reason}; preserved target {TargetPath} was left untouched and no archive was deleted.",
+                "Restored {RestoreSubject} {SourcePath} from {TempLabel} {TempPath} after {Reason}; preserved target {TargetPath} was left untouched and {RestoreNoDeletionClause}.",
+                policy.RestoreSubject,
                 sourcePath,
+                policy.TempLabel,
                 tempPath,
                 reason,
-                preservedTargetPath
+                preservedTargetPath,
+                policy.RestoreNoDeletionClause
             );
+            return false;
         }
         catch (Exception ex)
         {
             logger.LogWarning(
                 ex,
-                "Could not restore superseded upscaled source {SourcePath} from quarantine copy {TempPath} after {Reason}; the bytes are preserved at {TempPath} for recovery and target {TargetPath} was left untouched.",
+                "Could not restore {RestoreSubject} {SourcePath} from {TempLabel} {TempPath} after {Reason}; the bytes are preserved at {TempPath} for recovery and target {TargetPath} was left untouched.",
+                policy.RestoreSubject,
                 sourcePath,
+                policy.TempLabel,
                 tempPath,
                 reason,
                 tempPath,
                 preservedTargetPath
             );
+            return true;
         }
+    }
+
+    /// <summary>
+    /// Policy describing the protocol wording and failure reasons for a quarantine-then-delete
+    /// flow. The duplicate policy retains byte-identity wording; the semantic policy retains
+    /// strong-verification wording for superseded upscaled sources.
+    /// </summary>
+    internal abstract class QuarantineDeleteProtocolPolicy
+    {
+        public static QuarantineDeleteProtocolPolicy Duplicate { get; } =
+            new DuplicateQuarantineDeletePolicy();
+
+        public static QuarantineDeleteProtocolPolicy SupersededUpscaledSource { get; } =
+            new SupersededUpscaledQuarantineDeletePolicy();
+
+        public abstract string RestoreSubject { get; }
+
+        public abstract string TempLabel { get; }
+
+        public abstract string RestoreNoDeletionClause { get; }
+
+        public abstract string FallbackVerifyFailureReason { get; }
+
+        public abstract string PostMoveTargetDisappearedReason { get; }
+
+        public abstract void LogEmptyPaths(
+            ILogger logger,
+            string sourcePath,
+            string preservedTargetPath
+        );
+
+        public abstract string EmptyPathsFailureReason(
+            string sourcePath,
+            string preservedTargetPath
+        );
+
+        public abstract void LogIdentityRefusal(
+            ILogger logger,
+            string sourcePath,
+            string preservedTargetPath,
+            PathIdentity identity
+        );
+
+        public abstract string IdentityFailureReason(
+            string sourcePath,
+            string preservedTargetPath,
+            PathIdentity identity
+        );
+
+        public abstract void LogTargetMissing(
+            ILogger logger,
+            string sourcePath,
+            string preservedTargetPath
+        );
+
+        public abstract string TargetMissingFailureReason(
+            string sourcePath,
+            string preservedTargetPath
+        );
+
+        public abstract void LogSourceMissing(
+            ILogger logger,
+            string sourcePath,
+            string preservedTargetPath
+        );
+
+        public abstract string SourceMissingFailureReason(
+            string sourcePath,
+            string preservedTargetPath
+        );
+
+        public abstract string VerifyExceptionReason(Exception exception);
+
+        public abstract void LogPreVerifyFailure(
+            ILogger logger,
+            string sourcePath,
+            string preservedTargetPath,
+            string reason
+        );
+
+        public abstract string PreVerifyFailureReason(
+            string sourcePath,
+            string preservedTargetPath,
+            string reason
+        );
+
+        public abstract string SourceDirectoryFailureReason(string sourcePath);
+
+        public abstract void LogSourceDirectoryFailure(
+            ILogger logger,
+            string sourcePath,
+            string preservedTargetPath,
+            string reason
+        );
+
+        public abstract string PostMoveVerifyFailureReason(string reason);
+
+        public abstract string TempDeleteFailureReason(string tempPath);
+
+        public abstract void LogTempDeleteFailure(
+            ILogger logger,
+            Exception exception,
+            string sourcePath,
+            string preservedTargetPath,
+            string tempPath
+        );
+
+        public abstract void LogSuccess(
+            ILogger logger,
+            string sourcePath,
+            string preservedTargetPath
+        );
+
+        public abstract string UnexpectedFailureReason(Exception exception);
+
+        public abstract void LogFailureBeforeSourceMoved(
+            ILogger logger,
+            Exception exception,
+            string sourcePath,
+            string preservedTargetPath,
+            string? tempPath
+        );
+    }
+
+    private sealed class DuplicateQuarantineDeletePolicy : QuarantineDeleteProtocolPolicy
+    {
+        public override string RestoreSubject => "source";
+
+        public override string TempLabel => "temporary duplicate";
+
+        public override string RestoreNoDeletionClause => "no duplicate was deleted";
+
+        public override string FallbackVerifyFailureReason =>
+            "the source is missing, unreadable or not byte-identical to the preserved target";
+
+        public override string PostMoveTargetDisappearedReason =>
+            "the preserved target disappeared after moving the source entry (possible path alias or bind mount)";
+
+        public override void LogEmptyPaths(
+            ILogger logger,
+            string sourcePath,
+            string preservedTargetPath
+        )
+        {
+            logger.LogWarning(
+                "Refusing to delete a duplicate archive because the source or target path is empty (source: {SourcePath}, target: {TargetPath}).",
+                sourcePath,
+                preservedTargetPath
+            );
+        }
+
+        public override string EmptyPathsFailureReason(
+            string sourcePath,
+            string preservedTargetPath
+        ) =>
+            $"the source or target path is empty (source: '{sourcePath}', target: '{preservedTargetPath}')";
+
+        public override void LogIdentityRefusal(
+            ILogger logger,
+            string sourcePath,
+            string preservedTargetPath,
+            PathIdentity identity
+        )
+        {
+            if (identity == PathIdentity.Same)
+            {
+                logger.LogWarning(
+                    "Refusing to delete source {SourcePath} because it is the same path as the preserved target {TargetPath} or resolves to the same physical file (for example through a symlinked directory or file alias). Preserving both paths.",
+                    sourcePath,
+                    preservedTargetPath
+                );
+            }
+            else if (identity == PathIdentity.PossibleAlias)
+            {
+                logger.LogWarning(
+                    "Refusing to delete source {SourcePath} because it could not be proven distinct from the preserved target {TargetPath} (possible alias through a case-only path difference). Preserving both paths.",
+                    sourcePath,
+                    preservedTargetPath
+                );
+            }
+            else
+            {
+                logger.LogWarning(
+                    "Refusing to delete source {SourcePath} because its physical identity could not be verified as distinct from the preserved target {TargetPath} (null, empty, invalid, broken/looping symlink or inaccessible path). Preserving both paths.",
+                    sourcePath,
+                    preservedTargetPath
+                );
+            }
+        }
+
+        public override string IdentityFailureReason(
+            string sourcePath,
+            string preservedTargetPath,
+            PathIdentity identity
+        ) =>
+            identity switch
+            {
+                PathIdentity.Same =>
+                    $"the source '{sourcePath}' is the same path as the preserved target '{preservedTargetPath}' or resolves to the same physical file",
+                PathIdentity.PossibleAlias =>
+                    $"the source '{sourcePath}' could not be proven distinct from the preserved target '{preservedTargetPath}' (possible alias through a case-only path difference)",
+                _ =>
+                    $"the source '{sourcePath}' could not be verified as physically distinct from the preserved target '{preservedTargetPath}' (null, empty, invalid, broken/looping symlink or inaccessible path)",
+            };
+
+        public override void LogTargetMissing(
+            ILogger logger,
+            string sourcePath,
+            string preservedTargetPath
+        ) =>
+            logger.LogWarning(
+                "Refusing to delete source {SourcePath} because the preserved target {TargetPath} does not exist.",
+                sourcePath,
+                preservedTargetPath
+            );
+
+        public override string TargetMissingFailureReason(
+            string sourcePath,
+            string preservedTargetPath
+        ) => $"the preserved target '{preservedTargetPath}' does not exist";
+
+        public override void LogSourceMissing(
+            ILogger logger,
+            string sourcePath,
+            string preservedTargetPath
+        ) =>
+            logger.LogWarning(
+                "Refusing to delete source {SourcePath} because it is missing; preserved target {TargetPath} was left in place.",
+                sourcePath,
+                preservedTargetPath
+            );
+
+        public override string SourceMissingFailureReason(
+            string sourcePath,
+            string preservedTargetPath
+        ) => $"the source '{sourcePath}' does not exist";
+
+        public override string VerifyExceptionReason(Exception exception) =>
+            $"the source or preserved target could not be compared byte-for-byte ({exception.GetType().Name}: {exception.Message})";
+
+        public override void LogPreVerifyFailure(
+            ILogger logger,
+            string sourcePath,
+            string preservedTargetPath,
+            string reason
+        ) =>
+            logger.LogWarning(
+                "Refusing to delete source {SourcePath} because it is missing, unreadable or not byte-identical to the preserved target {TargetPath}. Preserving both files.",
+                sourcePath,
+                preservedTargetPath
+            );
+
+        public override string PreVerifyFailureReason(
+            string sourcePath,
+            string preservedTargetPath,
+            string reason
+        ) => reason;
+
+        public override string SourceDirectoryFailureReason(string sourcePath) =>
+            $"the directory of source '{sourcePath}' could not be determined";
+
+        public override void LogSourceDirectoryFailure(
+            ILogger logger,
+            string sourcePath,
+            string preservedTargetPath,
+            string reason
+        ) =>
+            logger.LogWarning(
+                "Refusing to delete source {SourcePath} because its directory could not be determined; preserved target {TargetPath} was left in place.",
+                sourcePath,
+                preservedTargetPath
+            );
+
+        public override string PostMoveVerifyFailureReason(string reason) =>
+            "the preserved target is no longer byte-identical to the moved source copy";
+
+        public override string TempDeleteFailureReason(string tempPath) =>
+            $"could not delete the temporary duplicate copy '{tempPath}' after verifying the preserved target; the bytes remain at '{tempPath}'";
+
+        public override void LogTempDeleteFailure(
+            ILogger logger,
+            Exception exception,
+            string sourcePath,
+            string preservedTargetPath,
+            string tempPath
+        ) =>
+            logger.LogWarning(
+                exception,
+                "Kept existing archive at {TargetPath} but could not delete the temporary duplicate copy {TempPath} of source {SourcePath}; leaving {TempPath} in place for recovery. The source entry was moved so the duplicate no longer sits at {SourcePath}.",
+                preservedTargetPath,
+                tempPath,
+                sourcePath,
+                tempPath,
+                sourcePath
+            );
+
+        public override void LogSuccess(
+            ILogger logger,
+            string sourcePath,
+            string preservedTargetPath
+        ) =>
+            logger.LogInformation(
+                "Kept existing archive at {TargetPath} and removed byte-identical duplicate source {SourcePath}.",
+                preservedTargetPath,
+                sourcePath
+            );
+
+        public override string UnexpectedFailureReason(Exception exception) =>
+            $"the duplicate archive deletion failed unexpectedly ({exception.GetType().Name}: {exception.Message})";
+
+        public override void LogFailureBeforeSourceMoved(
+            ILogger logger,
+            Exception exception,
+            string sourcePath,
+            string preservedTargetPath,
+            string? tempPath
+        ) =>
+            logger.LogWarning(
+                exception,
+                "Kept existing archive at {TargetPath} but could not delete byte-identical source {SourcePath}; leaving it in place. No file was overwritten or deleted (temporary path: {TempPath}).",
+                preservedTargetPath,
+                sourcePath,
+                tempPath
+            );
+    }
+
+    private sealed class SupersededUpscaledQuarantineDeletePolicy : QuarantineDeleteProtocolPolicy
+    {
+        public override string RestoreSubject => "superseded upscaled source";
+
+        public override string TempLabel => "quarantine copy";
+
+        public override string RestoreNoDeletionClause => "no archive was deleted";
+
+        public override string FallbackVerifyFailureReason =>
+            "strong verification of the preserved target failed";
+
+        public override string PostMoveTargetDisappearedReason =>
+            "the preserved target disappeared after moving the source entry (possible path alias or bind mount)";
+
+        public override void LogEmptyPaths(
+            ILogger logger,
+            string sourcePath,
+            string preservedTargetPath
+        ) =>
+            logger.LogWarning(
+                "Refusing to delete superseded upscaled source because the source or preserved target path is empty (source: {SourcePath}, target: {TargetPath}).",
+                sourcePath,
+                preservedTargetPath
+            );
+
+        public override string EmptyPathsFailureReason(
+            string sourcePath,
+            string preservedTargetPath
+        ) => "the superseded source or preserved target path is empty";
+
+        public override void LogIdentityRefusal(
+            ILogger logger,
+            string sourcePath,
+            string preservedTargetPath,
+            PathIdentity identity
+        ) =>
+            logger.LogWarning(
+                "Refusing to delete superseded upscaled source: {Reason}. Preserving both paths.",
+                IdentityFailureReason(sourcePath, preservedTargetPath, identity)
+            );
+
+        public override string IdentityFailureReason(
+            string sourcePath,
+            string preservedTargetPath,
+            PathIdentity identity
+        ) =>
+            identity switch
+            {
+                PathIdentity.Same =>
+                    $"the superseded source '{sourcePath}' is the same path as the preserved target '{preservedTargetPath}' or resolves to the same physical file",
+                PathIdentity.PossibleAlias =>
+                    $"the superseded source '{sourcePath}' could not be proven distinct from the preserved target '{preservedTargetPath}' (possible alias through a case-only path difference)",
+                _ =>
+                    $"the superseded source '{sourcePath}' could not be verified as physically distinct from the preserved target '{preservedTargetPath}' (null, empty, invalid, broken/looping symlink or inaccessible path)",
+            };
+
+        public override void LogTargetMissing(
+            ILogger logger,
+            string sourcePath,
+            string preservedTargetPath
+        ) =>
+            logger.LogWarning(
+                "Refusing to delete superseded upscaled source {SourcePath}: {Reason}.",
+                sourcePath,
+                TargetMissingFailureReason(sourcePath, preservedTargetPath)
+            );
+
+        public override string TargetMissingFailureReason(
+            string sourcePath,
+            string preservedTargetPath
+        ) => $"the preserved target '{preservedTargetPath}' does not exist";
+
+        public override void LogSourceMissing(
+            ILogger logger,
+            string sourcePath,
+            string preservedTargetPath
+        ) =>
+            logger.LogWarning(
+                "Refusing to delete superseded upscaled source {SourcePath}: {Reason}; preserved target {TargetPath} was left in place.",
+                sourcePath,
+                SourceMissingFailureReason(sourcePath, preservedTargetPath),
+                preservedTargetPath
+            );
+
+        public override string SourceMissingFailureReason(
+            string sourcePath,
+            string preservedTargetPath
+        ) => $"the superseded source '{sourcePath}' does not exist";
+
+        public override string VerifyExceptionReason(Exception exception) =>
+            $"strong verification of the preserved target threw an unexpected error ({exception.GetType().Name}: {exception.Message})";
+
+        public override void LogPreVerifyFailure(
+            ILogger logger,
+            string sourcePath,
+            string preservedTargetPath,
+            string reason
+        ) =>
+            logger.LogWarning(
+                "Refusing to delete superseded upscaled source {SourcePath} because the preserved target {TargetPath} failed strong verification: {Reason}. Preserving both archives.",
+                sourcePath,
+                preservedTargetPath,
+                reason
+            );
+
+        public override string PreVerifyFailureReason(
+            string sourcePath,
+            string preservedTargetPath,
+            string reason
+        ) => reason;
+
+        public override string SourceDirectoryFailureReason(string sourcePath) =>
+            $"the directory of superseded source '{sourcePath}' could not be determined";
+
+        public override void LogSourceDirectoryFailure(
+            ILogger logger,
+            string sourcePath,
+            string preservedTargetPath,
+            string reason
+        ) =>
+            logger.LogWarning(
+                "Refusing to delete superseded upscaled source {SourcePath}: {Reason}; preserved target {TargetPath} was left in place.",
+                sourcePath,
+                reason,
+                preservedTargetPath
+            );
+
+        public override string PostMoveVerifyFailureReason(string reason) =>
+            $"strong verification of the preserved target failed after the source entry was moved: {reason}";
+
+        public override string TempDeleteFailureReason(string tempPath) =>
+            $"could not delete the temporary quarantine copy '{tempPath}' after verifying the preserved target; the bytes remain at '{tempPath}'";
+
+        public override void LogTempDeleteFailure(
+            ILogger logger,
+            Exception exception,
+            string sourcePath,
+            string preservedTargetPath,
+            string tempPath
+        ) =>
+            logger.LogWarning(
+                exception,
+                "Kept existing archive at {TargetPath} but could not delete the temporary quarantine copy {TempPath} of superseded source {SourcePath}; leaving {TempPath} in place for recovery. The source entry was moved so the superseded copy no longer sits at {SourcePath}.",
+                preservedTargetPath,
+                tempPath,
+                sourcePath,
+                tempPath,
+                sourcePath
+            );
+
+        public override void LogSuccess(
+            ILogger logger,
+            string sourcePath,
+            string preservedTargetPath
+        ) =>
+            logger.LogInformation(
+                "Kept verified archive at {TargetPath} and removed superseded upscaled source {SourcePath}.",
+                preservedTargetPath,
+                sourcePath
+            );
+
+        public override string UnexpectedFailureReason(Exception exception) =>
+            $"the superseded archive deletion failed unexpectedly ({exception.GetType().Name}: {exception.Message})";
+
+        public override void LogFailureBeforeSourceMoved(
+            ILogger logger,
+            Exception exception,
+            string sourcePath,
+            string preservedTargetPath,
+            string? tempPath
+        ) =>
+            logger.LogWarning(
+                exception,
+                "Kept existing archive at {TargetPath} but could not delete superseded upscaled source {SourcePath}; leaving it in place. No file was overwritten or deleted (temporary path: {TempPath}).",
+                preservedTargetPath,
+                sourcePath,
+                tempPath
+            );
     }
 
     /// <summary>

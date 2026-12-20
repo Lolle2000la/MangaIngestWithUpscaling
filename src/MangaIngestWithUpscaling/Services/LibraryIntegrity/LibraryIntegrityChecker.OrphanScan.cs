@@ -1554,9 +1554,12 @@ public partial class LibraryIntegrityChecker
                 {
                     if (orphanSourceDiffers)
                     {
-                        // Deleting a duplicate archive requires byte-for-byte identity with the
-                        // preserved canonical target; page-name equality alone authorizes a move,
-                        // never a delete.
+                        // In this already-upscaled branch a byte-identical orphan is deleted
+                        // through the duplicate protocol below; a differing-byte orphan is deleted
+                        // only through the semantic path, which requires confident unique
+                        // association, proven distinct path identity, and strong verification of
+                        // the preserved canonical target before and after quarantining the source.
+                        // Page-name equality alone authorizes a move, never either delete.
                         if (associationConfident && identical)
                         {
                             if (
@@ -1613,7 +1616,7 @@ public partial class LibraryIntegrityChecker
                                     library.NotUpscaledLibraryPath,
                                     chapter.RelativePath
                                 );
-                                SupersededUpscaledDeleteOutcome outcome =
+                                GuardedArchiveDeleteOutcome outcome =
                                     await TryDeleteSupersededUpscaledSourceGuardedAsync(
                                         orphanUpscaledSource!,
                                         canonicalUpscaledPath,
@@ -1706,8 +1709,12 @@ public partial class LibraryIntegrityChecker
                     {
                         if (orphanSourceDiffers)
                         {
-                            // Adopting a page-verified canonical target is safe, but deleting the
-                            // source is only allowed when it is byte-identical to the target.
+                            // Adopting a page-verified canonical target is safe, but this scan only
+                            // deletes a differing-byte source when it is byte-identical to the
+                            // target. A differing source is preserved for now: the adoption marks
+                            // the chapter upscaled, so the next scan's existing-upscaled branch can
+                            // remove it only after strong verification and confident unique
+                            // association.
                             if (associationConfident && identical)
                             {
                                 if (
@@ -1748,7 +1755,7 @@ public partial class LibraryIntegrityChecker
                             else if (!identical)
                             {
                                 logger.LogWarning(
-                                    "Preserving upscaled source '{SourcePath}' while adopting canonical upscale '{CanonicalPath}' for chapter '{FileName}' ({ChapterId}) because the files are not byte-identical. Deleting a duplicate requires byte-identical content.",
+                                    "Preserving upscaled source '{SourcePath}' while adopting canonical upscale '{CanonicalPath}' for chapter '{FileName}' ({ChapterId}) because the files are not byte-identical; this scan only removes byte-identical duplicates, and a later scan may remove this superseded source only after strong verification of the canonical target.",
                                     orphanUpscaledSource,
                                     canonicalUpscaledPath,
                                     chapter.FileName,

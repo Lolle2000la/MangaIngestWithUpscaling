@@ -1733,6 +1733,83 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
             $"<ComicInfo><Title>Chapter 1</Title><Series>{series}</Series><Number>1</Number></ComicInfo>"
         );
 
+    private static readonly byte[] JpegPageMagic =
+    [
+        0xFF,
+        0xD8,
+        0xFF,
+        0xE0,
+        0x00,
+        0x10,
+        0x4A,
+        0x46,
+        0x49,
+        0x46,
+        0x00,
+    ];
+
+    private static readonly byte[] WebpPageMagic =
+    [
+        0x52,
+        0x49,
+        0x46,
+        0x46,
+        0x1A,
+        0x00,
+        0x00,
+        0x00,
+        0x57,
+        0x45,
+        0x42,
+        0x50,
+    ];
+
+    private static readonly byte[] PngPageMagic =
+    [
+        0x89,
+        0x50,
+        0x4E,
+        0x47,
+        0x0D,
+        0x0A,
+        0x1A,
+        0x0A,
+        0x00,
+        0x00,
+        0x00,
+        0x0D,
+    ];
+
+    private static readonly byte[] AvifPageMagic =
+    [
+        0x00,
+        0x00,
+        0x00,
+        0x1C,
+        0x66,
+        0x74,
+        0x79,
+        0x70,
+        0x61,
+        0x76,
+        0x69,
+        0x66,
+        0x6D,
+        0x69,
+        0x66,
+        0x31,
+    ];
+
+    private static byte[] GetPageMagic(string name) =>
+        Path.GetExtension(name).ToLowerInvariant() switch
+        {
+            ".jpg" or ".jpeg" => JpegPageMagic,
+            ".webp" => WebpPageMagic,
+            ".png" => PngPageMagic,
+            ".avif" => AvifPageMagic,
+            _ => [],
+        };
+
     private static void CreateCbz(string path, params (string Name, byte[] Content)[] entries)
     {
         string? directory = Path.GetDirectoryName(path);
@@ -1752,6 +1829,11 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
         {
             ZipArchiveEntry entry = archive.CreateEntry(name);
             using Stream entryStream = entry.Open();
+            if (GetPageMagic(name) is { Length: > 0 } magic)
+            {
+                entryStream.Write(magic);
+            }
+
             entryStream.Write(content);
         }
     }
@@ -1761,6 +1843,8 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
         using Stream stream = archive.GetEntry(name)!.Open();
         using var buffer = new MemoryStream();
         stream.CopyTo(buffer);
-        return buffer.ToArray();
+        byte[] raw = buffer.ToArray();
+        byte[] magic = GetPageMagic(name);
+        return magic.Length > 0 && raw.AsSpan().StartsWith(magic) ? raw[magic.Length..] : raw;
     }
 }

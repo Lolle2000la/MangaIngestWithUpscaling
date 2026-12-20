@@ -56,4 +56,11 @@ internal sealed class LibraryIntegrityCheckerTestHooks
     /// preserved target paths.
     /// </summary>
     public Action<string, string>? AfterSupersededUpscaledSourceMoved { get; set; }
+
+    /// <summary>
+    /// Invoked immediately after a guarded archive delete fails (or is cancelled) and the held
+    /// mutation epoch is poisoned because the source is absent or a durable quarantine artifact
+    /// remains. Receives the source path. Lets tests observe the poison branch deterministically.
+    /// </summary>
+    public Action<string>? AfterGuardedArchiveDeleteEpochPoisoned { get; set; }
 }

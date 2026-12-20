@@ -1823,7 +1823,7 @@ public class ArchiveFileSafetyTests : IDisposable
         int verifyCalls = 0;
         var moves = new List<(string From, string To, bool Overwrite)>();
         var deletedPaths = new List<string>();
-        SupersededDeleteCoreResult result =
+        QuarantineDeleteCoreResult result =
             await ArchiveFileSafety.TryDeleteSupersededUpscaledSourceAsync(
                 source,
                 target,
@@ -1883,7 +1883,7 @@ public class ArchiveFileSafetyTests : IDisposable
 
         bool moveCalled = false;
         int deleteCalls = 0;
-        SupersededDeleteCoreResult result =
+        QuarantineDeleteCoreResult result =
             await ArchiveFileSafety.TryDeleteSupersededUpscaledSourceAsync(
                 source,
                 target,
@@ -1918,7 +1918,7 @@ public class ArchiveFileSafetyTests : IDisposable
             "the target archive has no ComicInfo.xml metadata"
         );
 
-        SupersededDeleteCoreResult fallbackResult =
+        QuarantineDeleteCoreResult fallbackResult =
             await ArchiveFileSafety.TryDeleteSupersededUpscaledSourceAsync(
                 source,
                 target,
@@ -1962,7 +1962,7 @@ public class ArchiveFileSafetyTests : IDisposable
 
         int verifyCalls = 0;
         bool deleteCalled = false;
-        SupersededDeleteCoreResult result =
+        QuarantineDeleteCoreResult result =
             await ArchiveFileSafety.TryDeleteSupersededUpscaledSourceAsync(
                 source,
                 target,
@@ -2025,7 +2025,7 @@ public class ArchiveFileSafetyTests : IDisposable
         await File.WriteAllBytesAsync(target, targetBytes, ct);
 
         bool sourceMoved = false;
-        SupersededDeleteCoreResult result =
+        QuarantineDeleteCoreResult result =
             await ArchiveFileSafety.TryDeleteSupersededUpscaledSourceAsync(
                 source,
                 target,
@@ -2079,7 +2079,7 @@ public class ArchiveFileSafetyTests : IDisposable
         await File.WriteAllBytesAsync(target, targetBytes, ct);
 
         bool sourceMoved = false;
-        SupersededDeleteCoreResult result =
+        QuarantineDeleteCoreResult result =
             await ArchiveFileSafety.TryDeleteSupersededUpscaledSourceAsync(
                 source,
                 target,
@@ -2105,9 +2105,11 @@ public class ArchiveFileSafetyTests : IDisposable
 
         Assert.False(result.Deleted);
         Assert.False(File.Exists(source));
+        Assert.NotNull(result.RemainingQuarantinePath);
         string tempFile = Assert.Single(
             Directory.GetFiles(sourceDirectory, ".miwu-delete-*.tmp", SearchOption.TopDirectoryOnly)
         );
+        Assert.Equal(tempFile, result.RemainingQuarantinePath);
         Assert.Equal(sourceBytes, await File.ReadAllBytesAsync(tempFile, ct));
         Assert.Equal(targetBytes, await File.ReadAllBytesAsync(target, ct));
         AssertWarningLoggedContainingAll("Could not restore superseded upscaled source", tempFile);
@@ -2128,7 +2130,7 @@ public class ArchiveFileSafetyTests : IDisposable
         await File.WriteAllBytesAsync(target, targetBytes, ct);
 
         string? attemptedDeletePath = null;
-        SupersededDeleteCoreResult result =
+        QuarantineDeleteCoreResult result =
             await ArchiveFileSafety.TryDeleteSupersededUpscaledSourceAsync(
                 source,
                 target,
@@ -2148,6 +2150,7 @@ public class ArchiveFileSafetyTests : IDisposable
         Assert.True(result.Verified);
         Assert.NotNull(attemptedDeletePath);
         string tempPath = attemptedDeletePath!;
+        Assert.Equal(tempPath, result.RemainingQuarantinePath);
         Assert.True(
             result.FailureReason?.Contains(
                 "could not delete the temporary quarantine copy",
@@ -2192,7 +2195,7 @@ public class ArchiveFileSafetyTests : IDisposable
         byte[] sameBytes = "same-path-bytes"u8.ToArray();
         await File.WriteAllBytesAsync(samePath, sameBytes, ct);
 
-        SupersededDeleteCoreResult sameResult =
+        QuarantineDeleteCoreResult sameResult =
             await ArchiveFileSafety.TryDeleteSupersededUpscaledSourceAsync(
                 samePath,
                 samePath,
@@ -2230,7 +2233,7 @@ public class ArchiveFileSafetyTests : IDisposable
             Assert.Skip("Symbolic links are not supported in this environment.");
         }
 
-        SupersededDeleteCoreResult aliasResult =
+        QuarantineDeleteCoreResult aliasResult =
             await ArchiveFileSafety.TryDeleteSupersededUpscaledSourceAsync(
                 aliasSource,
                 realTarget,
@@ -2262,7 +2265,7 @@ public class ArchiveFileSafetyTests : IDisposable
         await File.WriteAllBytesAsync(target, targetBytes, ct);
         string missingSource = Path.Combine(_tempDir, "missing-source.cbz");
 
-        SupersededDeleteCoreResult missingSourceResult =
+        QuarantineDeleteCoreResult missingSourceResult =
             await ArchiveFileSafety.TryDeleteSupersededUpscaledSourceAsync(
                 missingSource,
                 target,
@@ -2292,7 +2295,7 @@ public class ArchiveFileSafetyTests : IDisposable
         await File.WriteAllBytesAsync(source, sourceBytes, ct);
         string missingTarget = Path.Combine(_tempDir, "missing-target.cbz");
 
-        SupersededDeleteCoreResult missingTargetResult =
+        QuarantineDeleteCoreResult missingTargetResult =
             await ArchiveFileSafety.TryDeleteSupersededUpscaledSourceAsync(
                 source,
                 missingTarget,
@@ -2362,7 +2365,9 @@ public class ArchiveFileSafetyTests : IDisposable
             )
         );
 
-        Assert.True(verifyCalls >= 1);
+        // The pre-move verification runs exactly once before the hook cancels; the post-move
+        // verification must never run after cancellation.
+        Assert.Equal(1, verifyCalls);
         Assert.True(File.Exists(source));
         Assert.Equal(sourceBytes, await File.ReadAllBytesAsync(source, ct));
         Assert.Equal(targetBytes, await File.ReadAllBytesAsync(target, ct));
@@ -2403,6 +2408,289 @@ public class ArchiveFileSafetyTests : IDisposable
         Assert.Equal(targetBytes, await File.ReadAllBytesAsync(target, ct));
         Assert.Empty(
             Directory.GetFiles(sourceDirectory, ".miwu-delete-*.tmp", SearchOption.TopDirectoryOnly)
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task TryDeleteSupersededUpscaledSource_BeforeFirstWrite_NotCalledOnPreMoveRefusal()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string directory = Path.Combine(_tempDir, "before-refusal");
+        Directory.CreateDirectory(directory);
+        string source = Path.Combine(directory, "chapter.cbz");
+        string target = Path.Combine(_tempDir, "before-refusal-target.cbz");
+        await File.WriteAllBytesAsync(source, "source-bytes"u8.ToArray(), ct);
+        await File.WriteAllBytesAsync(target, "target-bytes"u8.ToArray(), ct);
+
+        int beforeFirstWriteCalls = 0;
+        int moveCalls = 0;
+        Action<string, string, bool> moveSpy = (from, to, overwrite) =>
+        {
+            Interlocked.Increment(ref moveCalls);
+            File.Move(from, to, overwrite);
+        };
+        void BeforeFirstWrite() => Interlocked.Increment(ref beforeFirstWriteCalls);
+
+        // Pre-move verification refusal.
+        QuarantineDeleteCoreResult preVerifyRefusal =
+            await ArchiveFileSafety.TryDeleteSupersededUpscaledSourceAsync(
+                source,
+                target,
+                _logger,
+                moveSpy,
+                _ => { },
+                File.Exists,
+                _ => Task.FromResult<(bool Verified, string? Reason)>((false, "target refused")),
+                ct,
+                beforeFirstWrite: BeforeFirstWrite
+            );
+
+        Assert.False(preVerifyRefusal.Deleted);
+        Assert.Equal("target refused", preVerifyRefusal.FailureReason);
+        Assert.Equal(0, Volatile.Read(ref beforeFirstWriteCalls));
+        Assert.Equal(0, Volatile.Read(ref moveCalls));
+        Assert.True(File.Exists(source));
+
+        // Missing preserved target.
+        string missingTarget = Path.Combine(_tempDir, "before-refusal-missing.cbz");
+        QuarantineDeleteCoreResult missingTargetRefusal =
+            await ArchiveFileSafety.TryDeleteSupersededUpscaledSourceAsync(
+                source,
+                missingTarget,
+                _logger,
+                moveSpy,
+                _ => { },
+                File.Exists,
+                _ => Task.FromResult<(bool Verified, string? Reason)>((true, null)),
+                ct,
+                beforeFirstWrite: BeforeFirstWrite
+            );
+
+        Assert.False(missingTargetRefusal.Deleted);
+        Assert.Equal(0, Volatile.Read(ref beforeFirstWriteCalls));
+        Assert.Equal(0, Volatile.Read(ref moveCalls));
+        Assert.True(File.Exists(source));
+
+        // Same lexical path for source and target.
+        QuarantineDeleteCoreResult samePathRefusal =
+            await ArchiveFileSafety.TryDeleteSupersededUpscaledSourceAsync(
+                source,
+                source,
+                _logger,
+                moveSpy,
+                _ => { },
+                File.Exists,
+                _ => Task.FromResult<(bool Verified, string? Reason)>((true, null)),
+                ct,
+                beforeFirstWrite: BeforeFirstWrite
+            );
+
+        Assert.False(samePathRefusal.Deleted);
+        Assert.Equal(0, Volatile.Read(ref beforeFirstWriteCalls));
+        Assert.Equal(0, Volatile.Read(ref moveCalls));
+        Assert.True(File.Exists(source));
+        Assert.Empty(
+            Directory.GetFiles(directory, ".miwu-delete-*.tmp", SearchOption.TopDirectoryOnly)
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task TryDeleteSupersededUpscaledSource_BeforeFirstWrite_CalledOnceImmediatelyBeforeMoveOnSuccess()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string sourceDirectory = Path.Combine(_tempDir, "before-success-source");
+        Directory.CreateDirectory(sourceDirectory);
+        string source = Path.Combine(sourceDirectory, "chapter.cbz");
+        string target = Path.Combine(_tempDir, "before-success-target.cbz");
+        byte[] sourceBytes = "before-success-source-bytes"u8.ToArray();
+        await File.WriteAllBytesAsync(source, sourceBytes, ct);
+        await File.WriteAllBytesAsync(target, "before-success-target-bytes"u8.ToArray(), ct);
+
+        var events = new List<string>();
+        int beforeFirstWriteCalls = 0;
+        int sourceExistedAtCallback = 0;
+        int tempCountAtCallback = -1;
+        QuarantineDeleteCoreResult result =
+            await ArchiveFileSafety.TryDeleteSupersededUpscaledSourceAsync(
+                source,
+                target,
+                _logger,
+                (from, to, overwrite) =>
+                {
+                    events.Add("move");
+                    File.Move(from, to, overwrite);
+                },
+                File.Delete,
+                File.Exists,
+                _ =>
+                {
+                    events.Add("verify");
+                    return Task.FromResult<(bool Verified, string? Reason)>((true, null));
+                },
+                ct,
+                beforeFirstWrite: () =>
+                {
+                    Interlocked.Increment(ref beforeFirstWriteCalls);
+                    events.Add("beforeFirstWrite");
+                    sourceExistedAtCallback = File.Exists(source) ? 1 : 0;
+                    tempCountAtCallback = Directory
+                        .GetFiles(
+                            sourceDirectory,
+                            ".miwu-delete-*.tmp",
+                            SearchOption.TopDirectoryOnly
+                        )
+                        .Length;
+                }
+            );
+
+        Assert.True(result.Deleted);
+        Assert.Null(result.RemainingQuarantinePath);
+        Assert.Equal(1, Volatile.Read(ref beforeFirstWriteCalls));
+        Assert.Equal(1, sourceExistedAtCallback);
+        Assert.Equal(0, tempCountAtCallback);
+        Assert.Equal(["verify", "beforeFirstWrite", "move", "verify"], events);
+        Assert.False(File.Exists(source));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task TryDeleteSupersededUpscaledSource_BeforeFirstWrite_CalledOnceImmediatelyBeforeMoveOnPostMoveFailure()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string sourceDirectory = Path.Combine(_tempDir, "before-postfail-source");
+        Directory.CreateDirectory(sourceDirectory);
+        string source = Path.Combine(sourceDirectory, "chapter.cbz");
+        string target = Path.Combine(_tempDir, "before-postfail-target.cbz");
+        byte[] sourceBytes = "before-postfail-source-bytes"u8.ToArray();
+        byte[] targetBytes = "before-postfail-target-bytes"u8.ToArray();
+        await File.WriteAllBytesAsync(source, sourceBytes, ct);
+        await File.WriteAllBytesAsync(target, targetBytes, ct);
+
+        var events = new List<string>();
+        int beforeFirstWriteCalls = 0;
+        int sourceExistedAtCallback = 0;
+        int tempCountAtCallback = -1;
+        int verifyCalls = 0;
+        QuarantineDeleteCoreResult result =
+            await ArchiveFileSafety.TryDeleteSupersededUpscaledSourceAsync(
+                source,
+                target,
+                _logger,
+                (from, to, overwrite) =>
+                {
+                    events.Add("move");
+                    File.Move(from, to, overwrite);
+                },
+                _ => { },
+                File.Exists,
+                _ =>
+                {
+                    int call = Interlocked.Increment(ref verifyCalls);
+                    events.Add($"verify{call}");
+                    return call == 1
+                        ? Task.FromResult<(bool Verified, string? Reason)>((true, null))
+                        : Task.FromResult<(bool Verified, string? Reason)>(
+                            (false, "post-move target changed")
+                        );
+                },
+                ct,
+                beforeFirstWrite: () =>
+                {
+                    Interlocked.Increment(ref beforeFirstWriteCalls);
+                    events.Add("beforeFirstWrite");
+                    sourceExistedAtCallback = File.Exists(source) ? 1 : 0;
+                    tempCountAtCallback = Directory
+                        .GetFiles(
+                            sourceDirectory,
+                            ".miwu-delete-*.tmp",
+                            SearchOption.TopDirectoryOnly
+                        )
+                        .Length;
+                }
+            );
+
+        Assert.False(result.Deleted);
+        Assert.Null(result.RemainingQuarantinePath);
+        Assert.Equal(1, Volatile.Read(ref beforeFirstWriteCalls));
+        Assert.Equal(1, sourceExistedAtCallback);
+        Assert.Equal(0, tempCountAtCallback);
+        Assert.Equal(["verify1", "beforeFirstWrite", "move", "verify2", "move"], events);
+        Assert.True(File.Exists(source));
+        Assert.Equal(sourceBytes, await File.ReadAllBytesAsync(source, ct));
+        Assert.Equal(targetBytes, await File.ReadAllBytesAsync(target, ct));
+        Assert.Empty(
+            Directory.GetFiles(sourceDirectory, ".miwu-delete-*.tmp", SearchOption.TopDirectoryOnly)
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task TryDeleteSupersededUpscaledSource_PostMoveVerifyException_RestoresSourceAndReturnsFailure()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string sourceDirectory = Path.Combine(_tempDir, "postverify-throw-source");
+        Directory.CreateDirectory(sourceDirectory);
+        string source = Path.Combine(sourceDirectory, "chapter.cbz");
+        string target = Path.Combine(_tempDir, "postverify-throw-target.cbz");
+        byte[] sourceBytes = "postverify-throw-source"u8.ToArray();
+        byte[] targetBytes = "postverify-throw-target"u8.ToArray();
+        await File.WriteAllBytesAsync(source, sourceBytes, ct);
+        await File.WriteAllBytesAsync(target, targetBytes, ct);
+
+        int verifyCalls = 0;
+        bool deleteCalled = false;
+        QuarantineDeleteCoreResult result =
+            await ArchiveFileSafety.TryDeleteSupersededUpscaledSourceAsync(
+                source,
+                target,
+                _logger,
+                File.Move,
+                _ => deleteCalled = true,
+                File.Exists,
+                _ =>
+                {
+                    int call = Interlocked.Increment(ref verifyCalls);
+                    if (call == 1)
+                    {
+                        return Task.FromResult<(bool Verified, string? Reason)>((true, null));
+                    }
+
+                    throw new InvalidOperationException("verification crashed");
+                },
+                ct
+            );
+
+        Assert.False(result.Deleted);
+        Assert.False(result.Verified);
+        Assert.Equal(2, verifyCalls);
+        Assert.False(deleteCalled);
+        Assert.Null(result.RemainingQuarantinePath);
+        Assert.True(
+            result.FailureReason?.Contains(
+                "failed after the source entry was moved",
+                StringComparison.Ordinal
+            ) == true
+        );
+        Assert.True(
+            result.FailureReason?.Contains(
+                "strong verification of the preserved target threw an unexpected error",
+                StringComparison.Ordinal
+            ) == true
+        );
+        Assert.True(
+            result.FailureReason?.Contains("verification crashed", StringComparison.Ordinal) == true
+        );
+        Assert.True(File.Exists(source));
+        Assert.Equal(sourceBytes, await File.ReadAllBytesAsync(source, ct));
+        Assert.Equal(targetBytes, await File.ReadAllBytesAsync(target, ct));
+        Assert.Empty(
+            Directory.GetFiles(sourceDirectory, ".miwu-delete-*.tmp", SearchOption.TopDirectoryOnly)
+        );
+        AssertWarningLoggedContainingAll(
+            "Restored superseded upscaled source",
+            "failed after the source entry was moved"
         );
     }
 

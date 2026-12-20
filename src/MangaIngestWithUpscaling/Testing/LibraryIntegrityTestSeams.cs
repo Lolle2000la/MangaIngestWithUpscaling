@@ -33,4 +33,7 @@ internal sealed class LibraryIntegrityTestSeams
         string sourcePath,
         string preservedTargetPath
     ) => Hooks?.AfterSupersededUpscaledSourceMoved?.Invoke(sourcePath, preservedTargetPath);
+
+    public void InvokeAfterGuardedArchiveDeleteEpochPoisoned(string sourcePath) =>
+        Hooks?.AfterGuardedArchiveDeleteEpochPoisoned?.Invoke(sourcePath);
 }

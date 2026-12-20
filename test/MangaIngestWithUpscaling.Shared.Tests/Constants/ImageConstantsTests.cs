@@ -88,6 +88,183 @@ public class ImageConstantsTests
         Assert.Equal(ImageFormat.Avif, result);
     }
 
+    [Theory]
+    [InlineData("avif")]
+    [InlineData("avis")]
+    public void DetectImageFormatFromHeader_DetectsAvifMajorBrand(string majorBrand)
+    {
+        byte[] avifHeader =
+        [
+            0x00,
+            0x00,
+            0x00,
+            0x10, // size = 16
+            0x66,
+            0x74,
+            0x79,
+            0x70, // ftyp
+            0x00,
+            0x00,
+            0x00,
+            0x00, // major brand, filled from the case below
+            0x00,
+            0x00,
+            0x00,
+            0x00, // minor version 0
+        ];
+        System.Text.Encoding.ASCII.GetBytes(majorBrand).CopyTo(avifHeader, 8);
+
+        var result = ImageConstants.DetectImageFormatFromHeader(avifHeader);
+        Assert.Equal(ImageFormat.Avif, result);
+    }
+
+    [Theory]
+    [InlineData("avif")]
+    [InlineData("avis")]
+    public void DetectImageFormatFromHeader_DetectsAvifCompatibleBrandAtOffset16(
+        string compatibleBrand
+    )
+    {
+        // ISO-BMFF ftyp: size, 'ftyp', major brand (8-11), minor version (12-15), then
+        // compatible brands from offset 16. A spec-valid AVIF need not carry avif as major brand,
+        // so the major brand is always mif1 here and only the compatible brand varies.
+        byte[] avifHeader =
+        [
+            0x00,
+            0x00,
+            0x00,
+            0x14, // size = 20
+            0x66,
+            0x74,
+            0x79,
+            0x70, // ftyp
+            0x6D,
+            0x69,
+            0x66,
+            0x31, // mif1 major brand
+            0x00,
+            0x00,
+            0x00,
+            0x00, // minor version 0
+            0x00,
+            0x00,
+            0x00,
+            0x00, // compatible brand, filled from the case below
+        ];
+        System.Text.Encoding.ASCII.GetBytes(compatibleBrand).CopyTo(avifHeader, 16);
+
+        var result = ImageConstants.DetectImageFormatFromHeader(avifHeader);
+        Assert.Equal(ImageFormat.Avif, result);
+    }
+
+    [Fact]
+    public void DetectImageFormatFromHeader_ReturnsNullForCompatibleBrandOutsideFtypBox()
+    {
+        // Declared ftyp size 20 covers offsets 0-19 only; the avif brand at offset 20 lies outside
+        // the box and must not be scanned.
+        byte[] avifHeader =
+        [
+            0x00,
+            0x00,
+            0x00,
+            0x14, // size = 20
+            0x66,
+            0x74,
+            0x79,
+            0x70, // ftyp
+            0x6D,
+            0x69,
+            0x66,
+            0x31, // mif1 major brand
+            0x00,
+            0x00,
+            0x00,
+            0x00, // minor version 0
+            0x6D,
+            0x69,
+            0x66,
+            0x31, // mif1 compatible (offset 16, inside box)
+            0x61,
+            0x76,
+            0x69,
+            0x66, // avif outside box (offset 20)
+        ];
+
+        var result = ImageConstants.DetectImageFormatFromHeader(avifHeader);
+        Assert.Null(result);
+    }
+
+    [Fact]
+    public void DetectImageFormatFromHeader_ReturnsNullWhenFtypBoxSizeIsBelowHeader()
+    {
+        // A declared size under the 16-byte ftyp header carries no compatible brands.
+        byte[] avifHeader =
+        [
+            0x00,
+            0x00,
+            0x00,
+            0x0C, // size = 12
+            0x66,
+            0x74,
+            0x79,
+            0x70, // ftyp
+            0x6D,
+            0x69,
+            0x66,
+            0x31, // mif1 major brand
+            0x00,
+            0x00,
+            0x00,
+            0x00, // minor version 0
+            0x61,
+            0x76,
+            0x69,
+            0x66, // avif at offset 16 (outside declared box)
+        ];
+
+        var result = ImageConstants.DetectImageFormatFromHeader(avifHeader);
+        Assert.Null(result);
+    }
+
+    [Fact]
+    public void DetectImageFormatFromHeader_DetectsAvifCompatibleBrandBeyondFirstSlot()
+    {
+        byte[] avifHeader =
+        [
+            0x00,
+            0x00,
+            0x00,
+            0x1C, // size = 28
+            0x66,
+            0x74,
+            0x79,
+            0x70, // ftyp
+            0x6D,
+            0x69,
+            0x66,
+            0x31, // mif1 major brand
+            0x00,
+            0x00,
+            0x00,
+            0x00, // minor version 0
+            0x6D,
+            0x69,
+            0x66,
+            0x31, // mif1 compatible
+            0x61,
+            0x76,
+            0x69,
+            0x66, // avif compatible (offset 20)
+            0x6D,
+            0x69,
+            0x61,
+            0x66, // miaf compatible
+        ];
+
+        var result = ImageConstants.DetectImageFormatFromHeader(avifHeader);
+        Assert.Equal(ImageFormat.Avif, result);
+    }
+
     [Fact]
     public void DetectImageFormatFromHeader_ReturnsNullForUnknownFormat()
     {
@@ -182,6 +359,57 @@ public class ImageConstantsTests
 
             var result = ImageConstants.DetectImageFormatFromFile(tempFile);
             Assert.Equal(ImageFormat.Webp, result);
+        }
+        finally
+        {
+            if (File.Exists(tempFile))
+                File.Delete(tempFile);
+        }
+    }
+
+    [Fact]
+    public void DetectImageFormatFromFile_DetectsCompatibleBrandAvif()
+    {
+        var tempFile = Path.GetTempFileName();
+        try
+        {
+            // ftyp size 28, mif1 major brand, avif compatible brand at offset 20: beyond the old
+            // 16-byte header read.
+            byte[] avifHeader =
+            [
+                0x00,
+                0x00,
+                0x00,
+                0x1C, // size = 28
+                0x66,
+                0x74,
+                0x79,
+                0x70, // ftyp
+                0x6D,
+                0x69,
+                0x66,
+                0x31, // mif1 major brand
+                0x00,
+                0x00,
+                0x00,
+                0x00, // minor version 0
+                0x6D,
+                0x69,
+                0x66,
+                0x31, // mif1 compatible (offset 16)
+                0x61,
+                0x76,
+                0x69,
+                0x66, // avif compatible (offset 20)
+                0x6D,
+                0x69,
+                0x61,
+                0x66, // miaf compatible
+            ];
+            File.WriteAllBytes(tempFile, avifHeader);
+
+            var result = ImageConstants.DetectImageFormatFromFile(tempFile);
+            Assert.Equal(ImageFormat.Avif, result);
         }
         finally
         {

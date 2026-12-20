@@ -509,7 +509,7 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
         Directory.CreateDirectory(Path.GetDirectoryName(_upscaledPath)!);
         WriteCbz(
             _upscaledPath,
-            new[] { ("001.webp", new byte[] { 9, 9, 9 }), ("002.webp", new byte[] { 8, 8, 8 }) },
+            new[] { ("001.webp", ValidWebpPage(9)), ("002.webp", ValidWebpPage(8)) },
             ComicInfoXml("Series", "Chapter 1", "1"),
             ValidUpscalerJson
         );
@@ -566,8 +566,8 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
         string backupPath = Assert.Single(backups);
         using (ZipArchive backup = ZipFile.OpenRead(backupPath))
         {
-            Assert.Equal(new byte[] { 9, 9, 9 }, ReadEntry(backup, "001.webp"));
-            Assert.Equal(new byte[] { 8, 8, 8 }, ReadEntry(backup, "002.webp"));
+            Assert.Equal(ValidWebpPage(9), ReadEntry(backup, "001.webp"));
+            Assert.Equal(ValidWebpPage(8), ReadEntry(backup, "002.webp"));
         }
 
         await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
@@ -673,8 +673,8 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
         Directory.CreateDirectory(Path.GetDirectoryName(newDestination)!);
         using (ZipArchive zip = ZipFile.Open(newDestination, ZipArchiveMode.Create))
         {
-            WriteEntry(zip, "001.webp", new byte[] { 9, 9, 9 });
-            WriteEntry(zip, "002.webp", new byte[] { 8, 8, 8 });
+            WriteEntry(zip, "001.webp", ValidWebpPage(9));
+            WriteEntry(zip, "002.webp", ValidWebpPage(8));
             WriteEntry(
                 zip,
                 "ComicInfo.xml",
@@ -708,8 +708,8 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
         Assert.False(File.Exists(_upscaledPath));
         Assert.True(File.Exists(newDestination));
         using ZipArchive result = ZipFile.OpenRead(newDestination);
-        Assert.Equal(new byte[] { 9, 9, 9 }, ReadEntry(result, "001.webp"));
-        Assert.Equal(new byte[] { 8, 8, 8 }, ReadEntry(result, "002.webp"));
+        Assert.Equal(ValidWebpPage(9), ReadEntry(result, "001.webp"));
+        Assert.Equal(ValidWebpPage(8), ReadEntry(result, "002.webp"));
         await _metadata
             .Received(1)
             .WriteComicInfoAsync(
@@ -822,8 +822,8 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
         Directory.CreateDirectory(Path.GetDirectoryName(newDestination)!);
         using (ZipArchive zip = ZipFile.Open(newDestination, ZipArchiveMode.Create))
         {
-            WriteEntry(zip, "001.webp", new byte[] { 9, 9, 9 });
-            WriteEntry(zip, "002.webp", new byte[] { 8, 8, 8 });
+            WriteEntry(zip, "001.webp", ValidWebpPage(9));
+            WriteEntry(zip, "002.webp", ValidWebpPage(8));
             WriteEntry(
                 zip,
                 "ComicInfo.xml",
@@ -873,8 +873,8 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
 
         // The valid adopted target keeps its bytes; the worker's output must not replace it.
         using ZipArchive result = ZipFile.OpenRead(newDestination);
-        Assert.Equal(new byte[] { 9, 9, 9 }, ReadEntry(result, "001.webp"));
-        Assert.Equal(new byte[] { 8, 8, 8 }, ReadEntry(result, "002.webp"));
+        Assert.Equal(ValidWebpPage(9), ReadEntry(result, "001.webp"));
+        Assert.Equal(ValidWebpPage(8), ReadEntry(result, "002.webp"));
         await _metadata
             .Received(1)
             .WriteComicInfoAsync(
@@ -2784,6 +2784,27 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
         WriteEntry(zip, "002.jpg", new byte[] { 4, 5, 6 });
         WriteEntry(zip, "ComicInfo.xml", "<ComicInfo/>"u8.ToArray());
     }
+
+    private static byte[] ValidWebpPage(byte variant) =>
+        [
+            0x52,
+            0x49,
+            0x46,
+            0x46, // RIFF
+            0x1A,
+            0x00,
+            0x00,
+            0x00, // placeholder riff size
+            0x57,
+            0x45,
+            0x42,
+            0x50, // WEBP
+            0x56,
+            0x50,
+            0x38,
+            0x20, // VP8
+            variant,
+        ];
 
     private static void WriteEntry(ZipArchive zip, string name, byte[] data)
     {

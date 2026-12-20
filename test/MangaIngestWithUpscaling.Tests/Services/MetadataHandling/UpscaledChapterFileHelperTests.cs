@@ -3934,7 +3934,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
         {
             ZipArchiveEntry entry = archive.CreateEntry(page);
             using Stream entryStream = entry.Open();
-            entryStream.Write([1, 2, 3]);
+            entryStream.Write(CreateValidPageBytes(page));
         }
 
         if (comicInfoXml is not null)
@@ -3950,6 +3950,58 @@ public class UpscaledChapterFileHelperTests : IDisposable
             using Stream entryStream = entry.Open();
             entryStream.Write(Encoding.UTF8.GetBytes(upscalerJson));
         }
+    }
+
+    private static byte[] CreateValidPageBytes(string pageName)
+    {
+        byte[] header = Path.GetExtension(pageName).ToLowerInvariant() switch
+        {
+            ".jpg" or ".jpeg" => [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00],
+            ".png" => [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D],
+            ".webp" =>
+            [
+                0x52,
+                0x49,
+                0x46,
+                0x46,
+                0x1A,
+                0x00,
+                0x00,
+                0x00,
+                0x57,
+                0x45,
+                0x42,
+                0x50,
+                0x56,
+                0x50,
+                0x38,
+                0x20,
+            ],
+            ".avif" =>
+            [
+                0x00,
+                0x00,
+                0x00,
+                0x1C,
+                0x66,
+                0x74,
+                0x79,
+                0x70,
+                0x61,
+                0x76,
+                0x69,
+                0x66,
+                0x6D,
+                0x69,
+                0x66,
+                0x31,
+            ],
+            ".tiff" or ".tif" => [0x49, 0x49, 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00],
+            ".bmp" => [0x42, 0x4D, 0x36, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x36, 0x00],
+            _ => [1, 2, 3],
+        };
+
+        return [.. header, 0x2A, 0x2A];
     }
 
     private (

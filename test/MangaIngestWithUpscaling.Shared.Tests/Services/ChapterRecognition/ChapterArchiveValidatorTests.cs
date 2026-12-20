@@ -23,6 +23,96 @@ public class ChapterArchiveValidatorTests : IDisposable
         0x0D,
     ];
 
+    private static readonly byte[] WebpHeader =
+    [
+        0x52, // R
+        0x49, // I
+        0x46, // F
+        0x46, // F
+        0x1A,
+        0x00,
+        0x00,
+        0x00,
+        0x57, // W
+        0x45, // E
+        0x42, // B
+        0x50, // P
+        0x56,
+        0x50,
+        0x38,
+        0x20,
+    ];
+
+    private static readonly byte[] AvifHeader =
+    [
+        0x00,
+        0x00,
+        0x00,
+        0x1C,
+        0x66, // f
+        0x74, // t
+        0x79, // y
+        0x70, // p
+        0x61, // a
+        0x76, // v
+        0x69, // i
+        0x66, // f
+        0x6D,
+        0x69,
+        0x66,
+        0x31,
+    ];
+
+    private static readonly byte[] AvifCompatibleBrandHeader =
+    [
+        0x00,
+        0x00,
+        0x00,
+        0x1C, // size = 28
+        0x66, // f
+        0x74, // t
+        0x79, // y
+        0x70, // p
+        0x6D, // m
+        0x69, // i
+        0x66, // f
+        0x31, // 1 (major brand mif1)
+        0x00,
+        0x00,
+        0x00,
+        0x00, // minor version
+        0x6D,
+        0x69,
+        0x66,
+        0x31, // compatible brand mif1
+        0x61,
+        0x76,
+        0x69,
+        0x66, // compatible brand avif (offset 20)
+        0x6D,
+        0x69,
+        0x61,
+        0x66, // compatible brand miaf
+    ];
+
+    private static readonly byte[] TiffHeader = [0x49, 0x49, 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00];
+
+    private static readonly byte[] BmpHeader =
+    [
+        0x42, // B
+        0x4D, // M
+        0x36,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x36,
+        0x00,
+    ];
+
     private readonly List<string> _createdArchives = [];
 
     public void Dispose()
@@ -136,6 +226,184 @@ public class ChapterArchiveValidatorTests : IDisposable
 
         Assert.Equal(ChapterArchiveValidationResult.HasUsablePages, result);
     }
+
+    [Theory]
+    [InlineData(".png", Png)]
+    [InlineData(".jpg", Jpeg)]
+    [InlineData(".webp", Webp)]
+    [InlineData(".avif", Avif)]
+    [InlineData(".tiff", Tiff)]
+    [InlineData(".bmp", Bmp)]
+    public void TryValidateAllUsablePages_WhenEveryPageHasRecognizedMagicHeader_Passes(
+        string extension,
+        string headerKind
+    )
+    {
+        byte[] header = headerKind switch
+        {
+            Png => PngHeader,
+            Jpeg => JpegHeader,
+            Webp => WebpHeader,
+            Avif => AvifHeader,
+            Tiff => TiffHeader,
+            Bmp => BmpHeader,
+            _ => throw new ArgumentOutOfRangeException(nameof(headerKind)),
+        };
+        string archivePath = CreateArchive(
+            ("ComicInfo.xml", "<ComicInfo></ComicInfo>"u8.ToArray()),
+            ($"001{extension}", header),
+            ($"002{extension}", [.. header, 0x01, 0x02])
+        );
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            out string failureReason
+        );
+
+        Assert.True(result, $"Expected valid {extension} pages to pass; reason: {failureReason}");
+        Assert.Equal(string.Empty, failureReason);
+    }
+
+    [Fact]
+    public void TryValidateAllUsablePages_WhenAvifUsesCompatibleBrandHeader_Passes()
+    {
+        string archivePath = CreateArchive(
+            ("ComicInfo.xml", "<ComicInfo></ComicInfo>"u8.ToArray()),
+            ("001.avif", AvifCompatibleBrandHeader)
+        );
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            out string failureReason
+        );
+
+        Assert.True(
+            result,
+            $"Expected a compatible-brand AVIF page to pass; reason: {failureReason}"
+        );
+        Assert.Equal(string.Empty, failureReason);
+    }
+
+    [Fact]
+    public void Validate_WhenAvifUsesCompatibleBrandHeader_ReturnsHasUsablePages()
+    {
+        string archivePath = CreateArchive(("001.avif", AvifCompatibleBrandHeader));
+
+        ChapterArchiveValidationResult result = ChapterArchiveValidator.Validate(archivePath);
+
+        Assert.Equal(ChapterArchiveValidationResult.HasUsablePages, result);
+    }
+
+    [Fact]
+    public void TryValidateAllUsablePages_WhenArchiveHasOnlyNonImageEntries_Fails()
+    {
+        string archivePath = CreateArchive(
+            ("ComicInfo.xml", "<ComicInfo></ComicInfo>"u8.ToArray()),
+            ("upscaler.json", "{}"u8.ToArray())
+        );
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            out string failureReason
+        );
+
+        Assert.False(result);
+        Assert.Equal("archive contains no supported image pages", failureReason);
+    }
+
+    [Fact]
+    public void TryValidateAllUsablePages_WhenAZeroLengthPageSitsBesideAGoodPage_Fails()
+    {
+        string archivePath = CreateArchive(("001.png", PngHeader), ("002.png", []));
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            out string failureReason
+        );
+
+        Assert.False(result);
+        Assert.Equal("page entry '002.png' is empty", failureReason);
+    }
+
+    [Fact]
+    public void TryValidateAllUsablePages_WhenPageHasUnrecognizedBytes_Fails()
+    {
+        string archivePath = CreateArchive(("001.jpg", [0x00, 0x01, 0x02, 0x03, 0x04]));
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            out string failureReason
+        );
+
+        Assert.False(result);
+        Assert.Equal("page entry '001.jpg' does not have a recognized image header", failureReason);
+    }
+
+    [Fact]
+    public void TryValidateAllUsablePages_WhenPageHeaderIsTruncated_Fails()
+    {
+        // A prefix of the PNG signature is not a complete recognizable header.
+        string archivePath = CreateArchive(("001.png", PngHeader[..4]));
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            out string failureReason
+        );
+
+        Assert.False(result);
+        Assert.Equal("page entry '001.png' does not have a recognized image header", failureReason);
+    }
+
+    [Fact]
+    public void TryValidateAllUsablePages_WhenPageCompressedDataIsCorrupt_Fails()
+    {
+        string archivePath = CreateCorruptEntryArchive("001.jpg");
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            out string failureReason
+        );
+
+        Assert.False(result);
+        Assert.Equal("page entry '001.jpg' could not be read completely", failureReason);
+    }
+
+    [Fact]
+    public void TryValidateAllUsablePages_WhenFileIsNotAZip_Fails()
+    {
+        string archivePath = WriteRawFile("this is not a zip archive"u8.ToArray());
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            out string failureReason
+        );
+
+        Assert.False(result);
+        Assert.StartsWith("the archive could not be opened or read", failureReason);
+    }
+
+    [Fact]
+    public void TryValidateAllUsablePages_WhenZipIsTruncated_Fails()
+    {
+        string validPath = CreateArchive(("001.png", PngHeader));
+        byte[] bytes = File.ReadAllBytes(validPath);
+        string truncatedPath = WriteRawFile(bytes[..(bytes.Length / 2)]);
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            truncatedPath,
+            out string failureReason
+        );
+
+        Assert.False(result);
+        Assert.StartsWith("the archive could not be opened or read", failureReason);
+    }
+
+    private const string Png = "png";
+    private const string Jpeg = "jpeg";
+    private const string Webp = "webp";
+    private const string Avif = "avif";
+    private const string Tiff = "tiff";
+    private const string Bmp = "bmp";
 
     private string CreateArchive(params (string Name, byte[] Content)[] entries)
     {
