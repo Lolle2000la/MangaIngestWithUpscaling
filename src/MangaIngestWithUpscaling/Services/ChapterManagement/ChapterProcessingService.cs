@@ -91,6 +91,10 @@ public partial class ChapterProcessingService(
 
             return null;
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             logger.LogError(
@@ -308,6 +312,10 @@ public partial class ChapterProcessingService(
                 targetPath,
                 library.Name
             );
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {

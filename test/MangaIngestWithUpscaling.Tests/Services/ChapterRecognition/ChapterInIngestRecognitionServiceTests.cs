@@ -446,6 +446,15 @@ public class ChapterInIngestRecognitionServiceTests : IDisposable
             ct
         );
 
+        // Truncated legacy pre-#536 staging file: opening it would throw InvalidDataException and
+        // log "Failed to process file".
+        string legacyPartialPath = Path.Combine(
+            seriesFolder,
+            "Chapter 5.part-b1c2d3e4f5061728394a5b6c7d8e9f01.cbz"
+        );
+        byte[] truncatedLegacyBytes = [0x50, 0x4B, 0x03, 0x04, 0x00];
+        await File.WriteAllBytesAsync(legacyPartialPath, truncatedLegacyBytes, ct);
+
         List<FoundChapter> found = await CollectAsync(
             _service.FindAllChaptersAt(_ingestRoot, null, ct)
         );
@@ -458,10 +467,237 @@ public class ChapterInIngestRecognitionServiceTests : IDisposable
         Assert.True(File.Exists(stagedPath));
         Assert.True(File.Exists(quarantinePath));
         Assert.True(File.Exists(replacementPath));
+        Assert.True(File.Exists(legacyPartialPath));
         Assert.True(Directory.Exists(safetyFolder));
         Assert.True(Directory.Exists(replacementFolder));
         Assert.Equal("quarantined bytes", await File.ReadAllTextAsync(quarantinePath, ct));
         Assert.Equal("stale replacement", await File.ReadAllTextAsync(replacementPath, ct));
+        Assert.Equal(truncatedLegacyBytes, await File.ReadAllBytesAsync(legacyPartialPath, ct));
+        _logger
+            .DidNotReceive()
+            .Log(
+                LogLevel.Error,
+                Arg.Any<EventId>(),
+                Arg.Any<object>(),
+                Arg.Any<Exception>(),
+                Arg.Any<Func<object, Exception?, string>>()
+            );
+    }
+
+    [Fact]
+    public async Task FindAllChaptersAt_WhenLegacyPartialStagingFileExists_SkipsWithoutReadingMetadata()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string seriesFolder = Path.Combine(_ingestRoot, "Series");
+        string canonicalPath = Path.Combine(seriesFolder, "Chapter 5.cbz");
+        await CreateArchiveAsync(canonicalPath, ("001.jpg", [1, 2, 3]));
+
+        // A valid zip with ComicInfo: recognition before the legacy-name skip would have read it
+        // and yielded it as a second chapter.
+        string validLegacyPath = Path.Combine(
+            seriesFolder,
+            "Chapter 5.part-39118daa238c46e1a56fd368d89d1a76.cbz"
+        );
+        await CreateArchiveAsync(
+            validLegacyPath,
+            (
+                "ComicInfo.xml",
+                Encoding.UTF8.GetBytes(
+                    "<ComicInfo><Series>Series</Series><Title>Chapter 5</Title><Number>5</Number></ComicInfo>"
+                )
+            ),
+            ("001.jpg", [4, 5, 6])
+        );
+        // Truncated legacy staging file at the ingest root, matching the production failure.
+        string truncatedLegacyPath = Path.Combine(
+            _ingestRoot,
+            "Chapter 5.part-a1b2c3d4e5f60718293a4b5c6d7e8f90.cbz"
+        );
+        byte[] truncatedBytes = [0x50, 0x4B, 0x03, 0x04, 0x00];
+        await File.WriteAllBytesAsync(truncatedLegacyPath, truncatedBytes, ct);
+        byte[] validLegacyBytes = await File.ReadAllBytesAsync(validLegacyPath, ct);
+
+        IMetadataHandlingService metadata = Substitute.For<IMetadataHandlingService>();
+        metadata
+            .ReadComicInfoAsync(Arg.Any<string>())
+            .Returns(Task.FromResult(default(ComicInfoReadResult)));
+        var service = new ChapterInIngestRecognitionService(
+            metadata,
+            Substitute.For<ILibraryFilteringService>(),
+            _logger
+        );
+
+        List<FoundChapter> found = await CollectAsync(
+            service.FindAllChaptersAt(_ingestRoot, null, ct)
+        );
+
+        FoundChapter chapter = Assert.Single(found);
+        Assert.Equal(Path.Combine("Series", "Chapter 5.cbz"), chapter.RelativePath);
+        Assert.Equal(ChapterStorageType.Cbz, chapter.StorageType);
+        Assert.Equal(new ExtractedMetadata("Series", "Chapter 5", null), chapter.Metadata);
+        await metadata.Received(1).ReadComicInfoAsync(canonicalPath);
+        await metadata.DidNotReceive().ReadComicInfoAsync(validLegacyPath);
+        await metadata.DidNotReceive().ReadComicInfoAsync(truncatedLegacyPath);
+        Assert.Equal(validLegacyBytes, await File.ReadAllBytesAsync(validLegacyPath, ct));
+        Assert.Equal(truncatedBytes, await File.ReadAllBytesAsync(truncatedLegacyPath, ct));
+        _logger
+            .DidNotReceive()
+            .Log(
+                LogLevel.Error,
+                Arg.Any<EventId>(),
+                Arg.Any<object>(),
+                Arg.Any<Exception>(),
+                Arg.Any<Func<object, Exception?, string>>()
+            );
+    }
+
+    [Fact]
+    public async Task FindAllChaptersAt_WhenMetadataReadCancels_NoFailedToProcessFileErrorLog()
+    {
+        string archivePath = Path.Combine(_ingestRoot, "Series", "Chapter 1.cbz");
+        await CreateArchiveAsync(archivePath, ("001.jpg", [1, 2, 3]));
+        using CancellationTokenSource cancellation =
+            CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        IMetadataHandlingService metadata = Substitute.For<IMetadataHandlingService>();
+        metadata
+            .ReadComicInfoAsync(Arg.Any<string>())
+            .Returns(ci =>
+            {
+                cancellation.Cancel();
+                return Task.FromException<ComicInfoReadResult>(
+                    new OperationCanceledException(cancellation.Token)
+                );
+            });
+        var service = new ChapterInIngestRecognitionService(
+            metadata,
+            Substitute.For<ILibraryFilteringService>(),
+            _logger
+        );
+
+        List<FoundChapter> found = [];
+        Exception? error = null;
+        try
+        {
+            found = await CollectAsync(
+                service.FindAllChaptersAt(_ingestRoot, null, cancellation.Token)
+            );
+        }
+        catch (Exception ex)
+        {
+            error = ex;
+        }
+
+        Assert.True(error is null or OperationCanceledException, $"Unexpected exception: {error}");
+        Assert.Empty(found);
+        _logger
+            .DidNotReceive()
+            .Log(
+                LogLevel.Error,
+                Arg.Any<EventId>(),
+                Arg.Any<object>(),
+                Arg.Any<Exception>(),
+                Arg.Any<Func<object, Exception?, string>>()
+            );
+    }
+
+    [Fact]
+    public async Task FindAllChaptersAt_WhenMetadataThrows_LogsFailedFileAndStillYieldsOthers()
+    {
+        string goodPath = Path.Combine(_ingestRoot, "Series", "Good.cbz");
+        string badPath = Path.Combine(_ingestRoot, "Series", "Bad.cbz");
+        await CreateArchiveAsync(goodPath, ("001.jpg", [1, 2, 3]));
+        await CreateArchiveAsync(badPath, ("001.jpg", [4, 5, 6]));
+        IMetadataHandlingService metadata = Substitute.For<IMetadataHandlingService>();
+        metadata
+            .ReadComicInfoAsync(Arg.Any<string>())
+            .Returns(ci =>
+            {
+                string path = ci.Arg<string>();
+                if (path.EndsWith("Bad.cbz", StringComparison.Ordinal))
+                {
+                    return Task.FromException<ComicInfoReadResult>(
+                        new InvalidOperationException("boom")
+                    );
+                }
+
+                return Task.FromResult(
+                    new ComicInfoReadResult(true, new ExtractedMetadata("Series", "Good", "1"))
+                );
+            });
+        var service = new ChapterInIngestRecognitionService(
+            metadata,
+            Substitute.For<ILibraryFilteringService>(),
+            _logger
+        );
+
+        List<FoundChapter> found = await CollectAsync(
+            service.FindAllChaptersAt(_ingestRoot, null, TestContext.Current.CancellationToken)
+        );
+
+        FoundChapter chapter = Assert.Single(found);
+        Assert.Equal(Path.Combine("Series", "Good.cbz"), chapter.RelativePath);
+        _logger
+            .Received(1)
+            .Log(
+                LogLevel.Error,
+                Arg.Any<EventId>(),
+                Arg.Is<object>(o =>
+                    o.ToString()!.Contains("Failed to process file", StringComparison.Ordinal)
+                    && o.ToString()!.Contains("Bad.cbz", StringComparison.Ordinal)
+                ),
+                Arg.Is<Exception>(ex => ex is InvalidOperationException),
+                Arg.Any<Func<object, Exception?, string>>()
+            );
+    }
+
+    [Fact]
+    public async Task FindAllChaptersAt_WhenOperationCanceledForUncanceledToken_LogsAndContinues()
+    {
+        string goodPath = Path.Combine(_ingestRoot, "Series", "Good.cbz");
+        string badPath = Path.Combine(_ingestRoot, "Series", "Bad.cbz");
+        await CreateArchiveAsync(goodPath, ("001.jpg", [1, 2, 3]));
+        await CreateArchiveAsync(badPath, ("001.jpg", [4, 5, 6]));
+        IMetadataHandlingService metadata = Substitute.For<IMetadataHandlingService>();
+        metadata
+            .ReadComicInfoAsync(Arg.Any<string>())
+            .Returns(ci =>
+            {
+                string path = ci.Arg<string>();
+                if (path.EndsWith("Bad.cbz", StringComparison.Ordinal))
+                {
+                    return Task.FromException<ComicInfoReadResult>(
+                        new OperationCanceledException(new CancellationToken(false))
+                    );
+                }
+
+                return Task.FromResult(
+                    new ComicInfoReadResult(true, new ExtractedMetadata("Series", "Good", "1"))
+                );
+            });
+        var service = new ChapterInIngestRecognitionService(
+            metadata,
+            Substitute.For<ILibraryFilteringService>(),
+            _logger
+        );
+
+        List<FoundChapter> found = await CollectAsync(
+            service.FindAllChaptersAt(_ingestRoot, null, TestContext.Current.CancellationToken)
+        );
+
+        FoundChapter chapter = Assert.Single(found);
+        Assert.Equal(Path.Combine("Series", "Good.cbz"), chapter.RelativePath);
+        _logger
+            .Received(1)
+            .Log(
+                LogLevel.Error,
+                Arg.Any<EventId>(),
+                Arg.Is<object>(o =>
+                    o.ToString()!.Contains("Failed to process file", StringComparison.Ordinal)
+                    && o.ToString()!.Contains("Bad.cbz", StringComparison.Ordinal)
+                ),
+                Arg.Is<Exception>(ex => ex is OperationCanceledException),
+                Arg.Any<Func<object, Exception?, string>>()
+            );
     }
 
     private static async Task<List<FoundChapter>> CollectAsync(

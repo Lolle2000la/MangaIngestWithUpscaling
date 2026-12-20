@@ -66,6 +66,10 @@ public partial class LibraryIntegrityChecker
                 scanCache: scanCache
             );
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             logger.LogWarning(
@@ -253,6 +257,12 @@ public partial class LibraryIntegrityChecker
                             orphanScanCache
                         ) || anyChanges;
                 }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    DetachUncertainTrackedChapters(orphanContext);
+                    snapshot.MarkDirty();
+                    throw;
+                }
                 catch (Exception ex)
                 {
                     DetachUncertainTrackedChapters(orphanContext);
@@ -277,6 +287,12 @@ public partial class LibraryIntegrityChecker
                             group.OriginalChapter?.FileName ?? group.UpscaledChapter?.FileName,
                             cancellationToken
                         );
+                    }
+                    catch (OperationCanceledException)
+                        when (cancellationToken.IsCancellationRequested)
+                    {
+                        snapshot.MarkDirty();
+                        throw;
                     }
                     catch
                     {
@@ -345,6 +361,10 @@ public partial class LibraryIntegrityChecker
                 found.Add(foundChapter);
             }
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             logger.LogError(
@@ -367,6 +387,7 @@ public partial class LibraryIntegrityChecker
             .Any(segment =>
                 segment.StartsWith(TempSiblingPath.SafetyTempPrefix, StringComparison.Ordinal)
                 || TempSiblingPath.IsReplacementName(segment)
+                || TempSiblingPath.IsLegacyPartialName(segment)
             );
 
     private async Task EnsureDeferredUpscalerProfileDetectedAsync(
@@ -760,6 +781,30 @@ public partial class LibraryIntegrityChecker
         }
     }
 
+    private static void DetachAddedChapterBestEffort(
+        ApplicationDbContext context,
+        Chapter? addedChapter
+    )
+    {
+        if (addedChapter is null)
+        {
+            return;
+        }
+
+        try
+        {
+            if (context.Entry(addedChapter).State != EntityState.Detached)
+            {
+                context.Entry(addedChapter).State = EntityState.Detached;
+            }
+        }
+        catch
+        {
+            // Best effort; the caller also detaches uncertain tracked chapters and
+            // refreshes the snapshot keys from fresh database rows.
+        }
+    }
+
     private static void DetachUncertainTrackedChapters(ApplicationDbContext context)
     {
         try
@@ -804,6 +849,11 @@ public partial class LibraryIntegrityChecker
             // chapter row instead of reloading the whole snapshot.
             context.Entry(chapter).State = EntityState.Detached;
             await snapshot.RefreshChapterByIdAsync(context, library, chapter.Id, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            snapshot.MarkDirty();
+            throw;
         }
         catch
         {
@@ -1092,6 +1142,10 @@ public partial class LibraryIntegrityChecker
 
             return true;
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             logger.LogDebug(
@@ -1161,6 +1215,10 @@ public partial class LibraryIntegrityChecker
                 logger
             );
             return decision.Action != ArchiveMutationDecision.Proceed;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -1952,6 +2010,10 @@ public partial class LibraryIntegrityChecker
                 chapter.UpscalerProfileId = upscalerProfile.Id;
             }
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             logger.LogWarning(
@@ -2647,23 +2709,14 @@ public partial class LibraryIntegrityChecker
 
             return OrphanChapterCreationOutcome.Created;
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            DetachAddedChapterBestEffort(context, addedChapter);
+            throw;
+        }
         catch (Exception ex)
         {
-            if (addedChapter is not null)
-            {
-                try
-                {
-                    if (context.Entry(addedChapter).State != EntityState.Detached)
-                    {
-                        context.Entry(addedChapter).State = EntityState.Detached;
-                    }
-                }
-                catch
-                {
-                    // Best effort; the caller also detaches uncertain tracked chapters and
-                    // refreshes the snapshot keys from fresh database rows.
-                }
-            }
+            DetachAddedChapterBestEffort(context, addedChapter);
 
             logger.LogError(
                 ex,

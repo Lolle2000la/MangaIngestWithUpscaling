@@ -448,6 +448,10 @@ internal sealed class PendingMissingCommit
                                     candidatePath
                                 );
                             }
+                            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                            {
+                                throw;
+                            }
                             catch (Exception ex)
                             {
                                 _context.Logger.LogWarning(
@@ -583,6 +587,10 @@ internal sealed class PendingMissingCommit
                             }
                         }
                     }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    {
+                        throw;
+                    }
                     catch (Exception ex)
                     {
                         _context.Logger.LogError(
@@ -630,6 +638,20 @@ internal sealed class PendingMissingCommit
                 try
                 {
                     await commitContext.SaveChangesAsync(ct);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    try
+                    {
+                        commitContext.Entry(chapter).State = EntityState.Unchanged;
+                    }
+                    catch
+                    {
+                        // Restoring tracker state is best effort; the persisted row is untouched.
+                    }
+
+                    epoch.Poison();
+                    throw;
                 }
                 catch (Exception ex)
                 {

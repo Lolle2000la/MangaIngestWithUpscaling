@@ -35,4 +35,17 @@ internal sealed class LibraryIntegrityCheckerTestHooks
     /// while the same mutation batch still holds the library gate.
     /// </summary>
     public Action<string>? BeforeGuardedEmptyDirectoryCleanup { get; set; }
+
+    /// <summary>
+    /// Invoked at the start of guarded legacy partial staging cleanup, after the top-level scan
+    /// surfaced candidates and checked the root scan decision and before any root policy probe,
+    /// validation or delete. Lets tests cancel or change state deterministically at that boundary.
+    /// </summary>
+    public Action? BeforeLegacyPartialCleanup { get; set; }
+
+    /// <summary>
+    /// Invoked per eligible legacy partial staging candidate inside the held library mutation
+    /// epoch, immediately before the guarded delete is attempted. Receives the partial path.
+    /// </summary>
+    public Action<string>? BeforeLegacyPartialDeletion { get; set; }
 }

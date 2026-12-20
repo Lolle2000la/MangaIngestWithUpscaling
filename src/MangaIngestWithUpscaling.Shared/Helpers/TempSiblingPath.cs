@@ -249,10 +249,11 @@ public static class TempSiblingPath
         name.StartsWith(BackupSafetyPrefix, StringComparison.Ordinal);
 
     /// <summary>
-    ///     True when <paramref name="directory" /> contains any <c>.miwu-</c> safety artifact. Callers
-    ///     that delete "empty" directories must treat such a directory as content-bearing and leave it
-    ///     alone; stale probe files are reclaimed by <see cref="DeleteStaleSiblings" />, not here. Fails
-    ///     closed (returns true) when the directory cannot be inspected.
+    ///     True when <paramref name="directory" /> contains any <c>.miwu-</c> safety artifact or a
+    ///     legacy <see cref="IsLegacyPartialName" /> upscale staging file. Callers that delete "empty"
+    ///     directories must treat such a directory as content-bearing and leave it alone; stale probe
+    ///     files are reclaimed by <see cref="DeleteStaleSiblings" />, not here. Fails closed (returns
+    ///     true) when the directory cannot be inspected.
     /// </summary>
     public static bool ContainsSafetyArtifact(string directory)
     {
@@ -265,7 +266,11 @@ public static class TempSiblingPath
 
             foreach (string path in Directory.EnumerateFiles(directory))
             {
-                if (Path.GetFileName(path).StartsWith(SafetyTempPrefix, StringComparison.Ordinal))
+                string name = Path.GetFileName(path);
+                if (
+                    name.StartsWith(SafetyTempPrefix, StringComparison.Ordinal)
+                    || IsLegacyPartialName(name)
+                )
                 {
                     return true;
                 }
@@ -277,6 +282,91 @@ public static class TempSiblingPath
         {
             return true;
         }
+    }
+
+    /// <summary>
+    ///     True for the legacy upscale staging names produced before PR #536:
+    ///     <c>"{name}.part-{Guid:N}{extension}"</c> (for example
+    ///     <c>Chapter 5.part-39118daa238c46e1a56fd368d89d1a76.cbz</c>). The stem before the last
+    ///     <c>.part-</c> may be empty and may itself contain dots or spaces; it must be followed by
+    ///     exactly 32 ASCII hex digits, a single <c>.</c> and an extension without further dots. A
+    ///     file matching this shape is a stale or in-progress staging archive, never a chapter: it is
+    ///     skipped by recognition and orphan scans and is never adopted or moved. A top-level library
+    ///     integrity check may conservatively delete a legacy <c>.cbz</c> chapter staging file only
+    ///     when the stem is non-empty, the staging file is a regular non-symlink file whose ZIP
+    ///     container is corrupt, and its canonical <c>{stem}.cbz</c> sibling is a regular non-symlink
+    ///     chapter archive with usable pages; every other legacy staging file is preserved and
+    ///     surfaced as a warning.
+    /// </summary>
+    public static bool IsLegacyPartialName(string name)
+    {
+        const int hexLength = 32;
+        int markerIndex = name.LastIndexOf(".part-", StringComparison.Ordinal);
+        if (markerIndex < 0)
+        {
+            return false;
+        }
+
+        int hexStart = markerIndex + ".part-".Length;
+        int extensionDotIndex = hexStart + hexLength;
+        // Need the 32 hex digits, a '.', and at least one extension character.
+        if (name.Length <= extensionDotIndex + 1)
+        {
+            return false;
+        }
+
+        for (int i = hexStart; i < extensionDotIndex; i++)
+        {
+            if (!char.IsAsciiHexDigit(name[i]))
+            {
+                return false;
+            }
+        }
+
+        if (name[extensionDotIndex] != '.')
+        {
+            return false;
+        }
+
+        int extensionStart = extensionDotIndex + 1;
+        return extensionStart < name.Length && name.IndexOf('.', extensionStart) < 0;
+    }
+
+    /// <summary>
+    ///     For a legacy chapter staging file name
+    ///     (<see cref="IsLegacyPartialName" /> with a <c>.cbz</c> extension, case-insensitive, and a
+    ///     non-empty stem before the final <c>.part-</c>), derives the canonical sibling chapter
+    ///     archive file name <c>"{stem}.cbz"</c> in the same directory. Returns false for every other
+    ///     legacy staging name (including empty stems and non-<c>.cbz</c> extensions), which must
+    ///     never be treated as chapter cleanup candidates.
+    /// </summary>
+    public static bool TryGetLegacyPartialCanonicalSiblingName(
+        string name,
+        out string canonicalName
+    )
+    {
+        const string chapterExtension = ".cbz";
+        canonicalName = string.Empty;
+        if (string.IsNullOrEmpty(name) || !IsLegacyPartialName(name))
+        {
+            return false;
+        }
+
+        int markerIndex = name.LastIndexOf(".part-", StringComparison.Ordinal);
+        if (markerIndex <= 0)
+        {
+            return false;
+        }
+
+        int extensionDotIndex = markerIndex + ".part-".Length + 32;
+        string extension = name[extensionDotIndex..];
+        if (!string.Equals(extension, chapterExtension, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        canonicalName = string.Concat(name.AsSpan(0, markerIndex), chapterExtension);
+        return true;
     }
 
     /// <summary>
