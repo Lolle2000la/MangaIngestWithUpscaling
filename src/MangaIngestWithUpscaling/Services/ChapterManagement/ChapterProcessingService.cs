@@ -431,34 +431,5 @@ internal static class LibraryMutationValidation
     public static string? ValidateVersionedSnapshot(
         OriginalArchiveIndex? index,
         IReadOnlyCollection<string?> requiredRoots
-    )
-    {
-        if (index is null)
-        {
-            return "a fresh or provided original archive index is required";
-        }
-
-        string? staleReason = index.GetMutationStaleReason();
-        if (staleReason is not null)
-        {
-            return staleReason;
-        }
-
-        if (index.LibraryMutationVersions.Count == 0)
-        {
-            return "the original archive index is not versioned for the current library mutation state";
-        }
-
-        if (
-            !LibraryArchiveMutationGate.MutationVersionsCoverRoots(
-                index.LibraryMutationVersions,
-                requiredRoots
-            )
-        )
-        {
-            return "the original archive index does not carry mutation versions for the required library root(s)";
-        }
-
-        return null;
-    }
+    ) => OriginalArchiveIndex.ValidateVersionedSnapshot(index, requiredRoots);
 }

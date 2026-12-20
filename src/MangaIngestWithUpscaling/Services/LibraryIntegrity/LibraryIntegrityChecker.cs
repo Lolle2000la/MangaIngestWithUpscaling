@@ -107,7 +107,12 @@ public partial class LibraryIntegrityChecker(
     /// <summary>Number of usable mutation commit epochs created for this checker instance.</summary>
     internal int MutationEpochCreateCount => _counters.ReadEpochCreate();
 
-    /// <summary>Number of fresh original archive index loads performed for mutation epochs.</summary>
+    /// <summary>
+    /// Number of fresh original archive index loads performed for mutation epochs. In scenarios
+    /// that reuse one mutation batch this is the exact epoch-load count (one per batch). It does
+    /// not include cached-index republication reloads after a batch commits: those are separate
+    /// and stay bounded rather than per chapter.
+    /// </summary>
     internal long MutationEpochOriginalIndexLoadCount => _counters.ReadEpochIndexLoad();
 
     /// <summary>Number of fresh all-root filename map builds performed inside mutation epochs.</summary>
@@ -120,6 +125,25 @@ public partial class LibraryIntegrityChecker(
     /// <summary>Number of row candidates evaluated by moved-original conflict detection.</summary>
     internal long MovedOriginalConflictRowEvaluationCount =>
         _counters.ReadMovedOriginalConflictRowEvaluations();
+
+    /// <summary>
+    /// Number of full library chapter-snapshot loads performed for orphan scans: the initial
+    /// snapshot load plus any fail-closed full reload after the snapshot was marked dirty.
+    /// </summary>
+    internal long OrphanSnapshotFullReloadCount => _counters.ReadOrphanSnapshotFullReload();
+
+    /// <summary>
+    /// Number of chapter rows read into an orphan scan snapshot, across the initial load, any
+    /// full reloads and targeted delta refreshes.
+    /// </summary>
+    internal long OrphanSnapshotRowsLoadedCount => _counters.ReadOrphanSnapshotRowsLoaded();
+
+    /// <summary>
+    /// Number of targeted chapter-key refresh queries applied to an orphan scan snapshot
+    /// (fresh lookups by id, relative path or manga/file-name key plus fresh slow-path checks).
+    /// </summary>
+    internal long OrphanSnapshotTargetedRefreshCount =>
+        _counters.ReadOrphanSnapshotTargetedRefresh();
 
     /// <summary>Number of recursive filename-map builds for <paramref name="root" />.</summary>
     internal int GetFilenameMapBuildCount(string root) => _counters.GetFilenameMapBuildCount(root);
@@ -135,6 +159,9 @@ public partial class LibraryIntegrityChecker(
         private long _epochFilenameMapBuild;
         private long _ownershipSnapshotBuild;
         private long _movedOriginalConflictRowEvaluations;
+        private long _orphanSnapshotFullReload;
+        private long _orphanSnapshotRowsLoaded;
+        private long _orphanSnapshotTargetedRefresh;
         private readonly ConcurrentDictionary<string, int> _filenameMapBuildsByRoot = new(
             StringComparer.Ordinal
         );
@@ -178,6 +205,20 @@ public partial class LibraryIntegrityChecker(
         public void IncrementMovedOriginalConflictRowEvaluation() =>
             Interlocked.Increment(ref _movedOriginalConflictRowEvaluations);
 
+        public void IncrementOrphanSnapshotFullReload() =>
+            Interlocked.Increment(ref _orphanSnapshotFullReload);
+
+        public void AddOrphanSnapshotRowsLoaded(int count)
+        {
+            if (count > 0)
+            {
+                Interlocked.Add(ref _orphanSnapshotRowsLoaded, count);
+            }
+        }
+
+        public void IncrementOrphanSnapshotTargetedRefresh() =>
+            Interlocked.Increment(ref _orphanSnapshotTargetedRefresh);
+
         public int ReadEpochCreate() => Volatile.Read(ref _epochCreate);
 
         public long ReadEpochIndexLoad() => Interlocked.Read(ref _epochIndexLoad);
@@ -188,6 +229,15 @@ public partial class LibraryIntegrityChecker(
 
         public long ReadMovedOriginalConflictRowEvaluations() =>
             Interlocked.Read(ref _movedOriginalConflictRowEvaluations);
+
+        public long ReadOrphanSnapshotFullReload() =>
+            Interlocked.Read(ref _orphanSnapshotFullReload);
+
+        public long ReadOrphanSnapshotRowsLoaded() =>
+            Interlocked.Read(ref _orphanSnapshotRowsLoaded);
+
+        public long ReadOrphanSnapshotTargetedRefresh() =>
+            Interlocked.Read(ref _orphanSnapshotTargetedRefresh);
     }
 
     /// <inheritdoc/>
@@ -1022,6 +1072,12 @@ public partial class LibraryIntegrityChecker(
         private OriginalArchiveIndex? _index;
         private long _generation;
 
+        private static bool IsFreshCachedIndex(OriginalArchiveIndex? index) =>
+            index is not null
+            && index.IsComplete
+            && !index.IsStale
+            && index.GetMutationStaleReason() is null;
+
         public async Task<OriginalArchiveIndex> GetAsync(
             Func<CancellationToken, Task<OriginalArchiveIndex>> load,
             CancellationToken cancellationToken
@@ -1034,13 +1090,9 @@ public partial class LibraryIntegrityChecker(
                 lock (_sync)
                 {
                     current = _index;
-                    if (
-                        current is not null
-                        && !current.IsStale
-                        && (!current.IsComplete || current.GetMutationStaleReason() is null)
-                    )
+                    if (IsFreshCachedIndex(current))
                     {
-                        return current;
+                        return current!;
                     }
 
                     observedGeneration = _generation;
@@ -1052,13 +1104,9 @@ public partial class LibraryIntegrityChecker(
                     lock (_sync)
                     {
                         current = _index;
-                        if (
-                            current is not null
-                            && !current.IsStale
-                            && (!current.IsComplete || current.GetMutationStaleReason() is null)
-                        )
+                        if (IsFreshCachedIndex(current))
                         {
-                            return current;
+                            return current!;
                         }
 
                         observedGeneration = _generation;
@@ -1821,15 +1869,16 @@ public partial class LibraryIntegrityChecker(
         LibraryScanCache.LibraryMutationCommitEpoch epoch,
         OriginalArchiveIndex index,
         int ownerChapterId,
-        params string?[] candidatePaths
+        params (string? CandidatePath, bool TargetsOwnOriginal)[] candidates
     )
     {
-        foreach (string? candidatePath in candidatePaths)
+        foreach ((string? candidatePath, bool targetsOwnOriginal) in candidates)
         {
             string? conflict = epoch.FindMovedOriginalConflict(
                 candidatePath,
                 index,
-                ownerChapterId
+                ownerChapterId,
+                targetsOwnOriginal
             );
             if (conflict is not null)
             {
@@ -2041,8 +2090,8 @@ public partial class LibraryIntegrityChecker(
                 epoch,
                 currentIndex,
                 ownerChapterId,
-                sourcePath,
-                preservedTargetPath
+                (sourcePath, sourceTargetsOwnOriginal),
+                (preservedTargetPath, preservedTargetTargetsOwnOriginal)
             );
             if (movedConflict is not null)
             {
@@ -2078,7 +2127,6 @@ public partial class LibraryIntegrityChecker(
                 ? ArchiveMutationProtectionMode.OwnOriginal
                 : ArchiveMutationProtectionMode.Distinct;
 
-            epoch.Batch.MarkMutationStarting();
             bool deleted = ArchiveFileSafety.TryDeleteDuplicateFile(
                 sourcePath,
                 preservedTargetPath,
@@ -2228,13 +2276,21 @@ public partial class LibraryIntegrityChecker(
                         sourcePath,
                         epochIndex,
                         ownerChapterId,
-                        ownerChapterId
+                        ownerChapterId,
+                        operationTargetsOwnOriginal: sourceUsesOwnOrDistinctCandidateGuard
+                            && targetTargetsOwnOriginal
                     )
-                    : epoch.FindMovedOriginalConflict(sourcePath, epochIndex, ownerChapterId);
+                    : epoch.FindMovedOriginalConflict(
+                        sourcePath,
+                        epochIndex,
+                        ownerChapterId,
+                        sourceTargetsOwnOriginal
+                    );
             movedConflict ??= epoch.FindMovedOriginalConflict(
                 targetPath,
                 epochIndex,
-                ownerChapterId
+                ownerChapterId,
+                targetTargetsOwnOriginal
             );
             if (movedConflict is not null)
             {
@@ -2378,7 +2434,7 @@ public partial class LibraryIntegrityChecker(
                     && !string.IsNullOrEmpty(targetDirectory)
                 )
                 {
-                    TryDeleteEmptyDirectoryCreatedByOperation(targetDirectory);
+                    TryDeleteEmptyDirectoryCreatedByOperation(targetDirectory, libraryRoot, logger);
                 }
             }
         }
@@ -2388,22 +2444,17 @@ public partial class LibraryIntegrityChecker(
         }
     }
 
-    private static void TryDeleteEmptyDirectoryCreatedByOperation(string directory)
+    private static void TryDeleteEmptyDirectoryCreatedByOperation(
+        string directory,
+        string? libraryRoot,
+        ILogger logger
+    )
     {
-        try
-        {
-            if (
-                Directory.Exists(directory)
-                && !Directory.EnumerateFileSystemEntries(directory).Any()
-            )
-            {
-                Directory.Delete(directory, recursive: false);
-            }
-        }
-        catch
-        {
-            // Preserving a non-empty or concurrently repurposed directory is fail-closed.
-        }
+        EmptyDirectoryCleanup.DeleteIfEmpty(
+            directory,
+            logger,
+            string.IsNullOrWhiteSpace(libraryRoot) ? null : new[] { libraryRoot }
+        );
     }
 
     /// <summary>
@@ -2503,7 +2554,12 @@ public partial class LibraryIntegrityChecker(
             return false;
         }
 
-        string? movedConflict = epoch.FindMovedOriginalConflict(path, currentIndex, ownerChapterId);
+        string? movedConflict = epoch.FindMovedOriginalConflict(
+            path,
+            currentIndex,
+            ownerChapterId,
+            operationTargetsOwnOriginal
+        );
         if (movedConflict is not null)
         {
             logger.LogWarning(
@@ -2717,7 +2773,8 @@ public partial class LibraryIntegrityChecker(
             string? movedConflict = epoch.FindMovedOriginalConflict(
                 path,
                 currentIndex,
-                ownerChapterId
+                ownerChapterId,
+                operationTargetsOwnOriginal
             );
             if (movedConflict is not null)
             {
@@ -3040,7 +3097,8 @@ public partial class LibraryIntegrityChecker(
             string? movedConflict = epoch.FindMovedOriginalConflict(
                 filePath,
                 currentIndex,
-                ownerChapterId
+                ownerChapterId,
+                operationTargetsOwnOriginal
             );
             if (movedConflict is not null)
             {
@@ -4688,32 +4746,8 @@ public partial class LibraryIntegrityChecker(
 
             private bool IsIndexCurrentLocked(OriginalArchiveIndex? index)
             {
-                if (index is null || index.IsStale || !index.IsComplete)
-                {
-                    return false;
-                }
-
                 string?[] roots = [_library.NotUpscaledLibraryPath, _library.UpscaledLibraryPath];
-                if (
-                    !LibraryArchiveMutationGate.MutationVersionsCoverRoots(
-                        index.LibraryMutationVersions,
-                        roots
-                    )
-                )
-                {
-                    return false;
-                }
-
-                if (
-                    LibraryArchiveMutationGate.HasMutationVersionChanged(
-                        index.LibraryMutationVersions
-                    )
-                )
-                {
-                    return false;
-                }
-
-                return true;
+                return OriginalArchiveIndex.TryValidateVersionedSnapshot(index, roots, out _);
             }
 
             /// <summary>
@@ -4977,33 +5011,38 @@ public partial class LibraryIntegrityChecker(
             public string? FindMovedOriginalConflict(
                 string? candidatePath,
                 OriginalArchiveIndex index,
-                int ownerChapterId
+                int ownerChapterId,
+                bool operationTargetsOwnOriginal = false
             ) =>
                 FindMovedOriginalConflictCore(
                     candidatePath,
                     index,
                     ignoredRowChapterId: null,
-                    ownerChapterId
+                    ownerChapterId,
+                    operationTargetsOwnOriginal
                 );
 
             public string? FindMovedOriginalConflictIgnoringChapter(
                 string? candidatePath,
                 OriginalArchiveIndex index,
                 int ignoredRowChapterId,
-                int ownerChapterId
+                int ownerChapterId,
+                bool operationTargetsOwnOriginal = false
             ) =>
                 FindMovedOriginalConflictCore(
                     candidatePath,
                     index,
                     ignoredRowChapterId > 0 ? ignoredRowChapterId : null,
-                    ownerChapterId
+                    ownerChapterId,
+                    operationTargetsOwnOriginal
                 );
 
             private string? FindMovedOriginalConflictCore(
                 string? candidatePath,
                 OriginalArchiveIndex index,
                 int? ignoredRowChapterId,
-                int ownerChapterId
+                int ownerChapterId,
+                bool operationTargetsOwnOriginal
             )
             {
                 if (string.IsNullOrWhiteSpace(candidatePath) || index is null)
@@ -5209,8 +5248,32 @@ public partial class LibraryIntegrityChecker(
                     normalizedCandidate,
                     excludedChapterId: null
                 );
-                if (aliasResult.Status != OriginalAliasStatus.NoMatch)
+                if (aliasResult.Status == OriginalAliasStatus.Unverifiable)
                 {
+                    return $"candidate '{candidatePath}' could not be verified as distinct from protected original archive paths ({aliasResult.UnverifiableReason ?? "the original archive index could not be verified"}); refusing to mutate";
+                }
+
+                if (aliasResult.Status == OriginalAliasStatus.Match)
+                {
+                    OriginalArchiveEntry? matchedEntry = aliasResult.MatchedEntry;
+                    bool ownedByOperation =
+                        matchedEntry is not null
+                        && (
+                            (
+                                ignoredRowChapterId is int ignored
+                                && matchedEntry.ChapterId == ignored
+                            )
+                            || (
+                                operationTargetsOwnOriginal
+                                && ownerChapterId > 0
+                                && matchedEntry.ChapterId == ownerChapterId
+                            )
+                        );
+                    if (!ownedByOperation)
+                    {
+                        return $"candidate '{candidatePath}' matches protected original archive path '{matchedEntry?.Path ?? "(unknown)"}' owned by chapter {matchedEntry?.ChapterId.ToString() ?? "unknown"}; refusing to mutate";
+                    }
+
                     return null;
                 }
 
@@ -8303,7 +8366,8 @@ public partial class LibraryIntegrityChecker(
                 string? movedConflict = rebindEpoch.FindMovedOriginalConflict(
                     canonicalOriginal,
                     rebindIndex,
-                    chapter.Id
+                    chapter.Id,
+                    operationTargetsOwnOriginal: true
                 );
                 if (movedConflict is not null)
                 {
@@ -9481,8 +9545,8 @@ public partial class LibraryIntegrityChecker(
                 epoch,
                 currentIndex,
                 ownerChapterId,
-                sourcePath,
-                targetPath
+                (sourcePath, false),
+                (targetPath, false)
             );
             if (movedConflict is not null)
             {
@@ -10422,6 +10486,7 @@ public partial class LibraryIntegrityChecker(
                 orphanContext,
                 library,
                 libraryMangas,
+                _counters,
                 cancellationToken
             );
 
@@ -10451,7 +10516,34 @@ public partial class LibraryIntegrityChecker(
                 }
                 catch (Exception ex)
                 {
-                    snapshot.MarkDirty();
+                    DetachUncertainTrackedChapters(orphanContext);
+                    try
+                    {
+                        Manga? catchManga = null;
+                        try
+                        {
+                            List<Manga> catchMatches = snapshot.ResolveAssociation(group);
+                            catchManga = catchMatches.Count == 1 ? catchMatches[0] : null;
+                        }
+                        catch
+                        {
+                            catchManga = null;
+                        }
+
+                        await snapshot.RefreshChapterKeysAsync(
+                            orphanContext,
+                            library,
+                            group.CanonicalRelativePath,
+                            catchManga?.Id,
+                            group.OriginalChapter?.FileName ?? group.UpscaledChapter?.FileName,
+                            cancellationToken
+                        );
+                    }
+                    catch
+                    {
+                        snapshot.MarkDirty();
+                    }
+
                     logger.LogError(
                         ex,
                         "Failed to process orphaned chapter group with canonical path '{CanonicalPath}'",
@@ -10572,6 +10664,7 @@ public partial class LibraryIntegrityChecker(
     {
         private readonly OrphanMangaAssociationIndex _associationIndex;
         private readonly Dictionary<int, Manga> _mangasById;
+        private readonly IntegrityCounters _counters;
         private Dictionary<int, ChapterSnapshot> _byId = new();
         private Dictionary<string, List<ChapterSnapshot>> _byRelativePath = new(
             StringComparer.Ordinal
@@ -10581,13 +10674,15 @@ public partial class LibraryIntegrityChecker(
 
         private OrphanScanSnapshot(
             IReadOnlyList<Manga> libraryMangas,
-            List<ChapterSnapshot> chapters
+            List<ChapterSnapshot> chapters,
+            IntegrityCounters counters
         )
         {
             _associationIndex = new OrphanMangaAssociationIndex(libraryMangas);
             _mangasById = libraryMangas
                 .GroupBy(manga => manga.Id)
                 .ToDictionary(group => group.Key, group => group.First());
+            _counters = counters;
             ApplyRows(chapters);
         }
 
@@ -10597,6 +10692,7 @@ public partial class LibraryIntegrityChecker(
             ApplicationDbContext context,
             Library library,
             IReadOnlyList<Manga> libraryMangas,
+            IntegrityCounters counters,
             CancellationToken cancellationToken
         )
         {
@@ -10605,7 +10701,9 @@ public partial class LibraryIntegrityChecker(
                 library,
                 cancellationToken
             );
-            return new OrphanScanSnapshot(libraryMangas, chapters);
+            counters.IncrementOrphanSnapshotFullReload();
+            counters.AddOrphanSnapshotRowsLoaded(chapters.Count);
+            return new OrphanScanSnapshot(libraryMangas, chapters, counters);
         }
 
         private static async Task<List<ChapterSnapshot>> LoadChapterSnapshotsAsync(
@@ -10654,11 +10752,254 @@ public partial class LibraryIntegrityChecker(
                 library,
                 cancellationToken
             );
+            _counters.IncrementOrphanSnapshotFullReload();
+            _counters.AddOrphanSnapshotRowsLoaded(chapters.Count);
             ApplyRows(chapters);
             Dirty = false;
         }
 
         public void MarkDirty() => Dirty = true;
+
+        /// <summary>
+        /// Applies rows fetched by a targeted relative-path query to the snapshot delta: stale
+        /// entries under the queried path that the fresh rows no longer contain are removed and
+        /// every fresh row is upserted.
+        /// </summary>
+        public void ApplyTargetedRelativePathRefresh(
+            string relativePath,
+            IReadOnlyList<ChapterSnapshot> freshRows
+        )
+        {
+            _counters.IncrementOrphanSnapshotTargetedRefresh();
+            _counters.AddOrphanSnapshotRowsLoaded(freshRows.Count);
+            ReplaceRelativePathBucket(relativePath, freshRows);
+        }
+
+        /// <summary>
+        /// Applies rows fetched by a targeted manga/file-name query to the snapshot delta.
+        /// </summary>
+        public void ApplyTargetedMangaFileNameRefresh(
+            int mangaId,
+            string fileName,
+            IReadOnlyList<ChapterSnapshot> freshRows
+        )
+        {
+            _counters.IncrementOrphanSnapshotTargetedRefresh();
+            _counters.AddOrphanSnapshotRowsLoaded(freshRows.Count);
+            ReplaceMangaFileNameBucket(mangaId, fileName, freshRows);
+        }
+
+        public void RemoveChapter(int chapterId)
+        {
+            if (_byId.Remove(chapterId, out ChapterSnapshot? existing))
+            {
+                RemoveFromMaps(existing);
+            }
+        }
+
+        /// <summary>
+        /// Refreshes one chapter row by id with a single targeted query and applies the result to
+        /// the delta (removing the entry when the row no longer exists in this library).
+        /// </summary>
+        public async Task RefreshChapterByIdAsync(
+            ApplicationDbContext context,
+            Library library,
+            int chapterId,
+            CancellationToken cancellationToken
+        )
+        {
+            _counters.IncrementOrphanSnapshotTargetedRefresh();
+            var rows = await context
+                .Chapters.AsNoTracking()
+                .Where(c => c.Id == chapterId && c.Manga.LibraryId == library.Id)
+                .Select(c => new
+                {
+                    c.Id,
+                    c.MangaId,
+                    c.RelativePath,
+                    c.FileName,
+                    c.IsUpscaled,
+                    c.UpscalerProfileId,
+                })
+                .ToListAsync(cancellationToken);
+            _counters.AddOrphanSnapshotRowsLoaded(rows.Count);
+            if (rows.Count == 0)
+            {
+                RemoveChapter(chapterId);
+                return;
+            }
+
+            foreach (var row in rows)
+            {
+                Upsert(
+                    new ChapterSnapshot(
+                        row.Id,
+                        row.MangaId,
+                        row.RelativePath,
+                        row.FileName,
+                        row.IsUpscaled,
+                        row.UpscalerProfileId
+                    )
+                );
+            }
+        }
+
+        /// <summary>
+        /// Runs targeted fresh queries for the group's chapter keys (canonical relative path and
+        /// when known the manga/file-name key) and applies the returned rows to the delta.
+        /// </summary>
+        public async Task RefreshChapterKeysAsync(
+            ApplicationDbContext context,
+            Library library,
+            string relativePath,
+            int? mangaId,
+            string? fileName,
+            CancellationToken cancellationToken
+        )
+        {
+            List<ChapterSnapshot> freshExact = await QueryByRelativePathAsync(
+                context,
+                library,
+                relativePath,
+                cancellationToken
+            );
+            ApplyTargetedRelativePathRefresh(relativePath, freshExact);
+
+            if (!string.IsNullOrEmpty(fileName) && mangaId is int scopedMangaId)
+            {
+                List<ChapterSnapshot> freshFileName = await QueryByMangaFileNameAsync(
+                    context,
+                    library,
+                    scopedMangaId,
+                    fileName,
+                    cancellationToken
+                );
+                ApplyTargetedMangaFileNameRefresh(scopedMangaId, fileName, freshFileName);
+            }
+        }
+
+        private static async Task<List<ChapterSnapshot>> QueryByRelativePathAsync(
+            ApplicationDbContext context,
+            Library library,
+            string relativePath,
+            CancellationToken cancellationToken
+        )
+        {
+            var rows = await context
+                .Chapters.AsNoTracking()
+                .Where(c => c.Manga.LibraryId == library.Id && c.RelativePath == relativePath)
+                .Select(c => new
+                {
+                    c.Id,
+                    c.MangaId,
+                    c.RelativePath,
+                    c.FileName,
+                    c.IsUpscaled,
+                    c.UpscalerProfileId,
+                })
+                .ToListAsync(cancellationToken);
+            return rows.Select(row => new ChapterSnapshot(
+                    row.Id,
+                    row.MangaId,
+                    row.RelativePath,
+                    row.FileName,
+                    row.IsUpscaled,
+                    row.UpscalerProfileId
+                ))
+                .ToList();
+        }
+
+        private static async Task<List<ChapterSnapshot>> QueryByMangaFileNameAsync(
+            ApplicationDbContext context,
+            Library library,
+            int mangaId,
+            string fileName,
+            CancellationToken cancellationToken
+        )
+        {
+            var rows = await context
+                .Chapters.AsNoTracking()
+                .Where(c =>
+                    c.Manga.LibraryId == library.Id
+                    && c.MangaId == mangaId
+                    && c.FileName == fileName
+                )
+                .Select(c => new
+                {
+                    c.Id,
+                    c.MangaId,
+                    c.RelativePath,
+                    c.FileName,
+                    c.IsUpscaled,
+                    c.UpscalerProfileId,
+                })
+                .ToListAsync(cancellationToken);
+            return rows.Select(row => new ChapterSnapshot(
+                    row.Id,
+                    row.MangaId,
+                    row.RelativePath,
+                    row.FileName,
+                    row.IsUpscaled,
+                    row.UpscalerProfileId
+                ))
+                .ToList();
+        }
+
+        private void ReplaceRelativePathBucket(
+            string relativePath,
+            IReadOnlyList<ChapterSnapshot> freshRows
+        )
+        {
+            if (
+                _byRelativePath.TryGetValue(relativePath, out List<ChapterSnapshot>? existing)
+                && existing.Count > 0
+            )
+            {
+                HashSet<int> freshIds = freshRows.Select(row => row.Id).ToHashSet();
+                foreach (ChapterSnapshot snapshot in existing.ToArray())
+                {
+                    if (!freshIds.Contains(snapshot.Id))
+                    {
+                        RemoveChapter(snapshot.Id);
+                    }
+                }
+            }
+
+            foreach (ChapterSnapshot row in freshRows)
+            {
+                Upsert(row);
+            }
+        }
+
+        private void ReplaceMangaFileNameBucket(
+            int mangaId,
+            string fileName,
+            IReadOnlyList<ChapterSnapshot> freshRows
+        )
+        {
+            if (
+                _byMangaFileName.TryGetValue(
+                    (mangaId, fileName),
+                    out List<ChapterSnapshot>? existing
+                )
+                && existing.Count > 0
+            )
+            {
+                HashSet<int> freshIds = freshRows.Select(row => row.Id).ToHashSet();
+                foreach (ChapterSnapshot snapshot in existing.ToArray())
+                {
+                    if (!freshIds.Contains(snapshot.Id))
+                    {
+                        RemoveChapter(snapshot.Id);
+                    }
+                }
+            }
+
+            foreach (ChapterSnapshot row in freshRows)
+            {
+                Upsert(row);
+            }
+        }
 
         public Manga? FindManga(int mangaId) =>
             _mangasById.TryGetValue(mangaId, out Manga? manga) ? manga : null;
@@ -11029,7 +11370,21 @@ public partial class LibraryIntegrityChecker(
                 || !ChapterMatchesSnapshot(trackedChapter, candidateSnapshot)
             )
             {
-                snapshot.MarkDirty();
+                DetachTrackedChapterIfUncertain(context, trackedChapter);
+                await snapshot.RefreshChapterByIdAsync(
+                    context,
+                    library,
+                    candidateSnapshot.Id,
+                    cancellationToken
+                );
+                await snapshot.RefreshChapterKeysAsync(
+                    context,
+                    library,
+                    group.CanonicalRelativePath,
+                    resolvedManga.Id,
+                    groupFileName,
+                    cancellationToken
+                );
                 logger.LogWarning(
                     "Skipping orphaned chapter group '{CanonicalPath}' (file '{FileName}') because the existing chapter row changed or disappeared before reconciliation. Leaving everything untouched.",
                     group.CanonicalRelativePath,
@@ -11043,13 +11398,15 @@ public partial class LibraryIntegrityChecker(
                 library,
                 group,
                 lookup,
+                snapshot,
                 associatedManga,
                 groupFileName,
                 cancellationToken
             );
             if (freshCheck.StaleOrAmbiguous)
             {
-                snapshot.MarkDirty();
+                // VerifySlowPathChapterLookupAsync already applied the fresh rows it queried to
+                // the snapshot delta; the group is skipped (fail closed) without a full reload.
                 logger.LogWarning(
                     "Skipping orphaned chapter group '{CanonicalPath}' (file '{FileName}') because the chapter lookup changed or became ambiguous before mutation. Leaving everything untouched.",
                     group.CanonicalRelativePath,
@@ -11064,7 +11421,14 @@ public partial class LibraryIntegrityChecker(
                 .FirstOrDefaultAsync(m => m.Id == resolvedManga.Id, cancellationToken);
             if (trackedManga is null)
             {
-                snapshot.MarkDirty();
+                await snapshot.RefreshChapterKeysAsync(
+                    context,
+                    library,
+                    group.CanonicalRelativePath,
+                    resolvedManga.Id,
+                    groupFileName,
+                    cancellationToken
+                );
                 logger.LogWarning(
                     "Skipping orphaned chapter group '{CanonicalPath}' (file '{FileName}') because its manga row could not be tracked for mutation. Leaving everything untouched.",
                     group.CanonicalRelativePath,
@@ -11084,13 +11448,13 @@ public partial class LibraryIntegrityChecker(
                 scanCache,
                 cancellationToken
             );
-            RememberReconciledChapter(context, snapshot, trackedChapter);
-            if (reconciled)
-            {
-                // Changed or failed/ambiguous outcomes are conservatively re-read for the next
-                // orphan group from the fresh database state.
-                snapshot.MarkDirty();
-            }
+            await RememberReconciledChapterAsync(
+                context,
+                library,
+                snapshot,
+                trackedChapter,
+                cancellationToken
+            );
 
             return reconciled;
         }
@@ -11130,13 +11494,15 @@ public partial class LibraryIntegrityChecker(
             library,
             group,
             lookup,
+            snapshot,
             associatedManga,
             groupFileName,
             cancellationToken
         );
         if (createCheck.StaleOrAmbiguous)
         {
-            snapshot.MarkDirty();
+            // VerifySlowPathChapterLookupAsync already applied the fresh rows it queried to the
+            // snapshot delta; skip creation (fail closed) without a full reload.
             logger.LogWarning(
                 "Skipping creation for orphaned chapter group '{CanonicalPath}' (file '{FileName}') because the chapter lookup changed or became ambiguous before creation. Leaving everything untouched.",
                 group.CanonicalRelativePath,
@@ -11151,7 +11517,14 @@ public partial class LibraryIntegrityChecker(
             .FirstOrDefaultAsync(m => m.Id == associatedManga.Id, cancellationToken);
         if (createManga is null)
         {
-            snapshot.MarkDirty();
+            await snapshot.RefreshChapterKeysAsync(
+                context,
+                library,
+                group.CanonicalRelativePath,
+                associatedManga.Id,
+                groupFileName,
+                cancellationToken
+            );
             logger.LogWarning(
                 "Skipping creation for orphaned chapter group '{CanonicalPath}' (file '{FileName}') because its manga row could not be tracked. Leaving everything untouched.",
                 group.CanonicalRelativePath,
@@ -11160,21 +11533,30 @@ public partial class LibraryIntegrityChecker(
             return false;
         }
 
-        bool created = await CreateChapterEntityForOrphanedChapterGroupAsync(
-            context,
-            library,
-            group,
-            createManga,
-            scanCache,
-            snapshot,
-            cancellationToken
-        );
-        if (!created)
+        OrphanChapterCreationOutcome creation =
+            await CreateChapterEntityForOrphanedChapterGroupAsync(
+                context,
+                library,
+                group,
+                createManga,
+                scanCache,
+                snapshot,
+                cancellationToken
+            );
+        if (creation == OrphanChapterCreationOutcome.DbMutationUncertain)
         {
-            snapshot.MarkDirty();
+            DetachUncertainTrackedChapters(context);
+            await snapshot.RefreshChapterKeysAsync(
+                context,
+                library,
+                group.CanonicalRelativePath,
+                associatedManga.Id,
+                groupFileName,
+                cancellationToken
+            );
         }
 
-        return created;
+        return creation == OrphanChapterCreationOutcome.Created;
     }
 
     private static bool ChapterMatchesSnapshot(Chapter chapter, ChapterSnapshot snapshot) =>
@@ -11199,10 +11581,58 @@ public partial class LibraryIntegrityChecker(
             chapter.UpscalerProfileId
         );
 
-    private static void RememberReconciledChapter(
+    private static void DetachTrackedChapterIfUncertain(
         ApplicationDbContext context,
+        Chapter? chapter
+    )
+    {
+        if (chapter is null)
+        {
+            return;
+        }
+
+        try
+        {
+            EntityState state = context.Entry(chapter).State;
+            if (state is EntityState.Added or EntityState.Modified or EntityState.Deleted)
+            {
+                context.Entry(chapter).State = EntityState.Detached;
+            }
+        }
+        catch
+        {
+            // Best effort; the caller refreshes the snapshot from fresh database rows.
+        }
+    }
+
+    private static void DetachUncertainTrackedChapters(ApplicationDbContext context)
+    {
+        try
+        {
+            foreach (
+                Microsoft.EntityFrameworkCore.ChangeTracking.EntityEntry<Chapter> entry in context
+                    .ChangeTracker.Entries<Chapter>()
+                    .ToList()
+            )
+            {
+                if (entry.State is EntityState.Added or EntityState.Modified or EntityState.Deleted)
+                {
+                    entry.State = EntityState.Detached;
+                }
+            }
+        }
+        catch
+        {
+            // Best effort; snapshot refresh and fail-closed checks still guard later groups.
+        }
+    }
+
+    private static async Task RememberReconciledChapterAsync(
+        ApplicationDbContext context,
+        Library library,
         OrphanScanSnapshot snapshot,
-        Chapter chapter
+        Chapter chapter,
+        CancellationToken cancellationToken
     )
     {
         try
@@ -11211,11 +11641,14 @@ public partial class LibraryIntegrityChecker(
             if (state is EntityState.Unchanged or EntityState.Detached)
             {
                 snapshot.Upsert(ToChapterSnapshot(chapter));
+                return;
             }
-            else
-            {
-                snapshot.MarkDirty();
-            }
+
+            // Modified/Added/Deleted tracked state is uncertain: detach the entity so later
+            // tracked queries and saves observe fresh database state, then refresh only this
+            // chapter row instead of reloading the whole snapshot.
+            context.Entry(chapter).State = EntityState.Detached;
+            await snapshot.RefreshChapterByIdAsync(context, library, chapter.Id, cancellationToken);
         }
         catch
         {
@@ -11228,6 +11661,7 @@ public partial class LibraryIntegrityChecker(
         Library library,
         ChapterGroup group,
         OrphanChapterLookup lookup,
+        OrphanScanSnapshot snapshot,
         Manga? associatedManga,
         string? groupFileName,
         CancellationToken cancellationToken
@@ -11258,6 +11692,7 @@ public partial class LibraryIntegrityChecker(
                 row.UpscalerProfileId
             ))
             .ToList();
+        snapshot.ApplyTargetedRelativePathRefresh(group.CanonicalRelativePath, freshExact);
         if (freshExact.Count > 1)
         {
             return new SlowPathLookupCheck(StaleOrAmbiguous: true, UniqueFileNameMatch: false);
@@ -11312,6 +11747,11 @@ public partial class LibraryIntegrityChecker(
                     row.UpscalerProfileId
                 ))
                 .ToList();
+            snapshot.ApplyTargetedMangaFileNameRefresh(
+                scopedId,
+                groupFileName!,
+                freshFileNameMatches
+            );
         }
 
         if (lookup.Snapshot != null && lookup.ExactPathMatch)
@@ -11783,7 +12223,8 @@ public partial class LibraryIntegrityChecker(
                             string? movedConflict = rebindEpoch.FindMovedOriginalConflict(
                                 canonicalOriginalPath,
                                 rebindIndex,
-                                chapter.Id
+                                chapter.Id,
+                                operationTargetsOwnOriginal: true
                             );
                             if (movedConflict is not null)
                             {
@@ -12491,9 +12932,11 @@ public partial class LibraryIntegrityChecker(
                 )
                 {
                     // Intentional behavior change: a known healthy upscaled group whose row has no
-                    // stored upscaler profile no longer opens the archive eagerly here. Profile
-                    // detection is deferred until the slow path actually runs, so healthy scans do
-                    // zero archive opens for known groups.
+                    // stored upscaler profile does not open the archive eagerly here for profile
+                    // detection (`DetectUpscaledFileAsync` / `upscaler.json` probing). Profile
+                    // detection is deferred until the slow path actually runs; archive enumeration
+                    // and ComicInfo reads still happen in `FindAllChaptersAt` and metadata
+                    // handling, so a healthy scan is not completely free of archive reads.
                     group.DeferUpscalerProfileDetection = true;
                 }
 
@@ -12647,7 +13090,7 @@ public partial class LibraryIntegrityChecker(
     /// Creates a chapter entity for an orphaned chapter group, handling both original and upscaled variants.
     /// Moves files to correct locations, fixes metadata, and handles duplicate detection.
     /// </summary>
-    private async Task<bool> CreateChapterEntityForOrphanedChapterGroupAsync(
+    private async Task<OrphanChapterCreationOutcome> CreateChapterEntityForOrphanedChapterGroupAsync(
         ApplicationDbContext context,
         Library library,
         ChapterGroup group,
@@ -12657,6 +13100,7 @@ public partial class LibraryIntegrityChecker(
         CancellationToken cancellationToken
     )
     {
+        Chapter? addedChapter = null;
         try
         {
             if (group.OriginalChapter == null)
@@ -12665,7 +13109,7 @@ public partial class LibraryIntegrityChecker(
                     "Skipping upscaled-only orphan group '{CanonicalPath}': no original file to associate.",
                     group.CanonicalRelativePath
                 );
-                return false;
+                return OrphanChapterCreationOutcome.Refused;
             }
 
             string notRoot = library.NotUpscaledLibraryPath;
@@ -12694,7 +13138,7 @@ public partial class LibraryIntegrityChecker(
                     "Orphaned original '{SourcePath}' is an existing chapter's original path. Leaving it untouched and skipping chapter creation.",
                     originalChapter.RelativePath
                 );
-                return false;
+                return OrphanChapterCreationOutcome.Refused;
             }
 
             if (
@@ -12713,7 +13157,7 @@ public partial class LibraryIntegrityChecker(
                     "Orphaned original canonical target '{TargetPath}' is an existing chapter's original path. Leaving it untouched and skipping chapter creation.",
                     canonicalRelative
                 );
-                return false;
+                return OrphanChapterCreationOutcome.Refused;
             }
 
             async Task<bool> EnsureOriginalMetadataAsync(string archivePath)
@@ -12783,7 +13227,7 @@ public partial class LibraryIntegrityChecker(
                             originalChapter.RelativePath,
                             canonicalRelative
                         );
-                        return false;
+                        return OrphanChapterCreationOutcome.Refused;
                     }
 
                     if (File.Exists(sourceOriginalPath))
@@ -12804,7 +13248,7 @@ public partial class LibraryIntegrityChecker(
                             originalChapter.FileName,
                             sourceOriginalPath
                         );
-                        return false;
+                        return OrphanChapterCreationOutcome.Refused;
                     }
 
                     if (
@@ -12829,7 +13273,7 @@ public partial class LibraryIntegrityChecker(
                             originalChapter.RelativePath,
                             canonicalRelative
                         );
-                        return false;
+                        return OrphanChapterCreationOutcome.Refused;
                     }
 
                     logger.LogInformation(
@@ -12846,12 +13290,12 @@ public partial class LibraryIntegrityChecker(
                     originalChapter.FileName,
                     targetOriginalPath
                 );
-                return false;
+                return OrphanChapterCreationOutcome.Refused;
             }
 
             if (!await EnsureOriginalMetadataAsync(targetOriginalPath))
             {
-                return false;
+                return OrphanChapterCreationOutcome.Refused;
             }
 
             bool hasUpscaled = false;
@@ -13032,7 +13476,7 @@ public partial class LibraryIntegrityChecker(
                 && !await EnsureUpscaledMetadataAsync(finalUpscaledPath)
             )
             {
-                return false;
+                return OrphanChapterCreationOutcome.Refused;
             }
 
             var chapter = new Chapter
@@ -13061,13 +13505,14 @@ public partial class LibraryIntegrityChecker(
                     originalChapter.FileName,
                     manga.PrimaryTitle
                 );
-                return false;
+                return OrphanChapterCreationOutcome.Refused;
             }
 
             ActivateMutationBatchContext(createEpoch);
             try
             {
                 context.Chapters.Add(chapter);
+                addedChapter = chapter;
                 createEpoch.Batch.MarkMutationStarting();
                 try
                 {
@@ -13111,17 +13556,40 @@ public partial class LibraryIntegrityChecker(
                 library.Name
             );
 
-            return true;
+            return OrphanChapterCreationOutcome.Created;
         }
         catch (Exception ex)
         {
+            if (addedChapter is not null)
+            {
+                try
+                {
+                    if (context.Entry(addedChapter).State != EntityState.Detached)
+                    {
+                        context.Entry(addedChapter).State = EntityState.Detached;
+                    }
+                }
+                catch
+                {
+                    // Best effort; the caller also detaches uncertain tracked chapters and
+                    // refreshes the snapshot keys from fresh database rows.
+                }
+            }
+
             logger.LogError(
                 ex,
                 "Failed to create chapter entity for orphaned chapter group with canonical path '{CanonicalPath}'",
                 group.CanonicalRelativePath
             );
-            return false;
+            return OrphanChapterCreationOutcome.DbMutationUncertain;
         }
+    }
+
+    private enum OrphanChapterCreationOutcome
+    {
+        Created,
+        Refused,
+        DbMutationUncertain,
     }
 
     private sealed class OrphanChapterLookup

@@ -1497,17 +1497,12 @@ public partial class IngestProcessor(
             library,
             cancellationToken
         );
-        if (!loaded.IsComplete || loaded.IsStale || loaded.GetMutationStaleReason() is not null)
+        if (loaded.GetMutationStaleReason() is not null)
         {
             return loaded;
         }
 
-        if (
-            LibraryArchiveMutationGate.MutationVersionsCoverRoots(
-                loaded.LibraryMutationVersions,
-                requiredRoots
-            )
-        )
+        if (OriginalArchiveIndex.TryValidateVersionedSnapshot(loaded, requiredRoots, out _))
         {
             return loaded;
         }
@@ -2299,6 +2294,7 @@ public partial class IngestProcessor(
                     stagedPath,
                     sourceDuplicateSnapshot,
                     renamedUpscaled.FileName,
+                    ingestRootPath,
                     cancellationToken
                 );
 
@@ -2467,6 +2463,7 @@ public partial class IngestProcessor(
         string stagedPath,
         SourceDuplicateSnapshot? snapshot,
         string chapterFileName,
+        string ingestRootPath,
         CancellationToken cancellationToken
     )
     {
@@ -2520,12 +2517,52 @@ public partial class IngestProcessor(
                 return;
             }
 
-            string?[] roots = LibraryMutationValidation.ConfiguredRoots(library);
+            string? owningIngestRoot = await ResolveOwningIngestRootForCleanupAsync(
+                library,
+                sourcePath,
+                ingestRootPath,
+                cancellationToken
+            );
+            if (owningIngestRoot is null)
+            {
+                logger.LogWarning(
+                    "Published ingest upscaled chapter {FileName} to {TargetPath}, but the ingest source {SourcePath} is not owned by a configured ingest root that is distinct from the library roots for verified duplicate cleanup; source bytes were preserved.",
+                    chapterFileName,
+                    targetPath,
+                    sourcePath
+                );
+                return;
+            }
+
+            string?[] libraryRoots = LibraryMutationValidation.ConfiguredRoots(library);
+            string?[] sessionRoots = libraryRoots
+                .Concat([owningIngestRoot])
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
             LibraryMutationSession? session = await LibraryMutationSession.TryAcquireAsync(
-                roots,
+                sessionRoots,
                 snapshot: null,
-                freshOriginalsLoader: ct =>
-                    OriginalArchiveIndex.LoadForLibraryAsync(dbContext, library, ct),
+                freshOriginalsLoader: async ct =>
+                {
+                    OriginalArchiveIndex libraryIndex = await OriginalArchiveIndex
+                        .LoadForLibraryAsync(dbContext, library, ct)
+                        .ConfigureAwait(false);
+                    if (!libraryIndex.IsComplete)
+                    {
+                        return libraryIndex;
+                    }
+
+                    OriginalArchiveIndex ingestRootIndex = OriginalArchiveIndex.FromEntries(
+                        [],
+                        isComplete: true,
+                        libraryRoots: [owningIngestRoot]
+                    );
+                    return OriginalArchiveIndex.Combine(
+                        libraryIndex,
+                        ingestRootIndex,
+                        [owningIngestRoot]
+                    );
+                },
                 logger,
                 cancellationToken
             );
@@ -2554,7 +2591,9 @@ public partial class IngestProcessor(
                     fileSystem: fileSystem,
                     libraryRoot: library.UpscaledLibraryPath,
                     freshOriginalsLoader: null,
-                    heldLibraryBatch: session.Batch
+                    heldLibraryBatch: session.Batch,
+                    sourceRoot: owningIngestRoot,
+                    preservedTargetRoot: library.UpscaledLibraryPath
                 );
                 if (!deleted)
                 {
@@ -2577,6 +2616,112 @@ public partial class IngestProcessor(
                 sourcePath
             );
         }
+    }
+
+    /// <summary>
+    /// Resolves the configured ingest root that owns <paramref name="sourcePath" /> for verified
+    /// duplicate cleanup. The operation's ingest path context must be one of the library's
+    /// configured ingest roots, it must be the only configured ingest root containing the source,
+    /// and it must be proven distinct and non-overlapping against every configured library root.
+    /// Returns null (fail closed) otherwise.
+    /// </summary>
+    private async Task<string?> ResolveOwningIngestRootForCleanupAsync(
+        Library library,
+        string sourcePath,
+        string operationIngestRoot,
+        CancellationToken cancellationToken
+    )
+    {
+        if (
+            string.IsNullOrWhiteSpace(operationIngestRoot)
+            || !PhysicalPathResolver.TryNormalizeFullPath(
+                operationIngestRoot,
+                out string normalizedOperationRoot
+            )
+            || !ArchiveFileSafety.IsStrictlyUnderDirectoryBothWays(
+                sourcePath,
+                normalizedOperationRoot
+            )
+        )
+        {
+            return null;
+        }
+
+        if (!dbContext.Entry(library).Collection(l => l.IngestPaths).IsLoaded)
+        {
+            await dbContext
+                .Entry(library)
+                .Collection(l => l.IngestPaths)
+                .LoadAsync(cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        string[] configuredIngestRoots = library
+            .IngestPaths.Select(ingestPath => ingestPath.Path)
+            .Where(path => !string.IsNullOrWhiteSpace(path))
+            .ToArray();
+        bool operationRootConfigured = configuredIngestRoots.Any(configured =>
+            PhysicalPathResolver.TryNormalizeFullPath(configured, out string normalizedConfigured)
+            && string.Equals(
+                normalizedConfigured,
+                normalizedOperationRoot,
+                StringComparison.Ordinal
+            )
+        );
+        if (!operationRootConfigured)
+        {
+            return null;
+        }
+
+        string[] owningIngestRoots = configuredIngestRoots
+            .Where(configured =>
+                PhysicalPathResolver.TryNormalizeFullPath(
+                    configured,
+                    out string normalizedConfigured
+                )
+                && ArchiveFileSafety.IsStrictlyUnderDirectoryBothWays(
+                    sourcePath,
+                    normalizedConfigured
+                )
+            )
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        if (
+            owningIngestRoots.Length != 1
+            || !PhysicalPathResolver.TryNormalizeFullPath(
+                owningIngestRoots[0],
+                out string normalizedOwner
+            )
+            || !string.Equals(normalizedOwner, normalizedOperationRoot, StringComparison.Ordinal)
+        )
+        {
+            return null;
+        }
+
+        foreach (string? libraryRoot in LibraryMutationValidation.ConfiguredRoots(library))
+        {
+            if (
+                !ArchiveFileSafety.TryValidateDistinctNonOverlappingRoots(
+                    normalizedOperationRoot,
+                    libraryRoot,
+                    "ingest root",
+                    "library root",
+                    out _,
+                    out _,
+                    out string? rootFailure
+                )
+            )
+            {
+                logger.LogWarning(
+                    "Preserving ingest source {SourcePath} during verified duplicate cleanup: {Reason}.",
+                    sourcePath,
+                    rootFailure
+                );
+                return null;
+            }
+        }
+
+        return normalizedOperationRoot;
     }
 
     private static bool FileSystemEntryExists(IFileSystem fileSystem, string path)
@@ -3368,40 +3513,39 @@ public partial class IngestProcessor(
         CancellationToken cancellationToken
     )
     {
-        bool overlapsLibraryRoot = LibraryMutationValidation
-            .ConfiguredRoots(library)
-            .Any(root =>
+        string?[] roots = LibraryMutationValidation.ConfiguredRoots(library);
+        bool overlapsLibraryRoot = roots.Any(root =>
+        {
+            if (string.IsNullOrWhiteSpace(root))
             {
-                if (string.IsNullOrWhiteSpace(root))
-                {
-                    return false;
-                }
+                return false;
+            }
 
-                try
-                {
-                    return string.Equals(
-                            Path.GetFullPath(ingestPath),
-                            Path.GetFullPath(root),
-                            OperatingSystem.IsWindows()
-                                ? StringComparison.OrdinalIgnoreCase
-                                : StringComparison.Ordinal
-                        )
-                        || ArchiveFileSafety.IsStrictlyUnderDirectory(ingestPath, root)
-                        || ArchiveFileSafety.IsStrictlyUnderDirectory(root, ingestPath);
-                }
-                catch
-                {
-                    return true;
-                }
-            });
+            try
+            {
+                return string.Equals(
+                        Path.GetFullPath(ingestPath),
+                        Path.GetFullPath(root),
+                        OperatingSystem.IsWindows()
+                            ? StringComparison.OrdinalIgnoreCase
+                            : StringComparison.Ordinal
+                    )
+                    || ArchiveFileSafety.IsStrictlyUnderDirectory(ingestPath, root)
+                    || ArchiveFileSafety.IsStrictlyUnderDirectory(root, ingestPath);
+            }
+            catch
+            {
+                return true;
+            }
+        });
 
         if (!overlapsLibraryRoot)
         {
-            FileSystemHelpers.DeleteEmptySubfolders(ingestPath, logger);
+            EmptyDirectoryCleanup.DeleteEmptySubdirectories(ingestPath, logger, roots);
             return;
         }
 
-        if (!HasEmptySubdirectory(ingestPath))
+        if (!EmptyDirectoryCleanup.HasEmptySubdirectoryToDelete(ingestPath, roots))
         {
             return;
         }
@@ -3427,47 +3571,13 @@ public partial class IngestProcessor(
                 return;
             }
 
-            session.MarkMutationStarting();
-            FileSystemHelpers.DeleteEmptySubfolders(ingestPath, logger);
+            EmptyDirectoryCleanup.DeleteEmptySubdirectories(
+                ingestPath,
+                logger,
+                roots,
+                session.MarkMutationStarting
+            );
         }
-    }
-
-    private static bool HasEmptySubdirectory(string directoryPath)
-    {
-        if (!Directory.Exists(directoryPath))
-        {
-            return false;
-        }
-
-        try
-        {
-            foreach (string subdirectory in Directory.GetDirectories(directoryPath))
-            {
-                try
-                {
-                    if (!Directory.EnumerateFileSystemEntries(subdirectory).Any())
-                    {
-                        return true;
-                    }
-                }
-                catch
-                {
-                    return true;
-                }
-
-                if (HasEmptySubdirectory(subdirectory))
-                {
-                    return true;
-                }
-            }
-        }
-        catch
-        {
-            // Let the gated cleanup report and handle an unreadable directory.
-            return true;
-        }
-
-        return false;
     }
 
     private record ProcessedChapterInfo(

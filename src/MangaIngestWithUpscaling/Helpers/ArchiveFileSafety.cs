@@ -755,7 +755,9 @@ public static class ArchiveFileSafety
         ArchiveMutationProtectionMode sourceProtection = ArchiveMutationProtectionMode.Distinct,
         ArchiveMutationProtectionMode? preservedTargetProtection = null,
         bool invalidateProtectedOriginalsOnDelete = true,
-        CancellationToken cancellationToken = default
+        CancellationToken cancellationToken = default,
+        string? sourceRoot = null,
+        string? preservedTargetRoot = null
     )
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -766,7 +768,9 @@ public static class ArchiveFileSafety
                 libraryRoot,
                 heldLibraryBatch,
                 protectedOriginals,
-                out string? contextFailure
+                out string? contextFailure,
+                sourceRoot,
+                preservedTargetRoot
             )
         )
         {
@@ -810,7 +814,9 @@ public static class ArchiveFileSafety
                 libraryRoot,
                 heldLibraryBatch,
                 protectedOriginals,
-                out contextFailure
+                out contextFailure,
+                sourceRoot,
+                preservedTargetRoot
             )
         )
         {
@@ -861,20 +867,41 @@ public static class ArchiveFileSafety
         return deleted;
     }
 
-    private static bool ValidateDuplicateDeleteContext(
+    internal static bool ValidateDuplicateDeleteContext(
         string sourcePath,
         string preservedTargetPath,
         string? libraryRoot,
         LibraryMutationBatch? heldLibraryBatch,
         OriginalArchiveIndex? protectedOriginals,
-        out string? failureReason
+        out string? failureReason,
+        string? sourceRoot = null,
+        string? preservedTargetRoot = null
     )
     {
         failureReason = null;
-        if (string.IsNullOrWhiteSpace(libraryRoot))
+        if (
+            string.IsNullOrWhiteSpace(libraryRoot)
+            && string.IsNullOrWhiteSpace(sourceRoot)
+            && string.IsNullOrWhiteSpace(preservedTargetRoot)
+        )
         {
             failureReason =
                 "a library root is required for a duplicate archive deletion so the library mutation gate and version are enforced";
+            return false;
+        }
+
+        string? effectiveSourceRoot = sourceRoot ?? libraryRoot;
+        string? effectiveTargetRoot = preservedTargetRoot ?? libraryRoot;
+        if (
+            !TryResolveDuplicateDeleteRoots(
+                effectiveSourceRoot,
+                effectiveTargetRoot,
+                out string normalizedSourceRoot,
+                out string normalizedTargetRoot,
+                out failureReason
+            )
+        )
+        {
             return false;
         }
 
@@ -885,63 +912,195 @@ public static class ArchiveFileSafety
             return false;
         }
 
-        if (!heldLibraryBatch.Covers(libraryRoot))
-        {
-            failureReason =
-                $"the held library mutation batch does not cover library root '{libraryRoot}'";
-            return false;
-        }
-
-        if (protectedOriginals is null)
-        {
-            failureReason =
-                "a complete versioned original archive snapshot covering the library root is required for a duplicate archive deletion";
-            return false;
-        }
-
-        string? staleReason = protectedOriginals.GetMutationStaleReason();
-        if (staleReason is not null)
-        {
-            failureReason = staleReason;
-            return false;
-        }
-
-        if (protectedOriginals.LibraryMutationVersions.Count == 0)
-        {
-            failureReason =
-                "the protected original archive index is not versioned for the current library mutation state";
-            return false;
-        }
-
         if (
-            !LibraryArchiveMutationGate.MutationVersionsCoverRoots(
-                protectedOriginals.LibraryMutationVersions,
-                [libraryRoot]
+            !heldLibraryBatch.Covers(normalizedSourceRoot)
+            || !heldLibraryBatch.Covers(normalizedTargetRoot)
+        )
+        {
+            string uncoveredRoot = !heldLibraryBatch.Covers(normalizedSourceRoot)
+                ? normalizedSourceRoot
+                : normalizedTargetRoot;
+            failureReason =
+                $"the held library mutation batch does not cover library root '{uncoveredRoot}'";
+            return false;
+        }
+
+        string[] requiredRoots = string.Equals(
+            normalizedSourceRoot,
+            normalizedTargetRoot,
+            StringComparison.OrdinalIgnoreCase
+        )
+            ? [normalizedSourceRoot]
+            : [normalizedSourceRoot, normalizedTargetRoot];
+        if (
+            !OriginalArchiveIndex.TryValidateVersionedSnapshot(
+                protectedOriginals,
+                requiredRoots,
+                out string? snapshotFailure
             )
         )
         {
-            failureReason =
-                $"the protected original archive index does not carry mutation versions for library root '{libraryRoot}'";
+            failureReason = snapshotFailure;
             return false;
         }
 
         bool sourceUnderRoot =
             !string.IsNullOrWhiteSpace(sourcePath)
-            && IsStrictlyUnderDirectoryBothWays(sourcePath, libraryRoot);
+            && IsStrictlyUnderDirectoryBothWays(sourcePath, normalizedSourceRoot);
         if (!sourceUnderRoot)
         {
             failureReason =
-                $"the duplicate source '{sourcePath}' is not strictly under library root '{libraryRoot}' in both its normalized lexical and symlink-resolved physical paths";
+                $"the duplicate source '{sourcePath}' is not strictly under library root '{normalizedSourceRoot}' in both its normalized lexical and symlink-resolved physical paths";
             return false;
         }
 
         bool preservedTargetUnderRoot =
             !string.IsNullOrWhiteSpace(preservedTargetPath)
-            && IsStrictlyUnderDirectoryBothWays(preservedTargetPath, libraryRoot);
+            && IsStrictlyUnderDirectoryBothWays(preservedTargetPath, normalizedTargetRoot);
         if (!preservedTargetUnderRoot)
         {
             failureReason =
-                $"the preserved target '{preservedTargetPath}' is not strictly under library root '{libraryRoot}' in both its normalized lexical and symlink-resolved physical paths";
+                $"the preserved target '{preservedTargetPath}' is not strictly under library root '{normalizedTargetRoot}' in both its normalized lexical and symlink-resolved physical paths";
+            return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Resolves the duplicate-delete source root and preserved-target root. The existing
+    /// single-library-root contract passes the same root for both: an identical normalized pair is
+    /// accepted as one root. Any other pair must be valid, proven distinct, and neither root may
+    /// overlap or alias the other.
+    /// </summary>
+    internal static bool TryResolveDuplicateDeleteRoots(
+        string? sourceRoot,
+        string? preservedTargetRoot,
+        out string normalizedSourceRoot,
+        out string normalizedTargetRoot,
+        out string? failureReason
+    )
+    {
+        normalizedSourceRoot = string.Empty;
+        normalizedTargetRoot = string.Empty;
+        failureReason = null;
+        if (string.IsNullOrWhiteSpace(sourceRoot))
+        {
+            failureReason =
+                "a duplicate source library root is required for a duplicate archive deletion";
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(preservedTargetRoot))
+        {
+            failureReason =
+                "a preserved-target library root is required for a duplicate archive deletion";
+            return false;
+        }
+
+        if (!PhysicalPathResolver.TryNormalizeFullPath(sourceRoot, out normalizedSourceRoot))
+        {
+            failureReason = $"the duplicate source library root '{sourceRoot}' is not a valid path";
+            return false;
+        }
+
+        if (
+            !PhysicalPathResolver.TryNormalizeFullPath(
+                preservedTargetRoot,
+                out normalizedTargetRoot
+            )
+        )
+        {
+            failureReason =
+                $"the preserved-target library root '{preservedTargetRoot}' is not a valid path";
+            return false;
+        }
+
+        if (string.Equals(normalizedSourceRoot, normalizedTargetRoot, StringComparison.Ordinal))
+        {
+            normalizedTargetRoot = normalizedSourceRoot;
+            return true;
+        }
+
+        return TryValidateDistinctNonOverlappingRoots(
+            normalizedSourceRoot,
+            normalizedTargetRoot,
+            "duplicate source library root",
+            "preserved-target library root",
+            out normalizedSourceRoot,
+            out normalizedTargetRoot,
+            out failureReason
+        );
+    }
+
+    /// <summary>
+    /// Validates that two library roots are non-blank, valid, proven distinct, and neither is the
+    /// same as, under, or an alias of the other in either their normalized lexical or resolved
+    /// physical paths. Fails closed on any unverifiable or overlapping pair.
+    /// </summary>
+    internal static bool TryValidateDistinctNonOverlappingRoots(
+        string? firstRoot,
+        string? secondRoot,
+        string firstLabel,
+        string secondLabel,
+        out string normalizedFirstRoot,
+        out string normalizedSecondRoot,
+        out string? failureReason
+    )
+    {
+        normalizedFirstRoot = string.Empty;
+        normalizedSecondRoot = string.Empty;
+        failureReason = null;
+        if (string.IsNullOrWhiteSpace(firstRoot))
+        {
+            failureReason = $"a {firstLabel} is required for a duplicate archive deletion";
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(secondRoot))
+        {
+            failureReason = $"a {secondLabel} is required for a duplicate archive deletion";
+            return false;
+        }
+
+        if (!PhysicalPathResolver.TryNormalizeFullPath(firstRoot, out normalizedFirstRoot))
+        {
+            failureReason = $"the {firstLabel} '{firstRoot}' is not a valid path";
+            return false;
+        }
+
+        if (!PhysicalPathResolver.TryNormalizeFullPath(secondRoot, out normalizedSecondRoot))
+        {
+            failureReason = $"the {secondLabel} '{secondRoot}' is not a valid path";
+            return false;
+        }
+
+        PathIdentity identity = ClassifyPathIdentity(normalizedFirstRoot, normalizedSecondRoot);
+        if (identity != PathIdentity.Different)
+        {
+            failureReason =
+                $"the {firstLabel} '{firstRoot}' and {secondLabel} '{secondRoot}' are the same or could not be proven distinct ({identity})";
+            return false;
+        }
+
+        bool lexicalOverlap =
+            IsSameOrUnderNormalizedDirectory(normalizedFirstRoot, normalizedSecondRoot)
+            || IsSameOrUnderNormalizedDirectory(normalizedSecondRoot, normalizedFirstRoot);
+        bool resolvedOverlap = false;
+        if (
+            TryResolvePhysicalPath(normalizedFirstRoot, out string resolvedFirstRoot)
+            && TryResolvePhysicalPath(normalizedSecondRoot, out string resolvedSecondRoot)
+        )
+        {
+            resolvedOverlap =
+                IsSameOrUnderNormalizedDirectory(resolvedFirstRoot, resolvedSecondRoot)
+                || IsSameOrUnderNormalizedDirectory(resolvedSecondRoot, resolvedFirstRoot);
+        }
+
+        if (lexicalOverlap || resolvedOverlap)
+        {
+            failureReason =
+                $"the {firstLabel} '{firstRoot}' and {secondLabel} '{secondRoot}' overlap or alias each other";
             return false;
         }
 

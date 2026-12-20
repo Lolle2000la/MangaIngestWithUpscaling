@@ -54,7 +54,9 @@ public class UpscaledChapterFileHelperTests : IDisposable
             _logger,
             path,
             "New Series",
-            TestContext.Current.CancellationToken
+            TestContext.Current.CancellationToken,
+            protectedOriginals: CreateVersionedIndex(),
+            libraryRoots: [_tempDir]
         );
 
         Assert.Equal(MetadataEnsureStatus.Updated, result.Status);
@@ -67,6 +69,34 @@ public class UpscaledChapterFileHelperTests : IDisposable
                     m.Series == "New Series" && m.ChapterTitle == "Chapter 5" && m.Number == "5"
                 )
             );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task EnsureSeriesMetadataAsync_WithoutLibraryRoot_RefusesAndPreservesBytes()
+    {
+        string path = Path.Combine(_tempDir, "rootless.cbz");
+        byte[] bytes = "rootless-bytes"u8.ToArray();
+        await File.WriteAllBytesAsync(path, bytes, TestContext.Current.CancellationToken);
+
+        MetadataEnsureResult result = await UpscaledChapterFileHelper.EnsureSeriesMetadataAsync(
+            _metadataHandling,
+            _logger,
+            path,
+            "New Series",
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
+        Assert.False(result.IsSatisfied);
+        Assert.Contains("library root", result.Reason ?? string.Empty, StringComparison.Ordinal);
+        await _metadataHandling
+            .DidNotReceive()
+            .WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>());
+        Assert.Equal(
+            bytes,
+            await File.ReadAllBytesAsync(path, TestContext.Current.CancellationToken)
+        );
     }
 
     [Fact]
@@ -88,7 +118,9 @@ public class UpscaledChapterFileHelperTests : IDisposable
             _logger,
             path,
             "Current Series",
-            TestContext.Current.CancellationToken
+            TestContext.Current.CancellationToken,
+            protectedOriginals: CreateVersionedIndex(),
+            libraryRoots: [_tempDir]
         );
 
         Assert.Equal(MetadataEnsureStatus.AlreadyCorrect, result.Status);
@@ -112,7 +144,9 @@ public class UpscaledChapterFileHelperTests : IDisposable
             _logger,
             path,
             "New Series",
-            TestContext.Current.CancellationToken
+            TestContext.Current.CancellationToken,
+            protectedOriginals: CreateVersionedIndex(),
+            libraryRoots: [_tempDir]
         );
 
         Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
@@ -136,7 +170,9 @@ public class UpscaledChapterFileHelperTests : IDisposable
             _logger,
             path,
             "New Series",
-            TestContext.Current.CancellationToken
+            TestContext.Current.CancellationToken,
+            protectedOriginals: CreateVersionedIndex(),
+            libraryRoots: [_tempDir]
         );
 
         Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
@@ -162,7 +198,9 @@ public class UpscaledChapterFileHelperTests : IDisposable
             _logger,
             path,
             "New Series",
-            TestContext.Current.CancellationToken
+            TestContext.Current.CancellationToken,
+            protectedOriginals: CreateVersionedIndex(),
+            libraryRoots: [_tempDir]
         );
 
         Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
@@ -196,7 +234,9 @@ public class UpscaledChapterFileHelperTests : IDisposable
             _logger,
             path,
             "New Series",
-            TestContext.Current.CancellationToken
+            TestContext.Current.CancellationToken,
+            protectedOriginals: CreateVersionedIndex(),
+            libraryRoots: [_tempDir]
         );
 
         Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
@@ -2663,7 +2703,9 @@ public class UpscaledChapterFileHelperTests : IDisposable
             _logger,
             path,
             "New Series",
-            TestContext.Current.CancellationToken
+            TestContext.Current.CancellationToken,
+            protectedOriginals: CreateVersionedIndex(),
+            libraryRoots: [_tempDir]
         );
 
         Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
@@ -2695,7 +2737,9 @@ public class UpscaledChapterFileHelperTests : IDisposable
             _logger,
             path,
             "New Series",
-            TestContext.Current.CancellationToken
+            TestContext.Current.CancellationToken,
+            protectedOriginals: CreateVersionedIndex(),
+            libraryRoots: [_tempDir]
         );
 
         Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
@@ -3824,6 +3868,9 @@ public class UpscaledChapterFileHelperTests : IDisposable
         Assert.True(File.Exists(targetPath));
         Assert.True(MutationGateTestSupport.Version([notRoot, upscaledRoot]) > before);
     }
+
+    private OriginalArchiveIndex CreateVersionedIndex() =>
+        OriginalArchiveIndex.FromEntries([], libraryRoots: [_tempDir]);
 
     private void ConfigureWriteWithConfirmedReadback(string path)
     {

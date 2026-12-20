@@ -684,10 +684,11 @@ public class MangaLibraryMover(
             return;
         }
 
+        string?[] roots = LibraryMutationValidation.ConfiguredRoots(oldLibrary);
         var deletable = new List<string>();
         foreach (string directory in sourceDirectories.Distinct(StringComparer.Ordinal))
         {
-            if (IsDeletableEmptyDirectory(directory))
+            if (EmptyDirectoryCleanup.IsDeletableEmptyDirectory(directory, roots))
             {
                 deletable.Add(directory);
             }
@@ -698,7 +699,6 @@ public class MangaLibraryMover(
             return;
         }
 
-        string?[] roots = LibraryMutationValidation.ConfiguredRoots(oldLibrary);
         LibraryMutationSession? session = await LibraryMutationSession.TryAcquireAsync(
             roots,
             snapshot: null,
@@ -721,31 +721,18 @@ public class MangaLibraryMover(
         {
             foreach (string directory in deletable)
             {
-                if (
-                    !EvaluateTargetDirectory(directory, session.Index)
-                    || !IsDeletableEmptyDirectory(directory)
-                )
+                if (!EvaluateTargetDirectory(directory, session.Index))
                 {
                     continue;
                 }
 
-                session.MarkMutationStarting();
-                FileSystemHelpers.DeleteIfEmpty(directory, logger);
+                EmptyDirectoryCleanup.DeleteIfEmpty(
+                    directory,
+                    logger,
+                    roots,
+                    session.MarkMutationStarting
+                );
             }
-        }
-    }
-
-    private static bool IsDeletableEmptyDirectory(string directory)
-    {
-        try
-        {
-            return Directory.Exists(directory)
-                && !TempSiblingPath.ContainsSafetyArtifact(directory)
-                && !Directory.EnumerateFileSystemEntries(directory).Any();
-        }
-        catch
-        {
-            return false;
         }
     }
 

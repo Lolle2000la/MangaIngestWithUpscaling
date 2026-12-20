@@ -188,12 +188,7 @@ public class RepairService(IFileSystem fileSystem) : IRepairService
             OriginalArchiveIndex? snapshot = protectedOriginals;
             if (
                 snapshot is not null
-                && snapshot.GetMutationStaleReason() is null
-                && snapshot.LibraryMutationVersions.Count > 0
-                && LibraryArchiveMutationGate.MutationVersionsCoverRoots(
-                    snapshot.LibraryMutationVersions,
-                    roots
-                )
+                && OriginalArchiveIndex.TryValidateVersionedSnapshot(snapshot, roots, out _)
             )
             {
                 return snapshot;

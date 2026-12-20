@@ -141,7 +141,17 @@ internal static class LibraryIntegrityFileOperations
                     break;
                 }
 
-                Directory.Delete(directory, false);
+                if (
+                    !EmptyDirectoryCleanup.DeleteIfEmpty(
+                        directory,
+                        logger,
+                        protectedLibraryRoots: new string?[] { root }
+                    )
+                )
+                {
+                    break;
+                }
+
                 logger.LogDebug("Removed empty directory {Directory}.", directory);
             }
             catch (Exception ex)

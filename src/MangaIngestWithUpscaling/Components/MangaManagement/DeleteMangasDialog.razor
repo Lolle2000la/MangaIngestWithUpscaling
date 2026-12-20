@@ -2,9 +2,11 @@
 @using MangaIngestWithUpscaling.Shared.Data.LibraryManagement
 @using MangaIngestWithUpscaling.Services.ChapterManagement
 @using Microsoft.Extensions.Localization
-@inject ApplicationDbContext DbContext
+@using Microsoft.Extensions.Logging
 @inject IChapterDeletion DeletionService
 @inject IStringLocalizer<DeleteMangasDialog> Loc
+@inject ISnackbar Snackbar
+@inject ILogger<DeleteMangasDialog> Logger
 
 <MudDialog>
     <DialogContent>
@@ -36,10 +38,31 @@
     {
         foreach (var manga in Mangas)
         {
-            DeletionService.DeleteManga(manga, DeleteOriginalFiles, DeleteUpscaledFiles);
+            MangaDeletionResult result = await DeletionService.DeleteMangaAsync(
+                manga,
+                DeleteOriginalFiles,
+                DeleteUpscaledFiles,
+                CancellationToken.None);
+            ChapterDeletionResult? failedChapter = result.Chapters.FirstOrDefault(chapter =>
+                !chapter.RowRemoved || chapter.Error is not null);
+            if (!result.RowRemoved || result.Error is not null || failedChapter is not null)
+            {
+                string reason = result.Error
+                    ?? failedChapter?.Error
+                    ?? (
+                        failedChapter is not null
+                            ? $"chapter {failedChapter.ChapterId} row was not removed"
+                            : "the manga row was not removed"
+                    );
+                Logger.LogError(
+                    "Failed to delete manga {MangaId}: {Reason}",
+                    manga.Id,
+                    reason);
+                Snackbar.Add($"Error: {reason}", Severity.Error);
+                MudDialog.Close(DialogResult.Ok(false));
+                return;
+            }
         }
-
-        await DbContext.SaveChangesAsync();
 
         MudDialog.Close(DialogResult.Ok(true));
     }

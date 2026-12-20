@@ -17,6 +17,12 @@ public sealed class LibraryMutationBatch : IDisposable, IAsyncDisposable
     private int _versionPublished;
     private int _disposed;
 
+    /// <summary>
+    ///     The library roots this batch acquired and covers. Used by callers that only hold the
+    ///     batch to recover the required root coverage context for snapshot validation.
+    /// </summary>
+    public IReadOnlyCollection<string?> LibraryRoots => _roots;
+
     internal LibraryMutationBatch(
         IEnumerable<string?> libraryRoots,
         LibraryArchiveMutationLease lease

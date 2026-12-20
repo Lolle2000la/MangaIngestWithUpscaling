@@ -847,36 +847,7 @@ public class ImageFilterService : IImageFilterService
     private static string? ValidateVersionedSnapshot(
         OriginalArchiveIndex? index,
         IReadOnlyCollection<string?> requiredRoots
-    )
-    {
-        if (index is null)
-        {
-            return "a current versioned original archive index is required for a library mutation";
-        }
-
-        string? staleReason = index.GetMutationStaleReason();
-        if (staleReason is not null)
-        {
-            return staleReason;
-        }
-
-        if (index.LibraryMutationVersions.Count == 0)
-        {
-            return "the original archive index is not versioned for the current library mutation state";
-        }
-
-        if (
-            !LibraryArchiveMutationGate.MutationVersionsCoverRoots(
-                index.LibraryMutationVersions,
-                requiredRoots
-            )
-        )
-        {
-            return "the original archive index does not carry mutation versions for the required library root(s)";
-        }
-
-        return null;
-    }
+    ) => OriginalArchiveIndex.ValidateVersionedSnapshot(index, requiredRoots);
 
     private static async Task<(
         OriginalArchiveIndex? Index,

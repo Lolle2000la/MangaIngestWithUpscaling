@@ -1,5 +1,6 @@
 using MangaIngestWithUpscaling.Api.Upscaling;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -259,6 +260,105 @@ public sealed class UpscalingDistributionServiceDirectoryCleanupTests : IAsyncDi
         Assert.Equal(versionBefore, MutationGateTestSupport.Version(notUpscaledRoot, upscaledRoot));
         Assert.False(LibraryArchiveMutationGate.IsTracked(notUpscaledRoot));
         Assert.False(LibraryArchiveMutationGate.IsTracked(upscaledRoot));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task DestinationEqualToConfiguredRoot_IsPreservedWithoutVersionBump()
+    {
+        Library library = CreateLibrary(
+            "destination-equals-root",
+            out string notUpscaledRoot,
+            out string upscaledRoot
+        );
+        long versionBefore = MutationGateTestSupport.Version(notUpscaledRoot, upscaledRoot);
+
+        await UpscalingDistributionService.CleanupCreatedDestinationDirectoryAsync(
+            library,
+            upscaledRoot,
+            NullLogger.Instance
+        );
+
+        Assert.True(Directory.Exists(upscaledRoot));
+        Assert.Equal(versionBefore, MutationGateTestSupport.Version(notUpscaledRoot, upscaledRoot));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(notUpscaledRoot));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(upscaledRoot));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task DestinationAliasingConfiguredRoot_IsPreservedWithoutVersionBump()
+    {
+        Library library = CreateLibrary(
+            "destination-alias-root",
+            out string notUpscaledRoot,
+            out string upscaledRoot
+        );
+        string alias = Path.Combine(_root, "destination-alias-root", "upscaled-alias");
+        try
+        {
+            Directory.CreateSymbolicLink(alias, upscaledRoot);
+        }
+        catch (Exception ex)
+            when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            Assert.Skip("Symbolic links are not supported in this environment.");
+        }
+
+        long versionBefore = MutationGateTestSupport.Version(notUpscaledRoot, upscaledRoot);
+
+        await UpscalingDistributionService.CleanupCreatedDestinationDirectoryAsync(
+            library,
+            alias,
+            NullLogger.Instance
+        );
+
+        Assert.True(Directory.Exists(upscaledRoot));
+        Assert.NotNull(new DirectoryInfo(alias).LinkTarget);
+        Assert.Equal(versionBefore, MutationGateTestSupport.Version(notUpscaledRoot, upscaledRoot));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(notUpscaledRoot));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(upscaledRoot));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task DeletionFailureAfterPrecheck_IsNoOpWithoutVersionBump()
+    {
+        Library library = CreateLibrary(
+            "deletion-failure",
+            out string notUpscaledRoot,
+            out string upscaledRoot
+        );
+        string destinationDirectory = Path.Combine(upscaledRoot, "Series", "Chapter 1");
+        Directory.CreateDirectory(destinationDirectory);
+        long versionBefore = MutationGateTestSupport.Version(notUpscaledRoot, upscaledRoot);
+        EmptyDirectoryCleanup.BeforeDirectoryDeleteForTest = path =>
+        {
+            if (string.Equals(path, destinationDirectory, StringComparison.Ordinal))
+            {
+                throw new IOException("injected destination directory deletion failure");
+            }
+        };
+        try
+        {
+            await UpscalingDistributionService.CleanupCreatedDestinationDirectoryAsync(
+                library,
+                destinationDirectory,
+                NullLogger.Instance
+            );
+
+            Assert.True(Directory.Exists(destinationDirectory));
+            Assert.Equal(
+                versionBefore,
+                MutationGateTestSupport.Version(notUpscaledRoot, upscaledRoot)
+            );
+            Assert.False(LibraryArchiveMutationGate.IsTracked(notUpscaledRoot));
+            Assert.False(LibraryArchiveMutationGate.IsTracked(upscaledRoot));
+        }
+        finally
+        {
+            EmptyDirectoryCleanup.BeforeDirectoryDeleteForTest = null;
+        }
     }
 
     private Library CreateLibrary(

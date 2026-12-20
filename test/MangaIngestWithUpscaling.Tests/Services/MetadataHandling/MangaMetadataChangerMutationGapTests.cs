@@ -343,6 +343,54 @@ public class MangaMetadataChangerMutationGapTests : IAsyncDisposable
         Assert.False(LibraryArchiveMutationGate.IsTracked(library.NotUpscaledLibraryPath));
     }
 
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ChangeMangaTitle_WithFlatChapterRelativePath_PreservesConfiguredLibraryRoots()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Library library = CreateTestLibrary();
+        Manga manga = CreateTestManga(library, "Old Title");
+        Chapter chapter = CreateTestChapter(manga, "chapter1.cbz");
+        chapter.RelativePath = "chapter1.cbz";
+        manga.Chapters.Add(chapter);
+        await using (ApplicationDbContext seed = await _database.CreateContextAsync(ct))
+        {
+            seed.Libraries.Add(library);
+            seed.MangaSeries.Add(manga);
+            await seed.SaveChangesAsync(ct);
+        }
+
+        string oldPath = Path.Combine(library.NotUpscaledLibraryPath!, "chapter1.cbz");
+        CreateCbz(oldPath, ["001.png"], ComicInfoXml("Old Title", "Chapter 1", "1"));
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        Manga trackedManga = await db
+            .MangaSeries.Include(m => m.Library)
+            .Include(m => m.Chapters)
+            .FirstAsync(m => m.Id == manga.Id, ct);
+        var changer = CreateChanger(db);
+
+        RenameResult result = await changer
+            .ChangeMangaTitle(
+                trackedManga,
+                "New Title",
+                addOldToAlternative: true,
+                cancellationToken: ct
+            )
+            .WaitAsync(TimeSpan.FromSeconds(30), ct);
+
+        Assert.Equal(RenameResult.Ok, result);
+        string newPath = Path.Combine(
+            library.NotUpscaledLibraryPath!,
+            ChapterArchivePath.Relative("New Title", "chapter1.cbz")
+        );
+        Assert.True(File.Exists(newPath));
+        Assert.False(File.Exists(oldPath));
+        Assert.True(Directory.Exists(library.NotUpscaledLibraryPath));
+        Assert.True(Directory.Exists(library.UpscaledLibraryPath));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(library.NotUpscaledLibraryPath));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(library.UpscaledLibraryPath));
+    }
+
     private MangaMetadataChanger CreateChanger(ApplicationDbContext db)
     {
         var metadata = new MetadataHandlingService(

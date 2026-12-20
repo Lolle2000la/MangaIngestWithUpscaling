@@ -354,14 +354,15 @@ public static class LibraryArchiveMutationGate
 
     /// <summary>
     ///     Whether any key in a captured version map has a different current version. An empty map
-    ///     (unversioned snapshot) is unchanged.
+    ///     (unversioned snapshot) never reflects a tracked version and is treated as changed, so
+    ///     callers fail closed instead of accepting it as current.
     /// </summary>
     public static bool HasMutationVersionChanged(IReadOnlyDictionary<string, long> capturedVersions)
     {
         ArgumentNullException.ThrowIfNull(capturedVersions);
         if (capturedVersions.Count == 0)
         {
-            return false;
+            return true;
         }
 
         lock (Sync)

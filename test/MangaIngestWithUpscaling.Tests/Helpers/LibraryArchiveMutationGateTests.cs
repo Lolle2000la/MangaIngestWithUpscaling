@@ -687,6 +687,19 @@ public class LibraryArchiveMutationGateTests : IDisposable
         }
     }
 
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void HasMutationVersionChanged_EmptyCapturedMap_IsTreatedAsChanged()
+    {
+        var empty = new Dictionary<string, long>();
+
+        Assert.True(LibraryArchiveMutationGate.HasMutationVersionChanged(empty));
+        Assert.True(!LibraryArchiveMutationGate.MutationVersionsCoverRoots(empty, [_tempRoot]));
+        Assert.True(
+            LibraryArchiveMutationGate.MutationVersionsCoverRoots(empty, Array.Empty<string?>())
+        );
+    }
+
     private string CreateRoot(string name)
     {
         string root = Path.Combine(_tempRoot, $"{name}-{Guid.NewGuid().ToString("N")}");

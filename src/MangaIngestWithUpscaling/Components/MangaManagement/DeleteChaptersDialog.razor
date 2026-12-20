@@ -2,9 +2,11 @@
 @using MangaIngestWithUpscaling.Shared.Data.LibraryManagement
 @using MangaIngestWithUpscaling.Services.ChapterManagement
 @using Microsoft.Extensions.Localization
-@inject ApplicationDbContext DbContext
+@using Microsoft.Extensions.Logging
 @inject IChapterDeletion DeletionService
 @inject IStringLocalizer<DeleteChaptersDialog> Loc
+@inject ISnackbar Snackbar
+@inject ILogger<DeleteChaptersDialog> Logger
 
 <MudDialog>
     <DialogContent>
@@ -35,10 +37,23 @@
     {
         foreach (var chapter in Chapters)
         {
-            DeletionService.DeleteChapter(chapter, DeleteOriginalFiles, DeleteUpscaledFiles);
+            ChapterDeletionResult result = await DeletionService.DeleteChapterAsync(
+                chapter,
+                DeleteOriginalFiles,
+                DeleteUpscaledFiles,
+                CancellationToken.None);
+            if (!result.RowRemoved || result.Error is not null)
+            {
+                string reason = result.Error ?? "the chapter row was not removed";
+                Logger.LogError(
+                    "Failed to delete chapter {ChapterId}: {Reason}",
+                    chapter.Id,
+                    reason);
+                Snackbar.Add($"Error: {reason}", Severity.Error);
+                MudDialog.Close(DialogResult.Ok(false));
+                return;
+            }
         }
-
-        await DbContext.SaveChangesAsync();
 
         MudDialog.Close(DialogResult.Ok(true));
     }

@@ -142,6 +142,7 @@ public static class UpscaledChapterFileHelper
         OriginalArchiveIndex? previousOriginals = null;
         OriginalArchiveIndex? originals = null;
         LibraryMutationBatch effectiveBatch;
+        Action? markTargetDirectoryCleanup = null;
         string? targetDirectory = null;
         bool createdTargetDirectory = false;
         try
@@ -169,6 +170,7 @@ public static class UpscaledChapterFileHelper
 
             ownedSession = resolution.OwnedSession;
             effectiveBatch = resolution.Batch;
+            markTargetDirectoryCleanup = effectiveBatch.MarkMutationStarting;
             originals = resolution.Index;
             previousOriginals = resolution.PreviousIndex;
 
@@ -508,7 +510,9 @@ public static class UpscaledChapterFileHelper
                         CleanupCreatedTargetDirectory(
                             targetDirectory,
                             createdTargetDirectory,
-                            logger
+                            logger,
+                            libraryRoots,
+                            effectiveBatch.MarkMutationStarting
                         );
                         // Preserve the helper's existing recovery outcome for a failed move:
                         // surface the boundary's refusal/preserve reason through the outer handler
@@ -548,7 +552,9 @@ public static class UpscaledChapterFileHelper
                             CleanupCreatedTargetDirectory(
                                 targetDirectory,
                                 createdTargetDirectory,
-                                logger
+                                logger,
+                                libraryRoots,
+                                effectiveBatch.MarkMutationStarting
                             );
                             return UpscaledFileReconciliationResult.Refused(
                                 $"could not move '{sourcePath}' to '{targetPath}': {ex.Message}"
@@ -586,7 +592,13 @@ public static class UpscaledChapterFileHelper
                     );
                 }
 
-                CleanupEmptySourceDirectory(chapter, sourcePath, logger);
+                CleanupEmptySourceDirectory(
+                    chapter,
+                    sourcePath,
+                    logger,
+                    effectiveBatch,
+                    libraryRoots
+                );
                 if (metadata.Status == MetadataEnsureStatus.Failed)
                 {
                     return UpscaledFileReconciliationResult.NeedsRecovery(
@@ -651,7 +663,7 @@ public static class UpscaledChapterFileHelper
             originals = originals.WithEntries(originals.Entries);
             previousOriginals = null;
 
-            CleanupEmptySourceDirectory(chapter, sourcePath, logger);
+            CleanupEmptySourceDirectory(chapter, sourcePath, logger, effectiveBatch, libraryRoots);
             MetadataEnsureResult targetMetadata = await EnsureSeriesMetadataUnderLeaseAsync(
                 metadataHandling,
                 logger,
@@ -703,7 +715,13 @@ public static class UpscaledChapterFileHelper
             // If this call created the target directory, remove it again when it is still empty
             // (refusal, failure, or cancellation after creation). A pre-existing directory is never
             // touched and a directory holding a created/preserved archive is non-empty so kept.
-            CleanupCreatedTargetDirectory(targetDirectory, createdTargetDirectory, logger);
+            CleanupCreatedTargetDirectory(
+                targetDirectory,
+                createdTargetDirectory,
+                logger,
+                libraryRoots,
+                markTargetDirectoryCleanup
+            );
             chapterLease?.Dispose();
             if (ownedSession is not null)
             {
@@ -1889,41 +1907,7 @@ public static class UpscaledChapterFileHelper
         OriginalArchiveIndex? index,
         IReadOnlyCollection<string> libraryRoots,
         out string? reason
-    )
-    {
-        if (index is null)
-        {
-            reason = "a current versioned original archive index is required";
-            return false;
-        }
-
-        reason = index.GetMutationStaleReason();
-        if (reason is not null)
-        {
-            return false;
-        }
-
-        if (index.LibraryMutationVersions.Count == 0)
-        {
-            reason =
-                "the original archive index is not versioned for the current library mutation state; load it under the library mutation gate";
-            return false;
-        }
-
-        if (
-            !LibraryArchiveMutationGate.MutationVersionsCoverRoots(
-                index.LibraryMutationVersions,
-                libraryRoots
-            )
-        )
-        {
-            reason =
-                "the original archive index does not carry mutation versions for the required library root(s)";
-            return false;
-        }
-
-        return true;
-    }
+    ) => OriginalArchiveIndex.TryValidateVersionedSnapshot(index, libraryRoots, out reason);
 
     private static void InvalidateMutationIndexes(
         OriginalArchiveIndex? evaluationIndex,
@@ -1958,7 +1942,9 @@ public static class UpscaledChapterFileHelper
     private static void CleanupCreatedTargetDirectory(
         string? targetDirectory,
         bool created,
-        ILogger logger
+        ILogger logger,
+        IReadOnlyCollection<string?> protectedLibraryRoots,
+        Action? markMutation = null
     )
     {
         if (!created || string.IsNullOrEmpty(targetDirectory))
@@ -1966,31 +1952,20 @@ public static class UpscaledChapterFileHelper
             return;
         }
 
-        try
-        {
-            if (
-                Directory.Exists(targetDirectory)
-                && !Directory.EnumerateFileSystemEntries(targetDirectory).Any()
-            )
-            {
-                Directory.Delete(targetDirectory);
-            }
-        }
-        catch (Exception ex)
-        {
-            logger.LogWarning(
-                ex,
-                "Could not remove the target directory {Directory} created for a refused upscaled chapter move.",
-                targetDirectory
-            );
-        }
+        EmptyDirectoryCleanup.DeleteIfEmpty(
+            targetDirectory,
+            logger,
+            protectedLibraryRoots,
+            markMutation
+        );
     }
 
     internal static void CleanupEmptySourceDirectory(
         Chapter chapter,
         string sourcePath,
         ILogger logger,
-        LibraryMutationBatch? heldLibraryBatch = null
+        LibraryMutationBatch? heldLibraryBatch = null,
+        IReadOnlyCollection<string?>? protectedLibraryRoots = null
     )
     {
         string? directory = Path.GetDirectoryName(sourcePath);
@@ -2000,41 +1975,19 @@ public static class UpscaledChapterFileHelper
         }
 
         Library? library = chapter.Manga?.Library;
-        // Never remove the library root itself, even if it happens to be empty. The fail-closed
-        // comparison refuses cleanup when the directory is the root, an alias of it, or cannot be
-        // proven distinct from it (unknown identity also refuses), so a symlink or unreadable root
-        // can never let the cleanup delete the root.
-        if (
-            library is not null
-            && (
-                ArchiveFileSafety.MayReferToSamePath(directory, library.UpscaledLibraryPath)
-                || ArchiveFileSafety.MayReferToSamePath(directory, library.NotUpscaledLibraryPath)
-            )
-        )
-        {
-            return;
-        }
-
-        if (heldLibraryBatch is not null && WillDeleteEmptyDirectory(directory))
-        {
-            heldLibraryBatch.MarkMutationStarting();
-        }
-
-        FileSystemHelpers.DeleteIfEmpty(directory, logger);
-    }
-
-    private static bool WillDeleteEmptyDirectory(string directory)
-    {
-        try
-        {
-            return Directory.Exists(directory)
-                && !TempSiblingPath.ContainsSafetyArtifact(directory)
-                && !Directory.EnumerateFileSystemEntries(directory).Any();
-        }
-        catch
-        {
-            return false;
-        }
+        IEnumerable<string?> roots = (protectedLibraryRoots ?? Array.Empty<string?>()).Concat(
+            library is null
+                ? Array.Empty<string?>()
+                : new string?[] { library.NotUpscaledLibraryPath, library.UpscaledLibraryPath }
+        );
+        // The safe cleanup helper never removes a configured library root (or an alias/ancestor of
+        // one), and marks the held batch only after a directory was actually deleted.
+        EmptyDirectoryCleanup.DeleteIfEmpty(
+            directory,
+            logger,
+            roots,
+            heldLibraryBatch is null ? null : heldLibraryBatch.MarkMutationStarting
+        );
     }
 
     private static string? TryGetOriginalPath(Chapter chapter)

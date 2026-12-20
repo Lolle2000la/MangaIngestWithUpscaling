@@ -296,6 +296,7 @@ public class IngestMutationGateTests : IAsyncDisposable
         string?[] roots = [library.NotUpscaledLibraryPath, library.UpscaledLibraryPath];
         long beforeRegular = MutationGateTestSupport.Version(library.NotUpscaledLibraryPath);
         long beforeUpscaled = MutationGateTestSupport.Version(library.UpscaledLibraryPath);
+        long beforeIngest = MutationGateTestSupport.Version(upscaledIngestRoot);
         var events =
             new List<(string Kind, long RegularVersion, long UpscaledVersion, bool GateTracked)>();
         var fileSystem = new HookedFileSystem
@@ -361,9 +362,136 @@ public class IngestMutationGateTests : IAsyncDisposable
             beforeUpscaled + 4,
             MutationGateTestSupport.Version(library.UpscaledLibraryPath)
         );
+        // The duplicate cleanup session covers the owning ingest root as well as the library
+        // roots, so its verified source deletion publishes that root's version too.
+        Assert.Equal(beforeIngest + 1, MutationGateTestSupport.Version(upscaledIngestRoot));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(upscaledIngestRoot));
         Assert.False(LibraryArchiveMutationGate.IsTracked(upscaledLibraryRoot));
         Assert.False(File.Exists(upscaledSourcePath));
         Assert.True(File.Exists(targetPath));
+        Chapter stored = await _dbContext
+            .Chapters.AsNoTracking()
+            .SingleAsync(c => c.MangaId == manga.Id, ct);
+        Assert.True(stored.IsUpscaled);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task DuplicateCleanup_WhenSourceReplacedAfterPublish_PreservesSourceAndTarget()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (
+            Library library,
+            Manga manga,
+            _,
+            string upscaledIngestRoot,
+            _,
+            string upscaledSourcePath,
+            string targetPath
+        ) = await SeedUpscaledOnlyLibraryAsync("duplicate-source-replaced");
+        var fileSystem = new HookedFileSystem
+        {
+            CopyInsteadOfMove = (_, destination, _) =>
+                Path.GetFileName(destination).Contains(".ingestupscale", StringComparison.Ordinal),
+        };
+        fileSystem.AfterMove = (_, destination, _) =>
+        {
+            if (PathEquals(destination, targetPath))
+            {
+                File.WriteAllBytes(upscaledSourcePath, [9, 8, 7]);
+            }
+        };
+        IngestSetup setup = BuildIngestProcessor(
+            _dbContext,
+            library,
+            manga,
+            ingestRoot: upscaledIngestRoot,
+            upscaledRoot: upscaledIngestRoot,
+            isUpscaled: true,
+            fileSystem
+        );
+
+        await setup.Processor.ProcessAsync(library, ct).WaitAsync(TimeSpan.FromSeconds(30), ct);
+
+        Assert.True(File.Exists(upscaledSourcePath));
+        Assert.True(File.Exists(targetPath));
+        Assert.False(ArchiveFileSafety.FilesAreByteIdentical(upscaledSourcePath, targetPath));
+        Assert.Equal([9, 8, 7], await File.ReadAllBytesAsync(upscaledSourcePath, ct));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(upscaledIngestRoot));
+        Chapter stored = await _dbContext
+            .Chapters.AsNoTracking()
+            .SingleAsync(c => c.MangaId == manga.Id, ct);
+        Assert.True(stored.IsUpscaled);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task DuplicateCleanup_WhenIngestRootOverlapsUpscaledRoot_PreservesSourceAndTarget()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        const string name = "duplicate-overlapping-roots";
+        string regularRoot = Path.Combine(_tempRoot, name, "regular");
+        string upscaledRoot = Path.Combine(_tempRoot, name, "upscaled");
+        string nestedIngestRoot = Path.Combine(upscaledRoot, "ingest");
+        Directory.CreateDirectory(regularRoot);
+        Directory.CreateDirectory(upscaledRoot);
+        Directory.CreateDirectory(nestedIngestRoot);
+        var library = new Library
+        {
+            Name = name,
+            IngestPaths = [new LibraryIngestPath { Path = nestedIngestRoot, SortOrder = 0 }],
+            NotUpscaledLibraryPath = regularRoot,
+            UpscaledLibraryPath = upscaledRoot,
+            UpscaleOnIngest = false,
+            StripDetectionMode = StripDetectionMode.None,
+        };
+        var manga = new Manga { PrimaryTitle = "Series", Library = library };
+        var chapter = new Chapter
+        {
+            FileName = "Chapter 1.cbz",
+            RelativePath = Path.Combine("Series", "Chapter 1.cbz"),
+            Manga = manga,
+            IsUpscaled = false,
+        };
+        manga.Chapters.Add(chapter);
+        _dbContext.Libraries.Add(library);
+        _dbContext.MangaSeries.Add(manga);
+        _dbContext.Chapters.Add(chapter);
+        await _dbContext.SaveChangesAsync(ct);
+
+        string relative = Path.Combine("Series", "Chapter 1.cbz");
+        await CreateArchiveAsync(Path.Combine(regularRoot, relative), 1, ct);
+        string sourcePath = Path.Combine(nestedIngestRoot, relative);
+        string targetPath = Path.Combine(upscaledRoot, relative);
+        await CreateArchiveAsync(sourcePath, 2, ct);
+        var fileSystem = new HookedFileSystem
+        {
+            CopyInsteadOfMove = (_, destination, _) =>
+                Path.GetFileName(destination).Contains(".ingestupscale", StringComparison.Ordinal),
+        };
+        IngestSetup setup = BuildIngestProcessor(
+            _dbContext,
+            library,
+            manga,
+            ingestRoot: nestedIngestRoot,
+            upscaledRoot: nestedIngestRoot,
+            isUpscaled: true,
+            fileSystem
+        );
+
+        await setup.Processor.ProcessAsync(library, ct).WaitAsync(TimeSpan.FromSeconds(30), ct);
+
+        Assert.True(File.Exists(sourcePath));
+        Assert.True(File.Exists(targetPath));
+        Assert.True(File.Exists(Path.Combine(regularRoot, relative)));
+        Assert.Contains(setup.Logger.Entries, entry =>
+            entry.Message.Contains(
+                "is not owned by a configured ingest root",
+                StringComparison.Ordinal
+            )
+        );
+        Assert.False(LibraryArchiveMutationGate.IsTracked(upscaledRoot));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(nestedIngestRoot));
         Chapter stored = await _dbContext
             .Chapters.AsNoTracking()
             .SingleAsync(c => c.MangaId == manga.Id, ct);

@@ -885,7 +885,8 @@ public class MangaMerger(
         CancellationToken cancellationToken
     )
     {
-        if (!IsDeletableEmptyDirectory(directory))
+        string?[] roots = LibraryMutationValidation.ConfiguredRoots(library);
+        if (!EmptyDirectoryCleanup.IsDeletableEmptyDirectory(directory, roots))
         {
             return false;
         }
@@ -917,13 +918,12 @@ public class MangaMerger(
                 return false;
             }
 
-            if (!IsDeletableEmptyDirectory(directory))
-            {
-                return false;
-            }
-
-            session.MarkMutationStarting();
-            return FileSystemHelpers.DeleteIfEmpty(directory, logger);
+            return EmptyDirectoryCleanup.DeleteIfEmpty(
+                directory,
+                logger,
+                roots,
+                session.MarkMutationStarting
+            );
         }
     }
 
@@ -932,9 +932,12 @@ public class MangaMerger(
         CancellationToken cancellationToken
     )
     {
-        string?[] roots = [library.NotUpscaledLibraryPath, library.UpscaledLibraryPath];
+        string?[] roots = LibraryMutationValidation.ConfiguredRoots(library);
         string[] rootsWithEmptySubfolders = roots
-            .Where(root => !string.IsNullOrWhiteSpace(root) && HasEmptySubdirectory(root!))
+            .Where(root =>
+                !string.IsNullOrWhiteSpace(root)
+                && EmptyDirectoryCleanup.HasEmptySubdirectoryToDelete(root, roots)
+            )
             .Select(root => root!)
             .ToArray();
         if (rootsWithEmptySubfolders.Length == 0)
@@ -971,45 +974,14 @@ public class MangaMerger(
                     continue;
                 }
 
-                if (!HasEmptySubdirectory(root))
-                {
-                    continue;
-                }
-
-                session.MarkMutationStarting();
-                FileSystemHelpers.DeleteEmptySubfolders(root, logger);
+                EmptyDirectoryCleanup.DeleteEmptySubdirectories(
+                    root,
+                    logger,
+                    roots,
+                    session.MarkMutationStarting
+                );
             }
         }
-    }
-
-    private static bool HasEmptySubdirectory(string root)
-    {
-        try
-        {
-            if (!Directory.Exists(root))
-            {
-                return false;
-            }
-
-            foreach (string directory in Directory.GetDirectories(root))
-            {
-                if (HasEmptySubdirectory(directory))
-                {
-                    return true;
-                }
-
-                if (!Directory.EnumerateFileSystemEntries(directory).Any())
-                {
-                    return true;
-                }
-            }
-        }
-        catch
-        {
-            return false;
-        }
-
-        return false;
     }
 
     private async Task<LibraryMutationSession?> AcquireLibrarySessionAsync(
@@ -1026,20 +998,6 @@ public class MangaMerger(
             logger,
             cancellationToken
         );
-    }
-
-    private static bool IsDeletableEmptyDirectory(string directory)
-    {
-        try
-        {
-            return Directory.Exists(directory)
-                && !TempSiblingPath.ContainsSafetyArtifact(directory)
-                && !Directory.EnumerateFileSystemEntries(directory).Any();
-        }
-        catch
-        {
-            return false;
-        }
     }
 
     private async Task<bool> TryValidateLibraryRootsAsync(

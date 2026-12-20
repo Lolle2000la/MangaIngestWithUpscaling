@@ -280,12 +280,13 @@ public static class ArchiveMutationBoundary
     /// incomplete or stale result fails without writing.
     /// </summary>
     /// <remarks>
-    ///     When <paramref name="libraryRoots" /> (or <paramref name="heldLibraryMutationBatch" />) is
-    ///     supplied, this helper validates the protected/fresh index as a versioned, current,
-    ///     root-covering snapshot and acquires the library mutation gate before the chapter path
-    ///     gate; the mutation version is published on dispose only when a metadata write actually
-    ///     began. Without a library root the legacy chapter-gate-only path is kept for existing
-    ///     unit callers. A caller that already holds a matching
+    ///     A library root is required so metadata writes are serialised by the library mutation
+    ///     gate: callers supply <paramref name="libraryRoots" /> or a
+    ///     <paramref name="heldLibraryMutationBatch" /> whose valid roots supply coverage context;
+    ///     without either this helper refuses before any write. The protected/fresh index is
+    ///     validated as a versioned, current, root-covering snapshot and the library mutation gate
+    ///     is acquired before the chapter path gate; the mutation version is published on dispose
+    ///     only when a metadata write actually began. A caller that already holds a matching
     ///     <see cref="LibraryMutationBatch" /> passes it as
     ///     <paramref name="heldLibraryMutationBatch" /> so nested metadata writes share the batch
     ///     without re-acquiring the non-reentrant library gate. External writers can still race the
@@ -329,7 +330,20 @@ public static class ArchiveMutationBoundary
             );
         }
 
-        IReadOnlyCollection<string> roots = libraryRoots ?? Array.Empty<string>();
+        IReadOnlyCollection<string> roots = ResolveMetadataLibraryRoots(
+            libraryRoots,
+            heldLibraryMutationBatch
+        );
+        if (roots.Count == 0)
+        {
+            effectiveLogger.LogWarning(
+                "Refusing to ensure metadata for {FilePath}: {Reason}",
+                normalizedPath,
+                MissingMetadataLibraryRootReason
+            );
+            return MetadataEnsureResult.Failed(MissingMetadataLibraryRootReason);
+        }
+
         int owner = ownerChapterId ?? 0;
         // A fresh loader supplies the authoritative snapshot; never pre-evaluate a stale passed
         // snapshot before the gate when the loader can replace it.
@@ -357,7 +371,7 @@ public static class ArchiveMutationBoundary
         IDisposable? chapterLease = null;
         try
         {
-            if (roots.Count > 0 && effectiveBatch is null)
+            if (effectiveBatch is null)
             {
                 acquiredBatch = await LibraryArchiveMutationGate.AcquireBatchAsync(
                     roots,
@@ -366,20 +380,16 @@ public static class ArchiveMutationBoundary
                 effectiveBatch = acquiredBatch;
             }
 
-            bool gated = effectiveBatch is not null || roots.Count > 0;
-            if (effectiveBatch is not null && roots.Count > 0)
-            {
-                if (
-                    !BatchCoversRoots(
-                        effectiveBatch,
-                        effectiveLogger,
-                        out string? batchFailure,
-                        roots.ToArray()
-                    )
+            if (
+                !BatchCoversRoots(
+                    effectiveBatch,
+                    effectiveLogger,
+                    out string? batchFailure,
+                    roots.ToArray()
                 )
-                {
-                    return MetadataEnsureResult.Failed(batchFailure!);
-                }
+            )
+            {
+                return MetadataEnsureResult.Failed(batchFailure!);
             }
 
             // Permit-aware: a caller that already holds the real gate for this path (a larger
@@ -420,55 +430,49 @@ public static class ArchiveMutationBoundary
                 evaluationIndex = freshIndex;
             }
 
-            if (gated)
+            if (evaluationIndex is null)
             {
-                if (evaluationIndex is null)
-                {
-                    const string missingIndexReason =
-                        "the protected original archive index is required when a library root is supplied for metadata writes";
-                    effectiveLogger.LogWarning(
-                        "Refusing to ensure metadata for {FilePath}: {Reason}",
-                        normalizedPath,
-                        missingIndexReason
-                    );
-                    return MetadataEnsureResult.Failed(missingIndexReason);
-                }
-
-                if (
-                    !ValidateBoundarySnapshot(
-                        evaluationIndex,
-                        effectiveLogger,
-                        roots,
-                        out string? snapshotFailure
-                    )
-                )
-                {
-                    effectiveLogger.LogWarning(
-                        "Refusing to ensure metadata for {FilePath}: {Reason}",
-                        normalizedPath,
-                        snapshotFailure
-                    );
-                    return MetadataEnsureResult.Failed(snapshotFailure!);
-                }
+                const string missingIndexReason =
+                    "the protected original archive index is required when a library root is supplied for metadata writes";
+                effectiveLogger.LogWarning(
+                    "Refusing to ensure metadata for {FilePath}: {Reason}",
+                    normalizedPath,
+                    missingIndexReason
+                );
+                return MetadataEnsureResult.Failed(missingIndexReason);
             }
 
-            if (evaluationIndex is not null)
+            if (
+                !ValidateBoundarySnapshot(
+                    evaluationIndex,
+                    effectiveLogger,
+                    roots,
+                    out string? snapshotFailure
+                )
+            )
             {
-                ArchiveDecision underLock = evaluationIndex.Evaluate(
+                effectiveLogger.LogWarning(
+                    "Refusing to ensure metadata for {FilePath}: {Reason}",
                     normalizedPath,
-                    owner,
-                    operationTargetsOwnOriginal,
-                    effectiveLogger
+                    snapshotFailure
                 );
-                if (underLock.Action != ArchiveMutationDecision.Proceed)
-                {
-                    effectiveLogger.LogWarning(
-                        "Refusing to ensure metadata for {FilePath} after acquiring its gate: {Reason}",
-                        normalizedPath,
-                        underLock.Reason
-                    );
-                    return MetadataEnsureResult.Failed(underLock.Reason);
-                }
+                return MetadataEnsureResult.Failed(snapshotFailure!);
+            }
+
+            ArchiveDecision underLock = evaluationIndex.Evaluate(
+                normalizedPath,
+                owner,
+                operationTargetsOwnOriginal,
+                effectiveLogger
+            );
+            if (underLock.Action != ArchiveMutationDecision.Proceed)
+            {
+                effectiveLogger.LogWarning(
+                    "Refusing to ensure metadata for {FilePath} after acquiring its gate: {Reason}",
+                    normalizedPath,
+                    underLock.Reason
+                );
+                return MetadataEnsureResult.Failed(underLock.Reason);
             }
 
             return await EnsureSeriesMetadataCoreAsync(
@@ -528,7 +532,9 @@ public static class ArchiveMutationBoundary
         IFileSystem? fileSystem = null,
         string? libraryRoot = null,
         Func<OriginalArchiveIndex?>? freshOriginalsLoader = null,
-        LibraryMutationBatch? heldLibraryBatch = null
+        LibraryMutationBatch? heldLibraryBatch = null,
+        string? sourceRoot = null,
+        string? preservedTargetRoot = null
     )
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -537,7 +543,11 @@ public static class ArchiveMutationBoundary
 
         // A library-gated destructive delete is never allowed to fall back to a chapter-gate-only
         // path: without a root there is no library mutation batch/version to hold, so fail closed.
-        if (string.IsNullOrWhiteSpace(libraryRoot))
+        if (
+            string.IsNullOrWhiteSpace(libraryRoot)
+            && string.IsNullOrWhiteSpace(sourceRoot)
+            && string.IsNullOrWhiteSpace(preservedTargetRoot)
+        )
         {
             const string missingLibraryRootReason =
                 "a library root is required for a duplicate archive deletion so the library mutation gate and version are enforced";
@@ -549,6 +559,34 @@ public static class ArchiveMutationBoundary
             return false;
         }
 
+        string? effectiveSourceRoot = sourceRoot ?? libraryRoot;
+        string? effectiveTargetRoot = preservedTargetRoot ?? libraryRoot;
+        if (
+            !ArchiveFileSafety.TryResolveDuplicateDeleteRoots(
+                effectiveSourceRoot,
+                effectiveTargetRoot,
+                out string normalizedSourceRoot,
+                out string normalizedTargetRoot,
+                out string? rootFailure
+            )
+        )
+        {
+            effectiveLogger.LogWarning(
+                "Refusing to delete duplicate archive {SourcePath}: {Reason}",
+                sourcePath,
+                rootFailure
+            );
+            return false;
+        }
+
+        string?[] requiredRoots = string.Equals(
+            normalizedSourceRoot,
+            normalizedTargetRoot,
+            StringComparison.OrdinalIgnoreCase
+        )
+            ? [normalizedSourceRoot]
+            : [normalizedSourceRoot, normalizedTargetRoot];
+
         if (heldLibraryBatch is not null)
         {
             if (
@@ -556,7 +594,7 @@ public static class ArchiveMutationBoundary
                     heldLibraryBatch,
                     effectiveLogger,
                     out string? batchFailure,
-                    libraryRoot
+                    requiredRoots
                 )
             )
             {
@@ -597,6 +635,38 @@ public static class ArchiveMutationBoundary
                 "Refusing to delete duplicate archive {SourcePath}: {Reason}",
                 sourcePath,
                 invalidPathReason
+            );
+            return false;
+        }
+
+        if (
+            !ArchiveFileSafety.IsStrictlyUnderDirectoryBothWays(
+                normalizedSource,
+                normalizedSourceRoot
+            )
+        )
+        {
+            effectiveLogger.LogWarning(
+                "Refusing to delete duplicate archive {SourcePath}: the duplicate source '{SourcePath}' is not strictly under library root '{SourceRoot}' in both its normalized lexical and symlink-resolved physical paths",
+                normalizedSource,
+                normalizedSource,
+                normalizedSourceRoot
+            );
+            return false;
+        }
+
+        if (
+            !ArchiveFileSafety.IsStrictlyUnderDirectoryBothWays(
+                normalizedTarget,
+                normalizedTargetRoot
+            )
+        )
+        {
+            effectiveLogger.LogWarning(
+                "Refusing to delete duplicate archive {SourcePath}: the preserved target '{TargetPath}' is not strictly under library root '{TargetRoot}' in both its normalized lexical and symlink-resolved physical paths",
+                normalizedSource,
+                normalizedTarget,
+                normalizedTargetRoot
             );
             return false;
         }
@@ -645,7 +715,7 @@ public static class ArchiveMutationBoundary
         LibraryMutationBatch? effectiveBatch = heldLibraryBatch;
         if (effectiveBatch is null)
         {
-            ownedBatch = LibraryArchiveMutationGate.TryAcquireBatch([libraryRoot]);
+            ownedBatch = LibraryArchiveMutationGate.TryAcquireBatch(requiredRoots);
             if (ownedBatch is null)
             {
                 const string busyReason =
@@ -696,7 +766,7 @@ public static class ArchiveMutationBoundary
                     !ValidateBoundarySnapshot(
                         fresh,
                         effectiveLogger,
-                        [libraryRoot],
+                        requiredRoots,
                         out string? freshFailure
                     )
                 )
@@ -731,7 +801,7 @@ public static class ArchiveMutationBoundary
                     !ValidateBoundarySnapshot(
                         protectedOriginals,
                         effectiveLogger,
-                        [libraryRoot],
+                        requiredRoots,
                         out string? staleLibraryMutationReason
                     )
                 )
@@ -2806,41 +2876,15 @@ public static class ArchiveMutationBoundary
             return (null, "the fresh original archive index loader returned null");
         }
 
-        if (!fresh.IsComplete)
-        {
-            return (
-                null,
-                $"the fresh original archive index is incomplete ({fresh.FailureReason ?? "unknown load failure"})"
-            );
-        }
-
-        if (fresh.IsStale)
-        {
-            return (
-                null,
-                "the fresh original archive index is stale because the library changed after it was loaded"
-            );
-        }
-
-        string? staleReason = fresh.GetMutationStaleReason();
-        if (staleReason is not null)
-        {
-            return (null, staleReason);
-        }
-
-        if (fresh.LibraryMutationVersions.Count == 0)
-        {
-            return (null, UnversionedSnapshotReason);
-        }
-
         if (
-            !LibraryArchiveMutationGate.MutationVersionsCoverRoots(
-                fresh.LibraryMutationVersions,
-                requiredLibraryRoots
+            !OriginalArchiveIndex.TryValidateVersionedSnapshot(
+                fresh,
+                requiredLibraryRoots,
+                out string? snapshotFailure
             )
         )
         {
-            return (null, UncoveredSnapshotRootReason);
+            return (null, snapshotFailure);
         }
 
         return (fresh, null);
@@ -3224,14 +3268,32 @@ public static class ArchiveMutationBoundary
         }
     }
 
-    private const string StaleLibraryMutationReason =
-        OriginalArchiveIndex.StaleLibraryMutationReason;
+    private const string MissingMetadataLibraryRootReason =
+        "a library root (or a held library mutation batch covering a valid root) is required for metadata writes so the library mutation gate and versioned original archive index are enforced";
 
-    private const string UnversionedSnapshotReason =
-        "the protected original archive index is not versioned for the current library mutation state; supply a fresh index loaded under the library mutation gate";
+    private static string[] ResolveMetadataLibraryRoots(
+        IReadOnlyCollection<string>? libraryRoots,
+        LibraryMutationBatch? heldLibraryMutationBatch
+    )
+    {
+        if (libraryRoots is { Count: > 0 })
+        {
+            return libraryRoots.ToArray();
+        }
 
-    private const string UncoveredSnapshotRootReason =
-        "the protected original archive index does not carry mutation versions for the required library root(s)";
+        if (heldLibraryMutationBatch is null)
+        {
+            return [];
+        }
+
+        return heldLibraryMutationBatch
+            .LibraryRoots.Where(root =>
+                !string.IsNullOrWhiteSpace(root)
+                && PhysicalPathResolver.TryNormalizeFullPath(root, out _)
+            )
+            .Select(root => root!)
+            .ToArray();
+    }
 
     private static bool BatchCoversRoots(
         LibraryMutationBatch batch,
@@ -3275,33 +3337,19 @@ public static class ArchiveMutationBoundary
         out string? failureReason
     )
     {
-        failureReason = index.GetMutationStaleReason();
-        if (failureReason is not null)
-        {
-            logger.LogWarning("Refusing archive mutation: {Reason}.", failureReason);
-            return false;
-        }
-
-        if (index.LibraryMutationVersions.Count == 0)
-        {
-            failureReason = UnversionedSnapshotReason;
-            logger.LogWarning("Refusing archive mutation: {Reason}.", failureReason);
-            return false;
-        }
-
         if (
-            !LibraryArchiveMutationGate.MutationVersionsCoverRoots(
-                index.LibraryMutationVersions,
-                requiredLibraryRoots
+            OriginalArchiveIndex.TryValidateVersionedSnapshot(
+                index,
+                requiredLibraryRoots,
+                out failureReason
             )
         )
         {
-            failureReason = UncoveredSnapshotRootReason;
-            logger.LogWarning("Refusing archive mutation: {Reason}.", failureReason);
-            return false;
+            return true;
         }
 
-        return true;
+        logger.LogWarning("Refusing archive mutation: {Reason}.", failureReason);
+        return false;
     }
 
     private static ArchiveDecision? ValidateCommon(

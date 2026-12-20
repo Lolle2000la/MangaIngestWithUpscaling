@@ -1862,15 +1862,15 @@ public partial class UpscalingDistributionService
                 library.NotUpscaledLibraryPath,
                 library.UpscaledLibraryPath
             );
-            if (!IsStrictlyUnderAnyRoot(destinationDirectory, roots))
+            if (!EmptyDirectoryCleanup.IsDeletableEmptyDirectory(destinationDirectory, roots))
             {
-                // Outside every configured library root: scratch directory, removed only when empty.
-                FileSystemHelpers.DeleteIfEmpty(destinationDirectory, logger);
                 return;
             }
 
-            if (!IsDirectoryEmptyWithoutSafetyArtifacts(destinationDirectory))
+            if (!IsStrictlyUnderAnyRoot(destinationDirectory, roots))
             {
+                // Outside every configured library root: scratch directory, removed only when empty.
+                EmptyDirectoryCleanup.DeleteIfEmpty(destinationDirectory, logger, roots);
                 return;
             }
 
@@ -1881,13 +1881,17 @@ public partial class UpscalingDistributionService
                     roots,
                     CancellationToken.None
                 );
-                if (!IsDirectoryEmptyWithoutSafetyArtifacts(destinationDirectory))
+                if (!EmptyDirectoryCleanup.IsDeletableEmptyDirectory(destinationDirectory, roots))
                 {
                     return;
                 }
 
-                batch.MarkMutationStarting();
-                FileSystemHelpers.DeleteIfEmpty(destinationDirectory, logger);
+                EmptyDirectoryCleanup.DeleteIfEmpty(
+                    destinationDirectory,
+                    logger,
+                    roots,
+                    batch.MarkMutationStarting
+                );
             }
             finally
             {
@@ -1926,20 +1930,6 @@ public partial class UpscalingDistributionService
         }
 
         return false;
-    }
-
-    private static bool IsDirectoryEmptyWithoutSafetyArtifacts(string directory)
-    {
-        try
-        {
-            return Directory.Exists(directory)
-                && !TempSiblingPath.ContainsSafetyArtifact(directory)
-                && !Directory.EnumerateFileSystemEntries(directory).Any();
-        }
-        catch
-        {
-            return false;
-        }
     }
 
     /// <summary>

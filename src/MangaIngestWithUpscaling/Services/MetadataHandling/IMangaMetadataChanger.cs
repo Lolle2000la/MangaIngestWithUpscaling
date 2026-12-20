@@ -49,6 +49,50 @@ public interface IMangaMetadataChanger
     /// <param name="chapter">The chapter whose metadata to change.</param>
     /// <param name="newTitle">The new title to apply.</param>
     Task ChangeChapterTitle(Chapter chapter, string newTitle);
+
+    /// <summary>
+    /// Renames a chapter's archive file inside its library through the library mutation gate,
+    /// validating containment, aliasing and protected-original identity, moving the original via
+    /// the boundary, reconciling the upscaled archive when present, rolling the original back via
+    /// the boundary if the upscaled move fails, cleaning empty source directories safely, and only
+    /// then persisting the new relative path and file name versioned under the held gate.
+    /// </summary>
+    Task<ChapterRenameResult> RenameChapterFileAsync(
+        Chapter chapter,
+        string newFileName,
+        CancellationToken cancellationToken = default
+    );
+}
+
+public enum ChapterRenameStatus
+{
+    Succeeded,
+    InvalidFileName,
+    MissingLibrary,
+    UpscaledPathNotConfigured,
+    Refused,
+    OriginalMoveFailed,
+    UpscaledMoveFailed,
+    Failed,
+}
+
+public sealed record ChapterRenameResult(
+    ChapterRenameStatus Status,
+    string? Reason = null,
+    bool OriginalMoved = false,
+    bool UpscaledMoved = false,
+    bool RolledBack = false,
+    bool RollbackFailed = false,
+    bool UpscaledRolledBack = false,
+    bool UpscaledRollbackFailed = false,
+    bool RowUpdated = false,
+    string? OriginalPath = null,
+    string? TargetPath = null,
+    string? UpscaledOriginalPath = null,
+    string? UpscaledTargetPath = null
+)
+{
+    public bool Succeeded => Status == ChapterRenameStatus.Succeeded;
 }
 
 public enum RenameResult

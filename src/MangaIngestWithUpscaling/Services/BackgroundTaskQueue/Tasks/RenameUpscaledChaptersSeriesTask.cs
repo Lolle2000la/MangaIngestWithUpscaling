@@ -120,9 +120,15 @@ public class RenameUpscaledChaptersSeriesTask : BaseTask, IChapterTask
                         sourceLibrary.Library,
                         cancellationToken
                     );
+                string?[] combinedRoots = LibraryMutationValidation
+                    .ConfiguredRoots(currentLibrary)
+                    .Concat(LibraryMutationValidation.ConfiguredRoots(sourceLibrary.Library))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToArray();
                 OriginalArchiveIndex combinedOriginals = OriginalArchiveIndex.Combine(
                     protectedOriginals,
-                    sourceLibraryOriginals
+                    sourceLibraryOriginals,
+                    combinedRoots
                 );
                 if (
                     !protectedOriginals.IsComplete
@@ -176,7 +182,16 @@ public class RenameUpscaledChaptersSeriesTask : BaseTask, IChapterTask
                             sourceLibrary.Library,
                             ct
                         );
-                    return OriginalArchiveIndex.Combine(currentOriginals, sourceOriginals);
+                    string?[] combinedRoots = LibraryMutationValidation
+                        .ConfiguredRoots(currentLibrary)
+                        .Concat(LibraryMutationValidation.ConfiguredRoots(sourceLibrary.Library))
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .ToArray();
+                    return OriginalArchiveIndex.Combine(
+                        currentOriginals,
+                        sourceOriginals,
+                        combinedRoots
+                    );
                 },
                 logger,
                 cancellationToken

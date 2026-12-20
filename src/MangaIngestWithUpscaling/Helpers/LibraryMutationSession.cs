@@ -18,12 +18,6 @@ namespace MangaIngestWithUpscaling.Helpers;
 /// </summary>
 public sealed class LibraryMutationSession : IDisposable, IAsyncDisposable
 {
-    private const string UnversionedSnapshotReason =
-        "the original archive index is not versioned for the current library mutation state; load it under the library mutation gate";
-
-    private const string UncoveredSnapshotRootReason =
-        "the original archive index does not carry mutation versions for the required library root(s)";
-
     private readonly string?[] _libraryRoots;
 
     private LibraryMutationSession(
@@ -75,18 +69,18 @@ public sealed class LibraryMutationSession : IDisposable, IAsyncDisposable
         ArgumentNullException.ThrowIfNull(libraryRoots);
         ILogger effectiveLogger = logger ?? NullLogger.Instance;
         string?[] roots = libraryRoots.ToArray();
-        LibraryMutationBatch batch = await LibraryArchiveMutationGate.AcquireBatchAsync(
-            roots,
-            cancellationToken
-        );
+        LibraryMutationBatch batch = await LibraryArchiveMutationGate
+            .AcquireBatchAsync(roots, cancellationToken)
+            .ConfigureAwait(false);
         return await ValidateOrReleaseAsync(
-            batch,
-            roots,
-            snapshot,
-            freshOriginalsLoader,
-            effectiveLogger,
-            cancellationToken
-        );
+                batch,
+                roots,
+                snapshot,
+                freshOriginalsLoader,
+                effectiveLogger,
+                cancellationToken
+            )
+            .ConfigureAwait(false);
     }
 
     /// <summary>
@@ -272,12 +266,12 @@ public sealed class LibraryMutationSession : IDisposable, IAsyncDisposable
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                await batch.DisposeAsync();
+                await batch.DisposeAsync().ConfigureAwait(false);
                 throw;
             }
             catch (Exception ex)
             {
-                await batch.DisposeAsync();
+                await batch.DisposeAsync().ConfigureAwait(false);
                 logger.LogWarning(
                     ex,
                     "Refusing library mutation session: the fresh original archive index loader failed"
@@ -287,7 +281,7 @@ public sealed class LibraryMutationSession : IDisposable, IAsyncDisposable
 
             if (loadTask is null)
             {
-                await batch.DisposeAsync();
+                await batch.DisposeAsync().ConfigureAwait(false);
                 logger.LogWarning(
                     "Refusing library mutation session: the fresh original archive index loader returned no task"
                 );
@@ -300,12 +294,12 @@ public sealed class LibraryMutationSession : IDisposable, IAsyncDisposable
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                await batch.DisposeAsync();
+                await batch.DisposeAsync().ConfigureAwait(false);
                 throw;
             }
             catch (Exception ex)
             {
-                await batch.DisposeAsync();
+                await batch.DisposeAsync().ConfigureAwait(false);
                 logger.LogWarning(
                     ex,
                     "Refusing library mutation session: the fresh original archive index loader failed"
@@ -316,7 +310,7 @@ public sealed class LibraryMutationSession : IDisposable, IAsyncDisposable
 
         if (!ValidateSnapshot(index, roots, logger, out string? failureReason))
         {
-            await batch.DisposeAsync();
+            await batch.DisposeAsync().ConfigureAwait(false);
             logger.LogWarning("Refusing library mutation session: {Reason}.", failureReason);
             return null;
         }
@@ -331,40 +325,18 @@ public sealed class LibraryMutationSession : IDisposable, IAsyncDisposable
         out string? failureReason
     )
     {
-        if (index is null)
-        {
-            failureReason =
-                "a fresh or provided original archive index is required for a library mutation session";
-            logger.LogWarning("Refusing library mutation session: {Reason}.", failureReason);
-            return false;
-        }
-
-        failureReason = index.GetMutationStaleReason();
-        if (failureReason is not null)
-        {
-            logger.LogWarning("Refusing library mutation session: {Reason}.", failureReason);
-            return false;
-        }
-
-        if (index.LibraryMutationVersions.Count == 0)
-        {
-            failureReason = UnversionedSnapshotReason;
-            logger.LogWarning("Refusing library mutation session: {Reason}.", failureReason);
-            return false;
-        }
-
         if (
-            !LibraryArchiveMutationGate.MutationVersionsCoverRoots(
-                index.LibraryMutationVersions,
-                requiredLibraryRoots
+            OriginalArchiveIndex.TryValidateVersionedSnapshot(
+                index,
+                requiredLibraryRoots,
+                out failureReason
             )
         )
         {
-            failureReason = UncoveredSnapshotRootReason;
-            logger.LogWarning("Refusing library mutation session: {Reason}.", failureReason);
-            return false;
+            return true;
         }
 
-        return true;
+        logger.LogWarning("Refusing library mutation session: {Reason}.", failureReason);
+        return false;
     }
 }

@@ -199,11 +199,28 @@ public class ChapterMergeRevertGateTests : IAsyncDisposable
         Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(_notUpscaledDir));
     }
 
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task RevertMergedChapter_WithFlatChapterRelativePath_RefusesWithoutDeletingRootOrArchive()
+    {
+        (Chapter chapter, string mergedPath, ChapterMergeRevertService service) =
+            await ArrangeAsync(upscaled: false, flatLayout: true);
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            service.RevertMergedChapterAsync(chapter, ct).WaitAsync(TimeSpan.FromSeconds(30), ct)
+        );
+
+        Assert.True(File.Exists(mergedPath));
+        Assert.True(Directory.Exists(_notUpscaledDir));
+        Assert.True(Directory.Exists(_upscaledDir));
+    }
+
     private async Task<(
         Chapter Chapter,
         string MergedPath,
         ChapterMergeRevertService Service
-    )> ArrangeAsync(bool upscaled)
+    )> ArrangeAsync(bool upscaled, bool flatLayout = false)
     {
         ApplicationDbContext context = _testDb.Context;
 
@@ -227,17 +244,20 @@ public class ChapterMergeRevertGateTests : IAsyncDisposable
         context.UpscalerProfiles.Add(profile);
         await context.SaveChangesAsync(TestContext.Current.CancellationToken);
 
-        string mergedPath = Path.Combine(_notUpscaledDir, "Test Manga", "Chapter 5.cbz");
+        string relativePath = flatLayout
+            ? "Chapter 5.cbz"
+            : Path.Combine("Test Manga", "Chapter 5.cbz");
+        string mergedPath = Path.Combine(_notUpscaledDir, relativePath);
         CreateMergedChapter(mergedPath, pageCount: 6);
         if (upscaled)
         {
-            CreateMergedChapter(Path.Combine(_upscaledDir, "Test Manga", "Chapter 5.cbz"), 6);
+            CreateMergedChapter(Path.Combine(_upscaledDir, relativePath), 6);
         }
 
         var chapter = new Chapter
         {
             FileName = "Chapter 5.cbz",
-            RelativePath = Path.Combine("Test Manga", "Chapter 5.cbz"),
+            RelativePath = relativePath,
             Manga = manga,
             IsUpscaled = upscaled,
             UpscalerProfile = upscaled ? profile : null,

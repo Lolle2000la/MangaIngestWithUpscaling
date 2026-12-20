@@ -346,7 +346,12 @@ public class ChapterMergeRevertService(
         }
         else
         {
-            FileSystemHelpers.DeleteIfEmpty(Path.GetDirectoryName(mergedChapterPath)!, logger);
+            EmptyDirectoryCleanup.DeleteIfEmpty(
+                Path.GetDirectoryName(mergedChapterPath),
+                logger,
+                libraryRoots,
+                revertSession.MarkMutationStarting
+            );
         }
 
         // Now create upscaled versions if needed

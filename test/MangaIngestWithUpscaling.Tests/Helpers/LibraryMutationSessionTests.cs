@@ -156,6 +156,45 @@ public class LibraryMutationSessionTests : IDisposable
 
     [Fact]
     [Trait("Category", "Unit")]
+    public async Task TryAcquireAsync_SnapshotMissingRequiredRootCoverage_RefusesAndReleasesGate()
+    {
+        string rootA = Path.Combine(_tempDir, "session-coverage-a");
+        string rootB = Path.Combine(_tempDir, "session-coverage-b");
+        Directory.CreateDirectory(rootA);
+        Directory.CreateDirectory(rootB);
+        Chapter chapter = CreateChapter(rootA);
+        OriginalArchiveIndex partialCoverage = OriginalArchiveIndex.FromEntries(
+            [new OriginalArchiveEntry(chapter.Id, Path.Combine(rootA, "Old", "Ch.cbz"))],
+            libraryRoots: [rootA]
+        );
+
+        Assert.Null(
+            await LibraryMutationSession.TryAcquireAsync(
+                [rootA, rootB],
+                partialCoverage,
+                freshOriginalsLoader: null,
+                NullLogger.Instance,
+                TestContext.Current.CancellationToken
+            )
+        );
+        Assert.False(LibraryArchiveMutationGate.IsTracked(rootA));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(rootB));
+
+        Assert.Null(
+            await LibraryMutationSession.TryAcquireAsync(
+                [rootA, rootB],
+                snapshot: null,
+                freshOriginalsLoader: _ => Task.FromResult(partialCoverage),
+                NullLogger.Instance,
+                TestContext.Current.CancellationToken
+            )
+        );
+        Assert.False(LibraryArchiveMutationGate.IsTracked(rootA));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(rootB));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public async Task TryAcquire_Sync_FailsClosedWhileGateHeldAndValidatesStaleSnapshot()
     {
         string root = Path.Combine(_tempDir, "session-sync");

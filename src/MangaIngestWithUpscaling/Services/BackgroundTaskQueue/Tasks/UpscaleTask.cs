@@ -873,20 +873,6 @@ public class UpscaleTask : BaseTask, IChapterTask
         return false;
     }
 
-    private static bool DirectoryIsEmptyWithoutSafetyArtifacts(string directory)
-    {
-        try
-        {
-            return Directory.Exists(directory)
-                && !TempSiblingPath.ContainsSafetyArtifact(directory)
-                && !Directory.EnumerateFileSystemEntries(directory).Any();
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
     /// <summary>
     ///     Cleans the run-owned staging file and optionally the staging directory created by this
     ///     run after a failure while the staging <see cref="LibraryMutationBatch" /> is still held.
@@ -904,18 +890,21 @@ public class UpscaleTask : BaseTask, IChapterTask
     )
     {
         bool fileWillBeRemoved = IsRunOwnedStagingFile(runStagingPath);
+        bool fileUnderLibrary =
+            fileWillBeRemoved && IsStrictlyUnderAnyRoot(runStagingPath, stagingLibraryRoots);
         bool directoryWillBeRemoved =
             createdStagingDirectory
             && IsStrictlyUnderAnyRoot(stagingDirectory, stagingLibraryRoots)
-            && DirectoryIsEmptyWithoutSafetyArtifacts(stagingDirectory);
+            && EmptyDirectoryCleanup.IsDeletableEmptyDirectory(
+                stagingDirectory,
+                stagingLibraryRoots
+            );
         if (!fileWillBeRemoved && !directoryWillBeRemoved)
         {
             return;
         }
 
-        bool touchesLibrary =
-            (fileWillBeRemoved && IsStrictlyUnderAnyRoot(runStagingPath, stagingLibraryRoots))
-            || directoryWillBeRemoved;
+        bool touchesLibrary = fileUnderLibrary || directoryWillBeRemoved;
         if (touchesLibrary && stagingBatch is null)
         {
             logger.LogWarning(
@@ -926,25 +915,22 @@ public class UpscaleTask : BaseTask, IChapterTask
             return;
         }
 
-        if (touchesLibrary)
+        if (fileWillBeRemoved && (!fileUnderLibrary || stagingBatch is not null))
         {
-            stagingBatch!.MarkMutationStarting();
-        }
-
-        if (
-            fileWillBeRemoved
-            && (
-                !IsStrictlyUnderAnyRoot(runStagingPath, stagingLibraryRoots)
-                || stagingBatch is not null
-            )
-        )
-        {
-            CleanupRunStagingFile(runStagingPath, logger);
+            if (CleanupRunStagingFile(runStagingPath, logger) && fileUnderLibrary)
+            {
+                stagingBatch?.MarkMutationStarting();
+            }
         }
 
         if (directoryWillBeRemoved && stagingBatch is not null)
         {
-            FileSystemHelpers.DeleteIfEmpty(stagingDirectory, logger);
+            EmptyDirectoryCleanup.DeleteIfEmpty(
+                stagingDirectory,
+                logger,
+                stagingLibraryRoots,
+                stagingBatch.MarkMutationStarting
+            );
         }
     }
 
@@ -987,8 +973,10 @@ public class UpscaleTask : BaseTask, IChapterTask
                 return;
             }
 
-            batch.MarkMutationStarting();
-            CleanupRunStagingFile(runStagingPath, logger);
+            if (CleanupRunStagingFile(runStagingPath, logger))
+            {
+                batch.MarkMutationStarting();
+            }
         }
         catch (Exception ex)
         {
@@ -1020,7 +1008,7 @@ public class UpscaleTask : BaseTask, IChapterTask
         CancellationToken cancellationToken
     )
     {
-        if (string.IsNullOrEmpty(directory) || !DirectoryIsEmptyWithoutSafetyArtifacts(directory))
+        if (string.IsNullOrEmpty(directory))
         {
             return;
         }
@@ -1029,10 +1017,15 @@ public class UpscaleTask : BaseTask, IChapterTask
             library.NotUpscaledLibraryPath,
             library.UpscaledLibraryPath
         );
+        if (!EmptyDirectoryCleanup.IsDeletableEmptyDirectory(directory, roots))
+        {
+            return;
+        }
+
         if (!IsStrictlyUnderAnyRoot(directory, roots))
         {
             // Outside every configured library root: scratch directory, only removed when empty.
-            FileSystemHelpers.DeleteIfEmpty(directory, logger);
+            EmptyDirectoryCleanup.DeleteIfEmpty(directory, logger, roots);
             return;
         }
 
@@ -1040,13 +1033,17 @@ public class UpscaleTask : BaseTask, IChapterTask
         try
         {
             batch = await LibraryArchiveMutationGate.AcquireBatchAsync(roots, cancellationToken);
-            if (!DirectoryIsEmptyWithoutSafetyArtifacts(directory))
+            if (!EmptyDirectoryCleanup.IsDeletableEmptyDirectory(directory, roots))
             {
                 return;
             }
 
-            batch.MarkMutationStarting();
-            FileSystemHelpers.DeleteIfEmpty(directory, logger);
+            EmptyDirectoryCleanup.DeleteIfEmpty(
+                directory,
+                logger,
+                roots,
+                batch.MarkMutationStarting
+            );
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -1080,12 +1077,7 @@ public class UpscaleTask : BaseTask, IChapterTask
     )
     {
         string? directory = Path.GetDirectoryName(sourcePath);
-        if (string.IsNullOrEmpty(directory) || !Directory.Exists(directory))
-        {
-            return;
-        }
-
-        if (!DirectoryIsEmptyWithoutSafetyArtifacts(directory))
+        if (string.IsNullOrEmpty(directory))
         {
             return;
         }
@@ -1094,9 +1086,19 @@ public class UpscaleTask : BaseTask, IChapterTask
             library.NotUpscaledLibraryPath,
             library.UpscaledLibraryPath
         );
+        if (!EmptyDirectoryCleanup.IsDeletableEmptyDirectory(directory, roots))
+        {
+            return;
+        }
+
         if (!IsStrictlyUnderAnyRoot(directory, roots))
         {
-            UpscaledChapterFileHelper.CleanupEmptySourceDirectory(chapter, sourcePath, logger);
+            UpscaledChapterFileHelper.CleanupEmptySourceDirectory(
+                chapter,
+                sourcePath,
+                logger,
+                protectedLibraryRoots: roots
+            );
             return;
         }
 
@@ -1111,7 +1113,8 @@ public class UpscaleTask : BaseTask, IChapterTask
                 chapter,
                 sourcePath,
                 logger,
-                batch
+                batch,
+                roots
             );
         }
         catch (Exception ex)
@@ -1131,14 +1134,17 @@ public class UpscaleTask : BaseTask, IChapterTask
         }
     }
 
-    private static void CleanupRunStagingFile(string runStagingPath, ILogger logger)
+    private static bool CleanupRunStagingFile(string runStagingPath, ILogger logger)
     {
         try
         {
-            if (IsRunOwnedStagingFile(runStagingPath))
+            if (!IsRunOwnedStagingFile(runStagingPath))
             {
-                File.Delete(runStagingPath);
+                return false;
             }
+
+            File.Delete(runStagingPath);
+            return true;
         }
         catch (Exception ex)
         {
@@ -1147,6 +1153,7 @@ public class UpscaleTask : BaseTask, IChapterTask
                 "Could not remove this run's staging artifact {StagingPath}; the destination was not touched.",
                 runStagingPath
             );
+            return false;
         }
     }
 

@@ -57,6 +57,7 @@ public sealed class OriginalArchiveIndex
     private readonly long _maxOrderBucket;
     private readonly string? _notRoot;
     private readonly IReadOnlyDictionary<int, IReadOnlyList<string>>? _titlesByMangaId;
+    private IReadOnlyList<string> _capturedLibraryRoots;
     private long _classifyPathIdentityCalls;
     private long _evaluationEntriesExamined;
     private long _resolvedEntryPathCalls;
@@ -74,7 +75,8 @@ public sealed class OriginalArchiveIndex
         string? failureReason,
         string? notRoot = null,
         IReadOnlyDictionary<int, IReadOnlyList<string>>? titlesByMangaId = null,
-        IReadOnlyDictionary<string, long>? libraryMutationVersions = null
+        IReadOnlyDictionary<string, long>? libraryMutationVersions = null,
+        IReadOnlyList<string>? capturedLibraryRoots = null
     )
         : this(
             CreateInitialState(
@@ -83,7 +85,8 @@ public sealed class OriginalArchiveIndex
                 failureReason,
                 notRoot,
                 titlesByMangaId,
-                libraryMutationVersions ?? EmptyMutationVersions
+                libraryMutationVersions ?? EmptyMutationVersions,
+                capturedLibraryRoots ?? []
             )
         ) { }
 
@@ -98,6 +101,7 @@ public sealed class OriginalArchiveIndex
         _maxOrderBucket = state.MaxOrderBucket;
         _notRoot = state.NotRoot;
         _titlesByMangaId = state.TitlesByMangaId;
+        _capturedLibraryRoots = state.CapturedLibraryRoots;
         IsComplete = state.IsComplete;
         FailureReason = state.FailureReason;
         LibraryMutationVersions = state.LibraryMutationVersions;
@@ -112,11 +116,27 @@ public sealed class OriginalArchiveIndex
     /// </summary>
     internal IReadOnlyDictionary<string, long> LibraryMutationVersions { get; private set; }
 
+    /// <summary>
+    /// Non-blank, normalized library roots whose mutation versions were captured for this snapshot.
+    /// Used to validate that a snapshot covers the roots it claims to protect, including when two
+    /// snapshots are combined.
+    /// </summary>
+    internal IReadOnlyList<string> CapturedLibraryRoots => _capturedLibraryRoots;
+
     internal const string StaleIndexReason =
         "the original archive index is stale because the library changed after it was loaded";
 
     internal const string StaleLibraryMutationReason =
         "the protected original archive index predates a completed library-wide mutation; reload the index before mutating";
+
+    internal const string UnversionedSnapshotReason =
+        "the original archive index is not versioned for the current library mutation state; load it under the library mutation gate with its library roots";
+
+    internal const string UncoveredSnapshotRootReason =
+        "the original archive index does not carry mutation versions for the required library root(s)";
+
+    internal const string MissingVersionedSnapshotReason =
+        "a complete versioned original archive index is required";
 
     /// <summary>
     /// Returns null when this snapshot may authorize a mutation: it is complete, not explicitly
@@ -135,6 +155,11 @@ public sealed class OriginalArchiveIndex
             return $"the original archive index is incomplete ({FailureReason ?? "unknown load failure"})";
         }
 
+        if (LibraryMutationVersions.Count == 0)
+        {
+            return UnversionedSnapshotReason;
+        }
+
         if (LibraryArchiveMutationGate.HasMutationVersionChanged(LibraryMutationVersions))
         {
             Invalidate();
@@ -143,6 +168,64 @@ public sealed class OriginalArchiveIndex
 
         return null;
     }
+
+    /// <summary>
+    /// Central fail-closed validation for authorising a library mutation with this snapshot:
+    /// rejects a null, stale, incomplete, unversioned or version-changed snapshot and one whose
+    /// captured mutation versions do not cover every gate key of
+    /// <paramref name="requiredLibraryRoots" />.
+    /// </summary>
+    internal bool ValidateVersionedForMutation(
+        IEnumerable<string?> requiredLibraryRoots,
+        out string? reason
+    ) => TryValidateVersionedSnapshot(this, requiredLibraryRoots, out reason);
+
+    /// <summary>
+    /// Static form of <see cref="ValidateVersionedForMutation" /> for callers holding nullable
+    /// snapshots. Returns false and a canonical failure reason when the snapshot cannot authorize
+    /// a mutation.
+    /// </summary>
+    internal static bool TryValidateVersionedSnapshot(
+        OriginalArchiveIndex? snapshot,
+        IEnumerable<string?> requiredLibraryRoots,
+        out string? reason
+    )
+    {
+        ArgumentNullException.ThrowIfNull(requiredLibraryRoots);
+        if (snapshot is null)
+        {
+            reason = MissingVersionedSnapshotReason;
+            return false;
+        }
+
+        reason = snapshot.GetMutationStaleReason();
+        if (reason is not null)
+        {
+            return false;
+        }
+
+        if (
+            !LibraryArchiveMutationGate.MutationVersionsCoverRoots(
+                snapshot.LibraryMutationVersions,
+                requiredLibraryRoots
+            )
+        )
+        {
+            reason = UncoveredSnapshotRootReason;
+            return false;
+        }
+
+        reason = null;
+        return true;
+    }
+
+    internal static string? ValidateVersionedSnapshot(
+        OriginalArchiveIndex? snapshot,
+        IEnumerable<string?> requiredLibraryRoots
+    ) =>
+        TryValidateVersionedSnapshot(snapshot, requiredLibraryRoots, out string? reason)
+            ? null
+            : reason;
 
     /// <summary>
     /// Returns true when <see cref="GetMutationStaleReason" /> is null; otherwise logs the refusal
@@ -173,7 +256,16 @@ public sealed class OriginalArchiveIndex
             return false;
         }
 
-        LibraryMutationVersions = LibraryArchiveMutationGate.GetMutationVersions(libraryRoots);
+        string[] roots = NormalizeLibraryRoots(libraryRoots);
+        IReadOnlyDictionary<string, long> recaptured =
+            LibraryArchiveMutationGate.GetMutationVersions(roots);
+        if (recaptured.Count == 0)
+        {
+            return false;
+        }
+
+        LibraryMutationVersions = recaptured;
+        _capturedLibraryRoots = roots;
         return true;
     }
 
@@ -203,7 +295,8 @@ public sealed class OriginalArchiveIndex
         string? failureReason,
         string? notRoot,
         IReadOnlyDictionary<int, IReadOnlyList<string>>? titlesByMangaId,
-        IReadOnlyDictionary<string, long> libraryMutationVersions
+        IReadOnlyDictionary<string, long> libraryMutationVersions,
+        IReadOnlyList<string> capturedLibraryRoots
     )
     {
         var byNormalized = ImmutableDictionary.CreateBuilder<string, EntryBucket>(
@@ -251,7 +344,8 @@ public sealed class OriginalArchiveIndex
             FailureReason: failureReason,
             ResolvedEntryPathCallCount: resolvedEntryPathCalls,
             EntryOperationsCount: entries.Count,
-            LibraryMutationVersions: libraryMutationVersions
+            LibraryMutationVersions: libraryMutationVersions,
+            CapturedLibraryRoots: capturedLibraryRoots
         );
     }
 
@@ -441,8 +535,9 @@ public sealed class OriginalArchiveIndex
             return Incomplete("the library has no persisted identity to load original paths for");
         }
 
+        string[] capturedRoots = NormalizeLibraryRoots([notRoot, library.UpscaledLibraryPath]);
         IReadOnlyDictionary<string, long> mutationVersions =
-            LibraryArchiveMutationGate.GetMutationVersions([notRoot, library.UpscaledLibraryPath]);
+            LibraryArchiveMutationGate.GetMutationVersions(capturedRoots);
         try
         {
             IReadOnlyList<Manga> libraryMangas = preloadedLibraryMangas
@@ -516,7 +611,8 @@ public sealed class OriginalArchiveIndex
                 failureReason: null,
                 notRoot: notRoot,
                 titlesByMangaId: storedTitlesByMangaId,
-                libraryMutationVersions: mutationVersions
+                libraryMutationVersions: mutationVersions,
+                capturedLibraryRoots: capturedRoots
             );
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -563,11 +659,12 @@ public sealed class OriginalArchiveIndex
             return Incomplete("the chapter has no stored relative path for its original archive");
         }
 
+        string[] capturedRoots = NormalizeLibraryRoots([
+            normalizedRoot,
+            chapter.Manga?.Library?.UpscaledLibraryPath,
+        ]);
         IReadOnlyDictionary<string, long> mutationVersions =
-            LibraryArchiveMutationGate.GetMutationVersions([
-                normalizedRoot,
-                chapter.Manga?.Library?.UpscaledLibraryPath,
-            ]);
+            LibraryArchiveMutationGate.GetMutationVersions(capturedRoots);
         string rowPath;
         try
         {
@@ -634,7 +731,8 @@ public sealed class OriginalArchiveIndex
             failureReason: null,
             notRoot: normalizedRoot,
             titlesByMangaId: titlesByMangaId,
-            libraryMutationVersions: mutationVersions
+            libraryMutationVersions: mutationVersions,
+            capturedLibraryRoots: capturedRoots
         );
     }
 
@@ -652,18 +750,33 @@ public sealed class OriginalArchiveIndex
     )
     {
         ArgumentNullException.ThrowIfNull(entries);
-        IReadOnlyDictionary<string, long>? mutationVersions = libraryRoots is null
-            ? null
-            : LibraryArchiveMutationGate.GetMutationVersions(libraryRoots);
+        string[] capturedRoots = NormalizeLibraryRoots(libraryRoots);
+        IReadOnlyDictionary<string, long> mutationVersions =
+            capturedRoots.Length == 0
+                ? EmptyMutationVersions
+                : LibraryArchiveMutationGate.GetMutationVersions(capturedRoots);
         return new OriginalArchiveIndex(
             entries.ToList(),
             isComplete,
             isComplete
                 ? failureReason
                 : failureReason ?? "the original archive index is incomplete",
-            libraryMutationVersions: mutationVersions
+            libraryMutationVersions: mutationVersions,
+            capturedLibraryRoots: capturedRoots
         );
     }
+
+    /// <summary>
+    /// Test-only explicit unversioned snapshot factory. The returned complete snapshot carries no
+    /// captured mutation versions, so central mutation validation refuses it; tests that expect a
+    /// mutation to succeed must pass <c>libraryRoots</c> to <see cref="FromEntries" /> (or load via
+    /// the library loader).
+    /// </summary>
+    internal static OriginalArchiveIndex CreateUnversionedForTests(
+        IEnumerable<OriginalArchiveEntry> entries,
+        bool isComplete = true,
+        string? failureReason = null
+    ) => FromEntries(entries, isComplete, failureReason);
 
     /// <summary>
     /// Returns a complete snapshot with the supplied entries and the same captured per-key library
@@ -679,24 +792,34 @@ public sealed class OriginalArchiveIndex
             failureReason: FailureReason,
             notRoot: _notRoot,
             titlesByMangaId: _titlesByMangaId,
-            libraryMutationVersions: LibraryMutationVersions
+            libraryMutationVersions: LibraryMutationVersions,
+            capturedLibraryRoots: _capturedLibraryRoots
         );
     }
 
     /// <summary>
     /// Combines two original-archive indexes into one covering every entry of both, for operations
     /// whose source archive lives under another library's root than the chapter's current library.
-    /// Fails closed with an incomplete index when either input is null, stale or incomplete, so
-    /// evaluation refuses instead of silently protecting only part of the originals.
+    /// Fails closed with an incomplete index when either input is null, incomplete, stale,
+    /// unversioned, cannot be validated for its captured roots, or carries a different mutation
+    /// version for a shared gate key. The combined snapshot carries the union of both inputs' roots
+    /// (plus <paramref name="requiredLibraryRoots" /> when supplied) and is refused when its
+    /// captured versions do not cover all of them.
     /// </summary>
     public static OriginalArchiveIndex Combine(
         OriginalArchiveIndex? first,
-        OriginalArchiveIndex? second
+        OriginalArchiveIndex? second,
+        IEnumerable<string?>? requiredLibraryRoots = null
     )
     {
         if (first is null)
         {
-            return Incomplete("one of the combined original archive indexes is null");
+            return Incomplete("the first original archive index is null");
+        }
+
+        if (second is null)
+        {
+            return Incomplete("the second original archive index is null");
         }
 
         if (!first.IsComplete)
@@ -706,16 +829,6 @@ public sealed class OriginalArchiveIndex
             );
         }
 
-        if (first.IsStale)
-        {
-            return Incomplete("the first original archive index is stale");
-        }
-
-        if (second is null)
-        {
-            return Incomplete("one of the combined original archive indexes is null");
-        }
-
         if (!second.IsComplete)
         {
             return Incomplete(
@@ -723,9 +836,82 @@ public sealed class OriginalArchiveIndex
             );
         }
 
+        if (first.IsStale)
+        {
+            return Incomplete("the first original archive index is stale");
+        }
+
         if (second.IsStale)
         {
             return Incomplete("the second original archive index is stale");
+        }
+
+        if (first.LibraryMutationVersions.Count == 0)
+        {
+            return Incomplete(
+                $"the first original archive index cannot authorize a combined mutation: {UnversionedSnapshotReason}"
+            );
+        }
+
+        if (second.LibraryMutationVersions.Count == 0)
+        {
+            return Incomplete(
+                $"the second original archive index cannot authorize a combined mutation: {UnversionedSnapshotReason}"
+            );
+        }
+
+        var combinedVersions = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        foreach (KeyValuePair<string, long> pair in first.LibraryMutationVersions)
+        {
+            combinedVersions[pair.Key] = pair.Value;
+        }
+
+        foreach (KeyValuePair<string, long> pair in second.LibraryMutationVersions)
+        {
+            if (combinedVersions.TryGetValue(pair.Key, out long existing) && existing != pair.Value)
+            {
+                return Incomplete(
+                    "the combined original archive indexes carry conflicting mutation versions for a shared gate key"
+                );
+            }
+
+            combinedVersions[pair.Key] = pair.Value;
+        }
+
+        if (
+            !first.ValidateVersionedForMutation(
+                first.CapturedLibraryRoots,
+                out string? firstFailure
+            )
+        )
+        {
+            return Incomplete(
+                $"the first original archive index cannot be combined: {firstFailure}"
+            );
+        }
+
+        if (
+            !second.ValidateVersionedForMutation(
+                second.CapturedLibraryRoots,
+                out string? secondFailure
+            )
+        )
+        {
+            return Incomplete(
+                $"the second original archive index cannot be combined: {secondFailure}"
+            );
+        }
+
+        string[] capturedRoots = NormalizeLibraryRoots(
+            first
+                .CapturedLibraryRoots.Concat(second.CapturedLibraryRoots)
+                .Concat(requiredLibraryRoots ?? [])
+        );
+        IReadOnlyDictionary<string, long> combinedMap =
+            new System.Collections.ObjectModel.ReadOnlyDictionary<string, long>(combinedVersions);
+        if (!LibraryArchiveMutationGate.MutationVersionsCoverRoots(combinedMap, capturedRoots))
+        {
+            return Incomplete(UncoveredSnapshotRootReason);
         }
 
         var entries = new List<OriginalArchiveEntry>(first.Entries);
@@ -740,32 +926,12 @@ public sealed class OriginalArchiveIndex
             }
         }
 
-        var combinedVersions = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
-        foreach (KeyValuePair<string, long> pair in first.LibraryMutationVersions)
-        {
-            combinedVersions[pair.Key] = pair.Value;
-        }
-
-        foreach (KeyValuePair<string, long> pair in second.LibraryMutationVersions)
-        {
-            if (combinedVersions.TryGetValue(pair.Key, out long existing))
-            {
-                combinedVersions[pair.Key] = Math.Min(existing, pair.Value);
-            }
-            else
-            {
-                combinedVersions[pair.Key] = pair.Value;
-            }
-        }
-
         return new OriginalArchiveIndex(
             entries,
             isComplete: true,
             failureReason: null,
-            libraryMutationVersions: new System.Collections.ObjectModel.ReadOnlyDictionary<
-                string,
-                long
-            >(combinedVersions)
+            libraryMutationVersions: combinedMap,
+            capturedLibraryRoots: capturedRoots
         );
     }
 
@@ -1219,32 +1385,10 @@ public sealed class OriginalArchiveIndex
 
     private OriginalAliasResult? UnverifiableIfNotCurrent()
     {
-        if (IsStale)
-        {
-            return new OriginalAliasResult(
-                OriginalAliasStatus.Unverifiable,
-                UnverifiableReason: "stale"
-            );
-        }
-
-        if (!IsComplete)
-        {
-            return new OriginalAliasResult(
-                OriginalAliasStatus.Unverifiable,
-                UnverifiableReason: FailureReason
-            );
-        }
-
-        if (LibraryArchiveMutationGate.HasMutationVersionChanged(LibraryMutationVersions))
-        {
-            Invalidate();
-            return new OriginalAliasResult(
-                OriginalAliasStatus.Unverifiable,
-                UnverifiableReason: StaleLibraryMutationReason
-            );
-        }
-
-        return null;
+        string? reason = GetMutationStaleReason();
+        return reason is null
+            ? null
+            : new OriginalAliasResult(OriginalAliasStatus.Unverifiable, UnverifiableReason: reason);
     }
 
     /// <summary>
@@ -1443,7 +1587,8 @@ public sealed class OriginalArchiveIndex
                 FailureReason: null,
                 ResolvedEntryPathCallCount: resolvedEntryPathCalls,
                 EntryOperationsCount: entryOperations,
-                LibraryMutationVersions: LibraryMutationVersions
+                LibraryMutationVersions: LibraryMutationVersions,
+                CapturedLibraryRoots: _capturedLibraryRoots
             )
         );
     }
@@ -1910,6 +2055,34 @@ public sealed class OriginalArchiveIndex
             _ => "could not be verified distinct from",
         };
 
+    private static string[] NormalizeLibraryRoots(IEnumerable<string?>? libraryRoots)
+    {
+        if (libraryRoots is null)
+        {
+            return [];
+        }
+
+        var roots = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string? root in libraryRoots)
+        {
+            if (
+                string.IsNullOrWhiteSpace(root)
+                || !PhysicalPathResolver.TryNormalizeFullPath(root, out string normalizedRoot)
+            )
+            {
+                continue;
+            }
+
+            if (seen.Add(normalizedRoot))
+            {
+                roots.Add(root);
+            }
+        }
+
+        return roots.ToArray();
+    }
+
     private static OriginalArchiveIndex Incomplete(string reason) =>
         new([], isComplete: false, failureReason: reason);
 
@@ -2135,6 +2308,7 @@ public sealed class OriginalArchiveIndex
         string? FailureReason,
         long ResolvedEntryPathCallCount,
         long EntryOperationsCount,
-        IReadOnlyDictionary<string, long> LibraryMutationVersions
+        IReadOnlyDictionary<string, long> LibraryMutationVersions,
+        IReadOnlyList<string> CapturedLibraryRoots
     );
 }

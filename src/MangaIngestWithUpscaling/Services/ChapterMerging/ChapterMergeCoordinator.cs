@@ -3215,28 +3215,7 @@ internal static class ChapterMergeLibraryMutation
     public static bool IsVersionedAndCurrentCovering(
         OriginalArchiveIndex? index,
         IEnumerable<string?> roots
-    )
-    {
-        if (index is null || index.IsStale || !index.IsComplete)
-        {
-            return false;
-        }
-
-        if (index.GetMutationStaleReason() is not null)
-        {
-            return false;
-        }
-
-        if (index.LibraryMutationVersions.Count == 0)
-        {
-            return false;
-        }
-
-        return LibraryArchiveMutationGate.MutationVersionsCoverRoots(
-            index.LibraryMutationVersions,
-            roots
-        );
-    }
+    ) => OriginalArchiveIndex.TryValidateVersionedSnapshot(index, roots, out _);
 
     /// <summary>
     ///     Fresh-loader body that runs while the library mutation gate is held: returns

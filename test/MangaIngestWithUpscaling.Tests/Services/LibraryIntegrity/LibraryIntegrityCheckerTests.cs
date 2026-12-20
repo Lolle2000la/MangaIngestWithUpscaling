@@ -10544,9 +10544,10 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             File.WriteAllText(upscaledPath, "up");
             var logger = new CapturingLogger<LibraryIntegrityChecker>();
 
-            OriginalArchiveIndex index = OriginalArchiveIndex.FromEntries([
-                new OriginalArchiveEntry(1, originalPath),
-            ]);
+            OriginalArchiveIndex index = OriginalArchiveIndex.FromEntries(
+                [new OriginalArchiveEntry(1, originalPath)],
+                libraryRoots: [temp]
+            );
             Assert.Equal(
                 ArchiveMutationDecision.Proceed,
                 index.Evaluate(upscaledPath, 2, false, logger).Action
@@ -10560,7 +10561,8 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             OriginalArchiveIndex incomplete = OriginalArchiveIndex.FromEntries(
                 [new OriginalArchiveEntry(1, originalPath)],
                 isComplete: false,
-                failureReason: "database unavailable"
+                failureReason: "database unavailable",
+                libraryRoots: [temp]
             );
             ArchiveDecision incompleteDecision = incomplete.Evaluate(
                 upscaledPath,
@@ -11789,20 +11791,22 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 upscaledRoot,
                 ct
             );
-            var cached = new LibraryIntegrityChecker.CachedOriginalArchiveIndex();
-            OriginalArchiveIndex incomplete = await cached.GetAsync(
-                _ =>
-                    Task.FromResult(
-                        OriginalArchiveIndex.FromEntries(
-                            [],
-                            isComplete: false,
-                            failureReason: "simulated database load failure"
-                        )
-                    ),
-                ct
+            var indexLoadFailure = new InvalidatingCommandInterceptor(command =>
+            {
+                if (
+                    command.Contains("FROM \"Chapters\"", StringComparison.OrdinalIgnoreCase)
+                    && !command.Contains("\"Libraries\"", StringComparison.OrdinalIgnoreCase)
+                )
+                {
+                    throw new InvalidOperationException("simulated database load failure");
+                }
+            });
+            DbContextOptions<ApplicationDbContext> checkerOptions = _db.CreateOptions(builder =>
+                builder.AddInterceptors(indexLoadFailure)
             );
-            Assert.False(incomplete.IsComplete);
-            Assert.False(incomplete.IsStale);
+            var checkerFactory = new OptionsDbContextFactory(checkerOptions);
+            await using ApplicationDbContext checkerContext = new(checkerOptions);
+            var cached = new LibraryIntegrityChecker.CachedOriginalArchiveIndex();
             LibraryIntegrityChecker.LibraryScanCache scanCache = CreateScanCacheWithOriginalIndex(
                 scenario.Library.Id,
                 cached
@@ -11812,12 +11816,17 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
                 .Returns(Task.FromResult(new ExtractedMetadata("New Title", "Ch1", "1")));
             var logger = new CapturingLogger<LibraryIntegrityChecker>();
-            LibraryIntegrityChecker checker = CreateChecker(ctx, new GenericFileSystem(), logger);
+            LibraryIntegrityChecker checker = CreateChecker(
+                checkerContext,
+                new GenericFileSystem(),
+                logger,
+                factory: checkerFactory
+            );
 
             LibraryIntegrityChecker.CandidateOwnershipContext ownership =
                 await InvokeLoadCandidateOwnershipContextAsync(
                     checker,
-                    ctx,
+                    checkerContext,
                     scenario.Library,
                     scenario.Manga,
                     [scenario.Manga.PrimaryTitle, "Legacy"],
@@ -11986,19 +11995,22 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             // An incomplete original archive index with no original candidate anywhere on disk:
             // the candidate loop never runs, so only the no-candidate fail-closed guard can stop
             // the chapter from being reported Missing and removed.
-            var cached = new LibraryIntegrityChecker.CachedOriginalArchiveIndex();
-            OriginalArchiveIndex incomplete = await cached.GetAsync(
-                _ =>
-                    Task.FromResult(
-                        OriginalArchiveIndex.FromEntries(
-                            [],
-                            isComplete: false,
-                            failureReason: "simulated database load failure"
-                        )
-                    ),
-                ct
+            var indexLoadFailure = new InvalidatingCommandInterceptor(command =>
+            {
+                if (
+                    command.Contains("FROM \"Chapters\"", StringComparison.OrdinalIgnoreCase)
+                    && !command.Contains("\"Libraries\"", StringComparison.OrdinalIgnoreCase)
+                )
+                {
+                    throw new InvalidOperationException("simulated database load failure");
+                }
+            });
+            DbContextOptions<ApplicationDbContext> checkerOptions = _db.CreateOptions(builder =>
+                builder.AddInterceptors(indexLoadFailure)
             );
-            Assert.False(incomplete.IsComplete);
+            var checkerFactory = new OptionsDbContextFactory(checkerOptions);
+            await using ApplicationDbContext checkerContext = new(checkerOptions);
+            var cached = new LibraryIntegrityChecker.CachedOriginalArchiveIndex();
             LibraryIntegrityChecker.LibraryScanCache scanCache = CreateScanCacheWithOriginalIndex(
                 library.Id,
                 cached
@@ -12011,7 +12023,12 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 .When(m => m.WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>()))
                 .Do(_ => { });
             var logger = new CapturingLogger<LibraryIntegrityChecker>();
-            LibraryIntegrityChecker checker = CreateChecker(ctx, new GenericFileSystem(), logger);
+            LibraryIntegrityChecker checker = CreateChecker(
+                checkerContext,
+                new GenericFileSystem(),
+                logger,
+                factory: checkerFactory
+            );
 
             bool changed = await ProcessChapterByIdWithScanCacheAsync(
                 checker,
@@ -12090,19 +12107,22 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             await File.WriteAllTextAsync(originalPath, "series original bytes", ct);
             await File.WriteAllTextAsync(alternateUpscaledPath, "alternate upscaled bytes", ct);
 
-            var cached = new LibraryIntegrityChecker.CachedOriginalArchiveIndex();
-            OriginalArchiveIndex incomplete = await cached.GetAsync(
-                _ =>
-                    Task.FromResult(
-                        OriginalArchiveIndex.FromEntries(
-                            [],
-                            isComplete: false,
-                            failureReason: "simulated database load failure"
-                        )
-                    ),
-                ct
+            var indexLoadFailure = new InvalidatingCommandInterceptor(command =>
+            {
+                if (
+                    command.Contains("FROM \"Chapters\"", StringComparison.OrdinalIgnoreCase)
+                    && !command.Contains("\"Libraries\"", StringComparison.OrdinalIgnoreCase)
+                )
+                {
+                    throw new InvalidOperationException("simulated database load failure");
+                }
+            });
+            DbContextOptions<ApplicationDbContext> checkerOptions = _db.CreateOptions(builder =>
+                builder.AddInterceptors(indexLoadFailure)
             );
-            Assert.False(incomplete.IsComplete);
+            var checkerFactory = new OptionsDbContextFactory(checkerOptions);
+            await using ApplicationDbContext checkerContext = new(checkerOptions);
+            var cached = new LibraryIntegrityChecker.CachedOriginalArchiveIndex();
             LibraryIntegrityChecker.LibraryScanCache scanCache = CreateScanCacheWithOriginalIndex(
                 library.Id,
                 cached
@@ -12115,7 +12135,12 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 .When(m => m.WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>()))
                 .Do(_ => { });
             var logger = new CapturingLogger<LibraryIntegrityChecker>();
-            LibraryIntegrityChecker checker = CreateChecker(ctx, new GenericFileSystem(), logger);
+            LibraryIntegrityChecker checker = CreateChecker(
+                checkerContext,
+                new GenericFileSystem(),
+                logger,
+                factory: checkerFactory
+            );
 
             bool changed = await ProcessChapterByIdWithScanCacheAsync(
                 checker,
@@ -12192,9 +12217,15 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             .ReadUpscalerJsonAsync(Arg.Any<string>(), Arg.Any<CancellationToken>())
             .Returns(Task.FromResult<UpscalerProfileJsonDto?>(null));
 
-        async Task<(int TotalCommands, int ChapterQueries, int LibraryGraphQueries)> RunAsync(
-            int chapterCount
-        )
+        async Task<(
+            int TotalCommands,
+            int ChapterQueries,
+            int LibraryGraphQueries,
+            long SnapshotFullReloads,
+            long SnapshotRowsLoaded,
+            long SnapshotTargetedRefreshes,
+            int FullSnapshotSelects
+        )> RunAsync(int chapterCount)
         {
             string temp = Directory.CreateTempSubdirectory().FullName;
             try
@@ -12321,7 +12352,11 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                     ),
                     commands.Count(command =>
                         command.Contains("FROM \"MangaSeries\"", StringComparison.OrdinalIgnoreCase)
-                    )
+                    ),
+                    checker.OrphanSnapshotFullReloadCount,
+                    checker.OrphanSnapshotRowsLoadedCount,
+                    checker.OrphanSnapshotTargetedRefreshCount,
+                    commands.Count(IsFullChapterSnapshotSelectCommand)
                 );
             }
             finally
@@ -12330,13 +12365,37 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             }
         }
 
-        (int TotalCommands, int ChapterQueries, int LibraryGraphQueries) small = await RunAsync(4);
-        (int TotalCommands, int ChapterQueries, int LibraryGraphQueries) large = await RunAsync(12);
+        (
+            int TotalCommands,
+            int ChapterQueries,
+            int LibraryGraphQueries,
+            long SnapshotFullReloads,
+            long SnapshotRowsLoaded,
+            long SnapshotTargetedRefreshes,
+            int FullSnapshotSelects
+        ) small = await RunAsync(4);
+        (
+            int TotalCommands,
+            int ChapterQueries,
+            int LibraryGraphQueries,
+            long SnapshotFullReloads,
+            long SnapshotRowsLoaded,
+            long SnapshotTargetedRefreshes,
+            int FullSnapshotSelects
+        ) large = await RunAsync(12);
 
         Assert.Equal(small.TotalCommands, large.TotalCommands);
         Assert.Equal(small.ChapterQueries, large.ChapterQueries);
         Assert.Equal(small.LibraryGraphQueries, large.LibraryGraphQueries);
         Assert.InRange(large.ChapterQueries, 1, 4);
+        Assert.Equal(1L, small.SnapshotFullReloads);
+        Assert.Equal(1L, large.SnapshotFullReloads);
+        Assert.Equal(1, small.FullSnapshotSelects);
+        Assert.Equal(1, large.FullSnapshotSelects);
+        Assert.Equal(4L, small.SnapshotRowsLoaded);
+        Assert.Equal(12L, large.SnapshotRowsLoaded);
+        Assert.Equal(0L, small.SnapshotTargetedRefreshes);
+        Assert.Equal(0L, large.SnapshotTargetedRefreshes);
     }
 
     [Fact]
@@ -12486,6 +12545,8 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             // cached-index republication reload after the epoch creates the first chapter;
             // subsequent orphan creations publish deltas without reloading the full index.
             Assert.InRange(fullIndexTitleLoads, 1, 3);
+            Assert.Equal(1L, checker.OrphanSnapshotFullReloadCount);
+            Assert.Equal(0L, checker.OrphanSnapshotRowsLoadedCount);
             int libraryGraphLoads = interceptor.Commands.Count(command =>
                 command.Contains("FROM \"MangaSeries\"", StringComparison.OrdinalIgnoreCase)
                 && command.Contains("MangaAlternativeTitles", StringComparison.OrdinalIgnoreCase)
@@ -14087,6 +14148,9 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 )
             );
             Assert.Equal(1, checker.MutationEpochCreateCount);
+            // Counts fresh epoch index loads: exactly one for the single reused batch here.
+            // Cached-index republication reloads after a commit are separate, bounded and not
+            // included in MutationEpochOriginalIndexLoadCount.
             Assert.Equal(1L, checker.MutationEpochOriginalIndexLoadCount);
             Assert.Equal(2L, checker.MutationEpochFilenameMapBuildCount);
             Assert.DoesNotContain(logger.Entries, entry => entry.Level == LogLevel.Error);
@@ -16177,6 +16241,9 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             Assert.Equal(0, await ctx.Chapters.CountAsync(ct));
             Assert.Empty(Directory.EnumerateFiles(upscaledRoot, "*", SearchOption.AllDirectories));
             Assert.Equal(1, checker.MutationEpochCreateCount);
+            // Counts fresh epoch index loads: exactly one for the single reused batch here.
+            // Cached-index republication reloads after a commit are separate, bounded and not
+            // included in MutationEpochOriginalIndexLoadCount.
             Assert.Equal(1L, checker.MutationEpochOriginalIndexLoadCount);
             Assert.InRange(checker.MutationEpochFilenameMapBuildCount, 0L, 2L);
             Assert.InRange(checker.MovedOriginalConflictRowEvaluationCount, 0, missingCount * 2L);
@@ -16454,6 +16521,9 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             Assert.Equal(1, Volatile.Read(ref initialAnalysisGateProbeRan));
             Assert.Equal(2, Volatile.Read(ref writes));
             Assert.Equal(1, checker.MutationEpochCreateCount);
+            // Counts fresh epoch index loads: exactly one for the single reused batch here.
+            // Cached-index republication reloads after a commit are separate, bounded and not
+            // included in MutationEpochOriginalIndexLoadCount.
             Assert.Equal(1L, checker.MutationEpochOriginalIndexLoadCount);
             Assert.True(MutationGateTestSupport.Version([notRoot]) > versionBefore);
             Assert.False(LibraryArchiveMutationGate.IsTracked(notRoot));
@@ -18432,6 +18502,575 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
         public Task<ApplicationDbContext> CreateDbContextAsync(
             CancellationToken cancellationToken = default
         ) => Task.FromResult(new ApplicationDbContext(options));
+    }
+
+    private static bool IsFullChapterSnapshotSelectCommand(string command) =>
+        command.Contains("FROM \"Chapters\"", StringComparison.OrdinalIgnoreCase)
+        && command.Contains("UpscalerProfileId", StringComparison.OrdinalIgnoreCase)
+        && command.Contains("\"LibraryId\" = @", StringComparison.Ordinal)
+        && !command.Contains("\"RelativePath\" = @", StringComparison.Ordinal)
+        && !command.Contains("\"FileName\" = @", StringComparison.Ordinal)
+        && !command.Contains("\"MangaId\" = @", StringComparison.Ordinal)
+        && !command.Contains("\"Id\" = @", StringComparison.Ordinal);
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CheckForOrphanedFiles_DriftedOldTitleGroups_SnapshotDeltaScalesWithGroupCount()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var interceptor = new CountingCommandInterceptor();
+        DbContextOptions<ApplicationDbContext> options = _db.CreateOptions(builder =>
+            builder.AddInterceptors(interceptor)
+        );
+        var factory = new OptionsDbContextFactory(options);
+        await using (ApplicationDbContext schema = factory.CreateDbContext())
+        {
+            await schema.Database.EnsureCreatedAsync(ct);
+        }
+
+        _upscalerJsonHandling
+            .ReadUpscalerJsonAsync(Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult<UpscalerProfileJsonDto?>(null));
+
+        const int fillerCount = 6;
+
+        async Task<(
+            int FullReloads,
+            long RowsLoaded,
+            long TargetedRefreshes,
+            int FullSnapshotSelects
+        )> RunDriftedAsync(int driftedCount)
+        {
+            string temp = Directory.CreateTempSubdirectory().FullName;
+            try
+            {
+                string notRoot = Path.Combine(temp, "orig");
+                string upscaledRoot = Path.Combine(temp, "up");
+                Directory.CreateDirectory(notRoot);
+                Directory.CreateDirectory(upscaledRoot);
+                var library = new Library
+                {
+                    Name = $"DriftLib{driftedCount}",
+                    NotUpscaledLibraryPath = notRoot,
+                    UpscaledLibraryPath = upscaledRoot,
+                };
+                string seriesTitle = $"New Title{driftedCount}";
+                string oldTitle = $"Old Title{driftedCount}";
+                var manga = new Manga { PrimaryTitle = seriesTitle, Library = library };
+                manga.OtherTitles.Add(
+                    new MangaAlternativeTitle { Title = oldTitle, Manga = manga }
+                );
+                var fillerManga = new Manga
+                {
+                    PrimaryTitle = $"Filler{driftedCount}",
+                    Library = library,
+                };
+                for (int i = 1; i <= fillerCount; i++)
+                {
+                    fillerManga.Chapters.Add(
+                        new Chapter
+                        {
+                            FileName = $"Filler{i}.cbz",
+                            RelativePath = Path.Combine(fillerManga.PrimaryTitle, $"Filler{i}.cbz"),
+                            Manga = fillerManga,
+                            IsUpscaled = false,
+                        }
+                    );
+                }
+
+                var foundOriginals = new List<FoundChapter>();
+                for (int i = 1; i <= driftedCount; i++)
+                {
+                    string fileName = $"Ch{i}.cbz";
+                    string oldRelative = Path.Combine(oldTitle, fileName);
+                    string oldPath = Path.Combine(notRoot, oldRelative);
+                    Directory.CreateDirectory(Path.GetDirectoryName(oldPath)!);
+                    await File.WriteAllTextAsync(oldPath, $"orig {i}", ct);
+                    manga.Chapters.Add(
+                        new Chapter
+                        {
+                            FileName = fileName,
+                            RelativePath = oldRelative,
+                            Manga = manga,
+                            IsUpscaled = false,
+                        }
+                    );
+                    foundOriginals.Add(
+                        new FoundChapter(
+                            fileName,
+                            oldRelative,
+                            ChapterStorageType.Cbz,
+                            new ExtractedMetadata(seriesTitle, "Ch1", "1")
+                        )
+                    );
+                }
+
+                library.MangaSeries.Add(manga);
+                library.MangaSeries.Add(fillerManga);
+                await using (ApplicationDbContext seed = factory.CreateDbContext())
+                {
+                    seed.Libraries.Add(library);
+                    await seed.SaveChangesAsync(ct);
+                }
+
+                _chapterRecognition
+                    .FindAllChaptersAt(notRoot, null, Arg.Any<CancellationToken>())
+                    .Returns(foundOriginals.ToAsyncEnumerable());
+                _chapterRecognition
+                    .FindAllChaptersAt(upscaledRoot, null, Arg.Any<CancellationToken>())
+                    .Returns(Array.Empty<FoundChapter>().ToAsyncEnumerable());
+                StubStatefulMetadata(_ => new ExtractedMetadata(seriesTitle, "Ch1", "1"));
+
+                var logger = new CapturingLogger<LibraryIntegrityChecker>();
+                await using ApplicationDbContext ctx = factory.CreateDbContext();
+                LibraryIntegrityChecker checker = CreateChecker(
+                    ctx,
+                    new GenericFileSystem(),
+                    logger,
+                    factory: factory
+                );
+                LibraryIntegrityChecker.LibraryScanCache scanCache = CreateScanCache();
+                interceptor.Reset();
+                bool changed = await InvokeCheckForOrphanedFilesAsync(
+                    checker,
+                    library,
+                    scanCache,
+                    ct
+                );
+
+                Assert.True(changed);
+                Assert.Equal(
+                    driftedCount + fillerCount,
+                    await ctx.Chapters.CountAsync(c => c.Manga.LibraryId == library.Id, ct)
+                );
+                List<Chapter> driftedRows = await ctx
+                    .Chapters.AsNoTracking()
+                    .Where(c => c.MangaId == manga.Id)
+                    .OrderBy(c => c.FileName)
+                    .ToListAsync(ct);
+                Assert.Equal(driftedCount, driftedRows.Count);
+                for (int i = 1; i <= driftedCount; i++)
+                {
+                    string fileName = $"Ch{i}.cbz";
+                    string canonicalRelative = Path.Combine(seriesTitle, fileName);
+                    Chapter row = driftedRows.First(c => c.FileName == fileName);
+                    Assert.Equal(canonicalRelative, row.RelativePath);
+                    Assert.False(File.Exists(Path.Combine(notRoot, oldTitle, fileName)));
+                    Assert.Equal(
+                        $"orig {i}",
+                        await File.ReadAllTextAsync(Path.Combine(notRoot, canonicalRelative), ct)
+                    );
+                }
+
+                Assert.Equal(
+                    fillerCount,
+                    await ctx.Chapters.CountAsync(c => c.MangaId == fillerManga.Id, ct)
+                );
+                Assert.DoesNotContain(logger.Entries, entry => entry.Level == LogLevel.Error);
+
+                IReadOnlyList<string> commands = interceptor.Commands;
+                return (
+                    (int)checker.OrphanSnapshotFullReloadCount,
+                    checker.OrphanSnapshotRowsLoadedCount,
+                    checker.OrphanSnapshotTargetedRefreshCount,
+                    commands.Count(IsFullChapterSnapshotSelectCommand)
+                );
+            }
+            finally
+            {
+                Directory.Delete(temp, recursive: true);
+            }
+        }
+
+        (int FullReloads, long RowsLoaded, long TargetedRefreshes, int FullSnapshotSelects) small =
+            await RunDriftedAsync(2);
+        (int FullReloads, long RowsLoaded, long TargetedRefreshes, int FullSnapshotSelects) large =
+            await RunDriftedAsync(8);
+
+        const int smallN = 2 + fillerCount;
+        const int largeN = 8 + fillerCount;
+        Assert.Equal(1, small.FullReloads);
+        Assert.Equal(1, large.FullReloads);
+        Assert.Equal(1, small.FullSnapshotSelects);
+        Assert.Equal(1, large.FullSnapshotSelects);
+        Assert.InRange(small.RowsLoaded, smallN, smallN + 2L * 2 + 2);
+        Assert.InRange(large.RowsLoaded, largeN, largeN + 2L * 8 + 2);
+        Assert.InRange(small.TargetedRefreshes, 2L * 2, 4L * 2);
+        Assert.InRange(large.TargetedRefreshes, 2L * 8, 4L * 8);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CheckForOrphanedFiles_RefusedOrphanCreations_SnapshotDeltaScalesWithGroupCount()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var interceptor = new CountingCommandInterceptor();
+        DbContextOptions<ApplicationDbContext> options = _db.CreateOptions(builder =>
+            builder.AddInterceptors(interceptor)
+        );
+        var factory = new OptionsDbContextFactory(options);
+        await using (ApplicationDbContext schema = factory.CreateDbContext())
+        {
+            await schema.Database.EnsureCreatedAsync(ct);
+        }
+
+        _upscalerJsonHandling
+            .ReadUpscalerJsonAsync(Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult<UpscalerProfileJsonDto?>(null));
+
+        const int fillerCount = 6;
+
+        async Task<(
+            int FullReloads,
+            long RowsLoaded,
+            long TargetedRefreshes,
+            int FullSnapshotSelects
+        )> RunRefusedAsync(int refusedCount)
+        {
+            string temp = Directory.CreateTempSubdirectory().FullName;
+            try
+            {
+                string notRoot = Path.Combine(temp, "orig");
+                string upscaledRoot = Path.Combine(temp, "up");
+                Directory.CreateDirectory(notRoot);
+                Directory.CreateDirectory(upscaledRoot);
+                string seriesTitle = $"Series{refusedCount}";
+                string oldDirName = $"Old{refusedCount}";
+                Directory.CreateDirectory(Path.Combine(notRoot, seriesTitle));
+                var library = new Library
+                {
+                    Name = $"RefuseLib{refusedCount}",
+                    NotUpscaledLibraryPath = notRoot,
+                    UpscaledLibraryPath = upscaledRoot,
+                };
+                var manga = new Manga { PrimaryTitle = seriesTitle, Library = library };
+                var fillerManga = new Manga
+                {
+                    PrimaryTitle = $"Filler{refusedCount}",
+                    Library = library,
+                };
+                for (int i = 1; i <= fillerCount; i++)
+                {
+                    fillerManga.Chapters.Add(
+                        new Chapter
+                        {
+                            FileName = $"Filler{i}.cbz",
+                            RelativePath = Path.Combine(fillerManga.PrimaryTitle, $"Filler{i}.cbz"),
+                            Manga = fillerManga,
+                            IsUpscaled = false,
+                        }
+                    );
+                }
+
+                var foundOriginals = new List<FoundChapter>();
+                for (int i = 1; i <= refusedCount; i++)
+                {
+                    string fileName = $"Ch{i}.cbz";
+                    string oldRelative = Path.Combine(oldDirName, fileName);
+                    string sourcePath = Path.Combine(notRoot, oldRelative);
+                    Directory.CreateDirectory(Path.GetDirectoryName(sourcePath)!);
+                    await File.WriteAllTextAsync(sourcePath, $"orphan source {i}", ct);
+                    string canonicalRelative = Path.Combine(seriesTitle, fileName);
+                    string targetPath = Path.Combine(notRoot, canonicalRelative);
+                    await File.WriteAllTextAsync(targetPath, $"existing canonical {i}", ct);
+                    foundOriginals.Add(
+                        new FoundChapter(
+                            fileName,
+                            oldRelative,
+                            ChapterStorageType.Cbz,
+                            new ExtractedMetadata(seriesTitle, "Ch1", "1")
+                        )
+                    );
+                }
+
+                library.MangaSeries.Add(manga);
+                library.MangaSeries.Add(fillerManga);
+                await using (ApplicationDbContext seed = factory.CreateDbContext())
+                {
+                    seed.Libraries.Add(library);
+                    await seed.SaveChangesAsync(ct);
+                }
+
+                _chapterRecognition
+                    .FindAllChaptersAt(notRoot, null, Arg.Any<CancellationToken>())
+                    .Returns(foundOriginals.ToAsyncEnumerable());
+                _chapterRecognition
+                    .FindAllChaptersAt(upscaledRoot, null, Arg.Any<CancellationToken>())
+                    .Returns(Array.Empty<FoundChapter>().ToAsyncEnumerable());
+                StubStatefulMetadata(_ => new ExtractedMetadata(seriesTitle, "Ch1", "1"));
+
+                var logger = new CapturingLogger<LibraryIntegrityChecker>();
+                await using ApplicationDbContext ctx = factory.CreateDbContext();
+                LibraryIntegrityChecker checker = CreateChecker(
+                    ctx,
+                    new GenericFileSystem(),
+                    logger,
+                    factory: factory
+                );
+                LibraryIntegrityChecker.LibraryScanCache scanCache = CreateScanCache();
+                interceptor.Reset();
+                bool changed = await InvokeCheckForOrphanedFilesAsync(
+                    checker,
+                    library,
+                    scanCache,
+                    ct
+                );
+
+                Assert.False(changed);
+                Assert.Equal(
+                    fillerCount,
+                    await ctx.Chapters.CountAsync(c => c.Manga.LibraryId == library.Id, ct)
+                );
+                for (int i = 1; i <= refusedCount; i++)
+                {
+                    string fileName = $"Ch{i}.cbz";
+                    Assert.Equal(
+                        $"orphan source {i}",
+                        await File.ReadAllTextAsync(Path.Combine(notRoot, oldDirName, fileName), ct)
+                    );
+                    Assert.Equal(
+                        $"existing canonical {i}",
+                        await File.ReadAllTextAsync(
+                            Path.Combine(notRoot, seriesTitle, fileName),
+                            ct
+                        )
+                    );
+                }
+
+                Assert.DoesNotContain(logger.Entries, entry => entry.Level == LogLevel.Error);
+                IReadOnlyList<string> commands = interceptor.Commands;
+                return (
+                    (int)checker.OrphanSnapshotFullReloadCount,
+                    checker.OrphanSnapshotRowsLoadedCount,
+                    checker.OrphanSnapshotTargetedRefreshCount,
+                    commands.Count(IsFullChapterSnapshotSelectCommand)
+                );
+            }
+            finally
+            {
+                Directory.Delete(temp, recursive: true);
+            }
+        }
+
+        (int FullReloads, long RowsLoaded, long TargetedRefreshes, int FullSnapshotSelects) small =
+            await RunRefusedAsync(2);
+        (int FullReloads, long RowsLoaded, long TargetedRefreshes, int FullSnapshotSelects) large =
+            await RunRefusedAsync(8);
+
+        Assert.Equal(1, small.FullReloads);
+        Assert.Equal(1, large.FullReloads);
+        Assert.Equal(1, small.FullSnapshotSelects);
+        Assert.Equal(1, large.FullSnapshotSelects);
+        Assert.InRange(small.RowsLoaded, fillerCount, fillerCount + 2L * 2);
+        Assert.InRange(large.RowsLoaded, fillerCount, fillerCount + 2L * 8);
+        Assert.InRange(small.TargetedRefreshes, 2L * 2, 4L * 2);
+        Assert.InRange(large.TargetedRefreshes, 2L * 8, 4L * 8);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CheckEpoch_MovedOriginalConflict_StaleIndexAfterPrecheckRefusesOwnedCandidate()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using ApplicationDbContext ctx = _db.CreateContext();
+        string temp = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string notRoot = Path.Combine(temp, "orig");
+            string upscaledRoot = Path.Combine(temp, "up");
+            Directory.CreateDirectory(notRoot);
+            Directory.CreateDirectory(upscaledRoot);
+            Directory.CreateDirectory(Path.Combine(notRoot, "Old"));
+            Directory.CreateDirectory(Path.Combine(notRoot, "Series", "Sub"));
+            var library = new Library
+            {
+                Name = "Lib",
+                NotUpscaledLibraryPath = notRoot,
+                UpscaledLibraryPath = upscaledRoot,
+            };
+            var manga = new Manga { PrimaryTitle = "Series", Library = library };
+            var chapter = new Chapter
+            {
+                FileName = "Ch1.cbz",
+                RelativePath = Path.Combine("Old", "Ch1.cbz"),
+                Manga = manga,
+                IsUpscaled = false,
+            };
+            manga.Chapters.Add(chapter);
+            library.MangaSeries.Add(manga);
+            ctx.Libraries.Add(library);
+            await ctx.SaveChangesAsync(ct);
+
+            string candidatePath = Path.Combine(notRoot, "Series", "Sub", "Ch1.cbz");
+            await File.WriteAllTextAsync(candidatePath, "candidate bytes", ct);
+
+            var counters = new LibraryIntegrityChecker.IntegrityCounters();
+            await using var scanCache = new LibraryIntegrityChecker.LibraryScanCache
+            {
+                Counters = counters,
+            };
+            LibraryMutationBatch batch = await LibraryArchiveMutationGate.AcquireBatchAsync(
+                [notRoot, upscaledRoot],
+                ct
+            );
+            try
+            {
+                (
+                    OriginalArchiveIndex? index,
+                    LibraryIntegrityChecker.LibraryScanCache.LibraryMutationCommitEpoch? epoch
+                ) = await scanCache.AcquireEpochUnderHeldBatchAsync(ctx, library, counters, ct);
+                Assert.NotNull(index);
+                Assert.NotNull(epoch);
+                var logger = new CapturingLogger<LibraryIntegrityChecker>();
+                Assert.Equal(
+                    ArchiveMutationDecision.Proceed,
+                    index!.Evaluate(candidatePath, chapter.Id, false, logger).Action
+                );
+
+                LibraryArchiveMutationGate.MarkLibraryMutated([notRoot]);
+
+                string? conflict = epoch!.FindMovedOriginalConflict(
+                    candidatePath,
+                    index,
+                    chapter.Id
+                );
+                Assert.NotNull(conflict);
+                Assert.Contains(
+                    "could not be verified as distinct",
+                    conflict,
+                    StringComparison.Ordinal
+                );
+                Assert.True(index.IsStale);
+                Assert.True(File.Exists(candidatePath));
+                Assert.Equal("candidate bytes", await File.ReadAllTextAsync(candidatePath, ct));
+            }
+            finally
+            {
+                await batch.DisposeAsync();
+            }
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CheckEpoch_MovedOriginalConflict_ProtectsUnprotectedMatchAndAllowsOwnOrIgnoredMatch()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using ApplicationDbContext ctx = _db.CreateContext();
+        string temp = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string notRoot = Path.Combine(temp, "orig");
+            string upscaledRoot = Path.Combine(temp, "up");
+            Directory.CreateDirectory(notRoot);
+            Directory.CreateDirectory(upscaledRoot);
+            Directory.CreateDirectory(Path.Combine(notRoot, "Series"));
+            Directory.CreateDirectory(Path.Combine(notRoot, "Old"));
+            var library = new Library
+            {
+                Name = "Lib",
+                NotUpscaledLibraryPath = notRoot,
+                UpscaledLibraryPath = upscaledRoot,
+            };
+            var manga = new Manga { PrimaryTitle = "Series", Library = library };
+            var ownerChapter = new Chapter
+            {
+                FileName = "Owner.cbz",
+                RelativePath = Path.Combine("Series", "Owner.cbz"),
+                Manga = manga,
+                IsUpscaled = false,
+            };
+            var otherChapter = new Chapter
+            {
+                FileName = "Ch1.cbz",
+                RelativePath = Path.Combine("Old", "Ch1.cbz"),
+                Manga = manga,
+                IsUpscaled = false,
+            };
+            manga.Chapters.Add(ownerChapter);
+            manga.Chapters.Add(otherChapter);
+            library.MangaSeries.Add(manga);
+            ctx.Libraries.Add(library);
+            await ctx.SaveChangesAsync(ct);
+
+            await File.WriteAllTextAsync(
+                Path.Combine(notRoot, "Series", "Owner.cbz"),
+                "owner bytes",
+                ct
+            );
+            string candidatePath = Path.Combine(notRoot, "Series", "Ch1.cbz");
+            await File.WriteAllTextAsync(candidatePath, "other canonical bytes", ct);
+
+            var counters = new LibraryIntegrityChecker.IntegrityCounters();
+            await using var scanCache = new LibraryIntegrityChecker.LibraryScanCache
+            {
+                Counters = counters,
+            };
+            LibraryMutationBatch batch = await LibraryArchiveMutationGate.AcquireBatchAsync(
+                [notRoot, upscaledRoot],
+                ct
+            );
+            try
+            {
+                (
+                    OriginalArchiveIndex? index,
+                    LibraryIntegrityChecker.LibraryScanCache.LibraryMutationCommitEpoch? epoch
+                ) = await scanCache.AcquireEpochUnderHeldBatchAsync(ctx, library, counters, ct);
+                Assert.NotNull(index);
+                Assert.NotNull(epoch);
+
+                string? conflict = epoch!.FindMovedOriginalConflict(
+                    candidatePath,
+                    index!,
+                    ownerChapter.Id
+                );
+                Assert.NotNull(conflict);
+                Assert.Contains(
+                    "matches protected original archive path",
+                    conflict,
+                    StringComparison.Ordinal
+                );
+                Assert.Contains(
+                    $"owned by chapter {otherChapter.Id}",
+                    conflict,
+                    StringComparison.Ordinal
+                );
+
+                Assert.Null(
+                    epoch.FindMovedOriginalConflict(
+                        candidatePath,
+                        index,
+                        otherChapter.Id,
+                        operationTargetsOwnOriginal: true
+                    )
+                );
+                Assert.Null(
+                    epoch.FindMovedOriginalConflictIgnoringChapter(
+                        candidatePath,
+                        index,
+                        otherChapter.Id,
+                        ownerChapter.Id
+                    )
+                );
+                Assert.True(File.Exists(candidatePath));
+                Assert.Equal(
+                    "other canonical bytes",
+                    await File.ReadAllTextAsync(candidatePath, ct)
+                );
+            }
+            finally
+            {
+                await batch.DisposeAsync();
+            }
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
     }
 
     private sealed class CountingCommandInterceptor : DbCommandInterceptor

@@ -44,7 +44,9 @@ public class ArchiveMutationBoundaryTests : IDisposable
             _logger,
             path,
             "Series",
-            TestContext.Current.CancellationToken
+            TestContext.Current.CancellationToken,
+            protectedOriginals: CreateIndex(_tempDir),
+            libraryRoots: [_tempDir]
         );
 
         Assert.Equal(MetadataEnsureStatus.AlreadyCorrect, result.Status);
@@ -70,7 +72,9 @@ public class ArchiveMutationBoundaryTests : IDisposable
             _logger,
             path,
             "New Series",
-            TestContext.Current.CancellationToken
+            TestContext.Current.CancellationToken,
+            protectedOriginals: CreateIndex(_tempDir),
+            libraryRoots: [_tempDir]
         );
 
         Assert.Equal(MetadataEnsureStatus.Updated, result.Status);
@@ -97,7 +101,9 @@ public class ArchiveMutationBoundaryTests : IDisposable
             _logger,
             path,
             "Series",
-            TestContext.Current.CancellationToken
+            TestContext.Current.CancellationToken,
+            protectedOriginals: CreateIndex(_tempDir),
+            libraryRoots: [_tempDir]
         );
 
         Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
@@ -123,7 +129,9 @@ public class ArchiveMutationBoundaryTests : IDisposable
             _logger,
             path,
             "Series",
-            TestContext.Current.CancellationToken
+            TestContext.Current.CancellationToken,
+            protectedOriginals: CreateIndex(_tempDir),
+            libraryRoots: [_tempDir]
         );
 
         Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
@@ -146,7 +154,9 @@ public class ArchiveMutationBoundaryTests : IDisposable
             _logger,
             path,
             "Series",
-            TestContext.Current.CancellationToken
+            TestContext.Current.CancellationToken,
+            protectedOriginals: CreateIndex(_tempDir),
+            libraryRoots: [_tempDir]
         );
 
         Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
@@ -175,7 +185,9 @@ public class ArchiveMutationBoundaryTests : IDisposable
             _logger,
             path,
             "Series",
-            TestContext.Current.CancellationToken
+            TestContext.Current.CancellationToken,
+            protectedOriginals: CreateIndex(_tempDir),
+            libraryRoots: [_tempDir]
         );
 
         Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
@@ -202,12 +214,92 @@ public class ArchiveMutationBoundaryTests : IDisposable
             _logger,
             path,
             "Series",
-            TestContext.Current.CancellationToken
+            TestContext.Current.CancellationToken,
+            protectedOriginals: CreateIndex(_tempDir),
+            libraryRoots: [_tempDir]
         );
 
         Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
         Assert.False(result.IsSatisfied);
         Assert.Contains("no task", result.Reason);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task EnsureSeriesMetadataAsync_WithoutLibraryRootOrHeldBatch_RefusesAndPreservesArchive()
+    {
+        byte[] bytes = "rootless-archive-bytes"u8.ToArray();
+        string path = CreateFile("lib/metadata-rootless/chapter.cbz", bytes);
+        long versionBefore = MutationGateTestSupport.Version([_tempDir]);
+
+        MetadataEnsureResult result = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
+            _metadata,
+            _logger,
+            path,
+            "New Series",
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
+        Assert.False(result.IsSatisfied);
+        Assert.Contains("library root", result.Reason, StringComparison.Ordinal);
+        await _metadata
+            .DidNotReceive()
+            .WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>());
+        Assert.Equal(
+            bytes,
+            await File.ReadAllBytesAsync(path, TestContext.Current.CancellationToken)
+        );
+        Assert.Equal(versionBefore, MutationGateTestSupport.Version([_tempDir]));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task EnsureSeriesMetadataAsync_SnapshotMissingRequiredRootCoverage_RefusesBeforeWrite()
+    {
+        string root = CreateLibraryRoot("meta-coverage-root");
+        string otherRoot = CreateLibraryRoot("meta-coverage-other");
+        string path = CreateFileUnderRoot(
+            root,
+            Path.Combine("Series", "Ch1.cbz"),
+            "archive"u8.ToArray()
+        );
+        byte[] bytes = "archive"u8.ToArray();
+        OriginalArchiveIndex partialCoverage = OriginalArchiveIndex.FromEntries(
+            [],
+            libraryRoots: [root]
+        );
+        long versionBefore = MutationGateTestSupport.Version([root]);
+
+        MetadataEnsureResult result = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
+            _metadata,
+            _logger,
+            path,
+            "New Series",
+            TestContext.Current.CancellationToken,
+            protectedOriginals: partialCoverage,
+            ownerChapterId: 1,
+            operationTargetsOwnOriginal: false,
+            libraryRoots: [root, otherRoot]
+        );
+
+        Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
+        Assert.False(result.IsSatisfied);
+        Assert.Contains(
+            "does not carry mutation versions",
+            result.Reason,
+            StringComparison.Ordinal
+        );
+        await _metadata
+            .DidNotReceive()
+            .WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>());
+        Assert.Equal(
+            bytes,
+            await File.ReadAllBytesAsync(path, TestContext.Current.CancellationToken)
+        );
+        Assert.Equal(versionBefore, MutationGateTestSupport.Version([root]));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(root));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(otherRoot));
     }
 
     [Fact]
@@ -230,7 +322,8 @@ public class ArchiveMutationBoundaryTests : IDisposable
             TestContext.Current.CancellationToken,
             protectedOriginals: index,
             ownerChapterId: 1,
-            operationTargetsOwnOriginal: false
+            operationTargetsOwnOriginal: false,
+            libraryRoots: [_tempDir]
         );
 
         Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
@@ -252,7 +345,8 @@ public class ArchiveMutationBoundaryTests : IDisposable
             TestContext.Current.CancellationToken,
             protectedOriginals: CreateIndex(_tempDir, (1, originalPath)),
             ownerChapterId: 1,
-            operationTargetsOwnOriginal: true
+            operationTargetsOwnOriginal: true,
+            libraryRoots: [_tempDir]
         );
         Assert.Equal(MetadataEnsureStatus.Updated, ownAllowed.Status);
     }
@@ -269,7 +363,9 @@ public class ArchiveMutationBoundaryTests : IDisposable
             _logger,
             path,
             "New Series",
-            TestContext.Current.CancellationToken
+            TestContext.Current.CancellationToken,
+            protectedOriginals: CreateIndex(_tempDir),
+            libraryRoots: [_tempDir]
         );
 
         MetadataEnsureResult result = await task.WaitAsync(
@@ -292,7 +388,9 @@ public class ArchiveMutationBoundaryTests : IDisposable
             _logger,
             path,
             "New Series",
-            TestContext.Current.CancellationToken
+            TestContext.Current.CancellationToken,
+            protectedOriginals: CreateIndex(_tempDir),
+            libraryRoots: [_tempDir]
         );
         await blocking.WriteEntered.WaitAsync(
             TimeSpan.FromSeconds(5),
@@ -312,7 +410,13 @@ public class ArchiveMutationBoundaryTests : IDisposable
                     _logger,
                     path,
                     "New Series",
-                    TestContext.Current.CancellationToken
+                    TestContext.Current.CancellationToken,
+                    protectedOriginals: CreateIndex(_tempDir),
+                    freshOriginalsLoader: _ =>
+                        Task.FromResult(
+                            OriginalArchiveIndex.FromEntries([], libraryRoots: [_tempDir])
+                        ),
+                    libraryRoots: [_tempDir]
                 );
 
             await Task.Delay(200, TestContext.Current.CancellationToken);
@@ -2025,7 +2129,8 @@ public class ArchiveMutationBoundaryTests : IDisposable
             TestContext.Current.CancellationToken,
             protectedOriginals: staleSnapshot,
             ownerChapterId: chapter.Id,
-            operationTargetsOwnOriginal: true
+            operationTargetsOwnOriginal: true,
+            libraryRoots: [root]
         );
 
         Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
@@ -2075,7 +2180,8 @@ public class ArchiveMutationBoundaryTests : IDisposable
             {
                 Interlocked.Increment(ref loaderCalls);
                 return Task.FromResult(OriginalArchiveIndex.FromSingleChapter(chapter, root));
-            }
+            },
+            libraryRoots: [root]
         );
 
         Assert.Equal(MetadataEnsureStatus.Updated, result.Status);
@@ -2120,7 +2226,7 @@ public class ArchiveMutationBoundaryTests : IDisposable
             .Returns(Task.FromResult(new ExtractedMetadata("Old", "Chapter 1", "1")));
         ConfigureWriteWithConfirmedReadback(path);
 
-        using LibraryArchiveMutationLease held = await LibraryArchiveMutationGate.AcquireAsync(
+        await using LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
             [root],
             TestContext.Current.CancellationToken
         );
@@ -2133,7 +2239,9 @@ public class ArchiveMutationBoundaryTests : IDisposable
             TestContext.Current.CancellationToken,
             protectedOriginals: currentSnapshot,
             ownerChapterId: chapter.Id,
-            operationTargetsOwnOriginal: true
+            operationTargetsOwnOriginal: true,
+            libraryRoots: [root],
+            heldLibraryMutationBatch: held
         );
 
         Assert.Equal(MetadataEnsureStatus.Updated, result.Status);
@@ -2220,10 +2328,13 @@ public class ArchiveMutationBoundaryTests : IDisposable
 
         OriginalArchiveIndex combined = OriginalArchiveIndex.Combine(staleFirst, currentSecond);
 
-        Assert.True(combined.IsComplete);
+        Assert.False(combined.IsComplete);
         Assert.False(combined.IsStale);
-        Assert.Equal(staleFirst.LibraryMutationVersion, combined.LibraryMutationVersion);
-        Assert.True(combined.LibraryMutationVersion < MutationGateTestSupport.Version([root]));
+        Assert.Contains(
+            "conflicting mutation versions",
+            combined.FailureReason,
+            StringComparison.Ordinal
+        );
         string victim = CreateFileUnderRoot(
             root,
             Path.Combine("Series", "StaleCombinedVictim.cbz"),
@@ -2239,12 +2350,8 @@ public class ArchiveMutationBoundaryTests : IDisposable
             cancellationToken: TestContext.Current.CancellationToken
         );
         Assert.Equal(ArchiveMutationDecision.Refuse, decision.Action);
-        Assert.Contains(
-            "predates a completed library-wide mutation",
-            decision.Reason,
-            StringComparison.Ordinal
-        );
-        Assert.True(combined.IsStale);
+        Assert.Contains("incomplete", decision.Reason, StringComparison.Ordinal);
+        Assert.Contains("conflicting mutation versions", decision.Reason, StringComparison.Ordinal);
         Assert.True(File.Exists(victim));
     }
 

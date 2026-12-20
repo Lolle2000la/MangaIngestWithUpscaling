@@ -1041,6 +1041,36 @@ public class MangaLibraryMoverTests : IAsyncDisposable
         Assert.True(File.Exists(targetPath));
     }
 
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task MoveMangaAsync_WithFlatChapterRelativePath_PreservesSourceLibraryRoot()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Library sourceLibrary = CreateTestLibrary("Flat Source");
+        Library targetLibrary = CreateTestLibrary("Flat Target");
+        Manga manga = CreateTestManga(sourceLibrary, "Test Manga");
+        Chapter chapter = CreateTestChapter(manga, "chapter1.cbz");
+        chapter.RelativePath = "chapter1.cbz";
+        manga.Chapters.Add(chapter);
+
+        await _dbContext.Libraries.AddRangeAsync([sourceLibrary, targetLibrary], ct);
+        await _dbContext.MangaSeries.AddAsync(manga, ct);
+        await _dbContext.SaveChangesAsync(ct);
+
+        string sourcePath = Path.Combine(sourceLibrary.NotUpscaledLibraryPath, "chapter1.cbz");
+        await File.WriteAllTextAsync(sourcePath, "chapter-content", ct);
+
+        await _libraryMover.MoveMangaAsync(manga, targetLibrary, ct);
+
+        Assert.False(File.Exists(sourcePath));
+        Assert.True(Directory.Exists(sourceLibrary.NotUpscaledLibraryPath));
+        Assert.True(Directory.Exists(sourceLibrary.UpscaledLibraryPath));
+        Assert.True(Directory.Exists(targetLibrary.NotUpscaledLibraryPath));
+        Assert.Equal(targetLibrary.Id, manga.LibraryId);
+        Assert.False(LibraryArchiveMutationGate.IsTracked(sourceLibrary.NotUpscaledLibraryPath));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(targetLibrary.NotUpscaledLibraryPath));
+    }
+
     private static bool PathsEqual(string first, string second) =>
         string.Equals(
             Path.GetFullPath(first),
