@@ -1596,14 +1596,77 @@ public partial class LibraryIntegrityChecker
                         }
                         else if (!identical)
                         {
-                            logger.LogWarning(
-                                "Preserving both upscaled archives for chapter '{FileName}' ({ChapterId}): orphan source '{SourcePath}' differs byte-wise from canonical target '{CanonicalPath}' (page comparison: {TargetValid}). Deleting a duplicate requires byte-identical content.",
-                                chapter.FileName,
-                                chapter.Id,
-                                orphanUpscaledSource,
-                                canonicalUpscaledPath,
-                                targetValid
+                            PathIdentity orphanIdentity = ArchiveFileSafety.ClassifyPathIdentity(
+                                orphanUpscaledSource!,
+                                canonicalUpscaledPath
                             );
+                            if (
+                                associationConfident
+                                && uniqueFileNameMatch
+                                && orphanIdentity == PathIdentity.Different
+                            )
+                            {
+                                // Differing metadata/zip bytes are historical drift; the canonical
+                                // target is accepted only after strong verification, and the
+                                // guarded helper verifies it again after quarantining the source.
+                                string originalForComparison = Path.Combine(
+                                    library.NotUpscaledLibraryPath,
+                                    chapter.RelativePath
+                                );
+                                SupersededUpscaledDeleteOutcome outcome =
+                                    await TryDeleteSupersededUpscaledSourceGuardedAsync(
+                                        orphanUpscaledSource!,
+                                        canonicalUpscaledPath,
+                                        context,
+                                        library,
+                                        scanCache,
+                                        chapter,
+                                        manga,
+                                        mangaTitles,
+                                        originalForComparison,
+                                        "superseded upscaled orphan cleanup",
+                                        cancellationToken
+                                    );
+                                if (outcome.Deleted)
+                                {
+                                    logger.LogInformation(
+                                        "Deleted superseded upscaled orphan file '{SourcePath}' for chapter '{FileName}' ({ChapterId}) because canonical target '{CanonicalPath}' passed strong verification (differing metadata/zip bytes no longer block deletion).",
+                                        orphanUpscaledSource,
+                                        chapter.FileName,
+                                        chapter.Id,
+                                        canonicalUpscaledPath
+                                    );
+                                    changed = true;
+                                }
+                                else
+                                {
+                                    logger.LogWarning(
+                                        "Preserving both upscaled archives for chapter '{FileName}' ({ChapterId}): orphan source '{SourcePath}' differs byte-wise from canonical target '{CanonicalPath}'; {Reason}.",
+                                        chapter.FileName,
+                                        chapter.Id,
+                                        orphanUpscaledSource,
+                                        canonicalUpscaledPath,
+                                        outcome.Reason
+                                            ?? "the guarded semantic deletion was refused without a reason"
+                                    );
+                                }
+                            }
+                            else
+                            {
+                                string ineligibleReason =
+                                    !associationConfident
+                                        ? "its series association is not unambiguous"
+                                    : !uniqueFileNameMatch ? "the filename match is not unique"
+                                    : $"its path identity could not be proven distinct from the canonical target ({orphanIdentity})";
+                                logger.LogWarning(
+                                    "Preserving both upscaled archives for chapter '{FileName}' ({ChapterId}): orphan source '{SourcePath}' differs byte-wise from canonical target '{CanonicalPath}' and {IneligibleReason}. Deleting a duplicate requires byte-identical content or a strongly verified canonical target.",
+                                    chapter.FileName,
+                                    chapter.Id,
+                                    orphanUpscaledSource,
+                                    canonicalUpscaledPath,
+                                    ineligibleReason
+                                );
+                            }
                         }
                         else
                         {

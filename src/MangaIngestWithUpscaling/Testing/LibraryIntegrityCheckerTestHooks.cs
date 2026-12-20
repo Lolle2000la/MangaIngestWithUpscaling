@@ -48,4 +48,12 @@ internal sealed class LibraryIntegrityCheckerTestHooks
     /// epoch, immediately before the guarded delete is attempted. Receives the partial path.
     /// </summary>
     public Action<string>? BeforeLegacyPartialDeletion { get; set; }
+
+    /// <summary>
+    /// Invoked by the semantic superseded-upscaled-source deletion after the source entry has been
+    /// moved to its quarantine sibling and before the preserved target is re-verified, so tests can
+    /// deterministically mutate or replace the target at that point. Receives the source and
+    /// preserved target paths.
+    /// </summary>
+    public Action<string, string>? AfterSupersededUpscaledSourceMoved { get; set; }
 }

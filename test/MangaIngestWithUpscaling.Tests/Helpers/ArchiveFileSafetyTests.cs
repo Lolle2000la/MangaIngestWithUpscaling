@@ -1804,6 +1804,621 @@ public class ArchiveFileSafetyTests : IDisposable
         Assert.Equal(versionBefore, MutationGateTestSupport.Version([sourceRoot, targetRoot]));
     }
 
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task TryDeleteSupersededUpscaledSource_DeletesDifferingBytesAfterVerificationAndNeverTouchesTarget()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string sourceDirectory = Path.Combine(_tempDir, "superseded-source");
+        string targetDirectory = Path.Combine(_tempDir, "superseded-target");
+        Directory.CreateDirectory(sourceDirectory);
+        Directory.CreateDirectory(targetDirectory);
+        string source = Path.Combine(sourceDirectory, "chapter.cbz");
+        string target = Path.Combine(targetDirectory, "chapter.cbz");
+        byte[] sourceBytes = "superseded-up"u8.ToArray();
+        byte[] targetBytes = "strongly-verified-canonical-up"u8.ToArray();
+        await File.WriteAllBytesAsync(source, sourceBytes, ct);
+        await File.WriteAllBytesAsync(target, targetBytes, ct);
+
+        int verifyCalls = 0;
+        var moves = new List<(string From, string To, bool Overwrite)>();
+        var deletedPaths = new List<string>();
+        SupersededDeleteCoreResult result =
+            await ArchiveFileSafety.TryDeleteSupersededUpscaledSourceAsync(
+                source,
+                target,
+                _logger,
+                (from, to, overwrite) =>
+                {
+                    moves.Add((from, to, overwrite));
+                    File.Move(from, to, overwrite);
+                },
+                path =>
+                {
+                    deletedPaths.Add(path);
+                    File.Delete(path);
+                },
+                File.Exists,
+                _ =>
+                {
+                    Interlocked.Increment(ref verifyCalls);
+                    return Task.FromResult<(bool Verified, string? Reason)>((true, null));
+                },
+                ct
+            );
+
+        Assert.True(result.Deleted);
+        Assert.True(result.Verified);
+        Assert.Null(result.FailureReason);
+        Assert.Equal(2, verifyCalls);
+        Assert.False(File.Exists(source));
+        Assert.Equal(targetBytes, await File.ReadAllBytesAsync(target, ct));
+        string movedTo = Assert.Single(moves).To;
+        Assert.Equal(sourceDirectory, Path.GetDirectoryName(movedTo));
+        string tempName = Path.GetFileName(movedTo);
+        Assert.StartsWith(".miwu-delete-", tempName);
+        Assert.EndsWith(".tmp", tempName);
+        Assert.Equal(movedTo, Assert.Single(deletedPaths));
+        Assert.NotEqual(target, deletedPaths[0]);
+        Assert.NotEqual(source, deletedPaths[0]);
+        Assert.Empty(
+            Directory.GetFiles(sourceDirectory, ".miwu-delete-*.tmp", SearchOption.TopDirectoryOnly)
+        );
+        AssertInformationLogged("removed superseded upscaled source");
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task TryDeleteSupersededUpscaledSource_PreVerificationFailure_LeavesBothUntouchedWithoutMoving()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string sourceDirectory = Path.Combine(_tempDir, "preverify-source");
+        Directory.CreateDirectory(sourceDirectory);
+        string source = Path.Combine(sourceDirectory, "chapter.cbz");
+        string target = Path.Combine(_tempDir, "preverify-target.cbz");
+        byte[] sourceBytes = "superseded-preverify"u8.ToArray();
+        byte[] targetBytes = "unverified-target"u8.ToArray();
+        await File.WriteAllBytesAsync(source, sourceBytes, ct);
+        await File.WriteAllBytesAsync(target, targetBytes, ct);
+
+        bool moveCalled = false;
+        int deleteCalls = 0;
+        SupersededDeleteCoreResult result =
+            await ArchiveFileSafety.TryDeleteSupersededUpscaledSourceAsync(
+                source,
+                target,
+                _logger,
+                (from, to, overwrite) =>
+                {
+                    moveCalled = true;
+                    File.Move(from, to, overwrite);
+                },
+                _ => Interlocked.Increment(ref deleteCalls),
+                File.Exists,
+                _ =>
+                    Task.FromResult<(bool Verified, string? Reason)>(
+                        (false, "the target archive has no ComicInfo.xml metadata")
+                    ),
+                ct
+            );
+
+        Assert.False(result.Deleted);
+        Assert.False(result.Verified);
+        Assert.Equal("the target archive has no ComicInfo.xml metadata", result.FailureReason);
+        Assert.False(moveCalled);
+        Assert.Equal(0, deleteCalls);
+        Assert.True(File.Exists(source));
+        Assert.Equal(sourceBytes, await File.ReadAllBytesAsync(source, ct));
+        Assert.Equal(targetBytes, await File.ReadAllBytesAsync(target, ct));
+        Assert.Empty(
+            Directory.GetFiles(sourceDirectory, ".miwu-delete-*.tmp", SearchOption.TopDirectoryOnly)
+        );
+        AssertWarningLoggedContainingAll(
+            "failed strong verification",
+            "the target archive has no ComicInfo.xml metadata"
+        );
+
+        SupersededDeleteCoreResult fallbackResult =
+            await ArchiveFileSafety.TryDeleteSupersededUpscaledSourceAsync(
+                source,
+                target,
+                _logger,
+                (from, to, overwrite) =>
+                {
+                    moveCalled = true;
+                    File.Move(from, to, overwrite);
+                },
+                _ => Interlocked.Increment(ref deleteCalls),
+                File.Exists,
+                _ => Task.FromResult<(bool Verified, string? Reason)>((false, null)),
+                ct
+            );
+
+        Assert.False(fallbackResult.Deleted);
+        Assert.False(fallbackResult.Verified);
+        Assert.Equal(
+            "strong verification of the preserved target failed",
+            fallbackResult.FailureReason
+        );
+        Assert.False(moveCalled);
+        Assert.Equal(0, deleteCalls);
+        Assert.Equal(sourceBytes, await File.ReadAllBytesAsync(source, ct));
+        Assert.Equal(targetBytes, await File.ReadAllBytesAsync(target, ct));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task TryDeleteSupersededUpscaledSource_PostMoveVerificationFailure_RestoresSourceAndReturnsFailure()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string sourceDirectory = Path.Combine(_tempDir, "postverify-source");
+        Directory.CreateDirectory(sourceDirectory);
+        string source = Path.Combine(sourceDirectory, "chapter.cbz");
+        string target = Path.Combine(_tempDir, "postverify-target.cbz");
+        byte[] sourceBytes = "superseded-postverify"u8.ToArray();
+        byte[] targetBytes = "changed-target"u8.ToArray();
+        await File.WriteAllBytesAsync(source, sourceBytes, ct);
+        await File.WriteAllBytesAsync(target, targetBytes, ct);
+
+        int verifyCalls = 0;
+        bool deleteCalled = false;
+        SupersededDeleteCoreResult result =
+            await ArchiveFileSafety.TryDeleteSupersededUpscaledSourceAsync(
+                source,
+                target,
+                _logger,
+                File.Move,
+                _ => deleteCalled = true,
+                File.Exists,
+                _ =>
+                {
+                    int call = Interlocked.Increment(ref verifyCalls);
+                    return call == 1
+                        ? Task.FromResult<(bool Verified, string? Reason)>((true, null))
+                        : Task.FromResult<(bool Verified, string? Reason)>(
+                            (false, "post-move target content changed")
+                        );
+                },
+                ct
+            );
+
+        Assert.False(result.Deleted);
+        Assert.False(result.Verified);
+        Assert.True(
+            result.FailureReason?.Contains(
+                "failed after the source entry was moved",
+                StringComparison.Ordinal
+            ) == true
+        );
+        Assert.True(
+            result.FailureReason?.Contains(
+                "post-move target content changed",
+                StringComparison.Ordinal
+            ) == true
+        );
+        Assert.Equal(2, verifyCalls);
+        Assert.False(deleteCalled);
+        Assert.True(File.Exists(source));
+        Assert.Equal(sourceBytes, await File.ReadAllBytesAsync(source, ct));
+        Assert.Equal(targetBytes, await File.ReadAllBytesAsync(target, ct));
+        Assert.Empty(
+            Directory.GetFiles(sourceDirectory, ".miwu-delete-*.tmp", SearchOption.TopDirectoryOnly)
+        );
+        AssertWarningLoggedContainingAll(
+            "Restored superseded upscaled source",
+            "failed after the source entry was moved"
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task TryDeleteSupersededUpscaledSource_TargetDisappearsAfterSourceMove_RestoresSourceAndReturnsFailure()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string sourceDirectory = Path.Combine(_tempDir, "disappear-source");
+        Directory.CreateDirectory(sourceDirectory);
+        string source = Path.Combine(sourceDirectory, "chapter.cbz");
+        string target = Path.Combine(_tempDir, "disappear-target.cbz");
+        byte[] sourceBytes = "superseded-disappear"u8.ToArray();
+        byte[] targetBytes = "vanished-target"u8.ToArray();
+        await File.WriteAllBytesAsync(source, sourceBytes, ct);
+        await File.WriteAllBytesAsync(target, targetBytes, ct);
+
+        bool sourceMoved = false;
+        SupersededDeleteCoreResult result =
+            await ArchiveFileSafety.TryDeleteSupersededUpscaledSourceAsync(
+                source,
+                target,
+                _logger,
+                (from, to, overwrite) =>
+                {
+                    File.Move(from, to, overwrite);
+                    if (from == source)
+                    {
+                        sourceMoved = true;
+                    }
+                },
+                File.Delete,
+                path => path == target && sourceMoved ? false : File.Exists(path),
+                _ => Task.FromResult<(bool Verified, string? Reason)>((true, null)),
+                ct
+            );
+
+        Assert.False(result.Deleted);
+        Assert.False(result.Verified);
+        Assert.True(
+            result.FailureReason?.Contains(
+                "disappeared after moving the source entry",
+                StringComparison.Ordinal
+            ) == true
+        );
+        Assert.True(File.Exists(source));
+        Assert.Equal(sourceBytes, await File.ReadAllBytesAsync(source, ct));
+        Assert.Equal(targetBytes, await File.ReadAllBytesAsync(target, ct));
+        Assert.Empty(
+            Directory.GetFiles(sourceDirectory, ".miwu-delete-*.tmp", SearchOption.TopDirectoryOnly)
+        );
+        AssertWarningLoggedContainingAll(
+            "Restored superseded upscaled source",
+            "disappeared after moving the source entry"
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task TryDeleteSupersededUpscaledSource_RestoreFailure_LeavesDurableQuarantineTempWithBytes()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string sourceDirectory = Path.Combine(_tempDir, "restorefail-source");
+        Directory.CreateDirectory(sourceDirectory);
+        string source = Path.Combine(sourceDirectory, "chapter.cbz");
+        string target = Path.Combine(_tempDir, "restorefail-target.cbz");
+        byte[] sourceBytes = "superseded-restorefail"u8.ToArray();
+        byte[] targetBytes = "target-restorefail"u8.ToArray();
+        await File.WriteAllBytesAsync(source, sourceBytes, ct);
+        await File.WriteAllBytesAsync(target, targetBytes, ct);
+
+        bool sourceMoved = false;
+        SupersededDeleteCoreResult result =
+            await ArchiveFileSafety.TryDeleteSupersededUpscaledSourceAsync(
+                source,
+                target,
+                _logger,
+                (from, to, overwrite) =>
+                {
+                    if (sourceMoved && to == source)
+                    {
+                        throw new IOException("restore failed");
+                    }
+
+                    File.Move(from, to, overwrite);
+                    if (from == source)
+                    {
+                        sourceMoved = true;
+                    }
+                },
+                File.Delete,
+                path => path == target && sourceMoved ? false : File.Exists(path),
+                _ => Task.FromResult<(bool Verified, string? Reason)>((true, null)),
+                ct
+            );
+
+        Assert.False(result.Deleted);
+        Assert.False(File.Exists(source));
+        string tempFile = Assert.Single(
+            Directory.GetFiles(sourceDirectory, ".miwu-delete-*.tmp", SearchOption.TopDirectoryOnly)
+        );
+        Assert.Equal(sourceBytes, await File.ReadAllBytesAsync(tempFile, ct));
+        Assert.Equal(targetBytes, await File.ReadAllBytesAsync(target, ct));
+        AssertWarningLoggedContainingAll("Could not restore superseded upscaled source", tempFile);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task TryDeleteSupersededUpscaledSource_TempDeleteFailure_LeavesQuarantineTempAndWarnsItsPath()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string sourceDirectory = Path.Combine(_tempDir, "tempdeletefail-source");
+        Directory.CreateDirectory(sourceDirectory);
+        string source = Path.Combine(sourceDirectory, "chapter.cbz");
+        string target = Path.Combine(_tempDir, "tempdeletefail-target.cbz");
+        byte[] sourceBytes = "superseded-tempdeletefail"u8.ToArray();
+        byte[] targetBytes = "target-tempdeletefail"u8.ToArray();
+        await File.WriteAllBytesAsync(source, sourceBytes, ct);
+        await File.WriteAllBytesAsync(target, targetBytes, ct);
+
+        string? attemptedDeletePath = null;
+        SupersededDeleteCoreResult result =
+            await ArchiveFileSafety.TryDeleteSupersededUpscaledSourceAsync(
+                source,
+                target,
+                _logger,
+                File.Move,
+                path =>
+                {
+                    attemptedDeletePath = path;
+                    throw new IOException("temporary file locked");
+                },
+                File.Exists,
+                _ => Task.FromResult<(bool Verified, string? Reason)>((true, null)),
+                ct
+            );
+
+        Assert.False(result.Deleted);
+        Assert.True(result.Verified);
+        Assert.NotNull(attemptedDeletePath);
+        string tempPath = attemptedDeletePath!;
+        Assert.True(
+            result.FailureReason?.Contains(
+                "could not delete the temporary quarantine copy",
+                StringComparison.Ordinal
+            ) == true
+        );
+        Assert.True(result.FailureReason?.Contains(tempPath, StringComparison.Ordinal) == true);
+        Assert.False(File.Exists(source));
+        string tempFile = Assert.Single(
+            Directory.GetFiles(sourceDirectory, ".miwu-delete-*.tmp", SearchOption.TopDirectoryOnly)
+        );
+        Assert.Equal(tempPath, tempFile);
+        Assert.Equal(sourceBytes, await File.ReadAllBytesAsync(tempFile, ct));
+        Assert.Equal(targetBytes, await File.ReadAllBytesAsync(target, ct));
+        AssertWarningLoggedContainingAll(
+            "could not delete the temporary quarantine copy",
+            tempPath
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task TryDeleteSupersededUpscaledSource_RefusesSamePathAliasAndMissingEntriesWithoutDeletingTarget()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        int moveCalls = 0;
+        int deleteCalls = 0;
+        int verifyCalls = 0;
+        Action<string, string, bool> moveSpy = (from, to, overwrite) =>
+        {
+            Interlocked.Increment(ref moveCalls);
+            File.Move(from, to, overwrite);
+        };
+        Action<string> deleteSpy = _ => Interlocked.Increment(ref deleteCalls);
+        Func<CancellationToken, Task<(bool Verified, string? Reason)>> verify = _ =>
+        {
+            Interlocked.Increment(ref verifyCalls);
+            return Task.FromResult<(bool Verified, string? Reason)>((true, null));
+        };
+
+        string samePath = Path.Combine(_tempDir, "same-path.cbz");
+        byte[] sameBytes = "same-path-bytes"u8.ToArray();
+        await File.WriteAllBytesAsync(samePath, sameBytes, ct);
+
+        SupersededDeleteCoreResult sameResult =
+            await ArchiveFileSafety.TryDeleteSupersededUpscaledSourceAsync(
+                samePath,
+                samePath,
+                _logger,
+                moveSpy,
+                deleteSpy,
+                File.Exists,
+                verify,
+                ct
+            );
+
+        Assert.False(sameResult.Deleted);
+        Assert.False(sameResult.Verified);
+        Assert.True(
+            sameResult.FailureReason?.Contains(
+                "same path as the preserved target",
+                StringComparison.Ordinal
+            ) == true
+        );
+        Assert.Equal(0, verifyCalls);
+        Assert.Equal(0, moveCalls);
+        Assert.Equal(0, deleteCalls);
+        Assert.True(File.Exists(samePath));
+        Assert.Equal(sameBytes, await File.ReadAllBytesAsync(samePath, ct));
+        AssertWarningLoggedContainingAll("same path as the preserved target", samePath);
+
+        string linkDirectory = Path.Combine(_tempDir, "alias-dir");
+        Directory.CreateDirectory(linkDirectory);
+        string realTarget = Path.Combine(linkDirectory, "real.cbz");
+        byte[] realBytes = "real-target-bytes"u8.ToArray();
+        await File.WriteAllBytesAsync(realTarget, realBytes, ct);
+        string aliasSource = Path.Combine(linkDirectory, "alias.cbz");
+        if (!TryCreateLink(() => File.CreateSymbolicLink(aliasSource, realTarget)))
+        {
+            Assert.Skip("Symbolic links are not supported in this environment.");
+        }
+
+        SupersededDeleteCoreResult aliasResult =
+            await ArchiveFileSafety.TryDeleteSupersededUpscaledSourceAsync(
+                aliasSource,
+                realTarget,
+                _logger,
+                moveSpy,
+                deleteSpy,
+                File.Exists,
+                verify,
+                ct
+            );
+
+        Assert.False(aliasResult.Deleted);
+        Assert.False(aliasResult.Verified);
+        Assert.True(
+            aliasResult.FailureReason?.Contains(
+                "resolves to the same physical file",
+                StringComparison.Ordinal
+            ) == true
+        );
+        Assert.Equal(0, verifyCalls);
+        Assert.Equal(0, moveCalls);
+        Assert.Equal(0, deleteCalls);
+        Assert.True(File.Exists(realTarget));
+        Assert.True(File.Exists(aliasSource));
+        Assert.Equal(realBytes, await File.ReadAllBytesAsync(realTarget, ct));
+
+        string target = Path.Combine(_tempDir, "missing-cases-target.cbz");
+        byte[] targetBytes = "missing-cases-target"u8.ToArray();
+        await File.WriteAllBytesAsync(target, targetBytes, ct);
+        string missingSource = Path.Combine(_tempDir, "missing-source.cbz");
+
+        SupersededDeleteCoreResult missingSourceResult =
+            await ArchiveFileSafety.TryDeleteSupersededUpscaledSourceAsync(
+                missingSource,
+                target,
+                _logger,
+                moveSpy,
+                deleteSpy,
+                File.Exists,
+                verify,
+                ct
+            );
+
+        Assert.False(missingSourceResult.Deleted);
+        Assert.False(missingSourceResult.Verified);
+        Assert.True(
+            missingSourceResult.FailureReason?.Contains(
+                "the superseded source",
+                StringComparison.Ordinal
+            ) == true
+        );
+        Assert.True(
+            missingSourceResult.FailureReason?.Contains("does not exist", StringComparison.Ordinal)
+                == true
+        );
+
+        string source = Path.Combine(_tempDir, "missing-target-source.cbz");
+        byte[] sourceBytes = "missing-target-source"u8.ToArray();
+        await File.WriteAllBytesAsync(source, sourceBytes, ct);
+        string missingTarget = Path.Combine(_tempDir, "missing-target.cbz");
+
+        SupersededDeleteCoreResult missingTargetResult =
+            await ArchiveFileSafety.TryDeleteSupersededUpscaledSourceAsync(
+                source,
+                missingTarget,
+                _logger,
+                moveSpy,
+                deleteSpy,
+                File.Exists,
+                verify,
+                ct
+            );
+
+        Assert.False(missingTargetResult.Deleted);
+        Assert.False(missingTargetResult.Verified);
+        Assert.True(
+            missingTargetResult.FailureReason?.Contains(
+                "the preserved target",
+                StringComparison.Ordinal
+            ) == true
+        );
+        Assert.True(
+            missingTargetResult.FailureReason?.Contains("does not exist", StringComparison.Ordinal)
+                == true
+        );
+        Assert.Equal(0, verifyCalls);
+        Assert.Equal(0, moveCalls);
+        Assert.Equal(0, deleteCalls);
+        Assert.True(File.Exists(source));
+        Assert.Equal(sourceBytes, await File.ReadAllBytesAsync(source, ct));
+        Assert.True(File.Exists(target));
+        Assert.Equal(targetBytes, await File.ReadAllBytesAsync(target, ct));
+        Assert.Empty(
+            Directory.GetFiles(_tempDir, ".miwu-delete-*.tmp", SearchOption.TopDirectoryOnly)
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task TryDeleteSupersededUpscaledSource_CancellationAfterSourceMoved_RestoresSourceAndPropagates()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string sourceDirectory = Path.Combine(_tempDir, "cancel-source");
+        Directory.CreateDirectory(sourceDirectory);
+        string source = Path.Combine(sourceDirectory, "chapter.cbz");
+        string target = Path.Combine(_tempDir, "cancel-target.cbz");
+        byte[] sourceBytes = "superseded-cancel"u8.ToArray();
+        byte[] targetBytes = "target-cancel"u8.ToArray();
+        await File.WriteAllBytesAsync(source, sourceBytes, ct);
+        await File.WriteAllBytesAsync(target, targetBytes, ct);
+
+        using var cancellation = new CancellationTokenSource();
+        int verifyCalls = 0;
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            ArchiveFileSafety.TryDeleteSupersededUpscaledSourceAsync(
+                source,
+                target,
+                _logger,
+                File.Move,
+                File.Delete,
+                File.Exists,
+                _ =>
+                {
+                    Interlocked.Increment(ref verifyCalls);
+                    return Task.FromResult<(bool Verified, string? Reason)>((true, null));
+                },
+                cancellation.Token,
+                afterSourceMoved: () => cancellation.Cancel()
+            )
+        );
+
+        Assert.True(verifyCalls >= 1);
+        Assert.True(File.Exists(source));
+        Assert.Equal(sourceBytes, await File.ReadAllBytesAsync(source, ct));
+        Assert.Equal(targetBytes, await File.ReadAllBytesAsync(target, ct));
+        Assert.Empty(
+            Directory.GetFiles(sourceDirectory, ".miwu-delete-*.tmp", SearchOption.TopDirectoryOnly)
+        );
+        AssertWarningLoggedContainingAll("Restored superseded upscaled source", "canceled");
+
+        using var preCanceled = new CancellationTokenSource();
+        preCanceled.Cancel();
+        bool moveCalled = false;
+        int preVerifyCalls = 0;
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            ArchiveFileSafety.TryDeleteSupersededUpscaledSourceAsync(
+                source,
+                target,
+                _logger,
+                (from, to, overwrite) =>
+                {
+                    moveCalled = true;
+                    File.Move(from, to, overwrite);
+                },
+                File.Delete,
+                File.Exists,
+                _ =>
+                {
+                    Interlocked.Increment(ref preVerifyCalls);
+                    return Task.FromResult<(bool Verified, string? Reason)>((true, null));
+                },
+                preCanceled.Token
+            )
+        );
+
+        Assert.False(moveCalled);
+        Assert.Equal(0, preVerifyCalls);
+        Assert.True(File.Exists(source));
+        Assert.Equal(sourceBytes, await File.ReadAllBytesAsync(source, ct));
+        Assert.Equal(targetBytes, await File.ReadAllBytesAsync(target, ct));
+        Assert.Empty(
+            Directory.GetFiles(sourceDirectory, ".miwu-delete-*.tmp", SearchOption.TopDirectoryOnly)
+        );
+    }
+
+    private void AssertInformationLogged(string fragment)
+    {
+        _logger
+            .Received()
+            .Log(
+                LogLevel.Information,
+                Arg.Any<EventId>(),
+                Arg.Is<object>(o => o.ToString()!.Contains(fragment)),
+                Arg.Any<Exception>(),
+                Arg.Any<Func<object, Exception?, string>>()
+            );
+    }
+
     private static bool TryCreateLink(Action create)
     {
         try

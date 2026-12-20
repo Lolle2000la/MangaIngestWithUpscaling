@@ -1181,13 +1181,22 @@ public static class UpscaledChapterFileHelper
         IReadOnlyCollection<string>? ownedSeriesTitles,
         CancellationToken cancellationToken,
         OriginalArchiveIndex? protectedOriginals = null,
-        string? originalArchivePathOverride = null
+        string? originalArchivePathOverride = null,
+        bool suppressFailureWarning = false
     )
     {
         string? failureReason = null;
         void Refuse(string reason, Exception? exception = null)
         {
             failureReason = reason;
+            if (suppressFailureWarning)
+            {
+                // Callers that run this verification as a precondition of their own guarded
+                // operation report the propagated reason themselves; only the per-refusal warning
+                // is suppressed, never the reason.
+                return;
+            }
+
             string message =
                 "Upscaled chapter source {SourcePath} is missing and existing target {TargetPath} could not be verified as this chapter's upscaled archive: {Reason}. Preserving the target and refusing to report success; leaving recovery to the integrity checker.";
             if (exception is not null)

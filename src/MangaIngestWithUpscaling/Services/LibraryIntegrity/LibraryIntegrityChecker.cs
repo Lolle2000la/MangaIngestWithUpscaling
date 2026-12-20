@@ -1074,10 +1074,29 @@ public partial class LibraryIntegrityChecker(
         int ownerChapterId,
         bool operationTargetsOwnOriginal,
         string operation
+    ) =>
+        EvaluateOriginalGuard(
+            index,
+            candidatePath,
+            ownerChapterId,
+            operationTargetsOwnOriginal,
+            operation,
+            out _
+        );
+
+    private bool EvaluateOriginalGuard(
+        OriginalArchiveIndex index,
+        string? candidatePath,
+        int ownerChapterId,
+        bool operationTargetsOwnOriginal,
+        string operation,
+        out string? refusalReason
     )
     {
+        refusalReason = null;
         if (string.IsNullOrWhiteSpace(candidatePath))
         {
+            refusalReason = "the candidate archive path is empty or unavailable";
             logger.LogWarning(
                 "Preserving archive during {Operation}: the candidate archive path is empty or unavailable.",
                 operation
@@ -1096,6 +1115,7 @@ public partial class LibraryIntegrityChecker(
             return true;
         }
 
+        refusalReason = decision.Reason;
         logger.LogWarning(
             "Preserving archive '{CandidatePath}' during {Operation}: {Reason}",
             candidatePath,
@@ -1394,6 +1414,273 @@ public partial class LibraryIntegrityChecker(
 
             scanCache?.InvalidateFilenameIndexesForPaths(sourcePath, preservedTargetPath);
             return false;
+        }
+        finally
+        {
+            await DisposeTransientEpochAsync(epoch);
+        }
+    }
+
+    /// <summary>
+    /// Outcome of the guarded superseded upscaled source deletion: <see cref="Deleted" /> is true
+    /// only when the superseded source was removed after strong verification of the preserved
+    /// canonical target, <see cref="Verified" /> records the target's last verification state, and
+    /// <see cref="Reason" /> carries the precise refusal/verification/restore reason otherwise.
+    /// </summary>
+    internal sealed record SupersededUpscaledDeleteOutcome(
+        bool Deleted,
+        bool Verified,
+        string? Reason
+    );
+
+    /// <summary>
+    /// Guarded deletion of a superseded upscaled orphan source whose preserved canonical target
+    /// differs byte-wise. Mirrors the duplicate-delete guard ordering (root mutation policy,
+    /// mutation epoch, protected-original guards before and under the alias-aware write gate,
+    /// mutation permit, moved-original conflict) and requires both paths strictly under the same
+    /// configured upscaled root. The preserved target must pass strong adoptable-target
+    /// verification with the current original archive index before the semantic protocol moves the
+    /// source to a quarantine sibling and again after the move, so differing metadata/zip bytes do
+    /// not block cleanup while an unverified or competing target still does. The mutation version
+    /// is published only when the delete actually commits; any refusal, verification failure or
+    /// restore leaves the source preserved and the target untouched.
+    /// </summary>
+    private async Task<SupersededUpscaledDeleteOutcome> TryDeleteSupersededUpscaledSourceGuardedAsync(
+        string sourcePath,
+        string preservedTargetPath,
+        ApplicationDbContext context,
+        Library library,
+        LibraryScanCache? scanCache,
+        Chapter chapter,
+        Manga manga,
+        IReadOnlyCollection<string> ownedSeriesTitles,
+        string originalArchivePath,
+        string operation,
+        CancellationToken cancellationToken
+    )
+    {
+        if (!await EnsureRootAllowsMutationAsync(library, operation, scanCache, cancellationToken))
+        {
+            scanCache?.InvalidateFilenameIndexesForPaths(sourcePath, preservedTargetPath);
+            return new SupersededUpscaledDeleteOutcome(
+                false,
+                false,
+                $"the library root mutation policy refused {operation}"
+            );
+        }
+
+        (OriginalArchiveIndex? epochIndex, LibraryScanCache.LibraryMutationCommitEpoch? epoch) =
+            await EnsureMutationEpochAsync(context, library, scanCache, cancellationToken);
+        if (epochIndex is null || epoch is null)
+        {
+            string reason =
+                "a fresh complete original archive index under the library mutation gate is unavailable";
+            logger.LogWarning(
+                "Refusing {Operation} of '{SourcePath}': {Reason}. Preserving both archives.",
+                operation,
+                sourcePath,
+                reason
+            );
+            scanCache?.InvalidateFilenameIndexesForPaths(sourcePath, preservedTargetPath);
+            return new SupersededUpscaledDeleteOutcome(false, false, reason);
+        }
+
+        ActivateMutationBatchContext(epoch);
+        try
+        {
+            bool EvaluateBoth(OriginalArchiveIndex currentIndex, out string? refusalReason)
+            {
+                if (
+                    !EvaluateOriginalGuard(
+                        currentIndex,
+                        sourcePath,
+                        chapter.Id,
+                        operationTargetsOwnOriginal: false,
+                        operation,
+                        out string? sourceRefusal
+                    )
+                )
+                {
+                    refusalReason =
+                        $"the protected original archive guard refused the superseded source: {sourceRefusal}";
+                    return false;
+                }
+
+                if (
+                    !EvaluateOriginalGuard(
+                        currentIndex,
+                        preservedTargetPath,
+                        chapter.Id,
+                        operationTargetsOwnOriginal: false,
+                        operation,
+                        out string? targetRefusal
+                    )
+                )
+                {
+                    refusalReason =
+                        $"the protected original archive guard refused the preserved target: {targetRefusal}";
+                    return false;
+                }
+
+                refusalReason = null;
+                return true;
+            }
+
+            if (!EvaluateBoth(epochIndex, out string? preGateGuardReason))
+            {
+                scanCache?.InvalidateFilenameIndexesForPaths(sourcePath, preservedTargetPath);
+                epoch.InvalidateFilenameMapsForPaths(sourcePath, preservedTargetPath);
+                return new SupersededUpscaledDeleteOutcome(false, false, preGateGuardReason);
+            }
+
+            // Path gate + permit are acquired after the epoch's library gate.
+            using IDisposable gate = await ChapterArchiveWriteGate.AcquireAsync(
+                [sourcePath, preservedTargetPath],
+                cancellationToken
+            );
+            using IDisposable permit = ArchiveMutationPermit.CreateScope([
+                sourcePath,
+                preservedTargetPath,
+            ]);
+            OriginalArchiveIndex? currentIndex = epoch.CurrentIndex;
+            if (currentIndex is null)
+            {
+                string reason =
+                    "a fresh complete original archive index is unavailable under the chapter write gate";
+                epoch.InvalidateFilenameMapsForPaths(sourcePath, preservedTargetPath);
+                return new SupersededUpscaledDeleteOutcome(false, false, reason);
+            }
+
+            if (!EvaluateBoth(currentIndex, out string? gateGuardReason))
+            {
+                epoch.InvalidateFilenameMapsForPaths(sourcePath, preservedTargetPath);
+                return new SupersededUpscaledDeleteOutcome(false, false, gateGuardReason);
+            }
+
+            string? movedConflict = FindFirstMovedOriginalConflict(
+                epoch,
+                currentIndex,
+                chapter.Id,
+                (sourcePath, false),
+                (preservedTargetPath, false)
+            );
+            if (movedConflict is not null)
+            {
+                logger.LogWarning(
+                    "Preserving archive during {Operation}: {Reason}.",
+                    operation,
+                    movedConflict
+                );
+                return new SupersededUpscaledDeleteOutcome(false, false, movedConflict);
+            }
+
+            string? upscaledRoot = library.UpscaledLibraryPath;
+            if (
+                string.IsNullOrWhiteSpace(upscaledRoot)
+                || !ArchiveFileSafety.IsStrictlyUnderDirectoryBothWays(sourcePath, upscaledRoot)
+                || !ArchiveFileSafety.IsStrictlyUnderDirectoryBothWays(
+                    preservedTargetPath,
+                    upscaledRoot
+                )
+            )
+            {
+                string reason =
+                    $"the superseded source '{sourcePath}' and preserved target '{preservedTargetPath}' must both lie strictly under the configured upscaled library root '{upscaledRoot}' in their normalized lexical and symlink-resolved physical paths";
+                logger.LogWarning(
+                    "Refusing {Operation} of '{SourcePath}': {Reason}. Preserving both archives.",
+                    operation,
+                    sourcePath,
+                    reason
+                );
+                scanCache?.InvalidateFilenameIndexesForPaths(sourcePath, preservedTargetPath);
+                epoch.InvalidateFilenameMapsForPaths(sourcePath, preservedTargetPath);
+                return new SupersededUpscaledDeleteOutcome(false, false, reason);
+            }
+
+            OriginalArchiveIndex indexForVerification = currentIndex;
+            Task<(bool Verified, string? Reason)> VerifyTargetAsync(
+                CancellationToken verificationCancellationToken
+            ) =>
+                UpscaledChapterFileHelper.TryVerifyAdoptableTargetAsync(
+                    new GenericFileSystem(),
+                    metadataHandling,
+                    logger,
+                    chapter,
+                    sourcePath,
+                    preservedTargetPath,
+                    manga.PrimaryTitle,
+                    ownedSeriesTitles,
+                    verificationCancellationToken,
+                    protectedOriginals: indexForVerification,
+                    originalArchivePathOverride: originalArchivePath,
+                    suppressFailureWarning: true
+                );
+
+            SupersededDeleteCoreResult coreResult;
+            try
+            {
+                coreResult = await ArchiveFileSafety.TryDeleteSupersededUpscaledSourceCoreAsync(
+                    sourcePath,
+                    preservedTargetPath,
+                    logger,
+                    File.Move,
+                    File.Delete,
+                    File.Exists,
+                    VerifyTargetAsync,
+                    cancellationToken,
+                    afterSourceMoved: () =>
+                        _testSeams.InvokeAfterSupersededUpscaledSourceMoved(
+                            sourcePath,
+                            preservedTargetPath
+                        )
+                );
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                MarkSafetyArtifactsDirty(library, scanCache);
+                if (!File.Exists(sourcePath))
+                {
+                    epoch.Poison();
+                    InvalidateSharedOriginalIndex(library, scanCache);
+                }
+                else
+                {
+                    epoch.InvalidateFilenameMapsForPaths(sourcePath, preservedTargetPath);
+                }
+
+                scanCache?.InvalidateFilenameIndexesForPaths(sourcePath, preservedTargetPath);
+                throw;
+            }
+
+            MarkSafetyArtifactsDirty(library, scanCache);
+            if (coreResult.Deleted)
+            {
+                epoch.Batch.MarkMutationStarting();
+                scanCache?.ApplySuccessfulFileDelete(sourcePath);
+                epoch.ApplyFileDelete(sourcePath);
+                InvalidateSharedOriginalIndex(library, scanCache);
+                CleanupEmptyDirectoriesAfterGuardedMutation(library, sourcePath, libraryRoot: null);
+                return new SupersededUpscaledDeleteOutcome(true, coreResult.Verified, null);
+            }
+
+            if (!File.Exists(sourcePath))
+            {
+                // The delete failed but the source is now absent: a durable quarantine copy may
+                // remain or the file state is ambiguous, so the epoch must be poisoned.
+                epoch.Poison();
+                InvalidateSharedOriginalIndex(library, scanCache);
+            }
+            else
+            {
+                epoch.InvalidateFilenameMapsForPaths(sourcePath, preservedTargetPath);
+            }
+
+            scanCache?.InvalidateFilenameIndexesForPaths(sourcePath, preservedTargetPath);
+            return new SupersededUpscaledDeleteOutcome(
+                false,
+                coreResult.Verified,
+                coreResult.FailureReason
+            );
         }
         finally
         {

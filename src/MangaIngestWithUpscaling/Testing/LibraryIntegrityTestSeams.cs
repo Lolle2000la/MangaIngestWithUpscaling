@@ -28,4 +28,9 @@ internal sealed class LibraryIntegrityTestSeams
 
     public void InvokeBeforeLegacyPartialDeletion(string path) =>
         Hooks?.BeforeLegacyPartialDeletion?.Invoke(path);
+
+    public void InvokeAfterSupersededUpscaledSourceMoved(
+        string sourcePath,
+        string preservedTargetPath
+    ) => Hooks?.AfterSupersededUpscaledSourceMoved?.Invoke(sourcePath, preservedTargetPath);
 }
