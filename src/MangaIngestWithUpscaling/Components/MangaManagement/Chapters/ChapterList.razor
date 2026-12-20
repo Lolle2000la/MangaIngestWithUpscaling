@@ -7,9 +7,11 @@
 @using MangaIngestWithUpscaling.Services.BackgroundTaskQueue
 @using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks
 @using MangaIngestWithUpscaling.Services.ChapterMerging
+@using MangaIngestWithUpscaling.Services.ChapterManagement
 @using MangaIngestWithUpscaling.Services.Integrations
 @using MangaIngestWithUpscaling.Services.LibraryIntegrity
 @using MangaIngestWithUpscaling.Services.MetadataHandling
+@using MangaIngestWithUpscaling.Components.MangaManagement
 @using MangaIngestWithUpscaling.Shared.Services.FileSystem
 @using MangaIngestWithUpscaling.Shared.Services.MetadataHandling
 @using MangaIngestWithUpscaling.Shared.Services.Analysis
@@ -24,6 +26,7 @@
 @inject ApplicationDbContext DbContext
 @inject IMetadataHandlingService MetadataHandler
 @inject IMangaMetadataChanger MangaMetadataChanger
+@inject IChapterDeletion ChapterDeletion
 @inject ITaskQueue TaskQueue
 @inject ILogger<ChapterList> Logger
 @inject IDialogService DialogService
@@ -262,7 +265,9 @@
             Loc["Dialog_DeleteUpscaledSelected_Content"], SharedLoc["Yes"], cancelText: SharedLoc["No"]);
         if (result == true)
         {
-            var chaptersToProcess = selectedChapters.ToList();
+            // Only marked-upscaled chapters have an upscaled archive to delete; skipping the rest
+            // keeps mixed selections from emitting path errors or no-op service calls per row.
+            var chaptersToProcess = selectedChapters.Where(c => c.Chapter.IsUpscaled).ToList();
             foreach (var c in chaptersToProcess)
             {
                 await DeleteUpscaled(c.Chapter);
@@ -488,33 +493,34 @@
 
     private async Task DeleteChapter(Chapter chapter)
     {
-        await DeleteUpscaled(chapter);
-
-        string toDelete = Path.Combine(Manga.Library.NotUpscaledLibraryPath, chapter.RelativePath);
-
-        if (!File.Exists(toDelete))
-        {
-            return;
-        }
-
+        ChapterDeletionResult result;
         try
         {
-            File.Delete(toDelete);
+            result = await ChapterDeletion.DeleteChapterAsync(
+                chapter,
+                deleteNormal: true,
+                deleteUpscaled: true,
+                CancellationToken.None);
         }
         catch (Exception e)
         {
-            Logger.LogError(e, "Failed to delete file of Chapter {ChapterId}", chapter.Id);
-            Snackbar.Add(string.Format(Loc["Snackbar_DeleteFile_Failure"], chapter.FileName), Severity.Error);
+            DeleteFailureReporter.ReportChapterException(SharedLoc, Logger, Snackbar, chapter, e);
+            return;
         }
 
-        DbContext.Remove(chapter);
+        DeleteFailureReporter.ReportChapterFailure(SharedLoc, Logger, Snackbar, result);
 
-        await DbContext.SaveChangesAsync();
+        if (result.RowRemoved)
+        {
+            ChapterItem? chapterItem = chapterItems.FirstOrDefault(ci => ci.Chapter == chapter);
+            if (chapterItem != null)
+            {
+                chapters.Remove(chapterItem);
+            }
 
-        chapters.Remove(chapterItems.First(ci => ci.Chapter == chapter));
-
-        // Invalidate merge possibilities cache since chapters changed
-        InvalidateMergePossibilitiesCache();
+            // Invalidate merge possibilities cache since chapters changed
+            InvalidateMergePossibilitiesCache();
+        }
     }
 
     private Task UpscaleChapter(Chapter chapter) => _dbGate.RunAsync(() => UpscaleChapterCore(chapter));
@@ -561,7 +567,9 @@
 
     private async Task DeleteUpscaled(Chapter chapter)
     {
-        if (!chapter.IsUpscaled)
+        // A non-upscaled chapter has no upscaled archive to remove when the library has no
+        // upscaled root; that is a silent no-op rather than a missing-path error.
+        if (!chapter.IsUpscaled && string.IsNullOrEmpty(Manga.Library.UpscaledLibraryPath))
         {
             return;
         }
@@ -572,131 +580,87 @@
             return;
         }
 
-        string toDelete = Path.Combine(Manga.Library.UpscaledLibraryPath, chapter.RelativePath);
-        if (!File.Exists(toDelete))
-        {
-            return;
-        }
-
+        UpscaledFileDeletionResult result;
         try
         {
-            File.Delete(toDelete);
+            result = await ChapterDeletion.DeleteUpscaledFileAsync(chapter, CancellationToken.None);
         }
         catch (Exception e)
         {
-            Logger.LogError(e, "Failed to delete upscaled file of Chapter {ChapterId}", chapter.Id);
-            Snackbar.Add(string.Format(Loc["Snackbar_DeleteUpscaledFile_Failure"], chapter.FileName), Severity.Error);
+            DeleteFailureReporter.ReportUpscaledFileException(SharedLoc, Logger, Snackbar, chapter, e);
+            return;
         }
 
-        chapter.IsUpscaled = false;
-
-        await DbContext.SaveChangesAsync();
+        DeleteFailureReporter.ReportUpscaledFileFailure(SharedLoc, Logger, Snackbar, chapter, result);
     }
 
     private async Task<bool> RenameChapterFile(Chapter chapter, string newFileName)
     {
-        // Check if the new name contains invalid characters
-        if (newFileName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
-        {
-            Snackbar.Add(Loc["Snackbar_InvalidFileName"], Severity.Error);
-            return false;
-        }
-
-        if (Manga?.Library == null) // Ensure Manga and Library are not null
-        {
-            Snackbar.Add(Loc["Snackbar_MissingInfo"], Severity.Error);
-            return false;
-        }
-
-        if (string.IsNullOrEmpty(Manga.Library.UpscaledLibraryPath) && chapter.IsUpscaled)
-        {
-            Snackbar.Add(Loc["Snackbar_UpscaledPathNotSetButUpscaled"], Severity.Error);
-            return false;
-        }
-
-        var mangaTitle = Manga.PrimaryTitle ?? "Unknown_Series";
-        string oldPath = Path.Combine(chapter.Manga.Library.NotUpscaledLibraryPath, chapter.RelativePath);
-        var targetRelativePath = ChapterArchivePath.Relative(mangaTitle, newFileName);
-        string newPath = Path.Combine(chapter.Manga.Library.NotUpscaledLibraryPath, targetRelativePath);
-        bool success = true;
-
-        string? oldUpscaledPath = null;
-        string? newUpscaledPath = null;
-
+        ChapterRenameResult result;
         try
         {
-            FileSystem.Move(oldPath, newPath);
+            result = await MangaMetadataChanger.RenameChapterFileAsync(
+                chapter,
+                newFileName,
+                CancellationToken.None);
         }
         catch (Exception e)
         {
             Logger.LogError(e, "Failed to rename file of Chapter {ChapterId}", chapter.Id);
             Snackbar.Add(string.Format(Loc["Snackbar_RenameFile_Failure"], chapter.FileName), Severity.Error);
-            success = false;
+            return false;
         }
 
-        if (chapter.IsUpscaled && Manga?.Library?.UpscaledLibraryPath != null)
+        if (result.Succeeded)
         {
-            oldUpscaledPath = Path.Combine(Manga.Library.UpscaledLibraryPath, chapter.RelativePath);
-            newUpscaledPath = Path.Combine(Manga.Library.UpscaledLibraryPath, targetRelativePath);
-            if (success)
-            {
-                try
-                {
-                    FileSystem.Move(oldUpscaledPath, newUpscaledPath);
-                }
-                catch (Exception e)
-                {
-                    Logger.LogError(e, "Failed to rename upscaled file of Chapter {ChapterId}", chapter.Id);
-                    Snackbar.Add(string.Format(Loc["Snackbar_RenameUpscaledFile_Failure"], chapter.FileName), Severity.Error);
-                    success = false;
-                    // Try to revert the rename of the not upscaled file
-                    FileSystem.Move(newPath, oldPath);
-                }
-            }
+            return true;
         }
 
-        if (success)
+        switch (result.Status)
         {
-            chapter.RelativePath = targetRelativePath;
-            chapter.FileName = newFileName;
-            await DbContext.SaveChangesAsync();
-            _ = ChapterChangedNotifier.Notify(chapter, false);
-            if (chapter.IsUpscaled)
-            {
-                _ = ChapterChangedNotifier.Notify(chapter, true);
-            }
+            case ChapterRenameStatus.InvalidFileName:
+                Snackbar.Add(Loc["Snackbar_InvalidFileName"], Severity.Error);
+                break;
+            case ChapterRenameStatus.MissingLibrary:
+                Snackbar.Add(Loc["Snackbar_MissingInfo"], Severity.Error);
+                break;
+            case ChapterRenameStatus.UpscaledPathNotConfigured:
+                Snackbar.Add(Loc["Snackbar_UpscaledPathNotSetButUpscaled"], Severity.Error);
+                break;
+            case ChapterRenameStatus.UpscaledMoveFailed:
+                Logger.LogError(
+                    "Failed to rename upscaled file of Chapter {ChapterId}: {Reason}",
+                    chapter.Id,
+                    result.Reason);
+                Snackbar.Add(string.Format(Loc["Snackbar_RenameUpscaledFile_Failure"], chapter.FileName), Severity.Error);
+                break;
+            default:
+                Logger.LogError(
+                    "Failed to rename file of Chapter {ChapterId} ({Status}): {Reason}",
+                    chapter.Id,
+                    result.Status,
+                    result.Reason);
+                Snackbar.Add(string.Format(Loc["Snackbar_RenameFile_Failure"], chapter.FileName), Severity.Error);
+                break;
         }
-        else
+
+        if (result.RollbackFailed)
         {
-            if (File.Exists(newPath))
-            {
-                try
-                {
-                    FileSystem.Move(newPath, oldPath);
-                }
-                catch (Exception e)
-                {
-                    Logger.LogError(e, "Failed to revert rename of file of Chapter {ChapterId}", chapter.Id);
-                    Snackbar.Add(string.Format(Loc["Snackbar_RevertRename_Failure"], chapter.FileName), Severity.Error);
-                }
-            }
-
-            if (File.Exists(newUpscaledPath) && newUpscaledPath != null && oldUpscaledPath != null)
-            {
-                try
-                {
-                    FileSystem.Move(newUpscaledPath, oldUpscaledPath);
-                }
-                catch (Exception e)
-                {
-                    Logger.LogError(e, "Failed to revert rename of upscaled file of Chapter {ChapterId}", chapter.Id);
-                    Snackbar.Add(string.Format(Loc["Snackbar_RevertRenameUpscaled_Failure"], chapter.FileName),
-                        Severity.Error);
-                }
-            }
+            Logger.LogError(
+                "Failed to revert rename of file of Chapter {ChapterId}",
+                chapter.Id);
+            Snackbar.Add(string.Format(Loc["Snackbar_RevertRename_Failure"], chapter.FileName), Severity.Error);
         }
 
-        return success;
+        if (result.UpscaledRollbackFailed)
+        {
+            Logger.LogError(
+                "Failed to revert rename of upscaled file of Chapter {ChapterId}",
+                chapter.Id);
+            Snackbar.Add(string.Format(Loc["Snackbar_RevertRenameUpscaled_Failure"], chapter.FileName), Severity.Error);
+        }
+
+        return false;
     }
 
     protected override Task OnInitializedAsync() => _dbGate.RunAsync(OnInitializedCore);

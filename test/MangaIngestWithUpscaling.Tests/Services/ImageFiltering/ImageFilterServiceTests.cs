@@ -53,7 +53,9 @@ public class ImageFilterServiceTests : IDisposable
         // Act
         var result = await _service.ApplyFiltersToChapterAsync(
             nonExistentPath,
+            null,
             filters,
+            CreateMutationScope(),
             TestContext.Current.CancellationToken
         );
 
@@ -75,6 +77,7 @@ public class ImageFilterServiceTests : IDisposable
             _testCbzPath,
             nonExistentUpscaledPath,
             filters,
+            CreateMutationScope(),
             TestContext.Current.CancellationToken
         );
 
@@ -96,7 +99,9 @@ public class ImageFilterServiceTests : IDisposable
         // Act
         var result = await _service.ApplyFiltersToChapterAsync(
             _testCbzPath,
+            null,
             filters,
+            CreateMutationScope(),
             TestContext.Current.CancellationToken
         );
 
@@ -124,7 +129,9 @@ public class ImageFilterServiceTests : IDisposable
         // Act
         var result = await _service.ApplyFiltersToChapterAsync(
             _testCbzPath,
+            null,
             filters,
+            CreateMutationScope(),
             TestContext.Current.CancellationToken
         );
 
@@ -460,6 +467,14 @@ public class ImageFilterServiceTests : IDisposable
         Assert.NotNull(result.PerceptualHash);
         Assert.NotNull(result.ThumbnailBase64);
     }
+
+    private ImageFilterLibraryMutationScope CreateMutationScope() =>
+        new()
+        {
+            LibraryRoots = [_tempDir],
+            OriginalLibraryRoots = [_tempDir],
+            OwnerChapterId = 1,
+        };
 
     private void CreateTestFiles()
     {

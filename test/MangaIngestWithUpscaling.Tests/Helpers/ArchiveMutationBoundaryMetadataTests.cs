@@ -41,7 +41,9 @@ public class ArchiveMutationBoundaryMetadataTests : IDisposable
             NullLogger.Instance,
             path,
             "Series",
-            TestContext.Current.CancellationToken
+            TestContext.Current.CancellationToken,
+            protectedOriginals: CreateVersionedIndex(),
+            libraryRoots: [_tempDir]
         );
 
         Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
@@ -64,7 +66,9 @@ public class ArchiveMutationBoundaryMetadataTests : IDisposable
             NullLogger.Instance,
             path,
             "Series",
-            TestContext.Current.CancellationToken
+            TestContext.Current.CancellationToken,
+            protectedOriginals: CreateVersionedIndex(),
+            libraryRoots: [_tempDir]
         );
 
         Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
@@ -88,7 +92,9 @@ public class ArchiveMutationBoundaryMetadataTests : IDisposable
             NullLogger.Instance,
             path,
             "Series",
-            TestContext.Current.CancellationToken
+            TestContext.Current.CancellationToken,
+            protectedOriginals: CreateVersionedIndex(),
+            libraryRoots: [_tempDir]
         );
 
         Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
@@ -123,12 +129,15 @@ public class ArchiveMutationBoundaryMetadataTests : IDisposable
             NullLogger.Instance,
             path,
             "Series",
-            TestContext.Current.CancellationToken
+            TestContext.Current.CancellationToken,
+            protectedOriginals: CreateVersionedIndex(),
+            libraryRoots: [_tempDir]
         );
 
         Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
         Assert.False(result.IsSatisfied);
-        Assert.Contains("missing or unreadable", result.Reason);
+        Assert.Contains("could not be resolved", result.Reason);
+        Assert.Contains("symlink", result.Reason);
         Assert.False(File.Exists(missingTarget));
         Assert.NotNull(new FileInfo(path).LinkTarget);
     }
@@ -147,7 +156,9 @@ public class ArchiveMutationBoundaryMetadataTests : IDisposable
             NullLogger.Instance,
             path,
             "New Series",
-            TestContext.Current.CancellationToken
+            TestContext.Current.CancellationToken,
+            protectedOriginals: CreateVersionedIndex(),
+            libraryRoots: [_tempDir]
         );
 
         Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
@@ -172,7 +183,9 @@ public class ArchiveMutationBoundaryMetadataTests : IDisposable
             NullLogger.Instance,
             path,
             "New Series",
-            TestContext.Current.CancellationToken
+            TestContext.Current.CancellationToken,
+            protectedOriginals: CreateVersionedIndex(),
+            libraryRoots: [_tempDir]
         );
 
         Assert.Equal(MetadataEnsureStatus.Updated, result.Status);
@@ -201,7 +214,9 @@ public class ArchiveMutationBoundaryMetadataTests : IDisposable
             NullLogger.Instance,
             tempPath,
             "New Series",
-            TestContext.Current.CancellationToken
+            TestContext.Current.CancellationToken,
+            protectedOriginals: CreateVersionedIndex(),
+            libraryRoots: [_tempDir]
         );
 
         Assert.Equal(MetadataEnsureStatus.Updated, result.Status);
@@ -234,7 +249,9 @@ public class ArchiveMutationBoundaryMetadataTests : IDisposable
             NullLogger.Instance,
             path,
             "New Series",
-            TestContext.Current.CancellationToken
+            TestContext.Current.CancellationToken,
+            protectedOriginals: CreateVersionedIndex(),
+            libraryRoots: [_tempDir]
         );
 
         Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
@@ -267,7 +284,9 @@ public class ArchiveMutationBoundaryMetadataTests : IDisposable
             NullLogger.Instance,
             path,
             "New Series",
-            TestContext.Current.CancellationToken
+            TestContext.Current.CancellationToken,
+            protectedOriginals: CreateVersionedIndex(),
+            libraryRoots: [_tempDir]
         );
 
         Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
@@ -300,7 +319,9 @@ public class ArchiveMutationBoundaryMetadataTests : IDisposable
             NullLogger.Instance,
             path,
             "New Series",
-            TestContext.Current.CancellationToken
+            TestContext.Current.CancellationToken,
+            protectedOriginals: CreateVersionedIndex(),
+            libraryRoots: [_tempDir]
         );
 
         Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
@@ -330,7 +351,9 @@ public class ArchiveMutationBoundaryMetadataTests : IDisposable
             NullLogger.Instance,
             path,
             "New Series",
-            TestContext.Current.CancellationToken
+            TestContext.Current.CancellationToken,
+            protectedOriginals: CreateVersionedIndex(),
+            libraryRoots: [_tempDir]
         );
 
         Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
@@ -359,7 +382,9 @@ public class ArchiveMutationBoundaryMetadataTests : IDisposable
             NullLogger.Instance,
             path,
             "New Series",
-            TestContext.Current.CancellationToken
+            TestContext.Current.CancellationToken,
+            protectedOriginals: CreateVersionedIndex(),
+            libraryRoots: [_tempDir]
         );
 
         Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
@@ -387,7 +412,9 @@ public class ArchiveMutationBoundaryMetadataTests : IDisposable
             NullLogger.Instance,
             path,
             "New Series",
-            TestContext.Current.CancellationToken
+            TestContext.Current.CancellationToken,
+            protectedOriginals: CreateVersionedIndex(),
+            libraryRoots: [_tempDir]
         );
 
         Assert.Equal(MetadataEnsureStatus.Updated, result.Status);
@@ -395,6 +422,9 @@ public class ArchiveMutationBoundaryMetadataTests : IDisposable
         Assert.Equal(1, confirmed.WriteCount);
         Assert.False(File.Exists(path));
     }
+
+    private OriginalArchiveIndex CreateVersionedIndex() =>
+        OriginalArchiveIndex.FromEntries([], libraryRoots: [_tempDir]);
 
     private string CreateCbz(string relativePath, ExtractedMetadata metadata)
     {

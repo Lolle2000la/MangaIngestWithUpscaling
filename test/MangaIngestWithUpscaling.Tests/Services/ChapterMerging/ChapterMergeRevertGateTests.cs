@@ -114,11 +114,113 @@ public class ChapterMergeRevertGateTests : IAsyncDisposable
         Assert.False(File.Exists(upscaledMergedPath));
     }
 
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task RevertMergedChapter_SerializesWithLibraryGateAndAdvancesVersion()
+    {
+        (Chapter chapter, string mergedPath, ChapterMergeRevertService service) =
+            await ArrangeAsync(upscaled: false);
+        string?[] roots = [_notUpscaledDir, _upscaledDir];
+        long versionBefore = MutationGateTestSupport.Version(roots);
+        using LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
+            roots,
+            TestContext.Current.CancellationToken
+        );
+
+        Task<List<Chapter>> revert = Task.Run(
+            () => service.RevertMergedChapterAsync(chapter, TestContext.Current.CancellationToken),
+            TestContext.Current.CancellationToken
+        );
+        await LibraryArchiveMutationGate.WaitForReferencesAtLeastAsync(
+            _notUpscaledDir,
+            expected: 2,
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.False(revert.IsCompleted);
+        Assert.True(File.Exists(mergedPath));
+        Assert.False(File.Exists(Path.Combine(_notUpscaledDir, "Test Manga", "Chapter 5.1.cbz")));
+
+        held.Dispose();
+        List<Chapter> restored = await revert.WaitAsync(
+            TimeSpan.FromSeconds(30),
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.Equal(2, restored.Count);
+        Assert.False(File.Exists(mergedPath));
+        Assert.Equal(
+            versionBefore + ChapterMergeMutationTestSupport.VersionIncrement(roots),
+            MutationGateTestSupport.Version(roots)
+        );
+        Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(_notUpscaledDir));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task RevertMergedChapter_WhenPreEpochIndexWaitsOnLibraryGate_ReloadsFreshIndexAndSucceeds()
+    {
+        (Chapter chapter, string mergedPath, ChapterMergeRevertService service) =
+            await ArrangeAsync(upscaled: false);
+        string?[] roots = [_notUpscaledDir, _upscaledDir];
+        long versionBefore = MutationGateTestSupport.Version(roots);
+        LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
+            roots,
+            TestContext.Current.CancellationToken
+        );
+
+        Task<List<Chapter>> revert = Task.Run(
+            () => service.RevertMergedChapterAsync(chapter, TestContext.Current.CancellationToken),
+            TestContext.Current.CancellationToken
+        );
+        await LibraryArchiveMutationGate.WaitForReferencesAtLeastAsync(
+            _notUpscaledDir,
+            expected: 2,
+            TestContext.Current.CancellationToken
+        );
+
+        // Another cooperating writer completes a mutation epoch while revert waits: the snapshot
+        // revert loaded before waiting is pre-epoch and must be reloaded under the held gate.
+        held.MarkMutationStarting();
+        held.Dispose();
+        List<Chapter> restored = await revert.WaitAsync(
+            TimeSpan.FromSeconds(30),
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.Equal(2, restored.Count);
+        Assert.False(File.Exists(mergedPath));
+        Assert.True(File.Exists(Path.Combine(_notUpscaledDir, "Test Manga", "Chapter 5.1.cbz")));
+        // One bump from the simulated completed writer epoch and one from revert's own mutation.
+        Assert.Equal(
+            versionBefore + (2 * ChapterMergeMutationTestSupport.VersionIncrement(roots)),
+            MutationGateTestSupport.Version(roots)
+        );
+        Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(_notUpscaledDir));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task RevertMergedChapter_WithFlatChapterRelativePath_RefusesWithoutDeletingRootOrArchive()
+    {
+        (Chapter chapter, string mergedPath, ChapterMergeRevertService service) =
+            await ArrangeAsync(upscaled: false, flatLayout: true);
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            service.RevertMergedChapterAsync(chapter, ct).WaitAsync(TimeSpan.FromSeconds(30), ct)
+        );
+
+        Assert.True(File.Exists(mergedPath));
+        Assert.True(Directory.Exists(_notUpscaledDir));
+        Assert.True(Directory.Exists(_upscaledDir));
+    }
+
     private async Task<(
         Chapter Chapter,
         string MergedPath,
         ChapterMergeRevertService Service
-    )> ArrangeAsync(bool upscaled)
+    )> ArrangeAsync(bool upscaled, bool flatLayout = false)
     {
         ApplicationDbContext context = _testDb.Context;
 
@@ -142,17 +244,20 @@ public class ChapterMergeRevertGateTests : IAsyncDisposable
         context.UpscalerProfiles.Add(profile);
         await context.SaveChangesAsync(TestContext.Current.CancellationToken);
 
-        string mergedPath = Path.Combine(_notUpscaledDir, "Test Manga", "Chapter 5.cbz");
+        string relativePath = flatLayout
+            ? "Chapter 5.cbz"
+            : Path.Combine("Test Manga", "Chapter 5.cbz");
+        string mergedPath = Path.Combine(_notUpscaledDir, relativePath);
         CreateMergedChapter(mergedPath, pageCount: 6);
         if (upscaled)
         {
-            CreateMergedChapter(Path.Combine(_upscaledDir, "Test Manga", "Chapter 5.cbz"), 6);
+            CreateMergedChapter(Path.Combine(_upscaledDir, relativePath), 6);
         }
 
         var chapter = new Chapter
         {
             FileName = "Chapter 5.cbz",
-            RelativePath = Path.Combine("Test Manga", "Chapter 5.cbz"),
+            RelativePath = relativePath,
             Manga = manga,
             IsUpscaled = upscaled,
             UpscalerProfile = upscaled ? profile : null,
@@ -266,10 +371,19 @@ public class ChapterMergeRevertSaveAndSafetyTests : IAsyncDisposable
             .SingleAsync(c => c.Id == chapter.Id, TestContext.Current.CancellationToken);
         ChapterMergeRevertService service = CreateService(failingContext);
 
+        string?[] roots = [_notUpscaledDir, _upscaledDir];
+        long versionBefore = MutationGateTestSupport.Version(roots);
         await Assert.ThrowsAsync<IOException>(() =>
             service.RevertMergedChapterAsync(loadedChapter, TestContext.Current.CancellationToken)
         );
 
+        // The restored-part writes already mutated the library, so the failed revert must still
+        // advance the mutation version and release the library gate.
+        Assert.Equal(
+            versionBefore + ChapterMergeMutationTestSupport.VersionIncrement(roots),
+            MutationGateTestSupport.Version(roots)
+        );
+        Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(_notUpscaledDir));
         Assert.True(File.Exists(mergedPath));
         Assert.Equal(
             mergedBefore,

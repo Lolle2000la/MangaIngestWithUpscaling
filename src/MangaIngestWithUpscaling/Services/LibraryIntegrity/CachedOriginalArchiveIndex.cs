@@ -1,0 +1,164 @@
+using MangaIngestWithUpscaling.Helpers;
+
+namespace MangaIngestWithUpscaling.Services.LibraryIntegrity;
+
+/// <summary>
+/// Cached complete original archive index for one library. A concurrent invalidation discards an
+/// in-flight reload and retries; after bounded attempts it fails closed with a stale-marked index
+/// so callers never treat stale ownership data as fresh.
+/// </summary>
+internal sealed class CachedOriginalArchiveIndex
+{
+    private const int MaxReloadAttempts = 3;
+    private readonly object _sync = new();
+    private readonly SemaphoreSlim _reloadGate = new(1, 1);
+    private OriginalArchiveIndex? _index;
+    private long _generation;
+
+    private static bool IsFreshCachedIndex(OriginalArchiveIndex? index) =>
+        index is not null
+        && index.IsComplete
+        && !index.IsStale
+        && index.GetMutationStaleReason() is null;
+
+    public async Task<OriginalArchiveIndex> GetAsync(
+        Func<CancellationToken, Task<OriginalArchiveIndex>> load,
+        CancellationToken cancellationToken
+    )
+    {
+        for (int attempt = 0; ; attempt++)
+        {
+            long observedGeneration;
+            OriginalArchiveIndex? current;
+            lock (_sync)
+            {
+                current = _index;
+                if (IsFreshCachedIndex(current))
+                {
+                    return current!;
+                }
+
+                observedGeneration = _generation;
+            }
+
+            await _reloadGate.WaitAsync(cancellationToken);
+            try
+            {
+                lock (_sync)
+                {
+                    current = _index;
+                    if (IsFreshCachedIndex(current))
+                    {
+                        return current!;
+                    }
+
+                    observedGeneration = _generation;
+                }
+
+                OriginalArchiveIndex loaded;
+                try
+                {
+                    loaded = await load(cancellationToken);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    loaded = OriginalArchiveIndex.FromEntries(
+                        [],
+                        isComplete: false,
+                        failureReason: $"could not reload the original archive index: {ex.Message}"
+                    );
+                }
+
+                lock (_sync)
+                {
+                    if (_generation == observedGeneration)
+                    {
+                        _index = loaded;
+                        return loaded;
+                    }
+                }
+
+                // An invalidation happened while this load was in flight: the loaded graph may
+                // predate a newly moved/created original, so never publish or return it fresh.
+                loaded.Invalidate();
+                if (attempt + 1 >= MaxReloadAttempts)
+                {
+                    // Constant invalidation: return a stale-marked index so every evaluation
+                    // fails closed instead of publishing a stale index as fresh.
+                    return loaded;
+                }
+            }
+            finally
+            {
+                _reloadGate.Release();
+            }
+        }
+    }
+
+    public void Invalidate()
+    {
+        lock (_sync)
+        {
+            _generation++;
+            _index?.Invalidate();
+        }
+    }
+
+    /// <summary>
+    /// Re-captures the current mutation version baseline on a still-current complete cached
+    /// index after the checker's own successful held-gate batch published its version bump.
+    /// Stale/incomplete snapshots are left untouched so the next load reloads fresh.
+    /// </summary>
+    internal void RefreshBaselineIfCurrent(IEnumerable<string?> libraryRoots)
+    {
+        lock (_sync)
+        {
+            OriginalArchiveIndex? current = _index;
+            if (current is null || current.IsStale || !current.IsComplete)
+            {
+                return;
+            }
+
+            current.RefreshMutationVersionBaseline(libraryRoots);
+        }
+    }
+
+    internal bool TryPublishDelta(
+        OriginalArchiveIndex expectedBase,
+        int chapterId,
+        IReadOnlyList<string> newPaths
+    )
+    {
+        lock (_sync)
+        {
+            if (
+                !ReferenceEquals(_index, expectedBase)
+                || !expectedBase.IsComplete
+                || expectedBase.IsStale
+            )
+            {
+                return false;
+            }
+
+            OriginalArchiveIndex? newIndex = expectedBase.TryReplaceChapterEntries(
+                chapterId,
+                newPaths
+            );
+            if (newIndex is null)
+            {
+                _generation++;
+                _index?.Invalidate();
+                return false;
+            }
+
+            _generation++;
+            expectedBase.Invalidate();
+            _index = newIndex;
+            return true;
+        }
+    }
+}

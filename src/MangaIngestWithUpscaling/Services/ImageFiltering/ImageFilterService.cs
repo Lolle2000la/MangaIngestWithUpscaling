@@ -1,6 +1,7 @@
 using System.IO.Compression;
 using System.Security.Cryptography;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Shared.Constants;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
@@ -31,20 +32,29 @@ public class ImageFilterService : IImageFilterService
     }
 
     public async Task<ImageFilterResult> ApplyFiltersToChapterAsync(
-        string cbzPath,
-        IEnumerable<FilteredImage> filters,
-        CancellationToken cancellationToken = default
-    )
-    {
-        // Delegate to the overload with null upscaled path
-        return await ApplyFiltersToChapterAsync(cbzPath, null, filters, cancellationToken);
-    }
-
-    public async Task<ImageFilterResult> ApplyFiltersToChapterAsync(
         string originalCbzPath,
         string? upscaledCbzPath,
         IEnumerable<FilteredImage> filters,
+        ImageFilterLibraryMutationScope libraryMutationScope,
         CancellationToken cancellationToken = default
+    )
+    {
+        ArgumentNullException.ThrowIfNull(libraryMutationScope);
+        return await ApplyFiltersToChapterCoreAsync(
+            originalCbzPath,
+            upscaledCbzPath,
+            filters,
+            libraryMutationScope,
+            cancellationToken
+        );
+    }
+
+    private async Task<ImageFilterResult> ApplyFiltersToChapterCoreAsync(
+        string originalCbzPath,
+        string? upscaledCbzPath,
+        IEnumerable<FilteredImage> filters,
+        ImageFilterLibraryMutationScope libraryMutationScope,
+        CancellationToken cancellationToken
     )
     {
         var result = new ImageFilterResult();
@@ -153,80 +163,52 @@ public class ImageFilterService : IImageFilterService
                 }
             }
 
-            // Second pass: remove the marked images from both original and upscaled CBZ files
-            foreach (var imageToRemove in imagesToRemove)
+            if (imagesToRemove.Count == 0)
             {
-                // Remove from original CBZ
-                try
-                {
-                    if (
-                        await CbzCleanupHelpers.TryRemoveImageByNameAsync(
-                            originalCbzPath,
-                            imageToRemove,
-                            _fileSystem,
-                            _logger
-                        )
+                return result;
+            }
+
+            // Second pass: remove the marked images from both original and upscaled CBZ files.
+            if (
+                libraryMutationScope.Mode == ImageFilterMutationScopeMode.ScratchOutsideLibraryRoots
+            )
+            {
+                if (
+                    !ValidateScopeTargetContainment(
+                        libraryMutationScope,
+                        originalCbzPath,
+                        upscaledCbzPath,
+                        result,
+                        "in ingest scratch mode"
                     )
-                    {
-                        result.FilteredCount++;
-                    }
-                }
-                catch (Exception ex)
+                )
                 {
-                    _logger.LogError(
-                        ex,
-                        "Error removing filtered image {ImageName} from original {CbzPath}",
-                        imageToRemove,
-                        originalCbzPath
-                    );
-                    result.ErrorMessages.Add(
-                        $"Error removing {imageToRemove} from original: {ex.Message}"
-                    );
+                    return result;
                 }
 
-                // Remove from upscaled CBZ if provided (using base name to handle format changes)
-                if (!string.IsNullOrEmpty(upscaledCbzPath))
-                {
-                    try
-                    {
-                        if (
-                            await CbzCleanupHelpers.TryRemoveImageByBaseNameAsync(
-                                upscaledCbzPath,
-                                imageToRemove,
-                                _fileSystem,
-                                _logger
-                            )
-                        )
-                        {
-                            _logger.LogInformation(
-                                "Removed corresponding upscaled image for {ImageName} from {UpscaledCbzPath}",
-                                imageToRemove,
-                                upscaledCbzPath
-                            );
-                        }
-                        else
-                        {
-                            _logger.LogWarning(
-                                "Could not find corresponding upscaled image for {ImageName} in {UpscaledCbzPath}",
-                                imageToRemove,
-                                upscaledCbzPath
-                            );
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogError(
-                            ex,
-                            "Error removing filtered image {ImageName} from upscaled {CbzPath}",
-                            imageToRemove,
-                            upscaledCbzPath
-                        );
-                        result.ErrorMessages.Add(
-                            $"Error removing {imageToRemove} from upscaled: {ex.Message}"
-                        );
-                    }
-                }
+                CbzCleanupMutationScope cleanupScope =
+                    CbzCleanupMutationScope.ForScratchOutsideLibraryRoots(
+                        NormalizeContainmentRoots(CollectLibraryMutationRoots(libraryMutationScope))
+                    );
+                await ApplyFilterRemovalsAsync(
+                    originalCbzPath,
+                    upscaledCbzPath,
+                    imagesToRemove,
+                    cleanupScope,
+                    cleanupScope,
+                    result
+                );
+                return result;
             }
+
+            await ApplyFilterRemovalsUnderLibraryMutationAsync(
+                originalCbzPath,
+                upscaledCbzPath,
+                imagesToRemove,
+                libraryMutationScope,
+                result,
+                cancellationToken
+            );
         }
         catch (Exception ex)
         {
@@ -235,6 +217,664 @@ public class ImageFilterService : IImageFilterService
         }
 
         return result;
+    }
+
+    private async Task ApplyFilterRemovalsUnderLibraryMutationAsync(
+        string originalCbzPath,
+        string? upscaledCbzPath,
+        List<string> imagesToRemove,
+        ImageFilterLibraryMutationScope scope,
+        ImageFilterResult result,
+        CancellationToken cancellationToken
+    )
+    {
+        string?[] roots = CollectLibraryMutationRoots(scope);
+        if (roots.Length == 0)
+        {
+            RefuseFilterMutation(
+                result,
+                "no configured library roots are available for a library mutation"
+            );
+            return;
+        }
+
+        if (scope.OwnerChapterId < 0 || (!scope.OriginalIsNewlyPlaced && scope.OwnerChapterId <= 0))
+        {
+            RefuseFilterMutation(
+                result,
+                "a positive owner chapter id is required to evaluate the chapter's original archive"
+            );
+            return;
+        }
+
+        if (
+            !ValidateScopeTargetContainment(
+                scope,
+                originalCbzPath,
+                upscaledCbzPath,
+                result,
+                "before acquiring the library mutation gate"
+            )
+        )
+        {
+            return;
+        }
+
+        LibraryMutationSession? ownedSession = null;
+        OriginalArchiveIndex? evaluationIndex = null;
+        IDisposable? chapterGate = null;
+        IDisposable? permit = null;
+        try
+        {
+            LibraryMutationBatch effectiveBatch;
+            OriginalArchiveIndex? snapshot = scope.Originals;
+            if (scope.HeldLibraryMutationBatch is not null)
+            {
+                effectiveBatch = scope.HeldLibraryMutationBatch;
+                if (!effectiveBatch.CoversAll(roots))
+                {
+                    RefuseFilterMutation(
+                        result,
+                        "the held library mutation batch does not cover the library roots for the filtered archive rewrite"
+                    );
+                    return;
+                }
+
+                if (scope.FreshOriginalsLoader is not null)
+                {
+                    (snapshot, string? loadFailure) = await LoadFreshOriginalsAsync(
+                        scope.FreshOriginalsLoader,
+                        cancellationToken
+                    );
+                    if (snapshot is null)
+                    {
+                        RefuseFilterMutation(result, loadFailure!);
+                        return;
+                    }
+                }
+
+                string? snapshotFailure = ValidateVersionedSnapshot(snapshot, roots);
+                if (snapshotFailure is not null)
+                {
+                    RefuseFilterMutation(result, snapshotFailure);
+                    return;
+                }
+
+                evaluationIndex = snapshot;
+            }
+            else
+            {
+                ownedSession = await LibraryMutationSession.TryAcquireAsync(
+                    roots,
+                    scope.Originals,
+                    scope.FreshOriginalsLoader,
+                    _logger,
+                    cancellationToken
+                );
+                if (ownedSession is null)
+                {
+                    RefuseFilterMutation(
+                        result,
+                        "no current complete versioned original archive index could be loaded under the library mutation gate"
+                    );
+                    return;
+                }
+
+                effectiveBatch = ownedSession.Batch;
+                evaluationIndex = ownedSession.Index;
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            if (
+                !EvaluateFilterTargets(
+                    evaluationIndex!,
+                    scope,
+                    originalCbzPath,
+                    upscaledCbzPath,
+                    result,
+                    stage: "under the library mutation gate"
+                )
+            )
+            {
+                return;
+            }
+
+            string[] gatedPaths = string.IsNullOrEmpty(upscaledCbzPath)
+                ? [originalCbzPath]
+                : [originalCbzPath, upscaledCbzPath!];
+            // AcquireAsync honours an outer boundary's ArchiveMutationPermit (for example ingest
+            // placement already owning the placed archive's chapter gate); without a covering
+            // permit it takes the same real exclusive gate.
+            chapterGate = await ChapterArchiveWriteGate.AcquireAsync(gatedPaths, cancellationToken);
+            try
+            {
+                permit = ArchiveMutationPermit.CreateScope(gatedPaths);
+            }
+            catch
+            {
+                chapterGate.Dispose();
+                chapterGate = null;
+                throw;
+            }
+
+            if (
+                !EvaluateFilterTargets(
+                    evaluationIndex!,
+                    scope,
+                    originalCbzPath,
+                    upscaledCbzPath,
+                    result,
+                    stage: "under the held library and chapter gates"
+                )
+            )
+            {
+                return;
+            }
+
+            // The replaceable archive is about to be touched: record the mutation before the
+            // sibling temp write / stale-temp sweep so any partial failure still publishes the
+            // version while the held gate is active. A recorded owner original also invalidates
+            // its snapshot; a newly placed target is not recorded, so the held session's snapshot
+            // of recorded originals stays valid for the rest of that session.
+            effectiveBatch.MarkMutationStarting();
+            if (!scope.OriginalIsNewlyPlaced)
+            {
+                evaluationIndex!.Invalidate();
+                if (
+                    scope.Originals is not null
+                    && !ReferenceEquals(scope.Originals, evaluationIndex)
+                )
+                {
+                    scope.Originals.Invalidate();
+                }
+            }
+
+            CbzCleanupMutationScope originalCleanupScope =
+                CbzCleanupMutationScope.ForLibraryMutation(
+                    NormalizeContainmentRoots(scope.OriginalLibraryRoots),
+                    effectiveBatch
+                );
+            CbzCleanupMutationScope? upscaledCleanupScope = string.IsNullOrEmpty(upscaledCbzPath)
+                ? null
+                : CbzCleanupMutationScope.ForLibraryMutation(
+                    NormalizeContainmentRoots(scope.UpscaledLibraryRoots),
+                    effectiveBatch
+                );
+
+            await ApplyFilterRemovalsAsync(
+                originalCbzPath,
+                upscaledCbzPath,
+                imagesToRemove,
+                originalCleanupScope,
+                upscaledCleanupScope,
+                result
+            );
+        }
+        finally
+        {
+            permit?.Dispose();
+            chapterGate?.Dispose();
+            ownedSession?.Dispose();
+        }
+    }
+
+    private async Task ApplyFilterRemovalsAsync(
+        string originalCbzPath,
+        string? upscaledCbzPath,
+        List<string> imagesToRemove,
+        CbzCleanupMutationScope originalCleanupScope,
+        CbzCleanupMutationScope? upscaledCleanupScope,
+        ImageFilterResult result
+    )
+    {
+        foreach (var imageToRemove in imagesToRemove)
+        {
+            // Remove from original CBZ
+            try
+            {
+                if (
+                    await CbzCleanupHelpers.TryRemoveImageByNameAsync(
+                        originalCbzPath,
+                        imageToRemove,
+                        _fileSystem,
+                        originalCleanupScope,
+                        _logger
+                    )
+                )
+                {
+                    result.FilteredCount++;
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(
+                    ex,
+                    "Error removing filtered image {ImageName} from original {CbzPath}",
+                    imageToRemove,
+                    originalCbzPath
+                );
+                result.ErrorMessages.Add(
+                    $"Error removing {imageToRemove} from original: {ex.Message}"
+                );
+            }
+
+            // Remove from upscaled CBZ if provided (using base name to handle format changes)
+            if (!string.IsNullOrEmpty(upscaledCbzPath))
+            {
+                try
+                {
+                    if (
+                        await CbzCleanupHelpers.TryRemoveImageByBaseNameAsync(
+                            upscaledCbzPath,
+                            imageToRemove,
+                            _fileSystem,
+                            upscaledCleanupScope!,
+                            _logger
+                        )
+                    )
+                    {
+                        _logger.LogInformation(
+                            "Removed corresponding upscaled image for {ImageName} from {UpscaledCbzPath}",
+                            imageToRemove,
+                            upscaledCbzPath
+                        );
+                    }
+                    else
+                    {
+                        _logger.LogWarning(
+                            "Could not find corresponding upscaled image for {ImageName} in {UpscaledCbzPath}",
+                            imageToRemove,
+                            upscaledCbzPath
+                        );
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(
+                        ex,
+                        "Error removing filtered image {ImageName} from upscaled {CbzPath}",
+                        imageToRemove,
+                        upscaledCbzPath
+                    );
+                    result.ErrorMessages.Add(
+                        $"Error removing {imageToRemove} from upscaled: {ex.Message}"
+                    );
+                }
+            }
+        }
+    }
+
+    private bool EvaluateFilterTargets(
+        OriginalArchiveIndex index,
+        ImageFilterLibraryMutationScope scope,
+        string originalCbzPath,
+        string? upscaledCbzPath,
+        ImageFilterResult result,
+        string stage
+    )
+    {
+        if (!ValidateScopeTargetContainment(scope, originalCbzPath, upscaledCbzPath, result, stage))
+        {
+            return false;
+        }
+
+        ArchiveDecision originalDecision = index.Evaluate(
+            originalCbzPath,
+            scope.OwnerChapterId,
+            operationTargetsOwnOriginal: !scope.OriginalIsNewlyPlaced,
+            _logger
+        );
+        if (originalDecision.Action != ArchiveMutationDecision.Proceed)
+        {
+            RefuseFilterMutation(
+                result,
+                $"the original archive '{originalCbzPath}' was refused {stage}: {originalDecision.Reason}"
+            );
+            return false;
+        }
+
+        if (!string.IsNullOrEmpty(upscaledCbzPath))
+        {
+            ArchiveDecision upscaledDecision = index.Evaluate(
+                upscaledCbzPath!,
+                scope.OwnerChapterId,
+                operationTargetsOwnOriginal: false,
+                _logger
+            );
+            if (upscaledDecision.Action != ArchiveMutationDecision.Proceed)
+            {
+                RefuseFilterMutation(
+                    result,
+                    $"the upscaled archive '{upscaledCbzPath}' was refused {stage}: {upscaledDecision.Reason}"
+                );
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private void RefuseFilterMutation(ImageFilterResult result, string reason)
+    {
+        _logger.LogWarning(
+            "Refusing destructive image-filter rewrite: {Reason}. No archive was changed.",
+            reason
+        );
+        result.ErrorMessages.Add($"Refusing image-filter rewrite: {reason}");
+    }
+
+    private static string?[] NormalizeRoots(IEnumerable<string?>? roots)
+    {
+        if (roots is null)
+        {
+            return [];
+        }
+
+        var distinct = new List<string?>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string? root in roots)
+        {
+            if (
+                string.IsNullOrWhiteSpace(root)
+                || !PhysicalPathResolver.TryNormalizeFullPath(root, out string normalized)
+            )
+            {
+                continue;
+            }
+
+            if (seen.Add(normalized))
+            {
+                distinct.Add(root);
+            }
+        }
+
+        return distinct.ToArray();
+    }
+
+    private static string?[] CollectLibraryMutationRoots(ImageFilterLibraryMutationScope scope)
+    {
+        var combined = new List<string?>();
+        combined.AddRange(scope.LibraryRoots);
+        combined.AddRange(scope.OriginalLibraryRoots);
+        combined.AddRange(scope.UpscaledLibraryRoots);
+        return NormalizeRoots(combined);
+    }
+
+    private static string[] NormalizeContainmentRoots(IEnumerable<string?>? roots)
+    {
+        if (roots is null)
+        {
+            return [];
+        }
+
+        var distinct = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string? root in roots)
+        {
+            if (
+                string.IsNullOrWhiteSpace(root)
+                || !PhysicalPathResolver.TryNormalizeFullPath(root, out string normalized)
+            )
+            {
+                continue;
+            }
+
+            if (seen.Add(normalized))
+            {
+                distinct.Add(normalized);
+            }
+        }
+
+        return distinct.ToArray();
+    }
+
+    private bool ValidateScopeTargetContainment(
+        ImageFilterLibraryMutationScope scope,
+        string originalCbzPath,
+        string? upscaledCbzPath,
+        ImageFilterResult result,
+        string stage
+    )
+    {
+        if (scope.Mode == ImageFilterMutationScopeMode.ScratchOutsideLibraryRoots)
+        {
+            return ValidateScratchTargetsOutsideLibraryRoots(
+                scope,
+                originalCbzPath,
+                upscaledCbzPath,
+                result,
+                stage
+            );
+        }
+
+        if (
+            !ValidateLibraryRoleContainment(
+                originalCbzPath,
+                scope.OriginalLibraryRoots,
+                "original",
+                result,
+                stage
+            )
+        )
+        {
+            return false;
+        }
+
+        if (
+            !string.IsNullOrEmpty(upscaledCbzPath)
+            && !ValidateLibraryRoleContainment(
+                upscaledCbzPath!,
+                scope.UpscaledLibraryRoots,
+                "upscaled",
+                result,
+                stage
+            )
+        )
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    private bool ValidateLibraryRoleContainment(
+        string archivePath,
+        IEnumerable<string?>? roleRoots,
+        string role,
+        ImageFilterResult result,
+        string stage
+    )
+    {
+        string[] roots = NormalizeContainmentRoots(roleRoots);
+        if (roots.Length == 0)
+        {
+            RefuseFilterMutation(
+                result,
+                $"no {role} library root is supplied to prove the {role} archive '{archivePath}' lies strictly inside a configured library root ({stage})"
+            );
+            return false;
+        }
+
+        if (
+            !PhysicalPathResolver.TryNormalizeFullPath(archivePath, out string normalizedArchive)
+            || !PhysicalPathResolver.TryResolvePhysicalPath(archivePath, out string resolvedArchive)
+        )
+        {
+            RefuseFilterMutation(
+                result,
+                $"the {role} archive '{archivePath}' could not be normalized and symlink-resolved, so it cannot be proven strictly under a configured {role} library root ({stage})"
+            );
+            return false;
+        }
+
+        foreach (string root in roots)
+        {
+            if (
+                !PhysicalPathResolver.TryNormalizeFullPath(root, out string normalizedRoot)
+                || !PhysicalPathResolver.TryResolvePhysicalPath(root, out string resolvedRoot)
+            )
+            {
+                RefuseFilterMutation(
+                    result,
+                    $"the configured {role} library root '{root}' could not be normalized and symlink-resolved, so the {role} archive '{archivePath}' cannot be proven strictly under it ({stage})"
+                );
+                return false;
+            }
+
+            if (
+                ArchiveFileSafety.IsStrictlyUnderNormalizedDirectory(
+                    normalizedArchive,
+                    normalizedRoot
+                )
+                && ArchiveFileSafety.IsStrictlyUnderNormalizedDirectory(
+                    resolvedArchive,
+                    resolvedRoot
+                )
+            )
+            {
+                return true;
+            }
+        }
+
+        RefuseFilterMutation(
+            result,
+            $"the {role} archive '{archivePath}' is not strictly under a configured {role} library root in both its normalized lexical path and its symlink-resolved physical path ({stage})"
+        );
+        return false;
+    }
+
+    private bool ValidateScratchTargetsOutsideLibraryRoots(
+        ImageFilterLibraryMutationScope scope,
+        string originalCbzPath,
+        string? upscaledCbzPath,
+        ImageFilterResult result,
+        string stage
+    )
+    {
+        string[] roots = NormalizeContainmentRoots(CollectLibraryMutationRoots(scope));
+        if (roots.Length == 0)
+        {
+            RefuseFilterMutation(
+                result,
+                $"ingest scratch filtering requires at least one normalized library root to prove the rewritten archives lie outside every library root ({stage})"
+            );
+            return false;
+        }
+
+        if (
+            !ValidateScratchPathOutsideLibraryRoots(
+                originalCbzPath,
+                roots,
+                "original",
+                result,
+                stage
+            )
+        )
+        {
+            return false;
+        }
+
+        if (
+            !string.IsNullOrEmpty(upscaledCbzPath)
+            && !ValidateScratchPathOutsideLibraryRoots(
+                upscaledCbzPath!,
+                roots,
+                "upscaled",
+                result,
+                stage
+            )
+        )
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    private bool ValidateScratchPathOutsideLibraryRoots(
+        string archivePath,
+        IReadOnlyCollection<string> roots,
+        string role,
+        ImageFilterResult result,
+        string stage
+    )
+    {
+        if (
+            !PhysicalPathResolver.TryNormalizeFullPath(archivePath, out string normalizedArchive)
+            || !PhysicalPathResolver.TryResolvePhysicalPath(archivePath, out string resolvedArchive)
+        )
+        {
+            RefuseFilterMutation(
+                result,
+                $"the scratch {role} archive '{archivePath}' could not be normalized and symlink-resolved, so it cannot be proven outside every library root ({stage})"
+            );
+            return false;
+        }
+
+        foreach (string root in roots)
+        {
+            if (
+                !PhysicalPathResolver.TryNormalizeFullPath(root, out string normalizedRoot)
+                || !PhysicalPathResolver.TryResolvePhysicalPath(root, out string resolvedRoot)
+            )
+            {
+                RefuseFilterMutation(
+                    result,
+                    $"library root '{root}' could not be normalized and symlink-resolved, so the scratch {role} archive '{archivePath}' cannot be proven outside it ({stage})"
+                );
+                return false;
+            }
+
+            if (
+                ArchiveFileSafety.IsSameOrUnderNormalizedDirectory(
+                    normalizedArchive,
+                    normalizedRoot
+                )
+                || ArchiveFileSafety.IsSameOrUnderNormalizedDirectory(resolvedArchive, resolvedRoot)
+            )
+            {
+                RefuseFilterMutation(
+                    result,
+                    $"the scratch {role} archive '{archivePath}' lies inside library root '{root}' in its normalized lexical path or its symlink-resolved physical path ({stage})"
+                );
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static string? ValidateVersionedSnapshot(
+        OriginalArchiveIndex? index,
+        IReadOnlyCollection<string?> requiredRoots
+    ) => OriginalArchiveIndex.ValidateVersionedSnapshot(index, requiredRoots);
+
+    private static async Task<(
+        OriginalArchiveIndex? Index,
+        string? Failure
+    )> LoadFreshOriginalsAsync(
+        FreshOriginalArchiveIndexLoader loader,
+        CancellationToken cancellationToken
+    )
+    {
+        try
+        {
+            Task<OriginalArchiveIndex> task = loader(cancellationToken);
+            if (task is null)
+            {
+                return (null, "the fresh original archive index loader returned no task");
+            }
+
+            return (await task.ConfigureAwait(false), null);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return (null, $"the fresh original archive index loader failed: {ex.Message}");
+        }
     }
 
     public async Task<FilteredImage> CreateFilteredImageFromFileAsync(

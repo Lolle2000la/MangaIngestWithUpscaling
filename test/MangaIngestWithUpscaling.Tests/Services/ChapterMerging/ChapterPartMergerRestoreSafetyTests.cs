@@ -1,9 +1,11 @@
 using System.IO.Compression;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.ChapterMerging;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.ChapterRecognition;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
+using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging.Abstractions;
 using NSubstitute;
@@ -151,6 +153,135 @@ public class ChapterPartMergerRestoreSafetyTests : IDisposable
         Assert.DoesNotContain(Directory.GetFiles(_tempDir), path =>
             path.EndsWith(".tmp", StringComparison.Ordinal)
         );
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task RestoreChapterPartsAsync_WithRestoreGuard_SerializesWithLibraryGateAndAdvancesVersion()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string mergedPath = CreateMergedChapter("Chapter 5.cbz", 4);
+        string outputDir = Path.Combine(_tempDir, "Series");
+        Directory.CreateDirectory(outputDir);
+        List<OriginalChapterPart> parts = CreateParts(includeOriginalComicInfo: true);
+        ChapterPartMerger merger = CreateMerger(NoOpMetadataService());
+        string?[] roots = [_tempDir];
+        OriginalArchiveIndex index = ChapterMergeMutationTestSupport.VersionedIndex([], roots);
+        var guard = new MergePublishGuard(
+            _tempDir,
+            index,
+            OwnerChapterId: 0,
+            OperationTargetsOwnOriginal: false,
+            ReloadProtectedOriginals: null,
+            LibraryRoots: roots
+        );
+        long versionBefore = MutationGateTestSupport.Version(roots);
+        using LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
+            roots,
+            ct
+        );
+
+        Task<List<FoundChapter>> restoreTask = Task.Run(
+            () => merger.RestoreChapterPartsAsync(mergedPath, parts, outputDir, ct, guard),
+            ct
+        );
+        await LibraryArchiveMutationGate.WaitForReferencesAtLeastAsync(_tempDir, expected: 2, ct);
+
+        Assert.False(restoreTask.IsCompleted);
+        Assert.Empty(Directory.GetFiles(outputDir));
+        Assert.Empty(Directory.GetFiles(outputDir, "*.tmp"));
+
+        held.Dispose();
+        List<FoundChapter> restored = await restoreTask.WaitAsync(TimeSpan.FromSeconds(30), ct);
+
+        Assert.Equal(2, restored.Count);
+        Assert.Equal(
+            versionBefore + ChapterMergeMutationTestSupport.VersionIncrement(roots),
+            MutationGateTestSupport.Version(roots)
+        );
+        Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(_tempDir));
+        foreach (OriginalChapterPart part in parts)
+        {
+            Assert.True(File.Exists(Path.Combine(outputDir, part.FileName)));
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task RestoreChapterPartsAsync_WithPreEpochGuard_RefusesWithoutWritingOrBumping()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string mergedPath = CreateMergedChapter("Chapter 5.cbz", 4);
+        string outputDir = Path.Combine(_tempDir, "Series");
+        Directory.CreateDirectory(outputDir);
+        List<OriginalChapterPart> parts = CreateParts(includeOriginalComicInfo: true);
+        ChapterPartMerger merger = CreateMerger(NoOpMetadataService());
+        string?[] roots = [_tempDir];
+        OriginalArchiveIndex stale = ChapterMergeMutationTestSupport.VersionedIndex([], roots);
+        using (LibraryMutationBatch epoch = LibraryArchiveMutationGate.AcquireBatch(roots))
+        {
+            epoch.MarkMutationStarting();
+        }
+
+        var guard = new MergePublishGuard(
+            _tempDir,
+            stale,
+            OwnerChapterId: 0,
+            OperationTargetsOwnOriginal: false,
+            ReloadProtectedOriginals: null,
+            LibraryRoots: roots
+        );
+        long versionAfterEpoch = MutationGateTestSupport.Version(roots);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            merger.RestoreChapterPartsAsync(mergedPath, parts, outputDir, ct, guard)
+        );
+
+        Assert.Equal(versionAfterEpoch, MutationGateTestSupport.Version(roots));
+        Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(_tempDir));
+        Assert.Empty(Directory.GetFiles(outputDir));
+        Assert.Empty(Directory.GetFiles(outputDir, "*.tmp"));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task RestoreChapterPartsAsync_WithRestoreGuardAndPartialWriteFailure_AdvancesVersion()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string mergedPath = CreateMergedChapter("Chapter 5.cbz", 4);
+        string outputDir = Path.Combine(_tempDir, "Series");
+        Directory.CreateDirectory(outputDir);
+        OriginalArchiveIndex index = ChapterMergeMutationTestSupport.VersionedIndex([], [_tempDir]);
+        var guard = new MergePublishGuard(
+            _tempDir,
+            index,
+            OwnerChapterId: 0,
+            OperationTargetsOwnOriginal: false,
+            ReloadProtectedOriginals: null,
+            LibraryRoots: [_tempDir]
+        );
+        ChapterPartMerger merger = CreateMerger(
+            new ThrowingArchiveMetadataService(new IOException("injected restore write failure"))
+        );
+        long versionBefore = MutationGateTestSupport.Version([_tempDir]);
+
+        await Assert.ThrowsAsync<IOException>(() =>
+            merger.RestoreChapterPartsAsync(
+                mergedPath,
+                CreateParts(includeOriginalComicInfo: false),
+                outputDir,
+                ct,
+                guard
+            )
+        );
+
+        Assert.Equal(
+            versionBefore + ChapterMergeMutationTestSupport.VersionIncrement([_tempDir]),
+            MutationGateTestSupport.Version([_tempDir])
+        );
+        Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(_tempDir));
+        Assert.Empty(Directory.GetFiles(outputDir));
+        Assert.Empty(Directory.GetFiles(outputDir, "*.tmp"));
     }
 
     private ChapterPartMerger CreateMerger(IMetadataHandlingService metadata) =>

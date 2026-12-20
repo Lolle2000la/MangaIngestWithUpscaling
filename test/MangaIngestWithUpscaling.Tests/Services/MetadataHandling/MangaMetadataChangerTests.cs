@@ -10,6 +10,7 @@ using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.Integrations;
 using MangaIngestWithUpscaling.Services.MetadataHandling;
+using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
@@ -3856,6 +3857,90 @@ public class MangaMetadataChangerTests : IAsyncDisposable
         await _mockMetadataHandling
             .DidNotReceive()
             .WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>());
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task ChangeMangaTitle_SerializesWithActiveLibraryMutationBatchAndNestedBoundaryCallsShareHeldBatch()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var library = CreateTestLibrary();
+        var manga = CreateTestManga(library, "Original Title");
+        var chapter = CreateTestChapter(manga, "chapter1.cbz");
+
+        await _dbContext.Libraries.AddAsync(library, ct);
+        await _dbContext.MangaSeries.AddAsync(manga, ct);
+        await _dbContext.Chapters.AddAsync(chapter, ct);
+        await _dbContext.SaveChangesAsync(ct);
+
+        string chapterPath = Path.Combine(library.NotUpscaledLibraryPath, chapter.RelativePath);
+        const string newTitle = "New Title";
+        string newChapterPath = Path.Combine(
+            library.NotUpscaledLibraryPath,
+            PathEscaper.EscapeFileName(newTitle),
+            PathEscaper.EscapeFileName(chapter.FileName)
+        );
+        SimulateMockFileMove(chapterPath, newChapterPath);
+
+        var metadata = Substitute.For<IMetadataHandlingService>();
+        ExtractedMetadata? written = null;
+        int? referencesDuringWrite = null;
+        long? versionDuringWrite = null;
+        metadata
+            .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
+            .Returns(Task.FromResult(new ExtractedMetadata("Original Title", "Chapter 1", "1")));
+        metadata
+            .WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>())
+            .Returns(call =>
+            {
+                written = call.ArgAt<ExtractedMetadata>(1);
+                referencesDuringWrite = LibraryArchiveMutationGate.ReferencesFor(
+                    library.NotUpscaledLibraryPath
+                );
+                versionDuringWrite = MutationGateTestSupport.Version([
+                    library.NotUpscaledLibraryPath,
+                    library.UpscaledLibraryPath,
+                ]);
+                return Task.CompletedTask;
+            });
+        metadata
+            .ReadComicInfoAsync(Arg.Any<string>())
+            .Returns(_ =>
+                Task.FromResult(
+                    written is null
+                        ? default(ComicInfoReadResult)
+                        : new ComicInfoReadResult(true, written)
+                )
+            );
+        var changer = CreateMetadataChanger(_mockFileSystem, metadata);
+        string notRoot = library.NotUpscaledLibraryPath!;
+        string upscaledRoot = library.UpscaledLibraryPath!;
+        long versionBefore = MutationGateTestSupport.Version([notRoot, upscaledRoot]);
+
+        await using LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
+            [notRoot, upscaledRoot],
+            ct
+        );
+        Task<RenameResult> renameTask = changer.ChangeMangaTitle(
+            manga,
+            newTitle,
+            addOldToAlternative: true,
+            cancellationToken: ct
+        );
+
+        await LibraryArchiveMutationGate.WaitForReferencesAtLeastAsync(notRoot, expected: 2, ct);
+        Assert.False(renameTask.IsCompleted);
+        Assert.Equal("Original Title", manga.PrimaryTitle);
+
+        held.Dispose();
+
+        RenameResult result = await renameTask.WaitAsync(TimeSpan.FromSeconds(10), ct);
+        Assert.Equal(RenameResult.Ok, result);
+        Assert.Equal(newTitle, manga.PrimaryTitle);
+        Assert.Equal(1, referencesDuringWrite);
+        Assert.Equal(versionBefore, versionDuringWrite);
+        Assert.True(MutationGateTestSupport.Version([notRoot, upscaledRoot]) > versionBefore);
+        _mockFileSystem.Received().Move(chapterPath, newChapterPath, false);
     }
 
     /// <summary>

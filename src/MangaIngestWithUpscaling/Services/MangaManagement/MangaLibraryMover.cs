@@ -3,6 +3,8 @@ using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Services.ChapterManagement;
+using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 
 namespace MangaIngestWithUpscaling.Services.MangaManagement;
@@ -123,7 +125,12 @@ public class MangaLibraryMover(
             targetLibrary,
             cancellationToken
         );
-        if (!sourceOriginals.IsComplete || !targetOriginals.IsComplete)
+        if (
+            !sourceOriginals.IsComplete
+            || !targetOriginals.IsComplete
+            || sourceOriginals.IsStale
+            || targetOriginals.IsStale
+        )
         {
             logger.LogError(
                 "Refusing to move manga {MangaId} ({PrimaryTitle}) from library {SourceLibraryId} to library {TargetLibraryId}: the original archive index is incomplete (source: {SourceReason}, target: {TargetReason}). No files or database rows were changed.",
@@ -258,14 +265,25 @@ public class MangaLibraryMover(
             movePlan.Add(new ChapterMovePlan(chapter, sourcePath, targetPath, targetRelativePath));
         }
 
-        if (!Directory.Exists(targetNotUpscaledLibraryPath))
+        // Create the target series directories under the target library's mutation gate only after
+        // fresh validation, marking the mutation before the first directory write. The session is
+        // released before the first boundary move so the boundary can acquire its own batch.
+        if (
+            !await EnsureTargetDirectoriesUnderGateAsync(
+                targetLibrary,
+                targetNotUpscaledLibraryPath,
+                targetUpscaledLibraryPath,
+                cancellationToken
+            )
+        )
         {
-            fileSystem.CreateDirectory(targetNotUpscaledLibraryPath);
-        }
-
-        if (targetUpscaledLibraryPath != null && !Directory.Exists(targetUpscaledLibraryPath))
-        {
-            fileSystem.CreateDirectory(targetUpscaledLibraryPath);
+            logger.LogError(
+                "Refusing to move manga {MangaId} ({PrimaryTitle}) to library {TargetLibraryId}: a validated library mutation session could not create the target series directories. No files or database rows were changed.",
+                manga.Id,
+                manga.PrimaryTitle,
+                targetLibrary.Id
+            );
+            return;
         }
 
         // Perform every file move before touching the database. Each move runs through the guarded
@@ -278,48 +296,27 @@ public class MangaLibraryMover(
         var completedMoves = new List<ChapterMovePlan>();
         var movedTargetEntries = new List<OriginalArchiveEntry>();
         var sourceDirectoriesToClean = new List<string>();
+        FreshOriginalArchiveIndexLoader freshSourceOriginalsLoader = ct =>
+            OriginalArchiveIndex.LoadForLibraryAsync(dbContext, oldLibrary, ct);
+        FreshOriginalArchiveIndexLoader freshTargetOriginalsLoader = async ct =>
+        {
+            OriginalArchiveIndex reloaded = await OriginalArchiveIndex.LoadForLibraryAsync(
+                dbContext,
+                targetLibrary,
+                ct
+            );
+            OriginalArchiveEntry[] movedSoFar = movedTargetEntries.ToArray();
+            if (!reloaded.IsComplete || reloaded.IsStale || movedSoFar.Length == 0)
+            {
+                return reloaded;
+            }
+
+            return reloaded.WithEntries(reloaded.Entries.Concat(movedSoFar));
+        };
         try
         {
             foreach (ChapterMovePlan plan in movePlan)
             {
-                if (sourceOriginals.IsStale)
-                {
-                    sourceOriginals = await OriginalArchiveIndex.LoadForLibraryAsync(
-                        dbContext,
-                        oldLibrary,
-                        cancellationToken
-                    );
-                    if (!sourceOriginals.IsComplete)
-                    {
-                        throw new InvalidOperationException(
-                            $"Could not reload the source library original archive index before moving chapter '{plan.Chapter.FileName}': {sourceOriginals.FailureReason ?? "incomplete index"}"
-                        );
-                    }
-                }
-
-                if (targetOriginals.IsStale)
-                {
-                    OriginalArchiveIndex reloadedTargetOriginals =
-                        await OriginalArchiveIndex.LoadForLibraryAsync(
-                            dbContext,
-                            targetLibrary,
-                            cancellationToken
-                        );
-                    if (!reloadedTargetOriginals.IsComplete)
-                    {
-                        throw new InvalidOperationException(
-                            $"Could not reload the target library original archive index before moving chapter '{plan.Chapter.FileName}': {reloadedTargetOriginals.FailureReason ?? "incomplete index"}"
-                        );
-                    }
-
-                    targetOriginals =
-                        movedTargetEntries.Count == 0
-                            ? reloadedTargetOriginals
-                            : OriginalArchiveIndex.FromEntries(
-                                reloadedTargetOriginals.Entries.Concat(movedTargetEntries)
-                            );
-                }
-
                 ArchiveDecision moveDecision =
                     await ArchiveMutationBoundary.MoveOwnedOriginalFileAsync(
                         fileSystem,
@@ -331,7 +328,9 @@ public class MangaLibraryMover(
                         sourceOriginals,
                         targetOriginals,
                         plan.Chapter.Id,
-                        cancellationToken
+                        cancellationToken,
+                        freshSourceOriginalsLoader: freshSourceOriginalsLoader,
+                        freshTargetOriginalsLoader: freshTargetOriginalsLoader
                     );
                 if (moveDecision.Action != ArchiveMutationDecision.Proceed)
                 {
@@ -359,13 +358,20 @@ public class MangaLibraryMover(
             return;
         }
 
-        // All file moves succeeded; now update the database and save once. A save failure moves the
-        // files back and restores the entity values so the row is never aimed at a missing target.
+        // All file moves succeeded; now update the database and save once. The save runs under the
+        // library mutation gate for both libraries and publishes its version only after it commits,
+        // so a snapshot cannot capture the moved rows with a still-current pre-save version.
+        // A save failure moves the files back and restores the entity values so the row is never
+        // aimed at a missing target.
         var previousLibrary = oldLibrary;
         int previousLibraryId = manga.LibraryId;
         var previousRelativePaths = movePlan.ToDictionary(
             plan => plan.Chapter,
             plan => plan.Chapter.RelativePath
+        );
+        string?[] graphRoots = LibraryGraphMutationVersioning.ConfiguredRoots(
+            oldLibrary,
+            targetLibrary
         );
 
         try
@@ -377,7 +383,12 @@ public class MangaLibraryMover(
                 plan.Chapter.RelativePath = plan.TargetRelativePath;
             }
 
-            await dbContext.SaveChangesAsync(cancellationToken);
+            await LibraryGraphMutationVersioning.SaveGraphChangesAsync(
+                dbContext,
+                graphRoots,
+                ct => dbContext.SaveChangesAsync(ct),
+                cancellationToken
+            );
         }
         catch (Exception ex)
         {
@@ -403,10 +414,11 @@ public class MangaLibraryMover(
 
         // Only after both the files moved and the database persisted may the old empty directories
         // be cleaned up and upscaled rename tasks enqueued.
-        foreach (string sourceDirectory in sourceDirectoriesToClean)
-        {
-            FileSystemHelpers.DeleteIfEmpty(sourceDirectory, logger);
-        }
+        await DeleteEmptySourceDirectoriesUnderGateAsync(
+            oldLibrary,
+            sourceDirectoriesToClean,
+            cancellationToken
+        );
 
         foreach (var chapter in manga.Chapters)
         {
@@ -486,7 +498,12 @@ public class MangaLibraryMover(
                         targetLibrary,
                         CancellationToken.None
                     );
-                if (!sourceOriginals.IsComplete || !targetOriginals.IsComplete)
+                if (
+                    !sourceOriginals.IsComplete
+                    || !targetOriginals.IsComplete
+                    || sourceOriginals.IsStale
+                    || targetOriginals.IsStale
+                )
                 {
                     logger.LogError(
                         "Could not move chapter file {TargetPath} back to {SourcePath} after a failed library move because the original archive index could not be loaded completely (source: {SourceReason}, target: {TargetReason}); both paths were preserved for manual/integrity recovery.",
@@ -509,7 +526,11 @@ public class MangaLibraryMover(
                         sourceOriginals,
                         targetOriginals,
                         plan.Chapter.Id,
-                        CancellationToken.None
+                        CancellationToken.None,
+                        freshOriginalOwnerOriginalsLoader: ct =>
+                            OriginalArchiveIndex.LoadForLibraryAsync(dbContext, oldLibrary, ct),
+                        freshMovedOriginalsLoader: ct =>
+                            OriginalArchiveIndex.LoadForLibraryAsync(dbContext, targetLibrary, ct)
                     );
                 if (restoreDecision.Action != ArchiveMutationDecision.Proceed)
                 {
@@ -528,6 +549,188 @@ public class MangaLibraryMover(
                     "Could not move chapter file {TargetPath} back to {SourcePath} after a failed library move; both paths were preserved for manual/integrity recovery.",
                     plan.TargetPath,
                     plan.SourcePath
+                );
+            }
+        }
+    }
+
+    /// <summary>
+    ///     Creates the target series directories under a target-library mutation session holding a
+    ///     fresh complete versioned original archive index. Both directories are validated against
+    ///     that index before the first write and the mutation is marked only when a directory will
+    ///     actually be created. The session is disposed (publishing the version) before returning so
+    ///     the caller's per-move boundaries can acquire their own batch.
+    /// </summary>
+    private async Task<bool> EnsureTargetDirectoriesUnderGateAsync(
+        Library targetLibrary,
+        string targetNotUpscaledDirectory,
+        string? targetUpscaledDirectory,
+        CancellationToken cancellationToken
+    )
+    {
+        string?[] roots = LibraryMutationValidation.ConfiguredRoots(targetLibrary);
+        if (
+            string.IsNullOrWhiteSpace(targetLibrary.NotUpscaledLibraryPath)
+            || !ArchiveFileSafety.IsStrictlyUnderDirectory(
+                targetNotUpscaledDirectory,
+                targetLibrary.NotUpscaledLibraryPath
+            )
+            || (
+                targetUpscaledDirectory is not null
+                && (
+                    string.IsNullOrWhiteSpace(targetLibrary.UpscaledLibraryPath)
+                    || !ArchiveFileSafety.IsStrictlyUnderDirectory(
+                        targetUpscaledDirectory,
+                        targetLibrary.UpscaledLibraryPath
+                    )
+                )
+            )
+        )
+        {
+            return false;
+        }
+
+        bool needNotUpscaled = !Directory.Exists(targetNotUpscaledDirectory);
+        bool needUpscaled =
+            targetUpscaledDirectory is not null && !Directory.Exists(targetUpscaledDirectory);
+        if (!needNotUpscaled && !needUpscaled)
+        {
+            return true;
+        }
+
+        LibraryMutationSession? session = await LibraryMutationSession.TryAcquireAsync(
+            roots,
+            snapshot: null,
+            freshOriginalsLoader: ct =>
+                OriginalArchiveIndex.LoadForLibraryAsync(dbContext, targetLibrary, ct),
+            logger,
+            cancellationToken
+        );
+        if (session is null)
+        {
+            return false;
+        }
+
+        await using (session)
+        {
+            if (
+                !EvaluateTargetDirectory(targetNotUpscaledDirectory, session.Index)
+                || (
+                    targetUpscaledDirectory is not null
+                    && !EvaluateTargetDirectory(targetUpscaledDirectory, session.Index)
+                )
+            )
+            {
+                return false;
+            }
+
+            needNotUpscaled = !Directory.Exists(targetNotUpscaledDirectory);
+            needUpscaled =
+                targetUpscaledDirectory is not null && !Directory.Exists(targetUpscaledDirectory);
+            if (!needNotUpscaled && !needUpscaled)
+            {
+                return true;
+            }
+
+            session.MarkMutationStarting();
+            if (needNotUpscaled)
+            {
+                fileSystem.CreateDirectory(targetNotUpscaledDirectory);
+            }
+
+            if (needUpscaled)
+            {
+                fileSystem.CreateDirectory(targetUpscaledDirectory!);
+            }
+
+            return true;
+        }
+    }
+
+    private bool EvaluateTargetDirectory(string directoryPath, OriginalArchiveIndex index)
+    {
+        ArchiveDecision decision = index.Evaluate(
+            directoryPath,
+            ownerChapterId: 0,
+            operationTargetsOwnOriginal: false,
+            logger
+        );
+        if (decision.Action != ArchiveMutationDecision.Proceed)
+        {
+            logger.LogError(
+                "Refusing to create target directory {DirectoryPath}: {Reason}. No files or database rows were changed.",
+                directoryPath,
+                decision.Reason
+            );
+            return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    ///     Removes empty source directories after the database move persisted, under a source-library
+    ///     mutation session with a fresh versioned index. Directories that are not empty are left
+    ///     untouched without marking a mutation.
+    /// </summary>
+    private async Task DeleteEmptySourceDirectoriesUnderGateAsync(
+        Library oldLibrary,
+        IReadOnlyList<string> sourceDirectories,
+        CancellationToken cancellationToken
+    )
+    {
+        if (sourceDirectories.Count == 0)
+        {
+            return;
+        }
+
+        string?[] roots = LibraryMutationValidation.ConfiguredRoots(oldLibrary);
+        var deletable = new List<string>();
+        foreach (string directory in sourceDirectories.Distinct(StringComparer.Ordinal))
+        {
+            if (EmptyDirectoryCleanup.IsDeletableEmptyDirectory(directory, roots))
+            {
+                deletable.Add(directory);
+            }
+        }
+
+        if (deletable.Count == 0)
+        {
+            return;
+        }
+
+        LibraryMutationSession? session = await LibraryMutationSession.TryAcquireAsync(
+            roots,
+            snapshot: null,
+            freshOriginalsLoader: ct =>
+                OriginalArchiveIndex.LoadForLibraryAsync(dbContext, oldLibrary, ct),
+            logger,
+            cancellationToken
+        );
+        if (session is null)
+        {
+            logger.LogWarning(
+                "Could not acquire a validated library mutation session to clean {Count} empty source director(ies) after moving manga {MangaId}.",
+                deletable.Count,
+                oldLibrary.Id
+            );
+            return;
+        }
+
+        await using (session)
+        {
+            foreach (string directory in deletable)
+            {
+                if (!EvaluateTargetDirectory(directory, session.Index))
+                {
+                    continue;
+                }
+
+                EmptyDirectoryCleanup.DeleteIfEmpty(
+                    directory,
+                    logger,
+                    roots,
+                    session.MarkMutationStarting
                 );
             }
         }

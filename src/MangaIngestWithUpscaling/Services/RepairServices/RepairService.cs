@@ -119,9 +119,23 @@ public class RepairService(IFileSystem fileSystem) : IRepairService
         string finalUpscaledPath,
         ILogger logger,
         OriginalArchiveIndex? protectedOriginals = null,
-        int ownerChapterId = 0
+        int ownerChapterId = 0,
+        IReadOnlyCollection<string?>? libraryRoots = null,
+        Func<OriginalArchiveIndex?>? freshOriginalsLoader = null
     )
     {
+        // The library mutation gate/version protocol is mandatory: without a root the protected
+        // original archive evaluation would be skipped and the destination could be mutated under
+        // only the chapter gate. Refuse before any filesystem write.
+        string[] roots = NormalizeLibraryRoots(libraryRoots);
+        if (roots.Length == 0)
+        {
+            string refusal =
+                "Refusing to publish repaired archive: library roots are required for the library mutation gate/version protocol so a protected original archive cannot be overwritten safely. The destination was not modified.";
+            logger.LogError(refusal);
+            throw new InvalidOperationException(refusal);
+        }
+
         if (context.HasMissingPages)
         {
             // Extract upscaled missing pages
@@ -164,21 +178,50 @@ public class RepairService(IFileSystem fileSystem) : IRepairService
             }
         }
 
-        // The exclusive alias-aware chapter gate (plus a permit for nested metadata writers) is held
-        // while the replacement is prepared and published, because a copy-rename publish does not
-        // lock the chapter; publishing through IFileSystem applies the configured owner.
-        using IDisposable chapterLock = ChapterArchiveWriteGate
-            .AcquireExclusiveAsync([finalUpscaledPath], CancellationToken.None)
-            .GetAwaiter()
-            .GetResult();
-        using IDisposable permit = ArchiveMutationPermit.CreateScope([finalUpscaledPath]);
-
-        // Re-evaluate original-archive protection under the held lock immediately before touching
-        // the destination: a symlink or chapter change that landed after the caller's check must
-        // refuse without overwriting a protected original.
-        if (protectedOriginals is not null)
+        // Library-wide coordination comes before the chapter gate so every cooperating writer uses
+        // the same lock order (library roots -> chapter paths -> permit) and cannot deadlock. The
+        // session validates a versioned, current, root-covering snapshot under the held library gate
+        // (reloading through the fresh loader when the supplied index is stale or pre-epoch) and
+        // publishes its mutation version while still holding that gate on completion or failure.
+        Func<OriginalArchiveIndex?> conditionalLoader = () =>
         {
-            ArchiveDecision decision = protectedOriginals.Evaluate(
+            OriginalArchiveIndex? snapshot = protectedOriginals;
+            if (
+                snapshot is not null
+                && OriginalArchiveIndex.TryValidateVersionedSnapshot(snapshot, roots, out _)
+            )
+            {
+                return snapshot;
+            }
+
+            return freshOriginalsLoader?.Invoke() ?? snapshot;
+        };
+        // Blocking acquisition uses the context-free library gate wait, consistent with the
+        // synchronous repair flow, and fails closed when the snapshot cannot be validated.
+        LibraryMutationSession librarySession = LibraryMutationSession.Acquire(
+            roots,
+            protectedOriginals,
+            conditionalLoader,
+            logger
+        );
+
+        try
+        {
+            // The exclusive alias-aware chapter gate (plus a permit for nested metadata writers) is held
+            // while the replacement is prepared and published, because a copy-rename publish does not
+            // lock the chapter; publishing through IFileSystem applies the configured owner.
+            using IDisposable chapterLock = ChapterArchiveWriteGate
+                .AcquireExclusiveAsync([finalUpscaledPath], CancellationToken.None)
+                .GetAwaiter()
+                .GetResult();
+            using IDisposable permit = ArchiveMutationPermit.CreateScope([finalUpscaledPath]);
+
+            OriginalArchiveIndex evaluationIndex = librarySession.Index;
+
+            // Re-evaluate original-archive protection under the held library + chapter gates
+            // immediately before touching the destination: a symlink or chapter change that landed
+            // after the caller's check must refuse without overwriting a protected original.
+            ArchiveDecision decision = evaluationIndex.Evaluate(
                 finalUpscaledPath,
                 ownerChapterId,
                 operationTargetsOwnOriginal: false,
@@ -191,141 +234,187 @@ public class RepairService(IFileSystem fileSystem) : IRepairService
                 logger.LogError(refusal);
                 throw new InvalidOperationException(refusal);
             }
-        }
 
-        using AtomicFileReplacement replacement = AtomicFileReplacement.Begin(
-            finalUpscaledPath,
-            "repair",
-            logger
-        );
-        ZipFile.CreateFromDirectory(context.UpscaledDirectory, replacement.TempPath);
+            // Everything from the temp sibling creation through backup, publish and any restore is a
+            // destructive mutation of the library; mark it before the first write so a partial
+            // failure still invalidates stale snapshots while the library gate is held.
+            librarySession.MarkMutationStarting();
+            // A started mutation invalidates both the supplied snapshot and the session snapshot so
+            // neither can authorize a later destructive operation even if this publish fails.
+            protectedOriginals?.Invalidate();
+            librarySession.Index.Invalidate();
 
-        bool destinationExistedBefore =
-            File.Exists(finalUpscaledPath) || fileSystem.FileExists(finalUpscaledPath);
-        string? backupPath = null;
-        if (destinationExistedBefore)
-        {
-            string? destinationDirectory = Path.GetDirectoryName(finalUpscaledPath);
-            if (string.IsNullOrEmpty(destinationDirectory))
-            {
-                throw new IOException(
-                    $"Could not determine the destination directory for '{finalUpscaledPath}' to back it up before repair."
-                );
-            }
-
-            string extension = Path.GetExtension(finalUpscaledPath);
-            if (string.IsNullOrEmpty(extension))
-            {
-                extension = ".cbz";
-            }
-
-            backupPath = Path.Combine(
-                destinationDirectory,
-                $"{TempSiblingPath.BackupSafetyPrefix}{Guid.NewGuid():N}{extension}"
-            );
-            try
-            {
-                fileSystem.Move(finalUpscaledPath, backupPath, overwrite: false);
-            }
-            catch (Exception ex)
-            {
-                throw new IOException(
-                    $"Could not back up the existing archive '{finalUpscaledPath}' to '{backupPath}' before repair: {ex.Message}. The existing archive was preserved.",
-                    ex
-                );
-            }
-
-            bool backupExists = File.Exists(backupPath) || fileSystem.FileExists(backupPath);
-            bool destinationStillExists =
-                File.Exists(finalUpscaledPath) || fileSystem.FileExists(finalUpscaledPath);
-            if (!backupExists || destinationStillExists)
-            {
-                bool restored =
-                    backupExists && !destinationStillExists
-                        ? false
-                        : TryRestoreRepairBackup(
-                            backupPath,
-                            finalUpscaledPath,
-                            deletePublishedDestination: false,
-                            logger
-                        );
-                throw new IOException(
-                    $"Backing up the existing archive '{finalUpscaledPath}' to '{backupPath}' could not be verified (backup exists: {backupExists}, destination still exists: {destinationStillExists}; restored: {restored}). The repair was not published."
-                );
-            }
-
-            logger.LogWarning(
-                "Preserved previous archive at durable backup '{BackupPath}' before replacing it with the repaired archive '{DestinationPath}'.",
-                backupPath,
-                finalUpscaledPath
-            );
-        }
-
-        bool committed = false;
-        try
-        {
-            replacement.CommitExclusive(fileSystem);
-            committed = true;
-
-            bool tempStillExists =
-                File.Exists(replacement.TempPath) || fileSystem.FileExists(replacement.TempPath);
-            if (tempStillExists || !FileExists(finalUpscaledPath))
-            {
-                throw new IOException(
-                    $"Committing the repaired archive to '{finalUpscaledPath}' could not be verified (temp still exists: {tempStillExists}, destination exists: {FileExists(finalUpscaledPath)})."
-                );
-            }
-
-            VerifyPublishedRepairArchive(context, finalUpscaledPath, logger);
-        }
-        catch (Exception publishEx)
-        {
-            // Keep the built repair archive recoverable rather than letting AtomicFileReplacement's
-            // dispose delete the only copy of the repaired bytes.
-            string? stagedPath = TryPreserveRepairTemp(
-                replacement.TempPath,
+            using AtomicFileReplacement replacement = AtomicFileReplacement.Begin(
                 finalUpscaledPath,
+                "repair",
                 logger
             );
+            ZipFile.CreateFromDirectory(context.UpscaledDirectory, replacement.TempPath);
 
-            bool restored = false;
-            if (backupPath is not null)
+            bool destinationExistedBefore =
+                File.Exists(finalUpscaledPath) || fileSystem.FileExists(finalUpscaledPath);
+            string? backupPath = null;
+            if (destinationExistedBefore)
             {
-                restored = TryRestoreRepairBackup(
-                    backupPath,
-                    finalUpscaledPath,
-                    deletePublishedDestination: committed && File.Exists(finalUpscaledPath),
-                    logger
+                string? destinationDirectory = Path.GetDirectoryName(finalUpscaledPath);
+                if (string.IsNullOrEmpty(destinationDirectory))
+                {
+                    throw new IOException(
+                        $"Could not determine the destination directory for '{finalUpscaledPath}' to back it up before repair."
+                    );
+                }
+
+                string extension = Path.GetExtension(finalUpscaledPath);
+                if (string.IsNullOrEmpty(extension))
+                {
+                    extension = ".cbz";
+                }
+
+                backupPath = Path.Combine(
+                    destinationDirectory,
+                    $"{TempSiblingPath.BackupSafetyPrefix}{Guid.NewGuid():N}{extension}"
                 );
-                if (restored)
+                try
                 {
-                    logger.LogWarning(
-                        "Restored previous archive from durable backup '{BackupPath}' to '{DestinationPath}' after the repaired archive could not be published.",
-                        backupPath,
-                        finalUpscaledPath
+                    fileSystem.Move(finalUpscaledPath, backupPath, overwrite: false);
+                }
+                catch (Exception ex)
+                {
+                    throw new IOException(
+                        $"Could not back up the existing archive '{finalUpscaledPath}' to '{backupPath}' before repair: {ex.Message}. The existing archive was preserved.",
+                        ex
                     );
                 }
-                else if (FileExists(backupPath))
+
+                bool backupExists = File.Exists(backupPath) || fileSystem.FileExists(backupPath);
+                bool destinationStillExists =
+                    File.Exists(finalUpscaledPath) || fileSystem.FileExists(finalUpscaledPath);
+                if (!backupExists || destinationStillExists)
                 {
-                    logger.LogError(
-                        "Could not restore previous archive after repair publish failed; durable backup remains at '{BackupPath}' for recovery.",
-                        backupPath
+                    bool restored =
+                        backupExists && !destinationStillExists
+                            ? false
+                            : TryRestoreRepairBackup(
+                                backupPath,
+                                finalUpscaledPath,
+                                deletePublishedDestination: false,
+                                logger
+                            );
+                    throw new IOException(
+                        $"Backing up the existing archive '{finalUpscaledPath}' to '{backupPath}' could not be verified (backup exists: {backupExists}, destination still exists: {destinationStillExists}; restored: {restored}). The repair was not published."
                     );
                 }
+
+                logger.LogWarning(
+                    "Preserved previous archive at durable backup '{BackupPath}' before replacing it with the repaired archive '{DestinationPath}'.",
+                    backupPath,
+                    finalUpscaledPath
+                );
             }
 
-            string stagedNote = stagedPath is null
-                ? string.Empty
-                : $" The uncommitted repaired archive was preserved at durable staged path '{stagedPath}'.";
-            string backupNote =
-                backupPath is not null && FileExists(backupPath)
-                    ? $" Previous archive backup remains at '{backupPath}'."
-                    : string.Empty;
-            throw new IOException(
-                $"Publishing the repaired archive to '{finalUpscaledPath}' failed: {publishEx.Message}.{stagedNote}{backupNote}",
-                publishEx
-            );
+            bool committed = false;
+            try
+            {
+                replacement.CommitExclusive(fileSystem);
+                committed = true;
+
+                bool tempStillExists =
+                    File.Exists(replacement.TempPath)
+                    || fileSystem.FileExists(replacement.TempPath);
+                if (tempStillExists || !FileExists(finalUpscaledPath))
+                {
+                    throw new IOException(
+                        $"Committing the repaired archive to '{finalUpscaledPath}' could not be verified (temp still exists: {tempStillExists}, destination exists: {FileExists(finalUpscaledPath)})."
+                    );
+                }
+
+                VerifyPublishedRepairArchive(context, finalUpscaledPath, logger);
+            }
+            catch (Exception publishEx)
+            {
+                // Keep the built repair archive recoverable rather than letting AtomicFileReplacement's
+                // dispose delete the only copy of the repaired bytes.
+                string? stagedPath = TryPreserveRepairTemp(
+                    replacement.TempPath,
+                    finalUpscaledPath,
+                    logger
+                );
+
+                bool restored = false;
+                if (backupPath is not null)
+                {
+                    restored = TryRestoreRepairBackup(
+                        backupPath,
+                        finalUpscaledPath,
+                        deletePublishedDestination: committed && File.Exists(finalUpscaledPath),
+                        logger
+                    );
+                    if (restored)
+                    {
+                        logger.LogWarning(
+                            "Restored previous archive from durable backup '{BackupPath}' to '{DestinationPath}' after the repaired archive could not be published.",
+                            backupPath,
+                            finalUpscaledPath
+                        );
+                    }
+                    else if (FileExists(backupPath))
+                    {
+                        logger.LogError(
+                            "Could not restore previous archive after repair publish failed; durable backup remains at '{BackupPath}' for recovery.",
+                            backupPath
+                        );
+                    }
+                }
+
+                string stagedNote = stagedPath is null
+                    ? string.Empty
+                    : $" The uncommitted repaired archive was preserved at durable staged path '{stagedPath}'.";
+                string backupNote =
+                    backupPath is not null && FileExists(backupPath)
+                        ? $" Previous archive backup remains at '{backupPath}'."
+                        : string.Empty;
+                throw new IOException(
+                    $"Publishing the repaired archive to '{finalUpscaledPath}' failed: {publishEx.Message}.{stagedNote}{backupNote}",
+                    publishEx
+                );
+            }
         }
+        finally
+        {
+            // Batch disposal publishes the mutation version while the library gate is still held,
+            // including when the publish partially mutated and then failed/restored.
+            librarySession.Dispose();
+        }
+    }
+
+    private static string[] NormalizeLibraryRoots(IReadOnlyCollection<string?>? libraryRoots)
+    {
+        if (libraryRoots is null)
+        {
+            return [];
+        }
+
+        var distinct = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string? root in libraryRoots)
+        {
+            if (string.IsNullOrWhiteSpace(root))
+            {
+                continue;
+            }
+
+            if (!PhysicalPathResolver.TryNormalizeFullPath(root, out string normalized))
+            {
+                continue;
+            }
+
+            if (seen.Add(normalized))
+            {
+                distinct.Add(root);
+            }
+        }
+
+        return distinct.ToArray();
     }
 
     private bool FileExists(string path) => File.Exists(path) || fileSystem.FileExists(path);

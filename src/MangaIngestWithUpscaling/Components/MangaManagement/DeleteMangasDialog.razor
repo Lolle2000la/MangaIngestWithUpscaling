@@ -2,9 +2,12 @@
 @using MangaIngestWithUpscaling.Shared.Data.LibraryManagement
 @using MangaIngestWithUpscaling.Services.ChapterManagement
 @using Microsoft.Extensions.Localization
-@inject ApplicationDbContext DbContext
+@using Microsoft.Extensions.Logging
 @inject IChapterDeletion DeletionService
 @inject IStringLocalizer<DeleteMangasDialog> Loc
+@inject IStringLocalizer<SharedResource> SharedLoc
+@inject ISnackbar Snackbar
+@inject ILogger<DeleteMangasDialog> Logger
 
 <MudDialog>
     <DialogContent>
@@ -36,10 +39,18 @@
     {
         foreach (var manga in Mangas)
         {
-            DeletionService.DeleteManga(manga, DeleteOriginalFiles, DeleteUpscaledFiles);
+            MangaDeletionResult result = await DeletionService.DeleteMangaAsync(
+                manga,
+                DeleteOriginalFiles,
+                DeleteUpscaledFiles,
+                CancellationToken.None);
+            if (!result.Succeeded)
+            {
+                DeleteFailureReporter.ReportMangaFailure(SharedLoc, Logger, Snackbar, result);
+                MudDialog.Close(DialogResult.Ok(false));
+                return;
+            }
         }
-
-        await DbContext.SaveChangesAsync();
 
         MudDialog.Close(DialogResult.Ok(true));
     }

@@ -1,4 +1,6 @@
 using MangaIngestWithUpscaling.Data;
+using MangaIngestWithUpscaling.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.ImageFiltering;
 using Microsoft.EntityFrameworkCore;
 
@@ -80,6 +82,17 @@ public class ApplyImageFiltersTask : BaseTask
         // above, and the path properties dereference Manga.Library.
         var chapters = await chaptersQuery.ToListAsync(cancellationToken);
 
+        string?[] libraryRoots = new[]
+        {
+            library.NotUpscaledLibraryPath,
+            library.UpscaledLibraryPath,
+        }
+            .Where(root => !string.IsNullOrWhiteSpace(root))
+            .ToArray();
+        string?[] originalLibraryRoots = [library.NotUpscaledLibraryPath];
+        string?[] upscaledLibraryRoots = [library.UpscaledLibraryPath];
+        FilteredImage[] libraryFilters = library.FilteredImages.ToArray();
+
         await Parallel.ForEachAsync(chapters, cancellationToken, async (chapter, token) =>
         {
             try
@@ -97,15 +110,42 @@ public class ApplyImageFiltersTask : BaseTask
                     }
                 }
 
-                // Apply filters to both original and upscaled using the new optimized method
+                // Apply filters to both original and upscaled using the new optimized method.
+                // The mutation scope routes each destructive rewrite through the library mutation
+                // gate and validates a fresh complete versioned original archive index under that
+                // gate. Sessions take the shared library gate per chapter, so parallel chapter
+                // workers serialize without holding the gate across the read-only scan pass.
                 if (File.Exists(originalPath))
                 {
+                    var mutationScope = new ImageFilterLibraryMutationScope
+                    {
+                        LibraryRoots = libraryRoots,
+                        OriginalLibraryRoots = originalLibraryRoots,
+                        UpscaledLibraryRoots = upscaledLibraryRoots,
+                        FreshOriginalsLoader = loaderToken =>
+                            OriginalArchiveIndex.LoadForLibraryAsync(
+                                dbContext,
+                                library,
+                                loaderToken
+                            ),
+                        OwnerChapterId = chapter.Id,
+                    };
                     var result = await imageFilterService.ApplyFiltersToChapterAsync(
                         originalPath,
                         upscaledPath,
-                        library.FilteredImages,
+                        libraryFilters,
+                        mutationScope,
                         token
                     );
+
+                    if (result.ErrorMessages.Count > 0)
+                    {
+                        logger.LogWarning(
+                            "Image filter application for chapter {ChapterFile} reported errors: {Errors}",
+                            chapter.FileName,
+                            string.Join("; ", result.ErrorMessages)
+                        );
+                    }
 
                     // Atomically increment the total filtered images
                     Interlocked.Add(ref filteredImages, result.FilteredCount);

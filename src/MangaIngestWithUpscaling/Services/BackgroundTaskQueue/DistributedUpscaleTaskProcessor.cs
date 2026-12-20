@@ -6,6 +6,7 @@ using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.Integrations;
 using MangaIngestWithUpscaling.Services.LibraryIntegrity;
 using MangaIngestWithUpscaling.Services.MetadataHandling;
@@ -762,7 +763,14 @@ public class DistributedUpscaleTaskProcessor(
                                 }
 
                                 chapter.IsUpscaled = true;
-                                await dbContext.SaveChangesAsync(linkedCts.Token);
+                                await LibraryGraphMutationVersioning.SaveGraphChangesAsync(
+                                    dbContext,
+                                    LibraryGraphMutationVersioning.ConfiguredRoots(
+                                        chapter.Manga?.Library
+                                    ),
+                                    token => dbContext.SaveChangesAsync(token),
+                                    linkedCts.Token
+                                );
                                 await PersistCompletedAsync(task, serviceStoppingToken);
                                 claimedTask = null;
                                 logger.LogInformation(
@@ -1415,12 +1423,24 @@ public class DistributedUpscaleTaskProcessor(
                         chapter.Manga!.Library,
                         serviceStoppingToken
                     );
+                Library library = chapter.Manga!.Library;
+                string?[] libraryRoots =
+                [
+                    library.NotUpscaledLibraryPath,
+                    library.UpscaledLibraryPath,
+                ];
                 repairService.MergeRepairResults(
                     repairContext,
                     upscaledPath,
                     logger,
                     mergeOriginals,
-                    chapter.Id
+                    chapter.Id,
+                    libraryRoots,
+                    () =>
+                        OriginalArchiveIndex
+                            .LoadForLibraryAsync(dbContext, library, CancellationToken.None)
+                            .GetAwaiter()
+                            .GetResult()
                 );
 
                 logger.LogInformation(
@@ -1964,12 +1984,24 @@ public class DistributedUpscaleTaskProcessor(
                         chapter.Manga!.Library,
                         serviceStoppingToken
                     );
+                Library library = chapter.Manga!.Library;
+                string?[] libraryRoots =
+                [
+                    library.NotUpscaledLibraryPath,
+                    library.UpscaledLibraryPath,
+                ];
                 repairService.MergeRepairResults(
                     repairContext,
                     upscaleTargetPath,
                     logger,
                     mergeOriginals,
-                    chapter.Id
+                    chapter.Id,
+                    libraryRoots,
+                    () =>
+                        OriginalArchiveIndex
+                            .LoadForLibraryAsync(dbContext, library, CancellationToken.None)
+                            .GetAwaiter()
+                            .GetResult()
                 );
                 repairContext.Dispose();
 

@@ -1,5 +1,6 @@
 using System.IO.Compression;
 using MangaIngestWithUpscaling.Shared.Helpers;
+using MangaIngestWithUpscaling.Shared.Testing;
 using MangaIngestWithUpscaling.Shared.Tests.Infrastructure;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -8,8 +9,10 @@ namespace MangaIngestWithUpscaling.Shared.Tests.Helpers;
 public class CbzCleanupHelpersTests : IDisposable
 {
     private readonly string _chapterDir;
+    private readonly string _libraryRoot;
     private readonly string _cbzPath;
     private readonly RecordingFileSystem _fileSystem = new();
+    private readonly CbzCleanupMutationScope _scratchScope;
 
     private static readonly byte[] FirstPageBytes = [0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3, 4];
     private static readonly byte[] SecondPageBytes = [0xFF, 0xD8, 0xFF, 0xE0, 5, 6, 7, 8];
@@ -21,6 +24,9 @@ public class CbzCleanupHelpersTests : IDisposable
             "cbz_cleanup_test_" + Guid.NewGuid().ToString("N")[..8]
         );
         Directory.CreateDirectory(_chapterDir);
+        _libraryRoot = Path.Combine(_chapterDir, "library-root");
+        Directory.CreateDirectory(_libraryRoot);
+        _scratchScope = CbzCleanupMutationScope.ForScratchOutsideLibraryRoots([_libraryRoot]);
         _cbzPath = Path.Combine(_chapterDir, "Chapter 1.cbz");
     }
 
@@ -36,11 +42,13 @@ public class CbzCleanupHelpersTests : IDisposable
     public async Task TryRemoveImageByNameAsync_RemovesOnlyTheNamedEntryAndKeepsTheRestIntact()
     {
         CreateChapter(("page001.jpg", FirstPageBytes), ("page002.jpg", SecondPageBytes));
+        ScratchObservation scratchBefore = StartCleanupScratchObservation();
 
         bool removed = await CbzCleanupHelpers.TryRemoveImageByNameAsync(
             _cbzPath,
             "page001.jpg",
             _fileSystem,
+            _scratchScope,
             NullLogger.Instance
         );
 
@@ -50,6 +58,7 @@ public class CbzCleanupHelpersTests : IDisposable
         // The surviving page keeps its exact bytes: the rewrite must not re-encode or drop pages.
         Assert.Equal(SecondPageBytes, ReadEntry(archive.Entries.Single()));
         AssertNoTempSibling();
+        AssertNoNewCleanupScratchDirectories(scratchBefore);
     }
 
     [Fact]
@@ -57,11 +66,13 @@ public class CbzCleanupHelpersTests : IDisposable
     {
         CreateChapter(("page001.jpg", FirstPageBytes), ("page002.jpg", SecondPageBytes));
         byte[] before = File.ReadAllBytes(_cbzPath);
+        ScratchObservation scratchBefore = StartCleanupScratchObservation();
 
         bool removed = await CbzCleanupHelpers.TryRemoveImageByNameAsync(
             _cbzPath,
             "page999.jpg",
             _fileSystem,
+            _scratchScope,
             NullLogger.Instance
         );
 
@@ -70,6 +81,7 @@ public class CbzCleanupHelpersTests : IDisposable
         // same file, byte for byte.
         Assert.Equal(before, File.ReadAllBytes(_cbzPath));
         AssertNoTempSibling();
+        AssertNoNewCleanupScratchDirectories(scratchBefore);
     }
 
     [Fact]
@@ -77,11 +89,13 @@ public class CbzCleanupHelpersTests : IDisposable
     {
         byte[] notAZip = "not a zip archive"u8.ToArray();
         await File.WriteAllBytesAsync(_cbzPath, notAZip, TestContext.Current.CancellationToken);
+        ScratchObservation scratchBefore = StartCleanupScratchObservation();
 
         bool removed = await CbzCleanupHelpers.TryRemoveImageByNameAsync(
             _cbzPath,
             "page001.jpg",
             _fileSystem,
+            _scratchScope,
             NullLogger.Instance
         );
 
@@ -89,17 +103,20 @@ public class CbzCleanupHelpersTests : IDisposable
         // The doomed rewrite ran against a copy, so the chapter still holds the bytes that were there.
         Assert.Equal(notAZip, File.ReadAllBytes(_cbzPath));
         AssertNoTempSibling();
+        AssertNoNewCleanupScratchDirectories(scratchBefore);
     }
 
     [Fact]
     public async Task TryRemoveImageByBaseNameAsync_RemovesTheEntryWhoseExtensionChanged()
     {
         CreateChapter(("page003.jpg", FirstPageBytes), ("page004.jpg", SecondPageBytes));
+        ScratchObservation scratchBefore = StartCleanupScratchObservation();
 
         bool removed = await CbzCleanupHelpers.TryRemoveImageByBaseNameAsync(
             _cbzPath,
             "page003.jpg",
             _fileSystem,
+            _scratchScope,
             NullLogger.Instance
         );
 
@@ -108,6 +125,7 @@ public class CbzCleanupHelpersTests : IDisposable
         Assert.Equal(["page004.jpg"], archive.Entries.Select(e => e.FullName).OrderBy(n => n));
         Assert.Equal(SecondPageBytes, ReadEntry(archive.Entries.Single()));
         AssertNoTempSibling();
+        AssertNoNewCleanupScratchDirectories(scratchBefore);
     }
 
     [Fact]
@@ -119,6 +137,7 @@ public class CbzCleanupHelpersTests : IDisposable
             _cbzPath,
             "page001.jpg",
             _fileSystem,
+            _scratchScope,
             NullLogger.Instance
         );
 
@@ -137,12 +156,14 @@ public class CbzCleanupHelpersTests : IDisposable
     {
         CreateChapter(("page001.jpg", FirstPageBytes), ("page002.jpg", SecondPageBytes));
         byte[] before = File.ReadAllBytes(_cbzPath);
+        ScratchObservation scratchBefore = StartCleanupScratchObservation();
         _fileSystem.FailOnMove = true;
 
         bool removed = await CbzCleanupHelpers.TryRemoveImageByNameAsync(
             _cbzPath,
             "page001.jpg",
             _fileSystem,
+            _scratchScope,
             NullLogger.Instance
         );
 
@@ -152,6 +173,7 @@ public class CbzCleanupHelpersTests : IDisposable
         // ...and neither the copy nor a gate reference is left behind.
         AssertNoTempSibling();
         Assert.False(ChapterArchiveWriteGate.IsTracked(_cbzPath));
+        AssertNoNewCleanupScratchDirectories(scratchBefore);
     }
 
     [Fact]
@@ -170,6 +192,7 @@ public class CbzCleanupHelpersTests : IDisposable
             _cbzPath,
             "page001.jpg",
             _fileSystem,
+            _scratchScope,
             NullLogger.Instance
         );
 
@@ -196,6 +219,7 @@ public class CbzCleanupHelpersTests : IDisposable
                     _cbzPath,
                     "page001.jpg",
                     _fileSystem,
+                    _scratchScope,
                     NullLogger.Instance
                 ),
             TestContext.Current.CancellationToken
@@ -212,6 +236,209 @@ public class CbzCleanupHelpersTests : IDisposable
         );
         AssertNoTempSibling();
     }
+
+    [Fact]
+    public async Task TryRemoveImageByNameAsync_WithHeldLibraryBatch_MarksAndPublishesOnDispose()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        CreateChapter(("page001.jpg", FirstPageBytes), ("page002.jpg", SecondPageBytes));
+        string?[] roots = [_chapterDir];
+        long before = Version(roots);
+        LibraryMutationBatch batch = await LibraryArchiveMutationGate.AcquireBatchAsync(roots, ct);
+        try
+        {
+            bool removed = await CbzCleanupHelpers.TryRemoveImageByNameAsync(
+                _cbzPath,
+                "page001.jpg",
+                _fileSystem,
+                CbzCleanupMutationScope.ForLibraryMutation(roots, batch),
+                NullLogger.Instance
+            );
+
+            Assert.True(removed);
+            Assert.True(batch.MutationStarted);
+            Assert.False(batch.MutationVersionPublished);
+            // The batch publishes only while its gate is still held, on dispose.
+            Assert.Equal(before, Version(roots));
+            using var archive = ZipFile.OpenRead(_cbzPath);
+            Assert.Equal(["page002.jpg"], archive.Entries.Select(e => e.FullName).OrderBy(n => n));
+            AssertNoTempSibling();
+        }
+        finally
+        {
+            batch.Dispose();
+        }
+
+        Assert.True(batch.MutationVersionPublished);
+        Assert.Equal(before + 1, Version(roots));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(_chapterDir));
+    }
+
+    [Fact]
+    public async Task TryRemoveImageByNameAsync_WithHeldBatchAndMissingImage_DoesNotMarkOrBump()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        CreateChapter(("page001.jpg", FirstPageBytes), ("page002.jpg", SecondPageBytes));
+        byte[] beforeBytes = File.ReadAllBytes(_cbzPath);
+        string?[] roots = [_chapterDir];
+        long beforeVersion = Version(roots);
+        LibraryMutationBatch batch = await LibraryArchiveMutationGate.AcquireBatchAsync(roots, ct);
+        try
+        {
+            bool removed = await CbzCleanupHelpers.TryRemoveImageByNameAsync(
+                _cbzPath,
+                "page999.jpg",
+                _fileSystem,
+                CbzCleanupMutationScope.ForLibraryMutation(roots, batch),
+                NullLogger.Instance
+            );
+
+            // Scratch copy/mutation happened outside the library; no library mutation was marked.
+            Assert.False(removed);
+            Assert.False(batch.MutationStarted);
+            Assert.False(batch.MutationVersionPublished);
+            Assert.Equal(beforeVersion, Version(roots));
+            Assert.Equal(beforeBytes, File.ReadAllBytes(_cbzPath));
+            AssertNoTempSibling();
+        }
+        finally
+        {
+            batch.Dispose();
+        }
+
+        Assert.False(batch.MutationVersionPublished);
+        Assert.Equal(beforeVersion, Version(roots));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(_chapterDir));
+    }
+
+    [Fact]
+    public async Task TryRemoveImageByNameAsync_WithHeldBatchWhenPublishFails_StillMarksAndPublishesOnDispose()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        CreateChapter(("page001.jpg", FirstPageBytes), ("page002.jpg", SecondPageBytes));
+        byte[] beforeBytes = File.ReadAllBytes(_cbzPath);
+        _fileSystem.FailOnMove = true;
+        string?[] roots = [_chapterDir];
+        long beforeVersion = Version(roots);
+        LibraryMutationBatch batch = await LibraryArchiveMutationGate.AcquireBatchAsync(roots, ct);
+        try
+        {
+            bool removed = await CbzCleanupHelpers.TryRemoveImageByNameAsync(
+                _cbzPath,
+                "page001.jpg",
+                _fileSystem,
+                CbzCleanupMutationScope.ForLibraryMutation(roots, batch),
+                NullLogger.Instance
+            );
+
+            // The library temp was created and the publish failed: the partial failure stays marked
+            // so disposing the held batch advances the version and invalidates stale snapshots.
+            Assert.False(removed);
+            Assert.True(batch.MutationStarted);
+            Assert.False(batch.MutationVersionPublished);
+            Assert.Equal(beforeVersion, Version(roots));
+            Assert.Equal(beforeBytes, File.ReadAllBytes(_cbzPath));
+            AssertNoTempSibling();
+        }
+        finally
+        {
+            batch.Dispose();
+        }
+
+        Assert.True(batch.MutationVersionPublished);
+        Assert.Equal(beforeVersion + 1, Version(roots));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(_chapterDir));
+    }
+
+    [Fact]
+    public async Task TryRemoveImageByNameAsync_WithLibraryScopeOutsideRoot_RefusesWithoutMarkOrWrite()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        CreateChapter(("page001.jpg", FirstPageBytes), ("page002.jpg", SecondPageBytes));
+        byte[] beforeBytes = File.ReadAllBytes(_cbzPath);
+        string?[] roots = [_libraryRoot];
+        long before = Version(roots);
+        LibraryMutationBatch batch = await LibraryArchiveMutationGate.AcquireBatchAsync(roots, ct);
+        try
+        {
+            bool removed = await CbzCleanupHelpers.TryRemoveImageByNameAsync(
+                _cbzPath,
+                "page001.jpg",
+                _fileSystem,
+                CbzCleanupMutationScope.ForLibraryMutation(roots, batch),
+                NullLogger.Instance
+            );
+
+            Assert.False(removed);
+            Assert.False(batch.MutationStarted);
+            Assert.False(batch.MutationVersionPublished);
+            Assert.Equal(before, Version(roots));
+            Assert.Equal(beforeBytes, File.ReadAllBytes(_cbzPath));
+            Assert.Empty(_fileSystem.Moves);
+        }
+        finally
+        {
+            batch.Dispose();
+        }
+
+        Assert.False(batch.MutationVersionPublished);
+        Assert.Equal(before, Version(roots));
+    }
+
+    [Fact]
+    public async Task TryRemoveImageByNameAsync_WithScratchScopeInsideLibraryRoot_RefusesWithoutWrite()
+    {
+        CreateChapter(("page001.jpg", FirstPageBytes), ("page002.jpg", SecondPageBytes));
+        byte[] beforeBytes = File.ReadAllBytes(_cbzPath);
+        long before = Version([_chapterDir]);
+
+        bool removed = await CbzCleanupHelpers.TryRemoveImageByNameAsync(
+            _cbzPath,
+            "page001.jpg",
+            _fileSystem,
+            CbzCleanupMutationScope.ForScratchOutsideLibraryRoots([_chapterDir]),
+            NullLogger.Instance
+        );
+
+        Assert.False(removed);
+        Assert.Equal(before, Version([_chapterDir]));
+        Assert.Equal(beforeBytes, File.ReadAllBytes(_cbzPath));
+        Assert.Empty(_fileSystem.Moves);
+        AssertNoTempSibling();
+        Assert.False(ChapterArchiveWriteGate.IsTracked(_cbzPath));
+    }
+
+    [Fact]
+    public async Task TryRemoveImageByNameAsync_WithDisposedLibraryBatch_RefusesWithoutWrite()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        CreateChapter(("page001.jpg", FirstPageBytes), ("page002.jpg", SecondPageBytes));
+        byte[] beforeBytes = File.ReadAllBytes(_cbzPath);
+        string?[] roots = [_chapterDir];
+        long before = Version(roots);
+        LibraryMutationBatch batch = await LibraryArchiveMutationGate.AcquireBatchAsync(roots, ct);
+        batch.Dispose();
+        long afterDispose = Version(roots);
+
+        bool removed = await CbzCleanupHelpers.TryRemoveImageByNameAsync(
+            _cbzPath,
+            "page001.jpg",
+            _fileSystem,
+            CbzCleanupMutationScope.ForLibraryMutation(roots, batch),
+            NullLogger.Instance
+        );
+
+        Assert.False(removed);
+        Assert.Equal(afterDispose, Version(roots));
+        Assert.Equal(before, afterDispose);
+        Assert.Equal(beforeBytes, File.ReadAllBytes(_cbzPath));
+        Assert.Empty(_fileSystem.Moves);
+        AssertNoTempSibling();
+        Assert.False(ChapterArchiveWriteGate.IsTracked(_cbzPath));
+    }
+
+    private static long Version(IEnumerable<string?> roots) =>
+        LibraryArchiveMutationGate.GetMutationVersions(roots).Values.Sum();
 
     private void CreateChapter(params (string Name, byte[] Data)[] entries)
     {
@@ -239,5 +466,65 @@ public class CbzCleanupHelpersTests : IDisposable
             .ToArray();
         Assert.Empty(strays);
         Assert.Single(Directory.GetFiles(_chapterDir));
+    }
+
+    private static ScratchObservation StartCleanupScratchObservation() => new();
+
+    private static void AssertNoNewCleanupScratchDirectories(ScratchObservation observation)
+    {
+        try
+        {
+            observation.AssertCleaned();
+        }
+        finally
+        {
+            observation.Dispose();
+        }
+    }
+
+    /// <summary>
+    ///     Observes scratch directories created by the rewrite under test through the helper's
+    ///     AsyncLocal test seam instead of snapshotting the shared temp directory. Other tests (or
+    ///     test processes) creating and deleting their own miwu-cbz-cleanup-* directories therefore
+    ///     cannot turn the leak assertion flaky, while the exact scratch directory created by this
+    ///     call must still be gone after success, failure and no-op outcomes.
+    /// </summary>
+    private sealed class ScratchObservation : IDisposable
+    {
+        private readonly List<string> _created = [];
+        private readonly Action<string>? _previousObserver;
+
+        public ScratchObservation()
+        {
+            _previousObserver = SharedTestSeams.ScratchDirectoryObserver;
+            SharedTestSeams.ScratchDirectoryObserver = path =>
+            {
+                lock (_created)
+                {
+                    _created.Add(path);
+                }
+            };
+        }
+
+        public void AssertCleaned()
+        {
+            string scratch;
+            lock (_created)
+            {
+                scratch = Assert.Single(_created);
+            }
+
+            Assert.StartsWith(
+                "miwu-cbz-cleanup-",
+                Path.GetFileName(scratch),
+                StringComparison.Ordinal
+            );
+            Assert.False(
+                Directory.Exists(scratch),
+                $"cleanup scratch directory was not deleted: '{scratch}'"
+            );
+        }
+
+        public void Dispose() => SharedTestSeams.ScratchDirectoryObserver = _previousObserver;
     }
 }

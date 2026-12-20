@@ -1,4 +1,6 @@
 using MangaIngestWithUpscaling.Helpers;
+using MangaIngestWithUpscaling.Shared.Helpers;
+using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.Extensions.Logging;
 using NSubstitute;
 
@@ -348,6 +350,310 @@ public class ArchiveFileSafetyTests : IDisposable
                 SearchOption.TopDirectoryOnly
             )
         );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task TryDeleteDuplicateFile_LibraryGatedContract_WithoutHeldBatchRootOrVersionedSnapshotRefuses()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string root = Path.Combine(_tempDir, "library-root");
+        string otherRoot = Path.Combine(_tempDir, "other-root");
+        Directory.CreateDirectory(root);
+        Directory.CreateDirectory(otherRoot);
+        string source = Path.Combine(root, "source.cbz");
+        string target = Path.Combine(root, "target.cbz");
+        byte[] bytes = "identical"u8.ToArray();
+        await File.WriteAllBytesAsync(source, bytes, ct);
+        await File.WriteAllBytesAsync(target, bytes, ct);
+
+        OriginalArchiveIndex versionedSnapshot = OriginalArchiveIndex.FromEntries(
+            [],
+            isComplete: true,
+            libraryRoots: [root]
+        );
+        OriginalArchiveIndex unversionedSnapshot = OriginalArchiveIndex.FromEntries(
+            [],
+            isComplete: true
+        );
+        OriginalArchiveIndex wrongRootSnapshot = OriginalArchiveIndex.FromEntries(
+            [],
+            isComplete: true,
+            libraryRoots: [otherRoot]
+        );
+
+        Assert.False(
+            ArchiveFileSafety.TryDeleteDuplicateFile(
+                source,
+                target,
+                _logger,
+                libraryRoot: null,
+                heldLibraryBatch: null,
+                protectedOriginals: versionedSnapshot,
+                cancellationToken: ct
+            )
+        );
+
+        await using LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
+            [root],
+            ct
+        );
+        Assert.False(
+            ArchiveFileSafety.TryDeleteDuplicateFile(
+                source,
+                target,
+                _logger,
+                libraryRoot: root,
+                heldLibraryBatch: null,
+                protectedOriginals: versionedSnapshot,
+                cancellationToken: ct
+            )
+        );
+        Assert.False(
+            ArchiveFileSafety.TryDeleteDuplicateFile(
+                source,
+                target,
+                _logger,
+                libraryRoot: root,
+                heldLibraryBatch: held,
+                protectedOriginals: null,
+                cancellationToken: ct
+            )
+        );
+        Assert.False(
+            ArchiveFileSafety.TryDeleteDuplicateFile(
+                source,
+                target,
+                _logger,
+                libraryRoot: root,
+                heldLibraryBatch: held,
+                protectedOriginals: unversionedSnapshot,
+                cancellationToken: ct
+            )
+        );
+        Assert.False(
+            ArchiveFileSafety.TryDeleteDuplicateFile(
+                source,
+                target,
+                _logger,
+                libraryRoot: root,
+                heldLibraryBatch: held,
+                protectedOriginals: wrongRootSnapshot,
+                cancellationToken: ct
+            )
+        );
+        Assert.False(
+            ArchiveFileSafety.TryDeleteDuplicateFile(
+                source,
+                target,
+                _logger,
+                libraryRoot: otherRoot,
+                heldLibraryBatch: held,
+                protectedOriginals: versionedSnapshot,
+                cancellationToken: ct
+            )
+        );
+        Assert.True(File.Exists(source));
+        Assert.True(File.Exists(target));
+        Assert.False(held.MutationStarted);
+        Assert.False(held.MutationVersionPublished);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task TryDeleteDuplicateFile_LibraryGatedContract_WithHeldBatchAndVersionedSnapshotDeletesAndPublishesOnDispose()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string root = Path.Combine(_tempDir, "library-gated");
+        Directory.CreateDirectory(root);
+        string source = Path.Combine(root, "source.cbz");
+        string target = Path.Combine(root, "target.cbz");
+        byte[] bytes = "identical"u8.ToArray();
+        await File.WriteAllBytesAsync(source, bytes, ct);
+        await File.WriteAllBytesAsync(target, bytes, ct);
+        long versionBefore = MutationGateTestSupport.Version([root]);
+
+        await using LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
+            [root],
+            ct
+        );
+        OriginalArchiveIndex snapshot = OriginalArchiveIndex.FromEntries(
+            [],
+            isComplete: true,
+            libraryRoots: [root]
+        );
+
+        bool deleted = ArchiveFileSafety.TryDeleteDuplicateFile(
+            source,
+            target,
+            _logger,
+            libraryRoot: root,
+            heldLibraryBatch: held,
+            protectedOriginals: snapshot,
+            sourceProtection: ArchiveMutationProtectionMode.Distinct,
+            preservedTargetProtection: ArchiveMutationProtectionMode.Distinct,
+            cancellationToken: ct
+        );
+
+        Assert.True(deleted);
+        Assert.False(File.Exists(source));
+        Assert.True(File.Exists(target));
+        Assert.Equal(bytes, await File.ReadAllBytesAsync(target, ct));
+        Assert.True(snapshot.IsStale);
+        Assert.True(held.MutationStarted);
+        Assert.False(held.MutationVersionPublished);
+        Assert.Equal(versionBefore, MutationGateTestSupport.Version([root]));
+
+        await held.DisposeAsync();
+
+        Assert.True(held.MutationVersionPublished);
+        Assert.Equal(versionBefore + 1, MutationGateTestSupport.Version([root]));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(root));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task TryDeleteDuplicateFile_LibraryGatedContract_WithStaleSnapshotRefusesAndInvalidates()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string root = Path.Combine(_tempDir, "library-stale");
+        Directory.CreateDirectory(root);
+        string source = Path.Combine(root, "source.cbz");
+        string target = Path.Combine(root, "target.cbz");
+        byte[] bytes = "identical"u8.ToArray();
+        await File.WriteAllBytesAsync(source, bytes, ct);
+        await File.WriteAllBytesAsync(target, bytes, ct);
+        OriginalArchiveIndex snapshot = OriginalArchiveIndex.FromEntries(
+            [],
+            isComplete: true,
+            libraryRoots: [root]
+        );
+        LibraryArchiveMutationGate.MarkLibraryMutated([root]);
+        long versionAfterEpoch = MutationGateTestSupport.Version([root]);
+
+        await using LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
+            [root],
+            ct
+        );
+        bool deleted = ArchiveFileSafety.TryDeleteDuplicateFile(
+            source,
+            target,
+            _logger,
+            libraryRoot: root,
+            heldLibraryBatch: held,
+            protectedOriginals: snapshot,
+            cancellationToken: ct
+        );
+
+        Assert.False(deleted);
+        Assert.True(snapshot.IsStale);
+        Assert.True(File.Exists(source));
+        Assert.True(File.Exists(target));
+        Assert.False(held.MutationStarted);
+        Assert.False(held.MutationVersionPublished);
+        Assert.Equal(versionAfterEpoch, MutationGateTestSupport.Version([root]));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task TryDeleteDuplicateFile_LibraryGatedContract_SourceOutsideRootTargetInsideRefusesWithoutMarkOrBump()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string root = Path.Combine(_tempDir, "library-root");
+        string outside = Path.Combine(_tempDir, "outside-root");
+        Directory.CreateDirectory(root);
+        Directory.CreateDirectory(outside);
+        string source = Path.Combine(outside, "source.cbz");
+        string target = Path.Combine(root, "target.cbz");
+        byte[] bytes = "identical-source-outside"u8.ToArray();
+        await File.WriteAllBytesAsync(source, bytes, ct);
+        await File.WriteAllBytesAsync(target, bytes, ct);
+        OriginalArchiveIndex snapshot = OriginalArchiveIndex.FromEntries(
+            [],
+            isComplete: true,
+            libraryRoots: [root]
+        );
+        long versionBefore = MutationGateTestSupport.Version([root]);
+
+        await using LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
+            [root],
+            ct
+        );
+        bool deleted = ArchiveFileSafety.TryDeleteDuplicateFile(
+            source,
+            target,
+            _logger,
+            libraryRoot: root,
+            heldLibraryBatch: held,
+            protectedOriginals: snapshot,
+            cancellationToken: ct
+        );
+
+        Assert.False(deleted);
+        Assert.True(File.Exists(source));
+        Assert.True(File.Exists(target));
+        Assert.Equal(bytes, await File.ReadAllBytesAsync(source, ct));
+        Assert.Equal(bytes, await File.ReadAllBytesAsync(target, ct));
+        Assert.False(held.MutationStarted);
+        Assert.False(held.MutationVersionPublished);
+        Assert.Equal(versionBefore, MutationGateTestSupport.Version([root]));
+        AssertWarningLoggedContainingAll("duplicate source", "not strictly under library root");
+
+        await held.DisposeAsync();
+        Assert.False(held.MutationVersionPublished);
+        Assert.Equal(versionBefore, MutationGateTestSupport.Version([root]));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(root));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task TryDeleteDuplicateFile_LibraryGatedContract_SourceInsideRootTargetOutsideRefusesWithoutMarkOrBump()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string root = Path.Combine(_tempDir, "library-root");
+        string outside = Path.Combine(_tempDir, "outside-root");
+        Directory.CreateDirectory(root);
+        Directory.CreateDirectory(outside);
+        string source = Path.Combine(root, "source.cbz");
+        string target = Path.Combine(outside, "target.cbz");
+        byte[] bytes = "identical-target-outside"u8.ToArray();
+        await File.WriteAllBytesAsync(source, bytes, ct);
+        await File.WriteAllBytesAsync(target, bytes, ct);
+        OriginalArchiveIndex snapshot = OriginalArchiveIndex.FromEntries(
+            [],
+            isComplete: true,
+            libraryRoots: [root]
+        );
+        long versionBefore = MutationGateTestSupport.Version([root]);
+
+        await using LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
+            [root],
+            ct
+        );
+        bool deleted = ArchiveFileSafety.TryDeleteDuplicateFile(
+            source,
+            target,
+            _logger,
+            libraryRoot: root,
+            heldLibraryBatch: held,
+            protectedOriginals: snapshot,
+            cancellationToken: ct
+        );
+
+        Assert.False(deleted);
+        Assert.True(File.Exists(source));
+        Assert.True(File.Exists(target));
+        Assert.Equal(bytes, await File.ReadAllBytesAsync(source, ct));
+        Assert.Equal(bytes, await File.ReadAllBytesAsync(target, ct));
+        Assert.False(held.MutationStarted);
+        Assert.False(held.MutationVersionPublished);
+        Assert.Equal(versionBefore, MutationGateTestSupport.Version([root]));
+        AssertWarningLoggedContainingAll("preserved target", "not strictly under library root");
+
+        await held.DisposeAsync();
+        Assert.False(held.MutationVersionPublished);
+        Assert.Equal(versionBefore, MutationGateTestSupport.Version([root]));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(root));
     }
 
     [Fact]
@@ -1267,6 +1573,235 @@ public class ArchiveFileSafetyTests : IDisposable
         Assert.Equal(ArchiveMutationDecision.Proceed, decision.Action);
         Assert.Single(Directory.GetFiles(leftRoot));
         Assert.Empty(Directory.GetFiles(rightRoot));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task TryDeleteDuplicateFile_WithSeparateRoots_DeletesSourceAndPublishesBothVersions()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string sourceRoot = Path.Combine(_tempDir, "separate-source");
+        string targetRoot = Path.Combine(_tempDir, "separate-target");
+        Directory.CreateDirectory(sourceRoot);
+        Directory.CreateDirectory(targetRoot);
+        string source = Path.Combine(sourceRoot, "source.cbz");
+        string target = Path.Combine(targetRoot, "target.cbz");
+        byte[] bytes = "identical-separate-roots"u8.ToArray();
+        await File.WriteAllBytesAsync(source, bytes, ct);
+        await File.WriteAllBytesAsync(target, bytes, ct);
+        OriginalArchiveIndex snapshot = OriginalArchiveIndex.FromEntries(
+            [],
+            isComplete: true,
+            libraryRoots: [sourceRoot, targetRoot]
+        );
+        long sourceVersionBefore = MutationGateTestSupport.Version([sourceRoot]);
+        long targetVersionBefore = MutationGateTestSupport.Version([targetRoot]);
+
+        await using LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
+            [sourceRoot, targetRoot],
+            ct
+        );
+        bool deleted = ArchiveFileSafety.TryDeleteDuplicateFile(
+            source,
+            target,
+            _logger,
+            libraryRoot: targetRoot,
+            heldLibraryBatch: held,
+            protectedOriginals: snapshot,
+            cancellationToken: ct,
+            sourceRoot: sourceRoot,
+            preservedTargetRoot: targetRoot
+        );
+
+        Assert.True(deleted);
+        Assert.False(File.Exists(source));
+        Assert.True(File.Exists(target));
+        Assert.Equal(bytes, await File.ReadAllBytesAsync(target, ct));
+        Assert.True(held.MutationStarted);
+        Assert.False(held.MutationVersionPublished);
+        Assert.Equal(sourceVersionBefore, MutationGateTestSupport.Version([sourceRoot]));
+        Assert.Equal(targetVersionBefore, MutationGateTestSupport.Version([targetRoot]));
+
+        await held.DisposeAsync();
+        Assert.True(held.MutationVersionPublished);
+        Assert.Equal(sourceVersionBefore + 1, MutationGateTestSupport.Version([sourceRoot]));
+        Assert.Equal(targetVersionBefore + 1, MutationGateTestSupport.Version([targetRoot]));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task TryDeleteDuplicateFile_WithSeparateRoots_RefusesPathsOutsideDeclaredRoots()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string sourceRoot = Path.Combine(_tempDir, "declared-source");
+        string targetRoot = Path.Combine(_tempDir, "declared-target");
+        Directory.CreateDirectory(sourceRoot);
+        Directory.CreateDirectory(targetRoot);
+        string source = Path.Combine(sourceRoot, "source.cbz");
+        string target = Path.Combine(targetRoot, "target.cbz");
+        byte[] bytes = "identical-outside-declared"u8.ToArray();
+        await File.WriteAllBytesAsync(source, bytes, ct);
+        await File.WriteAllBytesAsync(target, bytes, ct);
+        OriginalArchiveIndex snapshot = OriginalArchiveIndex.FromEntries(
+            [],
+            isComplete: true,
+            libraryRoots: [sourceRoot, targetRoot]
+        );
+        long sourceVersionBefore = MutationGateTestSupport.Version([sourceRoot]);
+        long targetVersionBefore = MutationGateTestSupport.Version([targetRoot]);
+
+        await using LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
+            [sourceRoot, targetRoot],
+            ct
+        );
+
+        Assert.False(
+            ArchiveFileSafety.TryDeleteDuplicateFile(
+                target,
+                target,
+                _logger,
+                libraryRoot: targetRoot,
+                heldLibraryBatch: held,
+                protectedOriginals: snapshot,
+                cancellationToken: ct,
+                sourceRoot: sourceRoot,
+                preservedTargetRoot: targetRoot
+            )
+        );
+        Assert.False(
+            ArchiveFileSafety.TryDeleteDuplicateFile(
+                source,
+                source,
+                _logger,
+                libraryRoot: sourceRoot,
+                heldLibraryBatch: held,
+                protectedOriginals: snapshot,
+                cancellationToken: ct,
+                sourceRoot: sourceRoot,
+                preservedTargetRoot: targetRoot
+            )
+        );
+        Assert.False(
+            ArchiveFileSafety.TryDeleteDuplicateFile(
+                source,
+                target,
+                _logger,
+                libraryRoot: targetRoot,
+                heldLibraryBatch: held,
+                protectedOriginals: OriginalArchiveIndex.FromEntries(
+                    [],
+                    isComplete: true,
+                    libraryRoots: [sourceRoot]
+                ),
+                cancellationToken: ct,
+                sourceRoot: sourceRoot,
+                preservedTargetRoot: targetRoot
+            )
+        );
+
+        Assert.True(File.Exists(source));
+        Assert.True(File.Exists(target));
+        Assert.Equal(bytes, await File.ReadAllBytesAsync(source, ct));
+        Assert.Equal(bytes, await File.ReadAllBytesAsync(target, ct));
+        Assert.False(held.MutationStarted);
+        Assert.False(held.MutationVersionPublished);
+        Assert.Equal(sourceVersionBefore, MutationGateTestSupport.Version([sourceRoot]));
+        Assert.Equal(targetVersionBefore, MutationGateTestSupport.Version([targetRoot]));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task TryDeleteDuplicateFile_WithSeparateOverlappingRoots_RefusesWithoutMarkOrBump()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string sourceRoot = Path.Combine(_tempDir, "overlap-source");
+        string targetRoot = Path.Combine(sourceRoot, "upscaled");
+        Directory.CreateDirectory(sourceRoot);
+        Directory.CreateDirectory(targetRoot);
+        string source = Path.Combine(sourceRoot, "source.cbz");
+        string target = Path.Combine(targetRoot, "target.cbz");
+        byte[] bytes = "identical-overlap"u8.ToArray();
+        await File.WriteAllBytesAsync(source, bytes, ct);
+        await File.WriteAllBytesAsync(target, bytes, ct);
+        OriginalArchiveIndex snapshot = OriginalArchiveIndex.FromEntries(
+            [],
+            isComplete: true,
+            libraryRoots: [sourceRoot, targetRoot]
+        );
+        long versionBefore = MutationGateTestSupport.Version([sourceRoot, targetRoot]);
+
+        await using LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
+            [sourceRoot, targetRoot],
+            ct
+        );
+        bool deleted = ArchiveFileSafety.TryDeleteDuplicateFile(
+            source,
+            target,
+            _logger,
+            libraryRoot: targetRoot,
+            heldLibraryBatch: held,
+            protectedOriginals: snapshot,
+            cancellationToken: ct,
+            sourceRoot: sourceRoot,
+            preservedTargetRoot: targetRoot
+        );
+
+        Assert.False(deleted);
+        Assert.True(File.Exists(source));
+        Assert.True(File.Exists(target));
+        Assert.False(held.MutationStarted);
+        Assert.False(held.MutationVersionPublished);
+        Assert.Equal(versionBefore, MutationGateTestSupport.Version([sourceRoot, targetRoot]));
+        AssertWarningLoggedContainingAll("overlap or alias");
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task TryDeleteDuplicateFile_WithSeparateRootsAndAliasedFiles_RefusesWithoutMarkOrBump()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string sourceRoot = Path.Combine(_tempDir, "alias-source");
+        string targetRoot = Path.Combine(_tempDir, "alias-target");
+        Directory.CreateDirectory(sourceRoot);
+        Directory.CreateDirectory(targetRoot);
+        string source = Path.Combine(sourceRoot, "source.cbz");
+        string target = Path.Combine(targetRoot, "target.cbz");
+        byte[] bytes = "identical-file-alias"u8.ToArray();
+        await File.WriteAllBytesAsync(source, bytes, ct);
+        if (!TryCreateLink(() => File.CreateSymbolicLink(target, source)))
+        {
+            Assert.Skip("Symbolic links are not supported in this environment.");
+        }
+
+        OriginalArchiveIndex snapshot = OriginalArchiveIndex.FromEntries(
+            [],
+            isComplete: true,
+            libraryRoots: [sourceRoot, targetRoot]
+        );
+        long versionBefore = MutationGateTestSupport.Version([sourceRoot, targetRoot]);
+
+        await using LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
+            [sourceRoot, targetRoot],
+            ct
+        );
+        bool deleted = ArchiveFileSafety.TryDeleteDuplicateFile(
+            source,
+            target,
+            _logger,
+            libraryRoot: targetRoot,
+            heldLibraryBatch: held,
+            protectedOriginals: snapshot,
+            cancellationToken: ct,
+            sourceRoot: sourceRoot,
+            preservedTargetRoot: targetRoot
+        );
+
+        Assert.False(deleted);
+        Assert.True(File.Exists(source));
+        Assert.True(File.Exists(target));
+        Assert.False(held.MutationStarted);
+        Assert.False(held.MutationVersionPublished);
+        Assert.Equal(versionBefore, MutationGateTestSupport.Version([sourceRoot, targetRoot]));
     }
 
     private static bool TryCreateLink(Action create)

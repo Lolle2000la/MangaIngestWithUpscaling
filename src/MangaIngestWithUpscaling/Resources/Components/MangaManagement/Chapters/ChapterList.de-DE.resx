@@ -238,17 +238,11 @@
   <data name="Snackbar_RevertMergedChapter_Failure" xml:space="preserve">
     <value>Fehler beim Zurücksetzen des zusammengeführten Kapitels. Überprüfen Sie die Protokolle für weitere Informationen.</value>
   </data>
-  <data name="Snackbar_DeleteFile_Failure" xml:space="preserve">
-    <value>Fehler beim Löschen von {0}. Überprüfen Sie die Protokolle für weitere Informationen.</value>
-  </data>
   <data name="Snackbar_UpscalerProfileNotSet" xml:space="preserve">
     <value>Upscaler-Profil für diese Bibliothek/Manga nicht gesetzt.</value>
   </data>
   <data name="Snackbar_UpscaledLibraryPathNotSet" xml:space="preserve">
     <value>Pfad zur hochskalierten Bibliothek für diese Bibliothek nicht gesetzt.</value>
-  </data>
-  <data name="Snackbar_DeleteUpscaledFile_Failure" xml:space="preserve">
-    <value>Fehler beim Löschen der hochskalierten Datei {0}. Überprüfen Sie die Protokolle für weitere Informationen.</value>
   </data>
   <data name="Snackbar_InvalidFileName" xml:space="preserve">
     <value>Der neue Name enthält ungültige Zeichen.</value>

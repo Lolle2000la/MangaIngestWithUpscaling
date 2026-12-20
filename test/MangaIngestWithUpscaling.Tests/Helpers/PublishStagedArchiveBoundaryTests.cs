@@ -47,7 +47,10 @@ public class PublishStagedArchiveBoundaryTests : IDisposable
             stagedPath,
             destinationPath,
             _root,
-            OriginalArchiveIndex.FromEntries(Array.Empty<OriginalArchiveEntry>()),
+            OriginalArchiveIndex.FromEntries(
+                Array.Empty<OriginalArchiveEntry>(),
+                libraryRoots: [_root]
+            ),
             OwnerChapterId: 1,
             (_, _) =>
                 Task.FromResult(
@@ -103,7 +106,10 @@ public class PublishStagedArchiveBoundaryTests : IDisposable
             stagedPath,
             destinationPath,
             _root,
-            OriginalArchiveIndex.FromEntries(Array.Empty<OriginalArchiveEntry>()),
+            OriginalArchiveIndex.FromEntries(
+                Array.Empty<OriginalArchiveEntry>(),
+                libraryRoots: [_root]
+            ),
             OwnerChapterId: 1,
             (_, _) => Task.FromResult(ArchivePublishTargetDecision.ReplaceVerifiedPrevious())
         );

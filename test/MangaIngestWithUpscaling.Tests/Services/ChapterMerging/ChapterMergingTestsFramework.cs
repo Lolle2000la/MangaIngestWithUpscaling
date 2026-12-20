@@ -892,7 +892,10 @@ public class ChapterPartMergerTests : IDisposable
         string protectedOutput = Path.Combine(_tempDir, "Chapter 1.cbz");
         var guard = new MergePublishGuard(
             _tempDir,
-            OriginalArchiveIndex.FromEntries([new OriginalArchiveEntry(99, protectedOutput)])
+            OriginalArchiveIndex.FromEntries(
+                [new OriginalArchiveEntry(99, protectedOutput)],
+                libraryRoots: [_tempDir]
+            )
         );
 
         await Assert.ThrowsAsync<InvalidOperationException>(() =>

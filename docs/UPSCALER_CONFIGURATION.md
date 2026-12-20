@@ -274,6 +274,14 @@ Both belonged to the removed Python backend, not to the ONNX model set.
 
 ---
 
+## Library integrity scanning and upscaler profiles
+
+The library integrity scanner groups discovered original and upscaled archives by canonical chapter path. For groups whose persisted chapter rows already match the files on disk ("known healthy" groups), the scan skips profile archive probing: it does not call `DetectUpscaledFileAsync` and does not read `upscaler.json` from the upscaled archive just to detect a profile. Archive enumeration and ComicInfo metadata reads still happen elsewhere in the scan (for example when enumerating files with `FindAllChaptersAt`), so a healthy scan is not completely free of archive reads. If such a healthy upscaled row has a `null` stored upscaler profile (for example an imported archive or a row created without a profile), profile detection is deferred until that group actually enters the slow drift-repair/detection path; the read-only healthy scan leaves the row and archive untouched.
+
+Groups that are drifted or unknown still use the normal detection path, which reads `upscaler.json` from the upscaled archive. An upscaled archive with no `upscaler.json` or no detectable profile yields a null profile; it is not treated as orphaned merely because the profile is missing. Profile detection and repair happen only when a group needs slow-path reconciliation. Repeated drifted or failed orphan groups update the scanner's chapter snapshot incrementally (targeted keys/rows) instead of reloading the full chapter table for each group, so reconciliation work scales with the number of groups rather than groups multiplied by library size.
+
+---
+
 ## See Also
 
 - [GPU Backend Configuration](GPU_BACKEND_CONFIGURATION.md) — auto-detection details and supported execution providers

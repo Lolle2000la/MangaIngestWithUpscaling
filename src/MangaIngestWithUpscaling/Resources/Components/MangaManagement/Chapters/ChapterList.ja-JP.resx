@@ -241,12 +241,6 @@
   <data name="Snackbar_ChapterNotMergeable" xml:space="preserve">
     <value>選択されたチャプターは結合可能なグループの一部ではありません。</value>
   </data>
-  <data name="Snackbar_DeleteFile_Failure" xml:space="preserve">
-    <value>{0} の削除に失敗しました。詳細についてはログを確認してください。</value>
-  </data>
-  <data name="Snackbar_DeleteUpscaledFile_Failure" xml:space="preserve">
-    <value>アップスケールされた {0} の削除に失敗しました。詳細についてはログを確認してください。</value>
-  </data>
   <data name="Snackbar_InvalidFileName" xml:space="preserve">
     <value>新しい名前に無効な文字が含まれています。</value>
   </data>

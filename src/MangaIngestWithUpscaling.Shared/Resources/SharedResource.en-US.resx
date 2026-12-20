@@ -133,4 +133,40 @@
   <data name="CompressionFormat_Jpg" xml:space="preserve">
     <value>JPEG</value>
   </data>
+  <data name="Error_DeleteChapter" xml:space="preserve">
+    <value>Error: failed to delete chapter {0}: {1}</value>
+  </data>
+  <data name="Error_DeleteManga" xml:space="preserve">
+    <value>Error: failed to delete manga {0}: {1}</value>
+  </data>
+  <data name="Error_DeleteFile" xml:space="preserve">
+    <value>Error: the {0} file of chapter {1} was not deleted ({2}): {3}</value>
+  </data>
+  <data name="Error_RowNotRemoved" xml:space="preserve">
+    <value>the chapter row was not removed</value>
+  </data>
+  <data name="Error_MangaRowNotRemoved" xml:space="preserve">
+    <value>the manga row was not removed</value>
+  </data>
+  <data name="Error_NoReason" xml:space="preserve">
+    <value>no reason was provided</value>
+  </data>
+  <data name="Error_UnknownFailure" xml:space="preserve">
+    <value>the deletion did not complete successfully</value>
+  </data>
+  <data name="FileKind_Normal" xml:space="preserve">
+    <value>original</value>
+  </data>
+  <data name="FileKind_Upscaled" xml:space="preserve">
+    <value>upscaled</value>
+  </data>
+  <data name="FileStatus_PreservedRefused" xml:space="preserve">
+    <value>preserved because deletion was refused</value>
+  </data>
+  <data name="FileStatus_PreservedForRecovery" xml:space="preserve">
+    <value>preserved for recovery</value>
+  </data>
+  <data name="FileStatus_Failed" xml:space="preserve">
+    <value>deletion failed</value>
+  </data>
 </root>

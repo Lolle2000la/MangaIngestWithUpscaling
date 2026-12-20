@@ -22,7 +22,8 @@ public sealed record MergePublishGuard(
     OriginalArchiveIndex? ProtectedOriginals,
     int OwnerChapterId = 0,
     bool OperationTargetsOwnOriginal = false,
-    Func<CancellationToken, Task<OriginalArchiveIndex>>? ReloadProtectedOriginals = null
+    Func<CancellationToken, Task<OriginalArchiveIndex>>? ReloadProtectedOriginals = null,
+    IReadOnlyCollection<string?>? LibraryRoots = null
 );
 
 /// <summary>
@@ -67,6 +68,16 @@ public interface IChapterPartMergerGuarded : IChapterPartMerger
         Func<FoundChapter, string>? getActualFilePath,
         CancellationToken cancellationToken,
         MergePublishGuard? publishGuard
+    );
+
+    Task<List<FoundChapter>> RestoreChapterPartsAsync(
+        string mergedChapterPath,
+        List<OriginalChapterPart> originalParts,
+        string outputDirectory,
+        CancellationToken cancellationToken,
+        MergePublishGuard? restoreGuard,
+        LibraryMutationBatch? heldLibraryBatch = null,
+        OriginalArchiveIndex? heldOriginals = null
     );
 }
 
@@ -825,6 +836,17 @@ public partial class ChapterPartMerger(
         string mergedFileName = GenerateMergedFileName(chapterParts.First(), baseChapterNumber);
         string finalMergedFilePath = Path.Combine(outputPath, mergedFileName);
 
+        string?[] mutationLibraryRoots = publishGuard is null
+            ? []
+            : (
+                publishGuard.LibraryRoots is { Count: > 0 }
+                    ? publishGuard.LibraryRoots.Where(r => !string.IsNullOrWhiteSpace(r))
+                    : [publishGuard.LibraryRoot]
+            )
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+
+        LibraryMutationSession? acquiredLibrarySession = null;
         if (publishGuard is not null)
         {
             if (
@@ -858,7 +880,58 @@ public partial class ChapterPartMerger(
 
             finalMergedFilePath = validatedOutput;
             outputPath = Path.GetDirectoryName(finalMergedFilePath) ?? outputPath;
+
+            // Acquire the library gate before any temp-sibling write or chapter gate, validate a
+            // fresh versioned root-covering index under that gate, and evaluate the destination
+            // before creating any directory/temp so a refusal writes and bumps nothing.
+            acquiredLibrarySession = await LibraryMutationSession.TryAcquireAsync(
+                mutationLibraryRoots,
+                publishGuard.ProtectedOriginals,
+                ct =>
+                    ChapterMergeLibraryMutation.LoadFreshUnderHeldGateAsync(
+                        publishGuard.ProtectedOriginals,
+                        mutationLibraryRoots,
+                        async reloadCt =>
+                            publishGuard.ReloadProtectedOriginals is null
+                                ? null
+                                : await publishGuard.ReloadProtectedOriginals(reloadCt),
+                        "publish merged chapter",
+                        logger,
+                        ct
+                    ),
+                logger,
+                cancellationToken
+            );
+            if (acquiredLibrarySession is null)
+            {
+                throw new InvalidOperationException(
+                    $"Refusing to publish merged chapter '{finalMergedFilePath}': no complete fresh original archive index is available under the library mutation gate. No files were changed."
+                );
+            }
+
+            try
+            {
+                ArchiveDecision guardedDecision = acquiredLibrarySession.Index.Evaluate(
+                    finalMergedFilePath,
+                    publishGuard.OwnerChapterId,
+                    publishGuard.OperationTargetsOwnOriginal,
+                    logger
+                );
+                if (guardedDecision.Action != ArchiveMutationDecision.Proceed)
+                {
+                    throw new InvalidOperationException(
+                        $"Refusing to publish merged chapter '{finalMergedFilePath}': {guardedDecision.Reason}. No files were changed."
+                    );
+                }
+            }
+            catch
+            {
+                await acquiredLibrarySession.DisposeAsync();
+                throw;
+            }
         }
+
+        await using LibraryMutationSession? librarySession = acquiredLibrarySession;
 
         logger.LogInformation(
             "Attempting to create merged file: {MergedFileName} at path: {MergedFilePath}",
@@ -892,11 +965,18 @@ public partial class ChapterPartMerger(
 
         // Build the replacement beside the destination so the publish is a same-directory rename,
         // never a cross-device copy from the system temp directory.
+        if (librarySession is not null && !Directory.Exists(outputPath))
+        {
+            librarySession.MarkMutationStarting();
+        }
+
         Directory.CreateDirectory(outputPath);
         string tempMergedFilePath = TempSiblingPath.For(finalMergedFilePath, "merge");
 
         try
         {
+            // The sibling temp sweep/create and every later write are destructive library mutations.
+            librarySession?.MarkMutationStarting();
             using AtomicFileReplacement replacement = AtomicFileReplacement.BeginWithTempPath(
                 finalMergedFilePath,
                 tempMergedFilePath,
@@ -1118,29 +1198,33 @@ public partial class ChapterPartMerger(
 
             if (publishGuard is not null)
             {
-                OriginalArchiveIndex? protectedOriginals = publishGuard.ProtectedOriginals;
-                if (protectedOriginals is null || protectedOriginals.IsStale)
+                OriginalArchiveIndex? protectedOriginals = librarySession!.Index;
+                if (
+                    !ChapterMergeLibraryMutation.IsVersionedAndCurrentCovering(
+                        protectedOriginals,
+                        mutationLibraryRoots
+                    )
+                )
                 {
-                    if (publishGuard.ReloadProtectedOriginals is not null)
-                    {
-                        protectedOriginals = await publishGuard.ReloadProtectedOriginals(
-                            cancellationToken
-                        );
-                    }
+                    protectedOriginals = publishGuard.ReloadProtectedOriginals is null
+                        ? null
+                        : await publishGuard.ReloadProtectedOriginals(cancellationToken);
                 }
 
                 if (
                     protectedOriginals is null
-                    || !protectedOriginals.IsComplete
-                    || protectedOriginals.IsStale
+                    || !ChapterMergeLibraryMutation.IsVersionedAndCurrentCovering(
+                        protectedOriginals,
+                        mutationLibraryRoots
+                    )
                 )
                 {
                     throw new InvalidOperationException(
-                        $"Refusing to publish merged chapter '{finalMergedFilePath}': the original archive index is incomplete or stale ({protectedOriginals?.FailureReason ?? "reload failed"}). No files were changed."
+                        $"Refusing to publish merged chapter '{finalMergedFilePath}': the original archive index is incomplete, stale or pre-epoch ({protectedOriginals?.FailureReason ?? "reload failed"}). No files were changed."
                     );
                 }
 
-                ArchiveDecision decision = protectedOriginals.Evaluate(
+                ArchiveDecision decision = protectedOriginals!.Evaluate(
                     finalMergedFilePath,
                     publishGuard.OwnerChapterId,
                     publishGuard.OperationTargetsOwnOriginal,
@@ -1205,6 +1289,12 @@ public partial class ChapterPartMerger(
                 );
             }
 
+            if (librarySession is not null)
+            {
+                librarySession.Index.Invalidate();
+                publishGuard?.ProtectedOriginals?.Invalidate();
+            }
+
             logger.LogDebug(
                 "Published merged file from sibling temp to final path: {FinalPath}",
                 finalMergedFilePath
@@ -1227,6 +1317,12 @@ public partial class ChapterPartMerger(
         }
         catch (Exception ex)
         {
+            if (librarySession?.Batch.MutationStarted == true)
+            {
+                librarySession.Index.Invalidate();
+                publishGuard?.ProtectedOriginals?.Invalidate();
+            }
+
             logger.LogError(
                 ex,
                 "Failed to merge chapter parts into {MergedFileName}. Cleaning up temporary files.",
@@ -1236,11 +1332,49 @@ public partial class ChapterPartMerger(
         }
     }
 
-    public async Task<List<FoundChapter>> RestoreChapterPartsAsync(
+    public Task<List<FoundChapter>> RestoreChapterPartsAsync(
         string mergedChapterPath,
         List<OriginalChapterPart> originalParts,
         string outputDirectory,
         CancellationToken cancellationToken = default
+    ) =>
+        RestoreChapterPartsCoreAsync(
+            mergedChapterPath,
+            originalParts,
+            outputDirectory,
+            cancellationToken,
+            restoreGuard: null,
+            heldLibraryBatch: null,
+            heldOriginals: null
+        );
+
+    public Task<List<FoundChapter>> RestoreChapterPartsAsync(
+        string mergedChapterPath,
+        List<OriginalChapterPart> originalParts,
+        string outputDirectory,
+        CancellationToken cancellationToken,
+        MergePublishGuard? restoreGuard,
+        LibraryMutationBatch? heldLibraryBatch = null,
+        OriginalArchiveIndex? heldOriginals = null
+    ) =>
+        RestoreChapterPartsCoreAsync(
+            mergedChapterPath,
+            originalParts,
+            outputDirectory,
+            cancellationToken,
+            restoreGuard,
+            heldLibraryBatch,
+            heldOriginals
+        );
+
+    private async Task<List<FoundChapter>> RestoreChapterPartsCoreAsync(
+        string mergedChapterPath,
+        List<OriginalChapterPart> originalParts,
+        string outputDirectory,
+        CancellationToken cancellationToken,
+        MergePublishGuard? restoreGuard,
+        LibraryMutationBatch? heldLibraryBatch,
+        OriginalArchiveIndex? heldOriginals
     )
     {
         if (
@@ -1258,6 +1392,197 @@ public partial class ChapterPartMerger(
             );
         }
 
+        string?[] restoreLibraryRoots = restoreGuard is null
+            ? []
+            : (
+                restoreGuard.LibraryRoots is { Count: > 0 }
+                    ? restoreGuard.LibraryRoots.Where(r => !string.IsNullOrWhiteSpace(r))
+                    : [restoreGuard.LibraryRoot]
+            )
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+        LibraryMutationSession? ownedLibrarySession = null;
+        LibraryMutationBatch? activeLibraryBatch = heldLibraryBatch;
+        OriginalArchiveIndex? restoreOriginals = heldOriginals ?? restoreGuard?.ProtectedOriginals;
+
+        try
+        {
+            if (restoreGuard is not null)
+            {
+                if (
+                    string.IsNullOrWhiteSpace(restoreGuard.LibraryRoot)
+                    || !ArchiveFileSafety.IsStrictlyUnderDirectory(
+                        normalizedOutputDirectory,
+                        restoreGuard.LibraryRoot
+                    )
+                )
+                {
+                    throw new InvalidOperationException(
+                        $"Refusing to restore chapter parts into '{normalizedOutputDirectory}': the output directory is not strictly inside the library root '{restoreGuard.LibraryRoot}'. No files were changed."
+                    );
+                }
+
+                if (heldLibraryBatch is not null)
+                {
+                    if (!heldLibraryBatch.Covers(restoreGuard.LibraryRoot))
+                    {
+                        throw new InvalidOperationException(
+                            $"Refusing to restore chapter parts into '{normalizedOutputDirectory}': the held library mutation batch does not cover library root '{restoreGuard.LibraryRoot}'. No files were changed."
+                        );
+                    }
+                }
+                else
+                {
+                    ownedLibrarySession = await LibraryMutationSession.TryAcquireAsync(
+                        restoreLibraryRoots,
+                        restoreGuard.ProtectedOriginals,
+                        ct =>
+                            ChapterMergeLibraryMutation.LoadFreshUnderHeldGateAsync(
+                                restoreGuard.ProtectedOriginals,
+                                restoreLibraryRoots,
+                                async reloadCt =>
+                                    restoreGuard.ReloadProtectedOriginals is null
+                                        ? null
+                                        : await restoreGuard.ReloadProtectedOriginals(reloadCt),
+                                "restore chapter parts",
+                                logger,
+                                ct
+                            ),
+                        logger,
+                        cancellationToken
+                    );
+                    if (ownedLibrarySession is null)
+                    {
+                        throw new InvalidOperationException(
+                            $"Refusing to restore chapter parts into '{normalizedOutputDirectory}': no complete fresh original archive index is available under the library mutation gate. No files were changed."
+                        );
+                    }
+
+                    activeLibraryBatch = ownedLibrarySession.Batch;
+                    restoreOriginals = ownedLibrarySession.Index;
+                }
+
+                if (restoreOriginals is null)
+                {
+                    if (
+                        heldLibraryBatch is not null
+                        && restoreGuard.ReloadProtectedOriginals is not null
+                    )
+                    {
+                        restoreOriginals = await restoreGuard.ReloadProtectedOriginals(
+                            cancellationToken
+                        );
+                    }
+
+                    if (
+                        restoreOriginals is null
+                        || !ChapterMergeLibraryMutation.IsVersionedAndCurrentCovering(
+                            restoreOriginals,
+                            restoreLibraryRoots
+                        )
+                    )
+                    {
+                        throw new InvalidOperationException(
+                            $"Refusing to restore chapter parts into '{normalizedOutputDirectory}': the original archive index is incomplete, stale or pre-epoch. No files were changed."
+                        );
+                    }
+                }
+                else if (
+                    !ChapterMergeLibraryMutation.IsVersionedAndCurrentCovering(
+                        restoreOriginals,
+                        restoreLibraryRoots
+                    )
+                )
+                {
+                    OriginalArchiveIndex? reloaded = restoreGuard.ReloadProtectedOriginals is null
+                        ? null
+                        : await restoreGuard.ReloadProtectedOriginals(cancellationToken);
+                    if (
+                        reloaded is null
+                        || !ChapterMergeLibraryMutation.IsVersionedAndCurrentCovering(
+                            reloaded,
+                            restoreLibraryRoots
+                        )
+                    )
+                    {
+                        throw new InvalidOperationException(
+                            $"Refusing to restore chapter parts into '{normalizedOutputDirectory}': no complete fresh original archive index is available under the library mutation gate. No files were changed."
+                        );
+                    }
+
+                    restoreOriginals = reloaded;
+                }
+
+                // Validate every restored destination path and its protected-original protection under
+                // the held library gate before any staging temp/directory write can happen.
+                foreach (OriginalChapterPart originalPart in originalParts)
+                {
+                    if (
+                        !ChapterArchivePath.TryResolveForMutation(
+                            normalizedOutputDirectory,
+                            originalPart.FileName,
+                            out string guardedPartPath,
+                            out string guardedPathError
+                        )
+                    )
+                    {
+                        throw new InvalidOperationException(
+                            $"Refusing to restore chapter part '{originalPart.FileName}': {guardedPathError}. No files were changed."
+                        );
+                    }
+
+                    ArchiveDecision preDecision = restoreOriginals!.Evaluate(
+                        guardedPartPath,
+                        restoreGuard.OwnerChapterId,
+                        restoreGuard.OperationTargetsOwnOriginal,
+                        logger
+                    );
+                    if (preDecision.Action != ArchiveMutationDecision.Proceed)
+                    {
+                        throw new InvalidOperationException(
+                            $"Refusing to restore chapter part '{guardedPartPath}': {preDecision.Reason}. No files were changed."
+                        );
+                    }
+                }
+            }
+
+            return await RestoreChapterPartsLoopAsync(
+                mergedChapterPath,
+                originalParts,
+                normalizedOutputDirectory,
+                cancellationToken,
+                restoreGuard,
+                activeLibraryBatch,
+                restoreOriginals,
+                restoreLibraryRoots
+            );
+        }
+        finally
+        {
+            if (activeLibraryBatch?.MutationStarted == true)
+            {
+                restoreGuard?.ProtectedOriginals?.Invalidate();
+                restoreOriginals?.Invalidate();
+            }
+
+            if (ownedLibrarySession is not null)
+            {
+                await ownedLibrarySession.DisposeAsync();
+            }
+        }
+    }
+
+    private async Task<List<FoundChapter>> RestoreChapterPartsLoopAsync(
+        string mergedChapterPath,
+        List<OriginalChapterPart> originalParts,
+        string normalizedOutputDirectory,
+        CancellationToken cancellationToken,
+        MergePublishGuard? restoreGuard,
+        LibraryMutationBatch? activeLibraryBatch,
+        OriginalArchiveIndex? restoreOriginals,
+        string?[] restoreLibraryRoots
+    )
+    {
         var restoredChapters = new List<FoundChapter>();
 
         await using (
@@ -1285,13 +1610,11 @@ public partial class ChapterPartMerger(
 
                 // Build the restored part in a sibling staging temp and publish it exclusively;
                 // the live path is never opened for writing, so an existing part is preserved and
-                // a failure cannot leave a truncated/partial live archive.
-                using AtomicFileReplacement replacement = AtomicFileReplacement.Begin(
-                    partPath,
-                    "restore",
-                    logger
-                );
-                string stagedPartPath = replacement.TempPath;
+                // a failure cannot leave a truncated/partial live archive. The staging temp name is
+                // fixed before the gate so the gate covers both paths, while the stale-temp sweep
+                // (a destructive write in the library directory) happens only after the chapter gate
+                // is held and the library mutation batch is marked.
+                string stagedPartPath = TempSiblingPath.For(partPath, "restore");
 
                 using IDisposable gate = await ChapterArchiveWriteGate.AcquireExclusiveAsync(
                     [partPath, stagedPartPath],
@@ -1315,6 +1638,57 @@ public partial class ChapterPartMerger(
                         $"Refusing to restore chapter part '{partPath}': the staging path '{stagedPartPath}' already exists."
                     );
                 }
+
+                if (restoreGuard is not null)
+                {
+                    if (
+                        restoreOriginals is null
+                        || !ChapterMergeLibraryMutation.IsVersionedAndCurrentCovering(
+                            restoreOriginals,
+                            restoreLibraryRoots
+                        )
+                    )
+                    {
+                        restoreOriginals = restoreGuard.ReloadProtectedOriginals is null
+                            ? null
+                            : await restoreGuard.ReloadProtectedOriginals(cancellationToken);
+                    }
+
+                    if (
+                        restoreOriginals is null
+                        || !ChapterMergeLibraryMutation.IsVersionedAndCurrentCovering(
+                            restoreOriginals,
+                            restoreLibraryRoots
+                        )
+                    )
+                    {
+                        throw new InvalidOperationException(
+                            $"Refusing to restore chapter part '{partPath}': the original archive index is incomplete, stale or pre-epoch. No files were changed."
+                        );
+                    }
+
+                    ArchiveDecision lockedRestoreDecision = restoreOriginals!.Evaluate(
+                        partPath,
+                        restoreGuard.OwnerChapterId,
+                        restoreGuard.OperationTargetsOwnOriginal,
+                        logger
+                    );
+                    if (lockedRestoreDecision.Action != ArchiveMutationDecision.Proceed)
+                    {
+                        throw new InvalidOperationException(
+                            $"Refusing to restore chapter part '{partPath}': {lockedRestoreDecision.Reason}. No files were changed."
+                        );
+                    }
+                }
+
+                // Everything below (stale-temp sweep, staged write, exclusive publish) is a
+                // destructive library write for this part, so the held batch must be marked first.
+                activeLibraryBatch?.MarkMutationStarting();
+                using AtomicFileReplacement replacement = AtomicFileReplacement.BeginWithTempPath(
+                    partPath,
+                    stagedPartPath,
+                    logger
+                );
 
                 // Create the individual part CBZ in the staging temp.
                 await using (

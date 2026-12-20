@@ -1,5 +1,6 @@
 using System.Text;
 using MangaIngestWithUpscaling.Shared.Helpers;
+using MangaIngestWithUpscaling.Testing;
 using Microsoft.Extensions.Logging;
 
 namespace MangaIngestWithUpscaling.Helpers;
@@ -234,6 +235,66 @@ public static class ArchiveFileSafety
         ClassifyPathIdentity(left, right) == PathIdentity.Same;
 
     /// <summary>
+    /// Pre-resolved-candidate overload of <see cref="ClassifyPathIdentity" />. The candidate's
+    /// normalized and resolved forms are computed once by the caller and reused against many
+    /// other paths; the classification semantics (including case-only differences and
+    /// unverifiable inputs) are identical.
+    /// </summary>
+    internal static PathIdentity ClassifyPathIdentityWithPrecomputedCandidate(
+        string? candidatePath,
+        bool candidateNormalized,
+        string normalizedCandidate,
+        bool candidateResolved,
+        string resolvedCandidate,
+        string? otherPath
+    )
+    {
+        if (string.IsNullOrWhiteSpace(candidatePath) || string.IsNullOrWhiteSpace(otherPath))
+        {
+            return PathIdentity.Unknown;
+        }
+
+        try
+        {
+            if (
+                !candidateNormalized
+                || !PhysicalPathResolver.TryNormalizeFullPath(otherPath, out string normalizedOther)
+            )
+            {
+                return PathIdentity.Unknown;
+            }
+
+            if (string.Equals(normalizedCandidate, normalizedOther, StringComparison.Ordinal))
+            {
+                return PathIdentity.Same;
+            }
+
+            if (!candidateResolved || !TryResolvePhysicalPath(otherPath, out string resolvedOther))
+            {
+                return PathIdentity.Unknown;
+            }
+
+            if (string.Equals(resolvedCandidate, resolvedOther, StringComparison.Ordinal))
+            {
+                return PathIdentity.Same;
+            }
+
+            if (
+                !string.Equals(resolvedCandidate, resolvedOther, StringComparison.OrdinalIgnoreCase)
+            )
+            {
+                return PathIdentity.Different;
+            }
+
+            return ClassifyCaseOnlyDifference(resolvedCandidate, resolvedOther);
+        }
+        catch
+        {
+            return PathIdentity.Unknown;
+        }
+    }
+
+    /// <summary>
     /// Fail-closed "may be the same" check: true unless the paths are proven distinct directory
     /// entries. Null, invalid and unverifiable paths report true so callers never act destructively
     /// on an unverified identity.
@@ -331,6 +392,112 @@ public static class ArchiveFileSafety
     /// </summary>
     public static bool IsStrictlyUnderDirectory(string path, string root) =>
         IsUnderDirectoryCore(path, root, allowEqual: false);
+
+    /// <summary>
+    /// True only when both the normalized lexical path and the symlink-resolved physical path of
+    /// <paramref name="path" /> lie strictly under the corresponding normalized lexical and
+    /// resolved physical paths of <paramref name="root" />. A lexical/resolved mismatch or an
+    /// unresolvable path fails closed (returns false). Never throws.
+    /// </summary>
+    internal static bool IsStrictlyUnderDirectoryBothWays(string? path, string? root)
+    {
+        if (string.IsNullOrWhiteSpace(path) || string.IsNullOrWhiteSpace(root))
+        {
+            return false;
+        }
+
+        try
+        {
+            if (
+                !PhysicalPathResolver.TryNormalizeFullPath(path, out string normalizedPath)
+                || !PhysicalPathResolver.TryNormalizeFullPath(root, out string normalizedRoot)
+                || !IsUnderNormalizedDirectory(normalizedPath, normalizedRoot, allowEqual: false)
+            )
+            {
+                return false;
+            }
+
+            if (
+                !TryResolvePhysicalPath(path, out string resolvedPath)
+                || !TryResolvePhysicalPath(root, out string resolvedRoot)
+            )
+            {
+                return false;
+            }
+
+            return IsStrictlyUnderNormalizedDirectory(resolvedPath, resolvedRoot);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Strictly-under containment test over already-normalized lexical or resolved paths using the
+    /// same separator-boundary and platform-casing rules as <see cref="IsStrictlyUnderDirectory" />.
+    /// Never throws.
+    /// </summary>
+    internal static bool IsStrictlyUnderNormalizedDirectory(
+        string? normalizedPath,
+        string? normalizedRoot
+    )
+    {
+        if (string.IsNullOrWhiteSpace(normalizedPath) || string.IsNullOrWhiteSpace(normalizedRoot))
+        {
+            return false;
+        }
+
+        try
+        {
+            if (
+                !PhysicalPathResolver.TryNormalizeFullPath(normalizedPath, out string fullPath)
+                || !PhysicalPathResolver.TryNormalizeFullPath(normalizedRoot, out string fullRoot)
+            )
+            {
+                return false;
+            }
+
+            return IsUnderNormalizedDirectory(fullPath, fullRoot, allowEqual: false);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Same-or-under containment test over already-normalized lexical or resolved paths using the
+    /// same separator-boundary and platform-casing rules as <see cref="IsSameOrUnderDirectory" />.
+    /// Never throws.
+    /// </summary>
+    internal static bool IsSameOrUnderNormalizedDirectory(
+        string? normalizedPath,
+        string? normalizedRoot
+    )
+    {
+        if (string.IsNullOrWhiteSpace(normalizedPath) || string.IsNullOrWhiteSpace(normalizedRoot))
+        {
+            return false;
+        }
+
+        try
+        {
+            if (
+                !PhysicalPathResolver.TryNormalizeFullPath(normalizedPath, out string fullPath)
+                || !PhysicalPathResolver.TryNormalizeFullPath(normalizedRoot, out string fullRoot)
+            )
+            {
+                return false;
+            }
+
+            return IsUnderNormalizedDirectory(fullPath, fullRoot, allowEqual: true);
+        }
+        catch
+        {
+            return false;
+        }
+    }
 
     /// <summary>
     /// True when <paramref name="path" /> names an existing directory entry, including a symlink
@@ -557,12 +724,479 @@ public static class ArchiveFileSafety
     /// Any refusal or IO error preserves the bytes and returns false.
     /// </summary>
     /// <remarks>
-    /// The operation runs inside the alias-aware chapter write gate for the source and target, so a
-    /// concurrent writer cannot move the target between classification, byte comparison and delete.
-    /// Refuses (<see cref="PathIdentity.Same" />, <see cref="PathIdentity.PossibleAlias" /> or
-    /// <see cref="PathIdentity.Unknown" />) without mutating either entry.
+    ///     A duplicate deletion is a destructive library mutation, so the public contract requires a
+    ///     non-empty <paramref name="libraryRoot" />, a currently held covering
+    ///     <paramref name="heldLibraryBatch" /> (not disposed), and a current complete versioned
+    ///     <paramref name="protectedOriginals" /> snapshot covering that root; without them the call
+    ///     refuses before touching any file. Both the mutated source and the preserved target must
+    ///     also lie strictly under <paramref name="libraryRoot" /> in both their normalized lexical
+    ///     paths and their symlink-resolved physical paths; a path outside that covered root refuses
+    ///     before any mutation mark or version publication. Both paths are evaluated against the
+    ///     snapshot (using <paramref name="sourceProtection" /> and
+    ///     <paramref name="preservedTargetProtection" />) before and inside the alias-aware chapter
+    ///     write gate, and the held batch is marked immediately before the first write so the
+    ///     eventual disposal publishes its mutation version. Nothing here acquires the library gate:
+    ///     the caller owns the held batch and its publication.
     /// </remarks>
     public static bool TryDeleteDuplicateFile(
+        string sourcePath,
+        string preservedTargetPath,
+        ILogger logger,
+        string? libraryRoot,
+        LibraryMutationBatch? heldLibraryBatch,
+        OriginalArchiveIndex? protectedOriginals,
+        int ownerChapterId = 0,
+        ArchiveMutationProtectionMode sourceProtection = ArchiveMutationProtectionMode.Distinct,
+        ArchiveMutationProtectionMode? preservedTargetProtection = null,
+        bool invalidateProtectedOriginalsOnDelete = true,
+        CancellationToken cancellationToken = default,
+        string? sourceRoot = null,
+        string? preservedTargetRoot = null
+    )
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (
+            !ValidateDuplicateDeleteContext(
+                sourcePath,
+                preservedTargetPath,
+                libraryRoot,
+                heldLibraryBatch,
+                protectedOriginals,
+                out string? contextFailure,
+                sourceRoot,
+                preservedTargetRoot
+            )
+        )
+        {
+            logger.LogWarning(
+                "Refusing to delete duplicate archive {SourcePath}: {Reason}",
+                sourcePath,
+                contextFailure
+            );
+            return false;
+        }
+
+        ArchiveMutationProtectionMode targetProtection = preservedTargetProtection
+            ?? sourceProtection;
+        if (
+            !EvaluateDuplicateDeletePaths(
+                protectedOriginals!,
+                sourcePath,
+                preservedTargetPath,
+                ownerChapterId,
+                sourceProtection,
+                targetProtection,
+                logger,
+                out string? evaluationFailure
+            )
+        )
+        {
+            logger.LogWarning(
+                "Refusing to delete duplicate archive {SourcePath}: {Reason}",
+                sourcePath,
+                evaluationFailure
+            );
+            return false;
+        }
+
+        using IDisposable gate = ChapterArchiveWriteGate.Acquire([sourcePath, preservedTargetPath]);
+
+        if (
+            !ValidateDuplicateDeleteContext(
+                sourcePath,
+                preservedTargetPath,
+                libraryRoot,
+                heldLibraryBatch,
+                protectedOriginals,
+                out contextFailure,
+                sourceRoot,
+                preservedTargetRoot
+            )
+        )
+        {
+            logger.LogWarning(
+                "Refusing to delete duplicate archive {SourcePath} after acquiring the chapter write gate: {Reason}",
+                sourcePath,
+                contextFailure
+            );
+            return false;
+        }
+
+        if (
+            !EvaluateDuplicateDeletePaths(
+                protectedOriginals!,
+                sourcePath,
+                preservedTargetPath,
+                ownerChapterId,
+                sourceProtection,
+                targetProtection,
+                logger,
+                out evaluationFailure
+            )
+        )
+        {
+            logger.LogWarning(
+                "Refusing to delete duplicate archive {SourcePath} after acquiring the chapter write gate: {Reason}",
+                sourcePath,
+                evaluationFailure
+            );
+            return false;
+        }
+
+        bool deleted = TryDeleteDuplicateFileCore(
+            sourcePath,
+            preservedTargetPath,
+            logger,
+            File.Move,
+            File.Delete,
+            File.Exists,
+            FilesAreByteIdentical,
+            () => heldLibraryBatch!.MarkMutationStarting()
+        );
+        if (invalidateProtectedOriginalsOnDelete && (deleted || !File.Exists(sourcePath)))
+        {
+            protectedOriginals!.Invalidate();
+        }
+
+        return deleted;
+    }
+
+    internal static bool ValidateDuplicateDeleteContext(
+        string sourcePath,
+        string preservedTargetPath,
+        string? libraryRoot,
+        LibraryMutationBatch? heldLibraryBatch,
+        OriginalArchiveIndex? protectedOriginals,
+        out string? failureReason,
+        string? sourceRoot = null,
+        string? preservedTargetRoot = null
+    )
+    {
+        failureReason = null;
+        if (
+            string.IsNullOrWhiteSpace(libraryRoot)
+            && string.IsNullOrWhiteSpace(sourceRoot)
+            && string.IsNullOrWhiteSpace(preservedTargetRoot)
+        )
+        {
+            failureReason =
+                "a library root is required for a duplicate archive deletion so the library mutation gate and version are enforced";
+            return false;
+        }
+
+        string? effectiveSourceRoot = sourceRoot ?? libraryRoot;
+        string? effectiveTargetRoot = preservedTargetRoot ?? libraryRoot;
+        if (
+            !TryResolveDuplicateDeleteRoots(
+                effectiveSourceRoot,
+                effectiveTargetRoot,
+                out string normalizedSourceRoot,
+                out string normalizedTargetRoot,
+                out failureReason
+            )
+        )
+        {
+            return false;
+        }
+
+        if (heldLibraryBatch is null || heldLibraryBatch.IsDisposed)
+        {
+            failureReason =
+                "a held library mutation batch is required for a duplicate archive deletion";
+            return false;
+        }
+
+        if (
+            !heldLibraryBatch.Covers(normalizedSourceRoot)
+            || !heldLibraryBatch.Covers(normalizedTargetRoot)
+        )
+        {
+            string uncoveredRoot = !heldLibraryBatch.Covers(normalizedSourceRoot)
+                ? normalizedSourceRoot
+                : normalizedTargetRoot;
+            failureReason =
+                $"the held library mutation batch does not cover library root '{uncoveredRoot}'";
+            return false;
+        }
+
+        string[] requiredRoots = string.Equals(
+            normalizedSourceRoot,
+            normalizedTargetRoot,
+            StringComparison.OrdinalIgnoreCase
+        )
+            ? [normalizedSourceRoot]
+            : [normalizedSourceRoot, normalizedTargetRoot];
+        if (
+            !OriginalArchiveIndex.TryValidateVersionedSnapshot(
+                protectedOriginals,
+                requiredRoots,
+                out string? snapshotFailure
+            )
+        )
+        {
+            failureReason = snapshotFailure;
+            return false;
+        }
+
+        bool sourceUnderRoot =
+            !string.IsNullOrWhiteSpace(sourcePath)
+            && IsStrictlyUnderDirectoryBothWays(sourcePath, normalizedSourceRoot);
+        if (!sourceUnderRoot)
+        {
+            failureReason =
+                $"the duplicate source '{sourcePath}' is not strictly under library root '{normalizedSourceRoot}' in both its normalized lexical and symlink-resolved physical paths";
+            return false;
+        }
+
+        bool preservedTargetUnderRoot =
+            !string.IsNullOrWhiteSpace(preservedTargetPath)
+            && IsStrictlyUnderDirectoryBothWays(preservedTargetPath, normalizedTargetRoot);
+        if (!preservedTargetUnderRoot)
+        {
+            failureReason =
+                $"the preserved target '{preservedTargetPath}' is not strictly under library root '{normalizedTargetRoot}' in both its normalized lexical and symlink-resolved physical paths";
+            return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Resolves the duplicate-delete source root and preserved-target root. The existing
+    /// single-library-root contract passes the same root for both: an identical normalized pair is
+    /// accepted as one root. Any other pair must be valid, proven distinct, and neither root may
+    /// overlap or alias the other.
+    /// </summary>
+    internal static bool TryResolveDuplicateDeleteRoots(
+        string? sourceRoot,
+        string? preservedTargetRoot,
+        out string normalizedSourceRoot,
+        out string normalizedTargetRoot,
+        out string? failureReason
+    )
+    {
+        normalizedSourceRoot = string.Empty;
+        normalizedTargetRoot = string.Empty;
+        failureReason = null;
+        if (string.IsNullOrWhiteSpace(sourceRoot))
+        {
+            failureReason =
+                "a duplicate source library root is required for a duplicate archive deletion";
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(preservedTargetRoot))
+        {
+            failureReason =
+                "a preserved-target library root is required for a duplicate archive deletion";
+            return false;
+        }
+
+        if (!PhysicalPathResolver.TryNormalizeFullPath(sourceRoot, out normalizedSourceRoot))
+        {
+            failureReason = $"the duplicate source library root '{sourceRoot}' is not a valid path";
+            return false;
+        }
+
+        if (
+            !PhysicalPathResolver.TryNormalizeFullPath(
+                preservedTargetRoot,
+                out normalizedTargetRoot
+            )
+        )
+        {
+            failureReason =
+                $"the preserved-target library root '{preservedTargetRoot}' is not a valid path";
+            return false;
+        }
+
+        if (string.Equals(normalizedSourceRoot, normalizedTargetRoot, StringComparison.Ordinal))
+        {
+            normalizedTargetRoot = normalizedSourceRoot;
+            return true;
+        }
+
+        return TryValidateDistinctNonOverlappingRoots(
+            normalizedSourceRoot,
+            normalizedTargetRoot,
+            "duplicate source library root",
+            "preserved-target library root",
+            out normalizedSourceRoot,
+            out normalizedTargetRoot,
+            out failureReason
+        );
+    }
+
+    /// <summary>
+    /// Validates that two library roots are non-blank, valid, proven distinct, and neither is the
+    /// same as, under, or an alias of the other in either their normalized lexical or resolved
+    /// physical paths. Fails closed on any unverifiable or overlapping pair.
+    /// </summary>
+    internal static bool TryValidateDistinctNonOverlappingRoots(
+        string? firstRoot,
+        string? secondRoot,
+        string firstLabel,
+        string secondLabel,
+        out string normalizedFirstRoot,
+        out string normalizedSecondRoot,
+        out string? failureReason
+    )
+    {
+        normalizedFirstRoot = string.Empty;
+        normalizedSecondRoot = string.Empty;
+        failureReason = null;
+        if (string.IsNullOrWhiteSpace(firstRoot))
+        {
+            failureReason = $"a {firstLabel} is required for a duplicate archive deletion";
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(secondRoot))
+        {
+            failureReason = $"a {secondLabel} is required for a duplicate archive deletion";
+            return false;
+        }
+
+        if (!PhysicalPathResolver.TryNormalizeFullPath(firstRoot, out normalizedFirstRoot))
+        {
+            failureReason = $"the {firstLabel} '{firstRoot}' is not a valid path";
+            return false;
+        }
+
+        if (!PhysicalPathResolver.TryNormalizeFullPath(secondRoot, out normalizedSecondRoot))
+        {
+            failureReason = $"the {secondLabel} '{secondRoot}' is not a valid path";
+            return false;
+        }
+
+        PathIdentity identity = ClassifyPathIdentity(normalizedFirstRoot, normalizedSecondRoot);
+        if (identity != PathIdentity.Different)
+        {
+            failureReason =
+                $"the {firstLabel} '{firstRoot}' and {secondLabel} '{secondRoot}' are the same or could not be proven distinct ({identity})";
+            return false;
+        }
+
+        bool lexicalOverlap =
+            IsSameOrUnderNormalizedDirectory(normalizedFirstRoot, normalizedSecondRoot)
+            || IsSameOrUnderNormalizedDirectory(normalizedSecondRoot, normalizedFirstRoot);
+        bool resolvedOverlap = false;
+        if (
+            TryResolvePhysicalPath(normalizedFirstRoot, out string resolvedFirstRoot)
+            && TryResolvePhysicalPath(normalizedSecondRoot, out string resolvedSecondRoot)
+        )
+        {
+            resolvedOverlap =
+                IsSameOrUnderNormalizedDirectory(resolvedFirstRoot, resolvedSecondRoot)
+                || IsSameOrUnderNormalizedDirectory(resolvedSecondRoot, resolvedFirstRoot);
+        }
+
+        if (lexicalOverlap || resolvedOverlap)
+        {
+            failureReason =
+                $"the {firstLabel} '{firstRoot}' and {secondLabel} '{secondRoot}' overlap or alias each other";
+            return false;
+        }
+
+        return true;
+    }
+
+    private static bool EvaluateDuplicateDeletePaths(
+        OriginalArchiveIndex index,
+        string sourcePath,
+        string preservedTargetPath,
+        int ownerChapterId,
+        ArchiveMutationProtectionMode sourceProtection,
+        ArchiveMutationProtectionMode targetProtection,
+        ILogger logger,
+        out string? failureReason
+    )
+    {
+        failureReason = null;
+        ArchiveDecision source = EvaluateDuplicateDeletePath(
+            index,
+            sourcePath,
+            ownerChapterId,
+            sourceProtection,
+            logger
+        );
+        if (source.Action != ArchiveMutationDecision.Proceed)
+        {
+            failureReason = source.Reason;
+            return false;
+        }
+
+        ArchiveDecision target = EvaluateDuplicateDeletePath(
+            index,
+            preservedTargetPath,
+            ownerChapterId,
+            targetProtection,
+            logger
+        );
+        if (target.Action != ArchiveMutationDecision.Proceed)
+        {
+            failureReason = $"the preserved target was refused: {target.Reason}";
+            return false;
+        }
+
+        return true;
+    }
+
+    private static ArchiveDecision EvaluateDuplicateDeletePath(
+        OriginalArchiveIndex index,
+        string path,
+        int ownerChapterId,
+        ArchiveMutationProtectionMode protection,
+        ILogger logger
+    )
+    {
+        if (protection != ArchiveMutationProtectionMode.OwnOriginalOrDistinct)
+        {
+            return index.Evaluate(
+                path,
+                ownerChapterId,
+                operationTargetsOwnOriginal: protection
+                    == ArchiveMutationProtectionMode.OwnOriginal,
+                logger
+            );
+        }
+
+        ArchiveDecision own = index.Evaluate(
+            path,
+            ownerChapterId,
+            operationTargetsOwnOriginal: true,
+            logger
+        );
+        if (own.Action == ArchiveMutationDecision.Proceed)
+        {
+            return own;
+        }
+
+        ArchiveDecision distinct = index.Evaluate(
+            path,
+            ownerChapterId,
+            operationTargetsOwnOriginal: false,
+            logger
+        );
+        if (distinct.Action == ArchiveMutationDecision.Proceed)
+        {
+            return distinct;
+        }
+
+        return new ArchiveDecision(
+            ArchiveMutationDecision.Refuse,
+            $"candidate could not be proven safe ({own.Reason}; {distinct.Reason})"
+        );
+    }
+
+    /// <summary>
+    /// Legacy chapter-gate-only duplicate deletion helper retained only for internal protocol
+    /// tests and the injected-operations test seam. No production caller uses it; production
+    /// callers must use the library-gated overload so a duplicate original cannot be deleted
+    /// without a held library mutation batch, a current versioned snapshot covering the root, and
+    /// both paths proven strictly inside that root.
+    /// </summary>
+    internal static bool TryDeleteDuplicateFile(
         string sourcePath,
         string preservedTargetPath,
         ILogger logger
@@ -640,7 +1274,8 @@ public static class ArchiveFileSafety
         Action<string, string, bool> moveFile,
         Action<string> deleteFile,
         Func<string, bool> fileExists,
-        Func<string, string, bool> filesAreByteIdentical
+        Func<string, string, bool> filesAreByteIdentical,
+        Action? beforeFirstWrite = null
     )
     {
         if (string.IsNullOrWhiteSpace(sourcePath) || string.IsNullOrWhiteSpace(preservedTargetPath))
@@ -733,6 +1368,7 @@ public static class ArchiveFileSafety
                 sourceDirectory,
                 $"{TempSiblingPath.DeleteQuarantinePrefix}{Guid.NewGuid():N}.tmp"
             );
+            beforeFirstWrite?.Invoke();
             moveFile(sourcePath, candidateTempPath, false);
             tempPath = candidateTempPath;
             sourceMoved = true;
@@ -1128,6 +1764,7 @@ public static class ArchiveFileSafety
         CancellationToken cancellationToken
     )
     {
+        InternalTestSeams.MutationProbeLog?.Add(markerName);
         string leftMarker = Path.Combine(notUpscaledRoot, markerName);
         string rightMarker = Path.Combine(upscaledRoot, markerName);
         bool leftMarkerCreated = false;
@@ -1228,6 +1865,42 @@ public static class ArchiveFileSafety
             && PhysicalPathResolver.TryNormalizeFullPath(preservedTargetPath, out _);
     }
 
+    /// <summary>
+    /// Containment test over already-resolved physical paths, avoiding a second symlink
+    /// resolution of the roots per candidate. Uses the same separator-boundary comparison and
+    /// platform casing as <see cref="IsSameOrUnderDirectory" />.
+    /// </summary>
+    internal static bool IsSameOrUnderResolvedDirectory(
+        string? resolvedPath,
+        string? resolvedDirectory
+    )
+    {
+        if (string.IsNullOrWhiteSpace(resolvedPath) || string.IsNullOrWhiteSpace(resolvedDirectory))
+        {
+            return false;
+        }
+
+        try
+        {
+            if (
+                !PhysicalPathResolver.TryNormalizeFullPath(resolvedPath, out string fullPath)
+                || !PhysicalPathResolver.TryNormalizeFullPath(
+                    resolvedDirectory,
+                    out string fullDirectory
+                )
+            )
+            {
+                return false;
+            }
+
+            return IsUnderNormalizedDirectory(fullPath, fullDirectory, allowEqual: true);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private static bool IsUnderDirectoryCore(string path, string directory, bool allowEqual)
     {
         if (string.IsNullOrWhiteSpace(path) || string.IsNullOrWhiteSpace(directory))
@@ -1256,23 +1929,32 @@ public static class ArchiveFileSafety
                 return false;
             }
 
-            StringComparison comparison = OperatingSystem.IsWindows()
-                ? StringComparison.OrdinalIgnoreCase
-                : StringComparison.Ordinal;
-            if (string.Equals(fullPath, fullDirectory, comparison))
-            {
-                return allowEqual;
-            }
-
-            string prefix = fullDirectory.EndsWith(Path.DirectorySeparatorChar)
-                ? fullDirectory
-                : fullDirectory + Path.DirectorySeparatorChar;
-            return fullPath.Length > prefix.Length && fullPath.StartsWith(prefix, comparison);
+            return IsUnderNormalizedDirectory(fullPath, fullDirectory, allowEqual);
         }
         catch
         {
             return false;
         }
+    }
+
+    private static bool IsUnderNormalizedDirectory(
+        string fullPath,
+        string fullDirectory,
+        bool allowEqual
+    )
+    {
+        StringComparison comparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+        if (string.Equals(fullPath, fullDirectory, comparison))
+        {
+            return allowEqual;
+        }
+
+        string prefix = fullDirectory.EndsWith(Path.DirectorySeparatorChar)
+            ? fullDirectory
+            : fullDirectory + Path.DirectorySeparatorChar;
+        return fullPath.Length > prefix.Length && fullPath.StartsWith(prefix, comparison);
     }
 
     private static PathIdentity ClassifyCaseOnlyDifference(

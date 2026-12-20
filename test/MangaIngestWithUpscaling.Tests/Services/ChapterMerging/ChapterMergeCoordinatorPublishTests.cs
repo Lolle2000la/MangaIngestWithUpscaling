@@ -12,6 +12,7 @@ using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.ChapterRecognition;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
+using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging;
 using NSubstitute;
@@ -179,10 +180,13 @@ public class ChapterMergeCoordinatorPublishTests : IDisposable
 
         byte[] mergedBefore = File.ReadAllBytes(_mergedPath);
         Chapter chapter = CreateChapterEntity(_mergedPath, "Test Manga");
-        OriginalArchiveIndex index = OriginalArchiveIndex.FromEntries([
-            new OriginalArchiveEntry(chapter.Id, _mergedPath),
-            new OriginalArchiveEntry(chapter.Id + 1, otherOriginalPath),
-        ]);
+        OriginalArchiveIndex index = ChapterMergeMutationTestSupport.VersionedIndex(
+            [
+                new OriginalArchiveEntry(chapter.Id, _mergedPath),
+                new OriginalArchiveEntry(chapter.Id + 1, otherOriginalPath),
+            ],
+            ChapterMergeMutationTestSupport.Roots(_library)
+        );
         ChapterMergeCoordinator coordinator = CreateCoordinator(
             CreateRecordingFileSystem(new List<(string, string)>())
         );
@@ -206,9 +210,10 @@ public class ChapterMergeCoordinatorPublishTests : IDisposable
         CreateChapter(_newPartPath, "0001.png");
         byte[] before = File.ReadAllBytes(_mergedPath);
         Chapter chapter = CreateChapterEntity(_mergedPath, "Test Manga");
-        OriginalArchiveIndex index = OriginalArchiveIndex.FromEntries([
-            new OriginalArchiveEntry(chapter.Id, _mergedPath),
-        ]);
+        OriginalArchiveIndex index = ChapterMergeMutationTestSupport.VersionedIndex(
+            [new OriginalArchiveEntry(chapter.Id, _mergedPath)],
+            ChapterMergeMutationTestSupport.Roots(_library)
+        );
         ChapterMergeCoordinator coordinator = CreateCoordinator(
             CreateRecordingFileSystem(new List<(string, string)>())
         );
@@ -236,6 +241,124 @@ public class ChapterMergeCoordinatorPublishTests : IDisposable
         Assert.Empty(Directory.GetFiles(_seriesDir, TempSiblingPath.BackupSafetyPrefix + "*"));
         AssertNoTempSibling();
         Assert.True(File.Exists(_newPartPath));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task AddPartsToExistingMergedChapter_WhileLibraryMutationHoldsTheGate_WaitsAndAdvancesVersionOnCompletion()
+    {
+        CreateChapter(_mergedPath, "0001.png");
+        CreateChapter(_newPartPath, "0001.png");
+        byte[] before = File.ReadAllBytes(_mergedPath);
+        ChapterMergeCoordinator coordinator = CreateCoordinator(
+            CreateRecordingFileSystem(new List<(string, string)>())
+        );
+        string?[] roots = ChapterMergeMutationTestSupport.Roots(_library);
+        long versionBefore = MutationGateTestSupport.Version(roots);
+        using LibraryArchiveMutationBatchHolder holder =
+            await LibraryArchiveMutationBatchHolder.AcquireAsync(
+                roots,
+                TestContext.Current.CancellationToken
+            );
+
+        Task merge = Task.Run(
+            () => InvokeAddPartsAsync(coordinator),
+            TestContext.Current.CancellationToken
+        );
+        await LibraryArchiveMutationGate.WaitForReferencesAtLeastAsync(
+            _libraryRoot,
+            expected: 2,
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.False(merge.IsCompleted);
+        Assert.Equal(before, File.ReadAllBytes(_mergedPath));
+
+        holder.Dispose();
+        await merge.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+
+        Assert.Equal(
+            versionBefore + ChapterMergeMutationTestSupport.VersionIncrement(roots),
+            MutationGateTestSupport.Version(roots)
+        );
+        Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(_libraryRoot));
+        using var archive = ZipFile.OpenRead(_mergedPath);
+        Assert.Equal(2, archive.Entries.Count);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task AddPartsToExistingMergedChapter_WhenProtectedIndexIsPreEpoch_RefusesWithoutOverwritingOrBumping()
+    {
+        CreateChapter(_mergedPath, "0001.png");
+        CreateChapter(_newPartPath, "0001.png");
+        byte[] before = File.ReadAllBytes(_mergedPath);
+        Chapter chapter = CreateChapterEntity(_mergedPath, "Test Manga");
+        string?[] roots = ChapterMergeMutationTestSupport.Roots(_library);
+        OriginalArchiveIndex index = ChapterMergeMutationTestSupport.VersionedIndex(
+            [new OriginalArchiveEntry(chapter.Id, _mergedPath)],
+            roots
+        );
+        // A completed library-wide mutation predates the snapshot.
+        using (LibraryMutationBatch epoch = LibraryArchiveMutationGate.AcquireBatch(roots))
+        {
+            epoch.MarkMutationStarting();
+        }
+        long versionBefore = MutationGateTestSupport.Version(roots);
+        ChapterMergeCoordinator coordinator = CreateCoordinator(
+            CreateRecordingFileSystem(new List<(string, string)>())
+        );
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            InvokeAddPartsAsync(coordinator, chapter, protectedOriginals: index)
+        );
+
+        Assert.Equal(before, File.ReadAllBytes(_mergedPath));
+        Assert.Equal(versionBefore, MutationGateTestSupport.Version(roots));
+        Assert.Empty(Directory.GetFiles(_seriesDir, TempSiblingPath.BackupSafetyPrefix + "*"));
+        AssertNoTempSibling();
+        Assert.True(File.Exists(_newPartPath));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task AddPartsToExistingMergedChapter_WhenBackupMoveFailsAfterTempWrite_AdvancesVersionAndPreservesDestination()
+    {
+        CreateChapter(_mergedPath, "0001.png");
+        CreateChapter(_newPartPath, "0001.png");
+        byte[] before = File.ReadAllBytes(_mergedPath);
+        string?[] roots = ChapterMergeMutationTestSupport.Roots(_library);
+        long versionBefore = MutationGateTestSupport.Version(roots);
+        var fileSystem = Substitute.For<IFileSystem>();
+        fileSystem
+            .When(f => f.Move(_mergedPath, Arg.Any<string>(), Arg.Any<bool>()))
+            .Do(_ => throw new IOException("injected backup failure"));
+        ChapterMergeCoordinator coordinator = CreateCoordinator(fileSystem);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => InvokeAddPartsAsync(coordinator));
+
+        Assert.Equal(before, File.ReadAllBytes(_mergedPath));
+        Assert.Equal(
+            versionBefore + ChapterMergeMutationTestSupport.VersionIncrement(roots),
+            MutationGateTestSupport.Version(roots)
+        );
+        Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(_libraryRoot));
+        AssertNoTempSibling();
+        Assert.True(File.Exists(_newPartPath));
+    }
+
+    private sealed class LibraryArchiveMutationBatchHolder : IDisposable
+    {
+        private readonly LibraryMutationBatch _batch;
+
+        private LibraryArchiveMutationBatchHolder(LibraryMutationBatch batch) => _batch = batch;
+
+        public static async Task<LibraryArchiveMutationBatchHolder> AcquireAsync(
+            IEnumerable<string?> roots,
+            CancellationToken cancellationToken
+        ) => new(await LibraryArchiveMutationGate.AcquireBatchAsync(roots, cancellationToken));
+
+        public void Dispose() => _batch.Dispose();
     }
 
     private ChapterMergeCoordinator CreateCoordinator(IFileSystem fileSystem) =>
@@ -323,9 +446,10 @@ public class ChapterMergeCoordinatorPublishTests : IDisposable
             BindingFlags.NonPublic | BindingFlags.Instance
         ) ?? throw new InvalidOperationException("AddPartsToExistingMergedChapterAsync is gone");
 
-        protectedOriginals ??= OriginalArchiveIndex.FromEntries([
-            new OriginalArchiveEntry(chapter.Id, ChapterArchivePath.In(chapter, _libraryRoot)),
-        ]);
+        protectedOriginals ??= ChapterMergeMutationTestSupport.VersionedIndex(
+            [new OriginalArchiveEntry(chapter.Id, ChapterArchivePath.In(chapter, _libraryRoot))],
+            ChapterMergeMutationTestSupport.Roots(_library)
+        );
 
         var task = (Task)
             method.Invoke(

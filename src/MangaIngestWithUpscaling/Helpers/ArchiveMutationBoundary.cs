@@ -178,6 +178,29 @@ public sealed record ArchivePublishTargetDecision(ArchivePublishTargetAction Act
         new(ArchivePublishTargetAction.ReplaceVerifiedPrevious, reason);
 }
 
+/// <summary>How a boundary evaluates a path against the protected original archive index.</summary>
+public enum ArchiveMutationProtectionMode
+{
+    /// <summary>The path must be proven distinct from every recorded original archive path.</summary>
+    Distinct,
+
+    /// <summary>The path must be proven to be the owner chapter's own original archive.</summary>
+    OwnOriginal,
+
+    /// <summary>
+    ///     The path is allowed when it is the owner chapter's own original archive or when it is
+    ///     proven distinct from every recorded original archive path.
+    /// </summary>
+    OwnOriginalOrDistinct,
+}
+
+/// <summary>
+///     Loads a fresh original archive index while the boundary holds its library and path gates.
+/// </summary>
+public delegate Task<OriginalArchiveIndex> FreshOriginalArchiveIndexLoader(
+    CancellationToken cancellationToken
+);
+
 /// <summary>Request to publish a staged archive into its final destination path.</summary>
 public sealed record ArchivePublishRequest(
     string StagedPath,
@@ -185,7 +208,8 @@ public sealed record ArchivePublishRequest(
     string LibraryRoot,
     OriginalArchiveIndex ProtectedOriginals,
     int OwnerChapterId,
-    Func<string, CancellationToken, Task<ArchivePublishTargetDecision>> ClassifyExistingTargetAsync
+    Func<string, CancellationToken, Task<ArchivePublishTargetDecision>> ClassifyExistingTargetAsync,
+    FreshOriginalArchiveIndexLoader? FreshOriginalsLoader = null
 );
 
 /// <summary>
@@ -250,8 +274,24 @@ public static class ArchiveMutationBoundary
     /// <paramref name="operationTargetsOwnOriginal" />); a refusal returns
     /// <see cref="MetadataEnsureStatus.Failed" /> without writing. A metadata read returning a null
     /// task/result or throwing is <see cref="MetadataEnsureStatus.Failed" />, never success, and
-    /// leaves the archive untouched. A null write task or write exception is likewise Failed.
+    /// leaves the archive untouched. A null write task or write exception is likewise Failed. When
+    /// <paramref name="freshOriginalsLoader" /> is supplied it runs under the path gate/permit and
+    /// replaces <paramref name="protectedOriginals" /> for the under-lock evaluation; a null,
+    /// incomplete or stale result fails without writing.
     /// </summary>
+    /// <remarks>
+    ///     A library root is required so metadata writes are serialised by the library mutation
+    ///     gate: callers supply <paramref name="libraryRoots" /> or a
+    ///     <paramref name="heldLibraryMutationBatch" /> whose valid roots supply coverage context;
+    ///     without either this helper refuses before any write. The protected/fresh index is
+    ///     validated as a versioned, current, root-covering snapshot and the library mutation gate
+    ///     is acquired before the chapter path gate; the mutation version is published on dispose
+    ///     only when a metadata write actually began. A caller that already holds a matching
+    ///     <see cref="LibraryMutationBatch" /> passes it as
+    ///     <paramref name="heldLibraryMutationBatch" /> so nested metadata writes share the batch
+    ///     without re-acquiring the non-reentrant library gate. External writers can still race the
+    ///     filesystem; in-process writers must cooperate by using this boundary and library gate.
+    /// </remarks>
     public static async Task<MetadataEnsureResult> EnsureSeriesMetadataAsync(
         IMetadataHandlingService metadataHandling,
         ILogger logger,
@@ -260,7 +300,10 @@ public static class ArchiveMutationBoundary
         CancellationToken cancellationToken = default,
         OriginalArchiveIndex? protectedOriginals = null,
         int? ownerChapterId = null,
-        bool operationTargetsOwnOriginal = false
+        bool operationTargetsOwnOriginal = false,
+        FreshOriginalArchiveIndexLoader? freshOriginalsLoader = null,
+        IReadOnlyCollection<string>? libraryRoots = null,
+        LibraryMutationBatch? heldLibraryMutationBatch = null
     )
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -287,8 +330,24 @@ public static class ArchiveMutationBoundary
             );
         }
 
+        IReadOnlyCollection<string> roots = ResolveMetadataLibraryRoots(
+            libraryRoots,
+            heldLibraryMutationBatch
+        );
+        if (roots.Count == 0)
+        {
+            effectiveLogger.LogWarning(
+                "Refusing to ensure metadata for {FilePath}: {Reason}",
+                normalizedPath,
+                MissingMetadataLibraryRootReason
+            );
+            return MetadataEnsureResult.Failed(MissingMetadataLibraryRootReason);
+        }
+
         int owner = ownerChapterId ?? 0;
-        if (protectedOriginals is not null)
+        // A fresh loader supplies the authoritative snapshot; never pre-evaluate a stale passed
+        // snapshot before the gate when the loader can replace it.
+        if (protectedOriginals is not null && freshOriginalsLoader is null)
         {
             ArchiveDecision initial = protectedOriginals.Evaluate(
                 normalizedPath,
@@ -307,29 +366,100 @@ public static class ArchiveMutationBoundary
             }
         }
 
-        // Permit-aware: a caller that already holds the real gate for this path (a larger mutation
-        // boundary such as move/reconcile) establishes a permit, so this nested metadata step must
-        // not wait on the same gate again.
-        IDisposable gate = await ChapterArchiveWriteGate.AcquireAsync(
-            [normalizedPath],
-            cancellationToken
-        );
-        IDisposable permit;
+        LibraryMutationBatch? effectiveBatch = heldLibraryMutationBatch;
+        LibraryMutationBatch? acquiredBatch = null;
+        IDisposable? chapterLease = null;
         try
         {
-            permit = ArchiveMutationPermit.CreateScope([normalizedPath]);
-        }
-        catch
-        {
-            gate.Dispose();
-            throw;
-        }
+            if (effectiveBatch is null)
+            {
+                acquiredBatch = await LibraryArchiveMutationGate.AcquireBatchAsync(
+                    roots,
+                    cancellationToken
+                );
+                effectiveBatch = acquiredBatch;
+            }
 
-        using ArchiveMutationLease lease = new(gate, permit);
+            if (
+                !BatchCoversRoots(
+                    effectiveBatch,
+                    effectiveLogger,
+                    out string? batchFailure,
+                    roots.ToArray()
+                )
+            )
+            {
+                return MetadataEnsureResult.Failed(batchFailure!);
+            }
 
-        if (protectedOriginals is not null)
-        {
-            ArchiveDecision underLock = protectedOriginals.Evaluate(
+            // Permit-aware: a caller that already holds the real gate for this path (a larger
+            // mutation boundary such as move/reconcile) establishes a permit, so this nested
+            // metadata step must not wait on the same gate again.
+            IDisposable gate = await ChapterArchiveWriteGate.AcquireAsync(
+                [normalizedPath],
+                cancellationToken
+            );
+            IDisposable permit;
+            try
+            {
+                permit = ArchiveMutationPermit.CreateScope([normalizedPath]);
+            }
+            catch
+            {
+                gate.Dispose();
+                throw;
+            }
+
+            chapterLease = new ArchiveMutationLease(gate, permit);
+
+            OriginalArchiveIndex? evaluationIndex = protectedOriginals;
+            if (freshOriginalsLoader is not null)
+            {
+                (OriginalArchiveIndex? freshIndex, string? freshFailure) =
+                    await LoadFreshOriginalsAsync(freshOriginalsLoader, roots, cancellationToken);
+                if (freshIndex is null)
+                {
+                    effectiveLogger.LogWarning(
+                        "Refusing to ensure metadata for {FilePath}: {Reason}",
+                        normalizedPath,
+                        freshFailure
+                    );
+                    return MetadataEnsureResult.Failed(freshFailure!);
+                }
+
+                evaluationIndex = freshIndex;
+            }
+
+            if (evaluationIndex is null)
+            {
+                const string missingIndexReason =
+                    "the protected original archive index is required when a library root is supplied for metadata writes";
+                effectiveLogger.LogWarning(
+                    "Refusing to ensure metadata for {FilePath}: {Reason}",
+                    normalizedPath,
+                    missingIndexReason
+                );
+                return MetadataEnsureResult.Failed(missingIndexReason);
+            }
+
+            if (
+                !ValidateBoundarySnapshot(
+                    evaluationIndex,
+                    effectiveLogger,
+                    roots,
+                    out string? snapshotFailure
+                )
+            )
+            {
+                effectiveLogger.LogWarning(
+                    "Refusing to ensure metadata for {FilePath}: {Reason}",
+                    normalizedPath,
+                    snapshotFailure
+                );
+                return MetadataEnsureResult.Failed(snapshotFailure!);
+            }
+
+            ArchiveDecision underLock = evaluationIndex.Evaluate(
                 normalizedPath,
                 owner,
                 operationTargetsOwnOriginal,
@@ -344,15 +474,24 @@ public static class ArchiveMutationBoundary
                 );
                 return MetadataEnsureResult.Failed(underLock.Reason);
             }
-        }
 
-        return await EnsureSeriesMetadataCoreAsync(
-            metadataHandling,
-            effectiveLogger,
-            normalizedPath,
-            expectedSeries,
-            cancellationToken
-        );
+            return await EnsureSeriesMetadataCoreAsync(
+                metadataHandling,
+                effectiveLogger,
+                normalizedPath,
+                expectedSeries,
+                cancellationToken,
+                effectiveBatch
+            );
+        }
+        finally
+        {
+            chapterLease?.Dispose();
+            if (acquiredBatch is not null)
+            {
+                await acquiredBatch.DisposeAsync();
+            }
+        }
     }
 
     /// <summary>
@@ -366,6 +505,21 @@ public static class ArchiveMutationBoundary
     /// only then deleted; a failure leaves the bytes at the temporary path or restores them and
     /// logs it.
     /// </summary>
+    /// <remarks>
+    ///     Library-wide coordination with integrity mutation epochs requires a non-empty
+    ///     <paramref name="libraryRoot" /> and fails closed without one: a
+    ///     <see cref="LibraryMutationBatch" /> is acquired before the chapter path gate (or a matching
+    ///     <paramref name="heldLibraryBatch" /> is used). The delete also requires either a complete,
+    ///     versioned <paramref name="protectedOriginals" /> snapshot covering
+    ///     <paramref name="libraryRoot" /> or a <paramref name="freshOriginalsLoader" />; when neither
+    ///     is supplied the call refuses before touching any file. A fresh loader runs under the held
+    ///     library batch and chapter gate and its result must be complete, current, versioned and
+    ///     root-covering; a stale, incomplete, unversioned or wrong-root snapshot/batch is refused and
+    ///     a stale snapshot is invalidated. This blocking variant uses non-blocking
+    ///     <see cref="LibraryArchiveMutationGate.TryAcquireBatch" /> and returns false without
+    ///     mutating when a library-wide mutation is already in progress (it never waits synchronously
+    ///     for the library gate).
+    /// </remarks>
     public static bool TryDeleteDuplicateFile(
         string sourcePath,
         string preservedTargetPath,
@@ -375,12 +529,95 @@ public static class ArchiveMutationBoundary
         bool operationTargetsOwnOriginal = false,
         CancellationToken cancellationToken = default,
         bool? preservedTargetTargetsOwnOriginal = null,
-        IFileSystem? fileSystem = null
+        IFileSystem? fileSystem = null,
+        string? libraryRoot = null,
+        Func<OriginalArchiveIndex?>? freshOriginalsLoader = null,
+        LibraryMutationBatch? heldLibraryBatch = null,
+        string? sourceRoot = null,
+        string? preservedTargetRoot = null
     )
     {
         cancellationToken.ThrowIfCancellationRequested();
         ILogger effectiveLogger = logger ?? NullLogger.Instance;
         Action<string, string, bool> moveFile = fileSystem is null ? File.Move : fileSystem.Move;
+
+        // A library-gated destructive delete is never allowed to fall back to a chapter-gate-only
+        // path: without a root there is no library mutation batch/version to hold, so fail closed.
+        if (
+            string.IsNullOrWhiteSpace(libraryRoot)
+            && string.IsNullOrWhiteSpace(sourceRoot)
+            && string.IsNullOrWhiteSpace(preservedTargetRoot)
+        )
+        {
+            const string missingLibraryRootReason =
+                "a library root is required for a duplicate archive deletion so the library mutation gate and version are enforced";
+            effectiveLogger.LogWarning(
+                "Refusing to delete duplicate archive {SourcePath}: {Reason}",
+                sourcePath,
+                missingLibraryRootReason
+            );
+            return false;
+        }
+
+        string? effectiveSourceRoot = sourceRoot ?? libraryRoot;
+        string? effectiveTargetRoot = preservedTargetRoot ?? libraryRoot;
+        if (
+            !ArchiveFileSafety.TryResolveDuplicateDeleteRoots(
+                effectiveSourceRoot,
+                effectiveTargetRoot,
+                out string normalizedSourceRoot,
+                out string normalizedTargetRoot,
+                out string? rootFailure
+            )
+        )
+        {
+            effectiveLogger.LogWarning(
+                "Refusing to delete duplicate archive {SourcePath}: {Reason}",
+                sourcePath,
+                rootFailure
+            );
+            return false;
+        }
+
+        string?[] requiredRoots = string.Equals(
+            normalizedSourceRoot,
+            normalizedTargetRoot,
+            StringComparison.OrdinalIgnoreCase
+        )
+            ? [normalizedSourceRoot]
+            : [normalizedSourceRoot, normalizedTargetRoot];
+
+        if (heldLibraryBatch is not null)
+        {
+            if (
+                !BatchCoversRoots(
+                    heldLibraryBatch,
+                    effectiveLogger,
+                    out string? batchFailure,
+                    requiredRoots
+                )
+            )
+            {
+                effectiveLogger.LogWarning(
+                    "Refusing to delete duplicate archive {SourcePath}: {Reason}",
+                    sourcePath,
+                    batchFailure
+                );
+                return false;
+            }
+        }
+
+        if (protectedOriginals is null && freshOriginalsLoader is null)
+        {
+            const string missingIndexReason =
+                "a complete versioned original archive snapshot covering the library root or a fresh loader is required for a duplicate archive deletion";
+            effectiveLogger.LogWarning(
+                "Refusing to delete duplicate archive {SourcePath}: {Reason}",
+                sourcePath,
+                missingIndexReason
+            );
+            return false;
+        }
 
         if (
             string.IsNullOrWhiteSpace(sourcePath)
@@ -392,21 +629,53 @@ public static class ArchiveMutationBoundary
             )
         )
         {
-            return ArchiveFileSafety.TryDeleteDuplicateFileCore(
+            const string invalidPathReason =
+                "the duplicate source or preserved target path is empty or invalid";
+            effectiveLogger.LogWarning(
+                "Refusing to delete duplicate archive {SourcePath}: {Reason}",
                 sourcePath,
-                preservedTargetPath,
-                effectiveLogger,
-                moveFile,
-                File.Delete,
-                File.Exists,
-                ArchiveFileSafety.FilesAreByteIdentical
+                invalidPathReason
             );
+            return false;
+        }
+
+        if (
+            !ArchiveFileSafety.IsStrictlyUnderDirectoryBothWays(
+                normalizedSource,
+                normalizedSourceRoot
+            )
+        )
+        {
+            effectiveLogger.LogWarning(
+                "Refusing to delete duplicate archive {SourcePath}: the duplicate source '{SourcePath}' is not strictly under library root '{SourceRoot}' in both its normalized lexical and symlink-resolved physical paths",
+                normalizedSource,
+                normalizedSource,
+                normalizedSourceRoot
+            );
+            return false;
+        }
+
+        if (
+            !ArchiveFileSafety.IsStrictlyUnderDirectoryBothWays(
+                normalizedTarget,
+                normalizedTargetRoot
+            )
+        )
+        {
+            effectiveLogger.LogWarning(
+                "Refusing to delete duplicate archive {SourcePath}: the preserved target '{TargetPath}' is not strictly under library root '{TargetRoot}' in both its normalized lexical and symlink-resolved physical paths",
+                normalizedSource,
+                normalizedTarget,
+                normalizedTargetRoot
+            );
+            return false;
         }
 
         int owner = ownerChapterId ?? 0;
         bool targetTargetsOwnOriginal = preservedTargetTargetsOwnOriginal
             ?? operationTargetsOwnOriginal;
-        if (protectedOriginals is not null)
+
+        if (protectedOriginals is not null && freshOriginalsLoader is null)
         {
             ArchiveDecision sourceInitial = protectedOriginals.Evaluate(
                 normalizedSource,
@@ -442,59 +711,175 @@ public static class ArchiveMutationBoundary
             }
         }
 
-        using ArchiveMutationLease lease = AcquireLease([normalizedSource, normalizedTarget]);
-
-        if (protectedOriginals is not null)
+        LibraryMutationBatch? ownedBatch = null;
+        LibraryMutationBatch? effectiveBatch = heldLibraryBatch;
+        if (effectiveBatch is null)
         {
-            ArchiveDecision sourceLocked = protectedOriginals.Evaluate(
-                normalizedSource,
-                owner,
-                operationTargetsOwnOriginal,
-                effectiveLogger
-            );
-            if (sourceLocked.Action != ArchiveMutationDecision.Proceed)
+            ownedBatch = LibraryArchiveMutationGate.TryAcquireBatch(requiredRoots);
+            if (ownedBatch is null)
             {
+                const string busyReason =
+                    "a library-wide mutation is in progress; the blocking duplicate deletion will not wait synchronously for the library mutation gate";
                 effectiveLogger.LogWarning(
-                    "Refusing to delete duplicate archive {SourcePath} after acquiring gates: {Reason}",
+                    "Refusing to delete duplicate archive {SourcePath}: {Reason}",
                     normalizedSource,
-                    sourceLocked.Reason
+                    busyReason
                 );
                 return false;
             }
 
-            ArchiveDecision targetLocked = protectedOriginals.Evaluate(
-                normalizedTarget,
-                owner,
-                targetTargetsOwnOriginal,
-                effectiveLogger
-            );
-            if (targetLocked.Action != ArchiveMutationDecision.Proceed)
+            effectiveBatch = ownedBatch;
+        }
+
+        try
+        {
+            using ArchiveMutationLease lease = AcquireLease([normalizedSource, normalizedTarget]);
+
+            OriginalArchiveIndex evaluationIndex;
+            if (freshOriginalsLoader is not null)
             {
-                effectiveLogger.LogWarning(
-                    "Refusing to delete duplicate archive {SourcePath} because preserved target {TargetPath} was refused after acquiring gates: {Reason}",
+                OriginalArchiveIndex? fresh;
+                try
+                {
+                    fresh = freshOriginalsLoader();
+                }
+                catch (Exception ex)
+                {
+                    effectiveLogger.LogWarning(
+                        ex,
+                        "Refusing to delete duplicate archive {SourcePath}: the fresh original archive index loader failed.",
+                        normalizedSource
+                    );
+                    return false;
+                }
+
+                if (fresh is null)
+                {
+                    effectiveLogger.LogWarning(
+                        "Refusing to delete duplicate archive {SourcePath}: the fresh original archive index loader returned null.",
+                        normalizedSource
+                    );
+                    return false;
+                }
+
+                if (
+                    !ValidateBoundarySnapshot(
+                        fresh,
+                        effectiveLogger,
+                        requiredRoots,
+                        out string? freshFailure
+                    )
+                )
+                {
+                    effectiveLogger.LogWarning(
+                        "Refusing to delete duplicate archive {SourcePath}: {Reason}",
+                        normalizedSource,
+                        freshFailure
+                    );
+                    return false;
+                }
+
+                evaluationIndex = fresh;
+            }
+            else
+            {
+                if (protectedOriginals is null)
+                {
+                    // Defensive: the early check above already refuses this; never fall through to a
+                    // delete without an evaluated snapshot while holding the gates.
+                    const string missingIndexReason =
+                        "a complete versioned original archive snapshot covering the library root is required for a duplicate archive deletion";
+                    effectiveLogger.LogWarning(
+                        "Refusing to delete duplicate archive {SourcePath}: {Reason}",
+                        normalizedSource,
+                        missingIndexReason
+                    );
+                    return false;
+                }
+
+                if (
+                    !ValidateBoundarySnapshot(
+                        protectedOriginals,
+                        effectiveLogger,
+                        requiredRoots,
+                        out string? staleLibraryMutationReason
+                    )
+                )
+                {
+                    effectiveLogger.LogWarning(
+                        "Refusing to delete duplicate archive {SourcePath}: {Reason}",
+                        normalizedSource,
+                        staleLibraryMutationReason
+                    );
+                    return false;
+                }
+
+                evaluationIndex = protectedOriginals;
+            }
+
+            {
+                ArchiveDecision sourceLocked = evaluationIndex.Evaluate(
                     normalizedSource,
+                    owner,
+                    operationTargetsOwnOriginal,
+                    effectiveLogger
+                );
+                if (sourceLocked.Action != ArchiveMutationDecision.Proceed)
+                {
+                    effectiveLogger.LogWarning(
+                        "Refusing to delete duplicate archive {SourcePath} after acquiring gates: {Reason}",
+                        normalizedSource,
+                        sourceLocked.Reason
+                    );
+                    return false;
+                }
+
+                ArchiveDecision targetLocked = evaluationIndex.Evaluate(
                     normalizedTarget,
-                    targetLocked.Reason
+                    owner,
+                    targetTargetsOwnOriginal,
+                    effectiveLogger
                 );
-                return false;
+                if (targetLocked.Action != ArchiveMutationDecision.Proceed)
+                {
+                    effectiveLogger.LogWarning(
+                        "Refusing to delete duplicate archive {SourcePath} because preserved target {TargetPath} was refused after acquiring gates: {Reason}",
+                        normalizedSource,
+                        normalizedTarget,
+                        targetLocked.Reason
+                    );
+                    return false;
+                }
             }
-        }
 
-        bool deleted = ArchiveFileSafety.TryDeleteDuplicateFileCore(
-            normalizedSource,
-            normalizedTarget,
-            effectiveLogger,
-            moveFile,
-            File.Delete,
-            File.Exists,
-            ArchiveFileSafety.FilesAreByteIdentical
-        );
-        if (deleted || !File.Exists(normalizedSource))
+            bool deleted = ArchiveFileSafety.TryDeleteDuplicateFileCore(
+                normalizedSource,
+                normalizedTarget,
+                effectiveLogger,
+                moveFile,
+                File.Delete,
+                File.Exists,
+                ArchiveFileSafety.FilesAreByteIdentical,
+                () => effectiveBatch?.MarkMutationStarting()
+            );
+            if (deleted || !File.Exists(normalizedSource))
+            {
+                evaluationIndex.Invalidate();
+                if (
+                    protectedOriginals is not null
+                    && !ReferenceEquals(protectedOriginals, evaluationIndex)
+                )
+                {
+                    protectedOriginals.Invalidate();
+                }
+            }
+
+            return deleted;
+        }
+        finally
         {
-            protectedOriginals?.Invalidate();
+            ownedBatch?.Dispose();
         }
-
-        return deleted;
     }
 
     /// <summary>
@@ -507,6 +892,20 @@ public static class ArchiveMutationBoundary
     /// means no mutation occurred; <see cref="ArchiveMutationDecision.Preserve" /> means state could
     /// not be verified and needs recovery.
     /// </summary>
+    /// <remarks>
+    ///     Lock order is always the library mutation gate first, then the chapter archive write gate
+    ///     and mutation permit, under which the fresh index is loaded and evaluated, the mutation is
+    ///     performed and verified. A null <paramref name="sourceProtection" /> or
+    ///     <paramref name="targetProtection" /> maps the legacy
+    ///     <paramref name="operationTargetsOwnOriginal" /> flag to OwnOriginal or Distinct. When
+    ///     <paramref name="freshOriginalsLoader" /> is supplied it is awaited under both gates and a
+    ///     null, incomplete or stale index refuses without mutation. External writers can still
+    ///     race the filesystem; in-process writers must cooperate by using this boundary or the same
+    ///     library gate.
+    ///     Callers that may wait behind another library mutation should supply a fresh loader; a
+    ///     passed snapshot is also invalidated and refused when a completed library-wide mutation
+    ///     epoch advanced the library mutation version.
+    /// </remarks>
     public static async Task<ArchiveDecision> MoveFileAsync(
         IFileSystem fileSystem,
         string sourcePath,
@@ -516,7 +915,10 @@ public static class ArchiveMutationBoundary
         OriginalArchiveIndex protectedOriginals,
         int ownerChapterId,
         bool operationTargetsOwnOriginal,
-        CancellationToken cancellationToken = default
+        CancellationToken cancellationToken = default,
+        ArchiveMutationProtectionMode? sourceProtection = null,
+        ArchiveMutationProtectionMode? targetProtection = null,
+        FreshOriginalArchiveIndexLoader? freshOriginalsLoader = null
     )
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -537,12 +939,175 @@ public static class ArchiveMutationBoundary
             return refused;
         }
 
+        ArchiveMutationProtectionMode sourceMode = ResolveProtectionMode(
+            sourceProtection,
+            operationTargetsOwnOriginal
+        );
+        ArchiveMutationProtectionMode targetMode = ResolveProtectionMode(
+            targetProtection,
+            operationTargetsOwnOriginal
+        );
+        // A fresh loader runs under the gate and supplies the authoritative snapshot, so a stale
+        // passed snapshot must not be pre-evaluated and refused before we can load it.
+        if (freshOriginalsLoader is null)
+        {
+            ArchiveDecision? preEvaluation = EvaluateBothProtected(
+                protectedOriginals,
+                normalizedSource,
+                normalizedTarget,
+                ownerChapterId,
+                sourceMode,
+                targetMode,
+                effectiveLogger,
+                out _
+            );
+            if (preEvaluation is ArchiveDecision preRefused)
+            {
+                return preRefused;
+            }
+        }
+
+        await using LibraryMutationBatch libraryBatch =
+            await LibraryArchiveMutationGate.AcquireBatchAsync([libraryRoot], cancellationToken);
+        using ArchiveMutationLease lease = await AcquireExclusiveLeaseAsync(
+            [normalizedSource, normalizedTarget],
+            cancellationToken
+        );
+
+        OriginalArchiveIndex evaluationIndex = protectedOriginals;
+        OriginalArchiveIndex? previousOriginals = null;
+        if (freshOriginalsLoader is null)
+        {
+            if (
+                !ValidateBoundarySnapshot(
+                    protectedOriginals,
+                    effectiveLogger,
+                    [libraryRoot],
+                    out string? staleLibraryMutationReason
+                )
+            )
+            {
+                return new ArchiveDecision(
+                    ArchiveMutationDecision.Refuse,
+                    staleLibraryMutationReason!
+                );
+            }
+        }
+        else
+        {
+            (OriginalArchiveIndex? freshIndex, string? freshFailure) =
+                await LoadFreshOriginalsAsync(
+                    freshOriginalsLoader,
+                    [libraryRoot],
+                    cancellationToken
+                );
+            if (freshIndex is null)
+            {
+                effectiveLogger.LogWarning(
+                    "Refusing to move archive: {Reason}. No file was changed.",
+                    freshFailure
+                );
+                return new ArchiveDecision(ArchiveMutationDecision.Refuse, freshFailure!);
+            }
+
+            if (
+                !ValidateBoundarySnapshot(
+                    freshIndex,
+                    effectiveLogger,
+                    [libraryRoot],
+                    out string? staleFreshReason
+                )
+            )
+            {
+                effectiveLogger.LogWarning(
+                    "Refusing to move archive: {Reason}. No file was changed.",
+                    staleFreshReason
+                );
+                return new ArchiveDecision(ArchiveMutationDecision.Refuse, staleFreshReason!);
+            }
+
+            evaluationIndex = freshIndex;
+            previousOriginals = protectedOriginals;
+        }
+
+        return MoveFileUnderLeaseCore(
+            libraryBatch,
+            fileSystem,
+            normalizedSource,
+            normalizedTarget,
+            libraryRoot,
+            effectiveLogger,
+            evaluationIndex,
+            previousOriginals,
+            ownerChapterId,
+            sourceMode,
+            targetMode,
+            cancellationToken,
+            invalidateProtectedOriginals: true
+        );
+    }
+
+    /// <summary>
+    ///     Variant of <see cref="MoveFileAsync" /> for a caller that already holds
+    ///     <see cref="LibraryArchiveMutationGate" /> for <paramref name="libraryRoot" /> and passes an
+    ///     already-fresh <paramref name="freshOriginals" />. It still acquires the chapter path gate
+    ///     and permit; do not call it while holding that library gate through a lease that would be
+    ///     acquired again.
+    /// </summary>
+    internal static async Task<ArchiveDecision> MoveFileWithHeldLibraryGateAsync(
+        LibraryMutationBatch libraryBatch,
+        IFileSystem fileSystem,
+        string sourcePath,
+        string targetPath,
+        string libraryRoot,
+        ILogger logger,
+        OriginalArchiveIndex freshOriginals,
+        int ownerChapterId,
+        bool operationTargetsOwnOriginal,
+        CancellationToken cancellationToken = default,
+        ArchiveMutationProtectionMode? sourceProtection = null,
+        ArchiveMutationProtectionMode? targetProtection = null,
+        bool invalidateProtectedOriginals = true
+    )
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ILogger effectiveLogger = logger ?? NullLogger.Instance;
+        if (!BatchCoversRoots(libraryBatch, effectiveLogger, out string? batchFailure, libraryRoot))
+        {
+            return new ArchiveDecision(ArchiveMutationDecision.Refuse, batchFailure!);
+        }
+
+        ArchiveDecision? validation = ValidateCommon(
+            fileSystem,
+            sourcePath,
+            targetPath,
+            libraryRoot,
+            freshOriginals,
+            effectiveLogger,
+            out string normalizedSource,
+            out string normalizedTarget
+        );
+        if (validation is ArchiveDecision refused)
+        {
+            effectiveLogger.LogWarning("Refusing to move archive: {Reason}.", refused.Reason);
+            return refused;
+        }
+
+        ArchiveMutationProtectionMode sourceMode = ResolveProtectionMode(
+            sourceProtection,
+            operationTargetsOwnOriginal
+        );
+        ArchiveMutationProtectionMode targetMode = ResolveProtectionMode(
+            targetProtection,
+            operationTargetsOwnOriginal
+        );
         ArchiveDecision? preEvaluation = EvaluateBothProtected(
-            protectedOriginals,
+            freshOriginals,
             normalizedSource,
             normalizedTarget,
             ownerChapterId,
-            operationTargetsOwnOriginal,
+            sourceMode,
+            targetMode,
             effectiveLogger,
             out _
         );
@@ -551,35 +1116,49 @@ public static class ArchiveMutationBoundary
             return preRefused;
         }
 
-        IDisposable gate = await ChapterArchiveWriteGate.AcquireExclusiveAsync(
+        using ArchiveMutationLease lease = await AcquireExclusiveLeaseAsync(
             [normalizedSource, normalizedTarget],
             cancellationToken
         );
-        IDisposable permit;
-        try
+        if (
+            !ValidateBoundarySnapshot(
+                freshOriginals,
+                effectiveLogger,
+                [libraryRoot],
+                out string? staleLibraryMutationReason
+            )
+        )
         {
-            permit = ArchiveMutationPermit.CreateScope([normalizedSource, normalizedTarget]);
-        }
-        catch
-        {
-            gate.Dispose();
-            throw;
+            return new ArchiveDecision(ArchiveMutationDecision.Refuse, staleLibraryMutationReason!);
         }
 
-        using ArchiveMutationLease lease = new(gate, permit);
-        return MoveFileUnderLease(
+        return MoveFileUnderLeaseCore(
+            libraryBatch,
             fileSystem,
             normalizedSource,
             normalizedTarget,
+            libraryRoot,
             effectiveLogger,
-            protectedOriginals,
+            freshOriginals,
+            previousOriginals: null,
             ownerChapterId,
-            operationTargetsOwnOriginal,
-            cancellationToken
+            sourceMode,
+            targetMode,
+            cancellationToken,
+            invalidateProtectedOriginals
         );
     }
 
     /// <summary>Blocking variant of <see cref="MoveFileAsync" /> using the synchronous gate.</summary>
+    /// <remarks>
+    ///     Attempts a non-blocking acquisition of the library mutation gate for
+    ///     <paramref name="libraryRoot" /> before the chapter path gate and permit (never waits
+    ///     synchronously on a circuit/UI context). If a library-wide mutation is in progress it
+    ///     fails closed with <see cref="ArchiveMutationDecision.Refuse" /> without mutating; async
+    ///     variants wait. A passed snapshot whose library mutation version differs from the current
+    ///     version is invalidated and refused. Callers that may wait behind another library mutation
+    ///     should supply a fresh loader to async variants.
+    /// </remarks>
     public static ArchiveDecision MoveFile(
         IFileSystem fileSystem,
         string sourcePath,
@@ -610,12 +1189,17 @@ public static class ArchiveMutationBoundary
             return refused;
         }
 
+        ArchiveMutationProtectionMode mode = ResolveProtectionMode(
+            protectionMode: null,
+            operationTargetsOwnOriginal
+        );
         ArchiveDecision? preEvaluation = EvaluateBothProtected(
             protectedOriginals,
             normalizedSource,
             normalizedTarget,
             ownerChapterId,
-            operationTargetsOwnOriginal,
+            mode,
+            mode,
             effectiveLogger,
             out _
         );
@@ -624,16 +1208,44 @@ public static class ArchiveMutationBoundary
             return preRefused;
         }
 
+        using LibraryMutationBatch? libraryBatch = LibraryArchiveMutationGate.TryAcquireBatch([
+            libraryRoot,
+        ]);
+        if (libraryBatch is null)
+        {
+            const string busyReason =
+                "a library-wide mutation is in progress; the blocking mutation boundary will not wait synchronously for the library mutation gate";
+            effectiveLogger.LogWarning("Refusing to move archive: {Reason}.", busyReason);
+            return new ArchiveDecision(ArchiveMutationDecision.Refuse, busyReason);
+        }
+
         using ArchiveMutationLease lease = AcquireLease([normalizedSource, normalizedTarget]);
-        return MoveFileUnderLease(
+        if (
+            !ValidateBoundarySnapshot(
+                protectedOriginals,
+                effectiveLogger,
+                [libraryRoot],
+                out string? staleLibraryMutationReason
+            )
+        )
+        {
+            return new ArchiveDecision(ArchiveMutationDecision.Refuse, staleLibraryMutationReason!);
+        }
+
+        return MoveFileUnderLeaseCore(
+            libraryBatch,
             fileSystem,
             normalizedSource,
             normalizedTarget,
+            libraryRoot,
             effectiveLogger,
             protectedOriginals,
+            previousOriginals: null,
             ownerChapterId,
-            operationTargetsOwnOriginal,
-            cancellationToken
+            mode,
+            mode,
+            cancellationToken,
+            invalidateProtectedOriginals: true
         );
     }
 
@@ -644,6 +1256,17 @@ public static class ArchiveMutationBoundary
     /// (<see cref="ArchiveMutationDecision.Proceed" /> with an "already absent" reason). Refuses on
     /// guard/IO failure; verifies absence before reporting Proceed.
     /// </summary>
+    /// <remarks>
+    ///     Acquires the library mutation gate for <paramref name="libraryRoot" /> before the chapter
+    ///     path gate and permit. A supplied <paramref name="freshOriginalsLoader" /> runs under both
+    ///     gates and replaces the passed index for the under-lock evaluation; a null, incomplete or
+    ///     stale result refuses without touching the file. External writers can still race the
+    ///     filesystem; in-process writers must cooperate by using this boundary or the same library
+    ///     gate.
+    ///     Callers that may wait behind another library mutation should supply a fresh loader; a
+    ///     passed snapshot is also invalidated and refused when a completed library-wide mutation
+    ///     epoch advanced the library mutation version.
+    /// </remarks>
     public static async Task<ArchiveDecision> DeleteFileAsync(
         string path,
         string libraryRoot,
@@ -652,7 +1275,8 @@ public static class ArchiveMutationBoundary
         int ownerChapterId,
         bool operationTargetsOwnOriginal,
         Action<string>? deleteFile = null,
-        CancellationToken cancellationToken = default
+        CancellationToken cancellationToken = default,
+        FreshOriginalArchiveIndexLoader? freshOriginalsLoader = null
     )
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -670,8 +1294,141 @@ public static class ArchiveMutationBoundary
             return refused;
         }
 
+        if (freshOriginalsLoader is null)
+        {
+            ArchiveDecision? preEvaluation = EvaluateSingleProtected(
+                protectedOriginals,
+                normalizedPath,
+                ownerChapterId,
+                operationTargetsOwnOriginal,
+                effectiveLogger
+            );
+            if (preEvaluation is ArchiveDecision preRefused)
+            {
+                return preRefused;
+            }
+        }
+
+        await using LibraryMutationBatch libraryBatch =
+            await LibraryArchiveMutationGate.AcquireBatchAsync([libraryRoot], cancellationToken);
+        using ArchiveMutationLease lease = await AcquireExclusiveLeaseAsync(
+            [normalizedPath],
+            cancellationToken
+        );
+
+        OriginalArchiveIndex evaluationIndex = protectedOriginals;
+        OriginalArchiveIndex? previousOriginals = null;
+        if (freshOriginalsLoader is null)
+        {
+            if (
+                !ValidateBoundarySnapshot(
+                    protectedOriginals,
+                    effectiveLogger,
+                    [libraryRoot],
+                    out string? staleLibraryMutationReason
+                )
+            )
+            {
+                return new ArchiveDecision(
+                    ArchiveMutationDecision.Refuse,
+                    staleLibraryMutationReason!
+                );
+            }
+        }
+        else
+        {
+            (OriginalArchiveIndex? freshIndex, string? freshFailure) =
+                await LoadFreshOriginalsAsync(
+                    freshOriginalsLoader,
+                    [libraryRoot],
+                    cancellationToken
+                );
+            if (freshIndex is null)
+            {
+                effectiveLogger.LogWarning(
+                    "Refusing to delete archive: {Reason}. No file was changed.",
+                    freshFailure
+                );
+                return new ArchiveDecision(ArchiveMutationDecision.Refuse, freshFailure!);
+            }
+
+            if (
+                !ValidateBoundarySnapshot(
+                    freshIndex,
+                    effectiveLogger,
+                    [libraryRoot],
+                    out string? staleFreshReason
+                )
+            )
+            {
+                effectiveLogger.LogWarning(
+                    "Refusing to delete archive: {Reason}. No file was changed.",
+                    staleFreshReason
+                );
+                return new ArchiveDecision(ArchiveMutationDecision.Refuse, staleFreshReason!);
+            }
+
+            evaluationIndex = freshIndex;
+            previousOriginals = protectedOriginals;
+        }
+
+        return DeleteFileUnderLeaseCore(
+            libraryBatch,
+            normalizedPath,
+            libraryRoot,
+            effectiveLogger,
+            evaluationIndex,
+            previousOriginals,
+            ownerChapterId,
+            operationTargetsOwnOriginal,
+            deleteFile,
+            invalidateProtectedOriginals: true,
+            cancellationToken
+        );
+    }
+
+    /// <summary>
+    ///     Variant of <see cref="DeleteFileAsync" /> for a caller that already holds
+    ///     <see cref="LibraryArchiveMutationGate" /> for <paramref name="libraryRoot" /> and passes an
+    ///     already-fresh <paramref name="freshOriginals" />. It still acquires the chapter path gate
+    ///     and permit. Setting <paramref name="invalidateProtectedOriginals" /> to false leaves the
+    ///     passed snapshot usable after the deletion (for example a caller managing its own epoch).
+    /// </summary>
+    internal static async Task<ArchiveDecision> DeleteFileWithHeldLibraryGateAsync(
+        LibraryMutationBatch libraryBatch,
+        string path,
+        string libraryRoot,
+        ILogger logger,
+        OriginalArchiveIndex freshOriginals,
+        int ownerChapterId,
+        bool operationTargetsOwnOriginal,
+        Action<string>? deleteFile = null,
+        CancellationToken cancellationToken = default,
+        bool invalidateProtectedOriginals = true
+    )
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ILogger effectiveLogger = logger ?? NullLogger.Instance;
+        if (!BatchCoversRoots(libraryBatch, effectiveLogger, out string? batchFailure, libraryRoot))
+        {
+            return new ArchiveDecision(ArchiveMutationDecision.Refuse, batchFailure!);
+        }
+
+        ArchiveDecision? validation = ValidateSingle(
+            path,
+            libraryRoot,
+            freshOriginals,
+            effectiveLogger,
+            out string normalizedPath
+        );
+        if (validation is ArchiveDecision refused)
+        {
+            effectiveLogger.LogWarning("Refusing to delete archive: {Reason}.", refused.Reason);
+            return refused;
+        }
+
         ArchiveDecision? preEvaluation = EvaluateSingleProtected(
-            protectedOriginals,
+            freshOriginals,
             normalizedPath,
             ownerChapterId,
             operationTargetsOwnOriginal,
@@ -682,34 +1439,47 @@ public static class ArchiveMutationBoundary
             return preRefused;
         }
 
-        IDisposable gate = await ChapterArchiveWriteGate.AcquireExclusiveAsync(
+        using ArchiveMutationLease lease = await AcquireExclusiveLeaseAsync(
             [normalizedPath],
             cancellationToken
         );
-        IDisposable permit;
-        try
+        if (
+            !ValidateBoundarySnapshot(
+                freshOriginals,
+                effectiveLogger,
+                [libraryRoot],
+                out string? staleLibraryMutationReason
+            )
+        )
         {
-            permit = ArchiveMutationPermit.CreateScope([normalizedPath]);
-        }
-        catch
-        {
-            gate.Dispose();
-            throw;
+            return new ArchiveDecision(ArchiveMutationDecision.Refuse, staleLibraryMutationReason!);
         }
 
-        using ArchiveMutationLease lease = new(gate, permit);
-        return DeleteFileUnderLease(
+        return DeleteFileUnderLeaseCore(
+            libraryBatch,
             normalizedPath,
+            libraryRoot,
             effectiveLogger,
-            protectedOriginals,
+            freshOriginals,
+            previousOriginals: null,
             ownerChapterId,
             operationTargetsOwnOriginal,
             deleteFile,
+            invalidateProtectedOriginals,
             cancellationToken
         );
     }
 
     /// <summary>Blocking variant of <see cref="DeleteFileAsync" /> using the synchronous gate.</summary>
+    /// <remarks>
+    ///     Attempts a non-blocking acquisition of the library mutation gate for
+    ///     <paramref name="libraryRoot" /> before the chapter path gate and permit (never waits
+    ///     synchronously on a circuit/UI context). If a library-wide mutation is in progress it
+    ///     fails closed with <see cref="ArchiveMutationDecision.Refuse" /> without mutating; async
+    ///     variants wait. A passed snapshot whose library mutation version differs from the current
+    ///     version is invalidated and refused. Callers that may wait behind another library mutation
+    ///     should supply a fresh loader to async variants.
+    /// </remarks>
     public static ArchiveDecision DeleteFile(
         string path,
         string libraryRoot,
@@ -748,14 +1518,41 @@ public static class ArchiveMutationBoundary
             return preRefused;
         }
 
+        using LibraryMutationBatch? libraryBatch = LibraryArchiveMutationGate.TryAcquireBatch([
+            libraryRoot,
+        ]);
+        if (libraryBatch is null)
+        {
+            const string busyReason =
+                "a library-wide mutation is in progress; the blocking mutation boundary will not wait synchronously for the library mutation gate";
+            effectiveLogger.LogWarning("Refusing to delete archive: {Reason}.", busyReason);
+            return new ArchiveDecision(ArchiveMutationDecision.Refuse, busyReason);
+        }
+
         using ArchiveMutationLease lease = AcquireLease([normalizedPath]);
-        return DeleteFileUnderLease(
+        if (
+            !ValidateBoundarySnapshot(
+                protectedOriginals,
+                effectiveLogger,
+                [libraryRoot],
+                out string? staleLibraryMutationReason
+            )
+        )
+        {
+            return new ArchiveDecision(ArchiveMutationDecision.Refuse, staleLibraryMutationReason!);
+        }
+
+        return DeleteFileUnderLeaseCore(
+            libraryBatch,
             normalizedPath,
+            libraryRoot,
             effectiveLogger,
             protectedOriginals,
+            previousOriginals: null,
             ownerChapterId,
             operationTargetsOwnOriginal,
             deleteFile,
+            invalidateProtectedOriginals: true,
             cancellationToken
         );
     }
@@ -778,6 +1575,15 @@ public static class ArchiveMutationBoundary
     /// means no file was changed; <see cref="ArchiveMutationDecision.Preserve" /> means the state
     /// could not be verified and every file was preserved for recovery.
     /// </summary>
+    /// <remarks>
+    ///     Acquires the library mutation gate for both roots in sorted key order, then the chapter
+    ///     path gate and permit; any supplied fresh loaders and both evaluations run under those
+    ///     gates. External writers can still race the filesystem; in-process writers must cooperate
+    ///     by using this boundary or the same library gate.
+    ///     Callers that may wait behind another library mutation should supply a fresh loader; a
+    ///     passed snapshot is also invalidated and refused when a completed library-wide mutation
+    ///     epoch advanced the library mutation version.
+    /// </remarks>
     public static async Task<ArchiveDecision> MoveOwnedOriginalFileAsync(
         IFileSystem fileSystem,
         string sourcePath,
@@ -788,7 +1594,9 @@ public static class ArchiveMutationBoundary
         OriginalArchiveIndex sourceOriginals,
         OriginalArchiveIndex targetOriginals,
         int ownerChapterId,
-        CancellationToken cancellationToken = default
+        CancellationToken cancellationToken = default,
+        FreshOriginalArchiveIndexLoader? freshSourceOriginalsLoader = null,
+        FreshOriginalArchiveIndexLoader? freshTargetOriginalsLoader = null
     )
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -810,45 +1618,151 @@ public static class ArchiveMutationBoundary
             return refused;
         }
 
-        ArchiveDecision? preEvaluation = EvaluateOwnedMoveProtection(
-            sourceOriginals,
-            targetOriginals,
-            normalizedSource,
-            normalizedTarget,
-            ownerChapterId,
-            effectiveLogger,
-            "before acquiring the gate"
-        );
-        if (preEvaluation is ArchiveDecision preRefused)
+        if (freshSourceOriginalsLoader is null && freshTargetOriginalsLoader is null)
         {
-            return preRefused;
+            ArchiveDecision? preEvaluation = EvaluateOwnedMoveProtection(
+                sourceOriginals,
+                targetOriginals,
+                normalizedSource,
+                normalizedTarget,
+                ownerChapterId,
+                effectiveLogger,
+                "before acquiring the gate"
+            );
+            if (preEvaluation is ArchiveDecision preRefused)
+            {
+                return preRefused;
+            }
         }
 
-        IDisposable gate = await ChapterArchiveWriteGate.AcquireExclusiveAsync(
+        await using LibraryMutationBatch libraryBatch =
+            await LibraryArchiveMutationGate.AcquireBatchAsync(
+                [sourceLibraryRoot, targetLibraryRoot],
+                cancellationToken
+            );
+        using ArchiveMutationLease lease = await AcquireExclusiveLeaseAsync(
             [normalizedSource, normalizedTarget],
             cancellationToken
         );
-        IDisposable permit;
-        try
+
+        if (freshSourceOriginalsLoader is null)
         {
-            permit = ArchiveMutationPermit.CreateScope([normalizedSource, normalizedTarget]);
-        }
-        catch
-        {
-            gate.Dispose();
-            throw;
+            if (
+                !ValidateBoundarySnapshot(
+                    sourceOriginals,
+                    effectiveLogger,
+                    [sourceLibraryRoot],
+                    out string? staleSourceReason
+                )
+            )
+            {
+                return new ArchiveDecision(ArchiveMutationDecision.Refuse, staleSourceReason!);
+            }
         }
 
-        using ArchiveMutationLease lease = new(gate, permit);
+        if (freshTargetOriginalsLoader is null)
+        {
+            if (
+                !ValidateBoundarySnapshot(
+                    targetOriginals,
+                    effectiveLogger,
+                    [targetLibraryRoot],
+                    out string? staleTargetReason
+                )
+            )
+            {
+                return new ArchiveDecision(ArchiveMutationDecision.Refuse, staleTargetReason!);
+            }
+        }
+
+        OriginalArchiveIndex evaluationSource = sourceOriginals;
+        OriginalArchiveIndex evaluationTarget = targetOriginals;
+        OriginalArchiveIndex? previousSource = null;
+        OriginalArchiveIndex? previousTarget = null;
+        if (freshSourceOriginalsLoader is not null)
+        {
+            (OriginalArchiveIndex? freshSource, string? sourceFailure) =
+                await LoadFreshOriginalsAsync(
+                    freshSourceOriginalsLoader,
+                    [sourceLibraryRoot],
+                    cancellationToken
+                );
+            if (freshSource is null)
+            {
+                effectiveLogger.LogWarning(
+                    "Refusing to move original archive {SourcePath} to {TargetPath}: {Reason}. No file was changed.",
+                    normalizedSource,
+                    normalizedTarget,
+                    sourceFailure
+                );
+                return new ArchiveDecision(ArchiveMutationDecision.Refuse, sourceFailure!);
+            }
+
+            if (
+                !ValidateBoundarySnapshot(
+                    freshSource,
+                    effectiveLogger,
+                    [sourceLibraryRoot],
+                    out string? staleFreshSourceReason
+                )
+            )
+            {
+                return new ArchiveDecision(ArchiveMutationDecision.Refuse, staleFreshSourceReason!);
+            }
+
+            evaluationSource = freshSource;
+            previousSource = sourceOriginals;
+        }
+
+        if (freshTargetOriginalsLoader is not null)
+        {
+            (OriginalArchiveIndex? freshTarget, string? targetFailure) =
+                await LoadFreshOriginalsAsync(
+                    freshTargetOriginalsLoader,
+                    [targetLibraryRoot],
+                    cancellationToken
+                );
+            if (freshTarget is null)
+            {
+                effectiveLogger.LogWarning(
+                    "Refusing to move original archive {SourcePath} to {TargetPath}: {Reason}. No file was changed.",
+                    normalizedSource,
+                    normalizedTarget,
+                    targetFailure
+                );
+                return new ArchiveDecision(ArchiveMutationDecision.Refuse, targetFailure!);
+            }
+
+            if (
+                !ValidateBoundarySnapshot(
+                    freshTarget,
+                    effectiveLogger,
+                    [targetLibraryRoot],
+                    out string? staleFreshTargetReason
+                )
+            )
+            {
+                return new ArchiveDecision(ArchiveMutationDecision.Refuse, staleFreshTargetReason!);
+            }
+
+            evaluationTarget = freshTarget;
+            previousTarget = targetOriginals;
+        }
+
         return MoveOwnedArchiveUnderLease(
+            libraryBatch,
             fileSystem,
             normalizedSource,
             normalizedTarget,
+            sourceLibraryRoot,
+            targetLibraryRoot,
             effectiveLogger,
-            sourceOriginals,
-            targetOriginals,
+            evaluationSource,
+            evaluationTarget,
             ownerChapterId,
-            cancellationToken
+            cancellationToken,
+            previousSource,
+            previousTarget
         );
     }
 
@@ -862,6 +1776,15 @@ public static class ArchiveMutationBoundary
     /// and the rollback never overwrites an existing original path. Both indexes are invalidated
     /// when the file is moved back.
     /// </summary>
+    /// <remarks>
+    ///     Acquires the library mutation gate for both roots in sorted key order, then the chapter
+    ///     path gate and permit; any supplied fresh loaders and both evaluations run under those
+    ///     gates. External writers can still race the filesystem; in-process writers must cooperate
+    ///     by using this boundary or the same library gate.
+    ///     Callers that may wait behind another library mutation should supply a fresh loader; a
+    ///     passed snapshot is also invalidated and refused when a completed library-wide mutation
+    ///     epoch advanced the library mutation version.
+    /// </remarks>
     public static async Task<ArchiveDecision> RestoreMovedOriginalFileAsync(
         IFileSystem fileSystem,
         string movedPath,
@@ -872,7 +1795,9 @@ public static class ArchiveMutationBoundary
         OriginalArchiveIndex originalOwnerOriginals,
         OriginalArchiveIndex movedOriginals,
         int ownerChapterId,
-        CancellationToken cancellationToken = default
+        CancellationToken cancellationToken = default,
+        FreshOriginalArchiveIndexLoader? freshOriginalOwnerOriginalsLoader = null,
+        FreshOriginalArchiveIndexLoader? freshMovedOriginalsLoader = null
     )
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -894,45 +1819,157 @@ public static class ArchiveMutationBoundary
             return refused;
         }
 
-        ArchiveDecision? preEvaluation = EvaluateRestoreProtection(
-            originalOwnerOriginals,
-            movedOriginals,
-            normalizedMoved,
-            normalizedOriginal,
-            ownerChapterId,
-            effectiveLogger,
-            "before acquiring the gate"
-        );
-        if (preEvaluation is ArchiveDecision preRefused)
+        if (freshOriginalOwnerOriginalsLoader is null && freshMovedOriginalsLoader is null)
         {
-            return preRefused;
+            ArchiveDecision? preEvaluation = EvaluateRestoreProtection(
+                originalOwnerOriginals,
+                movedOriginals,
+                normalizedMoved,
+                normalizedOriginal,
+                ownerChapterId,
+                effectiveLogger,
+                "before acquiring the gate"
+            );
+            if (preEvaluation is ArchiveDecision preRefused)
+            {
+                return preRefused;
+            }
         }
 
-        IDisposable gate = await ChapterArchiveWriteGate.AcquireExclusiveAsync(
+        await using LibraryMutationBatch libraryBatch =
+            await LibraryArchiveMutationGate.AcquireBatchAsync(
+                [movedLibraryRoot, originalLibraryRoot],
+                cancellationToken
+            );
+        using ArchiveMutationLease lease = await AcquireExclusiveLeaseAsync(
             [normalizedMoved, normalizedOriginal],
             cancellationToken
         );
-        IDisposable permit;
-        try
+
+        if (freshOriginalOwnerOriginalsLoader is null)
         {
-            permit = ArchiveMutationPermit.CreateScope([normalizedMoved, normalizedOriginal]);
-        }
-        catch
-        {
-            gate.Dispose();
-            throw;
+            if (
+                !ValidateBoundarySnapshot(
+                    originalOwnerOriginals,
+                    effectiveLogger,
+                    [originalLibraryRoot],
+                    out string? staleOriginalOwnerReason
+                )
+            )
+            {
+                return new ArchiveDecision(
+                    ArchiveMutationDecision.Refuse,
+                    staleOriginalOwnerReason!
+                );
+            }
         }
 
-        using ArchiveMutationLease lease = new(gate, permit);
+        if (freshMovedOriginalsLoader is null)
+        {
+            if (
+                !ValidateBoundarySnapshot(
+                    movedOriginals,
+                    effectiveLogger,
+                    [movedLibraryRoot],
+                    out string? staleMovedReason
+                )
+            )
+            {
+                return new ArchiveDecision(ArchiveMutationDecision.Refuse, staleMovedReason!);
+            }
+        }
+
+        OriginalArchiveIndex evaluationOriginalOwner = originalOwnerOriginals;
+        OriginalArchiveIndex evaluationMoved = movedOriginals;
+        OriginalArchiveIndex? previousOriginalOwner = null;
+        OriginalArchiveIndex? previousMoved = null;
+        if (freshOriginalOwnerOriginalsLoader is not null)
+        {
+            (OriginalArchiveIndex? freshOriginalOwner, string? originalOwnerFailure) =
+                await LoadFreshOriginalsAsync(
+                    freshOriginalOwnerOriginalsLoader,
+                    [originalLibraryRoot],
+                    cancellationToken
+                );
+            if (freshOriginalOwner is null)
+            {
+                effectiveLogger.LogWarning(
+                    "Refusing to restore original archive {OriginalPath} from {MovedPath}: {Reason}. No file was changed.",
+                    normalizedOriginal,
+                    normalizedMoved,
+                    originalOwnerFailure
+                );
+                return new ArchiveDecision(ArchiveMutationDecision.Refuse, originalOwnerFailure!);
+            }
+
+            if (
+                !ValidateBoundarySnapshot(
+                    freshOriginalOwner,
+                    effectiveLogger,
+                    [originalLibraryRoot],
+                    out string? staleFreshOriginalOwnerReason
+                )
+            )
+            {
+                return new ArchiveDecision(
+                    ArchiveMutationDecision.Refuse,
+                    staleFreshOriginalOwnerReason!
+                );
+            }
+
+            evaluationOriginalOwner = freshOriginalOwner;
+            previousOriginalOwner = originalOwnerOriginals;
+        }
+
+        if (freshMovedOriginalsLoader is not null)
+        {
+            (OriginalArchiveIndex? freshMoved, string? movedFailure) =
+                await LoadFreshOriginalsAsync(
+                    freshMovedOriginalsLoader,
+                    [movedLibraryRoot],
+                    cancellationToken
+                );
+            if (freshMoved is null)
+            {
+                effectiveLogger.LogWarning(
+                    "Refusing to restore original archive {OriginalPath} from {MovedPath}: {Reason}. No file was changed.",
+                    normalizedOriginal,
+                    normalizedMoved,
+                    movedFailure
+                );
+                return new ArchiveDecision(ArchiveMutationDecision.Refuse, movedFailure!);
+            }
+
+            if (
+                !ValidateBoundarySnapshot(
+                    freshMoved,
+                    effectiveLogger,
+                    [movedLibraryRoot],
+                    out string? staleFreshMovedReason
+                )
+            )
+            {
+                return new ArchiveDecision(ArchiveMutationDecision.Refuse, staleFreshMovedReason!);
+            }
+
+            evaluationMoved = freshMoved;
+            previousMoved = movedOriginals;
+        }
+
         return RestoreMovedArchiveUnderLease(
+            libraryBatch,
             fileSystem,
             normalizedMoved,
             normalizedOriginal,
+            movedLibraryRoot,
+            originalLibraryRoot,
             effectiveLogger,
-            originalOwnerOriginals,
-            movedOriginals,
+            evaluationOriginalOwner,
+            evaluationMoved,
             ownerChapterId,
-            cancellationToken
+            cancellationToken,
+            previousOriginalOwner,
+            previousMoved
         );
     }
 
@@ -947,6 +1984,18 @@ public static class ArchiveMutationBoundary
     /// <c>.miwu-backup-&lt;guid&gt;</c> sibling, publish the staged archive, restore the backup if
     /// publish fails, and leave the backup durable on success). Never overwrites without backup.
     /// </summary>
+    /// <remarks>
+    ///     Acquires the library mutation gate for <see cref="ArchivePublishRequest.LibraryRoot" />
+    ///     before the chapter path gate and permit. A supplied
+    ///     <see cref="ArchivePublishRequest.FreshOriginalsLoader" /> runs under those gates and
+    ///     replaces the request's protected index for the under-lock evaluation; a null, incomplete
+    ///     or stale result refuses without changing files. External writers can still race the
+    ///     filesystem; in-process writers must cooperate by using this boundary or the same library
+    ///     gate.
+    ///     Callers that may wait behind another library mutation should supply a fresh loader; a
+    ///     passed snapshot is also invalidated and refused when a completed library-wide mutation
+    ///     epoch advanced the library mutation version.
+    /// </remarks>
     public static Task<UpscaledFileReconciliationResult> PublishStagedArchiveAsync(
         ArchivePublishRequest request,
         ILogger logger,
@@ -1037,38 +2086,81 @@ public static class ArchiveMutationBoundary
             return UpscaledFileReconciliationResult.Refused(destinationError);
         }
 
-        ArchiveDecision? preProtection = EvaluatePublishProtection(
-            request.ProtectedOriginals,
-            request.OwnerChapterId,
-            stagedPath,
-            destinationPath,
-            effectiveLogger,
-            out _
-        );
-        if (preProtection is ArchiveDecision preRefused)
+        if (request.FreshOriginalsLoader is null)
         {
-            return UpscaledFileReconciliationResult.Refused(preRefused.Reason);
+            ArchiveDecision? preProtection = EvaluatePublishProtection(
+                request.ProtectedOriginals,
+                request.OwnerChapterId,
+                stagedPath,
+                destinationPath,
+                effectiveLogger,
+                out _
+            );
+            if (preProtection is ArchiveDecision preRefused)
+            {
+                return UpscaledFileReconciliationResult.Refused(preRefused.Reason);
+            }
         }
 
-        IDisposable gate = await ChapterArchiveWriteGate.AcquireExclusiveAsync(
+        await using LibraryMutationBatch libraryBatch =
+            await LibraryArchiveMutationGate.AcquireBatchAsync(
+                [request.LibraryRoot],
+                cancellationToken
+            );
+        using ArchiveMutationLease lease = await AcquireExclusiveLeaseAsync(
             [stagedPath, destinationPath],
             cancellationToken
         );
-        IDisposable permit;
-        try
-        {
-            permit = ArchiveMutationPermit.CreateScope([stagedPath, destinationPath]);
-        }
-        catch
-        {
-            gate.Dispose();
-            throw;
-        }
 
-        using ArchiveMutationLease lease = new(gate, permit);
+        OriginalArchiveIndex evaluationOriginals = request.ProtectedOriginals;
+        if (request.FreshOriginalsLoader is null)
+        {
+            if (
+                !ValidateBoundarySnapshot(
+                    request.ProtectedOriginals,
+                    effectiveLogger,
+                    [request.LibraryRoot],
+                    out string? staleLibraryMutationReason
+                )
+            )
+            {
+                return UpscaledFileReconciliationResult.Refused(staleLibraryMutationReason!);
+            }
+        }
+        else
+        {
+            (OriginalArchiveIndex? freshOriginals, string? freshFailure) =
+                await LoadFreshOriginalsAsync(
+                    request.FreshOriginalsLoader,
+                    [request.LibraryRoot],
+                    cancellationToken
+                );
+            if (freshOriginals is null)
+            {
+                effectiveLogger.LogWarning(
+                    "Refusing to publish staged archive: {Reason}. No file was changed.",
+                    freshFailure
+                );
+                return UpscaledFileReconciliationResult.Refused(freshFailure!);
+            }
+
+            if (
+                !ValidateBoundarySnapshot(
+                    freshOriginals,
+                    effectiveLogger,
+                    [request.LibraryRoot],
+                    out string? staleFreshReason
+                )
+            )
+            {
+                return UpscaledFileReconciliationResult.Refused(staleFreshReason!);
+            }
+
+            evaluationOriginals = freshOriginals;
+        }
 
         ArchiveDecision? lockedProtection = EvaluatePublishProtection(
-            request.ProtectedOriginals,
+            evaluationOriginals,
             request.OwnerChapterId,
             stagedPath,
             destinationPath,
@@ -1107,6 +2199,8 @@ public static class ArchiveMutationBoundary
         if (!FileExists(fileSystem, destinationPath))
         {
             return PublishToMissingDestination(
+                libraryBatch,
+                normalizedRoot,
                 fileSystem,
                 stagedPath,
                 destinationPath,
@@ -1157,6 +2251,8 @@ public static class ArchiveMutationBoundary
         return targetDecision.Action switch
         {
             ArchivePublishTargetAction.AdoptExisting => AdoptExistingDestination(
+                libraryBatch,
+                normalizedRoot,
                 fileSystem,
                 stagedPath,
                 destinationPath,
@@ -1164,6 +2260,8 @@ public static class ArchiveMutationBoundary
                 effectiveLogger
             ),
             ArchivePublishTargetAction.PreserveAndStage => PreserveDestinationAndStage(
+                libraryBatch,
+                normalizedRoot,
                 fileSystem,
                 stagedPath,
                 destinationPath,
@@ -1171,6 +2269,8 @@ public static class ArchiveMutationBoundary
                 effectiveLogger
             ),
             ArchivePublishTargetAction.ReplaceVerifiedPrevious => ReplaceVerifiedDestination(
+                libraryBatch,
+                normalizedRoot,
                 fileSystem,
                 stagedPath,
                 destinationPath,
@@ -1426,17 +2526,35 @@ public static class ArchiveMutationBoundary
     }
 
     private static ArchiveDecision MoveOwnedArchiveUnderLease(
+        LibraryMutationBatch libraryBatch,
         IFileSystem fileSystem,
         string sourcePath,
         string targetPath,
+        string sourceLibraryRoot,
+        string targetLibraryRoot,
         ILogger logger,
         OriginalArchiveIndex sourceOriginals,
         OriginalArchiveIndex targetOriginals,
         int ownerChapterId,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        OriginalArchiveIndex? protectedSourceOriginals = null,
+        OriginalArchiveIndex? protectedTargetOriginals = null
     )
     {
         cancellationToken.ThrowIfCancellationRequested();
+        if (
+            !BatchCoversRoots(
+                libraryBatch,
+                logger,
+                out string? batchFailure,
+                sourceLibraryRoot,
+                targetLibraryRoot
+            )
+        )
+        {
+            return new ArchiveDecision(ArchiveMutationDecision.Refuse, batchFailure!);
+        }
+
         ArchiveDecision? lockedEvaluation = EvaluateOwnedMoveProtection(
             sourceOriginals,
             targetOriginals,
@@ -1451,29 +2569,64 @@ public static class ArchiveMutationBoundary
             return lockedRefused;
         }
 
+        var indexesToInvalidate = new List<OriginalArchiveIndex>
+        {
+            sourceOriginals,
+            targetOriginals,
+        };
+        if (protectedSourceOriginals is not null)
+        {
+            indexesToInvalidate.Add(protectedSourceOriginals);
+        }
+
+        if (protectedTargetOriginals is not null)
+        {
+            indexesToInvalidate.Add(protectedTargetOriginals);
+        }
+
         return MoveArchiveWithVerification(
+            libraryBatch,
             fileSystem,
             sourcePath,
             targetPath,
             logger,
-            [sourceOriginals, targetOriginals],
+            indexesToInvalidate,
             "original archive",
+            [sourceLibraryRoot, targetLibraryRoot],
             cancellationToken
         );
     }
 
     private static ArchiveDecision RestoreMovedArchiveUnderLease(
+        LibraryMutationBatch libraryBatch,
         IFileSystem fileSystem,
         string movedPath,
         string originalPath,
+        string movedLibraryRoot,
+        string originalLibraryRoot,
         ILogger logger,
         OriginalArchiveIndex originalOwnerOriginals,
         OriginalArchiveIndex movedOriginals,
         int ownerChapterId,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        OriginalArchiveIndex? protectedOriginalOwnerOriginals = null,
+        OriginalArchiveIndex? protectedMovedOriginals = null
     )
     {
         cancellationToken.ThrowIfCancellationRequested();
+        if (
+            !BatchCoversRoots(
+                libraryBatch,
+                logger,
+                out string? batchFailure,
+                movedLibraryRoot,
+                originalLibraryRoot
+            )
+        )
+        {
+            return new ArchiveDecision(ArchiveMutationDecision.Refuse, batchFailure!);
+        }
+
         ArchiveDecision? lockedEvaluation = EvaluateRestoreProtection(
             originalOwnerOriginals,
             movedOriginals,
@@ -1488,27 +2641,61 @@ public static class ArchiveMutationBoundary
             return lockedRefused;
         }
 
+        var indexesToInvalidate = new List<OriginalArchiveIndex>
+        {
+            originalOwnerOriginals,
+            movedOriginals,
+        };
+        if (protectedOriginalOwnerOriginals is not null)
+        {
+            indexesToInvalidate.Add(protectedOriginalOwnerOriginals);
+        }
+
+        if (protectedMovedOriginals is not null)
+        {
+            indexesToInvalidate.Add(protectedMovedOriginals);
+        }
+
         return MoveArchiveWithVerification(
+            libraryBatch,
             fileSystem,
             movedPath,
             originalPath,
             logger,
-            [originalOwnerOriginals, movedOriginals],
+            indexesToInvalidate,
             "original archive restore",
+            [movedLibraryRoot, originalLibraryRoot],
             cancellationToken
         );
     }
 
     private static ArchiveDecision MoveArchiveWithVerification(
+        LibraryMutationBatch libraryBatch,
         IFileSystem fileSystem,
         string sourcePath,
         string targetPath,
         ILogger logger,
         IReadOnlyList<OriginalArchiveIndex> indexesToInvalidate,
         string label,
+        IReadOnlyCollection<string?> requiredLibraryRoots,
         CancellationToken cancellationToken
     )
     {
+        if (libraryBatch is null)
+        {
+            return RefuseStatic("a held library mutation batch is required for this mutation");
+        }
+
+        foreach (string? root in requiredLibraryRoots)
+        {
+            if (!libraryBatch.Covers(root))
+            {
+                return RefuseStatic(
+                    $"the held library mutation batch does not cover library root '{root}'"
+                );
+            }
+        }
+
         PathIdentity identity = ArchiveFileSafety.ClassifyPathIdentity(sourcePath, targetPath);
         if (identity != PathIdentity.Different)
         {
@@ -1533,6 +2720,7 @@ public static class ArchiveMutationBoundary
             return new ArchiveDecision(ArchiveMutationDecision.Refuse, reason);
         }
 
+        libraryBatch.MarkMutationStarting();
         try
         {
             fileSystem.Move(sourcePath, targetPath, overwrite: false);
@@ -1609,12 +2797,106 @@ public static class ArchiveMutationBoundary
         }
     }
 
+    private static async Task<ArchiveMutationLease> AcquireExclusiveLeaseAsync(
+        IReadOnlyCollection<string> paths,
+        CancellationToken cancellationToken
+    )
+    {
+        IDisposable gate = await ChapterArchiveWriteGate
+            .AcquireExclusiveAsync(paths, cancellationToken)
+            .ConfigureAwait(false);
+        try
+        {
+            IDisposable permit = ArchiveMutationPermit.CreateScope(paths);
+            return new ArchiveMutationLease(gate, permit);
+        }
+        catch
+        {
+            gate.Dispose();
+            throw;
+        }
+    }
+
+    private static void InvalidateOriginals(
+        OriginalArchiveIndex evaluationIndex,
+        OriginalArchiveIndex? previousOriginals
+    )
+    {
+        evaluationIndex.Invalidate();
+        if (previousOriginals is not null && !ReferenceEquals(previousOriginals, evaluationIndex))
+        {
+            previousOriginals.Invalidate();
+        }
+    }
+
+    private static async Task<(
+        OriginalArchiveIndex? Index,
+        string? FailureReason
+    )> LoadFreshOriginalsAsync(
+        FreshOriginalArchiveIndexLoader loader,
+        IReadOnlyCollection<string?> requiredLibraryRoots,
+        CancellationToken cancellationToken
+    )
+    {
+        Task<OriginalArchiveIndex>? loadTask;
+        try
+        {
+            loadTask = loader(cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return (null, $"the fresh original archive index loader failed: {ex.Message}");
+        }
+
+        if (loadTask is null)
+        {
+            return (null, "the fresh original archive index loader returned no task");
+        }
+
+        OriginalArchiveIndex? fresh;
+        try
+        {
+            fresh = await loadTask.ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return (null, $"the fresh original archive index loader failed: {ex.Message}");
+        }
+
+        if (fresh is null)
+        {
+            return (null, "the fresh original archive index loader returned null");
+        }
+
+        if (
+            !OriginalArchiveIndex.TryValidateVersionedSnapshot(
+                fresh,
+                requiredLibraryRoots,
+                out string? snapshotFailure
+            )
+        )
+        {
+            return (null, snapshotFailure);
+        }
+
+        return (fresh, null);
+    }
+
     private static async Task<MetadataEnsureResult> EnsureSeriesMetadataCoreAsync(
         IMetadataHandlingService metadataHandling,
         ILogger logger,
         string filePath,
         string expectedSeries,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        LibraryMutationBatch? libraryBatch = null
     )
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -1695,6 +2977,7 @@ public static class ArchiveMutationBoundary
                 );
             }
 
+            libraryBatch?.MarkMutationStarting();
             Task? writeTask = metadataHandling.WriteComicInfoAsync(filePath, corrected);
             if (writeTask is null)
             {
@@ -1985,6 +3268,90 @@ public static class ArchiveMutationBoundary
         }
     }
 
+    private const string MissingMetadataLibraryRootReason =
+        "a library root (or a held library mutation batch covering a valid root) is required for metadata writes so the library mutation gate and versioned original archive index are enforced";
+
+    private static string[] ResolveMetadataLibraryRoots(
+        IReadOnlyCollection<string>? libraryRoots,
+        LibraryMutationBatch? heldLibraryMutationBatch
+    )
+    {
+        if (libraryRoots is { Count: > 0 })
+        {
+            return libraryRoots.ToArray();
+        }
+
+        if (heldLibraryMutationBatch is null)
+        {
+            return [];
+        }
+
+        return heldLibraryMutationBatch
+            .LibraryRoots.Where(root =>
+                !string.IsNullOrWhiteSpace(root)
+                && PhysicalPathResolver.TryNormalizeFullPath(root, out _)
+            )
+            .Select(root => root!)
+            .ToArray();
+    }
+
+    private static bool BatchCoversRoots(
+        LibraryMutationBatch batch,
+        ILogger logger,
+        out string? failureReason,
+        params string?[] libraryRoots
+    )
+    {
+        failureReason = null;
+        if (batch is null)
+        {
+            failureReason = "a held library mutation batch is required for this mutation";
+            logger.LogWarning("Refusing archive mutation: {Reason}.", failureReason);
+            return false;
+        }
+
+        foreach (string? root in libraryRoots)
+        {
+            if (!batch.Covers(root))
+            {
+                failureReason =
+                    $"the held library mutation batch does not cover library root '{root}'";
+                logger.LogWarning("Refusing archive mutation: {Reason}.", failureReason);
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Validates a passed or freshly loaded original-archive snapshot against the central mutation
+    /// currency check and the required library roots. Unlike the legacy check, an unversioned
+    /// snapshot (empty version map) is refused for boundary APIs unless a fresh loader supplied a
+    /// versioned index. A version mismatch invalidates the snapshot and fails closed.
+    /// </summary>
+    private static bool ValidateBoundarySnapshot(
+        OriginalArchiveIndex index,
+        ILogger logger,
+        IReadOnlyCollection<string?> requiredLibraryRoots,
+        out string? failureReason
+    )
+    {
+        if (
+            OriginalArchiveIndex.TryValidateVersionedSnapshot(
+                index,
+                requiredLibraryRoots,
+                out failureReason
+            )
+        )
+        {
+            return true;
+        }
+
+        logger.LogWarning("Refusing archive mutation: {Reason}.", failureReason);
+        return false;
+    }
+
     private static ArchiveDecision? ValidateCommon(
         IFileSystem fileSystem,
         string sourcePath,
@@ -2165,16 +3532,18 @@ public static class ArchiveMutationBoundary
         string sourcePath,
         string targetPath,
         int ownerChapterId,
-        bool operationTargetsOwnOriginal,
+        ArchiveMutationProtectionMode sourceMode,
+        ArchiveMutationProtectionMode targetMode,
         ILogger logger,
         out string reason
     )
     {
         reason = string.Empty;
-        ArchiveDecision sourceDecision = protectedOriginals.Evaluate(
+        ArchiveDecision sourceDecision = EvaluateWithMode(
+            protectedOriginals,
             sourcePath,
             ownerChapterId,
-            operationTargetsOwnOriginal,
+            sourceMode,
             logger
         );
         if (sourceDecision.Action != ArchiveMutationDecision.Proceed)
@@ -2188,10 +3557,11 @@ public static class ArchiveMutationBoundary
             return sourceDecision;
         }
 
-        ArchiveDecision targetDecision = protectedOriginals.Evaluate(
+        ArchiveDecision targetDecision = EvaluateWithMode(
+            protectedOriginals,
             targetPath,
             ownerChapterId,
-            operationTargetsOwnOriginal,
+            targetMode,
             logger
         );
         if (targetDecision.Action != ArchiveMutationDecision.Proceed)
@@ -2206,6 +3576,81 @@ public static class ArchiveMutationBoundary
         }
 
         return null;
+    }
+
+    private static ArchiveMutationProtectionMode ResolveProtectionMode(
+        ArchiveMutationProtectionMode? protectionMode,
+        bool operationTargetsOwnOriginal
+    ) =>
+        protectionMode
+        ?? (
+            operationTargetsOwnOriginal
+                ? ArchiveMutationProtectionMode.OwnOriginal
+                : ArchiveMutationProtectionMode.Distinct
+        );
+
+    private static ArchiveDecision EvaluateWithMode(
+        OriginalArchiveIndex protectedOriginals,
+        string path,
+        int ownerChapterId,
+        ArchiveMutationProtectionMode mode,
+        ILogger logger
+    )
+    {
+        if (mode == ArchiveMutationProtectionMode.Distinct)
+        {
+            return protectedOriginals.Evaluate(
+                path,
+                ownerChapterId,
+                operationTargetsOwnOriginal: false,
+                logger
+            );
+        }
+
+        if (mode == ArchiveMutationProtectionMode.OwnOriginal)
+        {
+            return protectedOriginals.Evaluate(
+                path,
+                ownerChapterId,
+                operationTargetsOwnOriginal: true,
+                logger
+            );
+        }
+
+        if (mode == ArchiveMutationProtectionMode.OwnOriginalOrDistinct)
+        {
+            ArchiveDecision own = protectedOriginals.Evaluate(
+                path,
+                ownerChapterId,
+                operationTargetsOwnOriginal: true,
+                logger
+            );
+            if (own.Action == ArchiveMutationDecision.Proceed)
+            {
+                return own;
+            }
+
+            ArchiveDecision distinct = protectedOriginals.Evaluate(
+                path,
+                ownerChapterId,
+                operationTargetsOwnOriginal: false,
+                logger
+            );
+            if (distinct.Action == ArchiveMutationDecision.Proceed)
+            {
+                return distinct;
+            }
+
+            return new ArchiveDecision(
+                ArchiveMutationDecision.Refuse,
+                $"{own.Reason}; {distinct.Reason}"
+            );
+        }
+
+        return new ArchiveDecision(
+            ArchiveMutationDecision.Refuse,
+            $"unknown archive mutation protection mode '{mode}'"
+        );
     }
 
     private static ArchiveDecision? EvaluatePublishProtection(
@@ -2256,24 +3701,43 @@ public static class ArchiveMutationBoundary
         return null;
     }
 
-    private static ArchiveDecision MoveFileUnderLease(
+    private static ArchiveDecision MoveFileUnderLeaseCore(
+        LibraryMutationBatch libraryBatch,
         IFileSystem fileSystem,
         string sourcePath,
         string targetPath,
+        string libraryRoot,
         ILogger logger,
         OriginalArchiveIndex protectedOriginals,
+        OriginalArchiveIndex? previousOriginals,
         int ownerChapterId,
-        bool operationTargetsOwnOriginal,
-        CancellationToken cancellationToken
+        ArchiveMutationProtectionMode sourceMode,
+        ArchiveMutationProtectionMode targetMode,
+        CancellationToken cancellationToken,
+        bool invalidateProtectedOriginals = true
     )
     {
         cancellationToken.ThrowIfCancellationRequested();
+        if (!BatchCoversRoots(libraryBatch, logger, out string? batchFailure, libraryRoot))
+        {
+            return new ArchiveDecision(ArchiveMutationDecision.Refuse, batchFailure!);
+        }
+
+        void InvalidateMoveOriginals()
+        {
+            if (invalidateProtectedOriginals)
+            {
+                InvalidateOriginals(protectedOriginals, previousOriginals);
+            }
+        }
+
         ArchiveDecision? lockedEvaluation = EvaluateBothProtected(
             protectedOriginals,
             sourcePath,
             targetPath,
             ownerChapterId,
-            operationTargetsOwnOriginal,
+            sourceMode,
+            targetMode,
             logger,
             out string lockedReason
         );
@@ -2306,6 +3770,7 @@ public static class ArchiveMutationBoundary
             return new ArchiveDecision(ArchiveMutationDecision.Refuse, reason);
         }
 
+        libraryBatch.MarkMutationStarting();
         try
         {
             fileSystem.Move(sourcePath, targetPath, overwrite: false);
@@ -2326,7 +3791,7 @@ public static class ArchiveMutationBoundary
                 return new ArchiveDecision(ArchiveMutationDecision.Refuse, refusedReason);
             }
 
-            protectedOriginals.Invalidate();
+            InvalidateMoveOriginals();
             string recoveryReason =
                 $"moving archive '{sourcePath}' to '{targetPath}' failed with ambiguous file state (source exists: {sourceStillExists}, target exists: {targetNowExists}): {ex.Message}";
             logger.LogWarning(
@@ -2341,31 +3806,40 @@ public static class ArchiveMutationBoundary
         bool sourceExists = FileExists(fileSystem, sourcePath);
         if (targetExists && !sourceExists)
         {
-            protectedOriginals.Invalidate();
+            InvalidateMoveOriginals();
             return new ArchiveDecision(
                 ArchiveMutationDecision.Proceed,
                 $"moved archive '{sourcePath}' to '{targetPath}' and verified the source is absent and target exists"
             );
         }
 
-        protectedOriginals.Invalidate();
+        InvalidateMoveOriginals();
         string preserveReason =
             $"after moving archive '{sourcePath}' to '{targetPath}' the resulting state could not be verified (source exists: {sourceExists}, target exists: {targetExists}); preserving all files for recovery";
         logger.LogWarning("Archive move needs recovery: {Reason}.", preserveReason);
         return new ArchiveDecision(ArchiveMutationDecision.Preserve, preserveReason);
     }
 
-    private static ArchiveDecision DeleteFileUnderLease(
+    private static ArchiveDecision DeleteFileUnderLeaseCore(
+        LibraryMutationBatch libraryBatch,
         string path,
+        string libraryRoot,
         ILogger logger,
         OriginalArchiveIndex protectedOriginals,
+        OriginalArchiveIndex? previousOriginals,
         int ownerChapterId,
         bool operationTargetsOwnOriginal,
         Action<string>? deleteFile,
+        bool invalidateProtectedOriginals,
         CancellationToken cancellationToken
     )
     {
         cancellationToken.ThrowIfCancellationRequested();
+        if (!BatchCoversRoots(libraryBatch, logger, out string? batchFailure, libraryRoot))
+        {
+            return new ArchiveDecision(ArchiveMutationDecision.Refuse, batchFailure!);
+        }
+
         ArchiveDecision? lockedEvaluation = EvaluateSingleProtected(
             protectedOriginals,
             path,
@@ -2386,7 +3860,16 @@ public static class ArchiveMutationBoundary
             );
         }
 
+        void InvalidateDeleteIndexes()
+        {
+            if (invalidateProtectedOriginals)
+            {
+                InvalidateOriginals(protectedOriginals, previousOriginals);
+            }
+        }
+
         Action<string> deleter = deleteFile ?? File.Delete;
+        libraryBatch.MarkMutationStarting();
         try
         {
             deleter(path);
@@ -2402,11 +3885,11 @@ public static class ArchiveMutationBoundary
             {
                 string refusedReason = $"could not delete archive '{path}': {ex.Message}";
                 logger.LogWarning(ex, "Refusing to delete archive: {Reason}.", refusedReason);
-                protectedOriginals.Invalidate();
+                InvalidateDeleteIndexes();
                 return new ArchiveDecision(ArchiveMutationDecision.Refuse, refusedReason);
             }
 
-            protectedOriginals.Invalidate();
+            InvalidateDeleteIndexes();
             string recoveryReason =
                 $"deleting archive '{path}' threw after the file disappeared: {ex.Message}";
             logger.LogWarning(ex, "Archive delete needs recovery: {Reason}.", recoveryReason);
@@ -2415,14 +3898,14 @@ public static class ArchiveMutationBoundary
 
         if (File.Exists(path))
         {
-            protectedOriginals.Invalidate();
+            InvalidateDeleteIndexes();
             string reason =
                 $"archive '{path}' still exists after the delete call; preserving for recovery";
             logger.LogWarning("Archive delete needs recovery: {Reason}.", reason);
             return new ArchiveDecision(ArchiveMutationDecision.Preserve, reason);
         }
 
-        protectedOriginals.Invalidate();
+        InvalidateDeleteIndexes();
         return new ArchiveDecision(
             ArchiveMutationDecision.Proceed,
             $"deleted archive '{path}' and verified it is absent"
@@ -2430,6 +3913,8 @@ public static class ArchiveMutationBoundary
     }
 
     private static UpscaledFileReconciliationResult PublishToMissingDestination(
+        LibraryMutationBatch libraryBatch,
+        string libraryRoot,
         IFileSystem fileSystem,
         string stagedPath,
         string destinationPath,
@@ -2437,6 +3922,12 @@ public static class ArchiveMutationBoundary
         CancellationToken cancellationToken
     )
     {
+        if (!BatchCoversRoots(libraryBatch, logger, out string? batchFailure, libraryRoot))
+        {
+            return UpscaledFileReconciliationResult.Refused(batchFailure!);
+        }
+
+        libraryBatch.MarkMutationStarting();
         try
         {
             fileSystem.Move(stagedPath, destinationPath, overwrite: false);
@@ -2502,6 +3993,8 @@ public static class ArchiveMutationBoundary
     }
 
     private static UpscaledFileReconciliationResult AdoptExistingDestination(
+        LibraryMutationBatch libraryBatch,
+        string libraryRoot,
         IFileSystem fileSystem,
         string stagedPath,
         string destinationPath,
@@ -2509,11 +4002,17 @@ public static class ArchiveMutationBoundary
         ILogger logger
     )
     {
+        if (!BatchCoversRoots(libraryBatch, logger, out string? batchFailure, libraryRoot))
+        {
+            return UpscaledFileReconciliationResult.Refused(batchFailure!);
+        }
+
         string adoptReason = string.IsNullOrWhiteSpace(reason)
             ? "existing destination already holds the verified archive; adopting it"
             : reason;
         if (FileExists(fileSystem, stagedPath))
         {
+            libraryBatch.MarkMutationStarting();
             try
             {
                 File.Delete(stagedPath);
@@ -2547,6 +4046,8 @@ public static class ArchiveMutationBoundary
     }
 
     private static UpscaledFileReconciliationResult PreserveDestinationAndStage(
+        LibraryMutationBatch libraryBatch,
+        string libraryRoot,
         IFileSystem fileSystem,
         string stagedPath,
         string destinationPath,
@@ -2554,6 +4055,11 @@ public static class ArchiveMutationBoundary
         ILogger logger
     )
     {
+        if (!BatchCoversRoots(libraryBatch, logger, out string? batchFailure, libraryRoot))
+        {
+            return UpscaledFileReconciliationResult.Refused(batchFailure!);
+        }
+
         string? destinationDirectory = Path.GetDirectoryName(destinationPath);
         if (string.IsNullOrEmpty(destinationDirectory))
         {
@@ -2587,6 +4093,7 @@ public static class ArchiveMutationBoundary
             return UpscaledFileReconciliationResult.Refused(collisionReason, stagedPath);
         }
 
+        libraryBatch.MarkMutationStarting();
         try
         {
             fileSystem.Move(stagedPath, durableStagedPath, overwrite: false);
@@ -2684,6 +4191,8 @@ public static class ArchiveMutationBoundary
     }
 
     private static UpscaledFileReconciliationResult ReplaceVerifiedDestination(
+        LibraryMutationBatch libraryBatch,
+        string libraryRoot,
         IFileSystem fileSystem,
         string stagedPath,
         string destinationPath,
@@ -2692,6 +4201,11 @@ public static class ArchiveMutationBoundary
         CancellationToken cancellationToken
     )
     {
+        if (!BatchCoversRoots(libraryBatch, logger, out string? batchFailure, libraryRoot))
+        {
+            return UpscaledFileReconciliationResult.Refused(batchFailure!);
+        }
+
         string? destinationDirectory = Path.GetDirectoryName(destinationPath);
         if (string.IsNullOrEmpty(destinationDirectory))
         {
@@ -2714,6 +4228,7 @@ public static class ArchiveMutationBoundary
             return UpscaledFileReconciliationResult.Refused(collisionReason, stagedPath);
         }
 
+        libraryBatch.MarkMutationStarting();
         try
         {
             fileSystem.Move(destinationPath, backupPath, overwrite: false);

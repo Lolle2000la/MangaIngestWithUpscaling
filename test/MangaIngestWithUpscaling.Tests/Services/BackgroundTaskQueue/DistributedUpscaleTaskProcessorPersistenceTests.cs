@@ -1167,7 +1167,11 @@ public class DistributedUpscaleTaskProcessorPersistenceTests : IAsyncDisposable
                     upscaledPath,
                     Arg.Any<ILogger>(),
                     Arg.Any<OriginalArchiveIndex>(),
-                    chapterId
+                    chapterId,
+                    Arg.Is<IReadOnlyCollection<string?>>(roots =>
+                        roots.Contains(originalRoot) && roots.Contains(upscaledRoot)
+                    ),
+                    Arg.Any<Func<OriginalArchiveIndex?>>()
                 );
             await _metadataChanger
                 .Received(1)
@@ -1269,7 +1273,9 @@ public class DistributedUpscaleTaskProcessorPersistenceTests : IAsyncDisposable
                     Arg.Any<string>(),
                     Arg.Any<ILogger>(),
                     Arg.Any<OriginalArchiveIndex>(),
-                    Arg.Any<int>()
+                    Arg.Any<int>(),
+                    Arg.Any<IReadOnlyCollection<string?>>(),
+                    Arg.Any<Func<OriginalArchiveIndex?>>()
                 );
             await _metadataChanger
                 .DidNotReceive()
@@ -1385,7 +1391,9 @@ public class DistributedUpscaleTaskProcessorPersistenceTests : IAsyncDisposable
                     Arg.Any<string>(),
                     Arg.Any<ILogger>(),
                     Arg.Any<OriginalArchiveIndex>(),
-                    Arg.Any<int>()
+                    Arg.Any<int>(),
+                    Arg.Any<IReadOnlyCollection<string?>>(),
+                    Arg.Any<Func<OriginalArchiveIndex?>>()
                 );
             await _metadataChanger
                 .DidNotReceive()

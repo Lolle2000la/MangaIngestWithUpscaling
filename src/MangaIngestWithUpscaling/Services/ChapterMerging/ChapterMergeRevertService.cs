@@ -99,10 +99,49 @@ public class ChapterMergeRevertService(
             throw new InvalidOperationException(reason);
         }
 
+        // Canonical lock order: acquire the library mutation gate for the owning library roots
+        // before the chapter path gate. The session validates a versioned, current, root-covering
+        // index under the held library gate (reloading through a fresh loader when the supplied
+        // index is stale or pre-epoch) and publishes the mutation version while the library gate is
+        // still held on completion or partial failure. Nested restore/delete helpers share this
+        // held batch instead of re-acquiring the non-reentrant library gate.
+        string?[] libraryRoots = ChapterMergeLibraryMutation.Roots(library);
+        LibraryMutationSession? acquiredRevertSession =
+            await LibraryMutationSession.TryAcquireAsync(
+                libraryRoots,
+                protectedOriginals,
+                ct =>
+                    ChapterMergeLibraryMutation.LoadFreshUnderHeldGateAsync(
+                        protectedOriginals,
+                        libraryRoots,
+                        async reloadCt =>
+                            await OriginalArchiveIndex.LoadForLibraryAsync(
+                                dbContext,
+                                library,
+                                reloadCt
+                            ),
+                        "revert merged chapter",
+                        logger,
+                        ct
+                    ),
+                logger,
+                cancellationToken
+            );
+        if (acquiredRevertSession is null)
+        {
+            string reason =
+                $"Refusing to revert merged chapter {chapter.FileName}: no complete fresh original archive index is available under the library mutation gate. No files or database rows were changed.";
+            logger.LogError(reason);
+            throw new InvalidOperationException(reason);
+        }
+
+        await using LibraryMutationSession revertSession = acquiredRevertSession;
+        protectedOriginals = revertSession.Index;
+
         // Held from here until the restored parts are persisted: the parts are restored from that
         // file and its part list is read below, so a merge appending pages between the read and the
         // save would have them dropped with it. The merge takes the same key before it reads the
-        // chapter. The lock is released before the boundary delete (which takes its own gate).
+        // chapter. The held library session keeps the library gate across the later boundary delete.
         IDisposable chapterLock = await ChapterArchiveWriteGate.AcquireAsync(
             mergedChapterPath,
             cancellationToken
@@ -167,12 +206,10 @@ public class ChapterMergeRevertService(
             OriginalArchiveIndex restoreGuardIndex =
                 replacedChapterIds.Count == 0
                     ? protectedOriginals
-                    : OriginalArchiveIndex.FromEntries(
+                    : protectedOriginals.WithEntries(
                         protectedOriginals.Entries.Where(entry =>
                             !replacedChapterIds.Contains(entry.ChapterId)
-                        ),
-                        protectedOriginals.IsComplete,
-                        protectedOriginals.FailureReason
+                        )
                     );
 
             // Never write a restored part over a protected original (including an internal symlink
@@ -186,12 +223,36 @@ public class ChapterMergeRevertService(
                 "Restored original chapter part"
             );
 
-            // Restore the original parts
-            List<FoundChapter> restoredChapters = await chapterPartMerger.RestoreChapterPartsAsync(
-                mergedChapterPath,
-                originalParts,
-                seriesDirectory,
-                cancellationToken
+            MergePublishGuard restoreGuard = new(
+                library.NotUpscaledLibraryPath,
+                restoreGuardIndex,
+                OwnerChapterId: chapter.Id,
+                OperationTargetsOwnOriginal: false,
+                ReloadProtectedOriginals: ct =>
+                    OriginalArchiveIndex.LoadForLibraryAsync(dbContext, library, ct),
+                LibraryRoots: libraryRoots
+            );
+
+            // Restore the original parts through the library-gate/version-aware path so writes are
+            // validated against the fresh versioned index under the held library and chapter gates,
+            // marked before the first write and version-published while the library gate is held.
+            List<FoundChapter> restoredChapters = await (
+                chapterPartMerger is IChapterPartMergerGuarded guardedMerger
+                    ? guardedMerger.RestoreChapterPartsAsync(
+                        mergedChapterPath,
+                        originalParts,
+                        seriesDirectory,
+                        cancellationToken,
+                        restoreGuard,
+                        revertSession.Batch,
+                        restoreGuardIndex
+                    )
+                    : chapterPartMerger.RestoreChapterPartsAsync(
+                        mergedChapterPath,
+                        originalParts,
+                        seriesDirectory,
+                        cancellationToken
+                    )
             );
 
             // Clean up any existing chapters with the same filenames to avoid constraint violations.
@@ -262,17 +323,19 @@ public class ChapterMergeRevertService(
             return restoredChapterEntities;
         }
 
-        ArchiveDecision mergedDeleteDecision = await ArchiveMutationBoundary.DeleteFileAsync(
-            mergedChapterPath,
-            library.NotUpscaledLibraryPath,
-            logger,
-            reloadedOriginals,
-            chapter.Id,
-            // The merged chapter row was removed by the save, so it is no longer a recorded original;
-            // the merged archive must be proven distinct from every restored/other original.
-            operationTargetsOwnOriginal: false,
-            cancellationToken: cancellationToken
-        );
+        ArchiveDecision mergedDeleteDecision =
+            await ArchiveMutationBoundary.DeleteFileWithHeldLibraryGateAsync(
+                revertSession.Batch,
+                mergedChapterPath,
+                library.NotUpscaledLibraryPath,
+                logger,
+                reloadedOriginals,
+                chapter.Id,
+                // The merged chapter row was removed by the save, so it is no longer a recorded original;
+                // the merged archive must be proven distinct from every restored/other original.
+                operationTargetsOwnOriginal: false,
+                cancellationToken: cancellationToken
+            );
         if (mergedDeleteDecision.Action != ArchiveMutationDecision.Proceed)
         {
             logger.LogError(
@@ -283,7 +346,12 @@ public class ChapterMergeRevertService(
         }
         else
         {
-            FileSystemHelpers.DeleteIfEmpty(Path.GetDirectoryName(mergedChapterPath)!, logger);
+            EmptyDirectoryCleanup.DeleteIfEmpty(
+                Path.GetDirectoryName(mergedChapterPath),
+                logger,
+                libraryRoots,
+                revertSession.MarkMutationStarting
+            );
         }
 
         // Now create upscaled versions if needed
@@ -318,7 +386,9 @@ public class ChapterMergeRevertService(
                     mergeInfo,
                     restoredChapterEntities,
                     upscaledRestoreOriginals,
-                    cancellationToken
+                    cancellationToken,
+                    revertSession,
+                    libraryRoots
                 );
             }
         }
@@ -343,10 +413,17 @@ public class ChapterMergeRevertService(
             library,
             cancellationToken
         );
-        if (!reloaded.IsComplete || reloaded.IsStale)
+        if (
+            !reloaded.IsComplete
+            || reloaded.IsStale
+            || !ChapterMergeLibraryMutation.IsVersionedAndCurrentCovering(
+                reloaded,
+                ChapterMergeLibraryMutation.Roots(library)
+            )
+        )
         {
             logger.LogError(
-                "Refusing further revert mutations for merged chapter {ChapterFile}: the reloaded original archive index is incomplete or stale ({Reason}). All files were preserved.",
+                "Refusing further revert mutations for merged chapter {ChapterFile}: the reloaded original archive index is incomplete, stale or pre-epoch ({Reason}). All files were preserved.",
                 chapterFile,
                 reloaded.IsStale ? "the reloaded index is stale" : reloaded.FailureReason
             );
@@ -434,7 +511,9 @@ public class ChapterMergeRevertService(
         MergedChapterInfo? mergeInfo,
         List<Chapter> restoredChapters,
         OriginalArchiveIndex protectedOriginals,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        LibraryMutationSession heldSession,
+        IReadOnlyCollection<string?> libraryRoots
     )
     {
         if (
@@ -466,7 +545,9 @@ public class ChapterMergeRevertService(
                 mergeInfo,
                 restoredChapters,
                 protectedOriginals,
-                cancellationToken
+                cancellationToken,
+                heldSession,
+                libraryRoots
             );
             return;
         }
@@ -476,6 +557,11 @@ public class ChapterMergeRevertService(
             originalChapter,
             library.UpscaledLibraryPath!
         );
+        if (!Directory.Exists(upscaledSeriesDirectory))
+        {
+            heldSession.MarkMutationStarting();
+        }
+
         Directory.CreateDirectory(upscaledSeriesDirectory);
 
         // Get the merge info to know the original parts structure
@@ -495,7 +581,9 @@ public class ChapterMergeRevertService(
             upscaledSeriesDirectory,
             restoredChapters,
             protectedOriginals,
-            cancellationToken
+            cancellationToken,
+            heldSession,
+            libraryRoots
         );
     }
 
@@ -505,7 +593,9 @@ public class ChapterMergeRevertService(
         MergedChapterInfo? mergeInfo,
         List<Chapter> restoredChapters,
         OriginalArchiveIndex protectedOriginals,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        LibraryMutationSession heldSession,
+        IReadOnlyCollection<string?> libraryRoots
     )
     {
         if (mergeInfo?.OriginalParts == null)
@@ -566,6 +656,7 @@ public class ChapterMergeRevertService(
 
                 // Add upscaler.json to the existing upscaled part. The service publishes through a
                 // sibling temp so the restored part is never open for writing while something reads it.
+                heldSession.MarkMutationStarting();
                 await upscalerJsonHandlingService.WriteUpscalerJsonToChapterAsync(
                     upscaledPartPath,
                     originalChapter.UpscalerProfile!,
@@ -610,7 +701,9 @@ public class ChapterMergeRevertService(
         string upscaledSeriesDirectory,
         List<Chapter> restoredChapters,
         OriginalArchiveIndex protectedOriginals,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        LibraryMutationSession heldSession,
+        IReadOnlyCollection<string?> libraryRoots
     )
     {
         int restoredCount = 0;
@@ -635,13 +728,47 @@ public class ChapterMergeRevertService(
                 )
             )
             {
-                // Restore the upscaled chapter parts using the same logic as regular restoration
-                List<FoundChapter> upscaledRestoredChapters =
-                    await chapterPartMerger.RestoreChapterPartsAsync(
-                        upscaledMergedChapterPath,
-                        mergeInfo.OriginalParts,
-                        upscaledSeriesDirectory,
-                        cancellationToken
+                MergePublishGuard upscaledRestoreGuard = new(
+                    library.UpscaledLibraryPath!,
+                    protectedOriginals,
+                    OwnerChapterId: originalChapter.Id,
+                    OperationTargetsOwnOriginal: false,
+                    ReloadProtectedOriginals: ct =>
+                        OriginalArchiveIndex.LoadForLibraryAsync(dbContext, library, ct),
+                    LibraryRoots: libraryRoots
+                );
+
+                // Restore the upscaled chapter parts through the held library-gate/version-aware
+                // path using the same logic as regular restoration.
+                List<FoundChapter> upscaledRestoredChapters = await (
+                    chapterPartMerger is IChapterPartMergerGuarded guardedMerger
+                        ? guardedMerger.RestoreChapterPartsAsync(
+                            upscaledMergedChapterPath,
+                            mergeInfo.OriginalParts,
+                            upscaledSeriesDirectory,
+                            cancellationToken,
+                            upscaledRestoreGuard,
+                            heldSession.Batch,
+                            protectedOriginals
+                        )
+                        : chapterPartMerger.RestoreChapterPartsAsync(
+                            upscaledMergedChapterPath,
+                            mergeInfo.OriginalParts,
+                            upscaledSeriesDirectory,
+                            cancellationToken
+                        )
+                );
+
+                // The guarded restore invalidated the pre-restore snapshot once it wrote; reload a
+                // fresh versioned index under the still-held library gate before the metadata writes
+                // and the merged-archive delete so those steps never authorize from a stale index.
+                protectedOriginals = await ReloadProtectedOriginalsAsync(
+                    library,
+                    originalChapter.FileName,
+                    cancellationToken
+                )
+                    ?? throw new InvalidOperationException(
+                        $"Refusing to finish restoring upscaled chapter parts from '{upscaledMergedChapterPath}': no complete fresh original archive index is available under the held library mutation gate."
                     );
 
                 // Verify that all expected parts were restored
@@ -689,6 +816,7 @@ public class ChapterMergeRevertService(
                     );
 
                     // Add upscaler.json to the upscaled chapter; see the note above on the publish.
+                    heldSession.MarkMutationStarting();
                     await upscalerJsonHandlingService.WriteUpscalerJsonToChapterAsync(
                         upscaledChapterPath,
                         originalChapter.UpscalerProfile!,
@@ -722,15 +850,17 @@ public class ChapterMergeRevertService(
         // Delete the upscaled merged chapter file only after the restored parts and their metadata
         // were written, through the boundary as distinct from every protected original (an internal
         // symlink pointing at another chapter's original is refused and preserved).
-        ArchiveDecision deleteDecision = await ArchiveMutationBoundary.DeleteFileAsync(
-            upscaledMergedChapterPath,
-            library.UpscaledLibraryPath!,
-            logger,
-            protectedOriginals,
-            originalChapter.Id,
-            operationTargetsOwnOriginal: false,
-            cancellationToken: cancellationToken
-        );
+        ArchiveDecision deleteDecision =
+            await ArchiveMutationBoundary.DeleteFileWithHeldLibraryGateAsync(
+                heldSession.Batch,
+                upscaledMergedChapterPath,
+                library.UpscaledLibraryPath!,
+                logger,
+                protectedOriginals,
+                originalChapter.Id,
+                operationTargetsOwnOriginal: false,
+                cancellationToken: cancellationToken
+            );
         if (deleteDecision.Action != ArchiveMutationDecision.Proceed)
         {
             logger.LogError(
