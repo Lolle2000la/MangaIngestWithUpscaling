@@ -69,6 +69,7 @@ public enum ChapterRenameStatus
     Succeeded,
     InvalidFileName,
     MissingLibrary,
+    DetachedEntity,
     UpscaledPathNotConfigured,
     Refused,
     OriginalMoveFailed,

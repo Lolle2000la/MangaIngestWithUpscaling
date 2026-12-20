@@ -43,22 +43,9 @@
                 DeleteOriginalFiles,
                 DeleteUpscaledFiles,
                 CancellationToken.None);
-            ChapterDeletionResult? failedChapter = result.Chapters.FirstOrDefault(chapter =>
-                !chapter.RowRemoved || chapter.Error is not null);
-            if (!result.RowRemoved || result.Error is not null || failedChapter is not null)
+            if (!result.Succeeded)
             {
-                string reason = result.Error
-                    ?? failedChapter?.Error
-                    ?? (
-                        failedChapter is not null
-                            ? $"chapter {failedChapter.ChapterId} row was not removed"
-                            : "the manga row was not removed"
-                    );
-                Logger.LogError(
-                    "Failed to delete manga {MangaId}: {Reason}",
-                    manga.Id,
-                    reason);
-                Snackbar.Add($"Error: {reason}", Severity.Error);
+                DeleteDialogFailureReporter.ReportMangaFailure(Loc, Logger, Snackbar, result);
                 MudDialog.Close(DialogResult.Ok(false));
                 return;
             }

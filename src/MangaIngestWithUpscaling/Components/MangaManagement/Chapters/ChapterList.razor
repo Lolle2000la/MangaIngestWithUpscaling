@@ -621,7 +621,7 @@
             return;
         }
 
-        if (result.Preserved || !result.IsUpscaledCleared)
+        if (!result.Succeeded || result.Preserved || !result.IsUpscaledCleared)
         {
             Logger.LogError(
                 "Failed to delete upscaled file of Chapter {ChapterId} at {Path} ({Status}): {Reason}",

@@ -18929,7 +18929,56 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
 
                 LibraryArchiveMutationGate.MarkLibraryMutated([notRoot]);
 
-                string? conflict = epoch!.FindMovedOriginalConflict(
+                // A new/absent target whose file name is not in the row map is still refused once
+                // the snapshot version no longer matches the library's completed mutation state.
+                string absentNewTarget = Path.Combine(notRoot, "Series", "Sub", "AbsentNew.cbz");
+                Assert.False(File.Exists(absentNewTarget));
+                string? absentTargetConflict = epoch!.FindMovedOriginalConflict(
+                    absentNewTarget,
+                    index,
+                    chapter.Id
+                );
+                Assert.NotNull(absentTargetConflict);
+                Assert.Contains(
+                    "could not be verified as distinct",
+                    absentTargetConflict,
+                    StringComparison.Ordinal
+                );
+                Assert.Contains(
+                    "predates a completed library-wide mutation",
+                    absentTargetConflict,
+                    StringComparison.Ordinal
+                );
+                Assert.True(index.IsStale);
+
+                OriginalArchiveIndex unversioned =
+                    OriginalArchiveIndex.CreateUnversionedForTests([]);
+                string? unversionedConflict = epoch.FindMovedOriginalConflict(
+                    absentNewTarget,
+                    unversioned,
+                    chapter.Id
+                );
+                Assert.NotNull(unversionedConflict);
+                Assert.Contains(
+                    "could not be verified as distinct",
+                    unversionedConflict,
+                    StringComparison.Ordinal
+                );
+                Assert.Contains("not versioned", unversionedConflict, StringComparison.Ordinal);
+
+                string? nullIndexConflict = epoch.FindMovedOriginalConflict(
+                    absentNewTarget,
+                    index: null,
+                    chapter.Id
+                );
+                Assert.NotNull(nullIndexConflict);
+                Assert.Contains(
+                    "original archive index is unavailable",
+                    nullIndexConflict,
+                    StringComparison.Ordinal
+                );
+
+                string? conflict = epoch.FindMovedOriginalConflict(
                     candidatePath,
                     index,
                     chapter.Id
@@ -19061,6 +19110,293 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                     "other canonical bytes",
                     await File.ReadAllTextAsync(candidatePath, ct)
                 );
+            }
+            finally
+            {
+                await batch.DisposeAsync();
+            }
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CheckEpoch_MovedOriginalConflict_NewFilenameProtectedCanonicalMatchRefusesAbsentTarget()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using ApplicationDbContext ctx = _db.CreateContext();
+        string temp = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string notRoot = Path.Combine(temp, "orig");
+            string upscaledRoot = Path.Combine(temp, "up");
+            Directory.CreateDirectory(notRoot);
+            Directory.CreateDirectory(upscaledRoot);
+            Directory.CreateDirectory(Path.Combine(notRoot, "Old"));
+            Directory.CreateDirectory(Path.Combine(notRoot, "Series"));
+            var library = new Library
+            {
+                Name = "Lib",
+                NotUpscaledLibraryPath = notRoot,
+                UpscaledLibraryPath = upscaledRoot,
+            };
+            var manga = new Manga { PrimaryTitle = "Series", Library = library };
+            var chapter = new Chapter
+            {
+                FileName = "Ch1.cbz",
+                RelativePath = Path.Combine("Old", "OldName.cbz"),
+                Manga = manga,
+                IsUpscaled = false,
+            };
+            manga.Chapters.Add(chapter);
+            library.MangaSeries.Add(manga);
+            ctx.Libraries.Add(library);
+            await ctx.SaveChangesAsync(ct);
+
+            // Candidate file name "Ch1.cbz" is absent from RowChapterIdsByRowFileName (the row
+            // path's file name is "OldName.cbz") and the target does not exist yet, but the path
+            // matches the chapter's canonical protected-original entry.
+            string candidatePath = Path.Combine(notRoot, "Series", "Ch1.cbz");
+            Assert.False(File.Exists(candidatePath));
+
+            var counters = new LibraryIntegrityChecker.IntegrityCounters();
+            await using var scanCache = new LibraryIntegrityChecker.LibraryScanCache
+            {
+                Counters = counters,
+            };
+            LibraryMutationBatch batch = await LibraryArchiveMutationGate.AcquireBatchAsync(
+                [notRoot, upscaledRoot],
+                ct
+            );
+            try
+            {
+                (
+                    OriginalArchiveIndex? index,
+                    LibraryIntegrityChecker.LibraryScanCache.LibraryMutationCommitEpoch? epoch
+                ) = await scanCache.AcquireEpochUnderHeldBatchAsync(ctx, library, counters, ct);
+                Assert.NotNull(index);
+                Assert.NotNull(epoch);
+
+                string? conflict = epoch!.FindMovedOriginalConflict(
+                    candidatePath,
+                    index,
+                    chapter.Id
+                );
+                Assert.NotNull(conflict);
+                Assert.Contains(
+                    "matches protected original archive path",
+                    conflict,
+                    StringComparison.Ordinal
+                );
+                Assert.Contains(
+                    $"owned by chapter {chapter.Id}",
+                    conflict,
+                    StringComparison.Ordinal
+                );
+                Assert.False(File.Exists(candidatePath));
+            }
+            finally
+            {
+                await batch.DisposeAsync();
+            }
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CheckEpoch_MovedOriginalConflict_NewFilenameSymlinkAliasMatchRefuses()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using ApplicationDbContext ctx = _db.CreateContext();
+        string temp = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string notRoot = Path.Combine(temp, "orig");
+            string upscaledRoot = Path.Combine(temp, "up");
+            Directory.CreateDirectory(notRoot);
+            Directory.CreateDirectory(upscaledRoot);
+            Directory.CreateDirectory(Path.Combine(notRoot, "Series"));
+            var library = new Library
+            {
+                Name = "Lib",
+                NotUpscaledLibraryPath = notRoot,
+                UpscaledLibraryPath = upscaledRoot,
+            };
+            var manga = new Manga { PrimaryTitle = "Series", Library = library };
+            var chapter = new Chapter
+            {
+                FileName = "Owner.cbz",
+                RelativePath = Path.Combine("Series", "Owner.cbz"),
+                Manga = manga,
+                IsUpscaled = false,
+            };
+            manga.Chapters.Add(chapter);
+            library.MangaSeries.Add(manga);
+            ctx.Libraries.Add(library);
+            await ctx.SaveChangesAsync(ct);
+
+            string protectedPath = Path.Combine(notRoot, "Series", "Owner.cbz");
+            await File.WriteAllTextAsync(protectedPath, "owner bytes", ct);
+            string aliasCandidate = Path.Combine(notRoot, "Series", "AliasNew.cbz");
+            if (!TryCreateLink(() => File.CreateSymbolicLink(aliasCandidate, protectedPath)))
+            {
+                return;
+            }
+
+            var counters = new LibraryIntegrityChecker.IntegrityCounters();
+            await using var scanCache = new LibraryIntegrityChecker.LibraryScanCache
+            {
+                Counters = counters,
+            };
+            LibraryMutationBatch batch = await LibraryArchiveMutationGate.AcquireBatchAsync(
+                [notRoot, upscaledRoot],
+                ct
+            );
+            try
+            {
+                (
+                    OriginalArchiveIndex? index,
+                    LibraryIntegrityChecker.LibraryScanCache.LibraryMutationCommitEpoch? epoch
+                ) = await scanCache.AcquireEpochUnderHeldBatchAsync(ctx, library, counters, ct);
+                Assert.NotNull(index);
+                Assert.NotNull(epoch);
+
+                // New file name "AliasNew.cbz" is absent from the row filename map; the alias
+                // resolves to the protected original owned by the chapter.
+                string? conflict = epoch!.FindMovedOriginalConflict(
+                    aliasCandidate,
+                    index,
+                    chapter.Id
+                );
+                Assert.NotNull(conflict);
+                Assert.Contains(
+                    "matches protected original archive path",
+                    conflict,
+                    StringComparison.Ordinal
+                );
+                Assert.Contains(
+                    $"owned by chapter {chapter.Id}",
+                    conflict,
+                    StringComparison.Ordinal
+                );
+                Assert.Equal("owner bytes", await File.ReadAllTextAsync(protectedPath, ct));
+            }
+            finally
+            {
+                await batch.DisposeAsync();
+            }
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CheckEpoch_MovedOriginalConflict_InvalidCandidatePoisonedAndDisposedEpochRefuse()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using ApplicationDbContext ctx = _db.CreateContext();
+        string temp = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string notRoot = Path.Combine(temp, "orig");
+            string upscaledRoot = Path.Combine(temp, "up");
+            Directory.CreateDirectory(notRoot);
+            Directory.CreateDirectory(upscaledRoot);
+            Directory.CreateDirectory(Path.Combine(notRoot, "Series"));
+            var library = new Library
+            {
+                Name = "Lib",
+                NotUpscaledLibraryPath = notRoot,
+                UpscaledLibraryPath = upscaledRoot,
+            };
+            var manga = new Manga { PrimaryTitle = "Series", Library = library };
+            var chapter = new Chapter
+            {
+                FileName = "Existing.cbz",
+                RelativePath = Path.Combine("Series", "Existing.cbz"),
+                Manga = manga,
+                IsUpscaled = false,
+            };
+            manga.Chapters.Add(chapter);
+            library.MangaSeries.Add(manga);
+            ctx.Libraries.Add(library);
+            await ctx.SaveChangesAsync(ct);
+
+            string newCandidate = Path.Combine(notRoot, "Series", "BrandNew.cbz");
+            Assert.False(File.Exists(newCandidate));
+
+            var counters = new LibraryIntegrityChecker.IntegrityCounters();
+            await using var scanCache = new LibraryIntegrityChecker.LibraryScanCache
+            {
+                Counters = counters,
+            };
+            LibraryMutationBatch batch = await LibraryArchiveMutationGate.AcquireBatchAsync(
+                [notRoot, upscaledRoot],
+                ct
+            );
+            try
+            {
+                (
+                    OriginalArchiveIndex? index,
+                    LibraryIntegrityChecker.LibraryScanCache.LibraryMutationCommitEpoch? epoch
+                ) = await scanCache.AcquireEpochUnderHeldBatchAsync(ctx, library, counters, ct);
+                Assert.NotNull(index);
+                Assert.NotNull(epoch);
+
+                // Healthy epoch, new file name not in the row map and no matching absent row:
+                // no moved-original conflict.
+                Assert.Null(epoch!.FindMovedOriginalConflict(newCandidate, index, chapter.Id));
+
+                string? emptyConflict = epoch.FindMovedOriginalConflict(null, index, chapter.Id);
+                Assert.NotNull(emptyConflict);
+                Assert.Contains("empty or whitespace", emptyConflict, StringComparison.Ordinal);
+
+                string? relativeConflict = epoch.FindMovedOriginalConflict(
+                    Path.Combine("relative", "New.cbz"),
+                    index,
+                    chapter.Id
+                );
+                Assert.NotNull(relativeConflict);
+                Assert.Contains("rooted", relativeConflict, StringComparison.Ordinal);
+
+                string rootOnly = Path.GetPathRoot(notRoot)!;
+                string? rootOnlyConflict = epoch.FindMovedOriginalConflict(
+                    rootOnly,
+                    index,
+                    chapter.Id
+                );
+                Assert.NotNull(rootOnlyConflict);
+                Assert.Contains("does not name a file", rootOnlyConflict, StringComparison.Ordinal);
+
+                epoch.Poison();
+                Assert.True(epoch.IsPoisoned);
+                string? poisonedConflict = epoch.FindMovedOriginalConflict(
+                    newCandidate,
+                    index,
+                    chapter.Id
+                );
+                Assert.NotNull(poisonedConflict);
+                Assert.Contains("poisoned", poisonedConflict, StringComparison.Ordinal);
+
+                epoch.Dispose();
+                Assert.True(epoch.IsDisposed);
+                string? disposedConflict = epoch.FindMovedOriginalConflict(
+                    newCandidate,
+                    index,
+                    chapter.Id
+                );
+                Assert.NotNull(disposedConflict);
+                Assert.Contains("disposed", disposedConflict, StringComparison.Ordinal);
             }
             finally
             {

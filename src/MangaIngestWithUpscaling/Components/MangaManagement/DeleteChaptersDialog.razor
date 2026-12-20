@@ -42,14 +42,9 @@
                 DeleteOriginalFiles,
                 DeleteUpscaledFiles,
                 CancellationToken.None);
-            if (!result.RowRemoved || result.Error is not null)
+            if (!result.Succeeded)
             {
-                string reason = result.Error ?? "the chapter row was not removed";
-                Logger.LogError(
-                    "Failed to delete chapter {ChapterId}: {Reason}",
-                    chapter.Id,
-                    reason);
-                Snackbar.Add($"Error: {reason}", Severity.Error);
+                DeleteDialogFailureReporter.ReportChapterFailure(Loc, Logger, Snackbar, result);
                 MudDialog.Close(DialogResult.Ok(false));
                 return;
             }

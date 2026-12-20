@@ -1440,30 +1440,171 @@ public class MangaMetadataChanger(
             return new ChapterRenameResult(ChapterRenameStatus.InvalidFileName);
         }
 
-        if (chapter.Manga is null && dbContext.Entry(chapter).State != EntityState.Detached)
+        Manga? manga = null;
+        Library? library = null;
+        ChapterRenameResult? graphFailure = null;
+        bool previousAutoDetectChanges = dbContext.ChangeTracker.AutoDetectChangesEnabled;
+        dbContext.ChangeTracker.AutoDetectChangesEnabled = false;
+        try
         {
-            await dbContext
-                .Entry(chapter)
-                .Reference(c => c.Manga)
-                .LoadAsync(cancellationToken)
-                .ConfigureAwait(false);
+            var chapterEntry = dbContext.Entry(chapter);
+            if (!IsTrackedExistingState(chapterEntry.State))
+            {
+                EntityState chapterState = chapterEntry.State;
+                string reason =
+                    chapterState == EntityState.Detached
+                        ? "the chapter is not tracked by the database context, so the renamed row could not be confirmed as persisted"
+                        : $"the chapter is tracked in state {chapterState}, which is not an existing persisted row";
+                logger.LogError(
+                    "Refusing to rename chapter {ChapterId} file to '{NewFileName}': {Reason}. No files or metadata were changed.",
+                    chapter.Id,
+                    newFileName,
+                    reason
+                );
+                graphFailure = new ChapterRenameResult(
+                    chapterState == EntityState.Detached
+                        ? ChapterRenameStatus.DetachedEntity
+                        : ChapterRenameStatus.Refused,
+                    reason
+                );
+            }
+            else
+            {
+                try
+                {
+                    if (chapter.Manga is null)
+                    {
+                        await chapterEntry
+                            .Reference(c => c.Manga)
+                            .LoadAsync(cancellationToken)
+                            .ConfigureAwait(false);
+                    }
+
+                    manga = chapter.Manga;
+                    if (manga is null)
+                    {
+                        graphFailure = new ChapterRenameResult(ChapterRenameStatus.MissingLibrary);
+                    }
+                    else if (!IsTrackedExistingState(dbContext.Entry(manga).State))
+                    {
+                        EntityState mangaState = dbContext.Entry(manga).State;
+                        string reason =
+                            mangaState == EntityState.Detached
+                                ? "the chapter's manga navigation is not tracked by the database context, so the chapter's library cannot be reliably resolved"
+                                : $"the chapter's manga is tracked in state {mangaState}, which is not an existing persisted row";
+                        logger.LogError(
+                            "Refusing to rename chapter {ChapterId} file to '{NewFileName}': {Reason}. No files or metadata were changed.",
+                            chapter.Id,
+                            newFileName,
+                            reason
+                        );
+                        graphFailure = new ChapterRenameResult(
+                            mangaState == EntityState.Detached
+                                ? ChapterRenameStatus.DetachedEntity
+                                : ChapterRenameStatus.Refused,
+                            reason
+                        );
+                    }
+                    else if (chapter.MangaId != 0 && manga.Id != 0 && chapter.MangaId != manga.Id)
+                    {
+                        string reason =
+                            $"the chapter's manga navigation (id {manga.Id}) does not match its persisted manga id {chapter.MangaId}";
+                        logger.LogError(
+                            "Refusing to rename chapter {ChapterId} file to '{NewFileName}': {Reason}. No files or metadata were changed.",
+                            chapter.Id,
+                            newFileName,
+                            reason
+                        );
+                        graphFailure = new ChapterRenameResult(ChapterRenameStatus.Refused, reason);
+                    }
+                    else
+                    {
+                        if (manga.Library is null)
+                        {
+                            await dbContext
+                                .Entry(manga)
+                                .Reference(m => m.Library)
+                                .LoadAsync(cancellationToken)
+                                .ConfigureAwait(false);
+                        }
+
+                        library = manga.Library;
+                        if (library is null)
+                        {
+                            graphFailure = new ChapterRenameResult(
+                                ChapterRenameStatus.MissingLibrary
+                            );
+                        }
+                        else if (!IsTrackedExistingState(dbContext.Entry(library).State))
+                        {
+                            EntityState libraryState = dbContext.Entry(library).State;
+                            string reason =
+                                libraryState == EntityState.Detached
+                                    ? "the chapter's library navigation is not tracked by the database context"
+                                    : $"the chapter's library is tracked in state {libraryState}, which is not an existing persisted row";
+                            logger.LogError(
+                                "Refusing to rename chapter {ChapterId} file to '{NewFileName}': {Reason}. No files or metadata were changed.",
+                                chapter.Id,
+                                newFileName,
+                                reason
+                            );
+                            graphFailure = new ChapterRenameResult(
+                                libraryState == EntityState.Detached
+                                    ? ChapterRenameStatus.DetachedEntity
+                                    : ChapterRenameStatus.Refused,
+                                reason
+                            );
+                        }
+                        else if (
+                            manga.LibraryId != 0
+                            && library.Id != 0
+                            && manga.LibraryId != library.Id
+                        )
+                        {
+                            string reason =
+                                $"the chapter's library navigation (id {library.Id}) does not match its persisted library id {manga.LibraryId}";
+                            logger.LogError(
+                                "Refusing to rename chapter {ChapterId} file to '{NewFileName}': {Reason}. No files or metadata were changed.",
+                                chapter.Id,
+                                newFileName,
+                                reason
+                            );
+                            graphFailure = new ChapterRenameResult(
+                                ChapterRenameStatus.Refused,
+                                reason
+                            );
+                        }
+                    }
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    string reason =
+                        $"the chapter's manga/library graph could not be loaded: {ex.Message}";
+                    logger.LogError(
+                        ex,
+                        "Refusing to rename chapter {ChapterId} file to '{NewFileName}': {Reason}. No files or metadata were changed.",
+                        chapter.Id,
+                        newFileName,
+                        reason
+                    );
+                    graphFailure = new ChapterRenameResult(ChapterRenameStatus.Refused, reason);
+                }
+            }
+        }
+        finally
+        {
+            dbContext.ChangeTracker.AutoDetectChangesEnabled = previousAutoDetectChanges;
         }
 
-        Manga? manga = chapter.Manga;
-        if (
-            manga is not null
-            && manga.Library is null
-            && dbContext.Entry(manga).State != EntityState.Detached
-        )
+        if (graphFailure is not null)
         {
-            await dbContext
-                .Entry(manga)
-                .Reference(m => m.Library)
-                .LoadAsync(cancellationToken)
-                .ConfigureAwait(false);
+            return graphFailure;
         }
 
-        Library? library = manga?.Library;
         if (manga is null || library is null)
         {
             return new ChapterRenameResult(ChapterRenameStatus.MissingLibrary);
@@ -1893,16 +2034,58 @@ public class MangaMetadataChanger(
                 libraryRoots,
                 session.MarkMutationStarting
             );
+            bool originalMaybeMoved =
+                FileOrEntryExists(fileSystem, targetPath)
+                && !FileOrEntryExists(fileSystem, sourcePath);
+            if (originalMaybeMoved)
+            {
+                protectedEntries.RemoveAll(entry =>
+                    entry.ChapterId == chapter.Id
+                    && ArchiveFileSafety.PathsAreExactlyEqual(entry.Path, sourcePath)
+                );
+                if (
+                    !protectedEntries.Any(entry =>
+                        entry.ChapterId == chapter.Id
+                        && ArchiveFileSafety.PathsAreExactlyEqual(entry.Path, targetPath)
+                    )
+                )
+                {
+                    protectedEntries.Add(new OriginalArchiveEntry(chapter.Id, targetPath));
+                }
+            }
+
+            var rollback = await RollbackRenameMovesAsync(
+                    session,
+                    chapter,
+                    library,
+                    sourcePath,
+                    targetPath,
+                    upscaledSourcePath,
+                    upscaledTargetPath,
+                    protectedEntries,
+                    originalMoved: originalMaybeMoved,
+                    upscaledMaybeMoved: false,
+                    targetDirectory,
+                    createdTargetDirectory,
+                    libraryRoots,
+                    CancellationToken.None
+                )
+                .ConfigureAwait(false);
             logger.LogError(
                 ex,
-                "Failed to move original chapter file {SourcePath} to {TargetPath} for chapter {ChapterId}.",
+                "Failed to move original chapter file {SourcePath} to {TargetPath} for chapter {ChapterId}. RolledBack: {RolledBack}, RollbackFailed: {RollbackFailed}.",
                 sourcePath,
                 targetPath,
-                chapter.Id
+                chapter.Id,
+                rollback.RolledBack,
+                rollback.RollbackFailed
             );
             return new ChapterRenameResult(
                 ChapterRenameStatus.OriginalMoveFailed,
                 ex.Message,
+                OriginalMoved: originalMaybeMoved,
+                RolledBack: rollback.RolledBack,
+                RollbackFailed: rollback.RollbackFailed,
                 OriginalPath: sourcePath,
                 TargetPath: targetPath,
                 UpscaledOriginalPath: upscaledSourcePath,
@@ -1919,6 +2102,44 @@ public class MangaMetadataChanger(
                 libraryRoots,
                 session.MarkMutationStarting
             );
+            bool originalMaybeMoved =
+                originalMoveDecision.Action == ArchiveMutationDecision.Preserve
+                && FileOrEntryExists(fileSystem, targetPath)
+                && !FileOrEntryExists(fileSystem, sourcePath);
+            if (originalMaybeMoved)
+            {
+                protectedEntries.RemoveAll(entry =>
+                    entry.ChapterId == chapter.Id
+                    && ArchiveFileSafety.PathsAreExactlyEqual(entry.Path, sourcePath)
+                );
+                if (
+                    !protectedEntries.Any(entry =>
+                        entry.ChapterId == chapter.Id
+                        && ArchiveFileSafety.PathsAreExactlyEqual(entry.Path, targetPath)
+                    )
+                )
+                {
+                    protectedEntries.Add(new OriginalArchiveEntry(chapter.Id, targetPath));
+                }
+            }
+
+            var rollback = await RollbackRenameMovesAsync(
+                    session,
+                    chapter,
+                    library,
+                    sourcePath,
+                    targetPath,
+                    upscaledSourcePath,
+                    upscaledTargetPath,
+                    protectedEntries,
+                    originalMoved: originalMaybeMoved,
+                    upscaledMaybeMoved: false,
+                    targetDirectory,
+                    createdTargetDirectory,
+                    libraryRoots,
+                    CancellationToken.None
+                )
+                .ConfigureAwait(false);
             logger.LogError(
                 "Refusing to rename chapter {ChapterId} file {SourcePath} to {TargetPath}: {Reason}. The original archive was preserved.",
                 chapter.Id,
@@ -1933,6 +2154,9 @@ public class MangaMetadataChanger(
             return new ChapterRenameResult(
                 failureStatus,
                 originalMoveDecision.Reason,
+                OriginalMoved: originalMaybeMoved,
+                RolledBack: rollback.RolledBack,
+                RollbackFailed: rollback.RollbackFailed,
                 OriginalPath: sourcePath,
                 TargetPath: targetPath,
                 UpscaledOriginalPath: upscaledSourcePath,
@@ -1985,7 +2209,17 @@ public class MangaMetadataChanger(
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                await RollbackRenameMovesAsync(
+                bool upscaledMayHaveMoved =
+                    chapter.IsUpscaled
+                    && upscaledSourcePath is not null
+                    && upscaledTargetPath is not null
+                    && FileOrEntryExists(fileSystem, upscaledTargetPath);
+                (
+                    bool rolledBack,
+                    bool rollbackFailed,
+                    bool upscaledRolledBack,
+                    bool upscaledRollbackFailed
+                ) rollback = await RollbackRenameMovesAsync(
                         session,
                         chapter,
                         library,
@@ -1995,13 +2229,25 @@ public class MangaMetadataChanger(
                         upscaledTargetPath,
                         protectedEntries,
                         originalMoved: originalMoved,
-                        upscaledMaybeMoved: upscaledMoved,
+                        upscaledMaybeMoved: upscaledMayHaveMoved,
                         targetDirectory,
                         createdTargetDirectory,
                         libraryRoots,
                         CancellationToken.None
                     )
                     .ConfigureAwait(false);
+                if (rollback.rollbackFailed || rollback.upscaledRollbackFailed)
+                {
+                    logger.LogError(
+                        "Cancelled rename of chapter {ChapterId} could not roll back every moved archive. RolledBack: {RolledBack}, RollbackFailed: {RollbackFailed}, UpscaledRolledBack: {UpscaledRolledBack}, UpscaledRollbackFailed: {UpscaledRollbackFailed}.",
+                        chapter.Id,
+                        rollback.rolledBack,
+                        rollback.rollbackFailed,
+                        rollback.upscaledRolledBack,
+                        rollback.upscaledRollbackFailed
+                    );
+                }
+
                 throw;
             }
             catch (Exception ex)
@@ -2080,18 +2326,51 @@ public class MangaMetadataChanger(
             upscaledMoved = true;
         }
 
-        chapter.RelativePath = targetRelativePath;
-        chapter.FileName = newFileName;
         try
         {
-            await dbContext.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+            var renameChapterEntry = dbContext.Entry(chapter);
+            if (!IsTrackedExistingState(renameChapterEntry.State))
+            {
+                throw new InvalidOperationException(
+                    $"the chapter {chapter.Id} is tracked in state {renameChapterEntry.State}, so the rename cannot persist an update to an existing row"
+                );
+            }
+
+            chapter.RelativePath = targetRelativePath;
+            chapter.FileName = newFileName;
+            renameChapterEntry.Property(c => c.RelativePath).IsModified = true;
+            renameChapterEntry.Property(c => c.FileName).IsModified = true;
+
+            int affectedRows = await dbContext
+                .SaveChangesAsync(cancellationToken)
+                .ConfigureAwait(false);
+            bool rowUpdateConfirmed =
+                affectedRows > 0
+                && renameChapterEntry.State == EntityState.Unchanged
+                && string.Equals(
+                    renameChapterEntry.Property(c => c.RelativePath).OriginalValue,
+                    targetRelativePath,
+                    StringComparison.Ordinal
+                )
+                && string.Equals(
+                    renameChapterEntry.Property(c => c.FileName).OriginalValue,
+                    newFileName,
+                    StringComparison.Ordinal
+                );
+            if (!rowUpdateConfirmed)
+            {
+                throw new InvalidOperationException(
+                    $"the renamed chapter row {chapter.Id} update could not be confirmed (affected rows: {affectedRows}, entry state: {renameChapterEntry.State})"
+                );
+            }
+
             session.MarkMutationStarting();
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             chapter.RelativePath = oldRelativePath;
             chapter.FileName = oldFileName;
-            await RollbackRenameMovesAsync(
+            _ = await RollbackRenameMovesAsync(
                     session,
                     chapter,
                     library,
@@ -2133,11 +2412,13 @@ public class MangaMetadataChanger(
                 .ConfigureAwait(false);
             logger.LogError(
                 ex,
-                "Failed to persist renamed chapter {ChapterId} path '{RelativePath}'. RolledBack: {RolledBack}, RollbackFailed: {RollbackFailed}.",
+                "Failed to persist renamed chapter {ChapterId} path '{RelativePath}'. RolledBack: {RolledBack}, RollbackFailed: {RollbackFailed}, UpscaledRolledBack: {UpscaledRolledBack}, UpscaledRollbackFailed: {UpscaledRollbackFailed}.",
                 chapter.Id,
                 targetRelativePath,
                 rollback.RolledBack,
-                rollback.RollbackFailed
+                rollback.RollbackFailed,
+                rollback.UpscaledRolledBack,
+                rollback.UpscaledRollbackFailed
             );
             return new ChapterRenameResult(
                 ChapterRenameStatus.Failed,
@@ -2225,165 +2506,224 @@ public class MangaMetadataChanger(
     {
         bool upscaledRolledBack = false;
         bool upscaledRollbackFailed = false;
-        if (
-            upscaledMaybeMoved
-            && !string.IsNullOrWhiteSpace(library.UpscaledLibraryPath)
-            && !string.IsNullOrWhiteSpace(upscaledSourcePath)
-            && !string.IsNullOrWhiteSpace(upscaledTargetPath)
-            && FileOrEntryExists(fileSystem, upscaledTargetPath)
-            && !FileOrEntryExists(fileSystem, upscaledSourcePath)
-        )
+        if (upscaledMaybeMoved)
         {
-            try
+            if (
+                string.IsNullOrWhiteSpace(library.UpscaledLibraryPath)
+                || string.IsNullOrWhiteSpace(upscaledSourcePath)
+                || string.IsNullOrWhiteSpace(upscaledTargetPath)
+            )
             {
-                OriginalArchiveIndex rollbackOriginals = session.Index.WithEntries(
-                    protectedEntries
+                upscaledRollbackFailed = true;
+                logger.LogError(
+                    "Cannot roll back upscaled chapter archive for chapter {ChapterId}: the upscaled root or paths are not configured (source: '{UpscaledSourcePath}', target: '{UpscaledTargetPath}').",
+                    chapter.Id,
+                    upscaledSourcePath,
+                    upscaledTargetPath
                 );
-                ArchiveDecision upscaledRollbackDecision = await ArchiveMutationBoundary
-                    .MoveFileWithHeldLibraryGateAsync(
-                        session.Batch,
-                        fileSystem,
-                        upscaledTargetPath,
-                        upscaledSourcePath,
-                        library.UpscaledLibraryPath,
-                        logger,
-                        rollbackOriginals,
-                        chapter.Id,
-                        operationTargetsOwnOriginal: false,
-                        cancellationToken: cancellationToken,
-                        sourceProtection: ArchiveMutationProtectionMode.Distinct,
-                        targetProtection: ArchiveMutationProtectionMode.Distinct,
-                        invalidateProtectedOriginals: true
-                    )
-                    .ConfigureAwait(false);
-                upscaledRolledBack =
-                    upscaledRollbackDecision.Action == ArchiveMutationDecision.Proceed;
-                if (!upscaledRolledBack)
+            }
+            else
+            {
+                bool upscaledSourceExists = FileOrEntryExists(fileSystem, upscaledSourcePath);
+                bool upscaledTargetExists = FileOrEntryExists(fileSystem, upscaledTargetPath);
+                if (upscaledSourceExists && !upscaledTargetExists)
                 {
-                    upscaledRollbackFailed = true;
-                    logger.LogError(
-                        "Failed to roll back upscaled chapter archive from {UpscaledTargetPath} to {UpscaledSourcePath} for chapter {ChapterId}: {Reason}",
-                        upscaledTargetPath,
-                        upscaledSourcePath,
-                        chapter.Id,
-                        upscaledRollbackDecision.Reason
-                    );
+                    upscaledRolledBack = true;
+                }
+                else if (upscaledTargetExists)
+                {
+                    try
+                    {
+                        OriginalArchiveIndex rollbackOriginals = session.Index.WithEntries(
+                            protectedEntries
+                        );
+                        ArchiveDecision upscaledRollbackDecision = await ArchiveMutationBoundary
+                            .MoveFileWithHeldLibraryGateAsync(
+                                session.Batch,
+                                fileSystem,
+                                upscaledTargetPath,
+                                upscaledSourcePath,
+                                library.UpscaledLibraryPath,
+                                logger,
+                                rollbackOriginals,
+                                chapter.Id,
+                                operationTargetsOwnOriginal: false,
+                                cancellationToken: cancellationToken,
+                                sourceProtection: ArchiveMutationProtectionMode.Distinct,
+                                targetProtection: ArchiveMutationProtectionMode.Distinct,
+                                invalidateProtectedOriginals: true
+                            )
+                            .ConfigureAwait(false);
+                        bool upscaledRollbackConfirmed =
+                            upscaledRollbackDecision.Action == ArchiveMutationDecision.Proceed
+                            && FileOrEntryExists(fileSystem, upscaledSourcePath)
+                            && !FileOrEntryExists(fileSystem, upscaledTargetPath);
+                        if (!upscaledRollbackConfirmed)
+                        {
+                            upscaledRollbackFailed = true;
+                            logger.LogError(
+                                "Failed to roll back upscaled chapter archive from {UpscaledTargetPath} to {UpscaledSourcePath} for chapter {ChapterId}: {Reason}",
+                                upscaledTargetPath,
+                                upscaledSourcePath,
+                                chapter.Id,
+                                upscaledRollbackDecision.Action == ArchiveMutationDecision.Proceed
+                                    ? "the destination was not confirmed after the rollback move"
+                                    : upscaledRollbackDecision.Reason
+                            );
+                        }
+                        else
+                        {
+                            upscaledRolledBack = true;
+                            string? upscaledTargetDirectory = Path.GetDirectoryName(
+                                upscaledTargetPath
+                            );
+                            if (upscaledTargetDirectory is not null)
+                            {
+                                EmptyDirectoryCleanup.DeleteIfEmpty(
+                                    upscaledTargetDirectory,
+                                    logger,
+                                    libraryRoots,
+                                    session.MarkMutationStarting
+                                );
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        upscaledRollbackFailed = true;
+                        logger.LogError(
+                            ex,
+                            "Failed to roll back upscaled chapter archive from {UpscaledTargetPath} to {UpscaledSourcePath} for chapter {ChapterId}.",
+                            upscaledTargetPath,
+                            upscaledSourcePath,
+                            chapter.Id
+                        );
+                    }
                 }
                 else
                 {
-                    string? upscaledTargetDirectory = Path.GetDirectoryName(upscaledTargetPath);
-                    if (upscaledTargetDirectory is not null)
+                    upscaledRollbackFailed = true;
+                    logger.LogError(
+                        "Cannot roll back upscaled chapter archive for chapter {ChapterId}: neither the moved target {UpscaledTargetPath} nor the source {UpscaledSourcePath} exists.",
+                        chapter.Id,
+                        upscaledTargetPath,
+                        upscaledSourcePath
+                    );
+                }
+            }
+        }
+
+        bool rolledBack = false;
+        bool rollbackFailed = false;
+        if (originalMoved)
+        {
+            bool sourceExists = FileOrEntryExists(fileSystem, sourcePath);
+            bool targetExists = FileOrEntryExists(fileSystem, targetPath);
+            if (sourceExists && !targetExists)
+            {
+                rolledBack = true;
+            }
+            else if (targetExists)
+            {
+                try
+                {
+                    OriginalArchiveIndex rollbackOriginals = session.Index.WithEntries(
+                        protectedEntries
+                    );
+                    ArchiveDecision rollbackDecision = await ArchiveMutationBoundary
+                        .MoveFileWithHeldLibraryGateAsync(
+                            session.Batch,
+                            fileSystem,
+                            targetPath,
+                            sourcePath,
+                            library.NotUpscaledLibraryPath,
+                            logger,
+                            rollbackOriginals,
+                            chapter.Id,
+                            operationTargetsOwnOriginal: false,
+                            cancellationToken: cancellationToken,
+                            sourceProtection: ArchiveMutationProtectionMode.OwnOriginal,
+                            targetProtection: ArchiveMutationProtectionMode.OwnOriginalOrDistinct,
+                            invalidateProtectedOriginals: true
+                        )
+                        .ConfigureAwait(false);
+                    bool rollbackConfirmed =
+                        rollbackDecision.Action == ArchiveMutationDecision.Proceed
+                        && FileOrEntryExists(fileSystem, sourcePath)
+                        && !FileOrEntryExists(fileSystem, targetPath);
+                    if (!rollbackConfirmed)
                     {
-                        EmptyDirectoryCleanup.DeleteIfEmpty(
-                            upscaledTargetDirectory,
+                        rollbackFailed = true;
+                        logger.LogError(
+                            "Failed to roll back original chapter archive from {TargetPath} to {SourcePath} for chapter {ChapterId}: {Reason}",
+                            targetPath,
+                            sourcePath,
+                            chapter.Id,
+                            rollbackDecision.Action == ArchiveMutationDecision.Proceed
+                                ? "the destination was not confirmed after the rollback move"
+                                : rollbackDecision.Reason
+                        );
+                    }
+                    else
+                    {
+                        rolledBack = true;
+                        protectedEntries.RemoveAll(entry =>
+                            entry.ChapterId == chapter.Id
+                            && ArchiveFileSafety.PathsAreExactlyEqual(entry.Path, targetPath)
+                        );
+                        if (
+                            !protectedEntries.Any(entry =>
+                                entry.ChapterId == chapter.Id
+                                && ArchiveFileSafety.PathsAreExactlyEqual(entry.Path, sourcePath)
+                            )
+                        )
+                        {
+                            protectedEntries.Add(new OriginalArchiveEntry(chapter.Id, sourcePath));
+                        }
+
+                        CleanupEmptyTargetDirectory(
+                            targetDirectory,
+                            createdTargetDirectory,
                             logger,
                             libraryRoots,
                             session.MarkMutationStarting
                         );
                     }
                 }
-            }
-            catch (Exception ex)
-            {
-                upscaledRollbackFailed = true;
-                logger.LogError(
-                    ex,
-                    "Failed to roll back upscaled chapter archive from {UpscaledTargetPath} to {UpscaledSourcePath} for chapter {ChapterId}.",
-                    upscaledTargetPath,
-                    upscaledSourcePath,
-                    chapter.Id
-                );
-            }
-        }
-
-        bool rolledBack = false;
-        bool rollbackFailed = false;
-        if (originalMoved && FileOrEntryExists(fileSystem, targetPath))
-        {
-            try
-            {
-                OriginalArchiveIndex rollbackOriginals = session.Index.WithEntries(
-                    protectedEntries
-                );
-                ArchiveDecision rollbackDecision = await ArchiveMutationBoundary
-                    .MoveFileWithHeldLibraryGateAsync(
-                        session.Batch,
-                        fileSystem,
-                        targetPath,
-                        sourcePath,
-                        library.NotUpscaledLibraryPath,
-                        logger,
-                        rollbackOriginals,
-                        chapter.Id,
-                        operationTargetsOwnOriginal: false,
-                        cancellationToken: cancellationToken,
-                        sourceProtection: ArchiveMutationProtectionMode.OwnOriginal,
-                        targetProtection: ArchiveMutationProtectionMode.OwnOriginalOrDistinct,
-                        invalidateProtectedOriginals: true
-                    )
-                    .ConfigureAwait(false);
-                rolledBack = rollbackDecision.Action == ArchiveMutationDecision.Proceed;
-                if (!rolledBack)
+                catch (Exception ex)
                 {
                     rollbackFailed = true;
                     logger.LogError(
-                        "Failed to roll back original chapter archive from {TargetPath} to {SourcePath} for chapter {ChapterId}: {Reason}",
+                        ex,
+                        "Failed to roll back original chapter archive from {TargetPath} to {SourcePath} for chapter {ChapterId}.",
                         targetPath,
                         sourcePath,
-                        chapter.Id,
-                        rollbackDecision.Reason
-                    );
-                }
-                else
-                {
-                    protectedEntries.RemoveAll(entry =>
-                        entry.ChapterId == chapter.Id
-                        && ArchiveFileSafety.PathsAreExactlyEqual(entry.Path, targetPath)
-                    );
-                    if (
-                        !protectedEntries.Any(entry =>
-                            entry.ChapterId == chapter.Id
-                            && ArchiveFileSafety.PathsAreExactlyEqual(entry.Path, sourcePath)
-                        )
-                    )
-                    {
-                        protectedEntries.Add(new OriginalArchiveEntry(chapter.Id, sourcePath));
-                    }
-
-                    CleanupEmptyTargetDirectory(
-                        targetDirectory,
-                        createdTargetDirectory,
-                        logger,
-                        libraryRoots,
-                        session.MarkMutationStarting
+                        chapter.Id
                     );
                 }
             }
-            catch (Exception ex)
+            else
             {
                 rollbackFailed = true;
                 logger.LogError(
-                    ex,
-                    "Failed to roll back original chapter archive from {TargetPath} to {SourcePath} for chapter {ChapterId}.",
+                    "Cannot roll back original chapter archive for chapter {ChapterId}: neither the moved target {TargetPath} nor the source {SourcePath} exists.",
+                    chapter.Id,
                     targetPath,
-                    sourcePath,
-                    chapter.Id
+                    sourcePath
                 );
             }
-        }
-        else if (originalMoved)
-        {
-            rollbackFailed = true;
-            logger.LogError(
-                "Cannot roll back original chapter archive for chapter {ChapterId}: target {TargetPath} is missing while source {SourcePath} was moved.",
-                chapter.Id,
-                targetPath,
-                sourcePath
-            );
         }
 
         return (rolledBack, rollbackFailed, upscaledRolledBack, upscaledRollbackFailed);
     }
+
+    /// <summary>
+    ///     A rename may only update a row that is tracked as an existing persisted entity. Detached,
+    ///     Deleted and Added entries are not existing rows: marking properties modified on them
+    ///     either throws or deletes the row when the surrounding context is saved.
+    /// </summary>
+    private static bool IsTrackedExistingState(EntityState state) =>
+        state is EntityState.Unchanged or EntityState.Modified;
 
     private static bool FileOrEntryExists(IFileSystem fileSystem, string path)
     {

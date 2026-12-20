@@ -171,6 +171,56 @@ public class EmptyDirectoryCleanupTests : IDisposable
 
     [Fact]
     [Trait("Category", "Unit")]
+    public void DeleteEmptySubdirectories_WithMissingOrEmptyStart_ReturnsFalseWithoutThrowing()
+    {
+        string root = Path.Combine(_tempRoot, "library");
+        Directory.CreateDirectory(root);
+        string missing = Path.Combine(_tempRoot, "missing");
+        int markCount = 0;
+
+        Assert.False(
+            EmptyDirectoryCleanup.DeleteEmptySubdirectories(missing, _logger, [root], () =>
+                markCount++
+            )
+        );
+        Assert.False(
+            EmptyDirectoryCleanup.DeleteEmptySubdirectories(root, _logger, [root], () =>
+                markCount++
+            )
+        );
+        Assert.Equal(0, markCount);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void DeleteEmptySubdirectories_PreservesNonEmptyAndSafetyArtifactSubdirectories()
+    {
+        string root = Path.Combine(_tempRoot, "library");
+        string occupied = Path.Combine(root, "occupied");
+        Directory.CreateDirectory(occupied);
+        string content = Path.Combine(occupied, "chapter.cbz");
+        File.WriteAllText(content, "content");
+        string withArtifact = Path.Combine(root, "artifact");
+        Directory.CreateDirectory(withArtifact);
+        string artifact = Path.Combine(
+            withArtifact,
+            $"{TempSiblingPath.DeleteQuarantinePrefix}0123456789abcdef.tmp"
+        );
+        File.WriteAllText(artifact, "recovery bytes");
+        int markCount = 0;
+
+        bool deleted = EmptyDirectoryCleanup.DeleteEmptySubdirectories(root, _logger, [root], () =>
+            markCount++
+        );
+
+        Assert.False(deleted);
+        Assert.True(File.Exists(content));
+        Assert.True(File.Exists(artifact));
+        Assert.Equal(0, markCount);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public void DeleteEmptySubdirectories_PreservesProtectedRootAliasAndNestedProtectedRootWithoutMarking()
     {
         string root = Path.Combine(_tempRoot, "library");

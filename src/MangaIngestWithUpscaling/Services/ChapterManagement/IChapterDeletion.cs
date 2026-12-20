@@ -5,22 +5,6 @@ namespace MangaIngestWithUpscaling.Services.ChapterManagement;
 public interface IChapterDeletion
 {
     /// <summary>
-    /// Deletes a chapter from the library.
-    /// </summary>
-    /// <param name="chapter">The chapter to delete.</param>
-    /// <param name="deleteNormal">Whether to delete the normal version of the chapter.</param>
-    /// <param name="deleteUpscaled">Whether to delete the upscaled version of the chapter.</param>
-    void DeleteChapter(Chapter chapter, bool deleteNormal, bool deleteUpscaled);
-
-    /// <summary>
-    /// Deletes a manga from the library, optionally deleting all chapters.
-    /// </summary>
-    /// <param name="manga">The manga to delete.</param>
-    /// <param name="deleteNormal">Whether to delete all normal chapters.</param>
-    /// <param name="deleteUpscaled">Whether to delete all upscaled chapters.</param>
-    void DeleteManga(Manga manga, bool deleteNormal, bool deleteUpscaled);
-
-    /// <summary>
     ///     Deletes a chapter through the validated library mutation session: the requested archive
     ///     files are removed through the central boundary under the library gate and the chapter row
     ///     is removed and saved while that gate is held so the mutation version is published on
@@ -39,7 +23,10 @@ public interface IChapterDeletion
     ///     session, clears <see cref="Chapter.IsUpscaled" /> only when the boundary confirms the
     ///     deletion may proceed, and saves that graph change versioned under the same held gate.
     ///     Refuses and preserves everything (the flag stays set) when the roots cannot be proven
-    ///     distinct/safe or the snapshot cannot be validated.
+    ///     distinct/safe or the snapshot cannot be validated. A chapter that is already not marked
+    ///     upscaled is a successful no-op: <see cref="UpscaledFileDeletionResult.Succeeded" /> and
+    ///     <see cref="UpscaledFileDeletionResult.IsUpscaledCleared" /> are both true and no flag or
+    ///     version is changed.
     /// </summary>
     Task<UpscaledFileDeletionResult> DeleteUpscaledFileAsync(
         Chapter chapter,
@@ -112,6 +99,12 @@ public sealed record ChapterDeletionResult(
         );
 }
 
+/// <summary>
+///     Outcome of deleting only a chapter's upscaled archive. <see cref="IsUpscaledCleared" /> is
+///     true whenever the chapter is known not to be marked upscaled after the call: a successful
+///     deletion or flag clear, and also a no-op on a chapter that was already not marked upscaled.
+///     It is false when the file was preserved, refused or failed and the flag therefore stayed set.
+/// </summary>
 public sealed record UpscaledFileDeletionResult(
     int ChapterId,
     string? Path,
@@ -121,7 +114,8 @@ public sealed record UpscaledFileDeletionResult(
 )
 {
     public bool Succeeded =>
-        Status is ChapterFileDeletionStatus.Deleted or ChapterFileDeletionStatus.AlreadyAbsent;
+        Status is ChapterFileDeletionStatus.Deleted or ChapterFileDeletionStatus.AlreadyAbsent
+        && IsUpscaledCleared;
     public bool Preserved =>
         Status
             is ChapterFileDeletionStatus.PreservedRefused
@@ -139,4 +133,8 @@ public sealed record MangaDeletionResult(
     bool RowRemoved,
     IReadOnlyList<ChapterDeletionResult> Chapters,
     string? Error = null
-);
+)
+{
+    public bool Succeeded =>
+        RowRemoved && Error is null && Chapters.All(chapter => chapter.Succeeded);
+}
