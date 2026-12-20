@@ -76,40 +76,4 @@
   <data name="Button_Delete" xml:space="preserve">
     <value>削除</value>
   </data>
-  <data name="Error_DeleteChapter" xml:space="preserve">
-    <value>エラー: 章 {0} を削除できませんでした: {1}</value>
-  </data>
-  <data name="Error_DeleteManga" xml:space="preserve">
-    <value>エラー: マンガ {0} を削除できませんでした: {1}</value>
-  </data>
-  <data name="Error_DeleteFile" xml:space="preserve">
-    <value>エラー: 章 {1} の{0}ファイルは削除されませんでした ({2}): {3}</value>
-  </data>
-  <data name="Error_RowNotRemoved" xml:space="preserve">
-    <value>章の行は削除されませんでした</value>
-  </data>
-  <data name="Error_MangaRowNotRemoved" xml:space="preserve">
-    <value>マンガの行は削除されませんでした</value>
-  </data>
-  <data name="Error_NoReason" xml:space="preserve">
-    <value>理由は指定されていません</value>
-  </data>
-  <data name="Error_UnknownFailure" xml:space="preserve">
-    <value>削除は正常に完了しませんでした</value>
-  </data>
-  <data name="FileKind_Normal" xml:space="preserve">
-    <value>元の</value>
-  </data>
-  <data name="FileKind_Upscaled" xml:space="preserve">
-    <value>アップスケール済み</value>
-  </data>
-  <data name="FileStatus_PreservedRefused" xml:space="preserve">
-    <value>削除が拒否されたため保持されました</value>
-  </data>
-  <data name="FileStatus_PreservedForRecovery" xml:space="preserve">
-    <value>復旧のため保持されました</value>
-  </data>
-  <data name="FileStatus_Failed" xml:space="preserve">
-    <value>削除に失敗しました</value>
-  </data>
 </root>

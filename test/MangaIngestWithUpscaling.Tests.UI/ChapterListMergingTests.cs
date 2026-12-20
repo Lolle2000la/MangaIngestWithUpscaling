@@ -27,6 +27,7 @@ using Microsoft.AspNetCore.Components.Web;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Localization;
+using Microsoft.Extensions.Logging;
 using MudBlazor;
 using MudBlazor.Services;
 using NSubstitute;
@@ -54,6 +55,7 @@ public class ChapterListMergingTests : BunitContext
     private IManualSplitService _subManualSplitService = null!;
     private ITaskQueue _subTaskQueue = null!;
     private IWebHostEnvironment _subWebHostEnvironment = null!;
+    private readonly RecordingLogger<ChapterList> _chapterListLogger = new();
 
     public ChapterListMergingTests()
     {
@@ -99,6 +101,7 @@ public class ChapterListMergingTests : BunitContext
     {
         Services.AddMudServices();
         Services.AddSingleton(typeof(IStringLocalizer<>), typeof(MockStringLocalizer<>));
+        Services.AddSingleton<ILogger<ChapterList>>(_chapterListLogger);
         Services.AddSingleton(_dbContext);
         Services.AddSingleton(_subMergeCoordinator);
         Services.AddSingleton(_subRevertService);
@@ -1202,6 +1205,8 @@ public class ChapterListMergingTests : BunitContext
     public async Task ChapterList_DeleteUpscaledButton_WhenServiceReportsNoOp_DoesNotShowError()
     {
         (Manga manga, Library library, List<Chapter> chapters) = await CreateTestDataAsync();
+        // Render the row's delete-upscaled action first, then clear the flag before the click so the
+        // service sees a chapter that is no longer marked upscaled and answers with its no-op result.
         chapters[0].IsUpscaled = true;
         await _dbContext.SaveChangesAsync(CancellationToken.None);
         _subMergeCoordinator
@@ -1244,11 +1249,220 @@ public class ChapterListMergingTests : BunitContext
         );
 
         await component.InvokeAsync(() =>
+        {
+            IElement deleteUpscaledButton = component
+                .FindAll("tr")
+                .First(tr => tr.TextContent.Contains("Chapter 1.1.cbz"))
+                .QuerySelectorAll("button")
+                .First(b => b.GetAttribute("title") == "Delete upscaled");
+
+            // Resolve the stale button before clearing the flag on the dispatcher: a pending
+            // re-render of the initial load would otherwise replace it with the upscale button.
+            chapters[0].IsUpscaled = false;
+            deleteUpscaledButton.Click(new MouseEventArgs());
+        });
+
+        component.WaitForAssertion(() =>
+            _subChapterDeletion
+                .Received(1)
+                .DeleteUpscaledFileAsync(
+                    Arg.Is<Chapter>(c => c.Id == chapters[0].Id && !c.IsUpscaled),
+                    Arg.Any<CancellationToken>()
+                )
+        );
+        _subSnackbar
+            .DidNotReceive()
+            .Add(Arg.Any<string>(), Arg.Any<Severity>(), Arg.Any<Action<SnackbarOptions>?>());
+    }
+
+    [Fact]
+    public async Task ChapterList_DeleteUpscaledButton_WhenNonUpscaledAndPathUnset_IsSilentNoOp()
+    {
+        (Manga manga, Library library, List<Chapter> chapters) = await CreateTestDataAsync();
+        chapters[0].IsUpscaled = true;
+        await _dbContext.SaveChangesAsync(CancellationToken.None);
+        _subMergeCoordinator
+            .GetPossibleMergeActionsAsync(
+                Arg.Any<List<Chapter>>(),
+                Arg.Any<bool>(),
+                CancellationToken.None
+            )
+            .Returns(new MergeActionInfo());
+        _subDialogService
+            .ShowMessageBoxAsync(
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<string>()
+            )
+            .Returns(Task.FromResult<bool?>(true));
+
+        IRenderedComponent<ChapterList> component = RenderComponentWithProviders<ChapterList>(
+            parameters => parameters.Add(p => p.Manga, manga)
+        );
+        component.WaitForAssertion(() =>
+            Assert.Contains(component.FindAll("tr"), row =>
+                row.TextContent.Contains("Chapter 1.1.cbz")
+            )
+        );
+
+        await component.InvokeAsync(() =>
+        {
+            IElement deleteUpscaledButton = component
+                .FindAll("tr")
+                .First(tr => tr.TextContent.Contains("Chapter 1.1.cbz"))
+                .QuerySelectorAll("button")
+                .First(b => b.GetAttribute("title") == "Delete upscaled");
+
+            // A stale delete-upscaled button can target a chapter that is no longer marked
+            // upscaled, and the library may have no upscaled root configured at all.
+            chapters[0].IsUpscaled = false;
+            library.UpscaledLibraryPath = null;
+            deleteUpscaledButton.Click(new MouseEventArgs());
+        });
+
+        await _subChapterDeletion
+            .DidNotReceive()
+            .DeleteUpscaledFileAsync(Arg.Any<Chapter>(), Arg.Any<CancellationToken>());
+        _subSnackbar
+            .DidNotReceive()
+            .Add(Arg.Any<string>(), Arg.Any<Severity>(), Arg.Any<Action<SnackbarOptions>?>());
+    }
+
+    [Fact]
+    public async Task ChapterList_DeleteUpscaled_WhenServiceThrows_ReportsLocalizedExceptionError()
+    {
+        (Manga manga, Library library, List<Chapter> chapters) = await CreateTestDataAsync();
+        chapters[0].IsUpscaled = true;
+        await _dbContext.SaveChangesAsync(CancellationToken.None);
+        _subMergeCoordinator
+            .GetPossibleMergeActionsAsync(
+                Arg.Any<List<Chapter>>(),
+                Arg.Any<bool>(),
+                CancellationToken.None
+            )
+            .Returns(new MergeActionInfo());
+        _subDialogService
+            .ShowMessageBoxAsync(
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<string>()
+            )
+            .Returns(Task.FromResult<bool?>(true));
+        _subChapterDeletion
+            .DeleteUpscaledFileAsync(Arg.Any<Chapter>(), CancellationToken.None)
+            .Returns<Task<UpscaledFileDeletionResult>>(_ =>
+                Task.FromException<UpscaledFileDeletionResult>(
+                    new InvalidOperationException("disk offline")
+                )
+            );
+
+        IRenderedComponent<ChapterList> component = RenderComponentWithProviders<ChapterList>(
+            parameters => parameters.Add(p => p.Manga, manga)
+        );
+        component.WaitForAssertion(() =>
+            Assert.Contains(component.FindAll("tr"), row =>
+                row.TextContent.Contains("Chapter 1.1.cbz")
+            )
+        );
+
+        await component.InvokeAsync(() =>
             component
                 .FindAll("tr")
                 .First(tr => tr.TextContent.Contains("Chapter 1.1.cbz"))
                 .QuerySelectorAll("button")
                 .First(b => b.GetAttribute("title") == "Delete upscaled")
+                .Click(new MouseEventArgs())
+        );
+
+        component.WaitForAssertion(() =>
+            _subSnackbar
+                .Received(1)
+                .Add(
+                    "Error: the upscaled file of chapter 1 was not deleted (deletion failed): disk offline",
+                    Severity.Error
+                )
+        );
+        _subSnackbar
+            .DidNotReceive()
+            .Add(Arg.Any<string>(), Severity.Success, Arg.Any<Action<SnackbarOptions>?>());
+        Assert.Contains(_chapterListLogger.Entries, entry =>
+            entry.Level == LogLevel.Error
+            && entry.Message == "Failed to delete upscaled file of Chapter 1"
+        );
+    }
+
+    [Fact]
+    public async Task ChapterList_DeleteSelectedUpscaled_SkipsNonUpscaledChaptersInMixedSelection()
+    {
+        (Manga manga, Library library, List<Chapter> chapters) = await CreateTestDataAsync();
+        chapters[0].IsUpscaled = true;
+        await _dbContext.SaveChangesAsync(CancellationToken.None);
+        _subMergeCoordinator
+            .GetPossibleMergeActionsAsync(
+                Arg.Any<List<Chapter>>(),
+                Arg.Any<bool>(),
+                CancellationToken.None
+            )
+            .Returns(new MergeActionInfo());
+        _subDialogService
+            .ShowMessageBoxAsync(
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<string>()
+            )
+            .Returns(Task.FromResult<bool?>(true));
+        _subChapterDeletion
+            .DeleteUpscaledFileAsync(Arg.Any<Chapter>(), CancellationToken.None)
+            .Returns(call =>
+                Task.FromResult(
+                    new UpscaledFileDeletionResult(
+                        ((Chapter)call[0]).Id,
+                        "/test/upscaled/Chapter 1.1.cbz",
+                        ChapterFileDeletionStatus.Deleted,
+                        true,
+                        null
+                    )
+                )
+            );
+
+        IRenderedComponent<ChapterList> component = RenderComponentWithProviders<ChapterList>(
+            parameters => parameters.Add(p => p.Manga, manga)
+        );
+        component.WaitForAssertion(() =>
+            Assert.Contains(component.FindAll("tr"), row =>
+                row.TextContent.Contains("Chapter 1.1.cbz")
+            )
+        );
+
+        // MudTable renders one row-selection checkbox per chapter in row order.
+        IReadOnlyList<IRenderedComponent<MudCheckBox<bool>>> checkboxes = component.FindComponents<
+            MudCheckBox<bool>
+        >();
+        Assert.Equal(3, checkboxes.Count);
+        await component.InvokeAsync(async () =>
+        {
+            await checkboxes[0].Instance.ValueChanged.InvokeAsync(true);
+            await checkboxes[1].Instance.ValueChanged.InvokeAsync(true);
+        });
+        component.WaitForAssertion(() =>
+            Assert.False(
+                component
+                    .FindAll("button")
+                    .First(b => b.TextContent.Contains("Delete Upscaled Selected"))
+                    .HasAttribute("disabled")
+            )
+        );
+
+        await component.InvokeAsync(() =>
+            component
+                .FindAll("button")
+                .First(b => b.TextContent.Contains("Delete Upscaled Selected"))
                 .Click(new MouseEventArgs())
         );
 
@@ -1260,9 +1474,391 @@ public class ChapterListMergingTests : BunitContext
                     Arg.Any<CancellationToken>()
                 )
         );
+        await _subChapterDeletion
+            .DidNotReceive()
+            .DeleteUpscaledFileAsync(
+                Arg.Is<Chapter>(c => c.Id == chapters[1].Id),
+                Arg.Any<CancellationToken>()
+            );
+    }
+
+    [Fact]
+    public async Task ChapterList_DeleteChapter_WhenNormalFilePreserved_ReportsDetailedLocalizedError()
+    {
+        (Manga manga, Library library, List<Chapter> chapters) = await CreateTestDataAsync();
+        _subMergeCoordinator
+            .GetPossibleMergeActionsAsync(
+                Arg.Any<List<Chapter>>(),
+                Arg.Any<bool>(),
+                CancellationToken.None
+            )
+            .Returns(new MergeActionInfo());
+        _subDialogService
+            .ShowMessageBoxAsync(
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<string>()
+            )
+            .Returns(Task.FromResult<bool?>(true));
+        _subChapterDeletion
+            .DeleteChapterAsync(
+                Arg.Any<Chapter>(),
+                Arg.Any<bool>(),
+                Arg.Any<bool>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(call =>
+                Task.FromResult(
+                    new ChapterDeletionResult(
+                        ((Chapter)call[0]).Id,
+                        true,
+                        new[]
+                        {
+                            new ChapterFileDeletionResult(
+                                ChapterDeletionFileKind.Normal,
+                                "/test/library/Chapter 1.1.cbz",
+                                ChapterFileDeletionStatus.PreservedRefused,
+                                "the original archive could not be verified"
+                            ),
+                        }
+                    )
+                )
+            );
+
+        IRenderedComponent<ChapterList> component = RenderComponentWithProviders<ChapterList>(
+            parameters => parameters.Add(p => p.Manga, manga)
+        );
+        component.WaitForAssertion(() =>
+            Assert.Contains(component.FindAll("tr"), row =>
+                row.TextContent.Contains("Chapter 1.1.cbz")
+            )
+        );
+
+        await component.InvokeAsync(() =>
+            component
+                .FindAll("tr")
+                .First(tr => tr.TextContent.Contains("Chapter 1.1.cbz"))
+                .QuerySelectorAll("button")
+                .First(b => b.GetAttribute("title") == "Delete chapter")
+                .Click(new MouseEventArgs())
+        );
+
+        component.WaitForAssertion(() =>
+            _subSnackbar
+                .Received(1)
+                .Add(
+                    "Error: the original file of chapter 1 was not deleted (preserved because deletion was refused): the original archive could not be verified",
+                    Severity.Error
+                )
+        );
         _subSnackbar
             .DidNotReceive()
-            .Add(Arg.Any<string>(), Arg.Any<Severity>(), Arg.Any<Action<SnackbarOptions>?>());
+            .Add(Arg.Any<string>(), Severity.Success, Arg.Any<Action<SnackbarOptions>?>());
+        Assert.Contains(_chapterListLogger.Entries, entry =>
+            entry.Level == LogLevel.Error
+            && entry.Message
+                == "Failed to delete original file /test/library/Chapter 1.1.cbz for chapter 1 (preserved because deletion was refused): the original archive could not be verified"
+        );
+        component.WaitForAssertion(() =>
+            Assert.DoesNotContain(component.FindAll("tr"), row =>
+                row.TextContent.Contains("Chapter 1.1.cbz")
+            )
+        );
+    }
+
+    [Fact]
+    public async Task ChapterList_DeleteChapter_WhenUpscaledFileFailed_ReportsDetailedLocalizedError()
+    {
+        (Manga manga, Library library, List<Chapter> chapters) = await CreateTestDataAsync();
+        _subMergeCoordinator
+            .GetPossibleMergeActionsAsync(
+                Arg.Any<List<Chapter>>(),
+                Arg.Any<bool>(),
+                CancellationToken.None
+            )
+            .Returns(new MergeActionInfo());
+        _subDialogService
+            .ShowMessageBoxAsync(
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<string>()
+            )
+            .Returns(Task.FromResult<bool?>(true));
+        _subChapterDeletion
+            .DeleteChapterAsync(
+                Arg.Any<Chapter>(),
+                Arg.Any<bool>(),
+                Arg.Any<bool>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(call =>
+                Task.FromResult(
+                    new ChapterDeletionResult(
+                        ((Chapter)call[0]).Id,
+                        true,
+                        new[]
+                        {
+                            new ChapterFileDeletionResult(
+                                ChapterDeletionFileKind.Upscaled,
+                                "/test/upscaled/Chapter 1.1.cbz",
+                                ChapterFileDeletionStatus.Failed,
+                                "disk full"
+                            ),
+                        }
+                    )
+                )
+            );
+
+        IRenderedComponent<ChapterList> component = RenderComponentWithProviders<ChapterList>(
+            parameters => parameters.Add(p => p.Manga, manga)
+        );
+        component.WaitForAssertion(() =>
+            Assert.Contains(component.FindAll("tr"), row =>
+                row.TextContent.Contains("Chapter 1.1.cbz")
+            )
+        );
+
+        await component.InvokeAsync(() =>
+            component
+                .FindAll("tr")
+                .First(tr => tr.TextContent.Contains("Chapter 1.1.cbz"))
+                .QuerySelectorAll("button")
+                .First(b => b.GetAttribute("title") == "Delete chapter")
+                .Click(new MouseEventArgs())
+        );
+
+        component.WaitForAssertion(() =>
+            _subSnackbar
+                .Received(1)
+                .Add(
+                    "Error: the upscaled file of chapter 1 was not deleted (deletion failed): disk full",
+                    Severity.Error
+                )
+        );
+        _subSnackbar
+            .DidNotReceive()
+            .Add(Arg.Any<string>(), Severity.Success, Arg.Any<Action<SnackbarOptions>?>());
+        Assert.Contains(_chapterListLogger.Entries, entry =>
+            entry.Level == LogLevel.Error
+            && entry.Message
+                == "Failed to delete upscaled file /test/upscaled/Chapter 1.1.cbz for chapter 1 (deletion failed): disk full"
+        );
+    }
+
+    [Fact]
+    public async Task ChapterList_DeleteChapter_WhenRowRemovalFails_ReportsLocalizedErrorAndKeepsRow()
+    {
+        (Manga manga, Library library, List<Chapter> chapters) = await CreateTestDataAsync();
+        _subMergeCoordinator
+            .GetPossibleMergeActionsAsync(
+                Arg.Any<List<Chapter>>(),
+                Arg.Any<bool>(),
+                CancellationToken.None
+            )
+            .Returns(new MergeActionInfo());
+        _subDialogService
+            .ShowMessageBoxAsync(
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<string>()
+            )
+            .Returns(Task.FromResult<bool?>(true));
+        _subChapterDeletion
+            .DeleteChapterAsync(
+                Arg.Any<Chapter>(),
+                Arg.Any<bool>(),
+                Arg.Any<bool>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(call =>
+                Task.FromResult(
+                    new ChapterDeletionResult(
+                        ((Chapter)call[0]).Id,
+                        false,
+                        Array.Empty<ChapterFileDeletionResult>(),
+                        "database save failed"
+                    )
+                )
+            );
+
+        IRenderedComponent<ChapterList> component = RenderComponentWithProviders<ChapterList>(
+            parameters => parameters.Add(p => p.Manga, manga)
+        );
+        component.WaitForAssertion(() =>
+            Assert.Contains(component.FindAll("tr"), row =>
+                row.TextContent.Contains("Chapter 1.1.cbz")
+            )
+        );
+
+        await component.InvokeAsync(() =>
+            component
+                .FindAll("tr")
+                .First(tr => tr.TextContent.Contains("Chapter 1.1.cbz"))
+                .QuerySelectorAll("button")
+                .First(b => b.GetAttribute("title") == "Delete chapter")
+                .Click(new MouseEventArgs())
+        );
+
+        component.WaitForAssertion(() =>
+            _subSnackbar
+                .Received(1)
+                .Add("Error: failed to delete chapter 1: database save failed", Severity.Error)
+        );
+        _subSnackbar
+            .DidNotReceive()
+            .Add(Arg.Any<string>(), Severity.Success, Arg.Any<Action<SnackbarOptions>?>());
+        Assert.Contains(_chapterListLogger.Entries, entry =>
+            entry.Level == LogLevel.Error
+            && entry.Message == "Failed to delete chapter 1: database save failed"
+        );
+        Assert.Contains(component.FindAll("tr"), row =>
+            row.TextContent.Contains("Chapter 1.1.cbz")
+        );
+    }
+
+    [Fact]
+    public async Task ChapterList_DeleteChapter_WhenServiceThrows_ReportsLocalizedExceptionError()
+    {
+        (Manga manga, Library library, List<Chapter> chapters) = await CreateTestDataAsync();
+        _subMergeCoordinator
+            .GetPossibleMergeActionsAsync(
+                Arg.Any<List<Chapter>>(),
+                Arg.Any<bool>(),
+                CancellationToken.None
+            )
+            .Returns(new MergeActionInfo());
+        _subDialogService
+            .ShowMessageBoxAsync(
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<string>()
+            )
+            .Returns(Task.FromResult<bool?>(true));
+        _subChapterDeletion
+            .DeleteChapterAsync(
+                Arg.Any<Chapter>(),
+                Arg.Any<bool>(),
+                Arg.Any<bool>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns<Task<ChapterDeletionResult>>(_ =>
+                Task.FromException<ChapterDeletionResult>(
+                    new InvalidOperationException("disk offline")
+                )
+            );
+
+        IRenderedComponent<ChapterList> component = RenderComponentWithProviders<ChapterList>(
+            parameters => parameters.Add(p => p.Manga, manga)
+        );
+        component.WaitForAssertion(() =>
+            Assert.Contains(component.FindAll("tr"), row =>
+                row.TextContent.Contains("Chapter 1.1.cbz")
+            )
+        );
+
+        await component.InvokeAsync(() =>
+            component
+                .FindAll("tr")
+                .First(tr => tr.TextContent.Contains("Chapter 1.1.cbz"))
+                .QuerySelectorAll("button")
+                .First(b => b.GetAttribute("title") == "Delete chapter")
+                .Click(new MouseEventArgs())
+        );
+
+        component.WaitForAssertion(() =>
+            _subSnackbar
+                .Received(1)
+                .Add("Error: failed to delete chapter 1: disk offline", Severity.Error)
+        );
+        _subSnackbar
+            .DidNotReceive()
+            .Add(Arg.Any<string>(), Severity.Success, Arg.Any<Action<SnackbarOptions>?>());
+        Assert.Contains(_chapterListLogger.Entries, entry =>
+            entry.Level == LogLevel.Error && entry.Message == "Failed to delete chapter 1"
+        );
+        Assert.Contains(component.FindAll("tr"), row =>
+            row.TextContent.Contains("Chapter 1.1.cbz")
+        );
+    }
+
+    [Fact]
+    public async Task ChapterList_DeleteUpscaled_WhenFilePreservedForRecovery_ReportsDetailedLocalizedError()
+    {
+        (Manga manga, Library library, List<Chapter> chapters) = await CreateTestDataAsync();
+        chapters[0].IsUpscaled = true;
+        await _dbContext.SaveChangesAsync(CancellationToken.None);
+        _subMergeCoordinator
+            .GetPossibleMergeActionsAsync(
+                Arg.Any<List<Chapter>>(),
+                Arg.Any<bool>(),
+                CancellationToken.None
+            )
+            .Returns(new MergeActionInfo());
+        _subDialogService
+            .ShowMessageBoxAsync(
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<string>()
+            )
+            .Returns(Task.FromResult<bool?>(true));
+        _subChapterDeletion
+            .DeleteUpscaledFileAsync(Arg.Any<Chapter>(), CancellationToken.None)
+            .Returns(call =>
+                Task.FromResult(
+                    new UpscaledFileDeletionResult(
+                        ((Chapter)call[0]).Id,
+                        "/test/upscaled/Chapter 1.1.cbz",
+                        ChapterFileDeletionStatus.PreservedForRecovery,
+                        false,
+                        "the upscaled archive aliases another chapter's original"
+                    )
+                )
+            );
+
+        IRenderedComponent<ChapterList> component = RenderComponentWithProviders<ChapterList>(
+            parameters => parameters.Add(p => p.Manga, manga)
+        );
+        component.WaitForAssertion(() =>
+            Assert.Contains(component.FindAll("tr"), row =>
+                row.TextContent.Contains("Chapter 1.1.cbz")
+            )
+        );
+
+        await component.InvokeAsync(() =>
+            component
+                .FindAll("tr")
+                .First(tr => tr.TextContent.Contains("Chapter 1.1.cbz"))
+                .QuerySelectorAll("button")
+                .First(b => b.GetAttribute("title") == "Delete upscaled")
+                .Click(new MouseEventArgs())
+        );
+
+        component.WaitForAssertion(() =>
+            _subSnackbar
+                .Received(1)
+                .Add(
+                    "Error: the upscaled file of chapter 1 was not deleted (preserved for recovery): the upscaled archive aliases another chapter's original",
+                    Severity.Error
+                )
+        );
+        _subSnackbar
+            .DidNotReceive()
+            .Add(Arg.Any<string>(), Severity.Success, Arg.Any<Action<SnackbarOptions>?>());
+        Assert.Contains(_chapterListLogger.Entries, entry =>
+            entry.Level == LogLevel.Error
+            && entry.Message
+                == "Failed to delete upscaled file /test/upscaled/Chapter 1.1.cbz for chapter 1 (preserved for recovery): the upscaled archive aliases another chapter's original"
+        );
     }
 
     [Fact]
@@ -1333,6 +1929,27 @@ public class ChapterListMergingTests : BunitContext
     }
 
     #region Helper Methods
+
+    private sealed class RecordingLogger<T> : ILogger<T>
+    {
+        public List<(LogLevel Level, string Message)> Entries { get; } = new();
+
+        public IDisposable? BeginScope<TState>(TState state)
+            where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(
+            LogLevel logLevel,
+            EventId eventId,
+            TState state,
+            Exception? exception,
+            Func<TState, Exception?, string> formatter
+        )
+        {
+            Entries.Add((logLevel, formatter(state, exception)));
+        }
+    }
 
     private static FoundChapter CreateFoundChapter(string fileName, string chapterNumber)
     {

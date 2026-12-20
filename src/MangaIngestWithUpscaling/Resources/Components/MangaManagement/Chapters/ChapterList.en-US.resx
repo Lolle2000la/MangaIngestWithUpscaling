@@ -211,9 +211,6 @@
   <data name="Snackbar_RevertMergedChapter_Failure" xml:space="preserve">
     <value>Failed to revert merged chapter. Check the logs for more information.</value>
   </data>
-  <data name="Snackbar_DeleteFile_Failure" xml:space="preserve">
-    <value>Failed to delete {0}. Check the logs for more information.</value>
-  </data>
   <data name="Snackbar_UpscalerProfileNotSet" xml:space="preserve">
     <value>Upscaler profile not set for this library/manga.</value>
   </data>
@@ -225,9 +222,6 @@
   </data>
   <data name="Snackbar_UpscaledLibraryPathNotSet" xml:space="preserve">
     <value>Upscaled library path not set for this library.</value>
-  </data>
-  <data name="Snackbar_DeleteUpscaledFile_Failure" xml:space="preserve">
-    <value>Failed to delete upscaled {0}. Check the logs for more information.</value>
   </data>
   <data name="Snackbar_InvalidFileName" xml:space="preserve">
     <value>The new name contains invalid characters.</value>

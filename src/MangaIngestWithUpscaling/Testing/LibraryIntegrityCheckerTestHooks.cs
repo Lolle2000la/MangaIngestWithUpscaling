@@ -1,9 +1,9 @@
-namespace MangaIngestWithUpscaling.Services.LibraryIntegrity;
+namespace MangaIngestWithUpscaling.Testing;
 
 /// <summary>
-/// Typed test-only hooks for the integrity checker. Null in production; tests install them to
-/// inject deterministic filesystem/concurrency changes at named points of the missing-chapter
-/// commit protocol.
+/// Typed test-only hooks for the integrity checker. Null in production; tests install them on a
+/// checker instance to inject deterministic filesystem/concurrency changes at named points of the
+/// missing-chapter commit protocol.
 /// </summary>
 internal sealed class LibraryIntegrityCheckerTestHooks
 {

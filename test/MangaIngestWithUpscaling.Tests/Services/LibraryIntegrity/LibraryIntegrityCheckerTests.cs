@@ -23,6 +23,7 @@ using MangaIngestWithUpscaling.Shared.Services.ChapterRecognition;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
+using MangaIngestWithUpscaling.Testing;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
@@ -11440,14 +11441,14 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
         );
     }
 
-    private static LibraryIntegrityChecker.LibraryScanCache CreateScanCache() => new();
+    private static LibraryScanCache CreateScanCache() => new();
 
-    private static LibraryIntegrityChecker.LibraryScanCache CreateScanCacheWithOriginalIndex(
+    private static LibraryScanCache CreateScanCacheWithOriginalIndex(
         int libraryId,
-        LibraryIntegrityChecker.CachedOriginalArchiveIndex cached
+        CachedOriginalArchiveIndex cached
     )
     {
-        var scanCache = new LibraryIntegrityChecker.LibraryScanCache();
+        var scanCache = new LibraryScanCache();
         scanCache.OriginalIndexes[libraryId] = cached;
         return scanCache;
     }
@@ -11459,7 +11460,7 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
         Manga? manga,
         IReadOnlyCollection<string> mangaTitles,
         CancellationToken cancellationToken,
-        LibraryIntegrityChecker.LibraryScanCache? scanCache
+        LibraryScanCache? scanCache
     ) =>
         checker.LoadCandidateOwnershipContextAsync(
             context,
@@ -11487,7 +11488,7 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
     private static Task<bool> ProcessChapterByIdWithScanCacheAsync(
         LibraryIntegrityChecker checker,
         int chapterId,
-        LibraryIntegrityChecker.LibraryScanCache scanCache,
+        LibraryScanCache scanCache,
         CancellationToken cancellationToken
     ) => checker.ProcessChapterByIdAsync(chapterId, cancellationToken, scanCache);
 
@@ -11522,7 +11523,7 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
         CancellationToken ct = TestContext.Current.CancellationToken;
         string temp = Directory.CreateTempSubdirectory().FullName;
         string dbFile = Path.Combine(temp, "stale-index.db");
-        var cached = new LibraryIntegrityChecker.CachedOriginalArchiveIndex();
+        var cached = new CachedOriginalArchiveIndex();
         int invalidate = 0;
         var interceptor = new InvalidatingCommandInterceptor(command =>
         {
@@ -11561,7 +11562,7 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 upscaledRoot,
                 ct
             );
-            LibraryIntegrityChecker.LibraryScanCache scanCache = CreateScanCacheWithOriginalIndex(
+            LibraryScanCache scanCache = CreateScanCacheWithOriginalIndex(
                 scenario.Library.Id,
                 cached
             );
@@ -11643,7 +11644,7 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
         CancellationToken ct = TestContext.Current.CancellationToken;
         string temp = Directory.CreateTempSubdirectory().FullName;
         string dbFile = Path.Combine(temp, "stale-complete-index.db");
-        var cached = new LibraryIntegrityChecker.CachedOriginalArchiveIndex();
+        var cached = new CachedOriginalArchiveIndex();
         int invalidate = 0;
         int invalidatedLoads = 0;
         var interceptor = new InvalidatingCommandInterceptor(command =>
@@ -11691,7 +11692,7 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             Assert.NotEmpty(complete.Entries);
             cached.Invalidate();
 
-            LibraryIntegrityChecker.LibraryScanCache scanCache = CreateScanCacheWithOriginalIndex(
+            LibraryScanCache scanCache = CreateScanCacheWithOriginalIndex(
                 scenario.Library.Id,
                 cached
             );
@@ -11806,8 +11807,8 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             );
             var checkerFactory = new OptionsDbContextFactory(checkerOptions);
             await using ApplicationDbContext checkerContext = new(checkerOptions);
-            var cached = new LibraryIntegrityChecker.CachedOriginalArchiveIndex();
-            LibraryIntegrityChecker.LibraryScanCache scanCache = CreateScanCacheWithOriginalIndex(
+            var cached = new CachedOriginalArchiveIndex();
+            LibraryScanCache scanCache = CreateScanCacheWithOriginalIndex(
                 scenario.Library.Id,
                 cached
             );
@@ -11897,13 +11898,13 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 ct
             );
             Assert.True(complete.IsComplete);
-            var cached = new LibraryIntegrityChecker.CachedOriginalArchiveIndex();
+            var cached = new CachedOriginalArchiveIndex();
             OriginalArchiveIndex published = await cached.GetAsync(
                 _ => Task.FromResult(complete),
                 ct
             );
             Assert.Same(complete, published);
-            LibraryIntegrityChecker.LibraryScanCache scanCache = CreateScanCacheWithOriginalIndex(
+            LibraryScanCache scanCache = CreateScanCacheWithOriginalIndex(
                 scenario.Library.Id,
                 cached
             );
@@ -12010,11 +12011,8 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             );
             var checkerFactory = new OptionsDbContextFactory(checkerOptions);
             await using ApplicationDbContext checkerContext = new(checkerOptions);
-            var cached = new LibraryIntegrityChecker.CachedOriginalArchiveIndex();
-            LibraryIntegrityChecker.LibraryScanCache scanCache = CreateScanCacheWithOriginalIndex(
-                library.Id,
-                cached
-            );
+            var cached = new CachedOriginalArchiveIndex();
+            LibraryScanCache scanCache = CreateScanCacheWithOriginalIndex(library.Id, cached);
 
             _metadata
                 .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
@@ -12122,11 +12120,8 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             );
             var checkerFactory = new OptionsDbContextFactory(checkerOptions);
             await using ApplicationDbContext checkerContext = new(checkerOptions);
-            var cached = new LibraryIntegrityChecker.CachedOriginalArchiveIndex();
-            LibraryIntegrityChecker.LibraryScanCache scanCache = CreateScanCacheWithOriginalIndex(
-                library.Id,
-                cached
-            );
+            var cached = new CachedOriginalArchiveIndex();
+            LibraryScanCache scanCache = CreateScanCacheWithOriginalIndex(library.Id, cached);
 
             _metadata
                 .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
@@ -12187,7 +12182,7 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
     private static Task<bool> InvokeCheckForOrphanedFilesAsync(
         LibraryIntegrityChecker checker,
         Library library,
-        LibraryIntegrityChecker.LibraryScanCache? scanCache,
+        LibraryScanCache? scanCache,
         CancellationToken cancellationToken
     ) =>
         checker.CheckForOrphanedFiles(
@@ -12302,7 +12297,7 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                     logger,
                     factory: factory
                 );
-                LibraryIntegrityChecker.LibraryScanCache scanCache = CreateScanCache();
+                LibraryScanCache scanCache = CreateScanCache();
                 interceptor.Reset();
                 bool changed = await InvokeCheckForOrphanedFilesAsync(
                     checker,
@@ -12570,8 +12565,8 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
         await using ApplicationDbContext ctx = _db.CreateContext();
         string temp = Directory.CreateTempSubdirectory().FullName;
         ConcurrentBag<string> probes = [];
-        ConcurrentBag<string>? previousHook = ArchiveFileSafety.MutationProbeLog.Value;
-        ArchiveFileSafety.MutationProbeLog.Value = probes;
+        ConcurrentBag<string>? previousHook = InternalTestSeams.MutationProbeLog;
+        InternalTestSeams.MutationProbeLog = probes;
         try
         {
             string notRoot = Path.Combine(temp, "orig");
@@ -12637,7 +12632,7 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
         }
         finally
         {
-            ArchiveFileSafety.MutationProbeLog.Value = previousHook;
+            InternalTestSeams.MutationProbeLog = previousHook;
             Directory.Delete(temp, recursive: true);
         }
     }
@@ -12847,14 +12842,13 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             ctx.Libraries.Add(library);
             await ctx.SaveChangesAsync(ct);
 
-            var counters = new LibraryIntegrityChecker.IntegrityCounters();
-            await using var scanCache = new LibraryIntegrityChecker.LibraryScanCache
-            {
-                Counters = counters,
-            };
+            var counters = new IntegrityCounters();
+            await using var scanCache = new LibraryScanCache(counters);
 
-            LibraryIntegrityChecker.RootFilenameCandidateSnapshot initial =
-                scanCache.SearchRootByFileName(notRoot, "Ch1.cbz");
+            RootFilenameCandidateSnapshot initial = scanCache.SearchRootByFileName(
+                notRoot,
+                "Ch1.cbz"
+            );
             Assert.True(initial.Complete);
             Assert.Equal([strandedPath], initial.Paths);
             Assert.Equal(1, counters.GetFilenameMapBuildCount(notRoot));
@@ -12865,10 +12859,8 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             );
             try
             {
-                (
-                    OriginalArchiveIndex? index,
-                    LibraryIntegrityChecker.LibraryScanCache.LibraryMutationCommitEpoch? epoch
-                ) = await scanCache.AcquireEpochUnderHeldBatchAsync(ctx, library, counters, ct);
+                (OriginalArchiveIndex? index, LibraryScanCache.LibraryMutationCommitEpoch? epoch) =
+                    await scanCache.AcquireEpochUnderHeldBatchAsync(ctx, library, counters, ct);
                 Assert.NotNull(index);
                 Assert.NotNull(epoch);
             }
@@ -12877,13 +12869,11 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 await batch.DisposeAsync();
             }
 
-            Task<LibraryIntegrityChecker.RootFilenameCandidateSnapshot>[] searches = Enumerable
+            Task<RootFilenameCandidateSnapshot>[] searches = Enumerable
                 .Range(0, 8)
                 .Select(_ => Task.Run(() => scanCache.SearchRootByFileName(notRoot, "Ch1.cbz"), ct))
                 .ToArray();
-            LibraryIntegrityChecker.RootFilenameCandidateSnapshot[] snapshots = await Task.WhenAll(
-                searches
-            );
+            RootFilenameCandidateSnapshot[] snapshots = await Task.WhenAll(searches);
 
             Assert.All(snapshots, snapshot =>
             {
@@ -12902,7 +12892,7 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
         LibraryIntegrityChecker checker,
         Library library,
         string operation,
-        LibraryIntegrityChecker.LibraryScanCache? scanCache,
+        LibraryScanCache? scanCache,
         CancellationToken cancellationToken
     ) => checker.EnsureRootAllowsMutationAsync(library, operation, scanCache, cancellationToken);
 
@@ -12936,8 +12926,8 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
         await using ApplicationDbContext ctx = _db.CreateContext();
         string temp = Directory.CreateTempSubdirectory().FullName;
         ConcurrentBag<string> probes = [];
-        ConcurrentBag<string>? previousHook = ArchiveFileSafety.MutationProbeLog.Value;
-        ArchiveFileSafety.MutationProbeLog.Value = probes;
+        ConcurrentBag<string>? previousHook = InternalTestSeams.MutationProbeLog;
+        InternalTestSeams.MutationProbeLog = probes;
         try
         {
             string notRoot = Path.Combine(temp, "orig");
@@ -12953,7 +12943,7 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             };
             var logger = new CapturingLogger<LibraryIntegrityChecker>();
             LibraryIntegrityChecker checker = CreateChecker(ctx, new GenericFileSystem(), logger);
-            LibraryIntegrityChecker.LibraryScanCache scanCache = CreateScanCache();
+            LibraryScanCache scanCache = CreateScanCache();
 
             Assert.True(
                 await InvokeEnsureRootAllowsMutationAsync(
@@ -13016,7 +13006,7 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
         }
         finally
         {
-            ArchiveFileSafety.MutationProbeLog.Value = previousHook;
+            InternalTestSeams.MutationProbeLog = previousHook;
             Directory.Delete(temp, recursive: true);
         }
     }
@@ -13034,8 +13024,8 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
         await using ApplicationDbContext ctx = _db.CreateContext();
         string temp = Directory.CreateTempSubdirectory().FullName;
         ConcurrentBag<string> probes = [];
-        ConcurrentBag<string>? previousHook = ArchiveFileSafety.MutationProbeLog.Value;
-        ArchiveFileSafety.MutationProbeLog.Value = probes;
+        ConcurrentBag<string>? previousHook = InternalTestSeams.MutationProbeLog;
+        InternalTestSeams.MutationProbeLog = probes;
         try
         {
             string notRoot = Path.Combine(temp, "orig");
@@ -13066,7 +13056,7 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             };
             var logger = new CapturingLogger<LibraryIntegrityChecker>();
             LibraryIntegrityChecker checker = CreateChecker(ctx, new GenericFileSystem(), logger);
-            LibraryIntegrityChecker.LibraryScanCache scanCache = CreateScanCache();
+            LibraryScanCache scanCache = CreateScanCache();
 
             Assert.False(
                 await InvokeEnsureRootAllowsMutationAsync(
@@ -13110,7 +13100,7 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
         }
         finally
         {
-            ArchiveFileSafety.MutationProbeLog.Value = previousHook;
+            InternalTestSeams.MutationProbeLog = previousHook;
             Directory.Delete(temp, recursive: true);
         }
     }
@@ -13377,7 +13367,7 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
         string candidateRelative,
         int? excludedChapterId,
         CancellationToken cancellationToken,
-        LibraryIntegrityChecker.LibraryScanCache? scanCache
+        LibraryScanCache? scanCache
     ) =>
         checker.EvaluateCandidateOwnershipWithFreshIndexAsync(
             context,
@@ -13414,9 +13404,9 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 scenario.Library,
                 ct
             );
-            var cached = new LibraryIntegrityChecker.CachedOriginalArchiveIndex();
+            var cached = new CachedOriginalArchiveIndex();
             await cached.GetAsync(_ => Task.FromResult(complete), ct);
-            LibraryIntegrityChecker.LibraryScanCache scanCache = CreateScanCacheWithOriginalIndex(
+            LibraryScanCache scanCache = CreateScanCacheWithOriginalIndex(
                 scenario.Library.Id,
                 cached
             );
@@ -13501,9 +13491,9 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 scenario.Library,
                 ct
             );
-            var cached = new LibraryIntegrityChecker.CachedOriginalArchiveIndex();
+            var cached = new CachedOriginalArchiveIndex();
             await cached.GetAsync(_ => Task.FromResult(complete), ct);
-            LibraryIntegrityChecker.LibraryScanCache scanCache = CreateScanCacheWithOriginalIndex(
+            LibraryScanCache scanCache = CreateScanCacheWithOriginalIndex(
                 scenario.Library.Id,
                 cached
             );
@@ -15447,7 +15437,7 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 });
             var logger = new CapturingLogger<LibraryIntegrityChecker>();
             LibraryIntegrityChecker checker = CreateChecker(ctx, new GenericFileSystem(), logger);
-            LibraryIntegrityChecker.LibraryScanCache scanCache = CreateScanCache();
+            LibraryScanCache scanCache = CreateScanCache();
 
             LibraryIntegrityChecker.CandidateOwnershipContext alphaOwnership =
                 await InvokeLoadCandidateOwnershipContextAsync(
@@ -17207,7 +17197,7 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             var fileSystem = new PoisoningMoveFileSystem(locatedUpscaled);
             var logger = new CapturingLogger<LibraryIntegrityChecker>();
             LibraryIntegrityChecker checker = CreateChecker(ctx, fileSystem, logger);
-            LibraryIntegrityChecker.LibraryScanCache scanCache = CreateScanCache();
+            LibraryScanCache scanCache = CreateScanCache();
             try
             {
                 bool result = await ProcessChapterByIdWithScanCacheAsync(
@@ -17408,7 +17398,7 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 },
             };
 
-            LibraryIntegrityChecker.LibraryScanCache scanCache = CreateScanCache();
+            LibraryScanCache scanCache = CreateScanCache();
             try
             {
                 bool result = await ProcessChapterByIdWithScanCacheAsync(
@@ -17511,7 +17501,7 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 },
             };
 
-            LibraryIntegrityChecker.LibraryScanCache scanCache = CreateScanCache();
+            LibraryScanCache scanCache = CreateScanCache();
             try
             {
                 bool result = await ProcessChapterByIdWithScanCacheAsync(
@@ -17586,11 +17576,8 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             ctx.Libraries.Add(library);
             await ctx.SaveChangesAsync(ct);
 
-            var counters = new LibraryIntegrityChecker.IntegrityCounters();
-            await using var scanCache = new LibraryIntegrityChecker.LibraryScanCache
-            {
-                Counters = counters,
-            };
+            var counters = new IntegrityCounters();
+            await using var scanCache = new LibraryScanCache(counters);
             long versionBefore = MutationGateTestSupport.Version([notRoot, upscaledRoot]);
 
             LibraryMutationBatch firstBatch = await LibraryArchiveMutationGate.AcquireBatchAsync(
@@ -17598,7 +17585,7 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 ct
             );
             OriginalArchiveIndex? firstIndex;
-            LibraryIntegrityChecker.LibraryScanCache.LibraryMutationCommitEpoch? epoch;
+            LibraryScanCache.LibraryMutationCommitEpoch? epoch;
             try
             {
                 (firstIndex, epoch) = await scanCache.AcquireEpochUnderHeldBatchAsync(
@@ -17617,8 +17604,10 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 else
                 {
                     string missingRoot = Path.Combine(temp, "missing-root");
-                    LibraryIntegrityChecker.RootFilenameCandidateSnapshot incomplete =
-                        epoch.EnsureRootFilenameSnapshot(missingRoot, null);
+                    RootFilenameCandidateSnapshot incomplete = epoch.EnsureRootFilenameSnapshot(
+                        missingRoot,
+                        null
+                    );
                     Assert.False(incomplete.Complete);
                 }
 
@@ -17658,7 +17647,7 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             {
                 (
                     OriginalArchiveIndex? secondIndex,
-                    LibraryIntegrityChecker.LibraryScanCache.LibraryMutationCommitEpoch? secondEpoch
+                    LibraryScanCache.LibraryMutationCommitEpoch? secondEpoch
                 ) = await scanCache.AcquireEpochUnderHeldBatchAsync(ctx, library, counters, ct);
                 Assert.NotNull(secondIndex);
                 Assert.NotNull(secondEpoch);
@@ -17718,21 +17707,16 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             ctx.Libraries.Add(library);
             await ctx.SaveChangesAsync(ct);
 
-            var counters = new LibraryIntegrityChecker.IntegrityCounters();
-            await using var scanCache = new LibraryIntegrityChecker.LibraryScanCache
-            {
-                Counters = counters,
-            };
+            var counters = new IntegrityCounters();
+            await using var scanCache = new LibraryScanCache(counters);
             LibraryMutationBatch batch = await LibraryArchiveMutationGate.AcquireBatchAsync(
                 [notRoot, upscaledRoot],
                 ct
             );
             try
             {
-                (
-                    OriginalArchiveIndex? index,
-                    LibraryIntegrityChecker.LibraryScanCache.LibraryMutationCommitEpoch? epoch
-                ) = await scanCache.AcquireEpochUnderHeldBatchAsync(ctx, library, counters, ct);
+                (OriginalArchiveIndex? index, LibraryScanCache.LibraryMutationCommitEpoch? epoch) =
+                    await scanCache.AcquireEpochUnderHeldBatchAsync(ctx, library, counters, ct);
                 Assert.NotNull(index);
                 Assert.NotNull(epoch);
                 string extraRelative = Path.Combine("Extra", "Ch2.cbz");
@@ -17807,21 +17791,16 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             ctx.Libraries.Add(library);
             await ctx.SaveChangesAsync(ct);
 
-            var counters = new LibraryIntegrityChecker.IntegrityCounters();
-            await using var scanCache = new LibraryIntegrityChecker.LibraryScanCache
-            {
-                Counters = counters,
-            };
+            var counters = new IntegrityCounters();
+            await using var scanCache = new LibraryScanCache(counters);
             LibraryMutationBatch batch = await LibraryArchiveMutationGate.AcquireBatchAsync(
                 [notRoot, upscaledRoot],
                 ct
             );
             try
             {
-                (
-                    OriginalArchiveIndex? index,
-                    LibraryIntegrityChecker.LibraryScanCache.LibraryMutationCommitEpoch? epoch
-                ) = await scanCache.AcquireEpochUnderHeldBatchAsync(ctx, library, counters, ct);
+                (OriginalArchiveIndex? index, LibraryScanCache.LibraryMutationCommitEpoch? epoch) =
+                    await scanCache.AcquireEpochUnderHeldBatchAsync(ctx, library, counters, ct);
                 Assert.NotNull(index);
                 Assert.NotNull(epoch);
                 string originalPath = Path.Combine(notRoot, relative);
@@ -18629,7 +18608,7 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                     logger,
                     factory: factory
                 );
-                LibraryIntegrityChecker.LibraryScanCache scanCache = CreateScanCache();
+                LibraryScanCache scanCache = CreateScanCache();
                 interceptor.Reset();
                 bool changed = await InvokeCheckForOrphanedFilesAsync(
                     checker,
@@ -18807,7 +18786,7 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                     logger,
                     factory: factory
                 );
-                LibraryIntegrityChecker.LibraryScanCache scanCache = CreateScanCache();
+                LibraryScanCache scanCache = CreateScanCache();
                 interceptor.Reset();
                 bool changed = await InvokeCheckForOrphanedFilesAsync(
                     checker,
@@ -18904,21 +18883,16 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             string candidatePath = Path.Combine(notRoot, "Series", "Sub", "Ch1.cbz");
             await File.WriteAllTextAsync(candidatePath, "candidate bytes", ct);
 
-            var counters = new LibraryIntegrityChecker.IntegrityCounters();
-            await using var scanCache = new LibraryIntegrityChecker.LibraryScanCache
-            {
-                Counters = counters,
-            };
+            var counters = new IntegrityCounters();
+            await using var scanCache = new LibraryScanCache(counters);
             LibraryMutationBatch batch = await LibraryArchiveMutationGate.AcquireBatchAsync(
                 [notRoot, upscaledRoot],
                 ct
             );
             try
             {
-                (
-                    OriginalArchiveIndex? index,
-                    LibraryIntegrityChecker.LibraryScanCache.LibraryMutationCommitEpoch? epoch
-                ) = await scanCache.AcquireEpochUnderHeldBatchAsync(ctx, library, counters, ct);
+                (OriginalArchiveIndex? index, LibraryScanCache.LibraryMutationCommitEpoch? epoch) =
+                    await scanCache.AcquireEpochUnderHeldBatchAsync(ctx, library, counters, ct);
                 Assert.NotNull(index);
                 Assert.NotNull(epoch);
                 var logger = new CapturingLogger<LibraryIntegrityChecker>();
@@ -18952,7 +18926,7 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 Assert.True(index.IsStale);
 
                 OriginalArchiveIndex unversioned =
-                    OriginalArchiveIndex.CreateUnversionedForTests([]);
+                    InternalTestSeams.CreateUnversionedOriginalArchiveIndex([]);
                 string? unversionedConflict = epoch.FindMovedOriginalConflict(
                     absentNewTarget,
                     unversioned,
@@ -19054,21 +19028,16 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             string candidatePath = Path.Combine(notRoot, "Series", "Ch1.cbz");
             await File.WriteAllTextAsync(candidatePath, "other canonical bytes", ct);
 
-            var counters = new LibraryIntegrityChecker.IntegrityCounters();
-            await using var scanCache = new LibraryIntegrityChecker.LibraryScanCache
-            {
-                Counters = counters,
-            };
+            var counters = new IntegrityCounters();
+            await using var scanCache = new LibraryScanCache(counters);
             LibraryMutationBatch batch = await LibraryArchiveMutationGate.AcquireBatchAsync(
                 [notRoot, upscaledRoot],
                 ct
             );
             try
             {
-                (
-                    OriginalArchiveIndex? index,
-                    LibraryIntegrityChecker.LibraryScanCache.LibraryMutationCommitEpoch? epoch
-                ) = await scanCache.AcquireEpochUnderHeldBatchAsync(ctx, library, counters, ct);
+                (OriginalArchiveIndex? index, LibraryScanCache.LibraryMutationCommitEpoch? epoch) =
+                    await scanCache.AcquireEpochUnderHeldBatchAsync(ctx, library, counters, ct);
                 Assert.NotNull(index);
                 Assert.NotNull(epoch);
 
@@ -19162,21 +19131,16 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             string candidatePath = Path.Combine(notRoot, "Series", "Ch1.cbz");
             Assert.False(File.Exists(candidatePath));
 
-            var counters = new LibraryIntegrityChecker.IntegrityCounters();
-            await using var scanCache = new LibraryIntegrityChecker.LibraryScanCache
-            {
-                Counters = counters,
-            };
+            var counters = new IntegrityCounters();
+            await using var scanCache = new LibraryScanCache(counters);
             LibraryMutationBatch batch = await LibraryArchiveMutationGate.AcquireBatchAsync(
                 [notRoot, upscaledRoot],
                 ct
             );
             try
             {
-                (
-                    OriginalArchiveIndex? index,
-                    LibraryIntegrityChecker.LibraryScanCache.LibraryMutationCommitEpoch? epoch
-                ) = await scanCache.AcquireEpochUnderHeldBatchAsync(ctx, library, counters, ct);
+                (OriginalArchiveIndex? index, LibraryScanCache.LibraryMutationCommitEpoch? epoch) =
+                    await scanCache.AcquireEpochUnderHeldBatchAsync(ctx, library, counters, ct);
                 Assert.NotNull(index);
                 Assert.NotNull(epoch);
 
@@ -19250,21 +19214,16 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 return;
             }
 
-            var counters = new LibraryIntegrityChecker.IntegrityCounters();
-            await using var scanCache = new LibraryIntegrityChecker.LibraryScanCache
-            {
-                Counters = counters,
-            };
+            var counters = new IntegrityCounters();
+            await using var scanCache = new LibraryScanCache(counters);
             LibraryMutationBatch batch = await LibraryArchiveMutationGate.AcquireBatchAsync(
                 [notRoot, upscaledRoot],
                 ct
             );
             try
             {
-                (
-                    OriginalArchiveIndex? index,
-                    LibraryIntegrityChecker.LibraryScanCache.LibraryMutationCommitEpoch? epoch
-                ) = await scanCache.AcquireEpochUnderHeldBatchAsync(ctx, library, counters, ct);
+                (OriginalArchiveIndex? index, LibraryScanCache.LibraryMutationCommitEpoch? epoch) =
+                    await scanCache.AcquireEpochUnderHeldBatchAsync(ctx, library, counters, ct);
                 Assert.NotNull(index);
                 Assert.NotNull(epoch);
 
@@ -19335,21 +19294,16 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             string newCandidate = Path.Combine(notRoot, "Series", "BrandNew.cbz");
             Assert.False(File.Exists(newCandidate));
 
-            var counters = new LibraryIntegrityChecker.IntegrityCounters();
-            await using var scanCache = new LibraryIntegrityChecker.LibraryScanCache
-            {
-                Counters = counters,
-            };
+            var counters = new IntegrityCounters();
+            await using var scanCache = new LibraryScanCache(counters);
             LibraryMutationBatch batch = await LibraryArchiveMutationGate.AcquireBatchAsync(
                 [notRoot, upscaledRoot],
                 ct
             );
             try
             {
-                (
-                    OriginalArchiveIndex? index,
-                    LibraryIntegrityChecker.LibraryScanCache.LibraryMutationCommitEpoch? epoch
-                ) = await scanCache.AcquireEpochUnderHeldBatchAsync(ctx, library, counters, ct);
+                (OriginalArchiveIndex? index, LibraryScanCache.LibraryMutationCommitEpoch? epoch) =
+                    await scanCache.AcquireEpochUnderHeldBatchAsync(ctx, library, counters, ct);
                 Assert.NotNull(index);
                 Assert.NotNull(epoch);
 

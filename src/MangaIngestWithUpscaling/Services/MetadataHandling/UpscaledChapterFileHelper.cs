@@ -23,42 +23,6 @@ namespace MangaIngestWithUpscaling.Services.MetadataHandling;
 public static class UpscaledChapterFileHelper
 {
     /// <summary>
-    /// Ensures the archive's ComicInfo.xml carries <paramref name="expectedSeries"/> and has a
-    /// corrected chapter number. Delegates to the mutation boundary so the write runs under the
-    /// alias-aware chapter gate. Returns a structured result: a null read task/result, null write
-    /// task or any read/write exception is <see cref="MetadataEnsureStatus.Failed" />, never
-    /// <see cref="MetadataEnsureStatus.AlreadyCorrect" /> or <see cref="MetadataEnsureStatus.Updated" />.
-    /// When <paramref name="protectedOriginals" /> is provided, the path is evaluated against the
-    /// original archive index before and inside the gate.
-    /// </summary>
-    public static Task<MetadataEnsureResult> EnsureSeriesMetadataAsync(
-        IMetadataHandlingService metadataHandling,
-        ILogger logger,
-        string filePath,
-        string expectedSeries,
-        CancellationToken cancellationToken = default,
-        OriginalArchiveIndex? protectedOriginals = null,
-        int? ownerChapterId = null,
-        bool operationTargetsOwnOriginal = false,
-        IReadOnlyCollection<string>? libraryRoots = null,
-        LibraryMutationBatch? heldLibraryBatch = null,
-        FreshOriginalArchiveIndexLoader? freshOriginalsLoader = null
-    ) =>
-        ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
-            metadataHandling,
-            logger,
-            filePath,
-            expectedSeries,
-            cancellationToken,
-            protectedOriginals,
-            ownerChapterId,
-            operationTargetsOwnOriginal,
-            freshOriginalsLoader,
-            libraryRoots,
-            heldLibraryBatch
-        );
-
-    /// <summary>
     /// Moves an upscaled archive from <paramref name="sourcePath"/> to <paramref name="targetPath"/>
     /// and reconciles metadata through the mutation boundary: containment/original-archive
     /// protection, an exclusive gate plus permit, identity classification, and structured outcomes.

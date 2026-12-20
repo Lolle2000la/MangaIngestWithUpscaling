@@ -76,40 +76,4 @@
   <data name="Button_Delete" xml:space="preserve">
     <value>Löschen</value>
   </data>
-  <data name="Error_DeleteChapter" xml:space="preserve">
-    <value>Fehler: Kapitel {0} konnte nicht gelöscht werden: {1}</value>
-  </data>
-  <data name="Error_DeleteManga" xml:space="preserve">
-    <value>Fehler: Manga {0} konnte nicht gelöscht werden: {1}</value>
-  </data>
-  <data name="Error_DeleteFile" xml:space="preserve">
-    <value>Fehler: Die Datei ({0}) von Kapitel {1} wurde nicht gelöscht ({2}): {3}</value>
-  </data>
-  <data name="Error_RowNotRemoved" xml:space="preserve">
-    <value>die Kapitelzeile wurde nicht entfernt</value>
-  </data>
-  <data name="Error_MangaRowNotRemoved" xml:space="preserve">
-    <value>die Mangazeile wurde nicht entfernt</value>
-  </data>
-  <data name="Error_NoReason" xml:space="preserve">
-    <value>kein Grund angegeben</value>
-  </data>
-  <data name="Error_UnknownFailure" xml:space="preserve">
-    <value>das Löschen wurde nicht erfolgreich abgeschlossen</value>
-  </data>
-  <data name="FileKind_Normal" xml:space="preserve">
-    <value>Original</value>
-  </data>
-  <data name="FileKind_Upscaled" xml:space="preserve">
-    <value>hochskaliert</value>
-  </data>
-  <data name="FileStatus_PreservedRefused" xml:space="preserve">
-    <value>beibehalten, da das Löschen verweigert wurde</value>
-  </data>
-  <data name="FileStatus_PreservedForRecovery" xml:space="preserve">
-    <value>zur Wiederherstellung beibehalten</value>
-  </data>
-  <data name="FileStatus_Failed" xml:space="preserve">
-    <value>Löschen fehlgeschlagen</value>
-  </data>
 </root>

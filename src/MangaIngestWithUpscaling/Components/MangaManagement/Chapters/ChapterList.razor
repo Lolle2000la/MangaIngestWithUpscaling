@@ -11,6 +11,7 @@
 @using MangaIngestWithUpscaling.Services.Integrations
 @using MangaIngestWithUpscaling.Services.LibraryIntegrity
 @using MangaIngestWithUpscaling.Services.MetadataHandling
+@using MangaIngestWithUpscaling.Components.MangaManagement
 @using MangaIngestWithUpscaling.Shared.Services.FileSystem
 @using MangaIngestWithUpscaling.Shared.Services.MetadataHandling
 @using MangaIngestWithUpscaling.Shared.Services.Analysis
@@ -264,7 +265,9 @@
             Loc["Dialog_DeleteUpscaledSelected_Content"], SharedLoc["Yes"], cancelText: SharedLoc["No"]);
         if (result == true)
         {
-            var chaptersToProcess = selectedChapters.ToList();
+            // Only marked-upscaled chapters have an upscaled archive to delete; skipping the rest
+            // keeps mixed selections from emitting path errors or no-op service calls per row.
+            var chaptersToProcess = selectedChapters.Where(c => c.Chapter.IsUpscaled).ToList();
             foreach (var c in chaptersToProcess)
             {
                 await DeleteUpscaled(c.Chapter);
@@ -501,45 +504,11 @@
         }
         catch (Exception e)
         {
-            Logger.LogError(e, "Failed to delete Chapter {ChapterId}", chapter.Id);
-            Snackbar.Add(string.Format(Loc["Snackbar_DeleteFile_Failure"], chapter.FileName), Severity.Error);
+            DeleteFailureReporter.ReportChapterException(SharedLoc, Logger, Snackbar, chapter, e);
             return;
         }
 
-        foreach (ChapterFileDeletionResult file in result.Files)
-        {
-            if (!file.Preserved && !file.Failed)
-            {
-                continue;
-            }
-
-            if (file.Kind == ChapterDeletionFileKind.Normal)
-            {
-                Logger.LogError(
-                    "Failed to delete normal file of Chapter {ChapterId} at {Path} ({Status}): {Reason}",
-                    chapter.Id,
-                    file.Path,
-                    file.Status,
-                    file.Reason);
-                Snackbar.Add(string.Format(Loc["Snackbar_DeleteFile_Failure"], chapter.FileName), Severity.Error);
-            }
-            else
-            {
-                Logger.LogError(
-                    "Failed to delete upscaled file of Chapter {ChapterId} at {Path} ({Status}): {Reason}",
-                    chapter.Id,
-                    file.Path,
-                    file.Status,
-                    file.Reason);
-                Snackbar.Add(string.Format(Loc["Snackbar_DeleteUpscaledFile_Failure"], chapter.FileName), Severity.Error);
-            }
-        }
-
-        if (result.Error is not null)
-        {
-            Logger.LogError("Failed to persist deletion of Chapter {ChapterId}: {Error}", chapter.Id, result.Error);
-            Snackbar.Add(string.Format(Loc["Snackbar_DeleteFile_Failure"], chapter.FileName), Severity.Error);
-        }
+        DeleteFailureReporter.ReportChapterFailure(SharedLoc, Logger, Snackbar, result);
 
         if (result.RowRemoved)
         {
@@ -598,7 +567,9 @@
 
     private async Task DeleteUpscaled(Chapter chapter)
     {
-        if (!chapter.IsUpscaled)
+        // A non-upscaled chapter has no upscaled archive to remove when the library has no
+        // upscaled root; that is a silent no-op rather than a missing-path error.
+        if (!chapter.IsUpscaled && string.IsNullOrEmpty(Manga.Library.UpscaledLibraryPath))
         {
             return;
         }
@@ -616,21 +587,11 @@
         }
         catch (Exception e)
         {
-            Logger.LogError(e, "Failed to delete upscaled file of Chapter {ChapterId}", chapter.Id);
-            Snackbar.Add(string.Format(Loc["Snackbar_DeleteUpscaledFile_Failure"], chapter.FileName), Severity.Error);
+            DeleteFailureReporter.ReportUpscaledFileException(SharedLoc, Logger, Snackbar, chapter, e);
             return;
         }
 
-        if (!result.Succeeded || result.Preserved || !result.IsUpscaledCleared)
-        {
-            Logger.LogError(
-                "Failed to delete upscaled file of Chapter {ChapterId} at {Path} ({Status}): {Reason}",
-                chapter.Id,
-                result.Path,
-                result.Status,
-                result.Reason);
-            Snackbar.Add(string.Format(Loc["Snackbar_DeleteUpscaledFile_Failure"], chapter.FileName), Severity.Error);
-        }
+        DeleteFailureReporter.ReportUpscaledFileFailure(SharedLoc, Logger, Snackbar, chapter, result);
     }
 
     private async Task<bool> RenameChapterFile(Chapter chapter, string newFileName)

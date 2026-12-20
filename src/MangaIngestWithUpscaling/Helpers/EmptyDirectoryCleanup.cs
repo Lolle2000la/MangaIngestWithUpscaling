@@ -1,4 +1,5 @@
 using MangaIngestWithUpscaling.Shared.Helpers;
+using MangaIngestWithUpscaling.Testing;
 using Microsoft.Extensions.Logging;
 
 namespace MangaIngestWithUpscaling.Helpers;
@@ -19,20 +20,6 @@ public static class EmptyDirectoryCleanup
         AliasOfProtectedRoot,
         AncestorOfProtectedRoot,
         Unverifiable,
-    }
-
-    private static readonly AsyncLocal<Action<string>?> BeforeDirectoryDeleteState = new();
-
-    /// <summary>
-    ///     Test-only hook invoked immediately before a validated empty directory is deleted from disk.
-    ///     Backed by <see cref="AsyncLocal{T}" /> so it flows through awaits into the cleanup work and
-    ///     remains isolated between concurrently running tests; null in production so the hook has no
-    ///     behavioural effect.
-    /// </summary>
-    internal static Action<string>? BeforeDirectoryDeleteForTest
-    {
-        get => BeforeDirectoryDeleteState.Value;
-        set => BeforeDirectoryDeleteState.Value = value;
     }
 
     /// <summary>
@@ -352,7 +339,7 @@ public static class EmptyDirectoryCleanup
                 return false;
             }
 
-            BeforeDirectoryDeleteForTest?.Invoke(path);
+            InternalTestSeams.BeforeDirectoryDelete?.Invoke(path);
 
             var directoryInfo = new DirectoryInfo(path);
             directoryInfo.Attributes = FileAttributes.Normal;

@@ -5,6 +5,7 @@
 @using Microsoft.Extensions.Logging
 @inject IChapterDeletion DeletionService
 @inject IStringLocalizer<DeleteMangasDialog> Loc
+@inject IStringLocalizer<SharedResource> SharedLoc
 @inject ISnackbar Snackbar
 @inject ILogger<DeleteMangasDialog> Logger
 
@@ -45,7 +46,7 @@
                 CancellationToken.None);
             if (!result.Succeeded)
             {
-                DeleteDialogFailureReporter.ReportMangaFailure(Loc, Logger, Snackbar, result);
+                DeleteFailureReporter.ReportMangaFailure(SharedLoc, Logger, Snackbar, result);
                 MudDialog.Close(DialogResult.Ok(false));
                 return;
             }

@@ -49,7 +49,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
             .Returns(Task.FromResult(new ExtractedMetadata("Old Series", "Chapter 5", "1")));
         ConfigureWriteWithConfirmedReadback(path);
 
-        MetadataEnsureResult result = await UpscaledChapterFileHelper.EnsureSeriesMetadataAsync(
+        MetadataEnsureResult result = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
             _metadataHandling,
             _logger,
             path,
@@ -79,7 +79,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
         byte[] bytes = "rootless-bytes"u8.ToArray();
         await File.WriteAllBytesAsync(path, bytes, TestContext.Current.CancellationToken);
 
-        MetadataEnsureResult result = await UpscaledChapterFileHelper.EnsureSeriesMetadataAsync(
+        MetadataEnsureResult result = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
             _metadataHandling,
             _logger,
             path,
@@ -113,7 +113,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
             .GetSeriesAndTitleFromComicInfoAsync(path)
             .Returns(Task.FromResult(new ExtractedMetadata("Current Series", "Chapter 5", "5")));
 
-        MetadataEnsureResult result = await UpscaledChapterFileHelper.EnsureSeriesMetadataAsync(
+        MetadataEnsureResult result = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
             _metadataHandling,
             _logger,
             path,
@@ -139,7 +139,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
             .GetSeriesAndTitleFromComicInfoAsync(path)
             .Returns((Task<ExtractedMetadata>?)null);
 
-        MetadataEnsureResult result = await UpscaledChapterFileHelper.EnsureSeriesMetadataAsync(
+        MetadataEnsureResult result = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
             _metadataHandling,
             _logger,
             path,
@@ -165,7 +165,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
             .GetSeriesAndTitleFromComicInfoAsync(path)
             .Returns(Task.FromResult<ExtractedMetadata>(null!));
 
-        MetadataEnsureResult result = await UpscaledChapterFileHelper.EnsureSeriesMetadataAsync(
+        MetadataEnsureResult result = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
             _metadataHandling,
             _logger,
             path,
@@ -193,7 +193,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
             .GetSeriesAndTitleFromComicInfoAsync(path)
             .Returns(Task.FromException<ExtractedMetadata>(new InvalidDataException("locked")));
 
-        MetadataEnsureResult result = await UpscaledChapterFileHelper.EnsureSeriesMetadataAsync(
+        MetadataEnsureResult result = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
             _metadataHandling,
             _logger,
             path,
@@ -229,7 +229,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
             new GenericFileSystem()
         );
 
-        MetadataEnsureResult result = await UpscaledChapterFileHelper.EnsureSeriesMetadataAsync(
+        MetadataEnsureResult result = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
             realMetadata,
             _logger,
             path,
@@ -2698,7 +2698,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
             .When(m => m.WriteComicInfoAsync(path, Arg.Any<ExtractedMetadata>()))
             .Do(_ => throw new IOException("write failed"));
 
-        MetadataEnsureResult result = await UpscaledChapterFileHelper.EnsureSeriesMetadataAsync(
+        MetadataEnsureResult result = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
             _metadataHandling,
             _logger,
             path,
@@ -2732,7 +2732,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
             .WriteComicInfoAsync(path, Arg.Any<ExtractedMetadata>())
             .Returns((Task)null!);
 
-        MetadataEnsureResult result = await UpscaledChapterFileHelper.EnsureSeriesMetadataAsync(
+        MetadataEnsureResult result = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
             _metadataHandling,
             _logger,
             path,
@@ -3765,7 +3765,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
         ConfigureWriteWithConfirmedReadback(targetPath);
         long before = MutationGateTestSupport.Version(libraryRoots);
 
-        MetadataEnsureResult updated = await UpscaledChapterFileHelper.EnsureSeriesMetadataAsync(
+        MetadataEnsureResult updated = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
             _metadataHandling,
             _logger,
             targetPath,
@@ -3775,7 +3775,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
             ownerChapterId: chapter.Id,
             operationTargetsOwnOriginal: false,
             libraryRoots: libraryRoots,
-            heldLibraryBatch: null,
+            heldLibraryMutationBatch: null,
             freshOriginalsLoader: null
         );
 
@@ -3788,7 +3788,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
             .GetSeriesAndTitleFromComicInfoAsync(targetPath)
             .Returns(Task.FromResult(new ExtractedMetadata("New Series", "Chapter 1", "1")));
         OriginalArchiveIndex freshIndex = VersionedOriginalArchiveIndexTestHelper.Create(chapter);
-        MetadataEnsureResult noOp = await UpscaledChapterFileHelper.EnsureSeriesMetadataAsync(
+        MetadataEnsureResult noOp = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
             _metadataHandling,
             _logger,
             targetPath,
@@ -3798,7 +3798,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
             ownerChapterId: chapter.Id,
             operationTargetsOwnOriginal: false,
             libraryRoots: libraryRoots,
-            heldLibraryBatch: null,
+            heldLibraryMutationBatch: null,
             freshOriginalsLoader: null
         );
 

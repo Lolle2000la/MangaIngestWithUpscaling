@@ -1,5 +1,6 @@
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Shared.Helpers;
+using MangaIngestWithUpscaling.Testing;
 using Microsoft.Extensions.Logging;
 using NSubstitute;
 
@@ -17,7 +18,7 @@ public class EmptyDirectoryCleanupTests : IDisposable
 
     public void Dispose()
     {
-        EmptyDirectoryCleanup.BeforeDirectoryDeleteForTest = null;
+        InternalTestSeams.BeforeDirectoryDelete = null;
         if (Directory.Exists(_tempRoot))
         {
             Directory.Delete(_tempRoot, recursive: true);
@@ -127,7 +128,8 @@ public class EmptyDirectoryCleanupTests : IDisposable
         string empty = Path.Combine(root, "Series");
         Directory.CreateDirectory(empty);
         int markCount = 0;
-        EmptyDirectoryCleanup.BeforeDirectoryDeleteForTest = path =>
+        Action<string>? previous = InternalTestSeams.BeforeDirectoryDelete;
+        InternalTestSeams.BeforeDirectoryDelete = path =>
         {
             if (string.Equals(path, empty, StringComparison.Ordinal))
             {
@@ -146,7 +148,7 @@ public class EmptyDirectoryCleanupTests : IDisposable
         }
         finally
         {
-            EmptyDirectoryCleanup.BeforeDirectoryDeleteForTest = null;
+            InternalTestSeams.BeforeDirectoryDelete = previous;
         }
     }
 

@@ -18,6 +18,18 @@ public class MockStringLocalizer<T> : IStringLocalizer<T>
         { "Generic_OK", "OK" },
         { "Yes", "Yes" },
         { "No", "No" },
+        { "Error_DeleteChapter", "Error: failed to delete chapter {0}: {1}" },
+        { "Error_DeleteManga", "Error: failed to delete manga {0}: {1}" },
+        { "Error_DeleteFile", "Error: the {0} file of chapter {1} was not deleted ({2}): {3}" },
+        { "Error_RowNotRemoved", "the chapter row was not removed" },
+        { "Error_MangaRowNotRemoved", "the manga row was not removed" },
+        { "Error_NoReason", "no reason was provided" },
+        { "Error_UnknownFailure", "the deletion did not complete successfully" },
+        { "FileKind_Normal", "original" },
+        { "FileKind_Upscaled", "upscaled" },
+        { "FileStatus_PreservedRefused", "preserved because deletion was refused" },
+        { "FileStatus_PreservedForRecovery", "preserved for recovery" },
+        { "FileStatus_Failed", "deletion failed" },
         // TaskQueues
         { "PageTitle", "Tasks" },
         { "StandardTasks", "Standard Tasks" },
@@ -88,19 +100,6 @@ public class MockStringLocalizer<T> : IStringLocalizer<T>
         { "Menu_ViewEdit", "View/Edit" },
         { "Menu_ApplySplits", "Apply Splits" },
         { "Suffix_Old", "(Old)" },
-        // Delete dialogs
-        { "Error_DeleteChapter", "Error: failed to delete chapter {0}: {1}" },
-        { "Error_DeleteManga", "Error: failed to delete manga {0}: {1}" },
-        { "Error_DeleteFile", "Error: the {0} file of chapter {1} was not deleted ({2}): {3}" },
-        { "Error_RowNotRemoved", "the chapter row was not removed" },
-        { "Error_MangaRowNotRemoved", "the manga row was not removed" },
-        { "Error_NoReason", "no reason was provided" },
-        { "Error_UnknownFailure", "the deletion did not complete successfully" },
-        { "FileKind_Normal", "original" },
-        { "FileKind_Upscaled", "upscaled" },
-        { "FileStatus_PreservedRefused", "preserved because deletion was refused" },
-        { "FileStatus_PreservedForRecovery", "preserved for recovery" },
-        { "FileStatus_Failed", "deletion failed" },
     };
 
     public LocalizedString this[string name]

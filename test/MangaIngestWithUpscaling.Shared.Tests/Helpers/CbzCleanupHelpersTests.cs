@@ -1,5 +1,6 @@
 using System.IO.Compression;
 using MangaIngestWithUpscaling.Shared.Helpers;
+using MangaIngestWithUpscaling.Shared.Testing;
 using MangaIngestWithUpscaling.Shared.Tests.Infrastructure;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -495,8 +496,8 @@ public class CbzCleanupHelpersTests : IDisposable
 
         public ScratchObservation()
         {
-            _previousObserver = CbzCleanupHelpers.ScratchDirectoryObserverForTest.Value;
-            CbzCleanupHelpers.ScratchDirectoryObserverForTest.Value = path =>
+            _previousObserver = SharedTestSeams.ScratchDirectoryObserver;
+            SharedTestSeams.ScratchDirectoryObserver = path =>
             {
                 lock (_created)
                 {
@@ -524,7 +525,6 @@ public class CbzCleanupHelpersTests : IDisposable
             );
         }
 
-        public void Dispose() =>
-            CbzCleanupHelpers.ScratchDirectoryObserverForTest.Value = _previousObserver;
+        public void Dispose() => SharedTestSeams.ScratchDirectoryObserver = _previousObserver;
     }
 }

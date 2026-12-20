@@ -1,6 +1,7 @@
 using System.IO.Compression;
 using MangaIngestWithUpscaling.Shared.Constants;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
+using MangaIngestWithUpscaling.Shared.Testing;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -104,13 +105,6 @@ public sealed class CbzCleanupMutationScope
 /// </summary>
 public static class CbzCleanupHelpers
 {
-    /// <summary>
-    ///     Test-only observer invoked with each scratch directory path created by a rewrite so tests
-    ///     can assert that exact directory is removed without depending on a global temp snapshot.
-    ///     Null in production.
-    /// </summary>
-    internal static AsyncLocal<Action<string>?> ScratchDirectoryObserverForTest { get; } = new();
-
     /// <summary>
     ///     Removes a specific image by name from a CBZ archive.
     ///     Returns true if the image was found and removed. The explicit
@@ -351,7 +345,7 @@ public static class CbzCleanupHelpers
             $"miwu-cbz-cleanup-{Guid.NewGuid():N}"
         );
         DirectoryPermissions.CreateDirectoryRestricted(scratchDirectory, effectiveLogger);
-        ScratchDirectoryObserverForTest.Value?.Invoke(scratchDirectory);
+        SharedTestSeams.ScratchDirectoryObserver?.Invoke(scratchDirectory);
         string scratchPath = Path.Combine(scratchDirectory, "chapter.tmp");
         try
         {

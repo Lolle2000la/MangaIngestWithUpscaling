@@ -2,6 +2,7 @@ using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Shared.Helpers;
+using MangaIngestWithUpscaling.Testing;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -2257,7 +2258,7 @@ public class OriginalArchiveIndexTests
             "original-index-unversioned-" + Guid.NewGuid().ToString("N"),
             "Ch1.cbz"
         );
-        OriginalArchiveIndex index = OriginalArchiveIndex.CreateUnversionedForTests([
+        OriginalArchiveIndex index = InternalTestSeams.CreateUnversionedOriginalArchiveIndex([
             new OriginalArchiveEntry(1, path),
         ]);
 
@@ -2341,7 +2342,7 @@ public class OriginalArchiveIndexTests
             [new OriginalArchiveEntry(1, Path.Combine(root, "Series", "Ch1.cbz"))],
             libraryRoots: [root]
         );
-        OriginalArchiveIndex unversioned = OriginalArchiveIndex.CreateUnversionedForTests([
+        OriginalArchiveIndex unversioned = InternalTestSeams.CreateUnversionedOriginalArchiveIndex([
             new OriginalArchiveEntry(2, Path.Combine(root, "Series", "Ch2.cbz")),
         ]);
 

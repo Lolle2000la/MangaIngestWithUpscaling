@@ -1,6 +1,6 @@
-using System.Collections.Concurrent;
 using System.Text;
 using MangaIngestWithUpscaling.Shared.Helpers;
+using MangaIngestWithUpscaling.Testing;
 using Microsoft.Extensions.Logging;
 
 namespace MangaIngestWithUpscaling.Helpers;
@@ -86,12 +86,6 @@ public readonly record struct ArchiveDecision(ArchiveMutationDecision Action, st
 /// </summary>
 public static class ArchiveFileSafety
 {
-    /// <summary>
-    /// Test-only scope hook recording mutation-probe invocations as marker names. Null in
-    /// production so the hook has no behavioural effect.
-    /// </summary>
-    internal static AsyncLocal<ConcurrentBag<string>?> MutationProbeLog { get; } = new();
-
     /// <summary>
     /// Exact normalized full-path comparison: normalizes both paths to full paths (trimming trailing
     /// directory separators) and compares them with <see cref="StringComparison.Ordinal" />. Null
@@ -1770,7 +1764,7 @@ public static class ArchiveFileSafety
         CancellationToken cancellationToken
     )
     {
-        MutationProbeLog.Value?.Add(markerName);
+        InternalTestSeams.MutationProbeLog?.Add(markerName);
         string leftMarker = Path.Combine(notUpscaledRoot, markerName);
         string rightMarker = Path.Combine(upscaledRoot, markerName);
         bool leftMarkerCreated = false;

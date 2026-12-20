@@ -767,18 +767,6 @@ public sealed class OriginalArchiveIndex
     }
 
     /// <summary>
-    /// Test-only explicit unversioned snapshot factory. The returned complete snapshot carries no
-    /// captured mutation versions, so central mutation validation refuses it; tests that expect a
-    /// mutation to succeed must pass <c>libraryRoots</c> to <see cref="FromEntries" /> (or load via
-    /// the library loader).
-    /// </summary>
-    internal static OriginalArchiveIndex CreateUnversionedForTests(
-        IEnumerable<OriginalArchiveEntry> entries,
-        bool isComplete = true,
-        string? failureReason = null
-    ) => FromEntries(entries, isComplete, failureReason);
-
-    /// <summary>
     /// Returns a complete snapshot with the supplied entries and the same captured per-key library
     /// mutation version map as this index, so refreshing derived entries retains stale-snapshot
     /// protection.

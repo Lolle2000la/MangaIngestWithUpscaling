@@ -16,7 +16,7 @@ public class CachedOriginalArchiveIndexTests
     [Trait("Category", "Unit")]
     public async Task GetAsync_NoInvalidation_LoadsOnceAndReturnsSamePublishedIndex()
     {
-        var cached = new LibraryIntegrityChecker.CachedOriginalArchiveIndex();
+        var cached = new CachedOriginalArchiveIndex();
         OriginalArchiveIndex published = OriginalArchiveIndex.FromEntries(
             [new OriginalArchiveEntry(1, "/library/Series/Ch1.cbz")],
             libraryRoots: TestRoots
@@ -51,7 +51,7 @@ public class CachedOriginalArchiveIndexTests
     [Trait("Category", "Unit")]
     public async Task GetAsync_InvalidateWhileLoadInFlight_DiscardsLoadedIndexAndReloadsFresh()
     {
-        var cached = new LibraryIntegrityChecker.CachedOriginalArchiveIndex();
+        var cached = new CachedOriginalArchiveIndex();
         var loadStarted = new TaskCompletionSource(
             TaskCreationOptions.RunContinuationsAsynchronously
         );
@@ -114,7 +114,7 @@ public class CachedOriginalArchiveIndexTests
     [Trait("Category", "Unit")]
     public async Task Invalidate_AfterPublish_MarksPublishedIndexStaleAndNextLoadIsFresh()
     {
-        var cached = new LibraryIntegrityChecker.CachedOriginalArchiveIndex();
+        var cached = new CachedOriginalArchiveIndex();
         OriginalArchiveIndex first = OriginalArchiveIndex.FromEntries(
             [new OriginalArchiveEntry(1, "/library/Series/Ch1.cbz")],
             libraryRoots: TestRoots
@@ -158,7 +158,7 @@ public class CachedOriginalArchiveIndexTests
     [Trait("Category", "Unit")]
     public async Task GetAsync_ContinuousInvalidation_FailsClosedWithStaleIndexAfterBoundedRetries()
     {
-        var cached = new LibraryIntegrityChecker.CachedOriginalArchiveIndex();
+        var cached = new CachedOriginalArchiveIndex();
         int loads = 0;
 
         OriginalArchiveIndex result = await cached.GetAsync(
@@ -192,7 +192,7 @@ public class CachedOriginalArchiveIndexTests
     [Trait("Category", "Unit")]
     public async Task GetAsync_IncompleteCachedIndex_IsNotTreatedAsFreshAndReloads()
     {
-        var cached = new LibraryIntegrityChecker.CachedOriginalArchiveIndex();
+        var cached = new CachedOriginalArchiveIndex();
         OriginalArchiveIndex incomplete = OriginalArchiveIndex.FromEntries(
             [],
             isComplete: false,
@@ -243,7 +243,7 @@ public class CachedOriginalArchiveIndexTests
     [Trait("Category", "Unit")]
     public async Task GetAsync_LoadFailureIncompleteFallback_FailsClosedAndReloadsNextCall()
     {
-        var cached = new LibraryIntegrityChecker.CachedOriginalArchiveIndex();
+        var cached = new CachedOriginalArchiveIndex();
         OriginalArchiveIndex complete = OriginalArchiveIndex.FromEntries(
             [new OriginalArchiveEntry(1, "/library/Series/Ch1.cbz")],
             libraryRoots: TestRoots

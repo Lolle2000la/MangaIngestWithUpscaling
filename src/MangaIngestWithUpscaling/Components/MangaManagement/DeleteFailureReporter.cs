@@ -1,4 +1,6 @@
+using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
+using MangaIngestWithUpscaling.Shared;
 using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging;
 using MudBlazor;
@@ -7,18 +9,24 @@ namespace MangaIngestWithUpscaling.Components.MangaManagement;
 
 /// <summary>
 ///     Reports a not fully successful chapter or manga deletion to the log and the user, one
-///     localized error per failed row or preserved/failed file. Used by the delete dialogs so both
-///     surface every outcome that did not fully succeed instead of closing as a success.
+///     localized error per failed row or preserved/failed file. Shared by the live chapter list and
+///     the manga delete dialog so every deletion surface reports the same detailed outcomes instead
+///     of a generic failure message.
 /// </summary>
-internal static class DeleteDialogFailureReporter
+internal static class DeleteFailureReporter
 {
     public static void ReportChapterFailure(
-        IStringLocalizer localizer,
+        IStringLocalizer<SharedResource> localizer,
         ILogger logger,
         ISnackbar snackbar,
         ChapterDeletionResult result
     )
     {
+        if (result.Succeeded)
+        {
+            return;
+        }
+
         bool reported = false;
         if (!result.RowRemoved || result.Error is not null)
         {
@@ -55,13 +63,90 @@ internal static class DeleteDialogFailureReporter
         }
     }
 
+    public static void ReportChapterException(
+        IStringLocalizer<SharedResource> localizer,
+        ILogger logger,
+        ISnackbar snackbar,
+        Chapter chapter,
+        Exception exception
+    )
+    {
+        logger.LogError(exception, "Failed to delete chapter {ChapterId}", chapter.Id);
+        snackbar.Add(
+            string.Format(localizer["Error_DeleteChapter"], chapter.Id, exception.Message),
+            Severity.Error
+        );
+    }
+
+    public static void ReportUpscaledFileFailure(
+        IStringLocalizer<SharedResource> localizer,
+        ILogger logger,
+        ISnackbar snackbar,
+        Chapter chapter,
+        UpscaledFileDeletionResult result
+    )
+    {
+        if (result.Succeeded)
+        {
+            return;
+        }
+
+        string kind = localizer["FileKind_Upscaled"];
+        string status = GetFileStatusText(localizer, result.Status);
+        string reason = result.Reason ?? localizer["Error_NoReason"];
+        logger.LogError(
+            "Failed to delete {Kind} file {Path} for chapter {ChapterId} ({Status}): {Reason}",
+            kind,
+            result.Path,
+            chapter.Id,
+            status,
+            reason
+        );
+        snackbar.Add(
+            string.Format(localizer["Error_DeleteFile"], kind, chapter.Id, status, reason),
+            Severity.Error
+        );
+    }
+
+    public static void ReportUpscaledFileException(
+        IStringLocalizer<SharedResource> localizer,
+        ILogger logger,
+        ISnackbar snackbar,
+        Chapter chapter,
+        Exception exception
+    )
+    {
+        logger.LogError(
+            exception,
+            "Failed to delete upscaled file of Chapter {ChapterId}",
+            chapter.Id
+        );
+        string kind = localizer["FileKind_Upscaled"];
+        string status = localizer["FileStatus_Failed"];
+        snackbar.Add(
+            string.Format(
+                localizer["Error_DeleteFile"],
+                kind,
+                chapter.Id,
+                status,
+                exception.Message
+            ),
+            Severity.Error
+        );
+    }
+
     public static void ReportMangaFailure(
-        IStringLocalizer localizer,
+        IStringLocalizer<SharedResource> localizer,
         ILogger logger,
         ISnackbar snackbar,
         MangaDeletionResult result
     )
     {
+        if (result.Succeeded)
+        {
+            return;
+        }
+
         bool mangaFailure = !result.RowRemoved || result.Error is not null;
         bool reported = false;
         if (mangaFailure)
@@ -112,7 +197,7 @@ internal static class DeleteDialogFailureReporter
     }
 
     private static bool ReportChapterFileFailures(
-        IStringLocalizer localizer,
+        IStringLocalizer<SharedResource> localizer,
         ILogger logger,
         ISnackbar snackbar,
         ChapterDeletionResult result
@@ -130,15 +215,7 @@ internal static class DeleteDialogFailureReporter
                 file.Kind == ChapterDeletionFileKind.Normal
                     ? localizer["FileKind_Normal"]
                     : localizer["FileKind_Upscaled"];
-            string status = localizer[
-                file.Status switch
-                {
-                    ChapterFileDeletionStatus.PreservedRefused => "FileStatus_PreservedRefused",
-                    ChapterFileDeletionStatus.PreservedForRecovery =>
-                        "FileStatus_PreservedForRecovery",
-                    _ => "FileStatus_Failed",
-                }
-            ];
+            string status = GetFileStatusText(localizer, file.Status);
             string reason = file.Reason ?? localizer["Error_NoReason"];
             logger.LogError(
                 "Failed to delete {Kind} file {Path} for chapter {ChapterId} ({Status}): {Reason}",
@@ -163,4 +240,17 @@ internal static class DeleteDialogFailureReporter
 
         return reported;
     }
+
+    private static string GetFileStatusText(
+        IStringLocalizer<SharedResource> localizer,
+        ChapterFileDeletionStatus status
+    ) =>
+        status switch
+        {
+            ChapterFileDeletionStatus.PreservedRefused => localizer["FileStatus_PreservedRefused"],
+            ChapterFileDeletionStatus.PreservedForRecovery => localizer[
+                "FileStatus_PreservedForRecovery"
+            ],
+            _ => localizer["FileStatus_Failed"],
+        };
 }

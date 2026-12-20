@@ -22,6 +22,7 @@ using MangaIngestWithUpscaling.Shared.Services.ChapterRecognition;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
+using MangaIngestWithUpscaling.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Options;
@@ -58,6 +59,69 @@ public partial class LibraryIntegrityChecker(
     );
 
     private readonly bool _fixImageExtensions = configOptions?.Value?.FixImageExtensions ?? false;
+
+    private readonly IntegrityCounters _counters = new();
+    private readonly LibraryIntegrityTestSeams _testSeams = new();
+    private readonly object _mutationEpochCoordinatorSync = new();
+    private LibraryMutationEpochCoordinator? _mutationEpochCoordinator;
+
+    /// <summary>Number of usable mutation commit epochs created for this checker instance.</summary>
+    internal int MutationEpochCreateCount => _counters.ReadEpochCreate();
+
+    /// <summary>
+    /// Number of fresh original archive index loads performed for mutation epochs. In scenarios
+    /// that reuse one mutation batch this is the exact epoch-load count (one per batch). It does
+    /// not include cached-index republication reloads after a batch commits: those are separate
+    /// and stay bounded rather than per chapter.
+    /// </summary>
+    internal long MutationEpochOriginalIndexLoadCount => _counters.ReadEpochIndexLoad();
+
+    /// <summary>Number of fresh all-root filename map builds performed inside mutation epochs.</summary>
+    internal long MutationEpochFilenameMapBuildCount => _counters.ReadEpochFilenameMapBuild();
+
+    /// <summary>Number of library-wide candidate-ownership title snapshots built by this checker.</summary>
+    internal long CandidateOwnershipLibrarySnapshotBuildCount =>
+        _counters.ReadOwnershipSnapshotBuild();
+
+    /// <summary>Number of row candidates evaluated by moved-original conflict detection.</summary>
+    internal long MovedOriginalConflictRowEvaluationCount =>
+        _counters.ReadMovedOriginalConflictRowEvaluations();
+
+    /// <summary>
+    /// Number of full library chapter-snapshot loads performed for orphan scans: the initial
+    /// snapshot load plus any fail-closed full reload after the snapshot was marked dirty.
+    /// </summary>
+    internal long OrphanSnapshotFullReloadCount => _counters.ReadOrphanSnapshotFullReload();
+
+    /// <summary>
+    /// Number of chapter rows read into an orphan scan snapshot, across the initial load, any
+    /// full reloads and targeted delta refreshes.
+    /// </summary>
+    internal long OrphanSnapshotRowsLoadedCount => _counters.ReadOrphanSnapshotRowsLoaded();
+
+    /// <summary>
+    /// Number of targeted chapter-key refresh queries applied to an orphan scan snapshot
+    /// (fresh lookups by id, relative path or manga/file-name key plus fresh slow-path checks).
+    /// </summary>
+    internal long OrphanSnapshotTargetedRefreshCount =>
+        _counters.ReadOrphanSnapshotTargetedRefresh();
+
+    /// <summary>Number of recursive filename-map builds for <paramref name="root" />.</summary>
+    internal int GetFilenameMapBuildCount(string root) => _counters.GetFilenameMapBuildCount(root);
+
+    /// <summary>Per-root recursive filename-map build counts for this checker instance.</summary>
+    internal IReadOnlyDictionary<string, int> FilenameMapBuildCountsByRoot =>
+        _counters.ReadFilenameMapBuildCounts();
+
+    /// <summary>
+    /// Typed test-only hooks for deterministic missing-commit concurrency/fault injection. Null in
+    /// production; no production path depends on a test hook being installed.
+    /// </summary>
+    internal LibraryIntegrityCheckerTestHooks? TestHooks
+    {
+        get => _testSeams.Hooks;
+        set => _testSeams.Hooks = value;
+    }
 
     /// <inheritdoc/>
     public async Task<bool> CheckIntegrity(CancellationToken? cancellationToken = null)
@@ -162,7 +226,7 @@ public partial class LibraryIntegrityChecker(
     )
     {
         CancellationToken ct = cancellationToken ?? CancellationToken.None;
-        await using var scanCache = new LibraryScanCache { Counters = _counters };
+        await using var scanCache = new LibraryScanCache(_counters);
         SurfacePreservedSafetyArtifactsInLibraryRoots(library, "library scan", ct, scanCache);
         ArchiveDecision? rootDecision = await GetLibraryRootScanDecisionAsync(library, ct);
         if (rootDecision is { } rootFailure)
@@ -287,7 +351,7 @@ public partial class LibraryIntegrityChecker(
     )
     {
         CancellationToken ct = cancellationToken ?? CancellationToken.None;
-        await using var scanCache = new LibraryScanCache { Counters = _counters };
+        await using var scanCache = new LibraryScanCache(_counters);
         Library? library = manga.Library;
         if (library is null)
         {
@@ -416,7 +480,7 @@ public partial class LibraryIntegrityChecker(
         try
         {
             CancellationToken ct = cancellationToken ?? CancellationToken.None;
-            await using var scanCache = new LibraryScanCache { Counters = _counters };
+            await using var scanCache = new LibraryScanCache(_counters);
             Library? library = await ResolveChapterLibraryAsync(chapter, ct);
             if (library is not null)
             {
@@ -928,7 +992,7 @@ public partial class LibraryIntegrityChecker(
     /// <see cref="OriginalArchiveIndex.Evaluate" />; any consumer that reads
     /// <see cref="OriginalArchiveIndex.Entries" /> directly must gate on this helper first.
     /// </summary>
-    private static bool IsUsableOriginalIndex(OriginalArchiveIndex index) =>
+    internal static bool IsUsableOriginalIndex(OriginalArchiveIndex index) =>
         index.IsComplete && !index.IsStale;
 
     private static string DescribeUnusableOriginalIndex(OriginalArchiveIndex index) =>
@@ -1438,7 +1502,7 @@ public partial class LibraryIntegrityChecker(
             bool moveCompleted = false;
             try
             {
-                InvokeBeforeMoveBoundaryValidation();
+                _testSeams.InvokeBeforeMoveBoundaryValidation();
                 ArchiveDecision decision;
                 try
                 {
@@ -1607,7 +1671,7 @@ public partial class LibraryIntegrityChecker(
         }
     }
 
-    private async Task<bool> DeleteArchiveWithEpochAsync(
+    internal async Task<bool> DeleteArchiveWithEpochAsync(
         string path,
         string libraryRoot,
         Library library,
@@ -2549,7 +2613,7 @@ public partial class LibraryIntegrityChecker(
     /// and <see cref="PathIdentity.Unknown" /> all count as aliases. Empty inputs return false;
     /// inspection failures return true so a deletion is never authorized on an unverifiable alias.
     /// </summary>
-    private static bool IsSameOrAliasPath(string? left, string? right)
+    internal static bool IsSameOrAliasPath(string? left, string? right)
     {
         if (string.IsNullOrEmpty(left) || string.IsNullOrEmpty(right))
         {
@@ -2632,7 +2696,7 @@ public partial class LibraryIntegrityChecker(
         );
     }
 
-    private static CandidateOwnershipContext CreateCandidateOwnershipContext(
+    internal static CandidateOwnershipContext CreateCandidateOwnershipContext(
         Library library,
         Manga? manga,
         IReadOnlyCollection<string> mangaTitles,
@@ -5903,7 +5967,163 @@ public partial class LibraryIntegrityChecker(
         }
     }
 
-    private static List<string> GetDistinctConfiguredLibraryRoots(Library library)
+    private static void InvalidateSharedOriginalIndex(
+        Library? library,
+        LibraryScanCache? scanCache,
+        OriginalArchiveIndex? index = null
+    ) => LibraryScanCache.InvalidateSharedOriginalIndex(library, scanCache, index);
+
+    private Task<OriginalArchiveIndex> GetOriginalArchiveIndexAsync(
+        ApplicationDbContext context,
+        Library library,
+        CancellationToken cancellationToken,
+        LibraryScanCache? scanCache
+    ) =>
+        LibraryScanCache.GetOriginalArchiveIndexAsync(
+            context,
+            library,
+            cancellationToken,
+            scanCache
+        );
+
+    private async Task<List<Manga>> GetLibraryGraphAsync(
+        ApplicationDbContext context,
+        Library library,
+        LibraryScanCache? scanCache,
+        CancellationToken cancellationToken
+    )
+    {
+        if (scanCache is null)
+        {
+            return await context
+                .MangaSeries.Include(m => m.OtherTitles)
+                .AsNoTracking()
+                .Where(m => m.LibraryId == library.Id)
+                .ToListAsync(cancellationToken);
+        }
+
+        return await scanCache.GetLibraryGraphAsync(context, library, cancellationToken);
+    }
+
+    private async Task<IReadOnlyCollection<string>> GetOwnedSeriesTitlesAsync(
+        ApplicationDbContext context,
+        Manga manga,
+        ILogger logger,
+        CancellationToken cancellationToken,
+        LibraryScanCache? scanCache,
+        string? expectedTitle = null
+    )
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        LibraryScanCache cache = scanCache ?? new LibraryScanCache(_counters);
+        HashSet<string> titles = await cache.GetOwnedSeriesTitlesBaseAsync(
+            context,
+            manga,
+            logger,
+            cancellationToken
+        );
+        if (!string.IsNullOrWhiteSpace(expectedTitle))
+        {
+            titles.Add(expectedTitle);
+        }
+
+        return titles;
+    }
+
+    private LibraryMutationEpochCoordinator MutationEpochCoordinator =>
+        GetOrCreateMutationEpochCoordinator();
+
+    private LibraryMutationEpochCoordinator GetOrCreateMutationEpochCoordinator()
+    {
+        LibraryMutationEpochCoordinator? coordinator = Volatile.Read(ref _mutationEpochCoordinator);
+        if (coordinator is not null)
+        {
+            return coordinator;
+        }
+
+        lock (_mutationEpochCoordinatorSync)
+        {
+            coordinator = _mutationEpochCoordinator;
+            if (coordinator is null)
+            {
+                coordinator = new LibraryMutationEpochCoordinator(
+                    new LibraryMutationEpochContext(
+                        this,
+                        dbContext,
+                        dbContextFactory,
+                        logger,
+                        _counters,
+                        _testSeams
+                    )
+                );
+                Volatile.Write(ref _mutationEpochCoordinator, coordinator);
+            }
+
+            return coordinator;
+        }
+    }
+
+    private Task<(
+        OriginalArchiveIndex? Index,
+        LibraryScanCache.LibraryMutationCommitEpoch? Epoch
+    )> EnsureMutationEpochAsync(
+        ApplicationDbContext context,
+        Library library,
+        LibraryScanCache? scanCache,
+        CancellationToken ct
+    ) => MutationEpochCoordinator.EnsureMutationEpochAsync(context, library, scanCache, ct);
+
+    private Task DisposeTransientEpochAsync(LibraryScanCache.LibraryMutationCommitEpoch? epoch) =>
+        MutationEpochCoordinator.DisposeTransientEpochAsync(epoch);
+
+    private void ActivateMutationBatchContext(LibraryScanCache.LibraryMutationCommitEpoch? epoch) =>
+        MutationEpochCoordinator.ActivateMutationBatchContext(epoch);
+
+    private void UpdateActiveEpochRowPathForChapter(
+        Library library,
+        LibraryScanCache? scanCache,
+        int chapterId,
+        int mangaId,
+        string relativePath,
+        string fileName
+    ) =>
+        MutationEpochCoordinator.UpdateActiveEpochRowPathForChapter(
+            library,
+            scanCache,
+            chapterId,
+            mangaId,
+            relativePath,
+            fileName
+        );
+
+    private Task PublishChapterOriginalIndexUpdateAsync(
+        ApplicationDbContext context,
+        Library library,
+        LibraryScanCache? scanCache,
+        int chapterId,
+        int mangaId,
+        string? relativePath,
+        string? fileName,
+        CancellationToken cancellationToken
+    ) =>
+        MutationEpochCoordinator.PublishChapterOriginalIndexUpdateAsync(
+            context,
+            library,
+            scanCache,
+            chapterId,
+            mangaId,
+            relativePath,
+            fileName,
+            cancellationToken
+        );
+
+    private Task<bool> CommitPendingMissingChaptersAsync(
+        Library library,
+        LibraryScanCache scanCache,
+        CancellationToken ct
+    ) => MutationEpochCoordinator.CommitPendingMissingChaptersAsync(library, scanCache, ct);
+
+    internal static List<string> GetDistinctConfiguredLibraryRoots(Library library)
     {
         var roots = new List<string>();
         var seen = new HashSet<string>(
@@ -5930,7 +6150,7 @@ public partial class LibraryIntegrityChecker(
         return roots;
     }
 
-    private static IEnumerable<string> EnumerateMangaTitles(Manga manga)
+    internal static IEnumerable<string> EnumerateMangaTitles(Manga manga)
     {
         if (!string.IsNullOrEmpty(manga.PrimaryTitle))
         {
@@ -5982,7 +6202,7 @@ public partial class LibraryIntegrityChecker(
         string? libraryRoot
     )
     {
-        InvokeBeforeGuardedEmptyDirectoryCleanup(sourcePath);
+        _testSeams.InvokeBeforeGuardedEmptyDirectoryCleanup(sourcePath);
         if (!string.IsNullOrEmpty(libraryRoot))
         {
             LibraryIntegrityFileOperations.CleanupEmptyDirectoriesUpward(

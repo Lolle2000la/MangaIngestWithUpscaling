@@ -2,6 +2,7 @@ using MangaIngestWithUpscaling.Api.Upscaling;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Shared.Helpers;
+using MangaIngestWithUpscaling.Testing;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -332,7 +333,8 @@ public sealed class UpscalingDistributionServiceDirectoryCleanupTests : IAsyncDi
         string destinationDirectory = Path.Combine(upscaledRoot, "Series", "Chapter 1");
         Directory.CreateDirectory(destinationDirectory);
         long versionBefore = MutationGateTestSupport.Version(notUpscaledRoot, upscaledRoot);
-        EmptyDirectoryCleanup.BeforeDirectoryDeleteForTest = path =>
+        Action<string>? previous = InternalTestSeams.BeforeDirectoryDelete;
+        InternalTestSeams.BeforeDirectoryDelete = path =>
         {
             if (string.Equals(path, destinationDirectory, StringComparison.Ordinal))
             {
@@ -357,7 +359,7 @@ public sealed class UpscalingDistributionServiceDirectoryCleanupTests : IAsyncDi
         }
         finally
         {
-            EmptyDirectoryCleanup.BeforeDirectoryDeleteForTest = null;
+            InternalTestSeams.BeforeDirectoryDelete = previous;
         }
     }
 
