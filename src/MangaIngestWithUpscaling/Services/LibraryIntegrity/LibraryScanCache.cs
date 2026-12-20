@@ -496,15 +496,7 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
 
     public bool TryRunSafetyArtifactSurfaceOnce(Library library, Action<HashSet<string>> run)
     {
-        var key = new SafetyArtifactRootKey(
-            library.Id,
-            library.NotUpscaledLibraryPath ?? string.Empty,
-            library.UpscaledLibraryPath ?? string.Empty
-        );
-        SafetyArtifactState state = _safetySurfaces.GetOrAdd(
-            key,
-            static _ => new SafetyArtifactState()
-        );
+        SafetyArtifactState state = GetSafetyArtifactState(library);
         lock (state.Sync)
         {
             if (state.Surfaced && !state.Dirty)
@@ -534,20 +526,69 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
             return;
         }
 
-        var key = new SafetyArtifactRootKey(
-            library.Id,
-            library.NotUpscaledLibraryPath ?? string.Empty,
-            library.UpscaledLibraryPath ?? string.Empty
-        );
-        SafetyArtifactState state = _safetySurfaces.GetOrAdd(
-            key,
-            static _ => new SafetyArtifactState()
-        );
+        SafetyArtifactState state = GetSafetyArtifactState(library);
         lock (state.Sync)
         {
             state.Dirty = true;
         }
     }
+
+    /// <summary>
+    /// Records a legacy partial staging candidate discovered by the top-level library scan's safety
+    /// artifact surface so its warning can be deferred to the guarded cleanup pass.
+    /// </summary>
+    public void AddDeferredLegacyPartialCandidate(
+        Library library,
+        DeferredLegacyPartialCandidate candidate
+    )
+    {
+        SafetyArtifactState state = GetSafetyArtifactState(library);
+        lock (state.Sync)
+        {
+            state.LegacyPartialCandidates.Add(candidate);
+        }
+    }
+
+    /// <summary>
+    /// Atomically drains the deferred legacy partial staging candidates collected for
+    /// <paramref name="library" /> during the current scan.
+    /// </summary>
+    public List<DeferredLegacyPartialCandidate> ConsumeDeferredLegacyPartialCandidates(
+        Library library
+    )
+    {
+        SafetyArtifactState state = GetSafetyArtifactState(library);
+        lock (state.Sync)
+        {
+            if (state.LegacyPartialCandidates.Count == 0)
+            {
+                return [];
+            }
+
+            var candidates = new List<DeferredLegacyPartialCandidate>(
+                state.LegacyPartialCandidates
+            );
+            state.LegacyPartialCandidates.Clear();
+            return candidates;
+        }
+    }
+
+    private SafetyArtifactState GetSafetyArtifactState(Library library)
+    {
+        var key = new SafetyArtifactRootKey(
+            library.Id,
+            library.NotUpscaledLibraryPath ?? string.Empty,
+            library.UpscaledLibraryPath ?? string.Empty
+        );
+        return _safetySurfaces.GetOrAdd(key, static _ => new SafetyArtifactState());
+    }
+
+    internal readonly record struct DeferredLegacyPartialCandidate(
+        string Path,
+        string ConfiguredRoot,
+        string RootKind,
+        string ScanScope
+    );
 
     public ResolvedLibraryRoots GetResolvedLibraryRoots(Library library)
     {
@@ -858,6 +899,7 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
     {
         public readonly object Sync = new();
         public readonly HashSet<string> SeenArtifactPaths = new(StringComparer.Ordinal);
+        public readonly List<DeferredLegacyPartialCandidate> LegacyPartialCandidates = new();
         public bool Surfaced;
         public bool Dirty;
     }

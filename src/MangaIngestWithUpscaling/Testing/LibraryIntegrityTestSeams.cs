@@ -23,4 +23,9 @@ internal sealed class LibraryIntegrityTestSeams
 
     public void InvokeBeforeGuardedEmptyDirectoryCleanup(string sourcePath) =>
         Hooks?.BeforeGuardedEmptyDirectoryCleanup?.Invoke(sourcePath);
+
+    public void InvokeBeforeLegacyPartialCleanup() => Hooks?.BeforeLegacyPartialCleanup?.Invoke();
+
+    public void InvokeBeforeLegacyPartialDeletion(string path) =>
+        Hooks?.BeforeLegacyPartialDeletion?.Invoke(path);
 }

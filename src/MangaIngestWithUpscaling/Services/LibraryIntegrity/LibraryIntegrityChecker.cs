@@ -227,7 +227,13 @@ public partial class LibraryIntegrityChecker(
     {
         CancellationToken ct = cancellationToken ?? CancellationToken.None;
         await using var scanCache = new LibraryScanCache(_counters);
-        SurfacePreservedSafetyArtifactsInLibraryRoots(library, "library scan", ct, scanCache);
+        SurfacePreservedSafetyArtifactsInLibraryRoots(
+            library,
+            "library scan",
+            ct,
+            scanCache,
+            deferLegacyPartialWarnings: true
+        );
         ArchiveDecision? rootDecision = await GetLibraryRootScanDecisionAsync(library, ct);
         if (rootDecision is { } rootFailure)
         {
@@ -248,8 +254,11 @@ public partial class LibraryIntegrityChecker(
                 );
             }
 
+            EmitPreservedLegacyPartialWarnings(library, scanCache);
             return false;
         }
+
+        bool legacyPartialsChanged = await CleanupBrokenLegacyPartialsAsync(library, scanCache, ct);
 
         // Parallelize per-chapter within the library using fresh DbContexts per task
         // Compute totals via DB to avoid relying on loaded graphs
@@ -271,7 +280,7 @@ public partial class LibraryIntegrityChecker(
             .Where(c => c.Manga!.Library!.Id == library.Id)
             .Select(c => c.Id)
             .ToListAsync(ct);
-        int anyChange = 0;
+        int anyChange = legacyPartialsChanged ? 1 : 0;
 
         var parallelOptions = new ParallelOptions
         {
@@ -565,6 +574,11 @@ public partial class LibraryIntegrityChecker(
             );
             return chapterChanged || orphanChanged;
         }
+        catch (OperationCanceledException)
+            when (cancellationToken is { IsCancellationRequested: true })
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             logger.LogError(
@@ -622,15 +636,21 @@ public partial class LibraryIntegrityChecker(
 
     /// <summary>
     /// Surfaces durable <c>.miwu-staged-*</c>, <c>.miwu-backup-*</c> and <c>.miwu-delete-*</c>
-    /// safety artifacts preserved in the configured library roots. Read-only: nothing is created,
-    /// written, moved, adopted or deleted. Roots that are missing, offline or unreadable are skipped
-    /// with a debug log so the scan does not fail or mutate anything.
+    /// safety artifacts plus legacy <c>.part-&lt;32hex&gt;.&lt;ext&gt;</c> upscale staging files
+    /// preserved in the configured library roots. Surfacing itself is read-only: nothing is
+    /// created, written, moved, adopted or deleted. Roots that are missing, offline or unreadable
+    /// are skipped with a debug log so the scan does not fail or mutate anything. When the caller is
+    /// the top-level library integrity check, legacy partial candidates are collected in
+    /// <paramref name="scanCache" /> instead of being warned here so a guarded cleanup pass can
+    /// decide whether to delete a broken chapter staging file with a usable canonical sibling or
+    /// emit exactly one preserved warning for it; other scan entry points keep immediate warnings.
     /// </summary>
     private void SurfacePreservedSafetyArtifactsInLibraryRoots(
         Library? library,
         string scanScope,
         CancellationToken cancellationToken,
-        LibraryScanCache? scanCache = null
+        LibraryScanCache? scanCache = null,
+        bool deferLegacyPartialWarnings = false
     )
     {
         if (library is null)
@@ -645,7 +665,8 @@ public partial class LibraryIntegrityChecker(
                     library,
                     scanScope,
                     seen,
-                    cancellationToken
+                    cancellationToken,
+                    deferLegacyPartialWarnings ? scanCache : null
                 )
             );
             return;
@@ -655,39 +676,52 @@ public partial class LibraryIntegrityChecker(
             library,
             scanScope,
             new HashSet<string>(StringComparer.Ordinal),
-            cancellationToken
+            cancellationToken,
+            deferredLegacyPartialCache: null
         );
     }
 
+    /// <summary>
+    /// Read-only root walk used by <see cref="SurfacePreservedSafetyArtifactsInLibraryRoots" />.
+    /// When <paramref name="deferredLegacyPartialCache" /> is non-null, legacy partial staging files
+    /// are recorded there for the guarded cleanup pass instead of being warned immediately.
+    /// </summary>
     private void SurfacePreservedSafetyArtifactsInLibraryRootsCore(
         Library library,
         string scanScope,
         HashSet<string> seen,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        LibraryScanCache? deferredLegacyPartialCache
     )
     {
         SurfacePreservedSafetyArtifactsInRoot(
+            library,
             library.NotUpscaledLibraryPath,
             "not-upscaled",
             scanScope,
             seen,
-            cancellationToken
+            cancellationToken,
+            deferredLegacyPartialCache
         );
         SurfacePreservedSafetyArtifactsInRoot(
+            library,
             library.UpscaledLibraryPath,
             "upscaled",
             scanScope,
             seen,
-            cancellationToken
+            cancellationToken,
+            deferredLegacyPartialCache
         );
     }
 
     private void SurfacePreservedSafetyArtifactsInRoot(
+        Library library,
         string? root,
         string rootKind,
         string scanScope,
         HashSet<string> seen,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        LibraryScanCache? deferredLegacyPartialCache
     )
     {
         if (string.IsNullOrWhiteSpace(root))
@@ -708,12 +742,10 @@ public partial class LibraryIntegrityChecker(
                 return;
             }
 
+            // One tree pass filters both .miwu-* safety artifacts and legacy .part-<32hex>.<ext>
+            // upscale staging names instead of walking the full tree once per wildcard pattern.
             foreach (
-                string file in Directory.EnumerateFiles(
-                    root,
-                    TempSiblingPath.SafetyTempPrefix + "*",
-                    SearchOption.AllDirectories
-                )
+                string file in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories)
             )
             {
                 if (cancellationToken.IsCancellationRequested)
@@ -722,6 +754,16 @@ public partial class LibraryIntegrityChecker(
                 }
 
                 string name = Path.GetFileName(file);
+                bool isSafetyArtifact = name.StartsWith(
+                    TempSiblingPath.SafetyTempPrefix,
+                    StringComparison.Ordinal
+                );
+                bool isLegacyPartial = TempSiblingPath.IsLegacyPartialName(name);
+                if (!isSafetyArtifact && !isLegacyPartial)
+                {
+                    continue;
+                }
+
                 if (!seen.Add(file))
                 {
                     continue;
@@ -746,6 +788,24 @@ public partial class LibraryIntegrityChecker(
                     // mutation-time stale probe sweep; never warn or mutate them during a scan.
                     continue;
                 }
+                else if (isLegacyPartial)
+                {
+                    if (deferredLegacyPartialCache is not null)
+                    {
+                        deferredLegacyPartialCache.AddDeferredLegacyPartialCandidate(
+                            library,
+                            new LibraryScanCache.DeferredLegacyPartialCandidate(
+                                file,
+                                root,
+                                rootKind,
+                                scanScope
+                            )
+                        );
+                        continue;
+                    }
+
+                    artifactKind = "legacy partial upscale staging file";
+                }
                 else
                 {
                     artifactKind = "unrecognized safety artifact";
@@ -759,6 +819,10 @@ public partial class LibraryIntegrityChecker(
                     scanScope
                 );
             }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -819,6 +883,10 @@ public partial class LibraryIntegrityChecker(
                     .EnumerateFileSystemEntries(notRoot)
                     .GetEnumerator();
                 _ = enumerator.MoveNext();
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
             }
             catch (Exception ex)
             {
@@ -1719,9 +1787,10 @@ public partial class LibraryIntegrityChecker(
         if (movedConflict is not null)
         {
             logger.LogWarning(
-                "Preserving archive during {Operation}: {Reason}.",
+                "Preserving archive during {Operation}: {Reason}. Path: '{Path}'.",
                 operation,
-                movedConflict
+                movedConflict,
+                path
             );
             return false;
         }
@@ -1954,6 +2023,13 @@ public partial class LibraryIntegrityChecker(
                 }
 
                 return fixedExtensions;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                MarkSafetyArtifactsDirty(library, scanCache);
+                scanCache?.InvalidateFilenameIndexesForPaths(path);
+                epoch.Poison();
+                throw;
             }
             catch (Exception ex)
             {
@@ -2565,6 +2641,10 @@ public partial class LibraryIntegrityChecker(
             );
             return indexDecision.Action != ArchiveMutationDecision.Proceed;
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             logger.LogWarning(
@@ -3080,6 +3160,10 @@ public partial class LibraryIntegrityChecker(
                     extensionsFixed = true;
                 }
             }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
             catch (Exception ex)
             {
                 logger.LogWarning(
@@ -3109,6 +3193,10 @@ public partial class LibraryIntegrityChecker(
             }
 
             metadata = await metadataTask;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -4142,6 +4230,10 @@ public partial class LibraryIntegrityChecker(
                 );
             }
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             logger.LogWarning(
@@ -4381,6 +4473,10 @@ public partial class LibraryIntegrityChecker(
 
                     return IntegrityCheckResult.Corrected;
                 }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
             }
             catch (Exception ex)
             {
@@ -4822,6 +4918,11 @@ public partial class LibraryIntegrityChecker(
                     }
                 }
             }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                scanCache?.InvalidateFilenameIndexesForPaths(upscaledRoot);
+                throw;
+            }
             catch (Exception ex)
             {
                 scanCache?.InvalidateFilenameIndexesForPaths(upscaledRoot);
@@ -4947,6 +5048,10 @@ public partial class LibraryIntegrityChecker(
                 cancellationToken
             );
             profileDto = detectedProfile;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -5276,6 +5381,11 @@ public partial class LibraryIntegrityChecker(
                         upscaledExtensionsFixed = true;
                     }
                 }
+                catch (OperationCanceledException)
+                    when (cancellationToken is { IsCancellationRequested: true })
+                {
+                    throw;
+                }
                 catch (Exception ex)
                 {
                     logger.LogWarning(
@@ -5469,6 +5579,11 @@ public partial class LibraryIntegrityChecker(
                 throw new InvalidDataException(localizer["Error_UpscaledChapterPageCountMismatch"]);
             }
         }
+        catch (OperationCanceledException)
+            when (cancellationToken is { IsCancellationRequested: true })
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             logger.LogWarning(
@@ -5633,6 +5748,11 @@ public partial class LibraryIntegrityChecker(
 
                 return IntegrityCheckResult.Invalid;
             }
+            catch (OperationCanceledException)
+                when (cancellationToken is { IsCancellationRequested: true })
+            {
+                throw;
+            }
             catch (Exception ex2)
             {
                 logger.LogError(
@@ -5699,6 +5819,10 @@ public partial class LibraryIntegrityChecker(
 
             return origIntegrity != IntegrityCheckResult.Ok
                 || upscaledIntegrity != IntegrityCheckResult.Ok;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
