@@ -1237,4 +1237,44 @@ public class ChapterMergeJournalTests : IDisposable
         Assert.False(pendingBeforeMove);
         Assert.True(ChapterMergePendingRecovery.HasPendingJournals([_root]));
     }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task JournalMutation_DeleteAdvancesGenerationAfterFilesystemChange_DiscardsRacingCacheHit()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        ChapterMergeJournal.SetDirectoryGenerationForTest(_root, 1);
+
+        string target = TargetPath;
+        string journalPath = ChapterMergeJournal.GetJournalPath(target, "deletebump");
+        await ChapterMergeJournal.WriteAsync(
+            journalPath,
+            Record(
+                "deletebump",
+                target,
+                targetPreExisted: false,
+                preHash: null,
+                postHash: Hash("new")
+            ),
+            ct
+        );
+        Assert.True(ChapterMergePendingRecovery.HasPendingJournals([_root]));
+
+        // A reader that probes while Delete sits between its pre-mutation generation bump and
+        // File.Delete still sees the journal file and caches a non-empty result at that generation.
+        // Only the post-mutation bump can invalidate that entry once the file is gone.
+        bool? pendingDuringDelete = null;
+        using (
+            ChapterMergeJournal.BeginJournalMutationBeforeFilesystemChangeHookForTest(() =>
+                pendingDuringDelete = ChapterMergePendingRecovery.HasPendingJournals([_root])
+            )
+        )
+        {
+            ChapterMergeJournal.Delete(journalPath);
+        }
+
+        Assert.True(pendingDuringDelete);
+        Assert.False(File.Exists(journalPath));
+        Assert.False(ChapterMergePendingRecovery.HasPendingJournals([_root]));
+    }
 }
