@@ -337,4 +337,22 @@
   <data name="Text_NotAvailable" xml:space="preserve">
     <value>N/A</value>
   </data>
+  <data name="ChapterRename_Started" xml:space="preserve">
+    <value>Renaming {0}...</value>
+  </data>
+  <data name="ChapterRename_File" xml:space="preserve">
+    <value>Renaming file {0}...</value>
+  </data>
+  <data name="ChapterRename_Cancelling" xml:space="preserve">
+    <value>Cancelling rename...</value>
+  </data>
+  <data name="Button_CancelRename" xml:space="preserve">
+    <value>Cancel</value>
+  </data>
+  <data name="Snackbar_RenameCancelled" xml:space="preserve">
+    <value>Chapter rename cancelled.</value>
+  </data>
+  <data name="Snackbar_RenameRecovery_Failure" xml:space="preserve">
+    <value>The rename of {0} was cancelled, but the persisted chapter state could not be refreshed. Verify the chapter metadata before retrying.</value>
+  </data>
 </root>

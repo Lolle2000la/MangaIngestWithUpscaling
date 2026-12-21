@@ -116,7 +116,7 @@ public class MangaMetadataChangerMutationGapTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
-    public async Task ChangeMangaTitle_WhenPreflightSnapshotIsStale_ReloadsFreshUnderGateAndSucceeds()
+    public async Task ChangeMangaTitle_WhenVersionChangesBeforeGateLoad_LoadsFreshUnderGateAndSucceeds()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         Library library = CreateTestLibrary();
@@ -137,9 +137,12 @@ public class MangaMetadataChangerMutationGapTests : IAsyncDisposable
         string newPath = Path.Combine(library.NotUpscaledLibraryPath!, newRelative);
 
         string?[] roots = [library.NotUpscaledLibraryPath, library.UpscaledLibraryPath];
+        // Bump the mutation version during the pre-gate manga query: the single index load happens
+        // under the held gate and must observe the bumped version as current and succeed.
         var preflightInterceptor = new MutationGateTestSupport.LibraryVersionBumpInterceptor(
             () => LibraryArchiveMutationGate.MarkLibraryMutated(roots),
-            command => command.CommandText.Contains("Chapters", StringComparison.OrdinalIgnoreCase)
+            command =>
+                command.CommandText.Contains("MangaSeries", StringComparison.OrdinalIgnoreCase)
         )
         {
             Enabled = false,
@@ -232,7 +235,9 @@ public class MangaMetadataChangerMutationGapTests : IAsyncDisposable
         Assert.Equal("Old Title", trackedManga.PrimaryTitle);
         Assert.Equal(chapter.RelativePath, trackedChapter.RelativePath);
         Assert.True(File.Exists(oldPath));
-        Assert.True(interceptor.TriggerCount >= 2);
+        // The index is loaded once under the gate now that the duplicate pre-gate load is gone, so
+        // the single stale load refuses without a second attempt.
+        Assert.True(interceptor.TriggerCount >= 1);
         Assert.Equal(
             versionBefore + interceptor.TriggerCount,
             MutationGateTestSupport.Version(library.NotUpscaledLibraryPath)
@@ -247,6 +252,8 @@ public class MangaMetadataChangerMutationGapTests : IAsyncDisposable
         CancellationToken ct = TestContext.Current.CancellationToken;
         Library library = CreateTestLibrary();
         Manga manga = CreateTestManga(library, "Original Title");
+        Chapter chapter = CreateTestChapter(manga, "chapter1.cbz");
+        manga.Chapters.Add(chapter);
         await using (ApplicationDbContext seed = await _database.CreateContextAsync(ct))
         {
             seed.Libraries.Add(library);
@@ -254,18 +261,33 @@ public class MangaMetadataChangerMutationGapTests : IAsyncDisposable
             await seed.SaveChangesAsync(ct);
         }
 
-        string emptyDirectory = Path.Combine(library.NotUpscaledLibraryPath!, "Empty Old Folder");
-        Directory.CreateDirectory(emptyDirectory);
+        string oldSourceDirectory = Path.Combine(library.NotUpscaledLibraryPath!, "Original Title");
+        string oldChapterPath = Path.Combine(oldSourceDirectory, "chapter1.cbz");
+        CreateCbz(oldChapterPath, ["001.png"], ComicInfoXml("Original Title", "Chapter 1", "1"));
+        // An unrelated empty directory elsewhere in the library must survive the bounded cleanup.
+        string unrelatedEmptyDirectory = Path.Combine(
+            library.NotUpscaledLibraryPath!,
+            "Unrelated Empty Folder"
+        );
+        Directory.CreateDirectory(unrelatedEmptyDirectory);
         string root = library.NotUpscaledLibraryPath!;
         string?[] roots = [library.NotUpscaledLibraryPath, library.UpscaledLibraryPath];
-        Task<(long Version, bool DirectoryExists)>? waiterTask = null;
+        Task<(
+            long Version,
+            bool OldSourceDirectoryExists,
+            bool UnrelatedDirectoryExists
+        )>? waiterTask = null;
         var transactionInterceptor = new TransactionStartWaiterInterceptor(async token =>
         {
             waiterTask = Task.Run(async () =>
             {
                 await using LibraryMutationBatch batch =
                     await LibraryArchiveMutationGate.AcquireBatchAsync(roots, token);
-                return (MutationGateTestSupport.Version(roots), Directory.Exists(emptyDirectory));
+                return (
+                    MutationGateTestSupport.Version(roots),
+                    Directory.Exists(oldSourceDirectory),
+                    Directory.Exists(unrelatedEmptyDirectory)
+                );
             });
             await MutationGateTestSupport.WaitForGateWaiterAsync(
                 root,
@@ -287,20 +309,23 @@ public class MangaMetadataChangerMutationGapTests : IAsyncDisposable
         RenameResult result = await changer
             .ChangeMangaTitle(
                 trackedManga,
-                "Original Title",
-                addOldToAlternative: false,
+                "New Title",
+                addOldToAlternative: true,
                 cancellationToken: ct
             )
             .WaitAsync(TimeSpan.FromSeconds(30), ct);
 
         Assert.Equal(RenameResult.Ok, result);
         Assert.NotNull(waiterTask);
-        (long waiterVersion, bool directoryExistedAfterGate) = await waiterTask!.WaitAsync(
-            TimeSpan.FromSeconds(30),
-            ct
-        );
-        Assert.False(directoryExistedAfterGate);
-        Assert.False(Directory.Exists(emptyDirectory));
+        (
+            long waiterVersion,
+            bool oldSourceDirectoryExistedAfterGate,
+            bool unrelatedDirectoryExistedAfterGate
+        ) = await waiterTask!.WaitAsync(TimeSpan.FromSeconds(30), ct);
+        Assert.False(oldSourceDirectoryExistedAfterGate);
+        Assert.True(unrelatedDirectoryExistedAfterGate);
+        Assert.False(Directory.Exists(oldSourceDirectory));
+        Assert.True(Directory.Exists(unrelatedEmptyDirectory));
         Assert.True(waiterVersion > versionBefore);
         Assert.Equal(waiterVersion, MutationGateTestSupport.Version(roots));
         Assert.False(LibraryArchiveMutationGate.IsTracked(root));

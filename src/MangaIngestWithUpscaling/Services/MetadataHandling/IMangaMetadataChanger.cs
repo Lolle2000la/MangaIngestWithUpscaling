@@ -48,7 +48,12 @@ public interface IMangaMetadataChanger
     /// </summary>
     /// <param name="chapter">The chapter whose metadata to change.</param>
     /// <param name="newTitle">The new title to apply.</param>
-    Task ChangeChapterTitle(Chapter chapter, string newTitle);
+    /// <param name="cancellationToken">The token to cancel the operation.</param>
+    Task ChangeChapterTitle(
+        Chapter chapter,
+        string newTitle,
+        CancellationToken cancellationToken = default
+    );
 
     /// <summary>
     /// Renames a chapter's archive file inside its library through the library mutation gate,
@@ -108,6 +113,8 @@ public enum RenameResult
 /// </summary>
 public enum RenamePhase
 {
+    Preparing,
+    WaitingForGate,
     Checking,
     Moving,
     Completed,

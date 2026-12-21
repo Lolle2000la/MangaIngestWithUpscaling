@@ -35,6 +35,13 @@ public static class TestDatabaseHelper
             Context = database.CreateContext();
         }
 
+        /// <summary>
+        /// Creates an additional independent context against the same database. Use this when a test
+        /// needs to simulate another writer (for example a background service) without racing the
+        /// component-scoped context that the renderer shares.
+        /// </summary>
+        public ApplicationDbContext CreateContext() => _database.CreateContext();
+
         public async ValueTask DisposeAsync()
         {
             // Drop the database before disposing the context. Dropping it terminates the context's

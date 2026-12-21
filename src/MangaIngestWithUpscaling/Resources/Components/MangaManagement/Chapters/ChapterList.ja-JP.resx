@@ -337,4 +337,22 @@
   <data name="Tooltip_RevertMerged" xml:space="preserve">
     <value>この結合されたチャプターを元のパーツに戻します</value>
   </data>
+  <data name="ChapterRename_Started" xml:space="preserve">
+    <value>{0} の名前を変更中...</value>
+  </data>
+  <data name="ChapterRename_File" xml:space="preserve">
+    <value>ファイル {0} の名前を変更中...</value>
+  </data>
+  <data name="ChapterRename_Cancelling" xml:space="preserve">
+    <value>名前の変更をキャンセル中...</value>
+  </data>
+  <data name="Button_CancelRename" xml:space="preserve">
+    <value>キャンセル</value>
+  </data>
+  <data name="Snackbar_RenameCancelled" xml:space="preserve">
+    <value>チャプターの名前の変更をキャンセルしました。</value>
+  </data>
+  <data name="Snackbar_RenameRecovery_Failure" xml:space="preserve">
+    <value>{0} の名前の変更はキャンセルされましたが、保存されたチャプター状態を再読み込みできませんでした。再試行する前にチャプターメタデータを確認してください。</value>
+  </data>
 </root>

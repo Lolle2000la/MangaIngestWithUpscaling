@@ -598,6 +598,8 @@ public class MangaJaNaiUpscaler(
         );
     }
 
+    // Plain handle: references the caller's original path, which a concurrent library rename may
+    // relocate, so it is deliberately NOT an IPrivatePreprocessedInput.
     private sealed class PassThroughPreprocessedInput(string inputPath) : IPreprocessedInput
     {
         public string InputPath { get; } = inputPath;
@@ -605,7 +607,8 @@ public class MangaJaNaiUpscaler(
         public void Dispose() { }
     }
 
-    private sealed class TempPreprocessedInput(TempResizedCbz temp) : IPreprocessedInput
+    // Owns a private temporary copy of the archive, so it stays stable while library paths move.
+    private sealed class TempPreprocessedInput(TempResizedCbz temp) : IPrivatePreprocessedInput
     {
         public string InputPath => temp.FilePath;
 

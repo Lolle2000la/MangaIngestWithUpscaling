@@ -39,6 +39,16 @@ public static class TempSiblingPath
     public const string BackupSafetyPrefix = ".miwu-backup-";
 
     /// <summary>
+    ///     Prefix of run-owned transient upscale artifacts written directly in the upscaled library
+    ///     root while an upscale runs without holding the library mutation gate:
+    ///     <c>.miwu-upscale-&lt;runId&gt;.cbz</c> (staging output) and
+    ///     <c>.miwu-upscale-&lt;runId&gt;.source.cbz</c> (private source snapshot). These belong to one
+    ///     in-flight run, are never a chapter or a durable recovery artifact, and must not be
+    ///     surfaced as preserved safety artifacts while an upscale may still be active.
+    /// </summary>
+    public const string UpscaleRunArtifactPrefix = ".miwu-upscale-";
+
+    /// <summary>
     ///     A temp path next to <paramref name="destinationPath" />, for building a replacement that is
     ///     then moved onto the destination. On one filesystem that move is a rename, so a concurrent
     ///     reader sees either the old file or the new one. A temp under the system temp directory
@@ -184,6 +194,16 @@ public static class TempSiblingPath
         ILogger logger
     )
     {
+        if (IsUpscaleRunArtifactName(name))
+        {
+            // A run-owned transient upscale artifact: never recovery data, never swept here, and
+            // not surfaced as a preserved safety artifact while the owning upscale may still run.
+            // Crash-left artifacts of this kind are intentionally left untouched (not auto-reclaimed
+            // and not surfaced): there is no safe active-run coordination yet, so sweeping or
+            // reporting them could delete or alarm over bytes an in-flight run still owns.
+            return;
+        }
+
         if (IsRootAliasProbeName(name))
         {
             // A root probe marker records which root was probed; it holds no chapter bytes, so a
@@ -247,6 +267,10 @@ public static class TempSiblingPath
     /// <summary>True for backup archives built before replacing a chapter (<c>.miwu-backup-*</c>).</summary>
     public static bool IsBackupSafetyName(string name) =>
         name.StartsWith(BackupSafetyPrefix, StringComparison.Ordinal);
+
+    /// <summary>True for run-owned transient upscale staging/snapshot artifacts (<c>.miwu-upscale-*</c>).</summary>
+    public static bool IsUpscaleRunArtifactName(string name) =>
+        name.StartsWith(UpscaleRunArtifactPrefix, StringComparison.Ordinal);
 
     /// <summary>
     ///     True when <paramref name="directory" /> contains any <c>.miwu-</c> safety artifact or a

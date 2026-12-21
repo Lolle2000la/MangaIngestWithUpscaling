@@ -20,6 +20,7 @@
 @inject ISnackbar Snackbar
 @inject ILogger<Mangas> Logger
 @inject IStringLocalizer<Mangas> Loc
+@inject IStringLocalizer<RenameProgressState> RenameLoc
 
 <PageTitle>@Loc["PageTitle"]</PageTitle>
 
@@ -66,13 +67,20 @@
                     </MudButton>
                 </MudStack>
             </MudItem>
-            @if (_isRenaming)
+            @if (Rename.IsRenaming)
             {
                 <MudItem xs="12">
                     <MudStack Spacing="1" Class="mt-1">
-                        <MudProgressLinear Indeterminate="@(RenamePercent is null)" Value="@(RenamePercent ?? 0)"
+                        <MudProgressLinear Indeterminate="@(Rename.Percent is null)" Value="@(Rename.Percent ?? 0)"
                             Color="Color.Primary" />
-                        <MudText Typo="Typo.caption" Color="Color.Info">@_renameStatus</MudText>
+                        <MudStack Row="true" AlignItems="AlignItems.Center" Spacing="2">
+                            <MudText Typo="Typo.caption" Color="Color.Info">@Rename.Status</MudText>
+                            <MudButton Variant="Variant.Text" Color="Color.Warning" Size="Size.Small"
+                                StartIcon="@Icons.Material.Filled.Cancel" OnClick="Rename.CancelRename"
+                                Disabled="@Rename.IsCancelling">
+                                @RenameLoc["Rename_Cancel"]
+                            </MudButton>
+                        </MudStack>
                     </MudStack>
                 </MudItem>
             }
@@ -151,9 +159,8 @@
     private bool _parametersInitialized = false;
     private bool _isOwnNavigation = false;
     private bool _isProcessing;
-    private bool _isRenaming;
-    private string _renameStatus = string.Empty;
-    private MangaRenameProgress? _renameProgress;
+    private RenameProgressState? _rename;
+    private RenameProgressState Rename => _rename ??= new RenameProgressState(RenameLoc, RefreshAsync);
     private readonly Subject<string> _searchSubject = new();
 
     [Parameter]
@@ -458,10 +465,6 @@
         }
     }
 
-    private double? RenamePercent => _renameProgress is { Total: > 0 } p
-        ? Math.Clamp((p.Current ?? 0) * 100.0 / p.Total.Value, 0, 100)
-        : null;
-
     private async Task RefreshAsync()
     {
         try
@@ -527,30 +530,14 @@
                 var newTitle = manga.PrimaryTitle.Trim();
                 manga.PrimaryTitle = mangaBeforeEdit.PrimaryTitle;
 
-                _isRenaming = true;
-                _renameProgress = null;
-                _renameStatus = string.Format(Loc["Rename_Started"], newTitle);
-                var renameProgress = new Progress<MangaRenameProgress>(async p =>
-                {
-                    _renameProgress = p;
-                    _renameStatus = p.Phase switch
-                    {
-                        RenamePhase.Checking => string.Format(Loc["Rename_Checking"], p.Current, p.Total),
-                        RenamePhase.Moving => string.Format(Loc["Rename_Moving"], p.Current, p.Total),
-                        RenamePhase.Completed => Loc["Rename_Completed"],
-                        _ => Loc["Rename_Completed"],
-                    };
-                    if (!string.IsNullOrWhiteSpace(p.StatusMessage))
-                    {
-                        _renameStatus = $"{_renameStatus} ({p.StatusMessage})";
-                    }
-                    try
-                    {
-                        await InvokeAsync(StateHasChanged);
-                    }
-                    catch (ObjectDisposedException) { }
-                    catch (InvalidOperationException) { }
-                });
+                Rename.BeginRename(string.Format(RenameLoc["Rename_Started"], newTitle));
+                // Render the progress bar, status and cancel button before awaiting the changer:
+                // it can block on the library mutation gate / index for a long time, and without
+                // this render nothing appears until the first progress callback arrives.
+                await RefreshAsync();
+
+                CancellationToken renameToken = Rename.BeginCancellation();
+                var renameProgress = Rename.CreateProgress();
 
                 var stopwatch = Stopwatch.StartNew();
                 try
@@ -558,6 +545,7 @@
                     var renameResult = await MangaMetadataChanger.ChangeMangaTitle(
                         manga,
                         newTitle,
+                        cancellationToken: renameToken,
                         progress: renameProgress
                     );
                     stopwatch.Stop();
@@ -578,7 +566,7 @@
                             Snackbar.Add(Loc["Rename_Merged"], Severity.Info);
                             break;
                         case RenameResult.Cancelled:
-                            Snackbar.Add(Loc["Rename_Cancelled"], Severity.Warning);
+                            Snackbar.Add(RenameLoc["Rename_Cancelled"], Severity.Warning);
                             break;
                     }
 
@@ -586,6 +574,14 @@
                     {
                         return true;
                     }
+                }
+                catch (OperationCanceledException)
+                {
+                    stopwatch.Stop();
+                    Snackbar.Add(RenameLoc["Rename_Cancelled"], Severity.Warning);
+                    // The changer may have committed a partial rename; reload the table so the
+                    // UI reflects the persisted state instead of the in-memory guess.
+                    return true;
                 }
                 catch (Exception e)
                 {
@@ -595,9 +591,8 @@
                 }
                 finally
                 {
-                    _isRenaming = false;
-                    _renameProgress = null;
-                    _renameStatus = string.Empty;
+                    Rename.EndRename();
+                    await RefreshAsync();
                 }
             }
 

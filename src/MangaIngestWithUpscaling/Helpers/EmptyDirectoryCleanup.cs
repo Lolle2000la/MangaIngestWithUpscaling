@@ -152,6 +152,115 @@ public static class EmptyDirectoryCleanup
         return true;
     }
 
+    /// <summary>
+    ///     Deletes empty directories walking only upward from <paramref name="startDirectory" />: the
+    ///     touched directory (when it is empty) and then each ancestor that became empty, stopping at
+    ///     the first non-empty, protected, missing-outside-scope, symlinked or unverifiable entry. No
+    ///     sibling or descendant directory is touched, and a configured library root (or any alias or
+    ///     ancestor of one) is never deleted. When <paramref name="startDirectory" /> itself is already
+    ///     gone (for example removed by an inner helper) the walk still begins at its nearest existing
+    ///     ancestor strictly inside a protected root. Returns whether anything was deleted; invokes
+    ///     <paramref name="markMutation" /> once only after at least one actual deletion.
+    /// </summary>
+    public static bool DeleteEmptyParents(
+        string? startDirectory,
+        ILogger logger,
+        IEnumerable<string?>? protectedLibraryRoots = null,
+        Action? markMutation = null
+    )
+    {
+        if (string.IsNullOrWhiteSpace(startDirectory))
+        {
+            return false;
+        }
+
+        string?[] roots = MaterializeRoots(protectedLibraryRoots);
+        if (roots.Length == 0)
+        {
+            logger.LogDebug(
+                "Preserved directory {Path} during empty-parent cleanup: no protected library root was supplied to bound the walk.",
+                startDirectory
+            );
+            return false;
+        }
+
+        int deletedCount = 0;
+        var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        string candidate = Path.TrimEndingDirectorySeparator(startDirectory);
+        while (!string.IsNullOrWhiteSpace(candidate) && visited.Add(candidate))
+        {
+            // Only directories strictly inside a configured root are ever considered, so the walk
+            // can never escape the library tree (including through symlinked components).
+            if (!IsStrictlyInsideAnyProtectedRoot(candidate, roots))
+            {
+                break;
+            }
+
+            if (Directory.Exists(candidate))
+            {
+                if (!CanDeleteEmptyDirectory(candidate, roots, out string? refusal))
+                {
+                    if (deletedCount == 0 && refusal is not null)
+                    {
+                        logger.LogDebug(
+                            "Preserved directory {Path} during empty-parent cleanup: {Reason}.",
+                            candidate,
+                            refusal
+                        );
+                    }
+
+                    break;
+                }
+
+                if (!TryDeleteEmptyDirectoryCore(candidate, logger))
+                {
+                    break;
+                }
+
+                deletedCount++;
+            }
+
+            string? parent = Path.GetDirectoryName(candidate);
+            if (
+                string.IsNullOrEmpty(parent)
+                || string.Equals(
+                    Path.TrimEndingDirectorySeparator(parent),
+                    candidate,
+                    StringComparison.Ordinal
+                )
+            )
+            {
+                break;
+            }
+
+            candidate = Path.TrimEndingDirectorySeparator(parent);
+        }
+
+        if (deletedCount == 0)
+        {
+            return false;
+        }
+
+        markMutation?.Invoke();
+        return true;
+    }
+
+    private static bool IsStrictlyInsideAnyProtectedRoot(string candidate, string?[] roots)
+    {
+        foreach (string? root in roots)
+        {
+            if (
+                !string.IsNullOrWhiteSpace(root)
+                && ArchiveFileSafety.IsStrictlyUnderDirectoryBothWays(candidate, root)
+            )
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static void CleanupChildren(
         string directory,
         string?[] protectedRoots,

@@ -303,7 +303,8 @@ public static class ArchiveMutationBoundary
         bool operationTargetsOwnOriginal = false,
         FreshOriginalArchiveIndexLoader? freshOriginalsLoader = null,
         IReadOnlyCollection<string>? libraryRoots = null,
-        LibraryMutationBatch? heldLibraryMutationBatch = null
+        LibraryMutationBatch? heldLibraryMutationBatch = null,
+        ExtractedMetadata? existingMetadata = null
     )
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -481,7 +482,8 @@ public static class ArchiveMutationBoundary
                 normalizedPath,
                 expectedSeries,
                 cancellationToken,
-                effectiveBatch
+                effectiveBatch,
+                existingMetadata
             );
         }
         finally
@@ -1067,7 +1069,8 @@ public static class ArchiveMutationBoundary
         CancellationToken cancellationToken = default,
         ArchiveMutationProtectionMode? sourceProtection = null,
         ArchiveMutationProtectionMode? targetProtection = null,
-        bool invalidateProtectedOriginals = true
+        bool invalidateProtectedOriginals = true,
+        bool preserveProtectedOriginalsOnVerifiedSuccess = false
     )
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -1145,7 +1148,8 @@ public static class ArchiveMutationBoundary
             sourceMode,
             targetMode,
             cancellationToken,
-            invalidateProtectedOriginals
+            invalidateProtectedOriginals,
+            preserveProtectedOriginalsOnVerifiedSuccess
         );
     }
 
@@ -2010,7 +2014,8 @@ public static class ArchiveMutationBoundary
         ArchivePublishRequest request,
         IFileSystem fileSystem,
         ILogger logger,
-        CancellationToken cancellationToken = default
+        CancellationToken cancellationToken = default,
+        LibraryMutationBatch? heldLibraryBatch = null
     )
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -2102,11 +2107,34 @@ public static class ArchiveMutationBoundary
             }
         }
 
-        await using LibraryMutationBatch libraryBatch =
-            await LibraryArchiveMutationGate.AcquireBatchAsync(
+        await using LibraryMutationBatch? ownedLibraryBatch = heldLibraryBatch is null
+            ? await LibraryArchiveMutationGate.AcquireBatchAsync(
                 [request.LibraryRoot],
                 cancellationToken
-            );
+            )
+            : null;
+        LibraryMutationBatch libraryBatch;
+        if (heldLibraryBatch is null)
+        {
+            libraryBatch = ownedLibraryBatch!;
+        }
+        else
+        {
+            if (
+                !BatchCoversRoots(
+                    heldLibraryBatch,
+                    effectiveLogger,
+                    out string? heldBatchFailure,
+                    request.LibraryRoot
+                )
+            )
+            {
+                return UpscaledFileReconciliationResult.Refused(heldBatchFailure!);
+            }
+
+            libraryBatch = heldLibraryBatch;
+        }
+
         using ArchiveMutationLease lease = await AcquireExclusiveLeaseAsync(
             [stagedPath, destinationPath],
             cancellationToken
@@ -2896,7 +2924,8 @@ public static class ArchiveMutationBoundary
         string filePath,
         string expectedSeries,
         CancellationToken cancellationToken,
-        LibraryMutationBatch? libraryBatch = null
+        LibraryMutationBatch? libraryBatch = null,
+        ExtractedMetadata? existingMetadata = null
     )
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -2914,54 +2943,35 @@ public static class ArchiveMutationBoundary
                 );
             }
 
-            // The real metadata service silently returns for a missing file, so every real
-            // metadata write is probed for an existing, readable target. A substituted service that
-            // does not touch a real archive (its caller may simulate the file system) is only
-            // probed when the path actually exists; callers that require nonexistent targets to
-            // fail use the real service.
-            bool requireFileProbe =
-                metadataHandling is MetadataHandlingService || HasFileSystemEntry(filePath);
-            if (
-                requireFileProbe
-                && !TryProbeReadableArchive(filePath, out _, out string beforeReason)
-            )
-            {
-                logger.LogWarning(
-                    "Could not read metadata for archive {FilePath} while ensuring series {ExpectedSeries}: {Reason}; leaving the archive unchanged.",
-                    filePath,
-                    expectedSeries,
-                    beforeReason
-                );
-                return MetadataEnsureResult.Failed(
-                    $"the archive '{filePath}' is missing or unreadable: {beforeReason}"
-                );
-            }
-
-            Task<ExtractedMetadata>? readTask =
-                metadataHandling.GetSeriesAndTitleFromComicInfoAsync(filePath);
-            if (readTask is null)
-            {
-                logger.LogWarning(
-                    "Could not read metadata for archive {FilePath} while ensuring series {ExpectedSeries}: the metadata read returned no task; leaving the archive unchanged.",
-                    filePath,
-                    expectedSeries
-                );
-                return MetadataEnsureResult.Failed(
-                    $"the metadata read for '{filePath}' returned no task"
-                );
-            }
-
-            ExtractedMetadata? original = await readTask;
+            ExtractedMetadata? original = existingMetadata;
             if (original is null)
             {
-                logger.LogWarning(
-                    "Could not read metadata for archive {FilePath} while ensuring series {ExpectedSeries}: the metadata read returned null; leaving the archive unchanged.",
-                    filePath,
-                    expectedSeries
-                );
-                return MetadataEnsureResult.Failed(
-                    $"the metadata read for '{filePath}' returned null"
-                );
+                Task<ExtractedMetadata>? readTask =
+                    metadataHandling.GetSeriesAndTitleFromComicInfoAsync(filePath);
+                if (readTask is null)
+                {
+                    logger.LogWarning(
+                        "Could not read metadata for archive {FilePath} while ensuring series {ExpectedSeries}: the metadata read returned no task; leaving the archive unchanged.",
+                        filePath,
+                        expectedSeries
+                    );
+                    return MetadataEnsureResult.Failed(
+                        $"the metadata read for '{filePath}' returned no task"
+                    );
+                }
+
+                original = await readTask;
+                if (original is null)
+                {
+                    logger.LogWarning(
+                        "Could not read metadata for archive {FilePath} while ensuring series {ExpectedSeries}: the metadata read returned null; leaving the archive unchanged.",
+                        filePath,
+                        expectedSeries
+                    );
+                    return MetadataEnsureResult.Failed(
+                        $"the metadata read for '{filePath}' returned null"
+                    );
+                }
             }
 
             ExtractedMetadata corrected = original.CheckAndCorrect();
@@ -2972,8 +2982,44 @@ public static class ArchiveMutationBoundary
 
             if (corrected == original)
             {
+                // Never report success for a missing, directory or otherwise unreadable path.
+                // The probe is unconditional for every IMetadataHandlingService implementation,
+                // cached or uncached: a decorator or alternate service that simulates a file
+                // system must not be able to skip the fail-closed guard. The probe inspects the
+                // file system only — no metadata service call, write or readback happens here.
+                if (!TryProbeReadableArchive(filePath, out _, out string unchangedReason))
+                {
+                    logger.LogWarning(
+                        "Could not ensure metadata for archive {FilePath} while ensuring series {ExpectedSeries}: {Reason}; leaving the archive unchanged.",
+                        filePath,
+                        expectedSeries,
+                        unchangedReason
+                    );
+                    return MetadataEnsureResult.Failed(
+                        $"the archive '{filePath}' is missing or unreadable: {unchangedReason}"
+                    );
+                }
+
                 return MetadataEnsureResult.AlreadyCorrect(
                     $"metadata for '{filePath}' already matches series '{expectedSeries}' with a corrected chapter number"
+                );
+            }
+
+            // The real metadata service silently returns for a missing file, so every metadata
+            // write is probed for an existing, readable target regardless of the service type —
+            // a decorator or alternate implementation must not be able to skip the fail-closed
+            // guard. The probe is deferred until a write is actually needed so an unchanged read
+            // costs no metadata readback.
+            if (!TryProbeReadableArchive(filePath, out _, out string beforeReason))
+            {
+                logger.LogWarning(
+                    "Could not read metadata for archive {FilePath} while ensuring series {ExpectedSeries}: {Reason}; leaving the archive unchanged.",
+                    filePath,
+                    expectedSeries,
+                    beforeReason
+                );
+                return MetadataEnsureResult.Failed(
+                    $"the archive '{filePath}' is missing or unreadable: {beforeReason}"
                 );
             }
 
@@ -2993,10 +3039,7 @@ public static class ArchiveMutationBoundary
 
             await writeTask;
 
-            if (
-                requireFileProbe
-                && !TryProbeReadableArchive(filePath, out _, out string afterReason)
-            )
+            if (!TryProbeReadableArchive(filePath, out _, out string afterReason))
             {
                 logger.LogWarning(
                     "Could not verify metadata for archive {FilePath} while ensuring series {ExpectedSeries}: {Reason}; the archive is missing or unreadable after the write.",
@@ -3165,23 +3208,6 @@ public static class ArchiveMutationBoundary
                 MetadataReadbackStatus.Mismatch,
                 $"reading the archive back failed: {ex.Message}"
             );
-        }
-    }
-
-    private static bool HasFileSystemEntry(string path)
-    {
-        try
-        {
-            if (File.Exists(path) || Directory.Exists(path))
-            {
-                return true;
-            }
-
-            return new FileInfo(path).LinkTarget is not null;
-        }
-        catch
-        {
-            return true;
         }
     }
 
@@ -3714,7 +3740,8 @@ public static class ArchiveMutationBoundary
         ArchiveMutationProtectionMode sourceMode,
         ArchiveMutationProtectionMode targetMode,
         CancellationToken cancellationToken,
-        bool invalidateProtectedOriginals = true
+        bool invalidateProtectedOriginals = true,
+        bool preserveProtectedOriginalsOnVerifiedSuccess = false
     )
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -3726,6 +3753,14 @@ public static class ArchiveMutationBoundary
         void InvalidateMoveOriginals()
         {
             if (invalidateProtectedOriginals)
+            {
+                InvalidateOriginals(protectedOriginals, previousOriginals);
+            }
+        }
+
+        void InvalidateVerifiedSuccessOriginals()
+        {
+            if (invalidateProtectedOriginals && !preserveProtectedOriginalsOnVerifiedSuccess)
             {
                 InvalidateOriginals(protectedOriginals, previousOriginals);
             }
@@ -3806,7 +3841,7 @@ public static class ArchiveMutationBoundary
         bool sourceExists = FileExists(fileSystem, sourcePath);
         if (targetExists && !sourceExists)
         {
-            InvalidateMoveOriginals();
+            InvalidateVerifiedSuccessOriginals();
             return new ArchiveDecision(
                 ArchiveMutationDecision.Proceed,
                 $"moved archive '{sourcePath}' to '{targetPath}' and verified the source is absent and target exists"
