@@ -25,6 +25,7 @@ namespace MangaIngestWithUpscaling.Tests.Services.ChapterMerging;
 ///     roots, delete the consumed file through the mutation guard and clear the journal, while the
 ///     guard still refuses protected/aliased files and malformed journals stay untouched.
 /// </summary>
+[Collection(JournalCacheTestCollection.Name)]
 public class ChapterMergePendingRecoveryAdditionalRootsTests : IAsyncDisposable
 {
     private readonly TestDatabase _database;

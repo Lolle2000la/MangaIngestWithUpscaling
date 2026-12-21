@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
@@ -251,11 +250,9 @@ public static class ChapterMergeJournal
         IReadOnlyList<string> Paths
     );
 
-    private static readonly ConcurrentDictionary<
-        string,
-        JournalEnumerationCacheEntry
-    > JournalFilesByRoot = new(JournalPathComparer);
-    private static readonly ConcurrentDictionary<
+    private static readonly Dictionary<string, JournalEnumerationCacheEntry> JournalFilesByRoot =
+        new(JournalPathComparer);
+    private static readonly Dictionary<
         string,
         JournalEnumerationCacheEntry
     > JournalFilesByDirectoryScope = new(JournalPathComparer);
@@ -266,14 +263,23 @@ public static class ChapterMergeJournal
     ///     cached root enumerations re-walk only when a journal under that root changed, while
     ///     unrelated roots keep their cached answer.
     /// </summary>
-    private static readonly ConcurrentDictionary<string, long> DirectoryGenerations = new(
+    private static readonly Dictionary<string, long> DirectoryGenerations = new(
         JournalPathComparer
     );
     private const int MaxTrackedDirectoryGenerations = 4096;
     private static readonly object DirectoryGenerationPruneSync = new();
     private static long _journalCacheInvalidationEpoch;
 
-    internal static int TrackedDirectoryGenerationCount => DirectoryGenerations.Count;
+    internal static int TrackedDirectoryGenerationCount
+    {
+        get
+        {
+            lock (DirectoryGenerationPruneSync)
+            {
+                return DirectoryGenerations.Count;
+            }
+        }
+    }
 
     private static readonly AsyncLocal<ChapterMergeJournalWalkMetrics?> ActiveWalkMetrics = new();
 
@@ -292,10 +298,14 @@ public static class ChapterMergeJournal
         public void Dispose() => ActiveWalkMetrics.Value = previous;
     }
 
-    private static long CurrentPathGeneration(string normalizedPath) =>
-        DirectoryGenerations.TryGetValue(normalizedPath, out long generation)
-            ? Interlocked.Read(ref generation)
-            : 0L;
+    private static readonly AsyncLocal<Action<string>?> JournalCacheAfterScanHookForTest = new();
+    private static readonly AsyncLocal<Action?> JournalMutationBeforeFilesystemChangeHookForTest =
+        new();
+    private static readonly AsyncLocal<Action?> JournalMutationAfterFilesystemChangeHookForTest =
+        new();
+
+    private static long CurrentPathGenerationLocked(string normalizedPath) =>
+        DirectoryGenerations.TryGetValue(normalizedPath, out long generation) ? generation : 0L;
 
     private static void AdvanceJournalFilesGeneration(string journalPath) =>
         AdvanceJournalFilesGeneration(journalPath, MaxTrackedDirectoryGenerations);
@@ -304,6 +314,81 @@ public static class ChapterMergeJournal
         string journalPath,
         int maxTrackedGenerations
     ) => AdvanceJournalFilesGeneration(journalPath, maxTrackedGenerations);
+
+    internal static void SetDirectoryGenerationForTest(string directory, long generation)
+    {
+        if (!PhysicalPathResolver.TryNormalizeFullPath(directory, out string normalizedDirectory))
+        {
+            return;
+        }
+
+        lock (DirectoryGenerationPruneSync)
+        {
+            DirectoryGenerations[normalizedDirectory] = generation;
+        }
+    }
+
+    internal static void PruneDirectoryGenerationsForTest()
+    {
+        lock (DirectoryGenerationPruneSync)
+        {
+            PruneDirectoryGenerationsLocked();
+        }
+    }
+
+    internal static bool HasCachedJournalEnumerationForTest(string root)
+    {
+        if (!ChapterMergeRootRules.TryNormalizeRoot(root, out string normalizedRoot))
+        {
+            return false;
+        }
+
+        lock (DirectoryGenerationPruneSync)
+        {
+            return JournalFilesByRoot.ContainsKey(normalizedRoot);
+        }
+    }
+
+    internal static IDisposable BeginJournalCacheAfterScanHookForTest(Action<string> hook)
+    {
+        ArgumentNullException.ThrowIfNull(hook);
+        Action<string>? previous = JournalCacheAfterScanHookForTest.Value;
+        JournalCacheAfterScanHookForTest.Value = hook;
+        return new JournalCacheAfterScanHookScope(previous);
+    }
+
+    private sealed class JournalCacheAfterScanHookScope(Action<string>? previous) : IDisposable
+    {
+        public void Dispose() => JournalCacheAfterScanHookForTest.Value = previous;
+    }
+
+    internal static IDisposable BeginJournalMutationBeforeFilesystemChangeHookForTest(Action hook)
+    {
+        ArgumentNullException.ThrowIfNull(hook);
+        Action? previous = JournalMutationBeforeFilesystemChangeHookForTest.Value;
+        JournalMutationBeforeFilesystemChangeHookForTest.Value = hook;
+        return new JournalMutationBeforeFilesystemChangeHookScope(previous);
+    }
+
+    private sealed class JournalMutationBeforeFilesystemChangeHookScope(Action? previous)
+        : IDisposable
+    {
+        public void Dispose() => JournalMutationBeforeFilesystemChangeHookForTest.Value = previous;
+    }
+
+    internal static IDisposable BeginJournalMutationAfterFilesystemChangeHookForTest(Action hook)
+    {
+        ArgumentNullException.ThrowIfNull(hook);
+        Action? previous = JournalMutationAfterFilesystemChangeHookForTest.Value;
+        JournalMutationAfterFilesystemChangeHookForTest.Value = hook;
+        return new JournalMutationAfterFilesystemChangeHookScope(previous);
+    }
+
+    private sealed class JournalMutationAfterFilesystemChangeHookScope(Action? previous)
+        : IDisposable
+    {
+        public void Dispose() => JournalMutationAfterFilesystemChangeHookForTest.Value = previous;
+    }
 
     private static void AdvanceJournalFilesGeneration(string journalPath, int maxTrackedGenerations)
     {
@@ -320,22 +405,26 @@ public static class ChapterMergeJournal
             return;
         }
 
-        if (maxTrackedGenerations > 0 && DirectoryGenerations.Count >= maxTrackedGenerations)
+        lock (DirectoryGenerationPruneSync)
         {
-            PruneDirectoryGenerations(maxTrackedGenerations);
-        }
-
-        string? directory = Path.GetDirectoryName(normalizedPath);
-        while (!string.IsNullOrEmpty(directory))
-        {
-            DirectoryGenerations.AddOrUpdate(directory, 1, static (_, current) => current + 1);
-            string? parent = Path.GetDirectoryName(directory);
-            if (string.IsNullOrEmpty(parent) || JournalPathComparer.Equals(parent, directory))
+            if (maxTrackedGenerations > 0 && DirectoryGenerations.Count >= maxTrackedGenerations)
             {
-                break;
+                PruneDirectoryGenerationsLocked();
             }
 
-            directory = parent;
+            string? directory = Path.GetDirectoryName(normalizedPath);
+            while (!string.IsNullOrEmpty(directory))
+            {
+                DirectoryGenerations.TryGetValue(directory, out long current);
+                DirectoryGenerations[directory] = current + 1;
+                string? parent = Path.GetDirectoryName(directory);
+                if (string.IsNullOrEmpty(parent) || JournalPathComparer.Equals(parent, directory))
+                {
+                    break;
+                }
+
+                directory = parent;
+            }
         }
     }
 
@@ -343,20 +432,16 @@ public static class ChapterMergeJournal
     ///     Bounds the per-directory generation map by clearing it when it reaches the cap. The
     ///     global invalidation epoch advances first so every cached enumeration entry (including
     ///     entries that observed generation zero for a directory) is invalidated together with the
-    ///     clear and cannot later validate against re-used generation values.
+    ///     clear and cannot later validate against re-used generation values. The cached
+    ///     enumerations are cleared too so evicted probes do not accumulate. Caller holds
+    ///     <see cref="DirectoryGenerationPruneSync" />.
     /// </summary>
-    private static void PruneDirectoryGenerations(int maxTrackedGenerations)
+    private static void PruneDirectoryGenerationsLocked()
     {
-        lock (DirectoryGenerationPruneSync)
-        {
-            if (maxTrackedGenerations <= 0 || DirectoryGenerations.Count < maxTrackedGenerations)
-            {
-                return;
-            }
-
-            Interlocked.Increment(ref _journalCacheInvalidationEpoch);
-            DirectoryGenerations.Clear();
-        }
+        _journalCacheInvalidationEpoch++;
+        DirectoryGenerations.Clear();
+        JournalFilesByRoot.Clear();
+        JournalFilesByDirectoryScope.Clear();
     }
 
     /// <summary>
@@ -365,8 +450,13 @@ public static class ChapterMergeJournal
     ///     generations automatically; this hook is for startup/integrity refreshes and tests that
     ///     seed raw crash files directly.
     /// </summary>
-    internal static void InvalidateJournalCache() =>
-        Interlocked.Increment(ref _journalCacheInvalidationEpoch);
+    internal static void InvalidateJournalCache()
+    {
+        lock (DirectoryGenerationPruneSync)
+        {
+            _journalCacheInvalidationEpoch++;
+        }
+    }
 
     public static string GetJournalPath(string targetPath, string operationId)
     {
@@ -432,7 +522,10 @@ public static class ChapterMergeJournal
                 stream.Flush(flushToDisk: true);
             }
 
+            AdvanceJournalFilesGeneration(journalPath);
+            JournalMutationBeforeFilesystemChangeHookForTest.Value?.Invoke();
             File.Move(tempPath, journalPath, overwrite: true);
+            JournalMutationAfterFilesystemChangeHookForTest.Value?.Invoke();
             AdvanceJournalFilesGeneration(journalPath);
         }
         catch
@@ -648,7 +741,10 @@ public static class ChapterMergeJournal
         ArgumentException.ThrowIfNullOrWhiteSpace(journalPath);
         if (File.Exists(journalPath))
         {
+            AdvanceJournalFilesGeneration(journalPath);
+            JournalMutationBeforeFilesystemChangeHookForTest.Value?.Invoke();
             File.Delete(journalPath);
+            JournalMutationAfterFilesystemChangeHookForTest.Value?.Invoke();
             AdvanceJournalFilesGeneration(journalPath);
         }
     }
@@ -676,32 +772,54 @@ public static class ChapterMergeJournal
 
         for (int attempt = 0; attempt < 3; attempt++)
         {
-            long invalidationEpoch = Volatile.Read(ref _journalCacheInvalidationEpoch);
-            long pathGeneration = CurrentPathGeneration(normalizedRoot);
-            if (
-                !forceRefresh
-                && JournalFilesByRoot.TryGetValue(
-                    normalizedRoot,
-                    out JournalEnumerationCacheEntry? cached
-                )
-                && cached.InvalidationEpoch == invalidationEpoch
-                && cached.PathGeneration == pathGeneration
-            )
+            long invalidationEpoch;
+            long pathGeneration;
+            IReadOnlyList<string>? cachedPaths = null;
+            lock (DirectoryGenerationPruneSync)
             {
-                return cached.Paths;
+                invalidationEpoch = _journalCacheInvalidationEpoch;
+                pathGeneration = CurrentPathGenerationLocked(normalizedRoot);
+                if (
+                    !forceRefresh
+                    && JournalFilesByRoot.TryGetValue(
+                        normalizedRoot,
+                        out JournalEnumerationCacheEntry? cached
+                    )
+                    && cached.InvalidationEpoch == invalidationEpoch
+                    && cached.PathGeneration == pathGeneration
+                )
+                {
+                    cachedPaths = cached.Paths;
+                }
+            }
+
+            if (cachedPaths is not null)
+            {
+                return cachedPaths;
             }
 
             IReadOnlyList<string> paths = EnumerateJournalFiles(normalizedRoot);
-            if (
-                Volatile.Read(ref _journalCacheInvalidationEpoch) == invalidationEpoch
-                && CurrentPathGeneration(normalizedRoot) == pathGeneration
-            )
+            JournalCacheAfterScanHookForTest.Value?.Invoke(normalizedRoot);
+
+            bool cacheStored = false;
+            lock (DirectoryGenerationPruneSync)
             {
-                JournalFilesByRoot[normalizedRoot] = new JournalEnumerationCacheEntry(
-                    invalidationEpoch,
-                    pathGeneration,
-                    paths
-                );
+                if (
+                    _journalCacheInvalidationEpoch == invalidationEpoch
+                    && CurrentPathGenerationLocked(normalizedRoot) == pathGeneration
+                )
+                {
+                    JournalFilesByRoot[normalizedRoot] = new JournalEnumerationCacheEntry(
+                        invalidationEpoch,
+                        pathGeneration,
+                        paths
+                    );
+                    cacheStored = true;
+                }
+            }
+
+            if (cacheStored)
+            {
                 return paths;
             }
 
@@ -1027,35 +1145,57 @@ public static class ChapterMergeJournal
         string key = normalizedDirectory + "\0" + normalizedContaining;
         for (int attempt = 0; attempt < 3; attempt++)
         {
-            long invalidationEpoch = Volatile.Read(ref _journalCacheInvalidationEpoch);
-            long pathGeneration = CurrentPathGeneration(normalizedDirectory);
-            if (
-                !forceRefresh
-                && JournalFilesByDirectoryScope.TryGetValue(
-                    key,
-                    out JournalEnumerationCacheEntry? cached
-                )
-                && cached.InvalidationEpoch == invalidationEpoch
-                && cached.PathGeneration == pathGeneration
-            )
+            long invalidationEpoch;
+            long pathGeneration;
+            IReadOnlyList<string>? cachedPaths = null;
+            lock (DirectoryGenerationPruneSync)
             {
-                return cached.Paths;
+                invalidationEpoch = _journalCacheInvalidationEpoch;
+                pathGeneration = CurrentPathGenerationLocked(normalizedDirectory);
+                if (
+                    !forceRefresh
+                    && JournalFilesByDirectoryScope.TryGetValue(
+                        key,
+                        out JournalEnumerationCacheEntry? cached
+                    )
+                    && cached.InvalidationEpoch == invalidationEpoch
+                    && cached.PathGeneration == pathGeneration
+                )
+                {
+                    cachedPaths = cached.Paths;
+                }
+            }
+
+            if (cachedPaths is not null)
+            {
+                return cachedPaths;
             }
 
             IReadOnlyList<string> paths = EnumerateJournalFilesInDirectory(
                 directory,
                 containingRoot
             );
-            if (
-                Volatile.Read(ref _journalCacheInvalidationEpoch) == invalidationEpoch
-                && CurrentPathGeneration(normalizedDirectory) == pathGeneration
-            )
+            JournalCacheAfterScanHookForTest.Value?.Invoke(normalizedDirectory);
+
+            bool cacheStored = false;
+            lock (DirectoryGenerationPruneSync)
             {
-                JournalFilesByDirectoryScope[key] = new JournalEnumerationCacheEntry(
-                    invalidationEpoch,
-                    pathGeneration,
-                    paths
-                );
+                if (
+                    _journalCacheInvalidationEpoch == invalidationEpoch
+                    && CurrentPathGenerationLocked(normalizedDirectory) == pathGeneration
+                )
+                {
+                    JournalFilesByDirectoryScope[key] = new JournalEnumerationCacheEntry(
+                        invalidationEpoch,
+                        pathGeneration,
+                        paths
+                    );
+                    cacheStored = true;
+                }
+            }
+
+            if (cacheStored)
+            {
                 return paths;
             }
 

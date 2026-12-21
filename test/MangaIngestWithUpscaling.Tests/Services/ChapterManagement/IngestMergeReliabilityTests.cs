@@ -26,6 +26,7 @@ using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Services.QuietHours;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
+using MangaIngestWithUpscaling.Tests.Services.ChapterMerging;
 using MangaIngestWithUpscaling.Tests.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -41,6 +42,7 @@ namespace MangaIngestWithUpscaling.Tests.Services.ChapterManagement;
 ///     Pins the planner/journal/held-session ingest-time merge contract against real files, a real
 ///     database, the real chapter-part merger/coordinator and the shared merge journal.
 /// </summary>
+[Collection(JournalCacheTestCollection.Name)]
 public class IngestMergeReliabilityTests : IAsyncDisposable
 {
     private readonly TestDatabase _database;

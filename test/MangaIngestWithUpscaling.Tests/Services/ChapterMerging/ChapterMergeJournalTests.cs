@@ -1103,39 +1103,52 @@ public class ChapterMergeJournalTests : IDisposable
     public async Task JournalCache_DirectoryGenerationPrune_InvalidatesCachedEmptyProbeAndStaysBounded()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        string seedDir = Path.Combine(_seriesDir, "seed");
-        Directory.CreateDirectory(seedDir);
-        string seedTarget = Path.Combine(seedDir, "Chapter 1.cbz");
-        string seedJournal = ChapterMergeJournal.GetJournalPath(seedTarget, "pruneseed");
-        await ChapterMergeJournal.WriteAsync(
-            seedJournal,
-            new ChapterMergeJournalRecord
-            {
-                OperationId = "pruneseed",
-                LibraryRoot = _root,
-                TargetFullPath = seedTarget,
-                TargetRelativePath = Path.Combine("Series", "seed", "Chapter 1.cbz"),
-            },
-            ct
-        );
-        ChapterMergeJournal.Delete(seedJournal);
+        ChapterMergeJournal.SetDirectoryGenerationForTest(_root, 1);
 
-        Assert.False(ChapterMergePendingRecovery.HasPendingJournals([_root]));
+        var metrics = new ChapterMergeJournalWalkMetrics();
+        using (ChapterMergeJournal.BeginWalkMetricsScope(metrics))
+        {
+            Assert.False(ChapterMergePendingRecovery.HasPendingJournals([_root]));
+            Assert.Equal(1, metrics.RecursiveWalkCount);
+            Assert.False(ChapterMergePendingRecovery.HasPendingJournals([_root]));
+            Assert.Equal(1, metrics.RecursiveWalkCount);
+        }
+
+        Assert.True(ChapterMergeJournal.HasCachedJournalEnumerationForTest(_root));
+
+        // Prune resets the generation map and evicts the cached probe.
+        ChapterMergeJournal.PruneDirectoryGenerationsForTest();
+        Assert.False(ChapterMergeJournal.HasCachedJournalEnumerationForTest(_root));
+
+        // Simulate reuse of generation 1 after the prune while an empty scan is in flight. If the
+        // prune did not advance the invalidation epoch, the completed empty scan would validate
+        // against the re-used generation and be cached as an empty result over the raw journal.
         string rawJournal = ChapterMergeJournal.GetJournalPath(TargetPath, "rawpruned");
-        await File.WriteAllTextAsync(rawJournal, "{}", ct);
+        ChapterMergeJournal.SetDirectoryGenerationForTest(_root, 1);
+        bool pruneInjected = false;
+        using (
+            ChapterMergeJournal.BeginJournalCacheAfterScanHookForTest(_ =>
+            {
+                if (pruneInjected)
+                {
+                    return;
+                }
 
-        // The raw journal bypassed ChapterMergeJournal.WriteAsync, so the cached empty probe is
-        // still served until a global cache invalidation happens.
-        Assert.False(ChapterMergePendingRecovery.HasPendingJournals([_root]));
+                pruneInjected = true;
+                ChapterMergeJournal.PruneDirectoryGenerationsForTest();
+                ChapterMergeJournal.SetDirectoryGenerationForTest(_root, 1);
+                File.WriteAllText(rawJournal, "{}");
+            })
+        )
+        {
+            Assert.True(ChapterMergePendingRecovery.HasPendingJournals([_root]));
+        }
 
-        int trackedBefore = ChapterMergeJournal.TrackedDirectoryGenerationCount;
-        Assert.True(trackedBefore > 0);
-        ChapterMergeJournal.AdvanceJournalFilesGenerationForTest(
-            Path.Combine(_root, "prune-trigger", "journal.json"),
-            trackedBefore
+        Assert.True(pruneInjected);
+        Assert.Contains(
+            Path.GetFullPath(rawJournal),
+            ChapterMergePendingRecovery.EnumerateJournalPaths([_root])
         );
-
-        Assert.True(ChapterMergePendingRecovery.HasPendingJournals([_root]));
 
         for (int i = 0; i < 40; i++)
         {
@@ -1146,5 +1159,82 @@ public class ChapterMergeJournalTests : IDisposable
         }
 
         Assert.InRange(ChapterMergeJournal.TrackedDirectoryGenerationCount, 1, 32);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task JournalMutation_AdvancesGenerationBeforeFilesystemChange_InvalidatesRacingCacheHit()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        ChapterMergeJournal.SetDirectoryGenerationForTest(_root, 1);
+        Assert.False(ChapterMergePendingRecovery.HasPendingJournals([_root]));
+
+        string target = TargetPath;
+        string journalPath = ChapterMergeJournal.GetJournalPath(target, "prebump");
+        ChapterMergeJournalRecord record = Record(
+            "prebump",
+            target,
+            targetPreExisted: false,
+            preHash: null,
+            postHash: Hash("new")
+        );
+
+        bool? pendingDuringWrite = null;
+        using (
+            ChapterMergeJournal.BeginJournalMutationAfterFilesystemChangeHookForTest(() =>
+                pendingDuringWrite = ChapterMergePendingRecovery.HasPendingJournals([_root])
+            )
+        )
+        {
+            await ChapterMergeJournal.WriteAsync(journalPath, record, ct);
+        }
+
+        Assert.True(pendingDuringWrite);
+        Assert.True(ChapterMergePendingRecovery.HasPendingJournals([_root]));
+
+        bool? pendingDuringDelete = null;
+        using (
+            ChapterMergeJournal.BeginJournalMutationAfterFilesystemChangeHookForTest(() =>
+                pendingDuringDelete = ChapterMergePendingRecovery.HasPendingJournals([_root])
+            )
+        )
+        {
+            ChapterMergeJournal.Delete(journalPath);
+        }
+
+        Assert.False(pendingDuringDelete);
+        Assert.False(ChapterMergePendingRecovery.HasPendingJournals([_root]));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task JournalMutation_AdvancesGenerationAfterFilesystemChange_DiscardsScanStartedBeforeMove()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        ChapterMergeJournal.SetDirectoryGenerationForTest(_root, 1);
+        Assert.False(ChapterMergePendingRecovery.HasPendingJournals([_root]));
+
+        string target = TargetPath;
+        string journalPath = ChapterMergeJournal.GetJournalPath(target, "postbump");
+        ChapterMergeJournalRecord record = Record(
+            "postbump",
+            target,
+            targetPreExisted: false,
+            preHash: null,
+            postHash: Hash("new")
+        );
+
+        bool? pendingBeforeMove = null;
+        using (
+            ChapterMergeJournal.BeginJournalMutationBeforeFilesystemChangeHookForTest(() =>
+                pendingBeforeMove = ChapterMergePendingRecovery.HasPendingJournals([_root])
+            )
+        )
+        {
+            await ChapterMergeJournal.WriteAsync(journalPath, record, ct);
+        }
+
+        Assert.False(pendingBeforeMove);
+        Assert.True(ChapterMergePendingRecovery.HasPendingJournals([_root]));
     }
 }
