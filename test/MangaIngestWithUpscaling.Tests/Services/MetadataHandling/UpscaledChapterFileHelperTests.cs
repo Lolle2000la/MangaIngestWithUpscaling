@@ -7,6 +7,7 @@ using MangaIngestWithUpscaling.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
+using MangaIngestWithUpscaling.Testing;
 using MangaIngestWithUpscaling.Tests.Helpers;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.Extensions.Logging;
@@ -3869,6 +3870,214 @@ public class UpscaledChapterFileHelperTests : IDisposable
         Assert.True(MutationGateTestSupport.Version([notRoot, upscaledRoot]) > before);
     }
 
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task TryVerifyAdoptableTargetAsync_WhenTokenCanceledBeforeOrDuringVerification_ThrowsOperationCanceled()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var fileSystem = new GenericFileSystem();
+        (Chapter chapter, string originalPath, string sourcePath, string targetPath, _) =
+            CreateAdoptionScenario("New Series", ["Old Series"]);
+        Directory.CreateDirectory(Path.GetDirectoryName(originalPath)!);
+        CreateCbz(
+            originalPath,
+            ["001.jpg", "002.jpg"],
+            ComicInfoXml("New Series", "Chapter 1", "1")
+        );
+        Directory.CreateDirectory(Path.GetDirectoryName(targetPath)!);
+        CreateCbz(
+            targetPath,
+            ["001.png", "002.png"],
+            ComicInfoXml("New Series", "Chapter 1", "1"),
+            ValidUpscalerJson
+        );
+        byte[] targetBytes = await File.ReadAllBytesAsync(targetPath, ct);
+
+        using (var preCanceled = new CancellationTokenSource())
+        {
+            preCanceled.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                UpscaledChapterFileHelper.TryVerifyAdoptableTargetAsync(
+                    fileSystem,
+                    CreateRealMetadataHandling(),
+                    _logger,
+                    chapter,
+                    sourcePath,
+                    targetPath,
+                    "New Series",
+                    ["Old Series"],
+                    preCanceled.Token
+                )
+            );
+        }
+
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var metadata = Substitute.For<IMetadataHandlingService>();
+        metadata
+            .ReadComicInfoAsync(originalPath)
+            .Returns(_ =>
+                Task.FromResult(
+                    new ComicInfoReadResult(
+                        true,
+                        new ExtractedMetadata("New Series", "Chapter 1", "1")
+                    )
+                )
+            );
+        metadata
+            .ReadComicInfoAsync(targetPath)
+            .Returns(_ =>
+            {
+                cancellation.Cancel();
+                return Task.FromException<ComicInfoReadResult>(
+                    new OperationCanceledException(cancellation.Token)
+                );
+            });
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            UpscaledChapterFileHelper.TryVerifyAdoptableTargetAsync(
+                fileSystem,
+                metadata,
+                _logger,
+                chapter,
+                sourcePath,
+                targetPath,
+                "New Series",
+                ["Old Series"],
+                cancellation.Token
+            )
+        );
+
+        Assert.True(cancellation.IsCancellationRequested);
+        Assert.False(File.Exists(sourcePath));
+        Assert.Equal(targetBytes, await File.ReadAllBytesAsync(targetPath, ct));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task TryVerifyAdoptableTargetAsync_WhenMarkerMissingAndPagesStructurallyCorrupt_ReportsMarkerFailureFirst()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var fileSystem = new GenericFileSystem();
+        var metadataHandling = CreateRealMetadataHandling();
+        (Chapter chapter, string originalPath, string sourcePath, string targetPath, _) =
+            CreateAdoptionScenario("New Series", ["Old Series"]);
+        Directory.CreateDirectory(Path.GetDirectoryName(originalPath)!);
+        CreateCbz(
+            originalPath,
+            ["001.png", "002.png"],
+            ComicInfoXml("New Series", "Chapter 1", "1")
+        );
+        Directory.CreateDirectory(Path.GetDirectoryName(targetPath)!);
+        using (ZipArchive archive = ZipFile.Open(targetPath, ZipArchiveMode.Create))
+        {
+            using (Stream entry = archive.CreateEntry("ComicInfo.xml").Open())
+            {
+                entry.Write(Encoding.UTF8.GetBytes(ComicInfoXml("New Series", "Chapter 1", "1")));
+            }
+
+            using (Stream entry = archive.CreateEntry("001.png").Open())
+            {
+                entry.Write(StructuralImageFixtures.Valid(".png", 1));
+            }
+
+            using (Stream entry = archive.CreateEntry("002.png").Open())
+            {
+                entry.Write(StructuralImageFixtures.TruncatedMidPayload(".png", 2));
+            }
+        }
+
+        (bool verified, string? reason) =
+            await UpscaledChapterFileHelper.TryVerifyAdoptableTargetAsync(
+                fileSystem,
+                metadataHandling,
+                _logger,
+                chapter,
+                sourcePath,
+                targetPath,
+                "New Series",
+                ["Old Series"],
+                ct
+            );
+
+        Assert.False(verified);
+        Assert.NotNull(reason);
+        Assert.Contains("upscaler.json", reason!, StringComparison.Ordinal);
+        Assert.DoesNotContain("unusable pages", reason, StringComparison.Ordinal);
+        Assert.False(File.Exists(sourcePath));
+        Assert.True(File.Exists(targetPath));
+    }
+
+    public static IEnumerable<object[]> RealEncoderImageAssets =>
+        [
+            new object[] { "real.png", ".png" },
+            new object[] { "real-baseline.jpg", ".jpg" },
+            new object[] { "real-progressive.jpg", ".jpg" },
+            new object[] { "real.webp", ".webp" },
+            new object[] { "real-animated.webp", ".webp" },
+            new object[] { "real.avif", ".avif" },
+            new object[] { "real.tiff", ".tiff" },
+            new object[] { "real.bmp", ".bmp" },
+        ];
+
+    [Theory]
+    [MemberData(nameof(RealEncoderImageAssets))]
+    [Trait("Category", "Unit")]
+    public async Task TryVerifyAdoptableTargetAsync_WhenTargetIsRealEncoderOutput_Passes(
+        string assetFileName,
+        string extension
+    )
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        byte[] realAssetBytes = LoadRealImageAsset(assetFileName);
+        Assert.NotEmpty(realAssetBytes);
+
+        var fileSystem = new GenericFileSystem();
+        var metadataHandling = CreateRealMetadataHandling();
+        (
+            Chapter chapter,
+            string originalPath,
+            string sourcePath,
+            string targetPath,
+            string upscaledRoot
+        ) = CreateAdoptionScenario("New Series", ["Old Series"]);
+
+        CreateAssetCbz(
+            originalPath,
+            "001.png",
+            LoadRealImageAsset("real.png"),
+            ComicInfoXml("Old Series", "Chapter 1", "1")
+        );
+        CreateAssetCbz(
+            targetPath,
+            $"001{extension}",
+            realAssetBytes,
+            ComicInfoXml("New Series", "Chapter 1", "1"),
+            ValidUpscalerJson
+        );
+
+        OriginalArchiveIndex protectedOriginals = OriginalArchiveIndex.FromEntries(
+            [new OriginalArchiveEntry(chapter.Id, originalPath)],
+            libraryRoots: [Path.Combine(_tempDir, "not_upscaled"), upscaledRoot]
+        );
+
+        (bool verified, string? reason) =
+            await UpscaledChapterFileHelper.TryVerifyAdoptableTargetAsync(
+                fileSystem,
+                metadataHandling,
+                _logger,
+                chapter,
+                sourcePath,
+                targetPath,
+                "New Series",
+                ["Old Series"],
+                ct,
+                protectedOriginals: protectedOriginals
+            );
+
+        Assert.True(verified, $"real encoder output '{assetFileName}' should verify: {reason}");
+        Assert.Null(reason);
+    }
+
     private OriginalArchiveIndex CreateVersionedIndex() =>
         OriginalArchiveIndex.FromEntries([], libraryRoots: [_tempDir]);
 
@@ -3920,6 +4129,40 @@ public class UpscaledChapterFileHelperTests : IDisposable
         return new XDocument(root).ToString(SaveOptions.DisableFormatting);
     }
 
+    private static byte[] LoadRealImageAsset(string fileName)
+    {
+        string path = Path.Combine(AppContext.BaseDirectory, "TestAssets", "RealImages", fileName);
+        Assert.True(File.Exists(path), $"missing real encoder image asset '{path}'");
+        return File.ReadAllBytes(path);
+    }
+
+    private static void CreateAssetCbz(
+        string path,
+        string pageName,
+        byte[] pageBytes,
+        string comicInfoXml,
+        string? upscalerJson = null
+    )
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        using FileStream stream = File.Create(path);
+        using var archive = new ZipArchive(stream, ZipArchiveMode.Create);
+
+        void WriteEntry(string name, byte[] content)
+        {
+            ZipArchiveEntry entry = archive.CreateEntry(name);
+            using Stream entryStream = entry.Open();
+            entryStream.Write(content);
+        }
+
+        WriteEntry(pageName, pageBytes);
+        WriteEntry("ComicInfo.xml", Encoding.UTF8.GetBytes(comicInfoXml));
+        if (upscalerJson is not null)
+        {
+            WriteEntry("upscaler.json", Encoding.UTF8.GetBytes(upscalerJson));
+        }
+    }
+
     private static void CreateCbz(
         string path,
         IReadOnlyList<string> pages,
@@ -3934,7 +4177,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
         {
             ZipArchiveEntry entry = archive.CreateEntry(page);
             using Stream entryStream = entry.Open();
-            entryStream.Write([1, 2, 3]);
+            entryStream.Write(CreateValidPageBytes(page));
         }
 
         if (comicInfoXml is not null)
@@ -3950,6 +4193,13 @@ public class UpscaledChapterFileHelperTests : IDisposable
             using Stream entryStream = entry.Open();
             entryStream.Write(Encoding.UTF8.GetBytes(upscalerJson));
         }
+    }
+
+    private static byte[] CreateValidPageBytes(string pageName)
+    {
+        string extension = Path.GetExtension(pageName).ToLowerInvariant();
+        byte variant = (byte)(pageName.Length % 251);
+        return StructuralImageFixtures.Valid(extension, variant);
     }
 
     private (

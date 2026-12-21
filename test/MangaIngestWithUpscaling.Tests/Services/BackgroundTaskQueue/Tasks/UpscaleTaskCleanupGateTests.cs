@@ -11,6 +11,7 @@ using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
+using MangaIngestWithUpscaling.Testing;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -315,7 +316,18 @@ public sealed class UpscaleTaskCleanupGateTests : IAsyncDisposable
         {
             ZipArchiveEntry entry = archive.CreateEntry(name);
             using Stream entryStream = entry.Open();
-            entryStream.Write(content);
+            if (
+                Path.GetExtension(name).ToLowerInvariant() is ".png" or ".jpg" or ".jpeg" or ".webp"
+            )
+            {
+                entryStream.Write(
+                    StructuralImageFixtures.WithPayload(Path.GetExtension(name), content)
+                );
+            }
+            else
+            {
+                entryStream.Write(content);
+            }
         }
     }
 
