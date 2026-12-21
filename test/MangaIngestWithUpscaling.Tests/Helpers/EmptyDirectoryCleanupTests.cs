@@ -277,4 +277,138 @@ public class EmptyDirectoryCleanupTests : IDisposable
         Assert.True(Directory.Exists(aliasEmpty));
         Assert.Equal(0, markCount);
     }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void DeleteEmptyParents_DeletesEmptyChainUpToProtectedRootAndMarksOnce()
+    {
+        string root = Path.Combine(_tempRoot, "library");
+        string nested = Path.Combine(root, "Series", "Volume 1");
+        Directory.CreateDirectory(nested);
+        int markCount = 0;
+
+        bool deleted = EmptyDirectoryCleanup.DeleteEmptyParents(nested, _logger, [root], () =>
+            markCount++
+        );
+
+        Assert.True(deleted);
+        Assert.False(Directory.Exists(Path.Combine(root, "Series")));
+        Assert.True(Directory.Exists(root));
+        Assert.Equal(1, markCount);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void DeleteEmptyParents_DoesNotDeleteUnrelatedEmptyDirectoryOrParentWithFiles()
+    {
+        string root = Path.Combine(_tempRoot, "library");
+        string unrelatedEmpty = Path.Combine(root, "Unrelated Empty");
+        string occupiedParent = Path.Combine(root, "Series");
+        string emptiedChild = Path.Combine(occupiedParent, "Volume 1");
+        Directory.CreateDirectory(unrelatedEmpty);
+        Directory.CreateDirectory(emptiedChild);
+        string siblingFile = Path.Combine(occupiedParent, "chapter2.cbz");
+        File.WriteAllText(siblingFile, "content");
+        int markCount = 0;
+
+        bool deleted = EmptyDirectoryCleanup.DeleteEmptyParents(emptiedChild, _logger, [root], () =>
+            markCount++
+        );
+
+        Assert.True(deleted);
+        Assert.False(Directory.Exists(emptiedChild));
+        Assert.True(Directory.Exists(occupiedParent));
+        Assert.True(File.Exists(siblingFile));
+        Assert.True(Directory.Exists(unrelatedEmpty));
+        Assert.Equal(1, markCount);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void DeleteEmptyParents_WhenStartDirectoryWasAlreadyRemoved_CleansEmptyAncestorInsideRoot()
+    {
+        string root = Path.Combine(_tempRoot, "library");
+        string seriesDirectory = Path.Combine(root, "Series");
+        Directory.CreateDirectory(seriesDirectory);
+        string alreadyRemoved = Path.Combine(seriesDirectory, "Volume 1");
+        int markCount = 0;
+
+        bool deleted = EmptyDirectoryCleanup.DeleteEmptyParents(
+            alreadyRemoved,
+            _logger,
+            [root],
+            () => markCount++
+        );
+
+        Assert.True(deleted);
+        Assert.False(Directory.Exists(seriesDirectory));
+        Assert.True(Directory.Exists(root));
+        Assert.Equal(1, markCount);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void DeleteEmptyParents_PreservesProtectedRootAncestorOutsideRootAndAliasWithoutMarking()
+    {
+        string root = Path.Combine(_tempRoot, "library");
+        Directory.CreateDirectory(root);
+        string outside = Path.Combine(_tempRoot, "outside");
+        Directory.CreateDirectory(outside);
+        int markCount = 0;
+
+        Assert.False(
+            EmptyDirectoryCleanup.DeleteEmptyParents(root, _logger, [root], () => markCount++)
+        );
+        Assert.True(Directory.Exists(root));
+
+        Assert.False(
+            EmptyDirectoryCleanup.DeleteEmptyParents(outside, _logger, [root], () => markCount++)
+        );
+        Assert.True(Directory.Exists(outside));
+
+        string alias = Path.Combine(_tempRoot, "library-alias");
+        string aliasTarget = Path.Combine(root, "empty-target");
+        Directory.CreateDirectory(aliasTarget);
+        try
+        {
+            Directory.CreateSymbolicLink(alias, root);
+        }
+        catch (Exception ex)
+            when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            Assert.Skip("Symbolic links are not supported in this environment.");
+        }
+
+        Assert.False(
+            EmptyDirectoryCleanup.DeleteEmptyParents(alias, _logger, [root], () => markCount++)
+        );
+        Assert.True(Directory.Exists(root));
+        Assert.True(Directory.Exists(aliasTarget));
+        Assert.Equal(0, markCount);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void DeleteEmptyParents_PreservesNonEmptyAndSafetyArtifactDirectories()
+    {
+        string root = Path.Combine(_tempRoot, "library");
+        string withArtifact = Path.Combine(root, "Series", "Artifact");
+        Directory.CreateDirectory(withArtifact);
+        string artifact = Path.Combine(
+            withArtifact,
+            $"{TempSiblingPath.DeleteQuarantinePrefix}0123456789abcdef.tmp"
+        );
+        File.WriteAllText(artifact, "recovery bytes");
+        int markCount = 0;
+
+        Assert.False(
+            EmptyDirectoryCleanup.DeleteEmptyParents(withArtifact, _logger, [root], () =>
+                markCount++
+            )
+        );
+        Assert.True(Directory.Exists(withArtifact));
+        Assert.True(Directory.Exists(Path.Combine(root, "Series")));
+        Assert.True(File.Exists(artifact));
+        Assert.Equal(0, markCount);
+    }
 }

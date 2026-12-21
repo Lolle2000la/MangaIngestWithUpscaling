@@ -67,6 +67,10 @@ public partial class LibraryIntegrityChecker
                 scanCache: scanCache
             );
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             logger.LogWarning(
@@ -274,6 +278,12 @@ public partial class LibraryIntegrityChecker
                             journalIndex
                         ) || anyChanges;
                 }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    DetachUncertainTrackedChapters(orphanContext);
+                    snapshot.MarkDirty();
+                    throw;
+                }
                 catch (Exception ex)
                 {
                     DetachUncertainTrackedChapters(orphanContext);
@@ -298,6 +308,12 @@ public partial class LibraryIntegrityChecker
                             group.OriginalChapter?.FileName ?? group.UpscaledChapter?.FileName,
                             cancellationToken
                         );
+                    }
+                    catch (OperationCanceledException)
+                        when (cancellationToken.IsCancellationRequested)
+                    {
+                        snapshot.MarkDirty();
+                        throw;
                     }
                     catch
                     {
@@ -366,6 +382,10 @@ public partial class LibraryIntegrityChecker
                 found.Add(foundChapter);
             }
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             logger.LogError(
@@ -388,6 +408,7 @@ public partial class LibraryIntegrityChecker
             .Any(segment =>
                 segment.StartsWith(TempSiblingPath.SafetyTempPrefix, StringComparison.Ordinal)
                 || TempSiblingPath.IsReplacementName(segment)
+                || TempSiblingPath.IsLegacyPartialName(segment)
             );
 
     private async Task EnsureDeferredUpscalerProfileDetectedAsync(
@@ -1005,6 +1026,30 @@ public partial class LibraryIntegrityChecker
         }
     }
 
+    private static void DetachAddedChapterBestEffort(
+        ApplicationDbContext context,
+        Chapter? addedChapter
+    )
+    {
+        if (addedChapter is null)
+        {
+            return;
+        }
+
+        try
+        {
+            if (context.Entry(addedChapter).State != EntityState.Detached)
+            {
+                context.Entry(addedChapter).State = EntityState.Detached;
+            }
+        }
+        catch
+        {
+            // Best effort; the caller also detaches uncertain tracked chapters and
+            // refreshes the snapshot keys from fresh database rows.
+        }
+    }
+
     private static void DetachUncertainTrackedChapters(ApplicationDbContext context)
     {
         try
@@ -1049,6 +1094,11 @@ public partial class LibraryIntegrityChecker
             // chapter row instead of reloading the whole snapshot.
             context.Entry(chapter).State = EntityState.Detached;
             await snapshot.RefreshChapterByIdAsync(context, library, chapter.Id, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            snapshot.MarkDirty();
+            throw;
         }
         catch
         {
@@ -1337,6 +1387,10 @@ public partial class LibraryIntegrityChecker
 
             return true;
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             logger.LogDebug(
@@ -1406,6 +1460,10 @@ public partial class LibraryIntegrityChecker
                 logger
             );
             return decision.Action != ArchiveMutationDecision.Proceed;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -1741,9 +1799,12 @@ public partial class LibraryIntegrityChecker
                 {
                     if (orphanSourceDiffers)
                     {
-                        // Deleting a duplicate archive requires byte-for-byte identity with the
-                        // preserved canonical target; page-name equality alone authorizes a move,
-                        // never a delete.
+                        // In this already-upscaled branch a byte-identical orphan is deleted
+                        // through the duplicate protocol below; a differing-byte orphan is deleted
+                        // only through the semantic path, which requires confident unique
+                        // association, proven distinct path identity, and strong verification of
+                        // the preserved canonical target before and after quarantining the source.
+                        // Page-name equality alone authorizes a move, never either delete.
                         if (associationConfident && identical)
                         {
                             if (
@@ -1783,14 +1844,77 @@ public partial class LibraryIntegrityChecker
                         }
                         else if (!identical)
                         {
-                            logger.LogWarning(
-                                "Preserving both upscaled archives for chapter '{FileName}' ({ChapterId}): orphan source '{SourcePath}' differs byte-wise from canonical target '{CanonicalPath}' (page comparison: {TargetValid}). Deleting a duplicate requires byte-identical content.",
-                                chapter.FileName,
-                                chapter.Id,
-                                orphanUpscaledSource,
-                                canonicalUpscaledPath,
-                                targetValid
+                            PathIdentity orphanIdentity = ArchiveFileSafety.ClassifyPathIdentity(
+                                orphanUpscaledSource!,
+                                canonicalUpscaledPath
                             );
+                            if (
+                                associationConfident
+                                && uniqueFileNameMatch
+                                && orphanIdentity == PathIdentity.Different
+                            )
+                            {
+                                // Differing metadata/zip bytes are historical drift; the canonical
+                                // target is accepted only after strong verification, and the
+                                // guarded helper verifies it again after quarantining the source.
+                                string originalForComparison = Path.Combine(
+                                    library.NotUpscaledLibraryPath,
+                                    chapter.RelativePath
+                                );
+                                GuardedArchiveDeleteOutcome outcome =
+                                    await TryDeleteSupersededUpscaledSourceGuardedAsync(
+                                        orphanUpscaledSource!,
+                                        canonicalUpscaledPath,
+                                        context,
+                                        library,
+                                        scanCache,
+                                        chapter,
+                                        manga,
+                                        mangaTitles,
+                                        originalForComparison,
+                                        "superseded upscaled orphan cleanup",
+                                        cancellationToken
+                                    );
+                                if (outcome.Deleted)
+                                {
+                                    logger.LogInformation(
+                                        "Deleted superseded upscaled orphan file '{SourcePath}' for chapter '{FileName}' ({ChapterId}) because canonical target '{CanonicalPath}' passed strong verification (differing metadata/zip bytes no longer block deletion).",
+                                        orphanUpscaledSource,
+                                        chapter.FileName,
+                                        chapter.Id,
+                                        canonicalUpscaledPath
+                                    );
+                                    changed = true;
+                                }
+                                else
+                                {
+                                    logger.LogWarning(
+                                        "Preserving both upscaled archives for chapter '{FileName}' ({ChapterId}): orphan source '{SourcePath}' differs byte-wise from canonical target '{CanonicalPath}'; {Reason}.",
+                                        chapter.FileName,
+                                        chapter.Id,
+                                        orphanUpscaledSource,
+                                        canonicalUpscaledPath,
+                                        outcome.Reason
+                                            ?? "the guarded semantic deletion was refused without a reason"
+                                    );
+                                }
+                            }
+                            else
+                            {
+                                string ineligibleReason =
+                                    !associationConfident
+                                        ? "its series association is not unambiguous"
+                                    : !uniqueFileNameMatch ? "the filename match is not unique"
+                                    : $"its path identity could not be proven distinct from the canonical target ({orphanIdentity})";
+                                logger.LogWarning(
+                                    "Preserving both upscaled archives for chapter '{FileName}' ({ChapterId}): orphan source '{SourcePath}' differs byte-wise from canonical target '{CanonicalPath}' and {IneligibleReason}. Deleting a duplicate requires byte-identical content or a strongly verified canonical target.",
+                                    chapter.FileName,
+                                    chapter.Id,
+                                    orphanUpscaledSource,
+                                    canonicalUpscaledPath,
+                                    ineligibleReason
+                                );
+                            }
                         }
                         else
                         {
@@ -1830,8 +1954,13 @@ public partial class LibraryIntegrityChecker
                     {
                         if (orphanSourceDiffers)
                         {
-                            // Adopting a page-verified canonical target is safe, but deleting the
-                            // source is only allowed when it is byte-identical to the target.
+                            // Adopting a page-verified canonical target is safe, and this adoption
+                            // branch deletes the orphan source only when it is byte-identical to
+                            // that target. A differing-byte source is preserved here: adoption
+                            // marks the chapter upscaled, so a later existing-upscaled scan can
+                            // delete it through the semantic superseded-source path only after
+                            // strong verification of the canonical target and a confident unique
+                            // association.
                             if (associationConfident && identical)
                             {
                                 if (
@@ -1872,7 +2001,7 @@ public partial class LibraryIntegrityChecker
                             else if (!identical)
                             {
                                 logger.LogWarning(
-                                    "Preserving upscaled source '{SourcePath}' while adopting canonical upscale '{CanonicalPath}' for chapter '{FileName}' ({ChapterId}) because the files are not byte-identical. Deleting a duplicate requires byte-identical content.",
+                                    "Preserving upscaled source '{SourcePath}' while adopting canonical upscale '{CanonicalPath}' for chapter '{FileName}' ({ChapterId}) because the files are not byte-identical; this scan only removes byte-identical duplicates, and a later scan may remove this superseded source only after strong verification of the canonical target.",
                                     orphanUpscaledSource,
                                     canonicalUpscaledPath,
                                     chapter.FileName,
@@ -2196,6 +2325,10 @@ public partial class LibraryIntegrityChecker
             {
                 chapter.UpscalerProfileId = upscalerProfile.Id;
             }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -2892,23 +3025,14 @@ public partial class LibraryIntegrityChecker
 
             return OrphanChapterCreationOutcome.Created;
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            DetachAddedChapterBestEffort(context, addedChapter);
+            throw;
+        }
         catch (Exception ex)
         {
-            if (addedChapter is not null)
-            {
-                try
-                {
-                    if (context.Entry(addedChapter).State != EntityState.Detached)
-                    {
-                        context.Entry(addedChapter).State = EntityState.Detached;
-                    }
-                }
-                catch
-                {
-                    // Best effort; the caller also detaches uncertain tracked chapters and
-                    // refreshes the snapshot keys from fresh database rows.
-                }
-            }
+            DetachAddedChapterBestEffort(context, addedChapter);
 
             logger.LogError(
                 ex,

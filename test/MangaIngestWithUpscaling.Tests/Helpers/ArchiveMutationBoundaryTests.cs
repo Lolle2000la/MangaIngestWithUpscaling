@@ -3491,6 +3491,191 @@ public class ArchiveMutationBoundaryTests : IDisposable
         Assert.False(LibraryArchiveMutationGate.IsTracked(root));
     }
 
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task MoveFileWithHeldLibraryGateAsync_WithPreserveProtectedOriginalsOnVerifiedSuccess_LeavesSnapshotCurrent()
+    {
+        string root = CreateLibraryRoot("preserve-held-move");
+        string original = CreateFileUnderRoot(
+            root,
+            Path.Combine("Series", "Original.cbz"),
+            "original"u8.ToArray()
+        );
+        Chapter chapter = CreateVersionedChapter(root, 1, "Series", "Original.cbz");
+        OriginalArchiveIndex index = OriginalArchiveIndex
+            .FromSingleChapter(chapter, root)
+            .WithEntries([new OriginalArchiveEntry(1, original)]);
+        string source = CreateFileUnderRoot(
+            root,
+            Path.Combine("Series", "Source.cbz"),
+            "source"u8.ToArray()
+        );
+        string target = Path.Combine(root, "Series", "Target.cbz");
+        await using LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
+            [root],
+            TestContext.Current.CancellationToken
+        );
+
+        ArchiveDecision decision = await ArchiveMutationBoundary
+            .MoveFileWithHeldLibraryGateAsync(
+                held,
+                new GenericFileSystem(),
+                source,
+                target,
+                root,
+                _logger,
+                index,
+                ownerChapterId: 1,
+                operationTargetsOwnOriginal: false,
+                cancellationToken: TestContext.Current.CancellationToken,
+                invalidateProtectedOriginals: true,
+                preserveProtectedOriginalsOnVerifiedSuccess: true
+            )
+            .WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+        Assert.Equal(ArchiveMutationDecision.Proceed, decision.Action);
+        Assert.False(index.IsStale);
+        Assert.Null(index.GetMutationStaleReason());
+        Assert.False(File.Exists(source));
+        Assert.True(File.Exists(target));
+        Assert.True(LibraryArchiveMutationGate.IsTracked(root));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task MoveFileWithHeldLibraryGateAsync_DefaultInvalidatesProtectedOriginalsOnVerifiedSuccess()
+    {
+        string root = CreateLibraryRoot("invalidate-held-move");
+        string original = CreateFileUnderRoot(
+            root,
+            Path.Combine("Series", "Original.cbz"),
+            "original"u8.ToArray()
+        );
+        Chapter chapter = CreateVersionedChapter(root, 1, "Series", "Original.cbz");
+        OriginalArchiveIndex index = OriginalArchiveIndex
+            .FromSingleChapter(chapter, root)
+            .WithEntries([new OriginalArchiveEntry(1, original)]);
+        string source = CreateFileUnderRoot(
+            root,
+            Path.Combine("Series", "Source.cbz"),
+            "source"u8.ToArray()
+        );
+        string target = Path.Combine(root, "Series", "Target.cbz");
+        await using LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
+            [root],
+            TestContext.Current.CancellationToken
+        );
+
+        ArchiveDecision decision = await ArchiveMutationBoundary
+            .MoveFileWithHeldLibraryGateAsync(
+                held,
+                new GenericFileSystem(),
+                source,
+                target,
+                root,
+                _logger,
+                index,
+                ownerChapterId: 1,
+                operationTargetsOwnOriginal: false,
+                cancellationToken: TestContext.Current.CancellationToken
+            )
+            .WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+        Assert.Equal(ArchiveMutationDecision.Proceed, decision.Action);
+        Assert.True(index.IsStale);
+        Assert.False(File.Exists(source));
+        Assert.True(File.Exists(target));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task PublishStagedArchiveAsync_WithHeldLibraryBatch_PublishesWithoutDisposingBatchOrInvalidatingSnapshot()
+    {
+        string root = CreateLibraryRoot("publish-held");
+        string staged = CreateFileUnderRoot(
+            root,
+            Path.Combine("up", "staged.cbz"),
+            "new"u8.ToArray()
+        );
+        string destination = Path.Combine(root, "up", "final.cbz");
+        OriginalArchiveEntry[] entries = [];
+        OriginalArchiveIndex index = OriginalArchiveIndex.FromEntries(
+            entries,
+            libraryRoots: [root]
+        );
+        await using LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
+            [root],
+            TestContext.Current.CancellationToken
+        );
+        var request = new ArchivePublishRequest(staged, destination, root, index, 1, (_, _) =>
+            Task.FromResult(ArchivePublishTargetDecision.AdoptExisting())
+        );
+
+        UpscaledFileReconciliationResult result =
+            await ArchiveMutationBoundary.PublishStagedArchiveAsync(
+                request,
+                new GenericFileSystem(),
+                _logger,
+                TestContext.Current.CancellationToken,
+                heldLibraryBatch: held
+            );
+
+        Assert.True(result.IsSatisfied);
+        Assert.Equal(UpscaledReconciliationStatus.Success, result.Status);
+        Assert.Equal(destination, result.FinalPath);
+        Assert.False(File.Exists(staged));
+        Assert.True(File.Exists(destination));
+        Assert.False(held.IsDisposed);
+        Assert.True(LibraryArchiveMutationGate.IsTracked(root));
+        Assert.Equal(1, LibraryArchiveMutationGate.ReferencesFor(root));
+        Assert.True(held.MutationStarted);
+        Assert.False(index.IsStale);
+        Assert.Null(index.GetMutationStaleReason());
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task PublishStagedArchiveAsync_WithHeldLibraryBatchNotCoveringRoot_RefusesWithoutMutation()
+    {
+        string root = CreateLibraryRoot("publish-held-uncovered");
+        string otherRoot = CreateLibraryRoot("publish-held-other");
+        string staged = CreateFileUnderRoot(
+            root,
+            Path.Combine("up", "staged.cbz"),
+            "new"u8.ToArray()
+        );
+        string destination = Path.Combine(root, "up", "final.cbz");
+        OriginalArchiveEntry[] entries = [];
+        OriginalArchiveIndex index = OriginalArchiveIndex.FromEntries(
+            entries,
+            libraryRoots: [root]
+        );
+        await using LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
+            [otherRoot],
+            TestContext.Current.CancellationToken
+        );
+        var request = new ArchivePublishRequest(staged, destination, root, index, 1, (_, _) =>
+            Task.FromResult(ArchivePublishTargetDecision.AdoptExisting())
+        );
+
+        UpscaledFileReconciliationResult result =
+            await ArchiveMutationBoundary.PublishStagedArchiveAsync(
+                request,
+                new GenericFileSystem(),
+                _logger,
+                TestContext.Current.CancellationToken,
+                heldLibraryBatch: held
+            );
+
+        Assert.Equal(UpscaledReconciliationStatus.Refused, result.Status);
+        Assert.False(result.IsSatisfied);
+        Assert.Contains("does not cover", result.Reason ?? string.Empty);
+        Assert.True(File.Exists(staged));
+        Assert.False(File.Exists(destination));
+        Assert.False(held.IsDisposed);
+        Assert.False(LibraryArchiveMutationGate.IsTracked(root));
+    }
+
     private Chapter CreateVersionedChapter(
         string root,
         int chapterId = 1,

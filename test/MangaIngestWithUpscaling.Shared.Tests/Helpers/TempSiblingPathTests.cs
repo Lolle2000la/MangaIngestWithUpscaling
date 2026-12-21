@@ -263,6 +263,181 @@ public class TempSiblingPathTests : IDisposable
         Assert.False(TempSiblingPath.ContainsSafetyArtifact(withoutArtifact));
     }
 
+    [Theory]
+    [InlineData("Chapter 5.part-39118daa238c46e1a56fd368d89d1a76.cbz")]
+    [InlineData("Series 1.dots in stem.part-39118daa238c46e1a56fd368d89d1a76.cbz")]
+    [InlineData("Chapter 5.part-39118DAA238C46E1A56FD368D89D1A76.cbz")]
+    [InlineData(".part-39118daa238c46e1a56fd368d89d1a76.cbz")]
+    [InlineData("Page.part-39118daa238c46e1a56fd368d89d1a76.png")]
+    public void IsLegacyPartialName_MatchesLegacyStagingShape(string name)
+    {
+        Assert.True(TempSiblingPath.IsLegacyPartialName(name));
+    }
+
+    [Theory]
+    [InlineData("Chapter 5.part-39118daa238c46e1a56fd368d89d1a76.cbz.tmp")]
+    [InlineData(".part-39118daa238c46e1a56fd368d89d1a76.cbz.tmp")]
+    [InlineData("Chapter.part-123.cbz")]
+    [InlineData("Chapter.part-39118daa238c46e1a56fd368d89d1a7.cbz")]
+    [InlineData("Chapter.part-39118daa238c46e1a56fd368d89d1a766.cbz")]
+    [InlineData("Chapter.part-39118daa238c46e1a56fd368d89d1a7g.cbz")]
+    [InlineData("Chapter.part-39118daa238c46e1a56fd368d89d1a76")]
+    [InlineData("Chapter.part-39118daa238c46e1a56fd368d89d1a76.")]
+    [InlineData("Chapter.part-39118daa238c46e1a56fd368d89d1a76.tar.gz")]
+    [InlineData("Chapter 5.cbz")]
+    [InlineData(".miwu-backup-0123456789abcdef.cbz")]
+    public void IsLegacyPartialName_RejectsNonLegacyNames(string name)
+    {
+        Assert.False(TempSiblingPath.IsLegacyPartialName(name));
+    }
+
+    [Theory]
+    [InlineData("Chapter 5.part-39118daa238c46e1a56fd368d89d1a76.cbz", "Chapter 5.cbz")]
+    [InlineData("Chapter 5.part-39118DAA238C46E1A56FD368D89D1A76.CBZ", "Chapter 5.cbz")]
+    [InlineData(
+        "Series 1.dots in stem.part-39118daa238c46e1a56fd368d89d1a76.cbz",
+        "Series 1.dots in stem.cbz"
+    )]
+    public void TryGetLegacyPartialCanonicalSiblingName_DerivesCanonicalChapterSibling(
+        string name,
+        string expected
+    )
+    {
+        Assert.True(
+            TempSiblingPath.TryGetLegacyPartialCanonicalSiblingName(name, out string canonical)
+        );
+        Assert.Equal(expected, canonical);
+    }
+
+    [Theory]
+    [InlineData(".part-39118daa238c46e1a56fd368d89d1a76.cbz")]
+    [InlineData("Page.part-39118daa238c46e1a56fd368d89d1a76.png")]
+    [InlineData("Chapter 5.part-39118daa238c46e1a56fd368d89d1a76.cbz.tmp")]
+    [InlineData("Chapter.part-123.cbz")]
+    [InlineData("Chapter 5.cbz")]
+    [InlineData(".miwu-backup-0123456789abcdef.cbz")]
+    public void TryGetLegacyPartialCanonicalSiblingName_RejectsNonChapterLegacyNames(string name)
+    {
+        Assert.False(
+            TempSiblingPath.TryGetLegacyPartialCanonicalSiblingName(name, out string canonical)
+        );
+        Assert.Equal(string.Empty, canonical);
+    }
+
+    [Fact]
+    public void IsLegacyPartialName_DoesNotMatchCurrentStagingPath()
+    {
+        string current = Path.GetFileName(
+            OnnxUpscaleEngine.PartialPath(Path.Combine(_tempRoot, "Chapter 5.cbz"))
+        );
+
+        Assert.False(TempSiblingPath.IsLegacyPartialName(current));
+        Assert.True(TempSiblingPath.IsReplacementName(current));
+    }
+
+    [Fact]
+    public void DeleteStaleSiblings_NeverDeletesLegacyPartialStagingFile()
+    {
+        string directory = Path.Combine(_tempRoot, "upscaled", "Series");
+        Directory.CreateDirectory(directory);
+        string legacy = Path.Combine(
+            directory,
+            "Chapter 5.part-39118daa238c46e1a56fd368d89d1a76.cbz"
+        );
+        byte[] bytes = [0x50, 0x4B, 0x03, 0x04];
+        File.WriteAllBytes(legacy, bytes);
+        File.SetLastWriteTimeUtc(legacy, DateTime.UtcNow - TimeSpan.FromDays(2));
+
+        TempSiblingPath.DeleteStaleSiblings(directory, _logger);
+
+        Assert.True(File.Exists(legacy));
+        Assert.Equal(bytes, File.ReadAllBytes(legacy));
+        Assert.False(TempSiblingPath.IsReplacementName(Path.GetFileName(legacy)));
+    }
+
+    [Fact]
+    public void SweepStaleRootAliasProbes_PreservesAgedLegacyPartialStagingFile()
+    {
+        string directory = Path.Combine(_tempRoot, "root");
+        Directory.CreateDirectory(directory);
+        string legacy = Path.Combine(
+            directory,
+            "Chapter 5.part-39118daa238c46e1a56fd368d89d1a76.cbz"
+        );
+        byte[] bytes = [0x50, 0x4B, 0x03, 0x04];
+        File.WriteAllBytes(legacy, bytes);
+        File.SetLastWriteTimeUtc(legacy, DateTime.UtcNow - TimeSpan.FromDays(2));
+
+        TempSiblingPath.SweepStaleRootAliasProbes(directory, _logger);
+
+        Assert.True(File.Exists(legacy));
+        Assert.Equal(bytes, File.ReadAllBytes(legacy));
+    }
+
+    [Fact]
+    public void ContainsSafetyArtifact_IsTrueForLegacyPartialStagingFile()
+    {
+        string directory = Path.Combine(_tempRoot, "with_legacy_partial");
+        Directory.CreateDirectory(directory);
+        string legacy = Path.Combine(
+            directory,
+            "Chapter 5.part-39118daa238c46e1a56fd368d89d1a76.cbz"
+        );
+        File.WriteAllBytes(legacy, [0x50, 0x4B, 0x03, 0x04]);
+
+        Assert.True(TempSiblingPath.ContainsSafetyArtifact(directory));
+        Assert.True(File.Exists(legacy));
+    }
+
+    [Theory]
+    [InlineData(".miwu-upscale-0123456789abcdef0123456789abcdef.cbz", true)]
+    [InlineData(".miwu-upscale-0123456789abcdef0123456789abcdef.source.cbz", true)]
+    [InlineData(".miwu-staged-0123456789abcdef0123456789abcdef.cbz", false)]
+    [InlineData(".miwu-backup-0123456789abcdef0123456789abcdef.cbz", false)]
+    [InlineData("chapter.cbz", false)]
+    [InlineData(".miwu-upscale", false)]
+    public void IsUpscaleRunArtifactName_MatchesOnlyRunOwnedPrefix(string name, bool expected)
+    {
+        Assert.Equal(expected, TempSiblingPath.IsUpscaleRunArtifactName(name));
+    }
+
+    [Fact]
+    public void DeleteStaleSiblings_PreservesUpscaleRunArtifactsWithoutWarning()
+    {
+        string directory = Path.Combine(_tempRoot, "upscaled_root");
+        Directory.CreateDirectory(directory);
+        string staging = Path.Combine(
+            directory,
+            ".miwu-upscale-0123456789abcdef0123456789abcdef.cbz"
+        );
+        string snapshot = Path.Combine(
+            directory,
+            ".miwu-upscale-0123456789abcdef0123456789abcdef.source.cbz"
+        );
+        File.WriteAllText(staging, "staging");
+        File.WriteAllText(snapshot, "snapshot");
+        DateTime old = DateTime.UtcNow - TimeSpan.FromDays(2);
+        File.SetLastWriteTimeUtc(staging, old);
+        File.SetLastWriteTimeUtc(snapshot, old);
+        var logger = new CapturingLogger();
+
+        TempSiblingPath.DeleteStaleSiblings(directory, logger);
+
+        // They are private run-owned transient artifacts, never swept and never surfaced as
+        // preserved safety artifacts (an upscale may be active without holding the library gate).
+        Assert.True(File.Exists(staging));
+        Assert.True(File.Exists(snapshot));
+        Assert.Equal("staging", File.ReadAllText(staging));
+        Assert.Equal("snapshot", File.ReadAllText(snapshot));
+        Assert.DoesNotContain(logger.Entries, e =>
+            e.Level == LogLevel.Warning
+            && (
+                e.Message.Contains(staging, StringComparison.Ordinal)
+                || e.Message.Contains(snapshot, StringComparison.Ordinal)
+            )
+        );
+    }
+
     private sealed class CapturingLogger : ILogger
     {
         public List<(LogLevel Level, string Message)> Entries { get; } = [];

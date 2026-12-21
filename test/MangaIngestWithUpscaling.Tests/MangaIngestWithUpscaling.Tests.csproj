@@ -40,6 +40,18 @@
     <Using Include="Xunit" />
   </ItemGroup>
   <ItemGroup>
+    <Compile
+      Include="..\MangaIngestWithUpscaling.Shared.Tests\Testing\StructuralImageFixtures.cs"
+      Link="Testing\StructuralImageFixtures.cs"
+    />
+    <Content
+      Include="..\MangaIngestWithUpscaling.Shared.Tests\TestAssets\RealImages\**\*"
+      Link="TestAssets\RealImages\%(RecursiveDir)%(Filename)%(Extension)"
+    >
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="..\..\src\MangaIngestWithUpscaling\MangaIngestWithUpscaling.csproj" />
     <ProjectReference Include="..\..\src\MangaIngestWithUpscaling.Shared\MangaIngestWithUpscaling.Shared.csproj" />
     <ProjectReference

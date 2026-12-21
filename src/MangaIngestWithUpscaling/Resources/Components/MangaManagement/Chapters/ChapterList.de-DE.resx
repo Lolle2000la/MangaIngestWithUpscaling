@@ -337,4 +337,22 @@
   <data name="Tooltip_RevertMerged" xml:space="preserve">
     <value>Dieses zusammengeführte Kapitel in seine ursprünglichen Teile zurücksetzen</value>
   </data>
+  <data name="ChapterRename_Started" xml:space="preserve">
+    <value>Benenne {0} um...</value>
+  </data>
+  <data name="ChapterRename_File" xml:space="preserve">
+    <value>Benenne Datei {0} um...</value>
+  </data>
+  <data name="ChapterRename_Cancelling" xml:space="preserve">
+    <value>Umbenennung wird abgebrochen...</value>
+  </data>
+  <data name="Button_CancelRename" xml:space="preserve">
+    <value>Abbrechen</value>
+  </data>
+  <data name="Snackbar_RenameCancelled" xml:space="preserve">
+    <value>Kapitel-Umbenennung abgebrochen.</value>
+  </data>
+  <data name="Snackbar_RenameRecovery_Failure" xml:space="preserve">
+    <value>Die Umbenennung von {0} wurde abgebrochen, aber der gespeicherte Kapitelzustand konnte nicht neu geladen werden. Überprüfen Sie die Kapitelmetadaten, bevor Sie es erneut versuchen.</value>
+  </data>
 </root>

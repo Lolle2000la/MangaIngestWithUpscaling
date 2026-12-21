@@ -5,6 +5,7 @@ using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using Microsoft.Extensions.Logging.Abstractions;
+using NSubstitute;
 
 namespace MangaIngestWithUpscaling.Tests.Helpers;
 
@@ -335,9 +336,12 @@ public class ArchiveMutationBoundaryMetadataTests : IDisposable
 
     [Fact]
     [Trait("Category", "Unit")]
-    public async Task EnsureSeriesMetadataAsync_WithStubServiceAndNonexistentArchiveUnsupportedReadback_ReturnsFailedWithoutCreatingFile()
+    public async Task EnsureSeriesMetadataAsync_WithStubServiceAndRealArchiveUnsupportedReadback_ReturnsFailed()
     {
-        string path = Path.Combine(_tempDir, "StubSeries", "missing.cbz");
+        string path = CreateCbz(
+            "StubSeries/unsupported-readback.cbz",
+            new ExtractedMetadata("Old Series", "Chapter 5", "5")
+        );
         var stale = new StatefulMetadataService(
             new Dictionary<string, ExtractedMetadata>
             {
@@ -361,14 +365,17 @@ public class ArchiveMutationBoundaryMetadataTests : IDisposable
         Assert.Contains("could not be confirmed", result.Reason);
         Assert.Contains("ReadbackUnsupported", result.Reason);
         Assert.Equal(1, stale.WriteCount);
-        Assert.False(File.Exists(path));
+        Assert.True(File.Exists(path));
     }
 
     [Fact]
     [Trait("Category", "Unit")]
-    public async Task EnsureSeriesMetadataAsync_WithStubServiceAndNonexistentArchiveDefaultReadback_ReturnsFailedWithoutCreatingFile()
+    public async Task EnsureSeriesMetadataAsync_WithStubServiceAndRealArchiveDefaultReadback_ReturnsFailed()
     {
-        string path = Path.Combine(_tempDir, "StubSeries", "missing-default.cbz");
+        string path = CreateCbz(
+            "StubSeries/default-readback.cbz",
+            new ExtractedMetadata("Old Series", "Chapter 5", "5")
+        );
         var stale = new StatefulMetadataService(
             new Dictionary<string, ExtractedMetadata>
             {
@@ -392,14 +399,17 @@ public class ArchiveMutationBoundaryMetadataTests : IDisposable
         Assert.Contains("could not be confirmed", result.Reason);
         Assert.Contains("ReadbackUnavailable", result.Reason);
         Assert.Equal(1, stale.WriteCount);
-        Assert.False(File.Exists(path));
+        Assert.True(File.Exists(path));
     }
 
     [Fact]
     [Trait("Category", "Unit")]
-    public async Task EnsureSeriesMetadataAsync_WithStubServiceAndNonexistentArchiveConfirmedReadback_ReturnsUpdated()
+    public async Task EnsureSeriesMetadataAsync_WithStubServiceAndRealArchiveConfirmedReadback_ReturnsUpdated()
     {
-        string path = Path.Combine(_tempDir, "StubSeries", "missing-confirmed.cbz");
+        string path = CreateCbz(
+            "StubSeries/confirmed-readback.cbz",
+            new ExtractedMetadata("Old Series", "Chapter 5", "5")
+        );
         var confirmed = new StatefulMetadataService(
             new Dictionary<string, ExtractedMetadata>
             {
@@ -420,6 +430,377 @@ public class ArchiveMutationBoundaryMetadataTests : IDisposable
         Assert.Equal(MetadataEnsureStatus.Updated, result.Status);
         Assert.True(result.IsSatisfied);
         Assert.Equal(1, confirmed.WriteCount);
+        Assert.True(File.Exists(path));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task EnsureSeriesMetadataAsync_WithCachedUnchangedMetadata_ReturnsAlreadyCorrectWithoutMetadataCallsOrWrites()
+    {
+        string path = Path.Combine(_tempDir, "CachedSeries", "unchanged.cbz");
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        await File.WriteAllBytesAsync(
+            path,
+            "archive-bytes"u8.ToArray(),
+            TestContext.Current.CancellationToken
+        );
+        var metadata = Substitute.For<IMetadataHandlingService>();
+
+        MetadataEnsureResult result = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
+            metadata,
+            NullLogger.Instance,
+            path,
+            "Series",
+            TestContext.Current.CancellationToken,
+            protectedOriginals: CreateVersionedIndex(),
+            libraryRoots: [_tempDir],
+            existingMetadata: new ExtractedMetadata("Series", "Chapter 5", "5")
+        );
+
+        Assert.Equal(MetadataEnsureStatus.AlreadyCorrect, result.Status);
+        Assert.True(result.IsSatisfied);
+        await metadata.DidNotReceiveWithAnyArgs().GetSeriesAndTitleFromComicInfoAsync(default!);
+        await metadata
+            .DidNotReceiveWithAnyArgs()
+            .WriteComicInfoAsync(default(string)!, default(ExtractedMetadata)!);
+        await metadata.DidNotReceiveWithAnyArgs().ReadComicInfoAsync(default!);
+        Assert.True(File.Exists(path));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task EnsureSeriesMetadataAsync_WithSubstituteServiceAndCachedUnchangedMetadataMissingArchive_ReturnsFailedWithoutMetadataCalls()
+    {
+        // The missing-archive guard must fail closed for every IMetadataHandlingService
+        // implementation, not only MetadataHandlingService: a decorator or substitute that
+        // simulates a file system may not report success for an archive that does not exist.
+        string path = Path.Combine(_tempDir, "DecoratorSeries", "missing-cached.cbz");
+        var metadata = Substitute.For<IMetadataHandlingService>();
+
+        MetadataEnsureResult result = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
+            metadata,
+            NullLogger.Instance,
+            path,
+            "Series",
+            TestContext.Current.CancellationToken,
+            protectedOriginals: CreateVersionedIndex(),
+            libraryRoots: [_tempDir],
+            existingMetadata: new ExtractedMetadata("Series", "Chapter 5", "5")
+        );
+
+        Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
+        Assert.False(result.IsSatisfied);
+        Assert.Contains("does not exist", result.Reason);
+        await metadata.DidNotReceiveWithAnyArgs().GetSeriesAndTitleFromComicInfoAsync(default!);
+        await metadata
+            .DidNotReceiveWithAnyArgs()
+            .WriteComicInfoAsync(default(string)!, default(ExtractedMetadata)!);
+        await metadata.DidNotReceiveWithAnyArgs().ReadComicInfoAsync(default!);
+        Assert.False(File.Exists(path));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task EnsureSeriesMetadataAsync_WithSubstituteServiceAndChangedMetadataMissingArchive_ReturnsFailedWithoutWriting()
+    {
+        string path = Path.Combine(_tempDir, "DecoratorSeries", "missing-changed.cbz");
+        var metadata = Substitute.For<IMetadataHandlingService>();
+        metadata
+            .WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>())
+            .Returns(Task.CompletedTask);
+
+        MetadataEnsureResult result = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
+            metadata,
+            NullLogger.Instance,
+            path,
+            "New Series",
+            TestContext.Current.CancellationToken,
+            protectedOriginals: CreateVersionedIndex(),
+            libraryRoots: [_tempDir],
+            existingMetadata: new ExtractedMetadata("Old Series", "Chapter 5", "5")
+        );
+
+        Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
+        Assert.False(result.IsSatisfied);
+        Assert.Contains("does not exist", result.Reason);
+        await metadata
+            .DidNotReceiveWithAnyArgs()
+            .WriteComicInfoAsync(default(string)!, default(ExtractedMetadata)!);
+        await metadata.DidNotReceiveWithAnyArgs().ReadComicInfoAsync(default!);
+        Assert.False(File.Exists(path));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task EnsureSeriesMetadataAsync_WithCachedChangedMetadata_WritesAndVerifiesReadbackWithoutReadingOriginal()
+    {
+        string path = CreateCbz(
+            "CachedSeries/changed.cbz",
+            new ExtractedMetadata("Old Series", "Chapter 5", "5")
+        );
+        var metadata = Substitute.For<IMetadataHandlingService>();
+        var corrected = new ExtractedMetadata("New Series", "Chapter 5", "5");
+        metadata
+            .WriteComicInfoAsync(path, Arg.Any<ExtractedMetadata>())
+            .Returns(Task.CompletedTask);
+        metadata
+            .ReadComicInfoAsync(path)
+            .Returns(Task.FromResult(new ComicInfoReadResult(true, corrected)));
+
+        MetadataEnsureResult result = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
+            metadata,
+            NullLogger.Instance,
+            path,
+            "New Series",
+            TestContext.Current.CancellationToken,
+            protectedOriginals: CreateVersionedIndex(),
+            libraryRoots: [_tempDir],
+            existingMetadata: new ExtractedMetadata("Old Series", "Chapter 5", "5")
+        );
+
+        Assert.Equal(MetadataEnsureStatus.Updated, result.Status);
+        Assert.True(result.IsSatisfied);
+        await metadata
+            .Received(1)
+            .WriteComicInfoAsync(
+                path,
+                Arg.Is<ExtractedMetadata>(m =>
+                    m.Series == "New Series" && m.ChapterTitle == "Chapter 5" && m.Number == "5"
+                )
+            );
+        await metadata.Received(1).ReadComicInfoAsync(path);
+        await metadata.DidNotReceiveWithAnyArgs().GetSeriesAndTitleFromComicInfoAsync(default!);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task EnsureSeriesMetadataAsync_WithCachedChangedMetadataAndUnreadableArchivePath_FailsProbeWithoutWriting()
+    {
+        string path = Path.Combine(_tempDir, "CachedSeries", "directory.cbz");
+        Directory.CreateDirectory(path);
+        var metadata = Substitute.For<IMetadataHandlingService>();
+
+        MetadataEnsureResult result = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
+            metadata,
+            NullLogger.Instance,
+            path,
+            "New Series",
+            TestContext.Current.CancellationToken,
+            protectedOriginals: CreateVersionedIndex(),
+            libraryRoots: [_tempDir],
+            existingMetadata: new ExtractedMetadata("Old Series", "Chapter 5", "5")
+        );
+
+        Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
+        Assert.False(result.IsSatisfied);
+        Assert.Contains("missing or unreadable", result.Reason);
+        Assert.Contains("directory", result.Reason);
+        await metadata
+            .DidNotReceiveWithAnyArgs()
+            .WriteComicInfoAsync(default(string)!, default(ExtractedMetadata)!);
+        await metadata.DidNotReceiveWithAnyArgs().ReadComicInfoAsync(default!);
+        await metadata.DidNotReceiveWithAnyArgs().GetSeriesAndTitleFromComicInfoAsync(default!);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task EnsureSeriesMetadataAsync_WithCachedChangedMetadataAndReadbackMismatch_Fails()
+    {
+        string path = CreateCbz(
+            "CachedSeries/readback-mismatch.cbz",
+            new ExtractedMetadata("Old Series", "Chapter 5", "5")
+        );
+        var metadata = Substitute.For<IMetadataHandlingService>();
+        metadata
+            .WriteComicInfoAsync(path, Arg.Any<ExtractedMetadata>())
+            .Returns(Task.CompletedTask);
+        metadata
+            .ReadComicInfoAsync(path)
+            .Returns(
+                Task.FromResult(
+                    new ComicInfoReadResult(
+                        true,
+                        new ExtractedMetadata("Old Series", "Chapter 5", "5")
+                    )
+                )
+            );
+
+        MetadataEnsureResult result = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
+            metadata,
+            NullLogger.Instance,
+            path,
+            "New Series",
+            TestContext.Current.CancellationToken,
+            protectedOriginals: CreateVersionedIndex(),
+            libraryRoots: [_tempDir],
+            existingMetadata: new ExtractedMetadata("Old Series", "Chapter 5", "5")
+        );
+
+        Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
+        Assert.False(result.IsSatisfied);
+        Assert.Contains("did not match", result.Reason);
+        await metadata.Received(1).WriteComicInfoAsync(path, Arg.Any<ExtractedMetadata>());
+        await metadata.Received(1).ReadComicInfoAsync(path);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task EnsureSeriesMetadataAsync_WithUncachedUnchangedMetadata_ReadsOnceWithoutWritingOrReadingBack()
+    {
+        string path = Path.Combine(_tempDir, "UncachedSeries", "unchanged.cbz");
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        await File.WriteAllBytesAsync(
+            path,
+            "archive-bytes"u8.ToArray(),
+            TestContext.Current.CancellationToken
+        );
+        var metadata = Substitute.For<IMetadataHandlingService>();
+        metadata
+            .GetSeriesAndTitleFromComicInfoAsync(path)
+            .Returns(Task.FromResult(new ExtractedMetadata("Series", "Chapter 5", "5")));
+
+        MetadataEnsureResult result = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
+            metadata,
+            NullLogger.Instance,
+            path,
+            "Series",
+            TestContext.Current.CancellationToken,
+            protectedOriginals: CreateVersionedIndex(),
+            libraryRoots: [_tempDir]
+        );
+
+        Assert.Equal(MetadataEnsureStatus.AlreadyCorrect, result.Status);
+        Assert.True(result.IsSatisfied);
+        await metadata.Received(1).GetSeriesAndTitleFromComicInfoAsync(path);
+        await metadata
+            .DidNotReceiveWithAnyArgs()
+            .WriteComicInfoAsync(default(string)!, default(ExtractedMetadata)!);
+        await metadata.DidNotReceiveWithAnyArgs().ReadComicInfoAsync(default!);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task EnsureSeriesMetadataAsync_WithUncachedUnchangedMetadataAndMissingArchive_ReturnsFailedWithoutWritesOrReadback()
+    {
+        // A decorator or alternate IMetadataHandlingService that reports matching metadata must
+        // not be able to skip the fail-closed probe on the uncached unchanged path: a missing
+        // archive never reports success.
+        string path = Path.Combine(_tempDir, "UncachedDecorator", "missing.cbz");
+        var metadata = Substitute.For<IMetadataHandlingService>();
+        metadata
+            .GetSeriesAndTitleFromComicInfoAsync(path)
+            .Returns(Task.FromResult(new ExtractedMetadata("Series", "Chapter 5", "5")));
+
+        MetadataEnsureResult result = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
+            metadata,
+            NullLogger.Instance,
+            path,
+            "Series",
+            TestContext.Current.CancellationToken,
+            protectedOriginals: CreateVersionedIndex(),
+            libraryRoots: [_tempDir]
+        );
+
+        Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
+        Assert.False(result.IsSatisfied);
+        Assert.Contains("missing or unreadable", result.Reason);
+        Assert.Contains("does not exist", result.Reason);
+        await metadata
+            .DidNotReceiveWithAnyArgs()
+            .WriteComicInfoAsync(default(string)!, default(ExtractedMetadata)!);
+        await metadata.DidNotReceiveWithAnyArgs().ReadComicInfoAsync(default!);
+        Assert.False(File.Exists(path));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task EnsureSeriesMetadataAsync_WithUncachedUnchangedMetadataAndDirectoryPath_ReturnsFailedWithoutWritesOrReadback()
+    {
+        string path = Path.Combine(_tempDir, "UncachedDecorator", "directory.cbz");
+        Directory.CreateDirectory(path);
+        var metadata = Substitute.For<IMetadataHandlingService>();
+        metadata
+            .GetSeriesAndTitleFromComicInfoAsync(path)
+            .Returns(Task.FromResult(new ExtractedMetadata("Series", "Chapter 5", "5")));
+
+        MetadataEnsureResult result = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
+            metadata,
+            NullLogger.Instance,
+            path,
+            "Series",
+            TestContext.Current.CancellationToken,
+            protectedOriginals: CreateVersionedIndex(),
+            libraryRoots: [_tempDir]
+        );
+
+        Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
+        Assert.False(result.IsSatisfied);
+        Assert.Contains("missing or unreadable", result.Reason);
+        Assert.Contains("directory", result.Reason);
+        await metadata
+            .DidNotReceiveWithAnyArgs()
+            .WriteComicInfoAsync(default(string)!, default(ExtractedMetadata)!);
+        await metadata.DidNotReceiveWithAnyArgs().ReadComicInfoAsync(default!);
+        Assert.True(Directory.Exists(path));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task EnsureSeriesMetadataAsync_WithCachedUnchangedMetadataAndDirectoryPath_ReturnsFailedWithoutMetadataCalls()
+    {
+        // The unchanged-path probe is unconditional: even a cached payload supplied by an
+        // alternate/decorator service may not report success for a directory path.
+        string path = Path.Combine(_tempDir, "CachedDecorator", "directory.cbz");
+        Directory.CreateDirectory(path);
+        var metadata = Substitute.For<IMetadataHandlingService>();
+
+        MetadataEnsureResult result = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
+            metadata,
+            NullLogger.Instance,
+            path,
+            "Series",
+            TestContext.Current.CancellationToken,
+            protectedOriginals: CreateVersionedIndex(),
+            libraryRoots: [_tempDir],
+            existingMetadata: new ExtractedMetadata("Series", "Chapter 5", "5")
+        );
+
+        Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
+        Assert.False(result.IsSatisfied);
+        Assert.Contains("missing or unreadable", result.Reason);
+        Assert.Contains("directory", result.Reason);
+        await metadata.DidNotReceiveWithAnyArgs().GetSeriesAndTitleFromComicInfoAsync(default!);
+        await metadata
+            .DidNotReceiveWithAnyArgs()
+            .WriteComicInfoAsync(default(string)!, default(ExtractedMetadata)!);
+        await metadata.DidNotReceiveWithAnyArgs().ReadComicInfoAsync(default!);
+        Assert.True(Directory.Exists(path));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task EnsureSeriesMetadataAsync_WithCachedUnchangedMetadataAndMissingRealArchive_ReturnsFailedWithoutWriting()
+    {
+        var metadata = new MetadataHandlingService(
+            NullLogger<MetadataHandlingService>.Instance,
+            new GenericFileSystem()
+        );
+        string path = Path.Combine(_tempDir, "CachedReal", "missing.cbz");
+
+        MetadataEnsureResult result = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
+            metadata,
+            NullLogger.Instance,
+            path,
+            "Series",
+            TestContext.Current.CancellationToken,
+            protectedOriginals: CreateVersionedIndex(),
+            libraryRoots: [_tempDir],
+            existingMetadata: new ExtractedMetadata("Series", "Chapter 5", "5")
+        );
+
+        Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
+        Assert.False(result.IsSatisfied);
+        Assert.Contains("missing", result.Reason);
         Assert.False(File.Exists(path));
     }
 

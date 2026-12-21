@@ -13,6 +13,7 @@ using MangaIngestWithUpscaling.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
+using MangaIngestWithUpscaling.Testing;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Localization;
@@ -229,10 +230,19 @@ public class MangaMetadataChangerTests : IAsyncDisposable
 
         // Assert
         Assert.Equal(RenameResult.Ok, result);
+        Assert.Contains(reports, r => r.Phase == RenamePhase.Preparing);
+        Assert.Contains(reports, r => r.Phase == RenamePhase.WaitingForGate);
         Assert.Contains(reports, r => r.Phase == RenamePhase.Checking);
         Assert.Contains(reports, r => r.Phase == RenamePhase.Moving);
         Assert.Equal(RenamePhase.Completed, reports[^1].Phase);
         Assert.Equal(reports[^1].Total, reports[^1].Current);
+        int preparingIndex = reports.FindIndex(r => r.Phase == RenamePhase.Preparing);
+        int waitingIndex = reports.FindIndex(r => r.Phase == RenamePhase.WaitingForGate);
+        int checkingIndex = reports.FindIndex(r => r.Phase == RenamePhase.Checking);
+        int movingIndex = reports.FindIndex(r => r.Phase == RenamePhase.Moving);
+        Assert.True(preparingIndex < waitingIndex);
+        Assert.True(waitingIndex < checkingIndex);
+        Assert.True(checkingIndex < movingIndex);
     }
 
     [Fact]
@@ -412,7 +422,11 @@ public class MangaMetadataChangerTests : IAsyncDisposable
         var newTitle = "New Chapter Title";
 
         // Act
-        await _metadataChanger.ChangeChapterTitle(chapter, newTitle);
+        await _metadataChanger.ChangeChapterTitle(
+            chapter,
+            newTitle,
+            cancellationToken: TestContext.Current.CancellationToken
+        );
 
         // Assert
         // Verify both files were updated
@@ -462,7 +476,11 @@ public class MangaMetadataChangerTests : IAsyncDisposable
         var newTitle = "New Chapter Title";
 
         // Act
-        await _metadataChanger.ChangeChapterTitle(chapter, newTitle);
+        await _metadataChanger.ChangeChapterTitle(
+            chapter,
+            newTitle,
+            cancellationToken: TestContext.Current.CancellationToken
+        );
 
         // Assert
         // Verify only not-upscaled file was updated
@@ -761,6 +779,15 @@ public class MangaMetadataChangerTests : IAsyncDisposable
 
         var metadata = new ExtractedMetadata("Original Title", "Chapter 1", "1");
 
+        // The unconditional write-path probe reads the archive from disk, so the simulated source
+        // file must really exist for the rename to reach the move.
+        Directory.CreateDirectory(Path.GetDirectoryName(chapterPath)!);
+        await File.WriteAllTextAsync(
+            chapterPath,
+            "dummy content",
+            TestContext.Current.CancellationToken
+        );
+
         // Set up mocks - source file exists, target doesn't
         SimulateMockFileMove(chapterPath, newChapterPath);
         _mockMetadataHandling
@@ -881,15 +908,23 @@ public class MangaMetadataChangerTests : IAsyncDisposable
 
         var metadata = new ExtractedMetadata("Original Title", "Chapter 1", "1");
 
-        // Set up mocks - all source files exist, no target conflicts. The boundary and helper verify
-        // the moved source is gone and the target exists after each move, so simulate both states.
-        bool upscaledMoved = false;
+        // The unconditional write-path probe reads each archive from disk, so both simulated source
+        // files must really exist. SimulateMockFileMove also performs the real move, keeping the
+        // on-disk state consistent with the mock's FileExists answers for the post-move verification.
+        Directory.CreateDirectory(Path.GetDirectoryName(chapterPath)!);
+        await File.WriteAllTextAsync(
+            chapterPath,
+            "dummy content",
+            TestContext.Current.CancellationToken
+        );
+        Directory.CreateDirectory(Path.GetDirectoryName(upscaledPath)!);
+        await File.WriteAllTextAsync(
+            upscaledPath,
+            "dummy content",
+            TestContext.Current.CancellationToken
+        );
         SimulateMockFileMove(chapterPath, newChapterPath);
-        _mockFileSystem.FileExists(upscaledPath).Returns(_ => !upscaledMoved);
-        _mockFileSystem.FileExists(newUpscaledPath).Returns(_ => upscaledMoved);
-        _mockFileSystem
-            .When(x => x.Move(upscaledPath, newUpscaledPath, false))
-            .Do(_ => upscaledMoved = true);
+        SimulateMockFileMove(upscaledPath, newUpscaledPath);
         _mockMetadataHandling
             .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
             .Returns(Task.FromResult(metadata));
@@ -1318,7 +1353,11 @@ public class MangaMetadataChangerTests : IAsyncDisposable
         var newTitle = "New Chapter Title";
 
         // Act
-        await _metadataChanger.ChangeChapterTitle(chapter, newTitle);
+        await _metadataChanger.ChangeChapterTitle(
+            chapter,
+            newTitle,
+            cancellationToken: TestContext.Current.CancellationToken
+        );
 
         // Assert
         await _mockMetadataHandling
@@ -2979,7 +3018,11 @@ public class MangaMetadataChangerTests : IAsyncDisposable
             .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
             .Returns(Task.FromResult(new ExtractedMetadata("Test Manga", "Old", "1")));
 
-        await _metadataChanger.ChangeChapterTitle(chapter, "New Chapter Title");
+        await _metadataChanger.ChangeChapterTitle(
+            chapter,
+            "New Chapter Title",
+            cancellationToken: TestContext.Current.CancellationToken
+        );
 
         await _mockMetadataHandling
             .Received(1)
@@ -3037,7 +3080,11 @@ public class MangaMetadataChangerTests : IAsyncDisposable
             .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
             .Returns(Task.FromResult(new ExtractedMetadata("Test Manga", "Old", "1")));
 
-        await _metadataChanger.ChangeChapterTitle(chapter, "New Chapter Title");
+        await _metadataChanger.ChangeChapterTitle(
+            chapter,
+            "New Chapter Title",
+            cancellationToken: TestContext.Current.CancellationToken
+        );
 
         await _mockMetadataHandling
             .Received(1)
@@ -3360,7 +3407,11 @@ public class MangaMetadataChangerTests : IAsyncDisposable
             .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
             .Returns(Task.FromResult(new ExtractedMetadata("Test Manga", "Old", "1")));
 
-        await _metadataChanger.ChangeChapterTitle(chapter, "New Chapter Title");
+        await _metadataChanger.ChangeChapterTitle(
+            chapter,
+            "New Chapter Title",
+            cancellationToken: TestContext.Current.CancellationToken
+        );
 
         await _mockMetadataHandling
             .Received(1)
@@ -3880,6 +3931,10 @@ public class MangaMetadataChangerTests : IAsyncDisposable
             PathEscaper.EscapeFileName(newTitle),
             PathEscaper.EscapeFileName(chapter.FileName)
         );
+        // The unconditional write-path probe reads the archive from disk, so the simulated source
+        // file must really exist for the rename to reach the move.
+        Directory.CreateDirectory(Path.GetDirectoryName(chapterPath)!);
+        await File.WriteAllTextAsync(chapterPath, "dummy content", ct);
         SimulateMockFileMove(chapterPath, newChapterPath);
 
         var metadata = Substitute.For<IMetadataHandlingService>();
@@ -4075,7 +4130,7 @@ public class MangaMetadataChangerTests : IAsyncDisposable
         {
             ZipArchiveEntry entry = archive.CreateEntry(page);
             using Stream entryStream = entry.Open();
-            entryStream.Write([1, 2, 3]);
+            entryStream.Write(ValidPageBytes(page));
         }
 
         if (comicInfoXml is not null)
@@ -4091,6 +4146,13 @@ public class MangaMetadataChangerTests : IAsyncDisposable
             using Stream entryStream = entry.Open();
             entryStream.Write(Encoding.UTF8.GetBytes(upscalerJson));
         }
+    }
+
+    private static byte[] ValidPageBytes(string page)
+    {
+        string extension = Path.GetExtension(page).ToLowerInvariant();
+        byte variant = (byte)(page.Length % 251);
+        return StructuralImageFixtures.Valid(extension, variant);
     }
 
     private void AssertWarningLogged(string fragment)

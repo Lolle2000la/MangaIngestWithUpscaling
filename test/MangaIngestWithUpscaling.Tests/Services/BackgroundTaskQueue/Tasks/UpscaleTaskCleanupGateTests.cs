@@ -11,6 +11,7 @@ using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
+using MangaIngestWithUpscaling.Testing;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -20,9 +21,11 @@ using NSubstitute;
 namespace MangaIngestWithUpscaling.Tests.Services.BackgroundTaskQueue.Tasks;
 
 /// <summary>
-/// After a publish refusal/failure the task must not remove library-root directories or staging
-/// files outside the library mutation gate: cleanup is serialized, versioned only when it actually
-/// removes something, and never deletes a directory a concurrent writer populated.
+/// After a publish refusal/failure the task's short post-compute mutation batch covers the created
+/// library-root directory cleanup: the version is published once for the whole transaction only
+/// when a mutation was marked, and cleanup never deletes a directory a concurrent writer populated.
+/// The run's private root-level staging/source snapshot are not library mutations and are removed
+/// directly without advancing the version.
 /// </summary>
 public sealed class UpscaleTaskCleanupGateTests : IAsyncDisposable
 {
@@ -75,8 +78,10 @@ public sealed class UpscaleTaskCleanupGateTests : IAsyncDisposable
             string upscaledRoot,
             string newUpscaledPath
         ) = await SeedAsync("failure-cleanup", ct);
-        long upscaledAtPublishMove = 0;
-        long notUpscaledAtPublishMove = 0;
+        long versionBeforeUpscaled = MutationGateTestSupport.Version([upscaledRoot]);
+        long versionBeforeNotUpscaled = MutationGateTestSupport.Version([notUpscaledRoot]);
+        long upscaledAtPublishMove = -1;
+        long notUpscaledAtPublishMove = -1;
         _fileSystem.OnMove = (_, destination, _) =>
         {
             if (string.Equals(destination, newUpscaledPath, StringComparison.Ordinal))
@@ -92,13 +97,18 @@ public sealed class UpscaleTaskCleanupGateTests : IAsyncDisposable
         await Assert.ThrowsAsync<IOException>(() => task.ProcessAsync(_provider, ct));
 
         string publishDirectory = Path.GetDirectoryName(newUpscaledPath)!;
-        string oldStagingDirectory = Path.Combine(upscaledRoot, "Old Title");
         Assert.False(Directory.Exists(publishDirectory));
-        Assert.Empty(Directory.GetFiles(oldStagingDirectory, ".miwu-upscale-*"));
-        Assert.True(upscaledAtPublishMove > 0);
-        Assert.Equal(upscaledAtPublishMove + 3, MutationGateTestSupport.Version([upscaledRoot]));
+        // Only this run's private root-level staging/source snapshot existed; both are removed
+        // directly (they are not library mutations) and no backup/destination remains.
+        Assert.Empty(Directory.GetFiles(upscaledRoot, ".miwu-upscale-*"));
+        // Marking the batch for the created directory/publish did not advance the version before
+        // the filesystem operation, and the single post-compute session published exactly one bump
+        // for both roots while holding the gate.
+        Assert.Equal(versionBeforeUpscaled, upscaledAtPublishMove);
+        Assert.Equal(versionBeforeNotUpscaled, notUpscaledAtPublishMove);
+        Assert.Equal(versionBeforeUpscaled + 1, MutationGateTestSupport.Version([upscaledRoot]));
         Assert.Equal(
-            notUpscaledAtPublishMove + 2,
+            versionBeforeNotUpscaled + 1,
             MutationGateTestSupport.Version([notUpscaledRoot])
         );
         Assert.False(LibraryArchiveMutationGate.IsTracked(upscaledRoot));
@@ -107,7 +117,7 @@ public sealed class UpscaleTaskCleanupGateTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
-    public async Task PublishFailure_CannotDeleteDirectoryPopulatedAfterGateRelease()
+    public async Task PublishFailure_CannotDeleteDirectoryPopulatedByConcurrentWriter()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         (
@@ -120,35 +130,21 @@ public sealed class UpscaleTaskCleanupGateTests : IAsyncDisposable
         ) = await SeedAsync("concurrent-directory", ct);
         string publishDirectory = Path.GetDirectoryName(newUpscaledPath)!;
         string concurrentFile = Path.Combine(publishDirectory, "concurrent.cbz");
-        long upscaledAtPublishMove = 0;
-        long notUpscaledAtPublishMove = 0;
-        Task? waiterTask = null;
+        byte[] concurrentBytes = "concurrent"u8.ToArray();
+        long versionBeforeUpscaled = MutationGateTestSupport.Version([upscaledRoot]);
+        long versionBeforeNotUpscaled = MutationGateTestSupport.Version([notUpscaledRoot]);
+        long upscaledAtPublishMove = -1;
+        long notUpscaledAtPublishMove = -1;
         _fileSystem.OnMove = (_, destination, _) =>
         {
             if (string.Equals(destination, newUpscaledPath, StringComparison.Ordinal))
             {
                 upscaledAtPublishMove = MutationGateTestSupport.Version([upscaledRoot]);
                 notUpscaledAtPublishMove = MutationGateTestSupport.Version([notUpscaledRoot]);
-                waiterTask = Task.Run(async () =>
-                {
-                    await using LibraryMutationBatch batch =
-                        await LibraryArchiveMutationGate.AcquireBatchAsync(
-                            [upscaledRoot],
-                            CancellationToken.None
-                        );
-                    Directory.CreateDirectory(publishDirectory);
-                    await File.WriteAllBytesAsync(
-                        concurrentFile,
-                        "concurrent"u8.ToArray(),
-                        CancellationToken.None
-                    );
-                });
-                LibraryArchiveMutationGate
-                    .WaitForReferencesAtLeastAsync(upscaledRoot, expected: 2, ct)
-                    .WaitAsync(TimeSpan.FromSeconds(5), ct)
-                    .GetAwaiter()
-                    .GetResult();
-                Assert.True(LibraryArchiveMutationGate.ReferencesFor(upscaledRoot) >= 2);
+                // An external (non-gate-cooperating) writer populates the publish directory before
+                // the failed publish returns; the task's cleanup must never delete its content.
+                Directory.CreateDirectory(publishDirectory);
+                File.WriteAllBytes(concurrentFile, concurrentBytes);
                 throw new IOException("injected publish move failure");
             }
         };
@@ -156,21 +152,27 @@ public sealed class UpscaleTaskCleanupGateTests : IAsyncDisposable
 
         var task = new UpscaleTask { ChapterId = chapterId, UpscalerProfileId = profileId };
         await Assert.ThrowsAsync<IOException>(() => task.ProcessAsync(_provider, ct));
-        Assert.NotNull(waiterTask);
-        await waiterTask!.WaitAsync(TimeSpan.FromSeconds(5), ct);
 
         Assert.True(Directory.Exists(publishDirectory));
         Assert.True(File.Exists(concurrentFile));
-        Assert.True(upscaledAtPublishMove > 0);
-        // Publish batch publication (+1) and staging-file cleanup under gate (+1); the directory
-        // cleanup must skip both marking and deletion because the concurrent writer populated it.
-        Assert.Equal(upscaledAtPublishMove + 2, MutationGateTestSupport.Version([upscaledRoot]));
+        Assert.Equal(concurrentBytes, await File.ReadAllBytesAsync(concurrentFile, ct));
+        Assert.Empty(Directory.GetFiles(upscaledRoot, ".miwu-upscale-*"));
+        Assert.Equal(versionBeforeUpscaled, upscaledAtPublishMove);
+        Assert.Equal(versionBeforeNotUpscaled, notUpscaledAtPublishMove);
+        // The created-directory cleanup skipped deletion (and marking) because the directory was
+        // populated; only the single post-compute session published one bump per covered root.
+        Assert.Equal(versionBeforeUpscaled + 1, MutationGateTestSupport.Version([upscaledRoot]));
         Assert.Equal(
-            notUpscaledAtPublishMove + 1,
+            versionBeforeNotUpscaled + 1,
             MutationGateTestSupport.Version([notUpscaledRoot])
         );
         Assert.False(LibraryArchiveMutationGate.IsTracked(upscaledRoot));
         Assert.False(LibraryArchiveMutationGate.IsTracked(notUpscaledRoot));
+
+        // The gate was released after the failed transaction: a new batch can be acquired.
+        await using LibraryMutationBatch afterFailure =
+            await LibraryArchiveMutationGate.AcquireBatchAsync([upscaledRoot, notUpscaledRoot], ct);
+        Assert.NotNull(afterFailure);
     }
 
     private static string GetOldRelative() => Path.Combine("Old Title", "Chapter 1.cbz");
@@ -315,7 +317,18 @@ public sealed class UpscaleTaskCleanupGateTests : IAsyncDisposable
         {
             ZipArchiveEntry entry = archive.CreateEntry(name);
             using Stream entryStream = entry.Open();
-            entryStream.Write(content);
+            if (
+                Path.GetExtension(name).ToLowerInvariant() is ".png" or ".jpg" or ".jpeg" or ".webp"
+            )
+            {
+                entryStream.Write(
+                    StructuralImageFixtures.WithPayload(Path.GetExtension(name), content)
+                );
+            }
+            else
+            {
+                entryStream.Write(content);
+            }
         }
     }
 

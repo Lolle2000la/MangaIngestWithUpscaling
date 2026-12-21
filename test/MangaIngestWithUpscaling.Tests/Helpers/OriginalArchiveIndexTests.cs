@@ -109,6 +109,136 @@ public class OriginalArchiveIndexTests
     }
 
     [Fact]
+    [Trait("Category", "Integration")]
+    public async Task LoadForLibraryWithOffCircuitBuildAsync_MatchesLoadForLibraryAsyncEntriesCountersAndVersionCoverage()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using TestDatabase database = TestDatabaseFactory.Create();
+        await using ApplicationDbContext db = await database.CreateContextAsync(ct);
+        string root = Directory.CreateTempSubdirectory("original-index-off-circuit-").FullName;
+        try
+        {
+            var library = new Library { Name = "OffCircuitLib", NotUpscaledLibraryPath = root };
+            var manga = new Manga
+            {
+                PrimaryTitle = "Series",
+                Library = library,
+                OtherTitles = [new MangaAlternativeTitle { Title = "Alternate Title" }],
+            };
+            var chapter1 = new Chapter
+            {
+                FileName = "Ch1.cbz",
+                RelativePath = Path.Combine("Old Place", "Ch1.cbz"),
+                Manga = manga,
+            };
+            var chapter2 = new Chapter
+            {
+                FileName = "Ch2.cbz",
+                RelativePath = Path.Combine("Old Place", "Ch2.cbz"),
+                Manga = manga,
+            };
+            manga.Chapters.Add(chapter1);
+            manga.Chapters.Add(chapter2);
+            library.MangaSeries.Add(manga);
+            db.Libraries.Add(library);
+            await db.SaveChangesAsync(ct);
+
+            OriginalArchiveIndex direct = await OriginalArchiveIndex.LoadForLibraryAsync(
+                db,
+                library,
+                ct
+            );
+            OriginalArchiveIndex offCircuit =
+                await OriginalArchiveIndex.LoadForLibraryWithOffCircuitBuildAsync(db, library, ct);
+
+            Assert.True(offCircuit.IsComplete, offCircuit.FailureReason);
+            Assert.False(offCircuit.IsStale);
+            Assert.Equal(direct.IsComplete, offCircuit.IsComplete);
+            Assert.Equal(direct.ResolvedEntryPathCallCount, offCircuit.ResolvedEntryPathCallCount);
+            Assert.Equal(
+                direct.IndexedEntryOperationsCount,
+                offCircuit.IndexedEntryOperationsCount
+            );
+            Assert.Equal(
+                direct
+                    .Entries.Select(entry => (entry.ChapterId, entry.Path))
+                    .OrderBy(item => item.ChapterId)
+                    .ThenBy(item => item.Path),
+                offCircuit
+                    .Entries.Select(entry => (entry.ChapterId, entry.Path))
+                    .OrderBy(item => item.ChapterId)
+                    .ThenBy(item => item.Path)
+            );
+            Assert.Equal(
+                direct.LibraryMutationVersions.Count,
+                offCircuit.LibraryMutationVersions.Count
+            );
+            Assert.True(
+                LibraryArchiveMutationGate.MutationVersionsCoverRoots(
+                    offCircuit.LibraryMutationVersions,
+                    [root]
+                )
+            );
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task LoadForLibraryWithOffCircuitBuildAsync_WhenRootBlank_MarksIndexIncompleteAndRefusesEvaluation()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using TestDatabase database = TestDatabaseFactory.Create();
+        await using ApplicationDbContext db = await database.CreateContextAsync(ct);
+        var library = new Library { Name = "NoRootOffCircuit", NotUpscaledLibraryPath = "  " };
+        db.Libraries.Add(library);
+        await db.SaveChangesAsync(ct);
+
+        OriginalArchiveIndex index =
+            await OriginalArchiveIndex.LoadForLibraryWithOffCircuitBuildAsync(db, library, ct);
+
+        Assert.False(index.IsComplete);
+        Assert.NotNull(index.FailureReason);
+        ArchiveDecision decision = index.Evaluate(
+            Path.Combine(Path.GetTempPath(), "anything.cbz"),
+            0,
+            operationTargetsOwnOriginal: false,
+            NullLogger.Instance
+        );
+        Assert.Equal(ArchiveMutationDecision.Refuse, decision.Action);
+        Assert.Contains("incomplete", decision.Reason);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task LoadForLibraryWithOffCircuitBuildAsync_WhenCancelled_RethrowsOperationCanceled()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using TestDatabase database = TestDatabaseFactory.Create();
+        await using ApplicationDbContext db = await database.CreateContextAsync(ct);
+        string root = Directory.CreateTempSubdirectory("original-index-cancel-").FullName;
+        try
+        {
+            var library = new Library { Name = "CancelLib", NotUpscaledLibraryPath = root };
+            db.Libraries.Add(library);
+            await db.SaveChangesAsync(ct);
+            using var cts = new CancellationTokenSource();
+            cts.Cancel();
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                OriginalArchiveIndex.LoadForLibraryWithOffCircuitBuildAsync(db, library, cts.Token)
+            );
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
     [Trait("Category", "Unit")]
     public void FromSingleChapter_IncludesRowAndCanonicalPathsAndIsCompleteWhenRowResolvable()
     {

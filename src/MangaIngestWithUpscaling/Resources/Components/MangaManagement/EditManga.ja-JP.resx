@@ -190,4 +190,7 @@
   <data name="Loading" xml:space="preserve">
     <value>読み込み中...</value>
   </data>
+  <data name="Error_RenameStateRefresh" xml:space="preserve">
+    <value>名前の変更はキャンセルされましたが、マンガを再読み込みできませんでした。保存する前にページを再読み込みしてください。</value>
+  </data>
 </root>

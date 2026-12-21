@@ -111,6 +111,13 @@ public class ChapterInIngestRecognitionService(
                                     foundChapter = null;
                                 }
                             }
+                            catch (OperationCanceledException)
+                                when (ct.IsCancellationRequested
+                                    || cancellationToken.IsCancellationRequested
+                                )
+                            {
+                                throw;
+                            }
                             catch (Exception ex)
                             {
                                 // Don't let one bad file stop the whole process.
@@ -275,9 +282,10 @@ public class ChapterInIngestRecognitionService(
             {
                 if (IsExcludedEntryName(entry.Name))
                 {
-                    // Safety artifacts and stale replacement temps belong to an interrupted
-                    // publish or recovery flow, never a chapter. Skipping the whole entry keeps
-                    // both the artifact and any directory it sits in out of recognition.
+                    // Safety artifacts, stale replacement temps and legacy partial staging files
+                    // belong to an interrupted publish or recovery flow, never a chapter. Skipping
+                    // the whole entry keeps both the artifact and any directory it sits in out of
+                    // recognition.
                     continue;
                 }
 
@@ -335,7 +343,8 @@ public class ChapterInIngestRecognitionService(
 
     private static bool IsExcludedEntryName(string name) =>
         name.StartsWith(TempSiblingPath.SafetyTempPrefix, StringComparison.Ordinal)
-        || TempSiblingPath.IsReplacementName(name);
+        || TempSiblingPath.IsReplacementName(name)
+        || TempSiblingPath.IsLegacyPartialName(name);
 
     private static bool HasSelectedAncestor(string relativePath, HashSet<string> selectedPaths)
     {

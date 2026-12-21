@@ -190,4 +190,7 @@
   <data name="Loading" xml:space="preserve">
     <value>Loading...</value>
   </data>
+  <data name="Error_RenameStateRefresh" xml:space="preserve">
+    <value>The rename was cancelled, but the manga could not be reloaded. Reload the page before saving.</value>
+  </data>
 </root>

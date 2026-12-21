@@ -7,6 +7,7 @@ using MangaIngestWithUpscaling.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
+using MangaIngestWithUpscaling.Testing;
 using MangaIngestWithUpscaling.Tests.Helpers;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.Extensions.Logging;
@@ -1401,6 +1402,44 @@ public class UpscaledChapterFileHelperTests : IDisposable
             "upscaled-bytes",
             await File.ReadAllTextAsync(targetPath, TestContext.Current.CancellationToken)
         );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void CleanupEmptySourceDirectory_RemovesNestedEmptyParentsUpToLibraryRoot()
+    {
+        string notUpscaledRoot = Path.Combine(_tempDir, "nested-source-cleanup", "not_upscaled");
+        string upscaledRoot = Path.Combine(_tempDir, "nested-source-cleanup", "upscaled");
+        Directory.CreateDirectory(notUpscaledRoot);
+        Directory.CreateDirectory(upscaledRoot);
+        var chapter = new Chapter
+        {
+            FileName = "Chapter 1.cbz",
+            RelativePath = Path.Combine("Old Title", "Volume", "Chapter 1.cbz"),
+            Manga = new Manga
+            {
+                PrimaryTitle = "Old Title",
+                Library = new Library
+                {
+                    Name = "Library",
+                    NotUpscaledLibraryPath = notUpscaledRoot,
+                    UpscaledLibraryPath = upscaledRoot,
+                },
+            },
+        };
+        string sourcePath = Path.Combine(notUpscaledRoot, chapter.RelativePath);
+        string volumeDirectory = Path.GetDirectoryName(sourcePath)!;
+        string titleDirectory = Path.GetDirectoryName(volumeDirectory)!;
+        Directory.CreateDirectory(volumeDirectory);
+
+        UpscaledChapterFileHelper.CleanupEmptySourceDirectory(chapter, sourcePath, _logger);
+
+        // The whole nested empty chain below the library root is removed, not just the single
+        // directory that held the chapter file, and the configured roots themselves survive.
+        Assert.False(Directory.Exists(volumeDirectory));
+        Assert.False(Directory.Exists(titleDirectory));
+        Assert.True(Directory.Exists(notUpscaledRoot));
+        Assert.True(Directory.Exists(upscaledRoot));
     }
 
     [Fact]
@@ -3131,6 +3170,9 @@ public class UpscaledChapterFileHelperTests : IDisposable
         Assert.False(result.IsSatisfied);
         Assert.Equal(UpscaledReconciliationStatus.NeedsRecovery, result.Status);
         Assert.Null(result.FinalPath);
+        // The canonical path holds no archive, so no preserved artifact may be named as the
+        // recovery path.
+        Assert.Null(result.RecoveryPath);
         Assert.Contains("missing at the chapter's canonical path", result.Reason ?? string.Empty);
         Assert.False(File.Exists(canonicalPath));
     }
@@ -3869,6 +3911,214 @@ public class UpscaledChapterFileHelperTests : IDisposable
         Assert.True(MutationGateTestSupport.Version([notRoot, upscaledRoot]) > before);
     }
 
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task TryVerifyAdoptableTargetAsync_WhenTokenCanceledBeforeOrDuringVerification_ThrowsOperationCanceled()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var fileSystem = new GenericFileSystem();
+        (Chapter chapter, string originalPath, string sourcePath, string targetPath, _) =
+            CreateAdoptionScenario("New Series", ["Old Series"]);
+        Directory.CreateDirectory(Path.GetDirectoryName(originalPath)!);
+        CreateCbz(
+            originalPath,
+            ["001.jpg", "002.jpg"],
+            ComicInfoXml("New Series", "Chapter 1", "1")
+        );
+        Directory.CreateDirectory(Path.GetDirectoryName(targetPath)!);
+        CreateCbz(
+            targetPath,
+            ["001.png", "002.png"],
+            ComicInfoXml("New Series", "Chapter 1", "1"),
+            ValidUpscalerJson
+        );
+        byte[] targetBytes = await File.ReadAllBytesAsync(targetPath, ct);
+
+        using (var preCanceled = new CancellationTokenSource())
+        {
+            preCanceled.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                UpscaledChapterFileHelper.TryVerifyAdoptableTargetAsync(
+                    fileSystem,
+                    CreateRealMetadataHandling(),
+                    _logger,
+                    chapter,
+                    sourcePath,
+                    targetPath,
+                    "New Series",
+                    ["Old Series"],
+                    preCanceled.Token
+                )
+            );
+        }
+
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var metadata = Substitute.For<IMetadataHandlingService>();
+        metadata
+            .ReadComicInfoAsync(originalPath)
+            .Returns(_ =>
+                Task.FromResult(
+                    new ComicInfoReadResult(
+                        true,
+                        new ExtractedMetadata("New Series", "Chapter 1", "1")
+                    )
+                )
+            );
+        metadata
+            .ReadComicInfoAsync(targetPath)
+            .Returns(_ =>
+            {
+                cancellation.Cancel();
+                return Task.FromException<ComicInfoReadResult>(
+                    new OperationCanceledException(cancellation.Token)
+                );
+            });
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            UpscaledChapterFileHelper.TryVerifyAdoptableTargetAsync(
+                fileSystem,
+                metadata,
+                _logger,
+                chapter,
+                sourcePath,
+                targetPath,
+                "New Series",
+                ["Old Series"],
+                cancellation.Token
+            )
+        );
+
+        Assert.True(cancellation.IsCancellationRequested);
+        Assert.False(File.Exists(sourcePath));
+        Assert.Equal(targetBytes, await File.ReadAllBytesAsync(targetPath, ct));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task TryVerifyAdoptableTargetAsync_WhenMarkerMissingAndPagesStructurallyCorrupt_ReportsMarkerFailureFirst()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var fileSystem = new GenericFileSystem();
+        var metadataHandling = CreateRealMetadataHandling();
+        (Chapter chapter, string originalPath, string sourcePath, string targetPath, _) =
+            CreateAdoptionScenario("New Series", ["Old Series"]);
+        Directory.CreateDirectory(Path.GetDirectoryName(originalPath)!);
+        CreateCbz(
+            originalPath,
+            ["001.png", "002.png"],
+            ComicInfoXml("New Series", "Chapter 1", "1")
+        );
+        Directory.CreateDirectory(Path.GetDirectoryName(targetPath)!);
+        using (ZipArchive archive = ZipFile.Open(targetPath, ZipArchiveMode.Create))
+        {
+            using (Stream entry = archive.CreateEntry("ComicInfo.xml").Open())
+            {
+                entry.Write(Encoding.UTF8.GetBytes(ComicInfoXml("New Series", "Chapter 1", "1")));
+            }
+
+            using (Stream entry = archive.CreateEntry("001.png").Open())
+            {
+                entry.Write(StructuralImageFixtures.Valid(".png", 1));
+            }
+
+            using (Stream entry = archive.CreateEntry("002.png").Open())
+            {
+                entry.Write(StructuralImageFixtures.TruncatedMidPayload(".png", 2));
+            }
+        }
+
+        (bool verified, string? reason) =
+            await UpscaledChapterFileHelper.TryVerifyAdoptableTargetAsync(
+                fileSystem,
+                metadataHandling,
+                _logger,
+                chapter,
+                sourcePath,
+                targetPath,
+                "New Series",
+                ["Old Series"],
+                ct
+            );
+
+        Assert.False(verified);
+        Assert.NotNull(reason);
+        Assert.Contains("upscaler.json", reason!, StringComparison.Ordinal);
+        Assert.DoesNotContain("unusable pages", reason, StringComparison.Ordinal);
+        Assert.False(File.Exists(sourcePath));
+        Assert.True(File.Exists(targetPath));
+    }
+
+    public static IEnumerable<object[]> RealEncoderImageAssets =>
+        [
+            new object[] { "real.png", ".png" },
+            new object[] { "real-baseline.jpg", ".jpg" },
+            new object[] { "real-progressive.jpg", ".jpg" },
+            new object[] { "real.webp", ".webp" },
+            new object[] { "real-animated.webp", ".webp" },
+            new object[] { "real.avif", ".avif" },
+            new object[] { "real.tiff", ".tiff" },
+            new object[] { "real.bmp", ".bmp" },
+        ];
+
+    [Theory]
+    [MemberData(nameof(RealEncoderImageAssets))]
+    [Trait("Category", "Unit")]
+    public async Task TryVerifyAdoptableTargetAsync_WhenTargetIsRealEncoderOutput_Passes(
+        string assetFileName,
+        string extension
+    )
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        byte[] realAssetBytes = LoadRealImageAsset(assetFileName);
+        Assert.NotEmpty(realAssetBytes);
+
+        var fileSystem = new GenericFileSystem();
+        var metadataHandling = CreateRealMetadataHandling();
+        (
+            Chapter chapter,
+            string originalPath,
+            string sourcePath,
+            string targetPath,
+            string upscaledRoot
+        ) = CreateAdoptionScenario("New Series", ["Old Series"]);
+
+        CreateAssetCbz(
+            originalPath,
+            "001.png",
+            LoadRealImageAsset("real.png"),
+            ComicInfoXml("Old Series", "Chapter 1", "1")
+        );
+        CreateAssetCbz(
+            targetPath,
+            $"001{extension}",
+            realAssetBytes,
+            ComicInfoXml("New Series", "Chapter 1", "1"),
+            ValidUpscalerJson
+        );
+
+        OriginalArchiveIndex protectedOriginals = OriginalArchiveIndex.FromEntries(
+            [new OriginalArchiveEntry(chapter.Id, originalPath)],
+            libraryRoots: [Path.Combine(_tempDir, "not_upscaled"), upscaledRoot]
+        );
+
+        (bool verified, string? reason) =
+            await UpscaledChapterFileHelper.TryVerifyAdoptableTargetAsync(
+                fileSystem,
+                metadataHandling,
+                _logger,
+                chapter,
+                sourcePath,
+                targetPath,
+                "New Series",
+                ["Old Series"],
+                ct,
+                protectedOriginals: protectedOriginals
+            );
+
+        Assert.True(verified, $"real encoder output '{assetFileName}' should verify: {reason}");
+        Assert.Null(reason);
+    }
+
     private OriginalArchiveIndex CreateVersionedIndex() =>
         OriginalArchiveIndex.FromEntries([], libraryRoots: [_tempDir]);
 
@@ -3896,6 +4146,719 @@ public class UpscaledChapterFileHelperTests : IDisposable
     private const string ValidUpscalerJson =
         "{\"name\":\"MangaJaNai 2x\",\"upscalerMethod\":0,\"scalingFactor\":2,\"compressionFormat\":1,\"quality\":90}";
 
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task MoveUpscaledFileWithReconciliation_WithPreserveFlagAndHeldBatch_LeavesSnapshotCurrentOnVerifiedMove()
+    {
+        var fileSystem = new GenericFileSystem();
+        var metadataHandling = CreateRealMetadataHandling();
+        (Chapter chapter, string originalPath, string sourcePath, string targetPath, _) =
+            CreateAdoptionScenario("New Series");
+        CreateCbz(originalPath, ["001.jpg"], ComicInfoXml("New Series", "Chapter 1", "1"));
+        CreateCbz(sourcePath, ["001.jpg"], ComicInfoXml("New Series", "Chapter 1", "1"));
+        string[] roots = VersionedOriginalArchiveIndexTestHelper.RootsFor(chapter);
+        OriginalArchiveIndex index = VersionedOriginalArchiveIndexTestHelper.Create(chapter);
+        await using LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
+            roots,
+            TestContext.Current.CancellationToken
+        );
+
+        UpscaledFileReconciliationResult result = await UpscaledChapterFileHelper
+            .MoveUpscaledFileWithReconciliationAsync(
+                fileSystem,
+                metadataHandling,
+                _logger,
+                chapter,
+                sourcePath,
+                targetPath,
+                "New Series",
+                TestContext.Current.CancellationToken,
+                protectedOriginals: index,
+                heldLibraryBatch: held,
+                preserveProtectedOriginalsOnVerifiedSuccess: true
+            )
+            .WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+        Assert.True(result.IsSatisfied);
+        Assert.Equal(UpscaledReconciliationStatus.Success, result.Status);
+        Assert.Equal(targetPath, result.FinalPath);
+        Assert.False(File.Exists(sourcePath));
+        Assert.True(File.Exists(targetPath));
+        Assert.False(index.IsStale);
+        Assert.Null(index.GetMutationStaleReason());
+        Assert.False(held.IsDisposed);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task MoveUpscaledFileWithReconciliation_WithoutPreserveFlag_InvalidatesSnapshotOnVerifiedMove()
+    {
+        var fileSystem = new GenericFileSystem();
+        var metadataHandling = CreateRealMetadataHandling();
+        (Chapter chapter, string originalPath, string sourcePath, string targetPath, _) =
+            CreateAdoptionScenario("New Series");
+        CreateCbz(originalPath, ["001.jpg"], ComicInfoXml("New Series", "Chapter 1", "1"));
+        CreateCbz(sourcePath, ["001.jpg"], ComicInfoXml("New Series", "Chapter 1", "1"));
+        string[] roots = VersionedOriginalArchiveIndexTestHelper.RootsFor(chapter);
+        OriginalArchiveIndex index = VersionedOriginalArchiveIndexTestHelper.Create(chapter);
+        await using LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
+            roots,
+            TestContext.Current.CancellationToken
+        );
+
+        UpscaledFileReconciliationResult result = await UpscaledChapterFileHelper
+            .MoveUpscaledFileWithReconciliationAsync(
+                fileSystem,
+                metadataHandling,
+                _logger,
+                chapter,
+                sourcePath,
+                targetPath,
+                "New Series",
+                TestContext.Current.CancellationToken,
+                protectedOriginals: index,
+                heldLibraryBatch: held
+            )
+            .WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+        Assert.True(result.IsSatisfied);
+        Assert.Equal(UpscaledReconciliationStatus.Success, result.Status);
+        Assert.False(File.Exists(sourcePath));
+        Assert.True(File.Exists(targetPath));
+        Assert.True(index.IsStale);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task ReconcileCommittedUpscaledOutput_WithHeldBatchAtCanonicalMatchingOutput_SucceedsWithoutReacquiringGate()
+    {
+        var fileSystem = new GenericFileSystem();
+        var metadataHandling = CreateRealMetadataHandling();
+        string notUpscaledRoot = Path.Combine(_tempDir, "not_upscaled");
+        string upscaledRoot = Path.Combine(_tempDir, "upscaled");
+        string relativePath = Path.Combine("New Series", "chapter.cbz");
+        string committedPath = Path.Combine(upscaledRoot, relativePath);
+        CreateCbz(committedPath, ["001.jpg"], ComicInfoXml("New Series", "Chapter 1", "1"));
+        CreateCbz(
+            Path.Combine(notUpscaledRoot, relativePath),
+            ["001.jpg"],
+            ComicInfoXml("New Series", "Chapter 1", "1")
+        );
+        var chapter = new Chapter
+        {
+            Id = 41,
+            FileName = "chapter.cbz",
+            RelativePath = relativePath,
+            Manga = new Manga
+            {
+                PrimaryTitle = "New Series",
+                Library = new Library
+                {
+                    Name = "Library",
+                    NotUpscaledLibraryPath = notUpscaledRoot,
+                    UpscaledLibraryPath = upscaledRoot,
+                },
+            },
+        };
+        string[] roots = VersionedOriginalArchiveIndexTestHelper.RootsFor(chapter);
+        OriginalArchiveIndex index = VersionedOriginalArchiveIndexTestHelper.Create(chapter);
+        byte[] before = await File.ReadAllBytesAsync(
+            committedPath,
+            TestContext.Current.CancellationToken
+        );
+        int reloadCalls = 0;
+        await using LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
+            roots,
+            TestContext.Current.CancellationToken
+        );
+
+        UpscaledFileReconciliationResult result = await UpscaledChapterFileHelper
+            .ReconcileCommittedUpscaledOutputAsync(
+                fileSystem,
+                metadataHandling,
+                _logger,
+                chapter,
+                committedPath,
+                _ => Task.CompletedTask,
+                TestContext.Current.CancellationToken,
+                protectedOriginals: index,
+                reloadProtectedOriginalsAsync: _ =>
+                {
+                    reloadCalls++;
+                    return Task.FromResult(VersionedOriginalArchiveIndexTestHelper.Create(chapter));
+                },
+                heldLibraryBatch: held
+            )
+            .WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+        Assert.True(result.IsSatisfied);
+        Assert.Equal(UpscaledReconciliationStatus.AlreadySatisfied, result.Status);
+        Assert.Equal(committedPath, result.FinalPath);
+        Assert.Equal(0, reloadCalls);
+        Assert.False(held.IsDisposed);
+        Assert.False(index.IsStale);
+        Assert.Null(index.GetMutationStaleReason());
+        Assert.Equal(
+            before,
+            await File.ReadAllBytesAsync(committedPath, TestContext.Current.CancellationToken)
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task ReconcileCommittedUpscaledOutput_WithHeldBatchNotCoveringRoots_RefusesWithoutMutation()
+    {
+        var fileSystem = new GenericFileSystem();
+        var metadataHandling = CreateRealMetadataHandling();
+        string notUpscaledRoot = Path.Combine(_tempDir, "not_upscaled");
+        string upscaledRoot = Path.Combine(_tempDir, "upscaled");
+        string otherRoot = Path.Combine(_tempDir, "other_library");
+        Directory.CreateDirectory(otherRoot);
+        string relativePath = Path.Combine("New Series", "chapter.cbz");
+        string committedPath = Path.Combine(upscaledRoot, relativePath);
+        CreateCbz(committedPath, ["001.jpg"], ComicInfoXml("New Series", "Chapter 1", "1"));
+        CreateCbz(
+            Path.Combine(notUpscaledRoot, relativePath),
+            ["001.jpg"],
+            ComicInfoXml("New Series", "Chapter 1", "1")
+        );
+        var chapter = new Chapter
+        {
+            Id = 42,
+            FileName = "chapter.cbz",
+            RelativePath = relativePath,
+            Manga = new Manga
+            {
+                PrimaryTitle = "New Series",
+                Library = new Library
+                {
+                    Name = "Library",
+                    NotUpscaledLibraryPath = notUpscaledRoot,
+                    UpscaledLibraryPath = upscaledRoot,
+                },
+            },
+        };
+        string[] roots = VersionedOriginalArchiveIndexTestHelper.RootsFor(chapter);
+        OriginalArchiveIndex index = VersionedOriginalArchiveIndexTestHelper.Create(chapter);
+        byte[] before = await File.ReadAllBytesAsync(
+            committedPath,
+            TestContext.Current.CancellationToken
+        );
+        await using LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
+            [otherRoot],
+            TestContext.Current.CancellationToken
+        );
+
+        UpscaledFileReconciliationResult result = await UpscaledChapterFileHelper
+            .ReconcileCommittedUpscaledOutputAsync(
+                fileSystem,
+                metadataHandling,
+                _logger,
+                chapter,
+                committedPath,
+                _ => Task.CompletedTask,
+                TestContext.Current.CancellationToken,
+                protectedOriginals: index,
+                heldLibraryBatch: held
+            )
+            .WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+        Assert.Equal(UpscaledReconciliationStatus.Refused, result.Status);
+        Assert.False(result.IsSatisfied);
+        Assert.Contains("does not cover", result.Reason ?? string.Empty);
+        Assert.Equal(
+            before,
+            await File.ReadAllBytesAsync(committedPath, TestContext.Current.CancellationToken)
+        );
+        Assert.False(held.IsDisposed);
+        Assert.Equal(1, LibraryArchiveMutationGate.ReferencesFor(otherRoot));
+        foreach (string root in roots)
+        {
+            Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(root));
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task ReconcileCommittedUpscaledOutput_WithHeldBatchAndStaleInitialSnapshot_RefusesWithoutMutation()
+    {
+        var fileSystem = new GenericFileSystem();
+        var metadataHandling = CreateRealMetadataHandling();
+        string notUpscaledRoot = Path.Combine(_tempDir, "not_upscaled");
+        string upscaledRoot = Path.Combine(_tempDir, "upscaled");
+        string relativePath = Path.Combine("New Series", "chapter.cbz");
+        string committedPath = Path.Combine(upscaledRoot, relativePath);
+        CreateCbz(committedPath, ["001.jpg"], ComicInfoXml("New Series", "Chapter 1", "1"));
+        CreateCbz(
+            Path.Combine(notUpscaledRoot, relativePath),
+            ["001.jpg"],
+            ComicInfoXml("New Series", "Chapter 1", "1")
+        );
+        var chapter = new Chapter
+        {
+            Id = 43,
+            FileName = "chapter.cbz",
+            RelativePath = relativePath,
+            Manga = new Manga
+            {
+                PrimaryTitle = "New Series",
+                Library = new Library
+                {
+                    Name = "Library",
+                    NotUpscaledLibraryPath = notUpscaledRoot,
+                    UpscaledLibraryPath = upscaledRoot,
+                },
+            },
+        };
+        string[] roots = VersionedOriginalArchiveIndexTestHelper.RootsFor(chapter);
+        OriginalArchiveIndex index = VersionedOriginalArchiveIndexTestHelper.Create(chapter);
+        index.Invalidate();
+        byte[] before = await File.ReadAllBytesAsync(
+            committedPath,
+            TestContext.Current.CancellationToken
+        );
+        int reloadCalls = 0;
+        await using LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
+            roots,
+            TestContext.Current.CancellationToken
+        );
+
+        UpscaledFileReconciliationResult result = await UpscaledChapterFileHelper
+            .ReconcileCommittedUpscaledOutputAsync(
+                fileSystem,
+                metadataHandling,
+                _logger,
+                chapter,
+                committedPath,
+                _ => Task.CompletedTask,
+                TestContext.Current.CancellationToken,
+                protectedOriginals: index,
+                reloadProtectedOriginalsAsync: _ =>
+                {
+                    reloadCalls++;
+                    return Task.FromResult(VersionedOriginalArchiveIndexTestHelper.Create(chapter));
+                },
+                heldLibraryBatch: held
+            )
+            .WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+        Assert.Equal(UpscaledReconciliationStatus.Refused, result.Status);
+        Assert.False(result.IsSatisfied);
+        Assert.Contains("cannot authorize reconciliation", result.Reason ?? string.Empty);
+        Assert.Contains("stale", result.Reason ?? string.Empty);
+        Assert.Equal(0, reloadCalls);
+        Assert.Equal(
+            before,
+            await File.ReadAllBytesAsync(committedPath, TestContext.Current.CancellationToken)
+        );
+        Assert.False(held.IsDisposed);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task ReconcileCommittedUpscaledOutput_WithHeldBatchReloadsStaleSnapshotOnceOnLaterAttempt()
+    {
+        var fileSystem = new GenericFileSystem();
+        var metadataHandling = CreateRealMetadataHandling();
+        string notUpscaledRoot = Path.Combine(_tempDir, "not_upscaled");
+        string upscaledRoot = Path.Combine(_tempDir, "upscaled");
+        string relativePath = Path.Combine("New Series", "chapter.cbz");
+        string committedPath = Path.Combine(upscaledRoot, "Old Series", "chapter.cbz");
+        CreateCbz(committedPath, ["001.jpg"], ComicInfoXml("New Series", "Chapter 1", "1"));
+        CreateCbz(
+            Path.Combine(notUpscaledRoot, relativePath),
+            ["001.jpg"],
+            ComicInfoXml("New Series", "Chapter 1", "1")
+        );
+        var chapter = new Chapter
+        {
+            Id = 44,
+            FileName = "chapter.cbz",
+            RelativePath = relativePath,
+            Manga = new Manga
+            {
+                PrimaryTitle = "New Series",
+                Library = new Library
+                {
+                    Name = "Library",
+                    NotUpscaledLibraryPath = notUpscaledRoot,
+                    UpscaledLibraryPath = upscaledRoot,
+                },
+            },
+        };
+        string[] roots = VersionedOriginalArchiveIndexTestHelper.RootsFor(chapter);
+        OriginalArchiveIndex index = VersionedOriginalArchiveIndexTestHelper.Create(chapter);
+        await using LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
+            roots,
+            TestContext.Current.CancellationToken
+        );
+        int reloadContextCalls = 0;
+        int reloadProtectedCalls = 0;
+
+        UpscaledFileReconciliationResult result = await UpscaledChapterFileHelper
+            .ReconcileCommittedUpscaledOutputAsync(
+                fileSystem,
+                metadataHandling,
+                _logger,
+                chapter,
+                committedPath,
+                _ =>
+                {
+                    reloadContextCalls++;
+                    if (reloadContextCalls == 2)
+                    {
+                        chapter.RelativePath = Path.Combine("Newer Series", "chapter.cbz");
+                    }
+
+                    return Task.CompletedTask;
+                },
+                TestContext.Current.CancellationToken,
+                protectedOriginals: index,
+                reloadProtectedOriginalsAsync: _ =>
+                {
+                    reloadProtectedCalls++;
+                    return Task.FromResult(VersionedOriginalArchiveIndexTestHelper.Create(chapter));
+                },
+                heldLibraryBatch: held
+            )
+            .WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+
+        Assert.True(result.IsSatisfied);
+        Assert.Equal(UpscaledReconciliationStatus.Success, result.Status);
+        string finalPath = Path.Combine(upscaledRoot, "Newer Series", "chapter.cbz");
+        Assert.Equal(finalPath, result.FinalPath);
+        Assert.Equal(1, reloadProtectedCalls);
+        Assert.False(File.Exists(committedPath));
+        Assert.False(File.Exists(Path.Combine(upscaledRoot, relativePath)));
+        Assert.True(File.Exists(finalPath));
+        Assert.False(held.IsDisposed);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task ReconcileCommittedUpscaledOutput_WithHeldBatchStaleSnapshotAndNoReloader_ReturnsNeedsRecovery()
+    {
+        var fileSystem = new GenericFileSystem();
+        var metadataHandling = CreateRealMetadataHandling();
+        string notUpscaledRoot = Path.Combine(_tempDir, "not_upscaled");
+        string upscaledRoot = Path.Combine(_tempDir, "upscaled");
+        string relativePath = Path.Combine("New Series", "chapter.cbz");
+        string committedPath = Path.Combine(upscaledRoot, "Old Series", "chapter.cbz");
+        CreateCbz(committedPath, ["001.jpg"], ComicInfoXml("New Series", "Chapter 1", "1"));
+        CreateCbz(
+            Path.Combine(notUpscaledRoot, relativePath),
+            ["001.jpg"],
+            ComicInfoXml("New Series", "Chapter 1", "1")
+        );
+        var chapter = new Chapter
+        {
+            Id = 45,
+            FileName = "chapter.cbz",
+            RelativePath = relativePath,
+            Manga = new Manga
+            {
+                PrimaryTitle = "New Series",
+                Library = new Library
+                {
+                    Name = "Library",
+                    NotUpscaledLibraryPath = notUpscaledRoot,
+                    UpscaledLibraryPath = upscaledRoot,
+                },
+            },
+        };
+        string[] roots = VersionedOriginalArchiveIndexTestHelper.RootsFor(chapter);
+        OriginalArchiveIndex index = VersionedOriginalArchiveIndexTestHelper.Create(chapter);
+        await using LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
+            roots,
+            TestContext.Current.CancellationToken
+        );
+        int reloadContextCalls = 0;
+
+        UpscaledFileReconciliationResult result = await UpscaledChapterFileHelper
+            .ReconcileCommittedUpscaledOutputAsync(
+                fileSystem,
+                metadataHandling,
+                _logger,
+                chapter,
+                committedPath,
+                _ =>
+                {
+                    reloadContextCalls++;
+                    if (reloadContextCalls == 2)
+                    {
+                        chapter.RelativePath = Path.Combine("Newer Series", "chapter.cbz");
+                    }
+
+                    return Task.CompletedTask;
+                },
+                TestContext.Current.CancellationToken,
+                protectedOriginals: index,
+                heldLibraryBatch: held
+            )
+            .WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+
+        Assert.Equal(UpscaledReconciliationStatus.NeedsRecovery, result.Status);
+        Assert.False(result.IsSatisfied);
+        Assert.Contains("became stale", result.Reason ?? string.Empty);
+        Assert.False(File.Exists(committedPath));
+        Assert.True(File.Exists(Path.Combine(upscaledRoot, relativePath)));
+        Assert.False(File.Exists(Path.Combine(upscaledRoot, "Newer Series", "chapter.cbz")));
+        Assert.False(held.IsDisposed);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task MoveUpscaledFileWithReconciliation_WithPreserveFlagAndHeldBatch_VerifiedDuplicateRemovalLeavesSnapshotCurrent()
+    {
+        var fileSystem = new GenericFileSystem();
+        var metadataHandling = CreateRealMetadataHandling();
+        (Chapter chapter, _, string sourcePath, string targetPath, _) = CreateAdoptionScenario(
+            "New Series"
+        );
+        CreateCbz(targetPath, ["001.jpg"], ComicInfoXml("New Series", "Chapter 1", "1"));
+        Directory.CreateDirectory(Path.GetDirectoryName(sourcePath)!);
+        File.Copy(targetPath, sourcePath);
+        string[] roots = VersionedOriginalArchiveIndexTestHelper.RootsFor(chapter);
+        OriginalArchiveIndex index = VersionedOriginalArchiveIndexTestHelper.Create(chapter);
+        await using LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
+            roots,
+            TestContext.Current.CancellationToken
+        );
+
+        UpscaledFileReconciliationResult result = await UpscaledChapterFileHelper
+            .MoveUpscaledFileWithReconciliationAsync(
+                fileSystem,
+                metadataHandling,
+                _logger,
+                chapter,
+                sourcePath,
+                targetPath,
+                "New Series",
+                TestContext.Current.CancellationToken,
+                protectedOriginals: index,
+                heldLibraryBatch: held,
+                preserveProtectedOriginalsOnVerifiedSuccess: true
+            )
+            .WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+        Assert.True(result.IsSatisfied);
+        Assert.Equal(UpscaledReconciliationStatus.Success, result.Status);
+        Assert.Equal(targetPath, result.FinalPath);
+        Assert.False(File.Exists(sourcePath));
+        Assert.True(File.Exists(targetPath));
+        Assert.False(index.IsStale);
+        Assert.Null(index.GetMutationStaleReason());
+        Assert.False(held.IsDisposed);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task MoveUpscaledFileWithReconciliation_WithPreserveFlag_DuplicateDeleteFailureInvalidatesSnapshot()
+    {
+        var fileSystem = Substitute.For<IFileSystem>();
+        fileSystem
+            .When(fs => fs.Move(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<bool>()))
+            .Do(_ => throw new IOException("simulated duplicate quarantine move failure"));
+        var metadataHandling = CreateRealMetadataHandling();
+        (Chapter chapter, _, string sourcePath, string targetPath, _) = CreateAdoptionScenario(
+            "New Series"
+        );
+        CreateCbz(targetPath, ["001.jpg"], ComicInfoXml("New Series", "Chapter 1", "1"));
+        Directory.CreateDirectory(Path.GetDirectoryName(sourcePath)!);
+        File.Copy(targetPath, sourcePath);
+        string[] roots = VersionedOriginalArchiveIndexTestHelper.RootsFor(chapter);
+        OriginalArchiveIndex index = VersionedOriginalArchiveIndexTestHelper.Create(chapter);
+        await using LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
+            roots,
+            TestContext.Current.CancellationToken
+        );
+
+        UpscaledFileReconciliationResult result = await UpscaledChapterFileHelper
+            .MoveUpscaledFileWithReconciliationAsync(
+                fileSystem,
+                metadataHandling,
+                _logger,
+                chapter,
+                sourcePath,
+                targetPath,
+                "New Series",
+                TestContext.Current.CancellationToken,
+                protectedOriginals: index,
+                heldLibraryBatch: held,
+                preserveProtectedOriginalsOnVerifiedSuccess: true
+            )
+            .WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+        Assert.Equal(UpscaledReconciliationStatus.NeedsRecovery, result.Status);
+        Assert.False(result.IsSatisfied);
+        Assert.True(File.Exists(sourcePath));
+        Assert.True(File.Exists(targetPath));
+        Assert.True(index.IsStale);
+        Assert.False(held.IsDisposed);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task MoveUpscaledFileWithReconciliation_WithPreserveFlag_DuplicateMetadataFailureInvalidatesSnapshot()
+    {
+        var fileSystem = new GenericFileSystem();
+        (Chapter chapter, _, string sourcePath, string targetPath, _) = CreateAdoptionScenario(
+            "New Series"
+        );
+        CreateCbz(targetPath, ["001.jpg"], ComicInfoXml("Old Series", "Chapter 1", "1"));
+        Directory.CreateDirectory(Path.GetDirectoryName(sourcePath)!);
+        File.Copy(targetPath, sourcePath);
+        _metadataHandling
+            .GetSeriesAndTitleFromComicInfoAsync(targetPath)
+            .Returns(Task.FromResult(new ExtractedMetadata("Old Series", "Chapter 1", "1")));
+        _metadataHandling
+            .WriteComicInfoAsync(targetPath, Arg.Any<ExtractedMetadata>())
+            .Returns(Task.CompletedTask);
+        _metadataHandling
+            .ReadComicInfoAsync(targetPath)
+            .Returns(
+                Task.FromResult(
+                    new ComicInfoReadResult(
+                        true,
+                        new ExtractedMetadata("Old Series", "Chapter 1", "1")
+                    )
+                )
+            );
+        string[] roots = VersionedOriginalArchiveIndexTestHelper.RootsFor(chapter);
+        OriginalArchiveIndex index = VersionedOriginalArchiveIndexTestHelper.Create(chapter);
+        await using LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
+            roots,
+            TestContext.Current.CancellationToken
+        );
+
+        UpscaledFileReconciliationResult result = await UpscaledChapterFileHelper
+            .MoveUpscaledFileWithReconciliationAsync(
+                fileSystem,
+                _metadataHandling,
+                _logger,
+                chapter,
+                sourcePath,
+                targetPath,
+                "New Series",
+                TestContext.Current.CancellationToken,
+                protectedOriginals: index,
+                heldLibraryBatch: held,
+                preserveProtectedOriginalsOnVerifiedSuccess: true
+            )
+            .WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+        Assert.Equal(UpscaledReconciliationStatus.NeedsRecovery, result.Status);
+        Assert.False(result.IsSatisfied);
+        Assert.False(File.Exists(sourcePath));
+        Assert.True(File.Exists(targetPath));
+        Assert.True(index.IsStale);
+        Assert.False(held.IsDisposed);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task MoveUpscaledFileWithReconciliation_WithPreserveFlag_MetadataFailureAfterVerifiedMoveInvalidatesSnapshot()
+    {
+        var fileSystem = new GenericFileSystem();
+        (Chapter chapter, _, string sourcePath, string targetPath, _) = CreateAdoptionScenario(
+            "New Series"
+        );
+        Directory.CreateDirectory(Path.GetDirectoryName(sourcePath)!);
+        Directory.CreateDirectory(Path.GetDirectoryName(targetPath)!);
+        File.WriteAllText(sourcePath, "source-bytes");
+        _metadataHandling
+            .GetSeriesAndTitleFromComicInfoAsync(sourcePath)
+            .Returns(Task.FromResult(new ExtractedMetadata("Old Series", "Chapter 1", "1")));
+        _metadataHandling
+            .WriteComicInfoAsync(sourcePath, Arg.Any<ExtractedMetadata>())
+            .Returns(Task.CompletedTask);
+        _metadataHandling
+            .ReadComicInfoAsync(sourcePath)
+            .Returns(
+                Task.FromResult(
+                    new ComicInfoReadResult(
+                        true,
+                        new ExtractedMetadata("Old Series", "Chapter 1", "1")
+                    )
+                )
+            );
+        string[] roots = VersionedOriginalArchiveIndexTestHelper.RootsFor(chapter);
+        OriginalArchiveIndex index = VersionedOriginalArchiveIndexTestHelper.Create(chapter);
+        await using LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
+            roots,
+            TestContext.Current.CancellationToken
+        );
+
+        UpscaledFileReconciliationResult result = await UpscaledChapterFileHelper
+            .MoveUpscaledFileWithReconciliationAsync(
+                fileSystem,
+                _metadataHandling,
+                _logger,
+                chapter,
+                sourcePath,
+                targetPath,
+                "New Series",
+                TestContext.Current.CancellationToken,
+                protectedOriginals: index,
+                heldLibraryBatch: held,
+                preserveProtectedOriginalsOnVerifiedSuccess: true
+            )
+            .WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+        Assert.Equal(UpscaledReconciliationStatus.NeedsRecovery, result.Status);
+        Assert.False(result.IsSatisfied);
+        Assert.Contains("metadata failed", result.Reason ?? string.Empty);
+        Assert.False(File.Exists(sourcePath));
+        Assert.True(File.Exists(targetPath));
+        Assert.True(index.IsStale);
+        Assert.False(held.IsDisposed);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task MoveUpscaledFileWithReconciliation_WithPreserveFlag_PostMoveStateVerificationFailureInvalidatesSnapshot()
+    {
+        var fileSystem = new MoveThenDeleteTargetFileSystem();
+        (Chapter chapter, _, string sourcePath, string targetPath, _) = CreateAdoptionScenario(
+            "New Series"
+        );
+        Directory.CreateDirectory(Path.GetDirectoryName(sourcePath)!);
+        Directory.CreateDirectory(Path.GetDirectoryName(targetPath)!);
+        File.WriteAllText(sourcePath, "source-bytes");
+        _metadataHandling
+            .GetSeriesAndTitleFromComicInfoAsync(sourcePath)
+            .Returns(Task.FromResult(new ExtractedMetadata("New Series", "Chapter 1", "1")));
+        string[] roots = VersionedOriginalArchiveIndexTestHelper.RootsFor(chapter);
+        OriginalArchiveIndex index = VersionedOriginalArchiveIndexTestHelper.Create(chapter);
+        await using LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
+            roots,
+            TestContext.Current.CancellationToken
+        );
+
+        UpscaledFileReconciliationResult result = await UpscaledChapterFileHelper
+            .MoveUpscaledFileWithReconciliationAsync(
+                fileSystem,
+                _metadataHandling,
+                _logger,
+                chapter,
+                sourcePath,
+                targetPath,
+                "New Series",
+                TestContext.Current.CancellationToken,
+                protectedOriginals: index,
+                heldLibraryBatch: held,
+                preserveProtectedOriginalsOnVerifiedSuccess: true
+            )
+            .WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+        Assert.Equal(UpscaledReconciliationStatus.NeedsRecovery, result.Status);
+        Assert.False(result.IsSatisfied);
+        Assert.Contains("could not be verified", result.Reason ?? string.Empty);
+        Assert.False(File.Exists(sourcePath));
+        Assert.True(index.IsStale);
+        Assert.False(held.IsDisposed);
+    }
+
     private static MetadataHandlingService CreateRealMetadataHandling() =>
         new(Substitute.For<ILogger<MetadataHandlingService>>(), new GenericFileSystem());
 
@@ -3920,6 +4883,40 @@ public class UpscaledChapterFileHelperTests : IDisposable
         return new XDocument(root).ToString(SaveOptions.DisableFormatting);
     }
 
+    private static byte[] LoadRealImageAsset(string fileName)
+    {
+        string path = Path.Combine(AppContext.BaseDirectory, "TestAssets", "RealImages", fileName);
+        Assert.True(File.Exists(path), $"missing real encoder image asset '{path}'");
+        return File.ReadAllBytes(path);
+    }
+
+    private static void CreateAssetCbz(
+        string path,
+        string pageName,
+        byte[] pageBytes,
+        string comicInfoXml,
+        string? upscalerJson = null
+    )
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        using FileStream stream = File.Create(path);
+        using var archive = new ZipArchive(stream, ZipArchiveMode.Create);
+
+        void WriteEntry(string name, byte[] content)
+        {
+            ZipArchiveEntry entry = archive.CreateEntry(name);
+            using Stream entryStream = entry.Open();
+            entryStream.Write(content);
+        }
+
+        WriteEntry(pageName, pageBytes);
+        WriteEntry("ComicInfo.xml", Encoding.UTF8.GetBytes(comicInfoXml));
+        if (upscalerJson is not null)
+        {
+            WriteEntry("upscaler.json", Encoding.UTF8.GetBytes(upscalerJson));
+        }
+    }
+
     private static void CreateCbz(
         string path,
         IReadOnlyList<string> pages,
@@ -3934,7 +4931,7 @@ public class UpscaledChapterFileHelperTests : IDisposable
         {
             ZipArchiveEntry entry = archive.CreateEntry(page);
             using Stream entryStream = entry.Open();
-            entryStream.Write([1, 2, 3]);
+            entryStream.Write(CreateValidPageBytes(page));
         }
 
         if (comicInfoXml is not null)
@@ -3950,6 +4947,13 @@ public class UpscaledChapterFileHelperTests : IDisposable
             using Stream entryStream = entry.Open();
             entryStream.Write(Encoding.UTF8.GetBytes(upscalerJson));
         }
+    }
+
+    private static byte[] CreateValidPageBytes(string pageName)
+    {
+        string extension = Path.GetExtension(pageName).ToLowerInvariant();
+        byte variant = (byte)(pageName.Length % 251);
+        return StructuralImageFixtures.Valid(extension, variant);
     }
 
     private (
@@ -4080,5 +5084,48 @@ public class UpscaledChapterFileHelperTests : IDisposable
                 Arg.Is<Exception>(e => e is TException),
                 Arg.Any<Func<object, Exception?, string>>()
             );
+    }
+
+    /// <summary>
+    ///     Performs a real move but deletes the moved target when the source path is probed after
+    ///     the move, so the boundary sees a verified move and the helper's own post-move state
+    ///     check observes an unverified outcome.
+    /// </summary>
+    private sealed class MoveThenDeleteTargetFileSystem : IFileSystem
+    {
+        private readonly GenericFileSystem _inner = new();
+        private string? _movedSource;
+        private string? _movedTarget;
+
+        public void Move(string sourceFileName, string destFileName) =>
+            Move(sourceFileName, destFileName, overwrite: false);
+
+        public void Move(string sourceFileName, string destFileName, bool overwrite)
+        {
+            _inner.Move(sourceFileName, destFileName, overwrite);
+            _movedSource = Path.GetFullPath(sourceFileName);
+            _movedTarget = Path.GetFullPath(destFileName);
+        }
+
+        public void CreateDirectory(string path) => _inner.CreateDirectory(path);
+
+        public void ApplyPermissions(string path) => _inner.ApplyPermissions(path);
+
+        public bool FileExists(string path)
+        {
+            if (
+                _movedSource is not null
+                && _movedTarget is not null
+                && string.Equals(Path.GetFullPath(path), _movedSource, StringComparison.Ordinal)
+            )
+            {
+                if (File.Exists(_movedTarget))
+                {
+                    File.Delete(_movedTarget);
+                }
+            }
+
+            return _inner.FileExists(path);
+        }
     }
 }

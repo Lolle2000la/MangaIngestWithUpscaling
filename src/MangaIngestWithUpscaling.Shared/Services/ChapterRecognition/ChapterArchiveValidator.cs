@@ -22,17 +22,28 @@ public enum ChapterArchiveValidationResult
 }
 
 /// <summary>
-/// Structural check for chapter archives at ingest time.
+/// Structural checks for chapter archives. Validation is structural only: it never decodes image
+/// data (no NetVips/libvips decode) and performs no semantic pixel validation. It combines a
+/// bounded, streamed ZIP central-directory CRC32 check with a recognized image
+/// container/framing check and requires at least one supported page. A payload whose container
+/// framing is valid and whose ZIP CRC32 matches can still pass when its inner codec data is
+/// corrupt.
 /// </summary>
 /// <remarks>
-/// A structurally valid ZIP can still hold no page a reader could open.
+/// A structurally valid ZIP can still hold no page a reader could open. Non-image entries
+/// (for example <c>ComicInfo.xml</c>, <c>upscaler.json</c> or any unsupported extension) are
+/// skipped rather than validated.
 /// </remarks>
-public static class ChapterArchiveValidator
+public static partial class ChapterArchiveValidator
 {
     /// <summary>
-    /// Determines whether the archive at <paramref name="archivePath"/> contains at least one usable
-    /// image page: an entry with a supported image extension, a non-zero uncompressed length, and
-    /// content the magic-byte detector recognises as an image.
+    /// Lenient, fail-open header screening for ingest-time use: determines whether the archive
+    /// at <paramref name="archivePath"/> contains at least one usable image page: an entry with a
+    /// supported image extension, a non-zero uncompressed length, and content the magic-byte
+    /// detector recognises as an image. It only inspects headers, ignores other pages, does not
+    /// check CRC32 or full container framing, skips non-image entries, and reports an unreadable
+    /// archive/page as <see cref="ChapterArchiveValidationResult.Unreadable"/> so callers fail
+    /// open.
     /// </summary>
     /// <param name="archivePath">Path to the archive to inspect.</param>
     public static ChapterArchiveValidationResult Validate(string archivePath)
@@ -75,6 +86,228 @@ public static class ChapterArchiveValidator
         }
     }
 
+    /// <summary>
+    /// Strict positive structural validation for callers that are about to trust an archive as a
+    /// preserved or canonical copy. Unlike <see cref="Validate" /> (which is lenient and fails
+    /// open), every entry with a supported image extension must be non-empty, completely readable
+    /// within the shared entry/archive size ceilings, pass a streamed standard IEEE CRC32 check
+    /// against the central directory, and pass a format-specific container/framing check for the
+    /// extension's <see cref="ImageFormat"/> (signature, required headers/chunks/boxes and
+    /// framing). Non-image entries such as <c>ComicInfo.xml</c> and <c>upscaler.json</c> are
+    /// skipped, and at least one supported image page must exist. No full image decode or semantic
+    /// pixel validation is performed: a payload whose container framing is valid and whose ZIP
+    /// CRC32 matches can still pass even when its inner codec data is corrupt. Empty/unreadable
+    /// entries, truncated streams, CRC32 mismatches, unrecognized magic, malformed framing and
+    /// oversized entries fail closed, and cancellation propagates as
+    /// <see cref="OperationCanceledException"/> rather than a false result.
+    /// </summary>
+    /// <param name="archivePath">Path to the archive to inspect.</param>
+    /// <param name="failureReason">
+    /// Empty on success; otherwise a precise reason naming the offending page entry.</param>
+    /// <returns>True only when every supported image entry passed the strict structural check.</returns>
+    public static bool TryValidateAllUsablePages(string archivePath, out string failureReason) =>
+        TryValidateAllUsablePages(archivePath, CancellationToken.None, out failureReason);
+
+    /// <summary>
+    /// Strict positive validation with cancellation. See
+    /// <see cref="TryValidateAllUsablePages(string, out string)"/> for the checks; cancellation is
+    /// observed before opening, on each entry, and per buffered decompression chunk (not per
+    /// byte) and propagates as <see cref="OperationCanceledException"/>.
+    /// </summary>
+    public static bool TryValidateAllUsablePages(
+        string archivePath,
+        CancellationToken cancellationToken,
+        out string failureReason
+    ) =>
+        TryValidateAllUsablePages(
+            archivePath,
+            cancellationToken,
+            ArchiveSizeLimits.MaxEntryBytes,
+            ArchiveSizeLimits.DefaultMaxArchiveBytes,
+            out failureReason
+        );
+
+    /// <summary>
+    /// Internal entry point used by tests to exercise small size ceilings and progress-driven
+    /// cancellation without large allocations. Validates limits before reading, reports cumulative
+    /// decompressed bytes fetched from the stream per buffered read chunk through
+    /// <paramref name="pageValidationProgress"/>, checks cancellation per buffered chunk and
+    /// before opening, and enforces both the per-entry and cumulative declared and actual
+    /// decompressed byte ceilings. When <paramref name="telemetry"/> is supplied it records the
+    /// reader's per-call counters (underlying stream reads, byte/span reads and buffered
+    /// consumes) so tests can prove the scan is chunked rather than byte-at-a-time.
+    /// </summary>
+    internal static bool TryValidateAllUsablePages(
+        string archivePath,
+        CancellationToken cancellationToken,
+        long maxEntryBytes,
+        long maxArchiveBytes,
+        out string failureReason,
+        Action<long>? pageValidationProgress = null,
+        PageValidationTelemetry? telemetry = null
+    )
+    {
+        if (maxEntryBytes <= 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(maxEntryBytes),
+                "maxEntryBytes must be greater than zero"
+            );
+        }
+
+        if (maxArchiveBytes <= 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(maxArchiveBytes),
+                "maxArchiveBytes must be greater than zero"
+            );
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        failureReason = string.Empty;
+        try
+        {
+            using ZipArchive archive = ZipFile.OpenRead(archivePath);
+            byte[] readBuffer = new byte[PageReadBufferSize];
+            int pageCount = 0;
+            long archiveBytes = 0;
+            foreach (ZipArchiveEntry entry in archive.Entries)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                string fullName = entry.FullName;
+                string normalized = fullName.Replace('\\', '/');
+                if (normalized.EndsWith('/') || string.IsNullOrEmpty(entry.Name))
+                {
+                    continue;
+                }
+
+                string extension = Path.GetExtension(normalized);
+                if (!ImageConstants.IsSupportedImageExtension(extension))
+                {
+                    continue;
+                }
+
+                pageCount++;
+                if (!ImageConstants.TryGetFormatForExtension(extension, out ImageFormat format))
+                {
+                    failureReason =
+                        $"page entry '{fullName}' has no supported image format mapping";
+                    return false;
+                }
+
+                if (entry.Length == 0)
+                {
+                    failureReason = $"page entry '{fullName}' is empty";
+                    return false;
+                }
+
+                if (entry.Length > maxEntryBytes)
+                {
+                    failureReason =
+                        $"page entry '{fullName}' exceeds the maximum allowed entry size of {maxEntryBytes} bytes";
+                    return false;
+                }
+
+                if (entry.Length > maxArchiveBytes - archiveBytes)
+                {
+                    failureReason =
+                        $"archive decompressed size would exceed the maximum allowed total of {maxArchiveBytes} bytes";
+                    return false;
+                }
+
+                long archiveBytesBeforeEntry = archiveBytes;
+                try
+                {
+                    uint expectedCrc = entry.Crc32;
+                    using Stream stream = entry.Open();
+                    var reader = new PageEntryReader(
+                        stream,
+                        fullName,
+                        entry.Length,
+                        maxEntryBytes,
+                        maxArchiveBytes,
+                        archiveBytesBeforeEntry,
+                        cancellationToken,
+                        pageValidationProgress,
+                        readBuffer,
+                        telemetry
+                    );
+                    ValidateImageStructure(format, reader);
+                    reader.DrainRemaining();
+                    if (reader.TotalRead != entry.Length)
+                    {
+                        failureReason = $"page entry '{fullName}' could not be read completely";
+                        return false;
+                    }
+
+                    if (reader.ComputeCrc() != expectedCrc)
+                    {
+                        failureReason = $"page entry '{fullName}' failed its CRC32 integrity check";
+                        return false;
+                    }
+
+                    archiveBytes = archiveBytesBeforeEntry + reader.TotalRead;
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (NotRecognizedImageHeaderException)
+                {
+                    failureReason =
+                        $"page entry '{fullName}' does not have a recognized image header";
+                    return false;
+                }
+                catch (ImageStructureException ex)
+                {
+                    failureReason =
+                        $"page entry '{fullName}' is not a structurally valid {FormatDisplayName(format)} image: {ex.Message}";
+                    return false;
+                }
+                catch (EntryReadException)
+                {
+                    failureReason = $"page entry '{fullName}' could not be read completely";
+                    return false;
+                }
+                catch (PageFailureException ex)
+                {
+                    failureReason = ex.Message;
+                    return false;
+                }
+                catch (Exception ex)
+                    when (ex
+                            is IOException
+                                or InvalidDataException
+                                or UnauthorizedAccessException
+                                or NotSupportedException
+                    )
+                {
+                    failureReason = $"page entry '{fullName}' could not be read completely";
+                    return false;
+                }
+            }
+
+            if (pageCount == 0)
+            {
+                failureReason = "archive contains no supported image pages";
+                return false;
+            }
+
+            return true;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+            when (ex is IOException or InvalidDataException or UnauthorizedAccessException)
+        {
+            failureReason =
+                $"the archive could not be opened or read ({ex.GetType().Name}: {ex.Message})";
+            return false;
+        }
+    }
+
     private static bool IsUsablePage(ZipArchiveEntry entry)
     {
         string extension = Path.GetExtension(entry.FullName);
@@ -95,9 +328,7 @@ public static class ChapterArchiveValidator
             return true;
         }
 
-        Span<byte> header = stackalloc byte[16];
         using Stream stream = entry.Open();
-        int bytesRead = stream.Read(header);
-        return ImageConstants.DetectImageFormatFromHeader(header[..bytesRead]) != null;
+        return ImageConstants.DetectImageFormatFromStream(stream) != null;
     }
 }
