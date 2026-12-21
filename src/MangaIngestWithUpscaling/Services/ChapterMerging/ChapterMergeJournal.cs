@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
@@ -177,6 +178,48 @@ public sealed record ChapterMergeJournalReadResult(
     string? Error
 );
 
+/// <summary>
+///     Test-only deterministic journal filesystem walk counters. Scope one instance with
+///     <see cref="ChapterMergeJournal.BeginWalkMetricsScope" /> around an operation to assert how
+///     many recursive/shallow enumerations it performed.
+/// </summary>
+internal sealed class ChapterMergeJournalWalkMetrics
+{
+    private readonly object _sync = new();
+    private readonly List<string> _recursiveWalkRoots = [];
+    private readonly List<string> _shallowScanRoots = [];
+
+    public IReadOnlyList<string> RecursiveWalkRoots => Snapshot(_recursiveWalkRoots);
+    public IReadOnlyList<string> ShallowScanRoots => Snapshot(_shallowScanRoots);
+    public int RecursiveWalkCount => RecursiveWalkRoots.Count;
+    public int ShallowScanCount => ShallowScanRoots.Count;
+
+    internal void RecordRecursiveWalk(string? root) => Add(_recursiveWalkRoots, root);
+
+    internal void RecordShallowScan(string? root) => Add(_shallowScanRoots, root);
+
+    private IReadOnlyList<string> Snapshot(List<string> roots)
+    {
+        lock (_sync)
+        {
+            return roots.ToList();
+        }
+    }
+
+    private void Add(List<string> roots, string? root)
+    {
+        if (string.IsNullOrWhiteSpace(root))
+        {
+            return;
+        }
+
+        lock (_sync)
+        {
+            roots.Add(root);
+        }
+    }
+}
+
 public static class ChapterMergeJournal
 {
     public const int CurrentSchemaVersion = 2;
@@ -197,6 +240,96 @@ public static class ChapterMergeJournal
         ReadCommentHandling = JsonCommentHandling.Skip,
         Converters = { new JsonStringEnumConverter() },
     };
+
+    private static readonly StringComparer JournalPathComparer = OperatingSystem.IsWindows()
+        ? StringComparer.OrdinalIgnoreCase
+        : StringComparer.Ordinal;
+
+    private sealed record JournalEnumerationCacheEntry(
+        long InvalidationEpoch,
+        long PathGeneration,
+        IReadOnlyList<string> Paths
+    );
+
+    private static readonly ConcurrentDictionary<
+        string,
+        JournalEnumerationCacheEntry
+    > JournalFilesByRoot = new(JournalPathComparer);
+    private static readonly ConcurrentDictionary<
+        string,
+        JournalEnumerationCacheEntry
+    > JournalFilesByDirectoryScope = new(JournalPathComparer);
+
+    /// <summary>
+    ///     Per-directory journal mutation generation, keyed by normalized directory path. A journal
+    ///     write/delete advances the generation of every ancestor directory of the journal path, so
+    ///     cached root enumerations re-walk only when a journal under that root changed, while
+    ///     unrelated roots keep their cached answer.
+    /// </summary>
+    private static readonly ConcurrentDictionary<string, long> DirectoryGenerations = new(
+        JournalPathComparer
+    );
+    private static long _journalCacheInvalidationEpoch;
+
+    private static readonly AsyncLocal<ChapterMergeJournalWalkMetrics?> ActiveWalkMetrics = new();
+
+    internal static ChapterMergeJournalWalkMetrics? CurrentWalkMetrics => ActiveWalkMetrics.Value;
+
+    internal static IDisposable BeginWalkMetricsScope(ChapterMergeJournalWalkMetrics metrics)
+    {
+        ArgumentNullException.ThrowIfNull(metrics);
+        ChapterMergeJournalWalkMetrics? previous = ActiveWalkMetrics.Value;
+        ActiveWalkMetrics.Value = metrics;
+        return new WalkMetricsScope(previous);
+    }
+
+    private sealed class WalkMetricsScope(ChapterMergeJournalWalkMetrics? previous) : IDisposable
+    {
+        public void Dispose() => ActiveWalkMetrics.Value = previous;
+    }
+
+    private static long CurrentPathGeneration(string normalizedPath) =>
+        DirectoryGenerations.TryGetValue(normalizedPath, out long generation)
+            ? Interlocked.Read(ref generation)
+            : 0L;
+
+    private static void AdvanceJournalFilesGeneration(string journalPath)
+    {
+        string normalizedPath;
+        try
+        {
+            if (!PhysicalPathResolver.TryNormalizeFullPath(journalPath, out normalizedPath))
+            {
+                normalizedPath = Path.GetFullPath(journalPath);
+            }
+        }
+        catch
+        {
+            return;
+        }
+
+        string? directory = Path.GetDirectoryName(normalizedPath);
+        while (!string.IsNullOrEmpty(directory))
+        {
+            DirectoryGenerations.AddOrUpdate(directory, 1, static (_, current) => current + 1);
+            string? parent = Path.GetDirectoryName(directory);
+            if (string.IsNullOrEmpty(parent) || JournalPathComparer.Equals(parent, directory))
+            {
+                break;
+            }
+
+            directory = parent;
+        }
+    }
+
+    /// <summary>
+    ///     Invalidates every cached journal enumeration so the next pending-journal probe or
+    ///     recovery rescans its roots. Production journal mutations advance the affected directory
+    ///     generations automatically; this hook is for startup/integrity refreshes and tests that
+    ///     seed raw crash files directly.
+    /// </summary>
+    internal static void InvalidateJournalCache() =>
+        Interlocked.Increment(ref _journalCacheInvalidationEpoch);
 
     public static string GetJournalPath(string targetPath, string operationId)
     {
@@ -263,6 +396,7 @@ public static class ChapterMergeJournal
             }
 
             File.Move(tempPath, journalPath, overwrite: true);
+            AdvanceJournalFilesGeneration(journalPath);
         }
         catch
         {
@@ -478,7 +612,66 @@ public static class ChapterMergeJournal
         if (File.Exists(journalPath))
         {
             File.Delete(journalPath);
+            AdvanceJournalFilesGeneration(journalPath);
         }
+    }
+
+    /// <summary>
+    ///     Enumerates merge journals under <paramref name="root" /> using a process-wide cache
+    ///     keyed by the normalized root and the journal filesystem generation. Any journal write
+    ///     or delete invalidates the cache; enumeration retries if the generation changes while a
+    ///     walk is in flight. Pass <paramref name="forceRefresh" /> for startup or recovery probes
+    ///     that must rediscover raw external crash files.
+    /// </summary>
+    internal static IReadOnlyList<string> EnumerateJournalFilesCached(
+        string root,
+        bool forceRefresh = false
+    )
+    {
+        if (
+            string.IsNullOrWhiteSpace(root)
+            || !ChapterMergeRootRules.TryNormalizeRoot(root, out string normalizedRoot)
+            || !Directory.Exists(normalizedRoot)
+        )
+        {
+            return [];
+        }
+
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            long invalidationEpoch = Volatile.Read(ref _journalCacheInvalidationEpoch);
+            long pathGeneration = CurrentPathGeneration(normalizedRoot);
+            if (
+                !forceRefresh
+                && JournalFilesByRoot.TryGetValue(
+                    normalizedRoot,
+                    out JournalEnumerationCacheEntry? cached
+                )
+                && cached.InvalidationEpoch == invalidationEpoch
+                && cached.PathGeneration == pathGeneration
+            )
+            {
+                return cached.Paths;
+            }
+
+            IReadOnlyList<string> paths = EnumerateJournalFiles(normalizedRoot);
+            if (
+                Volatile.Read(ref _journalCacheInvalidationEpoch) == invalidationEpoch
+                && CurrentPathGeneration(normalizedRoot) == pathGeneration
+            )
+            {
+                JournalFilesByRoot[normalizedRoot] = new JournalEnumerationCacheEntry(
+                    invalidationEpoch,
+                    pathGeneration,
+                    paths
+                );
+                return paths;
+            }
+
+            forceRefresh = true;
+        }
+
+        return EnumerateJournalFiles(normalizedRoot);
     }
 
     /// <summary>
@@ -501,6 +694,7 @@ public static class ChapterMergeJournal
             return [];
         }
 
+        CurrentWalkMetrics?.RecordRecursiveWalk(normalizedRoot);
         var results = new List<string>();
         var seenPhysicalFiles = new HashSet<string>(PathComparer);
         var visitedRealDirectories = new HashSet<string>(PathComparer);
@@ -713,6 +907,7 @@ public static class ChapterMergeJournal
             }
         }
 
+        CurrentWalkMetrics?.RecordShallowScan(normalizedRoot);
         var results = new List<string>();
         try
         {
@@ -760,6 +955,77 @@ public static class ChapterMergeJournal
 
         results.Sort(StringComparer.Ordinal);
         return results;
+    }
+
+    /// <summary>
+    ///     Same shallow directory enumeration as <see cref="EnumerateJournalFilesInDirectory" /> but
+    ///     cached by (directory, containing root, journal filesystem generation) so repeated
+    ///     per-chapter/per-series shallow probes skip directory listing until a journal is written,
+    ///     recovered or deleted.
+    /// </summary>
+    internal static IReadOnlyList<string> EnumerateJournalFilesInDirectoryCached(
+        string directory,
+        string? containingRoot = null,
+        bool forceRefresh = false
+    )
+    {
+        if (
+            string.IsNullOrWhiteSpace(directory)
+            || !ChapterMergeRootRules.TryNormalizeRoot(directory, out string normalizedDirectory)
+            || !Directory.Exists(normalizedDirectory)
+        )
+        {
+            return [];
+        }
+
+        string normalizedContaining = string.Empty;
+        if (!string.IsNullOrWhiteSpace(containingRoot))
+        {
+            if (!ChapterMergeRootRules.TryNormalizeRoot(containingRoot, out normalizedContaining))
+            {
+                return [];
+            }
+        }
+
+        string key = normalizedDirectory + "\0" + normalizedContaining;
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            long invalidationEpoch = Volatile.Read(ref _journalCacheInvalidationEpoch);
+            long pathGeneration = CurrentPathGeneration(normalizedDirectory);
+            if (
+                !forceRefresh
+                && JournalFilesByDirectoryScope.TryGetValue(
+                    key,
+                    out JournalEnumerationCacheEntry? cached
+                )
+                && cached.InvalidationEpoch == invalidationEpoch
+                && cached.PathGeneration == pathGeneration
+            )
+            {
+                return cached.Paths;
+            }
+
+            IReadOnlyList<string> paths = EnumerateJournalFilesInDirectory(
+                directory,
+                containingRoot
+            );
+            if (
+                Volatile.Read(ref _journalCacheInvalidationEpoch) == invalidationEpoch
+                && CurrentPathGeneration(normalizedDirectory) == pathGeneration
+            )
+            {
+                JournalFilesByDirectoryScope[key] = new JournalEnumerationCacheEntry(
+                    invalidationEpoch,
+                    pathGeneration,
+                    paths
+                );
+                return paths;
+            }
+
+            forceRefresh = true;
+        }
+
+        return EnumerateJournalFilesInDirectory(directory, containingRoot);
     }
 
     public static bool TryValidateRecordPaths(

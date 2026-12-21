@@ -947,6 +947,50 @@ public class ChapterMergeJournalTests : IDisposable
 
     [Fact]
     [Trait("Category", "Unit")]
+    public async Task PendingJournalProbe_CachesEmptyWalk_AndInvalidatesOnWriteAndDelete()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var metrics = new ChapterMergeJournalWalkMetrics();
+        using (ChapterMergeJournal.BeginWalkMetricsScope(metrics))
+        {
+            Assert.False(ChapterMergePendingRecovery.HasPendingJournals([_root]));
+            Assert.Equal(1, metrics.RecursiveWalkCount);
+            Assert.False(ChapterMergePendingRecovery.HasPendingJournals([_root]));
+            Assert.Equal(1, metrics.RecursiveWalkCount);
+
+            string target = TargetPath;
+            string journalPath = ChapterMergeJournal.GetJournalPath(target, "cacheprobe");
+            await ChapterMergeJournal.WriteAsync(
+                journalPath,
+                new ChapterMergeJournalRecord
+                {
+                    OperationId = "cacheprobe",
+                    LibraryRoot = _root,
+                    TargetFullPath = target,
+                    TargetRelativePath = Path.Combine("Series", "Chapter 1.cbz"),
+                },
+                ct
+            );
+
+            Assert.True(ChapterMergePendingRecovery.HasPendingJournals([_root]));
+            Assert.Equal(2, metrics.RecursiveWalkCount);
+            Assert.Contains(
+                Path.GetFullPath(journalPath),
+                ChapterMergePendingRecovery.EnumerateJournalPaths([_root])
+            );
+            Assert.Equal(2, metrics.RecursiveWalkCount);
+
+            ChapterMergeJournal.Delete(journalPath);
+
+            Assert.False(ChapterMergePendingRecovery.HasPendingJournals([_root]));
+            Assert.Equal(3, metrics.RecursiveWalkCount);
+            Assert.Empty(ChapterMergePendingRecovery.EnumerateJournalPaths([_root]));
+            Assert.Equal(3, metrics.RecursiveWalkCount);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public async Task Schema1MergeJournal_IsRejectedAsForeignAndLeftUntouched_Schema1RevertStillReads()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;

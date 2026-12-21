@@ -48,7 +48,7 @@ public static class ChapterMergePendingRecovery
         {
             if (
                 !string.IsNullOrWhiteSpace(root)
-                && ChapterMergeJournal.EnumerateJournalFiles(root).Count > 0
+                && ChapterMergeJournal.EnumerateJournalFilesCached(root).Count > 0
             )
             {
                 return true;
@@ -71,7 +71,8 @@ public static class ChapterMergePendingRecovery
         {
             if (
                 string.IsNullOrWhiteSpace(directory)
-                || ChapterMergeJournal.EnumerateJournalFilesInDirectory(directory, root).Count == 0
+                || ChapterMergeJournal.EnumerateJournalFilesInDirectoryCached(directory, root).Count
+                    == 0
             )
             {
                 continue;
@@ -178,7 +179,33 @@ public static class ChapterMergePendingRecovery
         IChapterMergeRecoveryMutationGuard? mutationGuard = null
     )
     {
-        IReadOnlyList<string> journalPaths = EnumerateJournalPaths(roots);
+        IReadOnlyList<string> journalPaths = EnumerateJournalPaths(roots, forceRefresh: true);
+        return await RecoverJournalPathsAsync(
+            journalPaths,
+            isDbCommitted,
+            heldBatch,
+            logger,
+            cancellationToken,
+            postCommitHandler,
+            mutationGuard
+        );
+    }
+
+    private static async Task<ChapterMergePendingRecoverySummary> RecoverJournalPathsAsync(
+        IReadOnlyList<string> journalPaths,
+        Func<
+            ChapterMergeJournalRecord,
+            CancellationToken,
+            Task<ChapterMergeDbCommitState>
+        > isDbCommitted,
+        LibraryMutationBatch? heldBatch,
+        ILogger logger,
+        CancellationToken cancellationToken,
+        Func<ChapterMergeRecoveryPostCommitRequest, CancellationToken, Task>? postCommitHandler =
+            null,
+        IChapterMergeRecoveryMutationGuard? mutationGuard = null
+    )
+    {
         if (journalPaths.Count == 0)
         {
             return ChapterMergePendingRecoverySummary.Empty;
@@ -248,7 +275,10 @@ public static class ChapterMergePendingRecovery
     ///     Recovers pending journals for one library under a fresh validated library mutation
     ///     session. Returns an empty summary without touching the library gate when no journal exists.
     /// </summary>
-    public static IReadOnlyList<string> EnumerateJournalPaths(IEnumerable<string?> roots)
+    public static IReadOnlyList<string> EnumerateJournalPaths(
+        IEnumerable<string?> roots,
+        bool forceRefresh = false
+    )
     {
         var journalPaths = new HashSet<string>(StringComparer.Ordinal);
         foreach (string? root in roots)
@@ -258,7 +288,12 @@ public static class ChapterMergePendingRecovery
                 continue;
             }
 
-            foreach (string journal in ChapterMergeJournal.EnumerateJournalFiles(root))
+            foreach (
+                string journal in ChapterMergeJournal.EnumerateJournalFilesCached(
+                    root,
+                    forceRefresh
+                )
+            )
             {
                 journalPaths.Add(journal);
             }
@@ -498,7 +533,10 @@ public static class ChapterMergePendingRecovery
     )
     {
         string?[] libraryRoots = ChapterMergeLibraryMutation.Roots(library);
-        IReadOnlyList<string> journalPaths = EnumerateJournalPaths(libraryRoots);
+        IReadOnlyList<string> journalPaths = EnumerateJournalPaths(
+            libraryRoots,
+            forceRefresh: true
+        );
         if (journalPaths.Count == 0)
         {
             return ChapterMergePendingRecoverySummary.Empty;
@@ -543,8 +581,8 @@ public static class ChapterMergePendingRecovery
                     session.Batch,
                     logger
                 );
-            return await RecoverRootsAsync(
-                libraryRoots,
+            return await RecoverJournalPathsAsync(
+                journalPaths,
                 (record, ct) => GetDbCommitStateAsync(dbContext, record, ct),
                 session.Batch,
                 logger,

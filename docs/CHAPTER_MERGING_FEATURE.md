@@ -28,11 +28,11 @@ This feature allows automatic merging of chapter parts (e.g., Chapter 22.1, 22.2
 - **Prevents merging of non-consecutive or special chapters**: Won't merge gaps like `22.1, 22.3` or special chapters like `5, 5.5`
 
 ### Merging Process
-1. **Planning**: Groups parts by base number, validates consecutive sequences and computes a plan (new merge, extend existing merged chapter, or rebuild when parts are added out of order).
-2. **Journaled Publish**: A held library mutation session validates the plan against the fresh original-archive index, writes a durable sibling merge journal, stages the merged archive beside its target, moves any pre-existing target to a durable backup, and publishes atomically.
-3. **Database Commit**: The chapter graph and `MergedChapterInfo` are saved in one transaction; the journal operation id is the committed-merge witness. Only after the commit are backups, staging temps and consumed part files deleted through the recovery mutation guard.
+1. **Planning**: Groups parts by base number, validates consecutive sequences and computes a plan (new merge, extend existing merged chapter, or rebuild when parts are added out of order). Planning/UI pre-plans probe only merge-capable candidates (shared-base groups with at least two parsed parts, existing merged bases, ingest candidate bases) with a light archive probe (existence, ZIP page entries and ComicInfo metadata); they never hash archives or decompress page payloads.
+2. **Journaled Publish**: A held library mutation session validates the plan against the fresh original-archive index, strict-probes only the actionable/selected candidate inputs and target facts under that session (rejecting structurally invalid archives before any journal, target or database change), writes a durable sibling merge journal, stages the merged archive beside its target, moves any pre-existing target to a durable backup, and publishes atomically. The writer independently revalidates staged and published archives.
+3. **Database Commit**: The chapter graph and `MergedChapterInfo` are saved in one transaction; the journal operation id recorded in the resulting original parts is the committed-merge witness. Only after the commit are backups, staging temps and consumed part files deleted through the recovery mutation guard.
 4. **Stored Paths & Targets**: Output paths derive from the stored relative paths of the chapter rows. A merge either targets a new chapter, extends/rebuilds an existing merged chapter, or merges into an existing base chapter in place (base chapter + parts, where the base part keeps the target archive's own path).
-5. **Additions & Latest Protection**: Parts can be appended to an existing merged chapter; additions to an already-merged chapter are not blocked by the latest-chapter rule, and out-of-order additions trigger a full rebuild. New part groups follow the latest-chapter exclusion and retroactive merging rules below.
+5. **Additions & Latest Protection**: Parts can be appended to an existing merged chapter; additions/rebuilds of an already-merged chapter are not blocked by the latest-chapter rule, and out-of-order additions trigger a full rebuild in chapter-number/page-range order. Only new merge groups follow the latest-chapter exclusion and retroactive merging rules below.
 6. **Metadata Preservation**: Stores original part metadata, page ranges, content hashes and operation ids for revert capability.
 
 ### Page Ordering
@@ -66,21 +66,23 @@ This feature allows automatic merging of chapter parts (e.g., Chapter 22.1, 22.2
 - The `ChapterPartMerger.RestoreChapterPartsAsync()` method restores merged chapters into individual CBZ files and recreates the original chapter rows in the same database transaction.
 - **Base-in-place revert**: When the base part has the merged archive's own filename, the merged archive is moved to a durable sibling backup and the restored base part takes the target path; the journal records `RestoredInPlacePartHash` (and `UpscaledRestoredInPlacePartHash` for upscaled content).
 - **Journals & Retry**: A revert writes a durable journal before any destructive write. A committed revert deletes the merged row and inserts the restored rows; recovery verifies the restored part bytes/hash and the restored chapter row before cleaning backups, and removes the journal only after cleanup succeeds. A failed revert can be retried; pending recovery runs before a new revert.
+- **Legacy page metadata**: Stored parts with empty `PageNames` remain supported (restored page names are generated from the canonical page index/extension). Revert orders stored parts by their page ranges (`StartPageIndex..EndPageIndex`), so legacy out-of-order stored chapter numbers still restore pages in page-range order. Out-of-order additions to an existing merged chapter are rebuilt in sorted order rather than extended in place.
 - **Upscaled consistency**: Upscaled merged archives and restored upscaled parts follow the same journal/backup/restore rules; missing or unverifiable upscaled parts preserve the archive and their task/metadata work is recorded as post-commit recovery actions.
-- **Recovery is fail-closed**: recovery revalidates every mutation against a fresh original-archive index under the held library mutation gate. Any stale index, missing evidence, root mismatch, forged staging/backup path, or unverifiable hash leaves the journal and files untouched and reports `NeedsAttention` for an operator.
+- **Fail-closed recovery and journals**: A journal moves through `Prepared`, `TargetBackedUp`, `Published`, `DbCommitted`, `Cleanup` and `Completed` phases; recovery decisions are computed from the durable record fingerprints, observed file contents and database witness, not from the phase alone. The database witness is tri-state: `NotCommitted` (proven by a fresh database context, rolls back), `Committed` (proven, rolls forward) or `Unknown` (no independent witness, reports `NeedsAttention` and leaves the journal and files untouched). Malformed/foreign journals are left untouched and reported as `NeedsAttention`; a journal that disappeared is `LeftUntouched`. Recovery applies only verified guarded actions: it may delete a published target, restore a backup, clean staging/backups/consumed files or invoke required post-commit work. If a guard refuses an action, a later action fails, a required post-commit handler is unavailable/fails, or cleanup cannot complete, the outcome is `NeedsAttention` and the journal is retained for retry; earlier verified cleanup actions may already have been applied, so `NeedsAttention` means "needs operator attention", not "nothing was changed". Every file mutation is revalidated against a fresh original-archive index under the held library mutation gate; root identity, backup/staging sibling naming, restored-part evidence and configured-root ingest evidence are checked fail-closed, and cleanup only removes the journal once no action/post-commit error remains.
 
 ## Important Notes
 
 ### Latest Chapter Exclusion
-- **The latest chapter in a series is never merged, even if it has parts**
-- This prevents merging incomplete ongoing chapters
-- **Retroactive merging**: When new chapters are ingested, previously unmerged parts are checked and merged if they're no longer the latest
-- Example: If Chapter 23.1 is the latest, it won't be merged until Chapter 24+ is ingested, at which point Chapter 23 parts will be merged automatically
+- **New merge groups only**: The latest-chapter rule excludes creating a *new* merge group whose base is the latest chapter in the series (no known chapter has a greater base). It does not block additions or rebuilds of an existing merged chapter: appending a new part to an already-merged base still extends/rebuilds it even when that base is latest. Manual/UI flows can opt in to including latest chapters (`IncludeLatestChapters` / the confirmation dialog); the planner itself only applies the exclusion when that option is false.
+- **Retroactive merging**: When new chapters are ingested, previously unmerged parts are checked and a new merge group is formed once its base is no longer the latest. A group that stays latest remains unmerged.
+- Example: If Chapter 23.1 and 23.2 are the latest parts, their new merge group is not created until Chapter 24+ is ingested, at which point Chapter 23 parts will be merged automatically. If Chapter 23 is already an existing merged chapter, a later 23.3 addition to that merged base is still allowed.
 
 ### File Format Support
 - Currently supports CBZ (Comic Book ZIP) format
 - Maintains image quality and metadata during merge operations
 - Preserves original file structure within archives
+- **Shared image extension policy**: page discovery in merge, add-parts and archive validation uses one predicate (`ImageConstants.IsSupportedImageFileName`). Supported page extensions are `.jpg`, `.jpeg`, `.png`, `.webp`, `.bmp`, `.tif`, `.tiff` and `.avif`; `.tif`/`.tiff` are accepted consistently, while `.gif` is deliberately rejected because the strict validator/magic detector does not support it.
+- **Strict structural validation**: merge sources and pre-existing targets must pass `ChapterArchiveValidator.TryValidateAllUsablePages` before publication (supported non-empty, CRC-valid, structurally framed pages and at least one usable page). Planning uses the light probe, so a structurally invalid candidate may still appear in a light plan; execution re-probes the selected/actionable inputs and targets strictly under the held session and refuses before journal/target/database changes, preserving all inputs. The journaled writer validates staged and published archives again.
 
 ### Integration Points
 - Integrated into the main ingestion pipeline (`IngestProcessor`)
@@ -158,9 +160,11 @@ Result: Chapter 22.1 remains unmerged (only 1 part), but now Chapter 22.1 could 
 - **NaturalStringComparer**: Ensures proper page ordering.
 
 ### Related Integration Rules
-- **Orphan scan**: A stray merged output with sibling part rows is not adopted as a plain chapter; ordinary orphans are still adopted.
-- **Rename integration**: Chapter/path renames recover pending merge/revert journals first and respect stored relative paths and protected originals.
-- **Root rules**: Configured library roots and ingest roots are normalized and deduplicated by proven directory identity; filesystem/volume roots are rejected everywhere and never scanned for journals.
+- **Orphan scan**: A stray merged output with sibling part rows is not adopted as a plain chapter; ordinary orphans are still adopted. A target that exists without a chapter row and has a pending merge journal is reported as an orphan conflict/needs-recovery instead of being overwritten.
+- **Rename integration**: Chapter/path renames recover pending merge/revert journals first and respect stored relative paths and protected originals. Rename, library-move and chapter-metadata edits use a shallow, directory-scoped journal probe (only the library root, the affected series/chapter directories and rename target directories); when it finds a journal it runs full library recovery, otherwise unrelated deep journals are left for startup/integrity recovery.
+- **Pending journal discovery**: merge/ingest execution recovers all pending journals under the configured library roots (plus recorded additional ingest roots) under the held library mutation session before planning. Pending-journal probes and recovery enumeration cache their per-root/per-directory result keyed by the journal invalidation epoch and the affected directory/path generation; a journal write, update or delete advances the generation of its ancestor directories, so only affected roots re-enumerate. Startup/integrity/recovery entries force a fresh scan so raw external crash journals are still discovered.
+- **Root rules**: Configured library roots and ingest roots are normalized and deduplicated by proven directory identity. Filesystem/volume roots are rejected everywhere (library roots, ingest roots, journal roots) and never scanned for journals. Configured ingest roots that are equal to, alias, or are not strictly outside the library roots fail closed; library roots that resolve equal/aliased or unavailable fail closed for mutation and recovery. Journal `AdditionalRoots` are trusted only when they match a configured ingest path, and symlinked directories escaping a root are never traversed or mutated.
+- **Legacy unguarded branch**: The production DI registers the guarded `ChapterPartMerger`; the coordinator's legacy unguarded branch (including the old `AddPartsToExistingMergedChapterAsync` path and legacy `MergeChaptersAsync`/`MergeSelectedChaptersAsync` fallbacks when no guarded merger is injected) is retained only for compatibility and is not journaled/crash-safe. Production and tests use the guarded planner-driven journaled flows.
 
 ### Consecutive Part Validation
 - **AreConsecutiveChapterParts()**: Validates chapter sequences with flexible rules
@@ -169,8 +173,8 @@ Result: Chapter 22.1 remains unmerged (only 1 part), but now Chapter 22.1 could 
 - **Consecutive requirements**: After the starting point, all parts must increment by exactly 0.1
 - **Special case handling**: `22 → 22.2` is valid and can continue as `22 → 22.2 → 22.3 → 22.4`
 - **Gap detection**: Rejects sequences with missing parts (e.g., `22.1, 22.3` missing `22.2`)
-- **Floating-point tolerance**: Uses 0.001m tolerance for decimal comparison accuracy
-- **Special chapter protection**: Prevents merging non-standard decimals (e.g., `5, 5.5` where `5.5` is an extra chapter)
+- **Invariant-culture parsing**: Chapter number parsing and formatting use `CultureInfo.InvariantCulture` (`ChapterNumberHelper.TryParseChapterNumber`/`FormatChapterNumber`), so `5.1` is always five-point-one even under comma-decimal UI cultures (`de-DE` etc.) rather than being read as 51. Comparisons use the 0.001m decimal tolerance.
+- **Special chapter protection**: Prevents merging non-standard decimals (e.g., `5, 5.5` where `5.5` is an extra chapter); a chapter part must be a single decimal digit > 0 after the base (e.g., `2.3`, not `2.0` or `2.10`).
 
 ### Service Registration
 ```csharp
@@ -186,5 +190,6 @@ builder.Services.RegisterScoped<IChapterPartMerger, ChapterPartMerger>();
 - Migration: `20250724195008_AddChapterMerging`
 - Database: SQLite with JSON column support
 - Compatibility: Works with existing PostgreSQL configurations
+- The additive `OriginalChapterPart` JSON fields (`OriginalRelativePath`, `OriginalChapterId`, `ContentHash`, `OperationId`) require **no EF migration**; legacy `OriginalParts` rows without them remain readable.
 
 This feature provides a robust solution for managing manga chapter parts while maintaining full data integrity and revert capabilities.

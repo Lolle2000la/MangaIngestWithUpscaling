@@ -1863,6 +1863,393 @@ public class ChapterMergeReliabilityTests : IAsyncDisposable
             UpscalerProfile = profile,
         };
 
+    private static string[] LargeSeriesFileNames() =>
+        Enumerable
+            .Range(1, 25)
+            .Where(number => number != 20)
+            .Select(number => $"Chapter {number}.cbz")
+            .Concat(["Chapter 20.1.cbz", "Chapter 20.2.cbz", "Extra.cbz"])
+            .ToArray();
+
+    private static void CreateStructurallyInvalidCbz(string path)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        using var archive = ZipFile.Open(path, ZipArchiveMode.Create);
+        using Stream stream = archive.CreateEntry("0001.png").Open();
+        byte[] invalidImage = Encoding.UTF8.GetBytes("not a structurally valid image");
+        stream.Write(invalidImage);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task GetPossibleMergeActions_LargeSeries_ProbesOnlyCandidatePairAndTargetWithoutFullValidation()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string[] fileNames = LargeSeriesFileNames();
+        Manga manga;
+        await using (ApplicationDbContext setup = await _database.CreateContextAsync(ct))
+        {
+            (_, manga, _) = await SeedAsync(setup, "Test Manga", fileNames, ct);
+        }
+
+        string seriesDir = Path.Combine(_notUpscaledRoot, "Test Manga");
+        foreach (string fileName in fileNames)
+        {
+            CreateCbz(Path.Combine(seriesDir, fileName), "01.png");
+        }
+
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        (ChapterMergeCoordinator coordinator, _) = await CreateCoordinatorAsync(db);
+        Manga loaded = await db
+            .MangaSeries.Include(m => m.Library)
+            .Include(m => m.Chapters)
+            .SingleAsync(m => m.Id == manga.Id, ct);
+        List<Chapter> allChapters = loaded.Chapters.ToList();
+        var allowed = new HashSet<string>(StringComparer.Ordinal)
+        {
+            Path.GetFullPath(Path.Combine(seriesDir, "Chapter 20.1.cbz")),
+            Path.GetFullPath(Path.Combine(seriesDir, "Chapter 20.2.cbz")),
+            Path.GetFullPath(Path.Combine(seriesDir, "Chapter 20.cbz")),
+        };
+
+        var metrics = new ChapterMergeProbeMetrics();
+        MergeActionInfo actions;
+        using (ChapterMergeFileProbe.BeginMetricsScope(metrics))
+        {
+            actions = await coordinator.GetPossibleMergeActionsAsync(
+                allChapters,
+                includeLatestChapters: false,
+                ct
+            );
+        }
+
+        Assert.True(actions.NewMergeGroups.TryGetValue("20", out List<Chapter>? group));
+        Assert.Equal(
+            ["Chapter 20.1.cbz", "Chapter 20.2.cbz"],
+            group.Select(chapter => chapter.FileName).OrderBy(name => name, StringComparer.Ordinal)
+        );
+        Assert.Equal(0, metrics.FullProbeCount);
+        Assert.Equal(3, metrics.LightProbeCount);
+        Assert.Equal(0, metrics.HashCount);
+        Assert.Equal(0, metrics.StructuralValidationCount);
+        Assert.Equal(
+            allowed,
+            metrics.LightProbePaths.Select(Path.GetFullPath).ToHashSet(StringComparer.Ordinal)
+        );
+
+        var groupsMetrics = new ChapterMergeProbeMetrics();
+        Dictionary<string, List<Chapter>> validGroups;
+        using (ChapterMergeFileProbe.BeginMetricsScope(groupsMetrics))
+        {
+            validGroups = await coordinator.GetValidMergeGroupsAsync(
+                allChapters,
+                includeLatestChapters: false,
+                ct
+            );
+        }
+
+        Assert.True(validGroups.TryGetValue("20", out List<Chapter>? validGroup));
+        Assert.Equal(2, validGroup.Count);
+        Assert.Equal(0, groupsMetrics.FullProbeCount);
+        Assert.Equal(3, groupsMetrics.LightProbeCount);
+        Assert.Equal(0, groupsMetrics.HashCount);
+        Assert.Equal(0, groupsMetrics.StructuralValidationCount);
+        Assert.Equal(
+            allowed,
+            groupsMetrics.LightProbePaths.Select(Path.GetFullPath).ToHashSet(StringComparer.Ordinal)
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ProcessExistingChapterParts_LargeSeries_FullProbesOnlySelectedInputsAndTarget_WithRealHashes()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string[] fileNames = LargeSeriesFileNames();
+        Manga manga;
+        await using (ApplicationDbContext setup = await _database.CreateContextAsync(ct))
+        {
+            (_, manga, _) = await SeedAsync(setup, "Test Manga", fileNames, ct);
+        }
+
+        string seriesDir = Path.Combine(_notUpscaledRoot, "Test Manga");
+        foreach (string fileName in fileNames)
+        {
+            CreateCbz(Path.Combine(seriesDir, fileName), "01.png");
+        }
+
+        string part1Path = Path.Combine(seriesDir, "Chapter 20.1.cbz");
+        string part2Path = Path.Combine(seriesDir, "Chapter 20.2.cbz");
+        string targetPath = Path.Combine(seriesDir, "Chapter 20.cbz");
+        string expectedPart1Hash = ContentHash.ComputeSha256Hex(
+            await File.ReadAllBytesAsync(part1Path, ct)
+        );
+        string expectedPart2Hash = ContentHash.ComputeSha256Hex(
+            await File.ReadAllBytesAsync(part2Path, ct)
+        );
+        var allowed = new HashSet<string>(StringComparer.Ordinal)
+        {
+            Path.GetFullPath(part1Path),
+            Path.GetFullPath(part2Path),
+            Path.GetFullPath(targetPath),
+        };
+
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        (ChapterMergeCoordinator coordinator, _) = await CreateCoordinatorAsync(db);
+        Manga loaded = await db
+            .MangaSeries.Include(m => m.Library)
+            .Include(m => m.Chapters)
+            .SingleAsync(m => m.Id == manga.Id, ct);
+
+        var metrics = new ChapterMergeProbeMetrics();
+        using (ChapterMergeFileProbe.BeginMetricsScope(metrics))
+        {
+            await coordinator.ProcessExistingChapterPartsForMergingAsync(loaded, ct);
+        }
+
+        Assert.True(File.Exists(targetPath));
+        Assert.False(File.Exists(part1Path));
+        Assert.False(File.Exists(part2Path));
+        Assert.True(File.Exists(Path.Combine(seriesDir, "Chapter 21.cbz")));
+        Assert.Equal(3, metrics.FullProbeCount);
+        Assert.Equal(3, metrics.LightProbeCount);
+        Assert.Equal(
+            allowed,
+            metrics.FullProbePaths.Select(Path.GetFullPath).ToHashSet(StringComparer.Ordinal)
+        );
+        Assert.Equal(
+            allowed,
+            metrics.LightProbePaths.Select(Path.GetFullPath).ToHashSet(StringComparer.Ordinal)
+        );
+        Assert.Equal(
+            new HashSet<string>(StringComparer.Ordinal)
+            {
+                Path.GetFullPath(part1Path),
+                Path.GetFullPath(part2Path),
+            },
+            metrics.HashPaths.Select(Path.GetFullPath).ToHashSet(StringComparer.Ordinal)
+        );
+        Assert.Equal(
+            new HashSet<string>(StringComparer.Ordinal)
+            {
+                Path.GetFullPath(part1Path),
+                Path.GetFullPath(part2Path),
+            },
+            metrics
+                .StructuralValidationPaths.Select(Path.GetFullPath)
+                .ToHashSet(StringComparer.Ordinal)
+        );
+
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        MergedChapterInfo info = await verify
+            .MergedChapterInfos.Include(m => m.Chapter)
+            .SingleAsync(m => m.Chapter.MangaId == manga.Id, ct);
+        Dictionary<string, string?> hashes = info.OriginalParts.ToDictionary(
+            part => part.ChapterNumber,
+            part => part.ContentHash
+        );
+        Assert.Equal(expectedPart1Hash, hashes["20.1"]);
+        Assert.Equal(expectedPart2Hash, hashes["20.2"]);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task MergeSelectedChapters_LargeSeries_FullProbesOnlySelectedPairAndTarget()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string[] fileNames = LargeSeriesFileNames();
+        Manga manga;
+        await using (ApplicationDbContext setup = await _database.CreateContextAsync(ct))
+        {
+            (_, manga, _) = await SeedAsync(setup, "Test Manga", fileNames, ct);
+        }
+
+        string seriesDir = Path.Combine(_notUpscaledRoot, "Test Manga");
+        foreach (string fileName in fileNames)
+        {
+            CreateCbz(Path.Combine(seriesDir, fileName), "01.png");
+        }
+
+        string part1Path = Path.Combine(seriesDir, "Chapter 20.1.cbz");
+        string part2Path = Path.Combine(seriesDir, "Chapter 20.2.cbz");
+        string targetPath = Path.Combine(seriesDir, "Chapter 20.cbz");
+        var allowed = new HashSet<string>(StringComparer.Ordinal)
+        {
+            Path.GetFullPath(part1Path),
+            Path.GetFullPath(part2Path),
+            Path.GetFullPath(targetPath),
+        };
+
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        (ChapterMergeCoordinator coordinator, _) = await CreateCoordinatorAsync(db);
+        List<Chapter> selected = await db
+            .Chapters.Where(chapter =>
+                chapter.MangaId == manga.Id
+                && (
+                    chapter.FileName == "Chapter 20.1.cbz" || chapter.FileName == "Chapter 20.2.cbz"
+                )
+            )
+            .ToListAsync(ct);
+
+        var metrics = new ChapterMergeProbeMetrics();
+        List<MergeInfo> merges;
+        using (ChapterMergeFileProbe.BeginMetricsScope(metrics))
+        {
+            merges = await coordinator.MergeSelectedChaptersAsync(
+                selected,
+                includeLatestChapters: true,
+                ct
+            );
+        }
+
+        Assert.Single(merges);
+        Assert.True(File.Exists(targetPath));
+        Assert.Equal(3, metrics.FullProbeCount);
+        Assert.Equal(3, metrics.LightProbeCount);
+        Assert.Equal(
+            allowed,
+            metrics.FullProbePaths.Select(Path.GetFullPath).ToHashSet(StringComparer.Ordinal)
+        );
+        Assert.Equal(
+            allowed,
+            metrics.LightProbePaths.Select(Path.GetFullPath).ToHashSet(StringComparer.Ordinal)
+        );
+        Assert.Equal(2, metrics.HashCount);
+        Assert.Equal(2, metrics.StructuralValidationCount);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ProcessExistingChapterParts_StructurallyInvalidCandidate_RefusesBeforeJournalAndPreservesInputs()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string[] fileNames = ["Chapter 20.1.cbz", "Chapter 20.2.cbz", "Chapter 21.cbz"];
+        Manga manga;
+        await using (ApplicationDbContext setup = await _database.CreateContextAsync(ct))
+        {
+            (_, manga, _) = await SeedAsync(setup, "Test Manga", fileNames, ct);
+        }
+
+        string seriesDir = Path.Combine(_notUpscaledRoot, "Test Manga");
+        string part1Path = Path.Combine(seriesDir, "Chapter 20.1.cbz");
+        string part2Path = Path.Combine(seriesDir, "Chapter 20.2.cbz");
+        string targetPath = Path.Combine(seriesDir, "Chapter 20.cbz");
+        string nonCandidatePath = Path.Combine(seriesDir, "Chapter 21.cbz");
+        CreateCbz(part1Path, "01.png");
+        CreateStructurallyInvalidCbz(part2Path);
+        CreateCbz(nonCandidatePath, "01.png");
+        byte[] part1Bytes = await File.ReadAllBytesAsync(part1Path, ct);
+        byte[] part2Bytes = await File.ReadAllBytesAsync(part2Path, ct);
+        var allowed = new HashSet<string>(StringComparer.Ordinal)
+        {
+            Path.GetFullPath(part1Path),
+            Path.GetFullPath(part2Path),
+            Path.GetFullPath(targetPath),
+        };
+
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        (ChapterMergeCoordinator coordinator, _) = await CreateCoordinatorAsync(db);
+        Manga loaded = await db
+            .MangaSeries.Include(m => m.Library)
+            .Include(m => m.Chapters)
+            .SingleAsync(m => m.Id == manga.Id, ct);
+
+        var metrics = new ChapterMergeProbeMetrics();
+        using (ChapterMergeFileProbe.BeginMetricsScope(metrics))
+        {
+            await coordinator.ProcessExistingChapterPartsForMergingAsync(loaded, ct);
+        }
+
+        Assert.False(File.Exists(targetPath));
+        Assert.Equal(part1Bytes, await File.ReadAllBytesAsync(part1Path, ct));
+        Assert.Equal(part2Bytes, await File.ReadAllBytesAsync(part2Path, ct));
+        Assert.Empty(ChapterMergeJournal.EnumerateJournalFiles(_notUpscaledRoot));
+        Assert.DoesNotContain(metrics.FullProbePaths.Select(Path.GetFullPath), path =>
+            path == Path.GetFullPath(nonCandidatePath)
+        );
+        Assert.DoesNotContain(metrics.LightProbePaths.Select(Path.GetFullPath), path =>
+            path == Path.GetFullPath(nonCandidatePath)
+        );
+        Assert.Subset(
+            allowed,
+            metrics.FullProbePaths.Select(Path.GetFullPath).ToHashSet(StringComparer.Ordinal)
+        );
+        Assert.Equal(3, metrics.FullProbeCount);
+        Assert.Equal(3, metrics.LightProbeCount);
+        Assert.Equal(2, metrics.HashCount);
+        Assert.Equal(2, metrics.StructuralValidationCount);
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Assert.False(
+            await verify.MergedChapterInfos.AnyAsync(m => m.Chapter.MangaId == manga.Id, ct)
+        );
+        Assert.Equal(
+            3,
+            await verify.Chapters.CountAsync(chapter => chapter.MangaId == manga.Id, ct)
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ProcessExistingChapterParts_RepeatedSeriesWithoutJournals_WalksLibraryRootAtMostOnce()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var mangaIds = new List<int>();
+        await using (ApplicationDbContext setup = await _database.CreateContextAsync(ct))
+        {
+            var library = new Library
+            {
+                Name = "Library",
+                NotUpscaledLibraryPath = _notUpscaledRoot,
+                MergeChapterParts = true,
+            };
+            setup.Libraries.Add(library);
+            foreach (string title in new[] { "Series A", "Series B", "Series C" })
+            {
+                var manga = new Manga
+                {
+                    PrimaryTitle = title,
+                    Library = library,
+                    MergeChapterParts = true,
+                };
+                setup.MangaSeries.Add(manga);
+                setup.Chapters.Add(
+                    new Chapter
+                    {
+                        FileName = "Chapter 1.cbz",
+                        RelativePath = Path.Combine(title, "Chapter 1.cbz"),
+                        Manga = manga,
+                    }
+                );
+            }
+
+            await setup.SaveChangesAsync(ct);
+            mangaIds = await setup.MangaSeries.Select(m => m.Id).ToListAsync(ct);
+        }
+
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        (ChapterMergeCoordinator coordinator, _) = await CreateCoordinatorAsync(db);
+        List<Manga> loaded = await db
+            .MangaSeries.Include(m => m.Library)
+            .Include(m => m.Chapters)
+            .Where(m => mangaIds.Contains(m.Id))
+            .OrderBy(m => m.Id)
+            .ToListAsync(ct);
+        var metrics = new ChapterMergeJournalWalkMetrics();
+        using (ChapterMergeJournal.BeginWalkMetricsScope(metrics))
+        {
+            foreach (Manga manga in loaded)
+            {
+                await coordinator.ProcessExistingChapterPartsForMergingAsync(manga, ct);
+            }
+        }
+
+        Assert.Equal(1, metrics.RecursiveWalkCount);
+        Assert.Equal(
+            Path.GetFullPath(_notUpscaledRoot),
+            Path.GetFullPath(metrics.RecursiveWalkRoots[0])
+        );
+    }
+
     private async Task<(Library Library, Manga Manga, List<Chapter> Chapters)> SeedAsync(
         ApplicationDbContext context,
         string title,

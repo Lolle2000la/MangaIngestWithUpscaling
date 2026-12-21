@@ -2040,6 +2040,90 @@ public class IngestMergeReliabilityTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
+    public async Task MergeIngestedChapterParts_WhenCandidateIsStructurallyInvalid_RefusesBeforeJournalAndBoundsProbes()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (Library library, Manga manga) = await SeedLibraryAsync("Test Manga", ct);
+        await SeedExistingChapterAsync(library, manga, "Chapter 21.cbz", "21", ct);
+        string seriesDir = Path.Combine(_notUpscaledRoot, "Test Manga");
+        string nonCandidatePath = Path.Combine(seriesDir, "Chapter 21.cbz");
+        WriteCbz(nonCandidatePath, "later.png");
+        string ingestSeriesDir = Path.Combine(_ingestRoot, "Test Manga");
+        string part1Path = Path.Combine(ingestSeriesDir, "Chapter 20.1.cbz");
+        string part2Path = Path.Combine(ingestSeriesDir, "Chapter 20.2.cbz");
+        CreateStructurallyInvalidCbz(part1Path);
+        WriteCbz(part2Path, "02.png");
+        byte[] part1Before = await File.ReadAllBytesAsync(part1Path, ct);
+        byte[] part2Before = await File.ReadAllBytesAsync(part2Path, ct);
+        string targetPath = Path.Combine(seriesDir, "Chapter 20.cbz");
+        var allowed = new HashSet<string>(StringComparer.Ordinal)
+        {
+            Path.GetFullPath(part1Path),
+            Path.GetFullPath(part2Path),
+            Path.GetFullPath(targetPath),
+        };
+
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        IngestHarness harness = await CreateHarnessAsync(db, library.Id, manga.Id, [], ct);
+        Library loadedLibrary = await db
+            .Libraries.Include(l => l.IngestPaths)
+            .SingleAsync(l => l.Id == library.Id, ct);
+        Manga loadedManga = await db.MangaSeries.SingleAsync(m => m.Id == manga.Id, ct);
+        var metrics = new ChapterMergeProbeMetrics();
+        ChapterMergeIngestMergeResult result;
+        using (ChapterMergeFileProbe.BeginMetricsScope(metrics))
+        {
+            result = await harness.Coordinator.MergeIngestedChapterPartsAsync(
+                loadedLibrary,
+                loadedManga,
+                [
+                    new ChapterMergeIngestCandidate(
+                        "Chapter 20.1.cbz",
+                        Path.Combine("Test Manga", "Chapter 20.1.cbz"),
+                        part1Path,
+                        "20.1",
+                        new ExtractedMetadata("Test Manga", "Chapter 20.1", "20.1")
+                    ),
+                    new ChapterMergeIngestCandidate(
+                        "Chapter 20.2.cbz",
+                        Path.Combine("Test Manga", "Chapter 20.2.cbz"),
+                        part2Path,
+                        "20.2",
+                        new ExtractedMetadata("Test Manga", "Chapter 20.2", "20.2")
+                    ),
+                ],
+                [_ingestRoot],
+                ct
+            );
+        }
+
+        Assert.Empty(result.Merges);
+        Assert.False(result.ExecutionAttempted);
+        Assert.Contains(result.Conflicts, conflict => conflict.Kind == "source_problem");
+        Assert.Equal(part1Before, await File.ReadAllBytesAsync(part1Path, ct));
+        Assert.Equal(part2Before, await File.ReadAllBytesAsync(part2Path, ct));
+        Assert.False(File.Exists(targetPath));
+        Assert.Empty(ChapterMergeJournal.EnumerateJournalFiles(_root));
+        var observedPaths = metrics
+            .FullProbePaths.Concat(metrics.LightProbePaths)
+            .Select(Path.GetFullPath)
+            .ToHashSet(StringComparer.Ordinal);
+        Assert.Contains(Path.GetFullPath(part1Path), observedPaths);
+        Assert.Contains(Path.GetFullPath(part2Path), observedPaths);
+        Assert.DoesNotContain(Path.GetFullPath(nonCandidatePath), observedPaths);
+        Assert.All(observedPaths, path => Assert.Contains(path, allowed));
+        Assert.Equal(3, metrics.FullProbeCount);
+        Assert.Equal(6, metrics.LightProbeCount);
+        Assert.Equal(2, metrics.HashCount);
+        Assert.Equal(2, metrics.StructuralValidationCount);
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Assert.False(
+            await verify.MergedChapterInfos.AnyAsync(m => m.Chapter.MangaId == manga.Id, ct)
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
     public async Task ProcessAsync_OrphanLibraryTargetSameRelativePathAsIngestCandidate_IsRefusedAndPreserved()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
@@ -3184,6 +3268,15 @@ public class IngestMergeReliabilityTests : IAsyncDisposable
             using Stream stream = archive.CreateEntry(pageName).Open();
             stream.Write(MergeTestPageFixtures.FromText(pageName, $"page bytes for {pageName}"));
         }
+    }
+
+    private static void CreateStructurallyInvalidCbz(string path)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        using var archive = ZipFile.Open(path, ZipArchiveMode.Create);
+        using Stream stream = archive.CreateEntry("0001.png").Open();
+        byte[] invalidImage = Encoding.UTF8.GetBytes("not a structurally valid image");
+        stream.Write(invalidImage);
     }
 
     private static void AssertNoTempOrBackupFiles(string directory)

@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.Json;
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
@@ -290,6 +291,61 @@ public class ChapterMergePendingRecoveryAdditionalRootsTests : IAsyncDisposable
         Assert.False(summary.Changed);
         Assert.False(summary.NeedsAttention);
         Assert.Empty(summary.Results);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task RecoverLibraryAsync_AfterCachedEmptyProbe_RawDeepExternalJournalIsDiscoveredAndRecovered()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Library library;
+        await using (ApplicationDbContext setup = await _database.CreateContextAsync(ct))
+        {
+            library = new Library { Name = "Library", NotUpscaledLibraryPath = _notUpscaledRoot };
+            setup.Libraries.Add(library);
+            await setup.SaveChangesAsync(ct);
+        }
+
+        string seriesDir = Path.Combine(_notUpscaledRoot, "Test Manga");
+        Directory.CreateDirectory(seriesDir);
+        string targetPath = Path.Combine(seriesDir, "Chapter 20.cbz");
+        string targetHash = await WriteTextAndHashAsync(targetPath, "published-target", ct);
+        string journalPath = ChapterMergeJournal.GetJournalPath(targetPath, "rawdeepjournal");
+
+        Assert.False(ChapterMergePendingRecovery.HasPendingJournals([_notUpscaledRoot]));
+        Assert.Empty(ChapterMergePendingRecovery.EnumerateJournalPaths([_notUpscaledRoot]));
+
+        string rawJournal = JsonSerializer.Serialize(
+            new
+            {
+                SchemaVersion = ChapterMergeJournal.CurrentSchemaVersion,
+                OperationId = "rawdeepjournal",
+                Kind = "Merge",
+                LibraryId = library.Id,
+                LibraryRoot = _notUpscaledRoot,
+                TargetFullPath = targetPath,
+                TargetRelativePath = Path.Combine("Test Manga", "Chapter 20.cbz"),
+                TargetPreExisted = false,
+                TargetPostHash = targetHash,
+                Phase = "Published",
+            }
+        );
+        await File.WriteAllTextAsync(journalPath, rawJournal, ct);
+
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        ChapterMergePendingRecoverySummary summary =
+            await ChapterMergePendingRecovery.RecoverLibraryAsync(
+                db,
+                library,
+                NullLogger.Instance,
+                ct
+            );
+
+        Assert.True(summary.Changed);
+        Assert.False(summary.NeedsAttention);
+        Assert.False(File.Exists(targetPath));
+        Assert.False(File.Exists(journalPath));
+        Assert.False(ChapterMergePendingRecovery.HasPendingJournals([_notUpscaledRoot]));
     }
 
     [Fact]
