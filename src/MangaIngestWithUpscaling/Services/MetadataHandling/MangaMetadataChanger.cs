@@ -2446,182 +2446,154 @@ public class MangaMetadataChanger(
             );
         }
 
+        // Everything after the verified original move runs under one handler: a cancellation or
+        // an unexpected failure must roll the moved archives back, and schedule integrity
+        // recovery when the rollback cannot restore them, before it escapes, wherever inside
+        // the owned-title load, the upscaled move or the row save it originates.
         bool upscaledMoved = false;
-        if (chapter.IsUpscaled)
-        {
-            IReadOnlyCollection<string> ownedSeriesTitles =
-                await MangaOwnership.LoadOwnedSeriesTitlesAsync(
-                    dbContext,
-                    manga,
-                    logger,
-                    cancellationToken,
-                    mangaTitle
-                );
-            // The upscaled helper invalidates the snapshot it is handed on any failed or ambiguous
-            // reconciliation. Hand it an independent delta-derived instance with the same entries
-            // so a clean upscaled failure (no original entry changed) cannot invalidate the working
-            // snapshot the original rollback needs; a real version change is still detected by the
-            // boundary's snapshot validation.
-            OriginalArchiveIndex? upscaledOriginals = TryDeriveIndependentSnapshot(
-                protectedOriginals,
-                chapter.Id,
-                targetPath
+        bool rowSavePhase = false;
+        // The upscaled move outcome is known once the move helper confirmed it; otherwise the
+        // file system decides: the archive moved when the target holds it and the source no
+        // longer does.
+        bool ResolveUpscaledMaybeMoved() =>
+            upscaledMoved
+            || (
+                chapter.IsUpscaled
+                && upscaledSourcePath is not null
+                && upscaledTargetPath is not null
+                && FileOrEntryExists(fileSystem, upscaledTargetPath)
+                && !FileOrEntryExists(fileSystem, upscaledSourcePath)
             );
-            UpscaledFileReconciliationResult? upscaledMoveResult = null;
-            string? upscaledFailureReason = upscaledOriginals is null
-                ? "the protected original archive snapshot could not be prepared for upscaled reconciliation"
-                : null;
-            try
-            {
-                if (upscaledOriginals is not null)
-                {
-                    upscaledMoveResult =
-                        await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
-                            fileSystem,
-                            metadataHandling,
-                            logger,
-                            chapter,
-                            upscaledSourcePath!,
-                            upscaledTargetPath!,
-                            mangaTitle,
-                            cancellationToken,
-                            ownedSeriesTitles,
-                            upscaledOriginals,
-                            heldLibraryBatch: session.Batch,
-                            freshOriginalsLoader: null,
-                            preserveProtectedOriginalsOnVerifiedSuccess: true
-                        );
-                }
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                bool upscaledMayHaveMoved =
-                    chapter.IsUpscaled
-                    && upscaledSourcePath is not null
-                    && upscaledTargetPath is not null
-                    && FileOrEntryExists(fileSystem, upscaledTargetPath);
-                (
-                    bool rolledBack,
-                    bool rollbackFailed,
-                    bool upscaledRolledBack,
-                    bool upscaledRollbackFailed
-                ) rollback = await RollbackRenameMovesAsync(
-                    session,
-                    chapter,
-                    library,
-                    sourcePath,
-                    targetPath,
-                    upscaledSourcePath,
-                    upscaledTargetPath,
-                    protectedOriginals,
-                    originalMoved: originalMoved,
-                    upscaledMaybeMoved: upscaledMayHaveMoved,
-                    targetDirectory,
-                    createdTargetDirectory,
-                    libraryRoots,
-                    CancellationToken.None
-                );
-                bool recoveryNeeded =
-                    rollback.rollbackFailed
-                    || rollback.upscaledRollbackFailed
-                    || (originalMoved && !rollback.rolledBack)
-                    || (upscaledMayHaveMoved && !rollback.upscaledRolledBack);
-                if (recoveryNeeded)
-                {
-                    logger.LogError(
-                        "Cancelled rename of chapter {ChapterId} could not roll back every moved archive. RolledBack: {RolledBack}, RollbackFailed: {RollbackFailed}, UpscaledRolledBack: {UpscaledRolledBack}, UpscaledRollbackFailed: {UpscaledRollbackFailed}.",
-                        chapter.Id,
-                        rollback.rolledBack,
-                        rollback.rollbackFailed,
-                        rollback.upscaledRolledBack,
-                        rollback.upscaledRollbackFailed
-                    );
-                    // The cancellation escapes before RenameChapterFileAsync's result-based
-                    // recovery decision can run, so schedule integrity recovery here whenever
-                    // the rollback did not fully restore a moved archive. Best-effort and
-                    // deduplicated by the scheduler; the cancellation itself still propagates.
-                    await TryEnqueueIntegrityRecoveryAsync(library);
-                }
-
-                throw;
-            }
-            catch (Exception ex)
-            {
-                upscaledFailureReason = ex.Message;
-                logger.LogError(
-                    ex,
-                    "Failed to move upscaled chapter archive {UpscaledSource} to {UpscaledTarget} for chapter {ChapterId}.",
-                    upscaledSourcePath,
-                    upscaledTargetPath,
-                    chapter.Id
-                );
-            }
-
-            bool upscaledHandled =
-                upscaledMoveResult is not null
-                && upscaledMoveResult.IsSatisfied
-                && !string.IsNullOrWhiteSpace(upscaledMoveResult.FinalPath)
-                && ArchiveFileSafety.PathsAreExactlyEqual(
-                    upscaledMoveResult.FinalPath,
-                    upscaledTargetPath!
-                );
-            if (!upscaledHandled)
-            {
-                string reason = upscaledFailureReason
-                    ?? upscaledMoveResult?.Reason
-                    ?? "the upscaled archive could not be reconciled to the target path";
-                if (upscaledMoveResult?.Reason is not null)
-                {
-                    logger.LogWarning(
-                        "Upscaled chapter {ChapterId} at {SourcePath} was not reconciled to {TargetPath}: {Reason}",
-                        chapter.Id,
-                        upscaledSourcePath,
-                        upscaledTargetPath,
-                        upscaledMoveResult.Reason
-                    );
-                }
-
-                bool upscaledMayHaveMoved =
-                    upscaledTargetPath is not null
-                    && FileOrEntryExists(fileSystem, upscaledTargetPath)
-                    && !FileOrEntryExists(fileSystem, upscaledSourcePath!);
-                var rollback = await RollbackRenameMovesAsync(
-                    session,
-                    chapter,
-                    library,
-                    sourcePath,
-                    targetPath,
-                    upscaledSourcePath,
-                    upscaledTargetPath,
-                    protectedOriginals,
-                    originalMoved: originalMoved,
-                    upscaledMaybeMoved: upscaledMayHaveMoved,
-                    targetDirectory,
-                    createdTargetDirectory,
-                    libraryRoots,
-                    CancellationToken.None
-                );
-                return new ChapterRenameResult(
-                    ChapterRenameStatus.UpscaledMoveFailed,
-                    reason,
-                    OriginalMoved: originalMoved,
-                    UpscaledMoved: upscaledMayHaveMoved,
-                    RolledBack: rollback.RolledBack,
-                    RollbackFailed: rollback.RollbackFailed,
-                    UpscaledRolledBack: rollback.UpscaledRolledBack,
-                    UpscaledRollbackFailed: rollback.UpscaledRollbackFailed,
-                    OriginalPath: sourcePath,
-                    TargetPath: targetPath,
-                    UpscaledOriginalPath: upscaledSourcePath,
-                    UpscaledTargetPath: upscaledTargetPath
-                );
-            }
-
-            upscaledMoved = true;
-        }
-
         try
         {
+            if (chapter.IsUpscaled)
+            {
+                IReadOnlyCollection<string> ownedSeriesTitles =
+                    await MangaOwnership.LoadOwnedSeriesTitlesAsync(
+                        dbContext,
+                        manga,
+                        logger,
+                        cancellationToken,
+                        mangaTitle
+                    );
+                // The upscaled helper invalidates the snapshot it is handed on any failed or ambiguous
+                // reconciliation. Hand it an independent delta-derived instance with the same entries
+                // so a clean upscaled failure (no original entry changed) cannot invalidate the working
+                // snapshot the original rollback needs; a real version change is still detected by the
+                // boundary's snapshot validation.
+                OriginalArchiveIndex? upscaledOriginals = TryDeriveIndependentSnapshot(
+                    protectedOriginals,
+                    chapter.Id,
+                    targetPath
+                );
+                UpscaledFileReconciliationResult? upscaledMoveResult = null;
+                string? upscaledFailureReason = upscaledOriginals is null
+                    ? "the protected original archive snapshot could not be prepared for upscaled reconciliation"
+                    : null;
+                try
+                {
+                    if (upscaledOriginals is not null)
+                    {
+                        upscaledMoveResult =
+                            await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
+                                fileSystem,
+                                metadataHandling,
+                                logger,
+                                chapter,
+                                upscaledSourcePath!,
+                                upscaledTargetPath!,
+                                mangaTitle,
+                                cancellationToken,
+                                ownedSeriesTitles,
+                                upscaledOriginals,
+                                heldLibraryBatch: session.Batch,
+                                freshOriginalsLoader: null,
+                                preserveProtectedOriginalsOnVerifiedSuccess: true
+                            );
+                    }
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    // The outer post-move handler below rolls the moved archives back and lets
+                    // the cancellation propagate; no separate rollback or recovery runs here.
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    upscaledFailureReason = ex.Message;
+                    logger.LogError(
+                        ex,
+                        "Failed to move upscaled chapter archive {UpscaledSource} to {UpscaledTarget} for chapter {ChapterId}.",
+                        upscaledSourcePath,
+                        upscaledTargetPath,
+                        chapter.Id
+                    );
+                }
+
+                bool upscaledHandled =
+                    upscaledMoveResult is not null
+                    && upscaledMoveResult.IsSatisfied
+                    && !string.IsNullOrWhiteSpace(upscaledMoveResult.FinalPath)
+                    && ArchiveFileSafety.PathsAreExactlyEqual(
+                        upscaledMoveResult.FinalPath,
+                        upscaledTargetPath!
+                    );
+                if (!upscaledHandled)
+                {
+                    string reason = upscaledFailureReason
+                        ?? upscaledMoveResult?.Reason
+                        ?? "the upscaled archive could not be reconciled to the target path";
+                    if (upscaledMoveResult?.Reason is not null)
+                    {
+                        logger.LogWarning(
+                            "Upscaled chapter {ChapterId} at {SourcePath} was not reconciled to {TargetPath}: {Reason}",
+                            chapter.Id,
+                            upscaledSourcePath,
+                            upscaledTargetPath,
+                            upscaledMoveResult.Reason
+                        );
+                    }
+
+                    bool upscaledMayHaveMoved =
+                        upscaledTargetPath is not null
+                        && FileOrEntryExists(fileSystem, upscaledTargetPath)
+                        && !FileOrEntryExists(fileSystem, upscaledSourcePath!);
+                    var rollback = await RollbackRenameMovesAsync(
+                        session,
+                        chapter,
+                        library,
+                        sourcePath,
+                        targetPath,
+                        upscaledSourcePath,
+                        upscaledTargetPath,
+                        protectedOriginals,
+                        originalMoved: originalMoved,
+                        upscaledMaybeMoved: upscaledMayHaveMoved,
+                        targetDirectory,
+                        createdTargetDirectory,
+                        libraryRoots,
+                        CancellationToken.None
+                    );
+                    return new ChapterRenameResult(
+                        ChapterRenameStatus.UpscaledMoveFailed,
+                        reason,
+                        OriginalMoved: originalMoved,
+                        UpscaledMoved: upscaledMayHaveMoved,
+                        RolledBack: rollback.RolledBack,
+                        RollbackFailed: rollback.RollbackFailed,
+                        UpscaledRolledBack: rollback.UpscaledRolledBack,
+                        UpscaledRollbackFailed: rollback.UpscaledRollbackFailed,
+                        OriginalPath: sourcePath,
+                        TargetPath: targetPath,
+                        UpscaledOriginalPath: upscaledSourcePath,
+                        UpscaledTargetPath: upscaledTargetPath
+                    );
+                }
+
+                upscaledMoved = true;
+            }
+
+            rowSavePhase = true;
             var renameChapterEntry = dbContext.Entry(chapter);
             if (!IsTrackedExistingState(renameChapterEntry.State))
             {
@@ -2660,8 +2632,12 @@ public class MangaMetadataChanger(
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
+            // The row save may have assigned the new path/name before it cancelled; restoring
+            // the old values keeps the tracked graph aligned with the rolled-back files (a no-op
+            // when the cancellation escaped before the row save ran).
             chapter.RelativePath = oldRelativePath;
             chapter.FileName = oldFileName;
+            bool upscaledMaybeMoved = ResolveUpscaledMaybeMoved();
             (
                 bool rolledBack,
                 bool rollbackFailed,
@@ -2677,21 +2653,21 @@ public class MangaMetadataChanger(
                 upscaledTargetPath,
                 protectedOriginals,
                 originalMoved: originalMoved,
-                upscaledMaybeMoved: upscaledMoved,
+                upscaledMaybeMoved: upscaledMaybeMoved,
                 targetDirectory,
                 createdTargetDirectory,
                 libraryRoots,
                 CancellationToken.None
             );
-            if (
+            bool recoveryNeeded =
                 rollback.rollbackFailed
                 || rollback.upscaledRollbackFailed
                 || (originalMoved && !rollback.rolledBack)
-                || (upscaledMoved && !rollback.upscaledRolledBack)
-            )
+                || (upscaledMaybeMoved && !rollback.upscaledRolledBack);
+            if (recoveryNeeded)
             {
                 logger.LogError(
-                    "Cancelled rename of chapter {ChapterId} during the row save could not roll back every moved archive. RolledBack: {RolledBack}, RollbackFailed: {RollbackFailed}, UpscaledRolledBack: {UpscaledRolledBack}, UpscaledRollbackFailed: {UpscaledRollbackFailed}.",
+                    "Cancelled rename of chapter {ChapterId} could not roll back every moved archive. RolledBack: {RolledBack}, RollbackFailed: {RollbackFailed}, UpscaledRolledBack: {UpscaledRolledBack}, UpscaledRollbackFailed: {UpscaledRollbackFailed}.",
                     chapter.Id,
                     rollback.rolledBack,
                     rollback.rollbackFailed,
@@ -2709,8 +2685,12 @@ public class MangaMetadataChanger(
         }
         catch (Exception ex)
         {
+            // The row save may have assigned the new path/name before it failed; restoring the
+            // old values keeps the tracked graph aligned with the rolled-back files (a no-op
+            // when the failure escaped before the row save ran).
             chapter.RelativePath = oldRelativePath;
             chapter.FileName = oldFileName;
+            bool upscaledMaybeMoved = ResolveUpscaledMaybeMoved();
             var rollback = await RollbackRenameMovesAsync(
                 session,
                 chapter,
@@ -2721,27 +2701,46 @@ public class MangaMetadataChanger(
                 upscaledTargetPath,
                 protectedOriginals,
                 originalMoved: originalMoved,
-                upscaledMaybeMoved: upscaledMoved,
+                upscaledMaybeMoved: upscaledMaybeMoved,
                 targetDirectory,
                 createdTargetDirectory,
                 libraryRoots,
                 CancellationToken.None
             );
-            logger.LogError(
-                ex,
-                "Failed to persist renamed chapter {ChapterId} path '{RelativePath}'. RolledBack: {RolledBack}, RollbackFailed: {RollbackFailed}, UpscaledRolledBack: {UpscaledRolledBack}, UpscaledRollbackFailed: {UpscaledRollbackFailed}.",
-                chapter.Id,
-                targetRelativePath,
-                rollback.RolledBack,
-                rollback.RollbackFailed,
-                rollback.UpscaledRolledBack,
-                rollback.UpscaledRollbackFailed
-            );
+            if (rowSavePhase)
+            {
+                logger.LogError(
+                    ex,
+                    "Failed to persist renamed chapter {ChapterId} path '{RelativePath}'. RolledBack: {RolledBack}, RollbackFailed: {RollbackFailed}, UpscaledRolledBack: {UpscaledRolledBack}, UpscaledRollbackFailed: {UpscaledRollbackFailed}.",
+                    chapter.Id,
+                    targetRelativePath,
+                    rollback.RolledBack,
+                    rollback.RollbackFailed,
+                    rollback.UpscaledRolledBack,
+                    rollback.UpscaledRollbackFailed
+                );
+            }
+            else
+            {
+                logger.LogError(
+                    ex,
+                    "Failed to finish renaming chapter {ChapterId} after the original move. RolledBack: {RolledBack}, RollbackFailed: {RollbackFailed}, UpscaledRolledBack: {UpscaledRolledBack}, UpscaledRollbackFailed: {UpscaledRollbackFailed}.",
+                    chapter.Id,
+                    rollback.RolledBack,
+                    rollback.RollbackFailed,
+                    rollback.UpscaledRolledBack,
+                    rollback.UpscaledRollbackFailed
+                );
+            }
+
+            // A returned failure lets RenameChapterFileAsync's result-based recovery decision
+            // enqueue integrity recovery exactly once when the rollback left a moved archive
+            // unrestored; the cancellation path above enqueues directly because it rethrows.
             return new ChapterRenameResult(
-                ChapterRenameStatus.Failed,
+                rowSavePhase ? ChapterRenameStatus.Failed : ChapterRenameStatus.OriginalMoveFailed,
                 ex.Message,
                 OriginalMoved: originalMoved,
-                UpscaledMoved: upscaledMoved,
+                UpscaledMoved: upscaledMaybeMoved,
                 RolledBack: rollback.RolledBack,
                 RollbackFailed: rollback.RollbackFailed,
                 UpscaledRolledBack: rollback.UpscaledRolledBack,

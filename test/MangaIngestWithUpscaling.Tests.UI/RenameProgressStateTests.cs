@@ -1,4 +1,5 @@
 using System;
+using System.Threading;
 using System.Threading.Tasks;
 using MangaIngestWithUpscaling.Components.MangaManagement;
 
@@ -63,5 +64,46 @@ public class RenameProgressStateTests
         Assert.False(state.IsRenaming);
         Assert.False(state.IsCancelling);
         Assert.Null(state.Cancellation);
+    }
+
+    [Fact]
+    public void RenameCancellationState_CancelBeforeBegin_HandsOutAlreadyCanceledToken()
+    {
+        var state = new RenameCancellationState();
+
+        // The cancel lands before the token source exists: the request must be remembered and
+        // honored by the next Begin instead of being lost.
+        state.Cancel();
+        Assert.True(state.IsCancelRequested);
+
+        CancellationToken token = state.Begin();
+        Assert.True(token.IsCancellationRequested);
+
+        state.Reset();
+        Assert.False(state.IsCancelRequested);
+
+        // After a reset the next operation starts uncanceled.
+        CancellationToken next = state.Begin();
+        Assert.False(next.IsCancellationRequested);
+    }
+
+    [Fact]
+    public void RenameCancellationState_CancelAfterBegin_CancelsHandedOutToken()
+    {
+        var state = new RenameCancellationState();
+        CancellationToken token = state.Begin();
+        Assert.False(token.IsCancellationRequested);
+        Assert.False(state.IsCancelRequested);
+
+        state.Cancel();
+        Assert.True(state.IsCancelRequested);
+        Assert.True(token.IsCancellationRequested);
+
+        state.Reset();
+        Assert.False(state.IsCancelRequested);
+
+        // After a reset the next operation starts uncanceled.
+        CancellationToken next = state.Begin();
+        Assert.False(next.IsCancellationRequested);
     }
 }

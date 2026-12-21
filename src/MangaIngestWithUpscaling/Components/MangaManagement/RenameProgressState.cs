@@ -188,3 +188,71 @@ public sealed class InlineProgress<T>(Action<T> handler) : IProgress<T>
 {
     public void Report(T value) => handler(value);
 }
+
+/// <summary>
+///     Owns the <see cref="CancellationTokenSource" /> for one inline-rename operation so a cancel
+///     request can never be lost to the create-token-source-after-render ordering: <see cref="Begin" />
+///     creates the source synchronously and hands out an already-cancelled token when <see cref="Cancel" />
+///     was requested before or during the begin, and <see cref="Cancel" /> signals the source whether
+///     or not a token has been handed out yet. Used by the ChapterList inline chapter rename; the
+///     page-level rename surfaces use <see cref="RenameProgressState" /> instead.
+/// </summary>
+public sealed class RenameCancellationState
+{
+    private CancellationTokenSource? _cts;
+    private bool _cancelRequested;
+
+    /// <summary>Whether <see cref="Cancel" /> has been requested for the current operation.</summary>
+    public bool IsCancelRequested => _cancelRequested;
+
+    /// <summary>
+    ///     Creates the token source for a new operation and returns its token. When cancellation was
+    ///     already requested, the returned token is already cancelled so the caller never starts an
+    ///     uncancellable operation. Call <see cref="Reset" /> first to start a fresh operation.
+    /// </summary>
+    public CancellationToken Begin()
+    {
+        _cts?.Dispose();
+        _cts = new CancellationTokenSource();
+        if (_cancelRequested)
+        {
+            try
+            {
+                _cts.Cancel();
+            }
+            catch (ObjectDisposedException) { }
+        }
+
+        return _cts.Token;
+    }
+
+    /// <summary>
+    ///     Requests cancellation of the current operation: remembers the request and signals the
+    ///     token source when one exists. Safe to call whether or not <see cref="Begin" /> has run.
+    /// </summary>
+    public void Cancel()
+    {
+        _cancelRequested = true;
+        if (_cts is null)
+        {
+            return;
+        }
+
+        try
+        {
+            _cts.Cancel();
+        }
+        catch (ObjectDisposedException) { }
+    }
+
+    /// <summary>
+    ///     Clears the request flag and disposes the token source; call before the next <see cref="Begin" />
+    ///     and from the rename's finally block.
+    /// </summary>
+    public void Reset()
+    {
+        _cancelRequested = false;
+        _cts?.Dispose();
+        _cts = null;
+    }
+}

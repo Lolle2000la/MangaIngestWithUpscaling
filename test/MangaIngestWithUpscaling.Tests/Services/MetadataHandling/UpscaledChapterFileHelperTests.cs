@@ -3170,6 +3170,9 @@ public class UpscaledChapterFileHelperTests : IDisposable
         Assert.False(result.IsSatisfied);
         Assert.Equal(UpscaledReconciliationStatus.NeedsRecovery, result.Status);
         Assert.Null(result.FinalPath);
+        // The canonical path holds no archive, so no preserved artifact may be named as the
+        // recovery path.
+        Assert.Null(result.RecoveryPath);
         Assert.Contains("missing at the chapter's canonical path", result.Reason ?? string.Empty);
         Assert.False(File.Exists(canonicalPath));
     }

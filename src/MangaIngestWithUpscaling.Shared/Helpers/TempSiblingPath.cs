@@ -198,6 +198,9 @@ public static class TempSiblingPath
         {
             // A run-owned transient upscale artifact: never recovery data, never swept here, and
             // not surfaced as a preserved safety artifact while the owning upscale may still run.
+            // Crash-left artifacts of this kind are intentionally left untouched (not auto-reclaimed
+            // and not surfaced): there is no safe active-run coordination yet, so sweeping or
+            // reporting them could delete or alarm over bytes an in-flight run still owns.
             return;
         }
 

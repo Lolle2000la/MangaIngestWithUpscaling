@@ -364,7 +364,9 @@ public class UpscaleTask : BaseTask, IChapterTask
                 {
                     // The prefetched bytes no longer correspond to the chapter's current source:
                     // discard them (the run's using-disposal releases the stale handle exactly once)
-                    // and materialize a fresh private snapshot so inference never reads stale bytes.
+                    // and materialize a fresh private snapshot. The snapshot holds raw source bytes,
+                    // so inference must run the full upscaler pipeline (which preprocesses) from it
+                    // rather than treating it as an already-preprocessed input.
                     upscalerInputPath = await CreatePrivateSourceSnapshotAsync(
                         dbContext,
                         chapter,
@@ -374,15 +376,17 @@ public class UpscaleTask : BaseTask, IChapterTask
                         logger,
                         cancellationToken
                     );
-                    inferenceInput = new PrivateSourceSnapshotInput(upscalerInputPath);
+                    inferenceInput = null;
                 }
             }
             else
             {
                 // A pass-through prefetch only references the live library source path, which a
-                // concurrent rename may move mid-inference. Materialize the private source
-                // snapshot (already tracked in runPrivateArtifacts) and feed inference through a
-                // no-op-dispose wrapper so inference never reads a library-owned path.
+                // concurrent rename may move mid-inference. Materialize the private source snapshot
+                // (already tracked in runPrivateArtifacts) and run the full upscaler pipeline from
+                // it: the snapshot holds raw source bytes, so inference must preprocess them again
+                // instead of reusing the pass-through handle, and it never reads a library-owned
+                // path.
                 upscalerInputPath = await CreatePrivateSourceSnapshotAsync(
                     dbContext,
                     chapter,
@@ -392,7 +396,7 @@ public class UpscaleTask : BaseTask, IChapterTask
                     logger,
                     cancellationToken
                 );
-                inferenceInput = new PrivateSourceSnapshotInput(upscalerInputPath);
+                inferenceInput = null;
             }
 
             var reporter = new Progress<UpscaleProgress>(p =>
@@ -419,22 +423,10 @@ public class UpscaleTask : BaseTask, IChapterTask
                 // other library mutation may complete while the upscaler works (~minutes). The
                 // output lands at the private run staging path and is published under a short
                 // post-compute transaction below.
-                if (inferenceInput is PrivateSourceSnapshotInput snapshotHandle)
-                {
-                    // The wrapper owns no resources: the snapshot file is removed by the run's
-                    // private-artifact cleanup below, so disposing it is a no-op.
-                    using (snapshotHandle)
-                    {
-                        await upscaler.UpscalePreprocessedAsync(
-                            snapshotHandle,
-                            runStagingPath,
-                            upscalerProfile,
-                            reporter,
-                            cancellationToken
-                        );
-                    }
-                }
-                else if (inferenceInput is not null)
+                // Only an actually validated private prefetched input may skip preprocessing and go
+                // straight to inference; a raw source snapshot (stale/moved prefetch fallback or a
+                // pass-through prefetch) must run the full pipeline so it is preprocessed first.
+                if (inferenceInput is not null)
                 {
                     await upscaler.UpscalePreprocessedAsync(
                         inferenceInput,
@@ -593,6 +585,13 @@ public class UpscaleTask : BaseTask, IChapterTask
     );
 
     /// <summary>
+    ///     Test seam: replaces <see cref="Directory.EnumerateFiles(string)" /> inside
+    ///     <see cref="ScanDurableSafetyArtifacts" /> so tests can make the durable-artifact scan
+    ///     fail deterministically. Null outside tests: production always enumerates the directory.
+    /// </summary>
+    internal static Func<string, IEnumerable<string>>? EnumerateFilesForTests { get; set; }
+
+    /// <summary>
     ///     Scans <paramref name="directories" /> for durable safety artifacts (staged/backup) and
     ///     reports their normalized full paths. A missing/whitespace directory contributes nothing;
     ///     a directory that exists but cannot be enumerated makes the scan unreliable (never throws).
@@ -614,7 +613,9 @@ public class UpscaleTask : BaseTask, IChapterTask
                     continue;
                 }
 
-                foreach (string entry in Directory.EnumerateFiles(directory))
+                Func<string, IEnumerable<string>> enumerate = EnumerateFilesForTests
+                    ?? Directory.EnumerateFiles;
+                foreach (string entry in enumerate(directory))
                 {
                     string name = Path.GetFileName(entry);
                     if (
@@ -2155,17 +2156,5 @@ public class UpscaleTask : BaseTask, IChapterTask
         public SourceArchiveFingerprint? SourceFingerprint { get; } = fingerprint;
 
         public void Dispose() => inner.Dispose();
-    }
-
-    /// <summary>
-    ///     Wraps a private source snapshot path as a preprocessed-input handle for inference. The
-    ///     snapshot file is tracked in the run's private-artifact list and removed by the run
-    ///     cleanup, so disposing the wrapper is a no-op.
-    /// </summary>
-    private sealed class PrivateSourceSnapshotInput(string inputPath) : IPreprocessedInput
-    {
-        public string InputPath { get; } = inputPath;
-
-        public void Dispose() { }
     }
 }

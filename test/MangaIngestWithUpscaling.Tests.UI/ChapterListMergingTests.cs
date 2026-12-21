@@ -2250,6 +2250,122 @@ public class ChapterListMergingTests : BunitContext
     }
 
     [Fact]
+    public async Task ChapterList_InlineRename_CancelBeforeStart_NeverInvokesChanger()
+    {
+        (Manga manga, Library library, List<Chapter> chapters) = await CreateTestDataAsync();
+
+        // Park the post-cancel persisted-state refresh so the cancelling UI state (progress bar
+        // still up, Cancel button disabled) stays observable before the flow unwinds.
+        var cancelRefreshGate = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        int persistedRefreshCalls = 0;
+        _subMetadataHandler
+            .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
+            .Returns(async call =>
+            {
+                string path = call.Arg<string>();
+                if (
+                    path.EndsWith("Chapter 1.1.cbz", StringComparison.Ordinal)
+                    && Interlocked.Increment(ref persistedRefreshCalls) >= 2
+                )
+                {
+                    await cancelRefreshGate.Task;
+                }
+
+                return new ExtractedMetadata("Test Series", "Test Chapter", "1");
+            });
+        _subMergeCoordinator
+            .GetPossibleMergeActionsAsync(
+                Arg.Any<List<Chapter>>(),
+                Arg.Any<bool>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(new MergeActionInfo());
+
+        IRenderedComponent<ChapterList> component = RenderComponentWithProviders<ChapterList>(
+            parameters => parameters.Add(p => p.Manga, manga)
+        );
+        component.WaitForAssertion(
+            () =>
+                Assert.Contains(component.FindAll("tr"), row =>
+                    row.TextContent.Contains("Chapter 1.1.cbz")
+                ),
+            TimeSpan.FromSeconds(10)
+        );
+
+        // Land the cancel deterministically in the window between the busy state rendering and
+        // the metadata changer running: the hook fires on the renderer's sync context right after
+        // the busy render and before the token check.
+        bool cancelWindowHookInvoked = false;
+        component.Instance.AfterChapterRenameBusyRenderForTests = cancelRename =>
+        {
+            cancelWindowHookInvoked = true;
+            cancelRename();
+        };
+
+        await BeginInlineTitleEditCommitAsync(component, "Renamed Chapter");
+
+        // While the post-cancel refresh is parked, the cancelling state must be visible: the
+        // progress bar is still up and the Cancel button is disabled.
+        component.WaitForAssertion(
+            () =>
+            {
+                Assert.True(cancelWindowHookInvoked);
+                Assert.Contains("Cancelling rename...", component.Markup);
+                Assert.NotEmpty(component.FindComponents<MudProgressLinear>());
+                IElement cancelButton = component
+                    .FindAll("button")
+                    .First(b => b.TextContent.Contains("Cancel"));
+                Assert.True(
+                    cancelButton.HasAttribute("disabled")
+                        || cancelButton.ClassList.Contains("mud-disabled")
+                );
+            },
+            TimeSpan.FromSeconds(10)
+        );
+
+        cancelRefreshGate.TrySetResult(true);
+
+        component.WaitForAssertion(
+            () =>
+            {
+                // The cancel landed before the changer ran, so no rename call may have happened.
+                _subMangaMetadataChanger
+                    .DidNotReceive()
+                    .ChangeChapterTitle(
+                        Arg.Any<Chapter>(),
+                        Arg.Any<string>(),
+                        Arg.Any<CancellationToken>()
+                    );
+                _subMangaMetadataChanger
+                    .DidNotReceive()
+                    .RenameChapterFileAsync(
+                        Arg.Any<Chapter>(),
+                        Arg.Any<string>(),
+                        Arg.Any<CancellationToken>()
+                    );
+                Assert.Empty(component.FindComponents<MudProgressLinear>());
+                Assert.DoesNotContain(component.FindAll("button"), b =>
+                    b.TextContent.Contains("Cancel")
+                );
+                _subSnackbar.Received(1).Add("Chapter rename cancelled.", Severity.Warning);
+            },
+            TimeSpan.FromSeconds(10)
+        );
+
+        // The row fields must be restored to the persisted values, not the cancelled edit.
+        IReadOnlyList<IRenderedComponent<MudInput<string>>> inputs = await EnterInlineEditAsync(
+            component
+        );
+        Assert.Equal("Test Chapter", GetMudInputValue(inputs[0]));
+        Assert.Equal("Chapter 1.1", GetMudInputValue(inputs[1]));
+        _subSnackbar
+            .DidNotReceive()
+            .Add(Arg.Any<string>(), Severity.Error, Arg.Any<Action<SnackbarOptions>?>());
+    }
+
+    [Fact]
     public async Task ChapterList_DisabledParameter_DisablesRowActionsAndInlineEditing()
     {
         (Manga manga, Library library, List<Chapter> chapters) = await CreateTestDataAsync();

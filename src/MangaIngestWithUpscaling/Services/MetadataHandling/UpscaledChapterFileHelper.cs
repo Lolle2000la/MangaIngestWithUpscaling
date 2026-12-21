@@ -1065,10 +1065,9 @@ public static class UpscaledChapterFileHelper
                                 chapter.Id,
                                 reason
                             );
-                            return UpscaledFileReconciliationResult.NeedsRecovery(
-                                reason,
-                                recoveryPath: canonicalPath
-                            );
+                            // The canonical path holds no archive here, so there is no preserved
+                            // artifact to name: report the missing output without a recovery path.
+                            return UpscaledFileReconciliationResult.NeedsRecovery(reason);
                         }
 
                         return anyMutation
@@ -1164,10 +1163,9 @@ public static class UpscaledChapterFileHelper
                             chapter.Id,
                             reason
                         );
-                        return UpscaledFileReconciliationResult.NeedsRecovery(
-                            reason,
-                            recoveryPath: canonicalPath
-                        );
+                        // The canonical path holds no archive here, so there is no preserved
+                        // artifact to name: report the missing output without a recovery path.
+                        return UpscaledFileReconciliationResult.NeedsRecovery(reason);
                     }
 
                     metadata = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
@@ -1256,10 +1254,9 @@ public static class UpscaledChapterFileHelper
                             chapter.Id,
                             reason
                         );
-                        return UpscaledFileReconciliationResult.NeedsRecovery(
-                            reason,
-                            recoveryPath: canonicalPath
-                        );
+                        // The canonical path holds no archive here, so there is no preserved
+                        // artifact to name: report the missing output without a recovery path.
+                        return UpscaledFileReconciliationResult.NeedsRecovery(reason);
                     }
 
                     return anyMutation

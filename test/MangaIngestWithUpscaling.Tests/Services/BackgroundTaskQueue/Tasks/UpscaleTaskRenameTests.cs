@@ -39,6 +39,7 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
     private readonly IUpscaler _upscaler;
     private readonly ITaskQueue _taskQueue;
     private readonly IMetadataHandlingService _metadataHandling;
+    private readonly RecordingUpscaleTaskLogger _upscaleTaskLogger = new();
     private Func<Task>? _metadataReadHook;
     private string? _metadataHookPath;
     private readonly ClassifierDbFaultInterceptor _classifierDbFault = new();
@@ -50,6 +51,9 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
 
         var services = new ServiceCollection();
         services.AddLogging();
+        // Resolved in preference to the logging-factory logger so tests can assert on the task's
+        // own messages (e.g. durable-artifact attribution warnings).
+        services.AddSingleton<ILogger<UpscaleTask>>(_upscaleTaskLogger);
         services.AddDbContext<ApplicationDbContext>(options =>
         {
             _database.Configure(options);
@@ -2359,17 +2363,19 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
         );
         string observedInput = string.Empty;
         string observedOutput = string.Empty;
+        // The pass-through fallback runs the full pipeline from the private snapshot: Upscale
+        // (not UpscalePreprocessedAsync) receives the raw snapshot path.
         _upscaler
-            .UpscalePreprocessedAsync(
-                Arg.Any<IPreprocessedInput>(),
+            .Upscale(
+                Arg.Any<string>(),
                 Arg.Any<string>(),
                 Arg.Any<UpscalerProfile>(),
-                Arg.Any<IProgress<UpscaleProgress>?>(),
+                Arg.Any<IProgress<UpscaleProgress>>(),
                 Arg.Any<CancellationToken>()
             )
             .Returns(async callInfo =>
             {
-                observedInput = callInfo.ArgAt<IPreprocessedInput>(0).InputPath;
+                observedInput = callInfo.ArgAt<string>(0);
                 observedOutput = callInfo.ArgAt<string>(1);
                 inferenceEntered.TrySetResult();
                 await releaseInference.Task.WaitAsync(TimeSpan.FromSeconds(15), ct);
@@ -2451,6 +2457,15 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
         Assert.Equal(oldSourceDirectoryAfterRename, Directory.Exists(oldSourceDirectory));
         Assert.False(Directory.Exists(Path.GetDirectoryName(oldUpscaledPath)!));
 
+        await _upscaler
+            .DidNotReceive()
+            .UpscalePreprocessedAsync(
+                Arg.Any<IPreprocessedInput>(),
+                Arg.Any<string>(),
+                Arg.Any<UpscalerProfile>(),
+                Arg.Any<IProgress<UpscaleProgress>?>(),
+                Arg.Any<CancellationToken>()
+            );
         await _taskQueue.DidNotReceive().EnqueueAsync(Arg.Any<LibraryIntegrityCheckTask>());
     }
 
@@ -2493,17 +2508,19 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
         );
         string observedInput = string.Empty;
         string observedOutput = string.Empty;
+        // The pass-through fallback runs the full pipeline from the private snapshot: Upscale
+        // (not UpscalePreprocessedAsync) receives the raw snapshot path.
         _upscaler
-            .UpscalePreprocessedAsync(
-                Arg.Any<IPreprocessedInput>(),
+            .Upscale(
+                Arg.Any<string>(),
                 Arg.Any<string>(),
                 Arg.Any<UpscalerProfile>(),
-                Arg.Any<IProgress<UpscaleProgress>?>(),
+                Arg.Any<IProgress<UpscaleProgress>>(),
                 Arg.Any<CancellationToken>()
             )
             .Returns(async callInfo =>
             {
-                observedInput = callInfo.ArgAt<IPreprocessedInput>(0).InputPath;
+                observedInput = callInfo.ArgAt<string>(0);
                 observedOutput = callInfo.ArgAt<string>(1);
                 inferenceEntered.TrySetResult();
                 await releaseInference.Task.WaitAsync(TimeSpan.FromSeconds(15), ct);
@@ -2544,6 +2561,15 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
 
         Assert.True(passThrough.Disposed);
         Assert.Empty(Directory.GetFiles(upscaledRoot, ".miwu-upscale-*"));
+        await _upscaler
+            .DidNotReceive()
+            .UpscalePreprocessedAsync(
+                Arg.Any<IPreprocessedInput>(),
+                Arg.Any<string>(),
+                Arg.Any<UpscalerProfile>(),
+                Arg.Any<IProgress<UpscaleProgress>?>(),
+                Arg.Any<CancellationToken>()
+            );
         await _taskQueue.DidNotReceive().EnqueueAsync(Arg.Any<LibraryIntegrityCheckTask>());
     }
 
@@ -3059,19 +3085,39 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
         preprocessedCache.StartPrefetch(chapterId).TrySetResult(staleFake);
 
         string observedInput = string.Empty;
+        string observedOutput = string.Empty;
+        // Model the full pipeline: the stale fallback feeds the raw private snapshot to Upscale,
+        // which preprocesses it before inference. UpscalePreprocessedAsync must never see it.
         _upscaler
-            .UpscalePreprocessedAsync(
-                Arg.Any<IPreprocessedInput>(),
+            .PreprocessAsync(
                 Arg.Any<string>(),
                 Arg.Any<UpscalerProfile>(),
-                Arg.Any<IProgress<UpscaleProgress>?>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(ci =>
+                Task.FromResult<IPreprocessedInput>(
+                    new FakePassThroughPreprocessedInput(ci.ArgAt<string>(0))
+                )
+            );
+        _upscaler
+            .Upscale(
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<UpscalerProfile>(),
+                Arg.Any<IProgress<UpscaleProgress>>(),
                 Arg.Any<CancellationToken>()
             )
             .Returns(async callInfo =>
             {
-                observedInput = callInfo.ArgAt<IPreprocessedInput>(0).InputPath;
+                observedInput = callInfo.ArgAt<string>(0);
+                observedOutput = callInfo.ArgAt<string>(1);
+                using IPreprocessedInput preprocessed = await _upscaler.PreprocessAsync(
+                    observedInput,
+                    callInfo.ArgAt<UpscalerProfile>(2),
+                    callInfo.ArgAt<CancellationToken>(4)
+                );
                 CreateCbz(
-                    callInfo.ArgAt<string>(1),
+                    observedOutput,
                     ("001.webp", new byte[] { 3, 2, 1 }),
                     ("ComicInfo.xml", ComicInfo("Series"))
                 );
@@ -3080,20 +3126,41 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
         var task = new UpscaleTask { ChapterId = chapterId, UpscalerProfileId = profileId };
         await task.ProcessAsync(_provider, ct);
 
-        // The stale prefetched bytes were discarded: inference ran from a fresh private source
-        // snapshot, and the stale handle was disposed exactly once (by the run's using-disposal).
+        // The stale prefetched bytes were discarded: the full pipeline ran from a fresh private
+        // source snapshot, and the stale handle was disposed exactly once (by the run's
+        // using-disposal).
         Assert.StartsWith(".miwu-upscale-", Path.GetFileName(observedInput));
         Assert.EndsWith(".source.cbz", Path.GetFileName(observedInput));
+        Assert.Equal(upscaledRoot, Path.GetDirectoryName(observedInput));
         Assert.NotEqual(sourcePath, observedInput);
         Assert.Equal(1, staleFake.DisposeCount);
+        await _upscaler
+            .DidNotReceive()
+            .UpscalePreprocessedAsync(
+                Arg.Any<IPreprocessedInput>(),
+                Arg.Any<string>(),
+                Arg.Any<UpscalerProfile>(),
+                Arg.Any<IProgress<UpscaleProgress>?>(),
+                Arg.Any<CancellationToken>()
+            );
 
         await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
         Chapter verifiedChapter = await verify
             .Chapters.Include(c => c.Manga)
             .FirstAsync(c => c.Id == chapterId, ct);
         Assert.True(verifiedChapter.IsUpscaled);
-        Assert.True(File.Exists(Path.Combine(upscaledRoot, relativePath)));
+        string upscaledPath = Path.Combine(upscaledRoot, relativePath);
+        Assert.True(File.Exists(upscaledPath));
+        using (ZipArchive archive = ZipFile.OpenRead(upscaledPath))
+        {
+            Assert.Equal(
+                StructuralImageFixtures.WithPayload(".webp", new byte[] { 3, 2, 1 }),
+                ReadRawEntry(archive, "001.webp")
+            );
+        }
+
         Assert.Empty(Directory.GetFiles(upscaledRoot, ".miwu-upscale-*"));
+        await _taskQueue.DidNotReceive().EnqueueAsync(Arg.Any<LibraryIntegrityCheckTask>());
     }
 
     [Fact]
@@ -3146,17 +3213,30 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
         preprocessedCache.StartPrefetch(chapterId).TrySetResult(staleFake);
 
         string observedInput = string.Empty;
+        // Model the full pipeline: the stale fallback feeds the raw private snapshot to Upscale,
+        // which preprocesses it before inference. UpscalePreprocessedAsync must never see it.
         _upscaler
-            .UpscalePreprocessedAsync(
-                Arg.Any<IPreprocessedInput>(),
+            .PreprocessAsync(
                 Arg.Any<string>(),
                 Arg.Any<UpscalerProfile>(),
-                Arg.Any<IProgress<UpscaleProgress>?>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(ci =>
+                Task.FromResult<IPreprocessedInput>(
+                    new FakePassThroughPreprocessedInput(ci.ArgAt<string>(0))
+                )
+            );
+        _upscaler
+            .Upscale(
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<UpscalerProfile>(),
+                Arg.Any<IProgress<UpscaleProgress>>(),
                 Arg.Any<CancellationToken>()
             )
             .Returns(async callInfo =>
             {
-                observedInput = callInfo.ArgAt<IPreprocessedInput>(0).InputPath;
+                observedInput = callInfo.ArgAt<string>(0);
                 CreateCbz(
                     callInfo.ArgAt<string>(1),
                     ("001.webp", new byte[] { 3, 2, 1 }),
@@ -3167,20 +3247,39 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
         var task = new UpscaleTask { ChapterId = chapterId, UpscalerProfileId = profileId };
         await task.ProcessAsync(_provider, ct);
 
-        // The stale prefetched input (old path) was discarded: inference ran from a fresh private
-        // snapshot of the chapter's current source, and the stale handle was disposed once.
+        // The stale prefetched input (old path) was discarded: the full pipeline ran from a fresh
+        // private snapshot of the chapter's current source, and the stale handle was disposed once.
         Assert.StartsWith(".miwu-upscale-", Path.GetFileName(observedInput));
         Assert.EndsWith(".source.cbz", Path.GetFileName(observedInput));
         Assert.NotEqual(sourcePath, observedInput);
         Assert.Equal(1, staleFake.DisposeCount);
+        await _upscaler
+            .DidNotReceive()
+            .UpscalePreprocessedAsync(
+                Arg.Any<IPreprocessedInput>(),
+                Arg.Any<string>(),
+                Arg.Any<UpscalerProfile>(),
+                Arg.Any<IProgress<UpscaleProgress>?>(),
+                Arg.Any<CancellationToken>()
+            );
 
         await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
         Chapter verifiedChapter = await verify
             .Chapters.Include(c => c.Manga)
             .FirstAsync(c => c.Id == chapterId, ct);
         Assert.True(verifiedChapter.IsUpscaled);
-        Assert.True(File.Exists(Path.Combine(upscaledRoot, newRelativePath)));
+        string upscaledPath = Path.Combine(upscaledRoot, newRelativePath);
+        Assert.True(File.Exists(upscaledPath));
+        using (ZipArchive archive = ZipFile.OpenRead(upscaledPath))
+        {
+            Assert.Equal(
+                StructuralImageFixtures.WithPayload(".webp", new byte[] { 3, 2, 1 }),
+                ReadRawEntry(archive, "001.webp")
+            );
+        }
+
         Assert.Empty(Directory.GetFiles(upscaledRoot, ".miwu-upscale-*"));
+        await _taskQueue.DidNotReceive().EnqueueAsync(Arg.Any<LibraryIntegrityCheckTask>());
     }
 
     [Fact]
@@ -3256,6 +3355,403 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
         Assert.True(verifiedChapter.IsUpscaled);
         Assert.True(File.Exists(Path.Combine(upscaledRoot, relativePath)));
         Assert.Empty(Directory.GetFiles(upscaledRoot, ".miwu-upscale-*"));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ProcessAsync_WhenSourceTailRewrittenInPlaceAfterPrefetch_WithSameLengthAndTimestamps_DiscardsStalePrefetchAndRunsFullPipeline()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string name = "prefetch-source-tail-rewritten";
+        string notUpscaledRoot = Path.Combine(_root, name, "not_upscaled");
+        string upscaledRoot = Path.Combine(_root, name, "upscaled");
+        Directory.CreateDirectory(notUpscaledRoot);
+        Directory.CreateDirectory(upscaledRoot);
+        const string relativePath = "Series/Chapter 1.cbz";
+        string sourcePath = Path.Combine(notUpscaledRoot, relativePath);
+        // A source comfortably larger than the fingerprint's 8 KiB sampled head+tail, with the
+        // mutable payload in the middle so a byte inside the tail sample region can be flipped
+        // without touching the head sample.
+        byte[] filler = new byte[16 * 1024];
+        new Random(42).NextBytes(filler);
+        CreateCbz(
+            sourcePath,
+            ("001.jpg", new byte[] { 1, 2, 3 }),
+            ("filler.bin", filler),
+            ("ComicInfo.xml", ComicInfo("Series"))
+        );
+        Assert.True(new FileInfo(sourcePath).Length > 12 * 1024);
+
+        (int chapterId, int profileId) = await SeedUpscaleGuardChapterAsync(
+            notUpscaledRoot,
+            upscaledRoot,
+            relativePath,
+            ct
+        );
+
+        Assert.True(
+            SourceArchiveFingerprint.TryCapture(
+                sourcePath,
+                out SourceArchiveFingerprint? fingerprint
+            )
+        );
+
+        // Replace the source in place with the same length, restoring the last-write time; the
+        // in-place overwrite keeps the inode, so the creation time is preserved too. Only bytes in
+        // the tail sample region differ, so the content sample hash is all the fingerprint has to
+        // catch the replacement.
+        byte[] bytes = await File.ReadAllBytesAsync(sourcePath, ct);
+        bytes[bytes.Length - 1000] ^= 0xFF;
+        await File.WriteAllBytesAsync(sourcePath, bytes, ct);
+        File.SetLastWriteTimeUtc(sourcePath, fingerprint!.LastWriteTimeUtc);
+
+        IPreprocessedInputCache preprocessedCache =
+            _provider.GetRequiredService<IPreprocessedInputCache>();
+        var staleFake = new FakePrivatePreprocessedInput(sourcePath, fingerprint);
+        preprocessedCache.StartPrefetch(chapterId).TrySetResult(staleFake);
+
+        string observedInput = string.Empty;
+        // Model the full pipeline: the stale fallback feeds the raw private snapshot to Upscale,
+        // which preprocesses it before inference. UpscalePreprocessedAsync must never see it.
+        _upscaler
+            .PreprocessAsync(
+                Arg.Any<string>(),
+                Arg.Any<UpscalerProfile>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(ci =>
+                Task.FromResult<IPreprocessedInput>(
+                    new FakePassThroughPreprocessedInput(ci.ArgAt<string>(0))
+                )
+            );
+        _upscaler
+            .Upscale(
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<UpscalerProfile>(),
+                Arg.Any<IProgress<UpscaleProgress>>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(async callInfo =>
+            {
+                observedInput = callInfo.ArgAt<string>(0);
+                CreateCbz(
+                    callInfo.ArgAt<string>(1),
+                    ("001.webp", new byte[] { 3, 2, 1 }),
+                    ("ComicInfo.xml", ComicInfo("Series"))
+                );
+            });
+
+        var task = new UpscaleTask { ChapterId = chapterId, UpscalerProfileId = profileId };
+        await task.ProcessAsync(_provider, ct);
+
+        // The same-length/same-timestamp tail replacement was still detected as stale: the full
+        // pipeline ran from a fresh private snapshot and the stale handle was disposed once.
+        Assert.StartsWith(".miwu-upscale-", Path.GetFileName(observedInput));
+        Assert.EndsWith(".source.cbz", Path.GetFileName(observedInput));
+        Assert.Equal(1, staleFake.DisposeCount);
+        await _upscaler
+            .DidNotReceive()
+            .UpscalePreprocessedAsync(
+                Arg.Any<IPreprocessedInput>(),
+                Arg.Any<string>(),
+                Arg.Any<UpscalerProfile>(),
+                Arg.Any<IProgress<UpscaleProgress>?>(),
+                Arg.Any<CancellationToken>()
+            );
+
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Chapter verifiedChapter = await verify
+            .Chapters.Include(c => c.Manga)
+            .FirstAsync(c => c.Id == chapterId, ct);
+        Assert.True(verifiedChapter.IsUpscaled);
+        string upscaledPath = Path.Combine(upscaledRoot, relativePath);
+        Assert.True(File.Exists(upscaledPath));
+        using (ZipArchive archive = ZipFile.OpenRead(upscaledPath))
+        {
+            Assert.Equal(
+                StructuralImageFixtures.WithPayload(".webp", new byte[] { 3, 2, 1 }),
+                ReadRawEntry(archive, "001.webp")
+            );
+        }
+
+        Assert.Empty(Directory.GetFiles(upscaledRoot, ".miwu-upscale-*"));
+        await _taskQueue.DidNotReceive().EnqueueAsync(Arg.Any<LibraryIntegrityCheckTask>());
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ProcessAsync_WhenPublishRefusedWithUnrelatedDurableArtifacts_ThrowsRetryableIOExceptionAndPreservesThem()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string name = "refused-unrelated-durable-artifacts";
+        string notUpscaledRoot = Path.Combine(_root, name, "not_upscaled");
+        string upscaledRoot = Path.Combine(_root, name, "upscaled");
+        Directory.CreateDirectory(notUpscaledRoot);
+        Directory.CreateDirectory(upscaledRoot);
+        const string relativePath = "Series/Chapter 1.cbz";
+        string sourcePath = Path.Combine(notUpscaledRoot, relativePath);
+        CreateCbz(
+            sourcePath,
+            ("001.jpg", new byte[] { 1, 2, 3 }),
+            ("ComicInfo.xml", ComicInfo("Series"))
+        );
+
+        // Durable artifacts from an unrelated run/diagnosis already sit in the staging directory.
+        // This run's publish produces nothing of its own, so the before/after durable-artifact
+        // scan must exclude both pre-existing files and fail retryably instead of attributing
+        // them to this run or handing them off to recovery.
+        string unrelatedStaged = Path.Combine(upscaledRoot, ".miwu-staged-unrelated.cbz");
+        string unrelatedBackup = Path.Combine(upscaledRoot, ".miwu-backup-unrelated.cbz");
+        byte[] unrelatedStagedBytes = "unrelated staged artifact"u8.ToArray();
+        byte[] unrelatedBackupBytes = "unrelated backup artifact"u8.ToArray();
+        await File.WriteAllBytesAsync(unrelatedStaged, unrelatedStagedBytes, ct);
+        await File.WriteAllBytesAsync(unrelatedBackup, unrelatedBackupBytes, ct);
+
+        (int chapterId, int profileId) = await SeedUpscaleGuardChapterAsync(
+            notUpscaledRoot,
+            upscaledRoot,
+            relativePath,
+            ct
+        );
+
+        // The upscaler completes without producing any output: the run's staging archive does not
+        // exist when it reaches the publish boundary, so the boundary refuses it.
+        _upscaler
+            .Upscale(
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<UpscalerProfile>(),
+                Arg.Any<IProgress<UpscaleProgress>>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(callInfo => Task.CompletedTask);
+
+        var task = new UpscaleTask { ChapterId = chapterId, UpscalerProfileId = profileId };
+        IOException ioException = await Assert.ThrowsAsync<IOException>(() =>
+            task.ProcessAsync(_provider, ct)
+        );
+
+        // The refusal went through the publish boundary and the before/after scan (the boundary's
+        // reason is embedded), and the run produced no own durable artifact: fail retryably.
+        Assert.Contains("retried", ioException.Message, StringComparison.Ordinal);
+        Assert.Contains("does not exist", ioException.Message, StringComparison.Ordinal);
+
+        // Both unrelated durable artifacts are preserved byte-for-byte; this run created no
+        // durable artifact of its own.
+        Assert.True(File.Exists(unrelatedStaged));
+        Assert.Equal(unrelatedStagedBytes, await File.ReadAllBytesAsync(unrelatedStaged, ct));
+        Assert.True(File.Exists(unrelatedBackup));
+        Assert.Equal(unrelatedBackupBytes, await File.ReadAllBytesAsync(unrelatedBackup, ct));
+        Assert.Equal(
+            unrelatedStaged,
+            Assert.Single(Directory.GetFiles(upscaledRoot, ".miwu-staged-*"))
+        );
+        Assert.Equal(
+            unrelatedBackup,
+            Assert.Single(Directory.GetFiles(upscaledRoot, ".miwu-backup-*"))
+        );
+        Assert.Empty(Directory.GetFiles(upscaledRoot, ".miwu-upscale-*"));
+
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Chapter verifiedChapter = await verify
+            .Chapters.Include(c => c.Manga)
+            .FirstAsync(c => c.Id == chapterId, ct);
+        Assert.False(verifiedChapter.IsUpscaled);
+
+        await _taskQueue.DidNotReceive().EnqueueAsync(Arg.Any<LibraryIntegrityCheckTask>());
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ProcessAsync_WhenOwnDurableArtifactStagedAlongsideUnrelatedArtifact_HandsOffRecoveryAttributingOnlyOwnArtifact()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string name = "staged-own-alongside-unrelated";
+        string notUpscaledRoot = Path.Combine(_root, name, "not_upscaled");
+        string upscaledRoot = Path.Combine(_root, name, "upscaled");
+        Directory.CreateDirectory(notUpscaledRoot);
+        Directory.CreateDirectory(upscaledRoot);
+        const string relativePath = "Series/Chapter 1.cbz";
+        string sourcePath = Path.Combine(notUpscaledRoot, relativePath);
+        string targetPath = Path.Combine(upscaledRoot, relativePath);
+        string targetDirectory = Path.GetDirectoryName(targetPath)!;
+        CreateCbz(
+            sourcePath,
+            ("001.jpg", new byte[] { 1, 2, 3 }),
+            ("ComicInfo.xml", ComicInfo("Series"))
+        );
+        Directory.CreateDirectory(targetDirectory);
+
+        // A pre-existing unverified destination forces PreserveAndStage, and an unrelated durable
+        // staged artifact already sits beside where this run's own staged artifact will land.
+        byte[] existingBytes = "existing unverified destination"u8.ToArray();
+        await File.WriteAllBytesAsync(targetPath, existingBytes, ct);
+        string unrelatedStaged = Path.Combine(targetDirectory, ".miwu-staged-unrelated.cbz");
+        byte[] unrelatedStagedBytes = "unrelated staged artifact"u8.ToArray();
+        await File.WriteAllBytesAsync(unrelatedStaged, unrelatedStagedBytes, ct);
+
+        _upscaleTaskLogger.Messages.Clear();
+
+        (int chapterId, int profileId) = await SeedUpscaleGuardChapterAsync(
+            notUpscaledRoot,
+            upscaledRoot,
+            relativePath,
+            ct
+        );
+        _upscaler
+            .Upscale(
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<UpscalerProfile>(),
+                Arg.Any<IProgress<UpscaleProgress>>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(callInfo =>
+            {
+                CreateCbz(
+                    callInfo.ArgAt<string>(1),
+                    ("001.webp", new byte[] { 3, 2, 1 }),
+                    ("ComicInfo.xml", ComicInfo("Series"))
+                );
+                return Task.CompletedTask;
+            });
+
+        var task = new UpscaleTask { ChapterId = chapterId, UpscalerProfileId = profileId };
+        await task.ProcessAsync(_provider, ct);
+
+        // The pre-existing destination is preserved and both staged files exist: the run's own
+        // new .miwu-staged-* artifact plus the unrelated pre-existing one.
+        Assert.True(File.Exists(targetPath));
+        Assert.Equal(existingBytes, await File.ReadAllBytesAsync(targetPath, ct));
+        Assert.True(File.Exists(unrelatedStaged));
+        Assert.Equal(unrelatedStagedBytes, await File.ReadAllBytesAsync(unrelatedStaged, ct));
+        string ownStagedPath = Assert.Single(
+            Directory.GetFiles(targetDirectory, ".miwu-staged-*"),
+            file => !string.Equals(file, unrelatedStaged, StringComparison.Ordinal)
+        );
+        using (ZipArchive staged = ZipFile.OpenRead(ownStagedPath))
+        {
+            Assert.Equal(
+                StructuralImageFixtures.WithPayload(".webp", new byte[] { 3, 2, 1 }),
+                ReadRawEntry(staged, "001.webp")
+            );
+        }
+
+        // The recovery handoff attributes only this run's own artifact: the warning names it and
+        // never the unrelated one.
+        string ownStagedName = Path.GetFileName(ownStagedPath);
+        Assert.Contains(_upscaleTaskLogger.Messages, message =>
+            message.Contains(ownStagedName, StringComparison.Ordinal)
+            && message.Contains("recovery artifact", StringComparison.Ordinal)
+        );
+        Assert.DoesNotContain(_upscaleTaskLogger.Messages, message =>
+            message.Contains(".miwu-staged-unrelated", StringComparison.Ordinal)
+        );
+
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Chapter verified = await verify
+            .Chapters.Include(c => c.Manga)
+            .FirstAsync(c => c.Id == chapterId, ct);
+        Assert.False(verified.IsUpscaled);
+        await _taskQueue
+            .Received(1)
+            .EnqueueAsync(
+                Arg.Is<LibraryIntegrityCheckTask>(t => t.LibraryId == verified.Manga.LibraryId)
+            );
+        Assert.Empty(Directory.GetFiles(upscaledRoot, ".miwu-upscale-*"));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ProcessAsync_WhenDurableArtifactScanUnreliableWithUnrelatedArtifact_ThrowsRetryableIOException()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string name = "unreliable-scan-unrelated-durable";
+        string notUpscaledRoot = Path.Combine(_root, name, "not_upscaled");
+        string upscaledRoot = Path.Combine(_root, name, "upscaled");
+        Directory.CreateDirectory(notUpscaledRoot);
+        Directory.CreateDirectory(upscaledRoot);
+        const string relativePath = "Series/Chapter 1.cbz";
+        string sourcePath = Path.Combine(notUpscaledRoot, relativePath);
+        CreateCbz(
+            sourcePath,
+            ("001.jpg", new byte[] { 1, 2, 3 }),
+            ("ComicInfo.xml", ComicInfo("Series"))
+        );
+
+        // An unrelated durable artifact already sits in the staging directory. The publish will
+        // fail, and the durable-artifact scan must report "unreliable" rather than conclude that
+        // no durable artifact exists.
+        string unrelatedStaged = Path.Combine(upscaledRoot, ".miwu-staged-unrelated.cbz");
+        byte[] unrelatedStagedBytes = "unrelated staged artifact"u8.ToArray();
+        await File.WriteAllBytesAsync(unrelatedStaged, unrelatedStagedBytes, ct);
+
+        (int chapterId, int profileId) = await SeedUpscaleGuardChapterAsync(
+            notUpscaledRoot,
+            upscaledRoot,
+            relativePath,
+            ct
+        );
+
+        // The upscaler completes without producing any output: the run's staging archive does not
+        // exist when it reaches the publish boundary, so the boundary refuses it.
+        _upscaler
+            .Upscale(
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<UpscalerProfile>(),
+                Arg.Any<IProgress<UpscaleProgress>>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(callInfo => Task.CompletedTask);
+
+        string normalizedUpscaledRoot = Path.GetFullPath(upscaledRoot);
+        UpscaleTask.EnumerateFilesForTests = directory =>
+        {
+            if (
+                string.Equals(
+                    Path.GetFullPath(directory),
+                    normalizedUpscaledRoot,
+                    StringComparison.Ordinal
+                )
+            )
+            {
+                throw new IOException("simulated uninspectable durable-artifact directory");
+            }
+
+            return Directory.EnumerateFiles(directory);
+        };
+        try
+        {
+            var task = new UpscaleTask { ChapterId = chapterId, UpscalerProfileId = profileId };
+            IOException ioException = await Assert.ThrowsAsync<IOException>(() =>
+                task.ProcessAsync(_provider, ct)
+            );
+
+            // An unreliable before/after scan must fail closed with a retryable error instead of
+            // handing off to recovery over an unknown state.
+            Assert.Contains("could not be examined", ioException.Message, StringComparison.Ordinal);
+            Assert.Contains("retried", ioException.Message, StringComparison.Ordinal);
+        }
+        finally
+        {
+            UpscaleTask.EnumerateFilesForTests = null;
+        }
+
+        // The unrelated durable artifact is preserved and this run created no durable artifact of
+        // its own.
+        Assert.True(File.Exists(unrelatedStaged));
+        Assert.Equal(unrelatedStagedBytes, await File.ReadAllBytesAsync(unrelatedStaged, ct));
+        Assert.Empty(Directory.GetFiles(upscaledRoot, ".miwu-upscale-*"));
+
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Chapter verifiedChapter = await verify
+            .Chapters.Include(c => c.Manga)
+            .FirstAsync(c => c.Id == chapterId, ct);
+        Assert.False(verifiedChapter.IsUpscaled);
+
+        await _taskQueue.DidNotReceive().EnqueueAsync(Arg.Any<LibraryIntegrityCheckTask>());
     }
 
     [Fact]
@@ -3799,6 +4295,24 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
     ) : FakeRecordingPreprocessedInput(inputPath), IPrivatePreprocessedInput
     {
         public SourceArchiveFingerprint? SourceFingerprint { get; } = fingerprint;
+    }
+
+    private sealed class RecordingUpscaleTaskLogger : ILogger<UpscaleTask>
+    {
+        public List<string> Messages { get; } = [];
+
+        public IDisposable? BeginScope<TState>(TState state)
+            where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(
+            LogLevel logLevel,
+            EventId eventId,
+            TState state,
+            Exception? exception,
+            Func<TState, Exception?, string> formatter
+        ) => Messages.Add(formatter(state, exception));
     }
 
     private async Task<(int ChapterId, int ProfileId)> SeedUpscaleGuardChapterAsync(

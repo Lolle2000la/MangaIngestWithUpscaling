@@ -258,7 +258,18 @@
     private bool _isChapterRenaming;
     private bool _chapterRenameCancelling;
     private string _chapterRenameStatus = string.Empty;
-    private CancellationTokenSource? _chapterRenameCts;
+
+    // The token source is created synchronously when the rename starts, before the busy state
+    // renders: a Cancel click landing in that render/await window must signal a real token
+    // instead of finding nothing to cancel.
+    private readonly RenameCancellationState _renameCancellation = new();
+
+    /// <summary>
+    ///     Test-only hook invoked after the busy/cancel state has rendered and before the metadata
+    ///     changer runs, receiving the cancel action so a test can deterministically land a
+    ///     cancel-before-start click in that window. Always null outside tests.
+    /// </summary>
+    public Action<Action>? AfterChapterRenameBusyRenderForTests { get; set; }
 
 
     private Task DeleteSelected() => _dbGate.RunAsync(DeleteSelectedCore);
@@ -499,11 +510,9 @@
 
         _chapterRenameCancelling = true;
         _chapterRenameStatus = Loc["ChapterRename_Cancelling"];
-        try
-        {
-            _chapterRenameCts?.Cancel();
-        }
-        catch (ObjectDisposedException) { }
+        // The cancellation state remembers the request and signals the token source whether or
+        // not the rename has reached the point of handing out its token.
+        _renameCancellation.Cancel();
         _ = RefreshAsync();
     }
 
@@ -574,6 +583,11 @@
             return;
         }
 
+        // Create the token source synchronously, before the busy state renders, so a Cancel click
+        // landing in the render/await window below signals a real token instead of no-opping on a
+        // not-yet-created source.
+        _renameCancellation.Reset();
+        CancellationToken renameToken = _renameCancellation.Begin();
         _isChapterRenaming = true;
         _chapterRenameCancelling = false;
         _chapterRenameStatus = string.Format(Loc["ChapterRename_Started"], chapter.Chapter.FileName);
@@ -581,16 +595,21 @@
         // mutation gate.
         await RefreshAsync();
 
-        var renameCts = new CancellationTokenSource();
-        _chapterRenameCts = renameCts;
+        // Test-only hook: lets a test land a deterministic cancel in the window between the busy
+        // render and the changer call; the token check below then aborts before any rename runs.
+        AfterChapterRenameBusyRenderForTests?.Invoke(CancelChapterRename);
+
         try
         {
+            // Honor a cancel that arrived during the startup render before invoking the changer.
+            renameToken.ThrowIfCancellationRequested();
+
             if (titleChanged)
             {
                 await MangaMetadataChanger.ChangeChapterTitle(
                     chapter.Chapter,
                     chapter.NewTitle,
-                    renameCts.Token
+                    renameToken
                 );
                 if (chapter.ExtractedMetadata != null)
                 {
@@ -605,7 +624,10 @@
                     chapter.NewFileName + ".cbz"
                 );
                 await RefreshAsync();
-                if (!await RenameChapterFile(chapter.Chapter, chapter.NewFileName + ".cbz", renameCts.Token))
+                // Re-check after the phase-start render: a cancel may have landed while this
+                // phase's status was rendering.
+                renameToken.ThrowIfCancellationRequested();
+                if (!await RenameChapterFile(chapter.Chapter, chapter.NewFileName + ".cbz", renameToken))
                 {
                     chapter.NewFileName = Path.GetFileNameWithoutExtension(chapter.Chapter.FileName);
                 }
@@ -623,8 +645,7 @@
             _isChapterRenaming = false;
             _chapterRenameCancelling = false;
             _chapterRenameStatus = string.Empty;
-            _chapterRenameCts = null;
-            renameCts.Dispose();
+            _renameCancellation.Reset();
             await RefreshAsync();
         }
 

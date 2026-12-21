@@ -3211,23 +3211,6 @@ public static class ArchiveMutationBoundary
         }
     }
 
-    private static bool HasFileSystemEntry(string path)
-    {
-        try
-        {
-            if (File.Exists(path) || Directory.Exists(path))
-            {
-                return true;
-            }
-
-            return new FileInfo(path).LinkTarget is not null;
-        }
-        catch
-        {
-            return true;
-        }
-    }
-
     private static bool TryProbeReadableArchive(
         string path,
         out FileProbeState state,
