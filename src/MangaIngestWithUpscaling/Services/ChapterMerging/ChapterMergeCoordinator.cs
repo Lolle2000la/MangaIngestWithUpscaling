@@ -36,6 +36,23 @@ public class ChapterMergeCoordinator(
     IChapterMergePostCommitRecoveryService? postCommitRecoveryService = null
 ) : IChapterMergeCoordinator
 {
+    private static readonly AsyncLocal<Action<ChapterMergePlan>?> BeforeJournaledWriteHookForTest =
+        new();
+
+    internal static IDisposable BeginBeforeJournaledWriteHookForTest(Action<ChapterMergePlan> hook)
+    {
+        ArgumentNullException.ThrowIfNull(hook);
+        Action<ChapterMergePlan>? previous = BeforeJournaledWriteHookForTest.Value;
+        BeforeJournaledWriteHookForTest.Value = hook;
+        return new BeforeJournaledWriteHookScope(previous);
+    }
+
+    private sealed class BeforeJournaledWriteHookScope(Action<ChapterMergePlan>? previous)
+        : IDisposable
+    {
+        public void Dispose() => BeforeJournaledWriteHookForTest.Value = previous;
+    }
+
     public async Task ProcessExistingChapterPartsForMergingAsync(
         Manga manga,
         CancellationToken cancellationToken = default
@@ -3729,6 +3746,7 @@ public class ChapterMergeCoordinator(
                 return new ChapterMergeIngestMergeResult([], handled, conflicts, false);
             }
 
+            string?[] journalScanRoots = ChapterMergeLibraryMutation.Roots(effectiveLibrary);
             List<string?> sessionRoots = BuildIngestSessionRoots(
                 effectiveLibrary,
                 normalizedIngestRoots
@@ -3739,7 +3757,7 @@ public class ChapterMergeCoordinator(
                     await ChapterMergePendingRecovery.ReadPendingJournalAdditionalRootsAsync(
                         dbContext,
                         effectiveLibrary,
-                        ChapterMergeLibraryMutation.Roots(effectiveLibrary),
+                        journalScanRoots,
                         cancellationToken
                     );
                 sessionRoots = ChapterMergePendingRecovery
@@ -3747,12 +3765,14 @@ public class ChapterMergeCoordinator(
                     .ToList();
             }
 
-            LibraryMutationSession? session = await LibraryMutationSession.TryAcquireAsync(
-                sessionRoots,
-                snapshot: null,
-                freshOriginalsLoader: ct =>
-                    LoadFreshIngestMergeIndexAsync(effectiveLibrary, sessionRoots, ct),
-                logger,
+            LibraryMutationSession? session = await AcquireSessionAndRecoverJournalsAsync(
+                effectiveLibrary,
+                journalScanRoots,
+                sessionRoots.ToArray(),
+                journalsPending,
+                (requiredRoots, ct) =>
+                    LoadFreshIngestMergeIndexAsync(effectiveLibrary, requiredRoots, ct),
+                "merge ingested chapter parts",
                 cancellationToken
             );
             if (session is null)
@@ -3766,22 +3786,6 @@ public class ChapterMergeCoordinator(
 
             await using (session)
             {
-                string? recoveryConflict = await RecoverPendingMergeJournalsAsync(
-                    effectiveLibrary,
-                    session,
-                    journalsPending,
-                    cancellationToken
-                );
-                if (recoveryConflict is not null)
-                {
-                    logger.LogError(
-                        "Refusing to merge ingested chapter parts for series {SeriesTitle}: pending merge/revert journal recovery needs attention ({Reason}). All input parts were preserved.",
-                        preRows.Manga.PrimaryTitle,
-                        recoveryConflict
-                    );
-                    return new ChapterMergeIngestMergeResult([], handled, conflicts, false);
-                }
-
                 FreshMergeRows? rows = await LoadFreshMergeRowsAsync(
                     manga.Id,
                     manga,
@@ -4040,6 +4044,17 @@ public class ChapterMergeCoordinator(
         string? chapterNumber = !string.IsNullOrWhiteSpace(ingestChapter.ChapterNumber)
             ? ingestChapter.ChapterNumber
             : ChapterNumberHelper.ExtractChapterNumber(ingestChapter.FileName);
+        return TryGetBaseNumber(chapterNumber, out baseNumber);
+    }
+
+    private static bool TryGetIngestCandidateBaseNumber(
+        ChapterMergeIngestCandidate candidate,
+        out decimal baseNumber
+    )
+    {
+        string? chapterNumber = !string.IsNullOrWhiteSpace(candidate.ChapterNumber)
+            ? candidate.ChapterNumber
+            : ChapterNumberHelper.ExtractChapterNumber(candidate.FileName);
         return TryGetBaseNumber(chapterNumber, out baseNumber);
     }
 
@@ -4383,10 +4398,57 @@ public class ChapterMergeCoordinator(
         List<Chapter> probeChapters = SelectProbeChapters(chapters, mergedInfos, ingestChapters);
         await ProbeChapterFactsLightIntoAsync(library, probeChapters, facts, cancellationToken);
 
+        var mergedBases = new HashSet<decimal>();
+        foreach (MergedChapterInfo info in mergedInfos)
+        {
+            if (TryGetBaseNumber(info.MergedChapterNumber, out decimal mergedBase))
+            {
+                mergedBases.Add(mergedBase);
+            }
+        }
+
+        var baseCounts = new Dictionary<decimal, int>();
+        void CountBase(decimal baseNumber)
+        {
+            baseCounts.TryGetValue(baseNumber, out int count);
+            baseCounts[baseNumber] = count + 1;
+        }
+
+        foreach (Chapter chapter in chapters)
+        {
+            if (TryGetChapterBaseNumber(chapter, out decimal chapterBase))
+            {
+                CountBase(chapterBase);
+            }
+        }
+
+        foreach (ChapterMergeChapter ingestChapter in ingestChapters)
+        {
+            if (TryGetIngestBaseNumber(ingestChapter, out decimal ingestBase))
+            {
+                CountBase(ingestBase);
+            }
+        }
+
         foreach (ChapterMergeIngestCandidate candidate in candidates)
         {
             if (candidate.StorageType == ChapterStorageType.Folder)
             {
+                continue;
+            }
+
+            if (!TryGetIngestCandidateBaseNumber(candidate, out decimal candidateBase))
+            {
+                continue;
+            }
+
+            if (
+                !mergedBases.Contains(candidateBase)
+                && (!baseCounts.TryGetValue(candidateBase, out int baseCount) || baseCount < 2)
+            )
+            {
+                // A lone ingest chapter with no sibling, existing merged base or other part of the
+                // same base can never form a merge group; keep it out of planning probes.
                 continue;
             }
 
@@ -5432,6 +5494,62 @@ public class ChapterMergeCoordinator(
                     profileId = distinctProfiles[0];
                 }
 
+                ChapterMergeFileFacts? expectedTargetFacts = null;
+                if (
+                    TryGetFact(
+                        facts,
+                        orderedPlan.TargetRelativePath,
+                        targetFullPath,
+                        out ChapterMergeFileFacts? targetFacts
+                    )
+                )
+                {
+                    expectedTargetFacts = targetFacts;
+                }
+
+                ChapterMergeFileFacts? expectedUpscaledTargetFacts = null;
+                if (
+                    !string.IsNullOrWhiteSpace(upscaledTargetFullPath)
+                    && TryGetFact(
+                        facts,
+                        null,
+                        upscaledTargetFullPath,
+                        out ChapterMergeFileFacts? upscaledTargetFacts
+                    )
+                )
+                {
+                    expectedUpscaledTargetFacts = upscaledTargetFacts;
+                }
+
+                string? expectedTargetPreHash =
+                    expectedTargetFacts is { Exists: true }
+                    && !string.IsNullOrWhiteSpace(expectedTargetFacts.ContentHash)
+                        ? expectedTargetFacts.ContentHash
+                        : null;
+                int? expectedTargetPageCount =
+                    expectedTargetFacts is { Exists: true }
+                    && expectedTargetFacts.EffectivePageCount > 0
+                        ? expectedTargetFacts.EffectivePageCount
+                        : null;
+                IReadOnlyList<string>? expectedTargetPageNames = expectedTargetFacts
+                    is { Exists: true, PageNames.Count: > 0 }
+                    ? expectedTargetFacts.PageNames
+                    : null;
+                string? expectedUpscaledTargetPreHash =
+                    expectedUpscaledTargetFacts is { Exists: true }
+                    && !string.IsNullOrWhiteSpace(expectedUpscaledTargetFacts.ContentHash)
+                        ? expectedUpscaledTargetFacts.ContentHash
+                        : null;
+                int? expectedUpscaledTargetPageCount =
+                    expectedUpscaledTargetFacts is { Exists: true }
+                    && expectedUpscaledTargetFacts.EffectivePageCount > 0
+                        ? expectedUpscaledTargetFacts.EffectivePageCount
+                        : null;
+                IReadOnlyList<string>? expectedUpscaledTargetPageNames = expectedUpscaledTargetFacts
+                    is { Exists: true, PageNames.Count: > 0 }
+                    ? expectedUpscaledTargetFacts.PageNames
+                    : null;
+
                 var request = new ChapterMergeWriteRequest
                 {
                     Plan = orderedPlan,
@@ -5460,6 +5578,12 @@ public class ChapterMergeCoordinator(
                     UpscaledTargetRelativePath = orderedPlan.TargetRelativePath,
                     UpscaledProfileId = profileId,
                     WriteMetadata = true,
+                    ExpectedTargetPreHash = expectedTargetPreHash,
+                    ExpectedTargetPageCount = expectedTargetPageCount,
+                    ExpectedTargetPageNames = expectedTargetPageNames,
+                    ExpectedUpscaledTargetPreHash = expectedUpscaledTargetPreHash,
+                    ExpectedUpscaledTargetPageCount = expectedUpscaledTargetPageCount,
+                    ExpectedUpscaledTargetPageNames = expectedUpscaledTargetPageNames,
                     AdditionalConsumedFiles = additionalNormal,
                     AdditionalConsumedUpscaledFiles = additionalUpscaled,
                 };
@@ -5475,6 +5599,7 @@ public class ChapterMergeCoordinator(
                     chapterWritePaths
                 );
 
+                BeforeJournaledWriteHookForTest.Value?.Invoke(orderedPlan);
                 ChapterMergeWriteResult writeResult = await ChapterMergeJournaledWriter.WriteAsync(
                     request,
                     metadataHandlingService,
@@ -5987,48 +6112,147 @@ public class ChapterMergeCoordinator(
             roots = ChapterMergePendingRecovery.CombineRoots(libraryRoots, additionalRoots);
         }
 
-        LibraryMutationSession? session = await LibraryMutationSession.TryAcquireAsync(
+        return await AcquireSessionAndRecoverJournalsAsync(
+            library,
+            libraryRoots,
             roots,
-            snapshot: null,
-            freshOriginalsLoader: ct =>
+            journalsPending,
+            (requiredRoots, ct) =>
                 ChapterMergePendingRecovery.LoadFreshRecoveryIndexAsync(
                     dbContext!,
                     library,
-                    roots,
+                    requiredRoots,
                     ct
                 ),
-            logger,
+            operation,
             cancellationToken
         );
-        if (session is null)
-        {
-            logger.LogError(
-                "Refusing to {Operation} for library {LibraryId}: no complete fresh original archive index is available under the library mutation gate.",
-                operation,
-                library.Id
+    }
+
+    /// <summary>
+    ///     Acquires a library mutation session covering <paramref name="journalScanRoots" /> plus the
+    ///     configured additional roots declared by pending journals discovered under the held gate,
+    ///     retrying with the combined roots when a journal replaces or appears while the gate is
+    ///     awaited. The recovered session is returned held for the caller's operation; any failure
+    ///     or uncovered root fails closed after disposing the session.
+    /// </summary>
+    private async Task<LibraryMutationSession?> AcquireSessionAndRecoverJournalsAsync(
+        Library library,
+        string?[] journalScanRoots,
+        string?[] initialSessionRoots,
+        bool journalsPending,
+        Func<string?[], CancellationToken, Task<OriginalArchiveIndex>> freshIndexLoader,
+        string operation,
+        CancellationToken cancellationToken
+    )
+    {
+        const int maxSessionAcquisitionAttempts = 4;
+        string?[] sessionRoots = initialSessionRoots;
+        bool forceFreshEnumeration = journalsPending;
+        IReadOnlyList<string> configuredIngestRoots =
+            await ChapterMergePendingRecovery.LoadConfiguredIngestRootsAsync(
+                dbContext!,
+                library,
+                cancellationToken
             );
-            return null;
+        IReadOnlyList<string> allowedAdditionalRoots =
+            ChapterMergePendingRecovery.BuildAllowedRoots(configuredIngestRoots);
+
+        for (int attempt = 0; attempt < maxSessionAcquisitionAttempts; attempt++)
+        {
+            string?[] attemptRoots = sessionRoots;
+            LibraryMutationSession? session = await LibraryMutationSession.TryAcquireAsync(
+                attemptRoots,
+                snapshot: null,
+                freshOriginalsLoader: ct => freshIndexLoader(attemptRoots, ct),
+                logger,
+                cancellationToken
+            );
+            if (session is null)
+            {
+                logger.LogError(
+                    "Refusing to {Operation} for library {LibraryId}: no complete fresh original archive index is available under the library mutation gate.",
+                    operation,
+                    library.Id
+                );
+                return null;
+            }
+
+            // The caller holds the library mutation gate. When a pre-gate probe found pending
+            // journals (or a retry discovered new roots), re-walk fresh under the gate so a journal
+            // replaced or written while the session was waiting is recovered instead of acting on
+            // a stale list. With no pre-gate indication (the cached empty fast path), default
+            // enumeration still re-walks if any app-driven journal write/delete advanced the
+            // generation while the gate was awaited.
+            IReadOnlyList<string> journalPaths = ChapterMergePendingRecovery.EnumerateJournalPaths(
+                journalScanRoots,
+                forceRefresh: forceFreshEnumeration
+            );
+            if (journalPaths.Count == 0)
+            {
+                return session;
+            }
+
+            IReadOnlyList<string> additionalRoots =
+                await ChapterMergePendingRecovery.ReadAdditionalRootsFromJournalPathsAsync(
+                    journalPaths,
+                    allowedAdditionalRoots,
+                    cancellationToken
+                );
+            string?[] requiredRoots = ChapterMergePendingRecovery.CombineRoots(
+                journalScanRoots,
+                additionalRoots
+            );
+            if (!session.Batch.CoversAll(requiredRoots))
+            {
+                string?[] combinedRoots = ChapterMergePendingRecovery.CombineRoots(
+                    sessionRoots,
+                    requiredRoots
+                );
+                await session.DisposeAsync();
+                if (attempt + 1 >= maxSessionAcquisitionAttempts)
+                {
+                    logger.LogError(
+                        "Refusing to {Operation} for library {LibraryId}: pending merge journals discovered under the held library mutation gate require roots not covered by the acquired session batch after {Attempts} attempts; journals and files were left untouched.",
+                        operation,
+                        library.Id,
+                        maxSessionAcquisitionAttempts
+                    );
+                    return null;
+                }
+
+                sessionRoots = combinedRoots;
+                forceFreshEnumeration = true;
+                continue;
+            }
+
+            string? recoveryConflict = await RecoverPendingMergeJournalPathsAsync(
+                library,
+                session,
+                journalPaths,
+                cancellationToken
+            );
+            if (recoveryConflict is not null)
+            {
+                logger.LogError(
+                    "Refusing to {Operation} for library {LibraryId}: pending merge/revert journal recovery needs attention ({Reason}). No files or database rows were changed.",
+                    operation,
+                    library.Id,
+                    recoveryConflict
+                );
+                await session.DisposeAsync();
+                return null;
+            }
+
+            return session;
         }
 
-        string? recoveryConflict = await RecoverPendingMergeJournalsAsync(
-            library,
-            session,
-            journalsPending,
-            cancellationToken
+        logger.LogError(
+            "Refusing to {Operation} for library {LibraryId}: pending merge journal recovery could not acquire a session covering every discovered journal root.",
+            operation,
+            library.Id
         );
-        if (recoveryConflict is not null)
-        {
-            logger.LogError(
-                "Refusing to {Operation} for library {LibraryId}: pending merge/revert journal recovery needs attention ({Reason}). No files or database rows were changed.",
-                operation,
-                library.Id,
-                recoveryConflict
-            );
-            session.Dispose();
-            return null;
-        }
-
-        return session;
+        return null;
     }
 
     /// <summary>
@@ -6036,22 +6260,13 @@ public class ChapterMergeCoordinator(
     ///     success or a conflict reason when any journal needs attention; callers must refuse the
     ///     merge/ingest operation in that case instead of racing an unresolved journal.
     /// </summary>
-    private async Task<string?> RecoverPendingMergeJournalsAsync(
+    private async Task<string?> RecoverPendingMergeJournalPathsAsync(
         Library library,
         LibraryMutationSession session,
-        bool forceFreshEnumeration,
+        IReadOnlyList<string> journalPaths,
         CancellationToken cancellationToken
     )
     {
-        // The caller holds the library mutation gate. When a pre-gate probe found pending journals,
-        // re-walk fresh under the gate so a journal replaced or written while the session was
-        // waiting is recovered instead of acting on a stale list. With no pre-gate indication (the
-        // cached empty fast path), default enumeration still re-walks if any app-driven journal
-        // write/delete advanced the generation while the gate was awaited.
-        IReadOnlyList<string> journalPaths = ChapterMergePendingRecovery.EnumerateJournalPaths(
-            ChapterMergeLibraryMutation.Roots(library),
-            forceRefresh: forceFreshEnumeration
-        );
         var conflicts = new List<string>();
         ChapterMergeRecoveryMutationGuard mutationGuard =
             ChapterMergeRecoveryMutationGuard.CreateForLibrary(

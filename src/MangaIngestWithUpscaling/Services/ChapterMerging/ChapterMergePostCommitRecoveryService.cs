@@ -5,6 +5,7 @@ using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.ChapterRecognition;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
@@ -257,7 +258,7 @@ internal static class ChapterMergePostCommitRecoveryCore
                 );
             }
 
-            foreach (string path in postCommit.UpscalerMetadataPaths)
+            foreach (string path in postCommit.UpscalerMetadataPaths.ToList())
             {
                 if (!File.Exists(path))
                 {
@@ -291,6 +292,48 @@ internal static class ChapterMergePostCommitRecoveryCore
                         $"Cannot complete revert post-commit metadata for journal '{request.JournalPath}': {decision.Reason}"
                     );
                 }
+
+                // The metadata write rewrites the archive bytes. Record the final hash and clear
+                // the completed path in the durable journal before returning so a crash before the
+                // journal is deleted cannot leave the verified restored-part hash stale.
+                string finalHash = await ContentHash.ComputeSha256HexAsync(path, cancellationToken);
+                ChapterMergeJournalRevertFiles? revert = record.Revert;
+                if (revert is not null)
+                {
+                    foreach (
+                        ChapterMergeJournalConsumedFile entry in revert.RestoredUpscaledParts.Where(
+                            entry =>
+                                string.Equals(
+                                    entry.FullPath,
+                                    path,
+                                    StringComparison.OrdinalIgnoreCase
+                                )
+                        )
+                    )
+                    {
+                        entry.ContentHash = finalHash;
+                    }
+
+                    if (
+                        !string.IsNullOrWhiteSpace(revert.UpscaledRestoredInPlacePartHash)
+                        && string.Equals(
+                            revert.UpscaledMergedArchivePath,
+                            path,
+                            StringComparison.OrdinalIgnoreCase
+                        )
+                    )
+                    {
+                        revert.UpscaledRestoredInPlacePartHash = finalHash;
+                    }
+                }
+
+                postCommit.UpscalerMetadataPaths.Remove(path);
+                record.UpdatedAtUtc = DateTime.UtcNow;
+                await ChapterMergeJournal.WriteAsync(
+                    request.JournalPath,
+                    record,
+                    cancellationToken
+                );
             }
         }
 

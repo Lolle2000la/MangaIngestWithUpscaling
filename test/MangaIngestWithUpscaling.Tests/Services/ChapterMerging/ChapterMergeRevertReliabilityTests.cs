@@ -488,7 +488,10 @@ public class ChapterMergeRevertReliabilityTests : IAsyncDisposable
                 new GenericFileSystem()
             ),
             Substitute.For<ITaskQueue>(),
-            Substitute.For<IUpscalerJsonHandlingService>()
+            new UpscalerJsonHandlingService(
+                NullLogger<UpscalerJsonHandlingService>.Instance,
+                new GenericFileSystem()
+            )
         );
 
         List<Chapter> restored = await revertService
@@ -520,6 +523,8 @@ public class ChapterMergeRevertReliabilityTests : IAsyncDisposable
             Path.Combine(upscaledSeriesDir, "Chapter 20.2.cbz"),
             [("part1.png", upscaledPart)]
         );
+        AssertCbzHasUpscalerJson(Path.Combine(upscaledSeriesDir, "Chapter 20.cbz"));
+        AssertCbzHasUpscalerJson(Path.Combine(upscaledSeriesDir, "Chapter 20.2.cbz"));
         Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(_notUpscaledRoot));
         Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(_upscaledRoot));
         Assert.Equal(0, ChapterArchiveWriteGate.ReferencesFor(mergedNormalPath));
@@ -989,7 +994,10 @@ public class ChapterMergeRevertReliabilityTests : IAsyncDisposable
             .SingleAsync(c => c.FileName == "Chapter 20.cbz", ct);
         Assert.True(mergedRow.IsUpscaled);
 
-        var upscalerJson = Substitute.For<IUpscalerJsonHandlingService>();
+        var upscalerJson = new UpscalerJsonHandlingService(
+            NullLogger<UpscalerJsonHandlingService>.Instance,
+            new GenericFileSystem()
+        );
         var taskQueue = Substitute.For<ITaskQueue>();
         ChapterMergeRevertService revertService = CreateRevertService(
             db,
@@ -1032,13 +1040,9 @@ public class ChapterMergeRevertReliabilityTests : IAsyncDisposable
             Path.Combine(upscaledSeriesDir, "Chapter 20.3.cbz"),
             [("p3.png", "u3"u8.ToArray())]
         );
-        _ = upscalerJson
-            .Received(3)
-            .WriteUpscalerJsonToChapterAsync(
-                Arg.Any<string>(),
-                Arg.Is<UpscalerProfile>(p => p.Name == "Profile"),
-                Arg.Any<CancellationToken>()
-            );
+        AssertCbzHasUpscalerJson(Path.Combine(upscaledSeriesDir, "Chapter 20.1.cbz"));
+        AssertCbzHasUpscalerJson(Path.Combine(upscaledSeriesDir, "Chapter 20.2.cbz"));
+        AssertCbzHasUpscalerJson(Path.Combine(upscaledSeriesDir, "Chapter 20.3.cbz"));
         await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
         List<Chapter> rows = await verify
             .Chapters.Where(c => c.MangaId == manga.Id && c.FileName != "Chapter 21.cbz")
@@ -1240,6 +1244,128 @@ public class ChapterMergeRevertReliabilityTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
+    public async Task UpscaledRevert_MetadataWriteSucceedsThenFailsBeforeJournalHashUpdate_FailsClosedWithoutCorruption()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Manga manga;
+        Chapter mergedRow;
+        await using (ApplicationDbContext setup = await _database.CreateContextAsync(ct))
+        {
+            var profile = new UpscalerProfile
+            {
+                Name = "Profile",
+                ScalingFactor = ScaleFactor.TwoX,
+                CompressionFormat = CompressionFormat.Png,
+                Quality = 80,
+            };
+            var library = new Library
+            {
+                Name = "Library",
+                NotUpscaledLibraryPath = _notUpscaledRoot,
+                UpscaledLibraryPath = _upscaledRoot,
+                UpscalerProfile = profile,
+                UpscaleOnIngest = true,
+                MergeChapterParts = true,
+            };
+            manga = new Manga
+            {
+                PrimaryTitle = "Test Manga",
+                Library = library,
+                MergeChapterParts = true,
+                ShouldUpscale = true,
+            };
+            setup.Libraries.Add(library);
+            setup.MangaSeries.Add(manga);
+            mergedRow = NewChapter("Chapter 20.cbz", manga, isUpscaled: true, profile);
+            setup.Chapters.Add(mergedRow);
+            await setup.SaveChangesAsync(ct);
+            setup.MergedChapterInfos.Add(
+                new MergedChapterInfo
+                {
+                    ChapterId = mergedRow.Id,
+                    MergedChapterNumber = "20",
+                    OriginalParts =
+                    [
+                        new OriginalChapterPart
+                        {
+                            FileName = "Chapter 20.1.cbz",
+                            ChapterNumber = "20.1",
+                            Metadata = new ExtractedMetadata("Test Manga", "Chapter 20.1", "20.1"),
+                            PageNames = ["0000.png"],
+                            StartPageIndex = 0,
+                            EndPageIndex = 0,
+                        },
+                        new OriginalChapterPart
+                        {
+                            FileName = "Chapter 20.2.cbz",
+                            ChapterNumber = "20.2",
+                            Metadata = new ExtractedMetadata("Test Manga", "Chapter 20.2", "20.2"),
+                            PageNames = ["0001.png"],
+                            StartPageIndex = 1,
+                            EndPageIndex = 1,
+                        },
+                    ],
+                }
+            );
+            await setup.SaveChangesAsync(ct);
+        }
+
+        string seriesDir = Path.Combine(_notUpscaledRoot, "Test Manga");
+        string upscaledSeriesDir = Path.Combine(_upscaledRoot, "Test Manga");
+        Directory.CreateDirectory(upscaledSeriesDir);
+        string mergedPath = Path.Combine(seriesDir, "Chapter 20.cbz");
+        string upscaledMergedPath = Path.Combine(upscaledSeriesDir, "Chapter 20.cbz");
+        CreateCbz(
+            mergedPath,
+            [("0000.png", "n1"u8.ToArray()), ("0001.png", "n2"u8.ToArray())],
+            null
+        );
+        CreateCbz(
+            upscaledMergedPath,
+            [("0000.png", "u1"u8.ToArray()), ("0001.png", "u2"u8.ToArray())],
+            null
+        );
+
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        Chapter loaded = await db
+            .Chapters.Include(c => c.Manga)
+                .ThenInclude(m => m.Library)
+            .Include(c => c.UpscalerProfile)
+            .SingleAsync(c => c.Id == mergedRow.Id, ct);
+        IUpscalerJsonHandlingService realUpscalerJson = new UpscalerJsonHandlingService(
+            NullLogger<UpscalerJsonHandlingService>.Instance,
+            new GenericFileSystem()
+        );
+        ChapterMergeRevertService revertService = CreateRevertService(
+            db,
+            new MetadataHandlingService(
+                NullLogger<MetadataHandlingService>.Instance,
+                new GenericFileSystem()
+            ),
+            Substitute.For<ITaskQueue>(),
+            new MutateThenThrowUpscalerJsonHandlingService(realUpscalerJson)
+        );
+
+        await Assert.ThrowsAsync<IOException>(() =>
+            revertService.RevertMergedChapterAsync(loaded, ct)
+        );
+
+        // The metadata write changed archive bytes before the journal hash update; recovery must
+        // refuse to silently roll back or advance over the mismatched files.
+        Assert.True(File.Exists(mergedPath));
+        Assert.True(File.Exists(upscaledMergedPath));
+        string journalPath = Assert.Single(
+            ChapterMergeJournal.EnumerateJournalFiles(_notUpscaledRoot)
+        );
+        ChapterMergeJournalReadResult read = await ChapterMergeJournal.ReadAsync(journalPath, ct);
+        Assert.Equal(ChapterMergeJournalReadStatus.Valid, read.Status);
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Assert.True(await verify.Chapters.AnyAsync(c => c.Id == mergedRow.Id, ct));
+        Assert.Equal(1, await verify.Chapters.CountAsync(c => c.MangaId == manga.Id, ct));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
     public async Task Revert_WhenLibraryRootIsVolumeRoot_RefusesBeforeAnyWrite()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
@@ -1415,6 +1541,18 @@ public class ChapterMergeRevertReliabilityTests : IAsyncDisposable
         }
     }
 
+    private static void AssertCbzHasUpscalerJson(string path)
+    {
+        Assert.True(File.Exists(path), $"Expected upscaled part '{path}' to exist.");
+        using ZipArchive archive = ZipFile.OpenRead(path);
+        ZipArchiveEntry? entry = archive.GetEntry("upscaler.json");
+        Assert.NotNull(entry);
+        using Stream stream = entry!.Open();
+        using var reader = new StreamReader(stream, Encoding.UTF8);
+        string json = reader.ReadToEnd();
+        Assert.Contains("Profile", json, StringComparison.Ordinal);
+    }
+
     private static Chapter NewChapter(
         string fileName,
         Manga manga,
@@ -1580,6 +1718,38 @@ public class ChapterMergeRevertReliabilityTests : IAsyncDisposable
     {
         public override Task<int> SaveChangesAsync(CancellationToken cancellationToken = default) =>
             throw new IOException("simulated save failure");
+    }
+
+    private sealed class MutateThenThrowUpscalerJsonHandlingService(
+        IUpscalerJsonHandlingService inner
+    ) : IUpscalerJsonHandlingService
+    {
+        public Task<UpscalerProfileJsonDto?> ReadUpscalerJsonAsync(
+            string cbzFilePath,
+            CancellationToken cancellationToken
+        ) => inner.ReadUpscalerJsonAsync(cbzFilePath, cancellationToken);
+
+        public Task WriteUpscalerJsonToStagingFileAsync(
+            string stagingFilePath,
+            UpscalerProfile profile,
+            CancellationToken cancellationToken
+        ) => inner.WriteUpscalerJsonToStagingFileAsync(stagingFilePath, profile, cancellationToken);
+
+        public Task WriteUpscalerJsonAsync(
+            ZipArchive archive,
+            UpscalerProfile profile,
+            CancellationToken cancellationToken
+        ) => inner.WriteUpscalerJsonAsync(archive, profile, cancellationToken);
+
+        public async Task WriteUpscalerJsonToChapterAsync(
+            string cbzFilePath,
+            UpscalerProfile profile,
+            CancellationToken cancellationToken
+        )
+        {
+            await inner.WriteUpscalerJsonToChapterAsync(cbzFilePath, profile, cancellationToken);
+            throw new IOException("simulated crash after metadata write");
+        }
     }
 
     private sealed class FailOnNthZipWriteMetadataService(

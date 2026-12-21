@@ -50,6 +50,18 @@ public sealed class ChapterMergeWriteRequest
     public string? UpscaledTargetRelativePath { get; init; }
     public int? UpscaledProfileId { get; init; }
     public bool WriteMetadata { get; init; } = true;
+
+    /// <summary>
+    ///     Expected pre-existing target facts captured by the planning probe when the plan was built.
+    ///     The writer fails closed before any mutation when the actual target archive no longer
+    ///     matches them, so a target replaced between planning and execution is never published over.
+    /// </summary>
+    public string? ExpectedTargetPreHash { get; init; }
+    public int? ExpectedTargetPageCount { get; init; }
+    public IReadOnlyList<string>? ExpectedTargetPageNames { get; init; }
+    public string? ExpectedUpscaledTargetPreHash { get; init; }
+    public int? ExpectedUpscaledTargetPageCount { get; init; }
+    public IReadOnlyList<string>? ExpectedUpscaledTargetPageNames { get; init; }
     public IReadOnlyList<ChapterMergeConsumedFileCandidate> AdditionalConsumedFiles { get; init; } =
     [];
     public IReadOnlyList<ChapterMergeConsumedFileCandidate> AdditionalConsumedUpscaledFiles { get; init; } =
@@ -280,12 +292,53 @@ public static class ChapterMergeJournaledWriter
         string? targetPreHash = targetEntryExists
             ? await ContentHash.ComputeSha256HexAsync(targetFullPath, cancellationToken)
             : null;
+        if (
+            !string.IsNullOrWhiteSpace(request.ExpectedTargetPreHash)
+            && (
+                targetPreHash is null
+                || !ContentHash.Matches(request.ExpectedTargetPreHash, targetPreHash)
+            )
+        )
+        {
+            throw new InvalidOperationException(
+                $"Refusing to merge '{targetFullPath}': the target archive changed after planning (expected pre-hash {request.ExpectedTargetPreHash}, actual {targetPreHash ?? "<missing>"}). No files were changed."
+            );
+        }
+
         string? upscaledPreHash =
             buildUpscaled
             && upscaledTargetFullPath is not null
             && PathEntryExists(upscaledTargetFullPath)
                 ? await ContentHash.ComputeSha256HexAsync(upscaledTargetFullPath, cancellationToken)
                 : null;
+        if (!string.IsNullOrWhiteSpace(request.ExpectedUpscaledTargetPreHash))
+        {
+            string? actualUpscaledPreHash = upscaledPreHash;
+            if (
+                actualUpscaledPreHash is null
+                && upscaledTargetFullPath is not null
+                && PathEntryExists(upscaledTargetFullPath)
+            )
+            {
+                actualUpscaledPreHash = await ContentHash.ComputeSha256HexAsync(
+                    upscaledTargetFullPath,
+                    cancellationToken
+                );
+            }
+
+            if (
+                actualUpscaledPreHash is null
+                || !ContentHash.Matches(
+                    request.ExpectedUpscaledTargetPreHash,
+                    actualUpscaledPreHash
+                )
+            )
+            {
+                throw new InvalidOperationException(
+                    $"Refusing to merge '{upscaledTargetFullPath ?? request.TargetFullPath}': the upscaled target archive changed after planning (expected pre-hash {request.ExpectedUpscaledTargetPreHash}, actual {actualUpscaledPreHash ?? "<missing>"}). No files were changed."
+                );
+            }
+        }
         bool upscaledTargetPreExisted =
             buildUpscaled
             && upscaledTargetFullPath is not null
@@ -1122,10 +1175,22 @@ public static class ChapterMergeJournaledWriter
             );
         }
 
+        bool targetExists = PathEntryExists(request.TargetFullPath);
+        bool hasExpectedTarget =
+            !string.IsNullOrWhiteSpace(request.ExpectedTargetPreHash)
+            || request.ExpectedTargetPageCount is int
+            || request.ExpectedTargetPageNames is { Count: > 0 };
+        if (hasExpectedTarget && !targetExists)
+        {
+            throw new InvalidOperationException(
+                $"Refusing to merge '{request.TargetFullPath}': the target archive validated during planning is missing."
+            );
+        }
+
         List<string>? existingArchivePages = null;
         if (existingMergedTarget)
         {
-            if (!PathEntryExists(request.TargetFullPath))
+            if (!targetExists)
             {
                 throw new InvalidOperationException(
                     $"Merge source archive '{request.TargetFullPath}' is missing."
@@ -1156,6 +1221,18 @@ public static class ChapterMergeJournaledWriter
                     );
                 }
             }
+        }
+
+        if (hasExpectedTarget && targetExists)
+        {
+            existingArchivePages ??= ReadImagePageNames(request.TargetFullPath);
+            ValidatePageExpectations(
+                existingArchivePages,
+                request.ExpectedTargetPageCount,
+                request.ExpectedTargetPageNames,
+                request.TargetFullPath,
+                "target archive"
+            );
         }
 
         var descriptors = new List<SourceDescriptor>(plan.Members.Count);
@@ -1256,6 +1333,7 @@ public static class ChapterMergeJournaledWriter
                 sourceFullPath,
                 cancellationToken
             );
+            ValidateSourceExpectations(member, plannedPart, sourceFullPath, pages, hash);
             (string? rawXml, ExtractedMetadata? metadata) = ReadComicInfo(sourceFullPath);
             descriptors.Add(
                 new SourceDescriptor
@@ -1275,6 +1353,90 @@ public static class ChapterMergeJournaledWriter
         return descriptors;
     }
 
+    private static void ValidateSourceExpectations(
+        ChapterMergePlannedMember member,
+        OriginalChapterPart plannedPart,
+        string sourceFullPath,
+        IReadOnlyList<string> actualPages,
+        string actualHash
+    )
+    {
+        var expectedHashes = new List<(string Source, string Hash)>();
+        void AddExpectedHash(string source, string? hash)
+        {
+            if (!string.IsNullOrWhiteSpace(hash))
+            {
+                expectedHashes.Add((source, hash!));
+            }
+        }
+
+        AddExpectedHash("plan member facts", member.Facts?.ContentHash);
+        AddExpectedHash("plan member", member.ContentHash);
+        AddExpectedHash("planned part", plannedPart.ContentHash);
+        foreach ((string source, string expectedHash) in expectedHashes)
+        {
+            if (!ContentHash.Matches(expectedHash, actualHash))
+            {
+                throw new InvalidOperationException(
+                    $"Refusing to merge source archive '{sourceFullPath}': the archive changed after planning ({source} expected hash {expectedHash}, actual {actualHash}). No files were changed."
+                );
+            }
+        }
+
+        if (member.Facts?.PageCount is int factPageCount && factPageCount != actualPages.Count)
+        {
+            throw new InvalidOperationException(
+                $"Refusing to merge source archive '{sourceFullPath}': the archive has {actualPages.Count} pages but the plan facts expect {factPageCount}. No files were changed."
+            );
+        }
+
+        if (
+            member.Facts?.PageNames is { Count: > 0 } factPageNames
+            && !factPageNames.SequenceEqual(actualPages, StringComparer.Ordinal)
+        )
+        {
+            throw new InvalidOperationException(
+                $"Refusing to merge source archive '{sourceFullPath}': the archive page names changed after planning (expected [{string.Join(", ", factPageNames)}], actual [{string.Join(", ", actualPages)}]). No files were changed."
+            );
+        }
+
+        if (
+            member.PageNames is { Count: > 0 } memberPageNames
+            && !memberPageNames.SequenceEqual(actualPages, StringComparer.Ordinal)
+        )
+        {
+            throw new InvalidOperationException(
+                $"Refusing to merge source archive '{sourceFullPath}': the archive page names changed after planning (expected [{string.Join(", ", memberPageNames)}], actual [{string.Join(", ", actualPages)}]). No files were changed."
+            );
+        }
+    }
+
+    private static void ValidatePageExpectations(
+        IReadOnlyList<string> actualPages,
+        int? expectedPageCount,
+        IReadOnlyList<string>? expectedPageNames,
+        string archivePath,
+        string label
+    )
+    {
+        if (expectedPageCount is int count && actualPages.Count != count)
+        {
+            throw new InvalidOperationException(
+                $"Refusing to merge '{archivePath}': the {label} has {actualPages.Count} pages but the plan expects {count}. No files were changed."
+            );
+        }
+
+        if (
+            expectedPageNames is { Count: > 0 }
+            && !expectedPageNames.SequenceEqual(actualPages, StringComparer.Ordinal)
+        )
+        {
+            throw new InvalidOperationException(
+                $"Refusing to merge '{archivePath}': the {label} page names changed after planning (expected [{string.Join(", ", expectedPageNames)}], actual [{string.Join(", ", actualPages)}]). No files were changed."
+            );
+        }
+    }
+
     private static async Task<bool> TryPreflightUpscaledAsync(
         ChapterMergeWriteRequest request,
         ChapterMergePlan plan,
@@ -1286,6 +1448,23 @@ public static class ChapterMergeJournaledWriter
     )
     {
         string upscaledRoot = request.UpscaledLibraryRoot!;
+        bool hasExpectedUpscaledTarget =
+            !string.IsNullOrWhiteSpace(request.ExpectedUpscaledTargetPreHash)
+            || request.ExpectedUpscaledTargetPageCount is int
+            || request.ExpectedUpscaledTargetPageNames is { Count: > 0 };
+        if (
+            hasExpectedUpscaledTarget
+            && (
+                !PathEntryExists(upscaledTargetFullPath)
+                || PathEntryIsSymlink(upscaledTargetFullPath)
+            )
+        )
+        {
+            throw new InvalidOperationException(
+                $"Refusing to merge '{upscaledTargetFullPath}': the upscaled target archive validated during planning is missing. No files were changed."
+            );
+        }
+
         List<string>? existingUpscaledPages = null;
         if (existingMergedTarget)
         {
@@ -1346,6 +1525,18 @@ public static class ChapterMergeJournaledWriter
             {
                 return false;
             }
+        }
+
+        if (hasExpectedUpscaledTarget && PathEntryExists(upscaledTargetFullPath))
+        {
+            existingUpscaledPages ??= ReadImagePageNames(upscaledTargetFullPath);
+            ValidatePageExpectations(
+                existingUpscaledPages,
+                request.ExpectedUpscaledTargetPageCount,
+                request.ExpectedUpscaledTargetPageNames,
+                upscaledTargetFullPath,
+                "upscaled target archive"
+            );
         }
 
         for (int i = 0; i < descriptors.Count; i++)
@@ -1490,9 +1681,15 @@ public static class ChapterMergeJournaledWriter
                     OriginalRelativePath = planned.OriginalRelativePath
                         ?? descriptor.Member.RelativePath,
                     OriginalChapterId = planned.OriginalChapterId ?? descriptor.Member.ChapterId,
-                    ContentHash = planned.ContentHash
-                        ?? descriptor.ContentHash
-                        ?? descriptor.UpscaledContentHash,
+                    // New parts record the actual bytes verified during preflight; existing merged
+                    // members keep the original recorded part hash semantics.
+                    ContentHash = descriptor.IsExistingMergedMember
+                        ? planned.ContentHash
+                            ?? descriptor.ContentHash
+                            ?? descriptor.UpscaledContentHash
+                        : descriptor.ContentHash
+                            ?? planned.ContentHash
+                            ?? descriptor.UpscaledContentHash,
                     OperationId = planned.OperationId,
                 }
             );

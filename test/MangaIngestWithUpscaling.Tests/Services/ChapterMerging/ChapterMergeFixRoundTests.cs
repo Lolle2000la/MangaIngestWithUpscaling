@@ -4239,10 +4239,13 @@ public class ChapterMergeFixRoundTests : IAsyncDisposable
             [("0001.png", "n1"u8.ToArray()), ("0002.png", "n2"u8.ToArray())],
             "<ComicInfo><Number>20</Number></ComicInfo>"
         );
+        // Leave the merged upscaled archive absent with one pre-existing individual upscaled
+        // part: its upscaler.json write remains a post-commit action, so the metadata failure
+        // still happens after the boundary refusal has persisted its preserve decision.
         CreateCbz(
-            Path.Combine(upscaledSeriesDir, "Chapter 20.cbz"),
-            [("0001.png", "u1"u8.ToArray()), ("0002.png", "u2"u8.ToArray())],
-            "<ComicInfo><Number>20</Number></ComicInfo>"
+            Path.Combine(upscaledSeriesDir, "Chapter 20.1.cbz"),
+            [("0001.png", "u1"u8.ToArray())],
+            "<ComicInfo><Number>20.1</Number></ComicInfo>"
         );
 
         await using ApplicationDbContext db = await _database.CreateContextAsync(ct);

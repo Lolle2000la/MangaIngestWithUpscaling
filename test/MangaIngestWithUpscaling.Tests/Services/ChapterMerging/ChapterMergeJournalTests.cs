@@ -978,21 +978,97 @@ public class ChapterMergeJournalTests : IDisposable
                 ct
             );
 
+            // The cached root entry is patched in place on write; the nested journal must be
+            // visible without another full recursive walk of the root.
             Assert.True(ChapterMergePendingRecovery.HasPendingJournals([_root]));
-            Assert.Equal(2, metrics.RecursiveWalkCount);
+            Assert.Equal(1, metrics.RecursiveWalkCount);
             Assert.Contains(
                 Path.GetFullPath(journalPath),
                 ChapterMergePendingRecovery.EnumerateJournalPaths([_root])
             );
-            Assert.Equal(2, metrics.RecursiveWalkCount);
+            Assert.Equal(1, metrics.RecursiveWalkCount);
 
             ChapterMergeJournal.Delete(journalPath);
 
             Assert.False(ChapterMergePendingRecovery.HasPendingJournals([_root]));
-            Assert.Equal(3, metrics.RecursiveWalkCount);
+            Assert.Equal(1, metrics.RecursiveWalkCount);
             Assert.Empty(ChapterMergePendingRecovery.EnumerateJournalPaths([_root]));
-            Assert.Equal(3, metrics.RecursiveWalkCount);
+            Assert.Equal(1, metrics.RecursiveWalkCount);
         }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task JournalCache_WriteAndDeleteRefreshCachedRootAndDirectoryEntriesWithoutWalking()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string target = TargetPath;
+        string journalPath = ChapterMergeJournal.GetJournalPath(target, "refreshcache");
+        var metrics = new ChapterMergeJournalWalkMetrics();
+        using (ChapterMergeJournal.BeginWalkMetricsScope(metrics))
+        {
+            Assert.False(ChapterMergePendingRecovery.HasPendingJournals([_root]));
+            Assert.False(
+                ChapterMergePendingRecovery.HasPendingJournalInDirectoryScopes([
+                    (_root, _seriesDir),
+                ])
+            );
+            Assert.Equal(1, metrics.RecursiveWalkCount);
+            Assert.Equal(1, metrics.ShallowScanCount);
+
+            await ChapterMergeJournal.WriteAsync(
+                journalPath,
+                Record(
+                    "refreshcache",
+                    target,
+                    targetPreExisted: false,
+                    preHash: null,
+                    postHash: Hash("new")
+                ),
+                ct
+            );
+
+            Assert.True(ChapterMergePendingRecovery.HasPendingJournals([_root]));
+            Assert.True(
+                ChapterMergePendingRecovery.HasPendingJournalInDirectoryScopes([
+                    (_root, _seriesDir),
+                ])
+            );
+            Assert.Equal(1, metrics.RecursiveWalkCount);
+            Assert.Equal(1, metrics.ShallowScanCount);
+
+            ChapterMergeJournal.Delete(journalPath);
+
+            Assert.False(ChapterMergePendingRecovery.HasPendingJournals([_root]));
+            Assert.False(
+                ChapterMergePendingRecovery.HasPendingJournalInDirectoryScopes([
+                    (_root, _seriesDir),
+                ])
+            );
+            Assert.Equal(1, metrics.RecursiveWalkCount);
+            Assert.Equal(1, metrics.ShallowScanCount);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task JournalCache_RawExternalJournalIsDiscoveredByForceRefreshDespiteCachedRoot()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string target = TargetPath;
+        string journalPath = ChapterMergeJournal.GetJournalPath(target, "rawexternal");
+
+        // Prime the cached recursive root enumeration as empty.
+        Assert.False(ChapterMergePendingRecovery.HasPendingJournals([_root]));
+        Assert.False(ChapterMergePendingRecovery.HasPendingJournals([_root]));
+
+        // Write raw bytes outside the API (no generation bump or cache patch).
+        await File.WriteAllTextAsync(journalPath, "{}", ct);
+
+        Assert.Contains(
+            Path.GetFullPath(journalPath),
+            ChapterMergeJournal.EnumerateJournalFilesCached(_root, forceRefresh: true)
+        );
     }
 
     [Fact]
@@ -1076,9 +1152,9 @@ public class ChapterMergeJournalTests : IDisposable
             );
 
             Assert.True(ChapterMergePendingRecovery.HasPendingJournalInDirectoryScopes(scopes));
-            Assert.Equal(2, metrics.ShallowScanCount);
+            Assert.Equal(1, metrics.ShallowScanCount);
             Assert.True(ChapterMergePendingRecovery.HasPendingJournalInDirectoryScopes(scopes));
-            Assert.Equal(2, metrics.ShallowScanCount);
+            Assert.Equal(1, metrics.ShallowScanCount);
 
             await ChapterMergeJournal.UpdatePhaseAsync(
                 journalPath,
@@ -1087,14 +1163,14 @@ public class ChapterMergeJournalTests : IDisposable
             );
 
             Assert.True(ChapterMergePendingRecovery.HasPendingJournalInDirectoryScopes(scopes));
-            Assert.Equal(3, metrics.ShallowScanCount);
+            Assert.Equal(1, metrics.ShallowScanCount);
 
             ChapterMergeJournal.Delete(journalPath);
 
             Assert.False(ChapterMergePendingRecovery.HasPendingJournalInDirectoryScopes(scopes));
-            Assert.Equal(4, metrics.ShallowScanCount);
+            Assert.Equal(1, metrics.ShallowScanCount);
             Assert.False(ChapterMergePendingRecovery.HasPendingJournalInDirectoryScopes(scopes));
-            Assert.Equal(4, metrics.ShallowScanCount);
+            Assert.Equal(1, metrics.ShallowScanCount);
         }
     }
 

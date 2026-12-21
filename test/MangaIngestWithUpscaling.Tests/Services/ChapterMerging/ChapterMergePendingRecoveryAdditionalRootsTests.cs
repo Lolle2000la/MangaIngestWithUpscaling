@@ -394,6 +394,93 @@ public class ChapterMergePendingRecoveryAdditionalRootsTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
+    public async Task CoordinatorMerge_JournalDiscoveredUnderGateWithNewAdditionalRoot_RetriesAndRecovers()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string secondIngestRoot = Path.Combine(_root, "ingest2");
+        Directory.CreateDirectory(secondIngestRoot);
+        string staleOperationId = "coordgate1";
+        string newOperationId = "coordgate2";
+        Library library;
+        Manga manga;
+        int targetChapterId;
+        await using (ApplicationDbContext setup = await _database.CreateContextAsync(ct))
+        {
+            (library, manga, targetChapterId) = await SeedCommittedMergeAsync(
+                setup,
+                newOperationId,
+                ct,
+                ingestRootPaths: [_ingestRoot, secondIngestRoot]
+            );
+        }
+
+        string seriesDir = Path.Combine(_notUpscaledRoot, "Test Manga");
+        Directory.CreateDirectory(seriesDir);
+        string staleTarget = Path.Combine(seriesDir, "Chapter 19.cbz");
+        string staleJournal = ChapterMergeJournal.GetJournalPath(staleTarget, staleOperationId);
+        await WriteStalePublishedJournalAsync(
+            staleJournal,
+            staleOperationId,
+            library,
+            manga,
+            staleTarget,
+            Path.Combine("Test Manga", "Chapter 19.cbz"),
+            [_ingestRoot],
+            ct
+        );
+
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        ChapterMergeCoordinator coordinator = CreateCoordinator(db);
+        Manga loaded = await db
+            .MangaSeries.Include(m => m.Library)
+            .Include(m => m.Chapters)
+            .SingleAsync(m => m.Id == manga.Id, ct);
+
+        Task coordinatorTask;
+        string targetPath;
+        string consumedPath;
+        string journalPath;
+        await using (
+            LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
+                [_notUpscaledRoot, _upscaledRoot],
+                ct
+            )
+        )
+        {
+            coordinatorTask = coordinator.ProcessExistingChapterPartsForMergingAsync(loaded, ct);
+            await LibraryArchiveMutationGate.WaitForReferencesAtLeastAsync(
+                _notUpscaledRoot,
+                expected: 2,
+                ct
+            );
+
+            ChapterMergeJournal.Delete(staleJournal);
+            (targetPath, consumedPath, journalPath) =
+                await WriteCommittedIngestJournalUnderRootAsync(
+                    library,
+                    manga,
+                    targetChapterId,
+                    newOperationId,
+                    secondIngestRoot,
+                    ct
+                );
+            Assert.False(File.Exists(staleJournal));
+            Assert.True(File.Exists(journalPath));
+            Assert.True(File.Exists(consumedPath));
+        }
+
+        await coordinatorTask.WaitAsync(TimeSpan.FromSeconds(15), ct);
+
+        Assert.False(File.Exists(journalPath));
+        Assert.False(File.Exists(consumedPath));
+        Assert.True(File.Exists(targetPath));
+        Assert.Equal("merged-target", await File.ReadAllTextAsync(targetPath, ct));
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Assert.True(await verify.Chapters.AnyAsync(c => c.Id == targetChapterId, ct));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
     public async Task RecoverLibraryAsync_UnconfiguredAdditionalRoot_IsRejectedAndVictimPreserved()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;

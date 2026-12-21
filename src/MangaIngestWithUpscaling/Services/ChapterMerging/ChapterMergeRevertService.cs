@@ -454,6 +454,24 @@ public class ChapterMergeRevertService(
                 cancellationToken
             );
 
+            // Write upscaler.json to the restored upscaled parts BEFORE recording their final
+            // content hashes (the journal hashes and any in-place restore hash), so the persisted
+            // hashes always match the final archive bytes. The write is guarded and journaled
+            // before the database save; a crash between the write and the journal hash update
+            // leaves a mismatch that recovery reports instead of silently deleting or keeping
+            // tampered files. Pre-existing individual upscaled parts are still handled post-commit
+            // because they are not recorded with journaled part hashes.
+            await WriteRestoredUpscaledMetadataPreCommitAsync(
+                chapter,
+                library,
+                revertSession,
+                journalPath,
+                revertJournal,
+                upscaledPreparation,
+                upscaledOutcome,
+                cancellationToken
+            );
+
             // Record the post-commit intent (including preserved upscaled archive and outstanding
             // metadata/task work) before the database save, so crash recovery honors it.
             revertJournal.PostCommit = BuildRevertPostCommitActions(
@@ -1047,9 +1065,10 @@ public class ChapterMergeRevertService(
             return null;
         }
 
-        List<string> metadataPaths = outcome
-            .RestoredUpscaledPartPaths.Concat(preparation.ExistingIndividualPartPaths)
-            .Distinct(StringComparer.Ordinal)
+        // Restored upscaled parts receive upscaler.json before the database commit while their
+        // final hashes are recorded; only pre-existing individual parts remain post-commit work.
+        List<string> metadataPaths = preparation
+            .ExistingIndividualPartPaths.Distinct(StringComparer.Ordinal)
             .ToList();
         List<string> missingNames = outcome
             .MissingParts.Select(part => part.FileName)
@@ -1331,6 +1350,113 @@ public class ChapterMergeRevertService(
         return outcome;
     }
 
+    /// <summary>
+    ///     Writes <c>upscaler.json</c> into the restored upscaled parts while the revert session and
+    ///     protected-original guard are held, then recomputes and journals each part's final content
+    ///     hash (including the in-place restored part hash). The metadata write rewrites the archive
+    ///     bytes, so it must run before the hashes are recorded or recovery would reject the final
+    ///     files as tampered.
+    /// </summary>
+    private async Task WriteRestoredUpscaledMetadataPreCommitAsync(
+        Chapter chapter,
+        Library library,
+        LibraryMutationSession revertSession,
+        string journalPath,
+        ChapterMergeJournalRecord journal,
+        UpscaledRevertPreparation preparation,
+        UpscaledRevertOutcome outcome,
+        CancellationToken cancellationToken
+    )
+    {
+        if (
+            !preparation.Applies
+            || chapter.UpscalerProfile is null
+            || preparation.UpscaledRoot is null
+            || outcome.RestoredUpscaledPartPaths.Count == 0
+        )
+        {
+            return;
+        }
+
+        OriginalArchiveIndex? reloadedOriginals = await ReloadProtectedOriginalsAsync(
+            library,
+            chapter.FileName,
+            cancellationToken
+        );
+        if (reloadedOriginals is null)
+        {
+            throw new InvalidOperationException(
+                $"Refusing to write upscaler metadata for restored upscaled parts while reverting {chapter.FileName}: no complete fresh original archive index is available under the held library mutation gate."
+            );
+        }
+
+        string upscaledRoot = preparation.UpscaledRoot;
+        var updatedPaths = new HashSet<string>(
+            OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal
+        );
+        foreach (string upscaledPartPath in outcome.RestoredUpscaledPartPaths)
+        {
+            GuardProtectedOriginalPath(
+                reloadedOriginals,
+                chapter.Id,
+                upscaledPartPath,
+                upscaledRoot,
+                "Restored upscaled chapter part"
+            );
+            revertSession.MarkMutationStarting();
+            await upscalerJsonHandlingService.WriteUpscalerJsonToChapterAsync(
+                upscaledPartPath,
+                chapter.UpscalerProfile,
+                cancellationToken
+            );
+            if (File.Exists(upscaledPartPath))
+            {
+                updatedPaths.Add(upscaledPartPath);
+            }
+        }
+
+        ChapterMergeJournalRevertFiles? revert = journal.Revert;
+        bool changed = false;
+        foreach (string upscaledPartPath in updatedPaths)
+        {
+            string finalHash = await ContentHash.ComputeSha256HexAsync(
+                upscaledPartPath,
+                cancellationToken
+            );
+            ChapterMergeJournalConsumedFile? entry = revert?.RestoredUpscaledParts.FirstOrDefault(
+                item => string.Equals(item.FullPath, upscaledPartPath, PathComparison)
+            );
+            if (
+                entry is not null
+                && !string.Equals(entry.ContentHash, finalHash, StringComparison.Ordinal)
+            )
+            {
+                entry.ContentHash = finalHash;
+                changed = true;
+            }
+
+            if (
+                revert is not null
+                && !string.IsNullOrWhiteSpace(revert.UpscaledRestoredInPlacePartHash)
+                && string.Equals(revert.UpscaledMergedArchivePath, upscaledPartPath, PathComparison)
+                && !string.Equals(
+                    revert.UpscaledRestoredInPlacePartHash,
+                    finalHash,
+                    StringComparison.Ordinal
+                )
+            )
+            {
+                revert.UpscaledRestoredInPlacePartHash = finalHash;
+                changed = true;
+            }
+        }
+
+        if (changed)
+        {
+            await WriteJournalRecordAsync(journalPath, journal, cancellationToken);
+        }
+    }
+
     private async Task CompleteRevertPostCommitAsync(
         Chapter chapter,
         Library library,
@@ -1462,13 +1588,12 @@ public class ChapterMergeRevertService(
                 cancellationToken
             ) ?? reloadedOriginals;
             string upscaledRoot = upscaledPreparation.UpscaledRoot;
-            // Add upscaler.json to every upscaled part whose content was restored or already existed.
+            // Add upscaler.json to every pre-existing individual upscaled part. Restored upscaled
+            // parts were already annotated before their hashes were journaled.
             foreach (
-                string upscaledPartPath in upscaledOutcome
-                    .RestoredUpscaledPartPaths.Concat(
-                        upscaledPreparation.ExistingIndividualPartPaths
-                    )
-                    .Distinct(StringComparer.Ordinal)
+                string upscaledPartPath in upscaledPreparation.ExistingIndividualPartPaths.Distinct(
+                    StringComparer.Ordinal
+                )
             )
             {
                 GuardProtectedOriginalPath(

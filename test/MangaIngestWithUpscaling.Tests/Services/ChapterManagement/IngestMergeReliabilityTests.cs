@@ -2053,15 +2053,19 @@ public class IngestMergeReliabilityTests : IAsyncDisposable
         string ingestSeriesDir = Path.Combine(_ingestRoot, "Test Manga");
         string part1Path = Path.Combine(ingestSeriesDir, "Chapter 20.1.cbz");
         string part2Path = Path.Combine(ingestSeriesDir, "Chapter 20.2.cbz");
+        string lonePartPath = Path.Combine(ingestSeriesDir, "Chapter 22.1.cbz");
         CreateStructurallyInvalidCbz(part1Path);
         WriteCbz(part2Path, "02.png");
+        WriteCbz(lonePartPath, "22.png");
         byte[] part1Before = await File.ReadAllBytesAsync(part1Path, ct);
         byte[] part2Before = await File.ReadAllBytesAsync(part2Path, ct);
+        byte[] loneBefore = await File.ReadAllBytesAsync(lonePartPath, ct);
         string targetPath = Path.Combine(seriesDir, "Chapter 20.cbz");
         var allowed = new HashSet<string>(StringComparer.Ordinal)
         {
             Path.GetFullPath(part1Path),
             Path.GetFullPath(part2Path),
+            Path.GetFullPath(lonePartPath),
             Path.GetFullPath(targetPath),
         };
 
@@ -2093,6 +2097,13 @@ public class IngestMergeReliabilityTests : IAsyncDisposable
                         "20.2",
                         new ExtractedMetadata("Test Manga", "Chapter 20.2", "20.2")
                     ),
+                    new ChapterMergeIngestCandidate(
+                        "Chapter 22.1.cbz",
+                        Path.Combine("Test Manga", "Chapter 22.1.cbz"),
+                        lonePartPath,
+                        "22.1",
+                        new ExtractedMetadata("Test Manga", "Chapter 22.1", "22.1")
+                    ),
                 ],
                 [_ingestRoot],
                 ct
@@ -2104,6 +2115,7 @@ public class IngestMergeReliabilityTests : IAsyncDisposable
         Assert.Contains(result.Conflicts, conflict => conflict.Kind == "source_problem");
         Assert.Equal(part1Before, await File.ReadAllBytesAsync(part1Path, ct));
         Assert.Equal(part2Before, await File.ReadAllBytesAsync(part2Path, ct));
+        Assert.Equal(loneBefore, await File.ReadAllBytesAsync(lonePartPath, ct));
         Assert.False(File.Exists(targetPath));
         Assert.Empty(ChapterMergeJournal.EnumerateJournalFiles(_root));
         var observedPaths = metrics
@@ -2113,6 +2125,7 @@ public class IngestMergeReliabilityTests : IAsyncDisposable
         Assert.Contains(Path.GetFullPath(part1Path), observedPaths);
         Assert.Contains(Path.GetFullPath(part2Path), observedPaths);
         Assert.DoesNotContain(Path.GetFullPath(nonCandidatePath), observedPaths);
+        Assert.DoesNotContain(Path.GetFullPath(lonePartPath), observedPaths);
         Assert.All(observedPaths, path => Assert.Contains(path, allowed));
         Assert.Equal(3, metrics.FullProbeCount);
         Assert.Equal(6, metrics.LightProbeCount);

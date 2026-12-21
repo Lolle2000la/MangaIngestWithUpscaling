@@ -399,7 +399,7 @@ public static class ChapterMergePendingRecovery
         return false;
     }
 
-    private static async Task<IReadOnlyList<string>> ReadAdditionalRootsFromJournalPathsAsync(
+    internal static async Task<IReadOnlyList<string>> ReadAdditionalRootsFromJournalPathsAsync(
         IReadOnlyList<string> journalPaths,
         IReadOnlyList<string> allowedRoots,
         CancellationToken cancellationToken
