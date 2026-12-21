@@ -1152,6 +1152,24 @@ public static class UpscaledChapterFileHelper
                         return UpscaledFileReconciliationResult.Refused(reason);
                     }
 
+                    // Check under the held gate so a concurrent delete cannot slip in between: the
+                    // boundary's readable-archive probe would otherwise fail first with an opaque
+                    // "missing or unreadable" reason instead of the explicit missing-output one.
+                    if (!FileExists(fileSystem, canonicalPath))
+                    {
+                        string reason =
+                            $"The committed upscaled output is missing at the chapter's canonical path '{canonicalPath}'.";
+                        logger.LogWarning(
+                            "Committed upscaled output for chapter {ChapterId} was not reconciled: {Reason}",
+                            chapter.Id,
+                            reason
+                        );
+                        return UpscaledFileReconciliationResult.NeedsRecovery(
+                            reason,
+                            recoveryPath: canonicalPath
+                        );
+                    }
+
                     metadata = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
                         metadataHandling,
                         logger,

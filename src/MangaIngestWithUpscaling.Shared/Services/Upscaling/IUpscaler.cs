@@ -1,4 +1,5 @@
 ﻿using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Shared.Helpers;
 
 namespace MangaIngestWithUpscaling.Shared.Services.Upscaling;
 
@@ -64,7 +65,18 @@ public interface IPreprocessedInput : IDisposable
 ///     references a live library path that a concurrent rename may relocate, so the consumer must
 ///     materialize it into a private snapshot first.
 /// </summary>
-public interface IPrivatePreprocessedInput : IPreprocessedInput { }
+public interface IPrivatePreprocessedInput : IPreprocessedInput
+{
+    /// <summary>
+    ///     Identity of the source archive the private copy was produced from, when the producer
+    ///     captured one. The consumer compares it against the chapter's current source before
+    ///     inference and discards the prefetched bytes when they no longer match (a concurrent
+    ///     rewrite/replacement moved the source on). The default is null, meaning the producer
+    ///     captured no fingerprint and the consumer cannot verify staleness; it then falls back to
+    ///     its existing behaviour.
+    /// </summary>
+    SourceArchiveFingerprint? SourceFingerprint => null;
+}
 
 public sealed record UpscaleProgress(
     int? Total,

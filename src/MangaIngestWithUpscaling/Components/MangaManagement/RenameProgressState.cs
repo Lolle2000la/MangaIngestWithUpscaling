@@ -57,12 +57,31 @@ public sealed class RenameProgressState
         IsCancelling = false;
         Progress = null;
         Status = status;
+        // Create the token source synchronously: the cancel button renders during the await that
+        // follows BeginRename, and a cancel click landing in that window must signal a real token
+        // instead of finding nothing to cancel.
+        Cancellation?.Dispose();
+        Cancellation = new CancellationTokenSource();
     }
 
-    /// <summary>Creates and registers the cancellation token source for the in-flight rename.</summary>
+    /// <summary>
+    ///     Returns the token to hand to the metadata changer. The source is normally created by
+    ///     <see cref="BeginRename" />; if cancellation was already requested before this call (the
+    ///     user clicked Cancel during the pre-render await) the returned token is already cancelled,
+    ///     so the changer never starts an uncancellable rename.
+    /// </summary>
     public CancellationToken BeginCancellation()
     {
-        Cancellation = new CancellationTokenSource();
+        Cancellation ??= new CancellationTokenSource();
+        if (IsCancelling)
+        {
+            try
+            {
+                Cancellation.Cancel();
+            }
+            catch (ObjectDisposedException) { }
+        }
+
         return Cancellation.Token;
     }
 

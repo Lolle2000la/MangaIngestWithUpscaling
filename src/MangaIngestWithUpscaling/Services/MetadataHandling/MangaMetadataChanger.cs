@@ -2521,7 +2521,12 @@ public class MangaMetadataChanger(
                     libraryRoots,
                     CancellationToken.None
                 );
-                if (rollback.rollbackFailed || rollback.upscaledRollbackFailed)
+                bool recoveryNeeded =
+                    rollback.rollbackFailed
+                    || rollback.upscaledRollbackFailed
+                    || (originalMoved && !rollback.rolledBack)
+                    || (upscaledMayHaveMoved && !rollback.upscaledRolledBack);
+                if (recoveryNeeded)
                 {
                     logger.LogError(
                         "Cancelled rename of chapter {ChapterId} could not roll back every moved archive. RolledBack: {RolledBack}, RollbackFailed: {RollbackFailed}, UpscaledRolledBack: {UpscaledRolledBack}, UpscaledRollbackFailed: {UpscaledRollbackFailed}.",
@@ -2531,6 +2536,11 @@ public class MangaMetadataChanger(
                         rollback.upscaledRolledBack,
                         rollback.upscaledRollbackFailed
                     );
+                    // The cancellation escapes before RenameChapterFileAsync's result-based
+                    // recovery decision can run, so schedule integrity recovery here whenever
+                    // the rollback did not fully restore a moved archive. Best-effort and
+                    // deduplicated by the scheduler; the cancellation itself still propagates.
+                    await TryEnqueueIntegrityRecoveryAsync(library);
                 }
 
                 throw;
@@ -2652,7 +2662,12 @@ public class MangaMetadataChanger(
         {
             chapter.RelativePath = oldRelativePath;
             chapter.FileName = oldFileName;
-            _ = await RollbackRenameMovesAsync(
+            (
+                bool rolledBack,
+                bool rollbackFailed,
+                bool upscaledRolledBack,
+                bool upscaledRollbackFailed
+            ) rollback = await RollbackRenameMovesAsync(
                 session,
                 chapter,
                 library,
@@ -2668,6 +2683,28 @@ public class MangaMetadataChanger(
                 libraryRoots,
                 CancellationToken.None
             );
+            if (
+                rollback.rollbackFailed
+                || rollback.upscaledRollbackFailed
+                || (originalMoved && !rollback.rolledBack)
+                || (upscaledMoved && !rollback.upscaledRolledBack)
+            )
+            {
+                logger.LogError(
+                    "Cancelled rename of chapter {ChapterId} during the row save could not roll back every moved archive. RolledBack: {RolledBack}, RollbackFailed: {RollbackFailed}, UpscaledRolledBack: {UpscaledRolledBack}, UpscaledRollbackFailed: {UpscaledRollbackFailed}.",
+                    chapter.Id,
+                    rollback.rolledBack,
+                    rollback.rollbackFailed,
+                    rollback.upscaledRolledBack,
+                    rollback.upscaledRollbackFailed
+                );
+                // The cancellation escapes before RenameChapterFileAsync's result-based
+                // recovery decision can run, so schedule integrity recovery here whenever
+                // the rollback did not fully restore a moved archive. Best-effort and
+                // deduplicated by the scheduler; the cancellation itself still propagates.
+                await TryEnqueueIntegrityRecoveryAsync(library);
+            }
+
             throw;
         }
         catch (Exception ex)

@@ -12113,6 +12113,109 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
+    public async Task CheckIntegrity_Library_DoesNotSurfaceRunOwnedUpscaleArtifactsButSurfacesDurableOnes()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using ApplicationDbContext ctx = _db.CreateContext();
+        string temp = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string notRoot = Path.Combine(temp, "orig");
+            string upscaledRoot = Path.Combine(temp, "up");
+            Directory.CreateDirectory(notRoot);
+            Directory.CreateDirectory(upscaledRoot);
+            var lib = new Library
+            {
+                Name = "Lib",
+                NotUpscaledLibraryPath = notRoot,
+                UpscaledLibraryPath = upscaledRoot,
+            };
+            var manga = new Manga { PrimaryTitle = "Series", Library = lib };
+            string relative = Path.Combine("Series", "Ch1.cbz");
+            string originalPath = Path.Combine(notRoot, relative);
+            string upscaledPath = Path.Combine(upscaledRoot, relative);
+            Directory.CreateDirectory(Path.GetDirectoryName(originalPath)!);
+            Directory.CreateDirectory(Path.GetDirectoryName(upscaledPath)!);
+            await File.WriteAllTextAsync(originalPath, "orig", ct);
+            await File.WriteAllTextAsync(upscaledPath, "up", ct);
+            var chapter = new Chapter
+            {
+                FileName = "Ch1.cbz",
+                RelativePath = relative,
+                Manga = manga,
+                IsUpscaled = true,
+            };
+            manga.Chapters.Add(chapter);
+            lib.MangaSeries.Add(manga);
+            ctx.Libraries.Add(lib);
+            await ctx.SaveChangesAsync(ct);
+
+            string artifactDirectory = Path.GetDirectoryName(upscaledPath)!;
+            // A durable staged publish artifact: it must be surfaced as a preserved safety artifact.
+            string staged = Path.Combine(
+                artifactDirectory,
+                $"{TempSiblingPath.StagedSafetyPrefix}{Guid.NewGuid():N}.cbz"
+            );
+            await File.WriteAllTextAsync(staged, "staged bytes", ct);
+            // Run-owned transient artifacts of an active (or interrupted) upscale run — the run's
+            // staging output and its private source snapshot. These are not preserved recovery
+            // artifacts: they must not be surfaced as warnings, and the scan must not delete them.
+            string runStaging = Path.Combine(
+                artifactDirectory,
+                $"{TempSiblingPath.UpscaleRunArtifactPrefix}{Guid.NewGuid():N}.cbz"
+            );
+            string runSnapshot = Path.Combine(
+                artifactDirectory,
+                $"{TempSiblingPath.UpscaleRunArtifactPrefix}{Guid.NewGuid():N}.source.cbz"
+            );
+            await File.WriteAllTextAsync(runStaging, "run staging bytes", ct);
+            await File.WriteAllTextAsync(runSnapshot, "run snapshot bytes", ct);
+
+            _metadata
+                .PagesEqualAsync(Arg.Any<string?>(), Arg.Any<string?>())
+                .Returns(Task.FromResult(true));
+            _metadata
+                .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
+                .Returns(Task.FromResult(new ExtractedMetadata("Series", "Ch1", null)));
+            _metadata
+                .When(m => m.WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>()))
+                .Do(_ => { });
+
+            var logger = new CapturingLogger<LibraryIntegrityChecker>();
+            var checker = CreateChecker(ctx, new GenericFileSystem(), logger);
+
+            bool changed = await checker.CheckIntegrity(lib, ct);
+
+            Assert.False(changed);
+            // Every safety artifact survives the scan byte-for-byte (the scan never mutates them)...
+            Assert.Equal("staged bytes", await File.ReadAllTextAsync(staged, ct));
+            Assert.Equal("run staging bytes", await File.ReadAllTextAsync(runStaging, ct));
+            Assert.Equal("run snapshot bytes", await File.ReadAllTextAsync(runSnapshot, ct));
+            // ...and the durable staged artifact is surfaced, while the run-owned transient upscale
+            // artifacts are not surfaced as preserved safety artifacts.
+            Assert.Contains(logger.Entries, entry =>
+                entry.Level == LogLevel.Warning
+                && entry.Message.Contains(staged, StringComparison.Ordinal)
+                && entry.Message.Contains("staged publish archive", StringComparison.Ordinal)
+            );
+            Assert.DoesNotContain(logger.Entries, entry =>
+                entry.Level == LogLevel.Warning
+                && entry.Message.Contains(runStaging, StringComparison.Ordinal)
+            );
+            Assert.DoesNotContain(logger.Entries, entry =>
+                entry.Level == LogLevel.Warning
+                && entry.Message.Contains(runSnapshot, StringComparison.Ordinal)
+            );
+            Assert.DoesNotContain(logger.Entries, entry => entry.Level == LogLevel.Error);
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
     public async Task CheckIntegrity_Library_WithRealRecognition_IgnoresPreservedSafetyArtifacts()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;

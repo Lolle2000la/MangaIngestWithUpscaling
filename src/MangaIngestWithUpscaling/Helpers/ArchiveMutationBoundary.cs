@@ -2982,19 +2982,21 @@ public static class ArchiveMutationBoundary
 
             if (corrected == original)
             {
-                // A cached unchanged payload still names a real archive: never report success for a
-                // missing archive. The existence guard is unconditional — a decorator or alternate
-                // IMetadataHandlingService must not be able to skip it — and opens, reads, writes
-                // and reads back nothing.
-                if (existingMetadata is not null && !HasFileSystemEntry(filePath))
+                // Never report success for a missing, directory or otherwise unreadable path.
+                // The probe is unconditional for every IMetadataHandlingService implementation,
+                // cached or uncached: a decorator or alternate service that simulates a file
+                // system must not be able to skip the fail-closed guard. The probe inspects the
+                // file system only — no metadata service call, write or readback happens here.
+                if (!TryProbeReadableArchive(filePath, out _, out string unchangedReason))
                 {
                     logger.LogWarning(
-                        "Could not ensure metadata for archive {FilePath} while ensuring series {ExpectedSeries}: the archive does not exist; leaving the archive unchanged.",
+                        "Could not ensure metadata for archive {FilePath} while ensuring series {ExpectedSeries}: {Reason}; leaving the archive unchanged.",
                         filePath,
-                        expectedSeries
+                        expectedSeries,
+                        unchangedReason
                     );
                     return MetadataEnsureResult.Failed(
-                        $"the archive '{filePath}' is missing or unreadable: the archive file does not exist"
+                        $"the archive '{filePath}' is missing or unreadable: {unchangedReason}"
                     );
                 }
 
@@ -3006,8 +3008,8 @@ public static class ArchiveMutationBoundary
             // The real metadata service silently returns for a missing file, so every metadata
             // write is probed for an existing, readable target regardless of the service type —
             // a decorator or alternate implementation must not be able to skip the fail-closed
-            // guard. The probe is deferred until a write is actually needed so an unchanged
-            // cached read costs neither a probe nor a readback.
+            // guard. The probe is deferred until a write is actually needed so an unchanged read
+            // costs no metadata readback.
             if (!TryProbeReadableArchive(filePath, out _, out string beforeReason))
             {
                 logger.LogWarning(

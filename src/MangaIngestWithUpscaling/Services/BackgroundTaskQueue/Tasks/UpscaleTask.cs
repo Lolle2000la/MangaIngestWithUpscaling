@@ -344,20 +344,38 @@ public class UpscaleTask : BaseTask, IChapterTask
                     cancellationToken
                 );
             }
-            else if (preprocessed is IPrivatePreprocessedInput)
+            else if (preprocessed is IPrivatePreprocessedInput privateInput)
             {
                 // The private input already owns its bytes, but the prefetch ran before this task
                 // consumed it: a rename or library change may have moved the chapter in the
-                // meantime. Re-validate the current source/target state under a brief library
+                // meantime, or a concurrent rewrite may have replaced the source. Re-validate the
+                // current source/target state and the source fingerprint under a brief library
                 // mutation read lease before inference (no copy is needed).
-                await ValidatePrefetchedInputAsync(
+                PrefetchedInputValidation validation = await ValidatePrefetchedInputAsync(
                     dbContext,
                     chapter,
                     originalLibrary,
                     protectedOriginals,
+                    privateInput.SourceFingerprint,
                     logger,
                     cancellationToken
                 );
+                if (validation == PrefetchedInputValidation.Stale)
+                {
+                    // The prefetched bytes no longer correspond to the chapter's current source:
+                    // discard them (the run's using-disposal releases the stale handle exactly once)
+                    // and materialize a fresh private snapshot so inference never reads stale bytes.
+                    upscalerInputPath = await CreatePrivateSourceSnapshotAsync(
+                        dbContext,
+                        chapter,
+                        originalLibrary,
+                        protectedOriginals,
+                        sourceSnapshotPath,
+                        logger,
+                        cancellationToken
+                    );
+                    inferenceInput = new PrivateSourceSnapshotInput(upscalerInputPath);
+                }
             }
             else
             {
@@ -560,25 +578,29 @@ public class UpscaleTask : BaseTask, IChapterTask
     }
 
     /// <summary>
-    ///     Decides whether a publish attempt that produced no durable outcome should fail the task
-    ///     retryably instead of handing the library to integrity recovery. When this run still owns
-    ///     its staging artifact and none of <paramref name="durableArtifactDirectories" /> contains
-    ///     a durable staged/backup safety artifact, the run's work would otherwise be silently
-    ///     discarded by the private-artifact cleanup with the task reported as successful: throw a
-    ///     retryable IOException so the task is re-run. When a durable artifact exists (or the
-    ///     staging is not run-owned), keep the fail-safe recovery handoff.
+    ///     Result of inspecting the durable safety-artifact directories around a publish.
+    ///     <see cref="Reliable" /> is false when a directory could not be enumerated, so no
+    ///     before/after conclusion can be drawn; callers fail closed (retry) rather than treating the
+    ///     scan as proof that no durable artifact exists.
     /// </summary>
-    private static bool ShouldRetryPublishWithoutDurableArtifact(
-        string runStagingPath,
-        params string?[] durableArtifactDirectories
-    )
-    {
-        if (!IsRunOwnedPrivateArtifactPath(runStagingPath))
-        {
-            return false;
-        }
+    /// <param name="ArtifactPaths">
+    ///     Normalized full paths of the durable staged/backup artifacts found (empty when the scan
+    ///     was unreliable and nothing could be enumerated).
+    /// </param>
+    private readonly record struct DurableArtifactScan(
+        bool Reliable,
+        IReadOnlySet<string> ArtifactPaths
+    );
 
-        foreach (string? directory in durableArtifactDirectories)
+    /// <summary>
+    ///     Scans <paramref name="directories" /> for durable safety artifacts (staged/backup) and
+    ///     reports their normalized full paths. A missing/whitespace directory contributes nothing;
+    ///     a directory that exists but cannot be enumerated makes the scan unreliable (never throws).
+    /// </summary>
+    private static DurableArtifactScan ScanDurableSafetyArtifacts(params string?[] directories)
+    {
+        var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string? directory in directories)
         {
             if (string.IsNullOrWhiteSpace(directory))
             {
@@ -600,19 +622,74 @@ public class UpscaleTask : BaseTask, IChapterTask
                         || TempSiblingPath.IsBackupSafetyName(name)
                     )
                     {
-                        return false;
+                        paths.Add(
+                            PhysicalPathResolver.TryNormalizeFullPath(entry, out string normalized)
+                                ? normalized
+                                : entry
+                        );
                     }
                 }
             }
             catch (Exception)
             {
-                // Fail closed: an uninspectable directory may hold a durable artifact, so keep the
-                // recovery handoff instead of retrying over it.
-                return false;
+                // Fail closed: an uninspectable directory may hold a durable artifact, so the scan
+                // cannot conclude that none exists.
+                return new DurableArtifactScan(false, paths);
             }
         }
 
-        return true;
+        return new DurableArtifactScan(true, paths);
+    }
+
+    /// <summary>
+    ///     Resolves the durable safety artifact that this run's publish produced or reported, so the
+    ///     caller can decide between a retry and a recovery handoff. An artifact is this run's own
+    ///     when it appeared after the pre-publish scan (the diff excludes durable artifacts that
+    ///     already existed near the staging/destination directories) or when the boundary reported
+    ///     <paramref name="reportedRecoveryPath" /> as a durable artifact that was not pre-existing.
+    ///     Returns null when either scan is unreliable (the caller must fail closed) or when no own
+    ///     durable artifact exists.
+    /// </summary>
+    private static string? ResolveOwnDurableSafetyArtifact(
+        IFileSystem fileSystem,
+        DurableArtifactScan before,
+        DurableArtifactScan after,
+        string runStagingPath,
+        string? reportedRecoveryPath
+    )
+    {
+        if (!before.Reliable || !after.Reliable)
+        {
+            // Unreliable inspection: the caller cannot prove no durable artifact exists, so it must
+            // fail closed rather than hand off to recovery or report success.
+            return null;
+        }
+
+        foreach (string path in after.ArtifactPaths)
+        {
+            if (!before.ArtifactPaths.Contains(path))
+            {
+                return path;
+            }
+        }
+
+        if (
+            !string.IsNullOrWhiteSpace(reportedRecoveryPath)
+            && IsDurableRecoveryArtifact(fileSystem, reportedRecoveryPath, runStagingPath)
+            && !before.ArtifactPaths.Contains(
+                PhysicalPathResolver.TryNormalizeFullPath(
+                    reportedRecoveryPath,
+                    out string normalizedRecovery
+                )
+                    ? normalizedRecovery
+                    : reportedRecoveryPath
+            )
+        )
+        {
+            return reportedRecoveryPath;
+        }
+
+        return null;
     }
 
     private enum PostComputeOutcome
@@ -620,6 +697,17 @@ public class UpscaleTask : BaseTask, IChapterTask
         Completed,
         Retry,
         EnqueueRecovery,
+    }
+
+    /// <summary>
+    ///     Result of validating a private prefetched input against the chapter's current source
+    ///     before inference: the bytes are still current, or they went stale (the source moved or was
+    ///     replaced) and must be re-materialized from a fresh snapshot.
+    /// </summary>
+    private enum PrefetchedInputValidation
+    {
+        Valid,
+        Stale,
     }
 
     /// <summary>
@@ -663,24 +751,13 @@ public class UpscaleTask : BaseTask, IChapterTask
                 string reason =
                     "The chapter has no current upscaled path or library root after upscaling.";
                 logger.LogWarning(
-                    "Upscaled chapter {ChapterId} could not be published: {Reason} Preserving all files for integrity recovery.",
+                    "Upscaled chapter {ChapterId} could not be published: {Reason} No publish was attempted, so no durable recovery artifact exists; the task will be retried.",
                     chapter.Id,
                     reason
                 );
-                if (
-                    ShouldRetryPublishWithoutDurableArtifact(
-                        currentRunStagingPath,
-                        Path.GetDirectoryName(currentRunStagingPath)
-                    )
-                )
-                {
-                    throw new IOException(
-                        $"Upscaled chapter {chapter.Id} could not be published: {reason} No durable recovery artifact exists and this run still owns its staging archive '{currentRunStagingPath}', so the task will be retried."
-                    );
-                }
-
-                await TryEnqueueIntegrityRecoveryAsync(services, chapter, logger);
-                return;
+                throw new IOException(
+                    $"Upscaled chapter {chapter.Id} could not be published: {reason} No publish was attempted, so no durable recovery artifact exists; the task will be retried."
+                );
             }
 
             string[] currentRoots = BuildLibraryRoots(
@@ -697,23 +774,12 @@ public class UpscaleTask : BaseTask, IChapterTask
             if (session is null)
             {
                 logger.LogWarning(
-                    "Upscaled chapter {ChapterId} could not be published: a current versioned original archive index could not be validated under the library mutation gate after upscaling. Preserving all files for integrity recovery.",
+                    "Upscaled chapter {ChapterId} could not be published: a current versioned original archive index could not be validated under the library mutation gate after upscaling. No publish was attempted, so no durable recovery artifact exists; the task will be retried.",
                     chapter.Id
                 );
-                if (
-                    ShouldRetryPublishWithoutDurableArtifact(
-                        currentRunStagingPath,
-                        Path.GetDirectoryName(currentRunStagingPath)
-                    )
-                )
-                {
-                    throw new IOException(
-                        $"Upscaled chapter {chapter.Id} could not be published: a current versioned original archive index could not be validated under the library mutation gate after upscaling, and no durable recovery artifact exists for this run's staging archive '{currentRunStagingPath}'. The task will be retried."
-                    );
-                }
-
-                await TryEnqueueIntegrityRecoveryAsync(services, chapter, logger);
-                return;
+                throw new IOException(
+                    $"Upscaled chapter {chapter.Id} could not be published: a current versioned original archive index could not be validated under the library mutation gate after upscaling. No publish was attempted, so no durable recovery artifact exists; the task will be retried."
+                );
             }
 
             bool retry = false;
@@ -734,11 +800,21 @@ public class UpscaleTask : BaseTask, IChapterTask
                     || string.IsNullOrWhiteSpace(publishLibrary.UpscaledLibraryPath)
                 )
                 {
+                    // The row was reloaded under the held gate: the library no longer names a
+                    // publish target. No publish was attempted, so this run owns no durable recovery
+                    // artifact and its computed staging output is about to be discarded by the
+                    // private-artifact cleanup. Fail retryably rather than reporting success and
+                    // handing nothing to integrity recovery.
+                    string reason =
+                        "The chapter has no current upscaled path or library root after upscaling.";
                     logger.LogWarning(
-                        "Upscaled chapter {ChapterId} could not be published: The chapter has no current upscaled path or library root after upscaling. Preserving all files for integrity recovery.",
-                        chapter.Id
+                        "Upscaled chapter {ChapterId} could not be published after waiting for the library mutation gate: {Reason} No publish was attempted, so no durable recovery artifact exists; the task will be retried.",
+                        chapter.Id,
+                        reason
                     );
-                    outcome = PostComputeOutcome.EnqueueRecovery;
+                    throw new IOException(
+                        $"Upscaled chapter {chapter.Id} could not be published after waiting for the library mutation gate: {reason} No publish was attempted, so no durable recovery artifact exists; the task will be retried."
+                    );
                 }
                 else if (!session.Batch.CoversAll(requiredRoots))
                 {
@@ -763,25 +839,14 @@ public class UpscaleTask : BaseTask, IChapterTask
                 )
                 {
                     logger.LogWarning(
-                        "Upscaled chapter {ChapterId} could not be published: this run's staging archive at {StagingPath} could not be relocated to the chapter's current upscaled library root '{UpscaledRoot}'. Preserving all files for integrity recovery.",
+                        "Upscaled chapter {ChapterId} could not be published: this run's staging archive at {StagingPath} could not be relocated to the chapter's current upscaled library root '{UpscaledRoot}'. No publish was attempted, so no durable recovery artifact exists; the task will be retried.",
                         chapter.Id,
                         currentRunStagingPath,
                         publishLibrary.UpscaledLibraryPath
                     );
-                    if (
-                        ShouldRetryPublishWithoutDurableArtifact(
-                            currentRunStagingPath,
-                            Path.GetDirectoryName(currentRunStagingPath),
-                            publishLibrary.UpscaledLibraryPath
-                        )
-                    )
-                    {
-                        throw new IOException(
-                            $"Upscaled chapter {chapter.Id} could not be published: this run's staging archive at {currentRunStagingPath} could not be relocated to the chapter's current upscaled library root '{publishLibrary.UpscaledLibraryPath}' and no durable recovery artifact exists. The task will be retried."
-                        );
-                    }
-
-                    outcome = PostComputeOutcome.EnqueueRecovery;
+                    throw new IOException(
+                        $"Upscaled chapter {chapter.Id} could not be published: this run's staging archive at {currentRunStagingPath} could not be relocated to the chapter's current upscaled library root '{publishLibrary.UpscaledLibraryPath}'. No publish was attempted, so no durable recovery artifact exists; the task will be retried."
+                    );
                 }
                 else
                 {
@@ -821,22 +886,12 @@ public class UpscaleTask : BaseTask, IChapterTask
         }
 
         logger.LogWarning(
-            "Upscaled chapter {ChapterId} could not be published because the chapter's library kept changing while waiting for the library mutation gate; preserving all files for integrity recovery.",
+            "Upscaled chapter {ChapterId} could not be published because the chapter's library kept changing while waiting for the library mutation gate. No publish was attempted, so no durable recovery artifact exists; the task will be retried.",
             chapter.Id
         );
-        if (
-            ShouldRetryPublishWithoutDurableArtifact(
-                currentRunStagingPath,
-                Path.GetDirectoryName(currentRunStagingPath)
-            )
-        )
-        {
-            throw new IOException(
-                $"Upscaled chapter {chapter.Id} could not be published because the chapter's library kept changing while waiting for the library mutation gate, and no durable recovery artifact exists for this run's staging archive '{currentRunStagingPath}'. The task will be retried."
-            );
-        }
-
-        await TryEnqueueIntegrityRecoveryAsync(services, chapter, logger);
+        throw new IOException(
+            $"Upscaled chapter {chapter.Id} could not be published because the chapter's library kept changing while waiting for the library mutation gate. No publish was attempted, so no durable recovery artifact exists; the task will be retried."
+        );
     }
 
     private async Task<PostComputeOutcome> RunPostComputeTransactionAsync(
@@ -954,6 +1009,12 @@ public class UpscaleTask : BaseTask, IChapterTask
         }
 
         UpscaledFileReconciliationResult publishResult;
+        // Snapshot the durable safety artifacts around the publish so only artifacts this publish
+        // produced are attributed to this run (ResolveOwnDurableSafetyArtifact diffs before/after).
+        DurableArtifactScan artifactsBeforePublish = ScanDurableSafetyArtifacts(
+            Path.GetDirectoryName(runStagingPath),
+            Path.GetDirectoryName(publishTarget)
+        );
         try
         {
             publishResult = await ArchiveMutationBoundary.PublishStagedArchiveAsync(
@@ -989,25 +1050,41 @@ public class UpscaleTask : BaseTask, IChapterTask
 
             logger.LogError(
                 ex,
-                "Publishing the upscaled output for chapter {ChapterId} failed unexpectedly; preserving all files and leaving the chapter without marking it upscaled for integrity recovery.",
+                "Publishing the upscaled output for chapter {ChapterId} failed unexpectedly; leaving the chapter without marking it upscaled.",
                 chapter.Id
             );
 
-            if (
-                ShouldRetryPublishWithoutDurableArtifact(
-                    runStagingPath,
-                    Path.GetDirectoryName(runStagingPath),
-                    Path.GetDirectoryName(publishTarget)
-                )
-            )
+            DurableArtifactScan artifactsAfterPublish = ScanDurableSafetyArtifacts(
+                Path.GetDirectoryName(runStagingPath),
+                Path.GetDirectoryName(publishTarget)
+            );
+            string? ownDurableArtifact = ResolveOwnDurableSafetyArtifact(
+                fileSystem,
+                artifactsBeforePublish,
+                artifactsAfterPublish,
+                runStagingPath,
+                reportedRecoveryPath: null
+            );
+            if (ownDurableArtifact is not null)
             {
-                throw new IOException(
-                    $"Publishing the upscaled output for chapter {chapter.Id} failed unexpectedly and no durable staged/backup recovery artifact exists near the staging archive or the destination; the task will be retried.",
-                    ex
+                // This publish produced a durable recovery artifact before failing: preserve
+                // everything and hand the preserved files to integrity recovery instead of
+                // retrying over them.
+                logger.LogWarning(
+                    "Publishing the upscaled output for chapter {ChapterId} failed unexpectedly but this run's durable recovery artifact '{OwnDurableArtifact}' was preserved; handing off to integrity recovery.",
+                    chapter.Id,
+                    ownDurableArtifact
                 );
+                return PostComputeOutcome.EnqueueRecovery;
             }
 
-            return PostComputeOutcome.EnqueueRecovery;
+            // This run produced no durable artifact (the computed output would otherwise be silently
+            // discarded by the private-artifact cleanup), or the directories could not be examined.
+            // Fail closed with a retryable error rather than handing off to recovery.
+            throw new IOException(
+                $"Publishing the upscaled output for chapter {chapter.Id} failed unexpectedly and this run produced no durable staged/backup recovery artifact near the staging archive or the destination (or the directories could not be examined); the task will be retried.",
+                ex
+            );
         }
 
         if (!publishResult.IsSatisfied)
@@ -1038,38 +1115,64 @@ public class UpscaleTask : BaseTask, IChapterTask
                 );
             }
 
-            if (
-                publishResult.Status == UpscaledReconciliationStatus.NeedsRecovery
-                && !IsDurableRecoveryArtifact(
-                    fileSystem,
-                    publishResult.RecoveryPath,
-                    runStagingPath
-                )
-            )
+            // Determine whether this publish produced (or reported) its own durable safety
+            // artifact. The before/after diff excludes durable artifacts that already existed near
+            // the staging/destination directories before this publish.
+            DurableArtifactScan artifactsAfterPublish = ScanDurableSafetyArtifacts(
+                Path.GetDirectoryName(runStagingPath),
+                Path.GetDirectoryName(publishTarget)
+            );
+
+            if (!artifactsBeforePublish.Reliable || !artifactsAfterPublish.Reliable)
             {
+                // Fail closed: the directories could not be examined, so this run cannot prove that
+                // no durable artifact exists. Retry rather than hand off to recovery over an
+                // unknown state.
                 logger.LogWarning(
-                    "Publishing upscaled output for chapter {ChapterId} returned NeedsRecovery without a durable staged/backup artifact (reported recovery path: '{RecoveryPath}'): {Reason} The task will be retried.",
+                    "Publishing upscaled output for chapter {ChapterId} did not complete and the durable safety-artifact directories could not be examined: {Reason} The task will be retried.",
                     chapter.Id,
-                    publishResult.RecoveryPath ?? "(none)",
                     publishResult.Reason
                 );
                 throw new IOException(
-                    publishResult.Reason
-                        ?? $"publishing upscaled output for chapter {chapter.Id} failed without a durable recovery artifact"
+                    $"Publishing upscaled output for chapter {chapter.Id} did not complete and the durable safety-artifact directories could not be examined: {publishResult.Reason ?? "no reason was reported"} The task will be retried."
                 );
             }
 
-            // A durable staged/backup artifact exists or the publish was refused without a storage
-            // failure: preserve everything, do not mark the chapter upscaled, and hand the preserved
-            // files to integrity recovery.
-            await ReloadChapterContextAsync(dbContext, chapter, cancellationToken);
-            logger.LogWarning(
-                "Upscaled chapter {ChapterId} was not marked upscaled because the publish did not complete: {Reason} Recovery artifact: '{RecoveryPath}'. All files were preserved for integrity recovery.",
-                chapter.Id,
-                publishResult.Reason,
-                publishResult.RecoveryPath ?? "(none)"
+            string? ownDurableArtifact = ResolveOwnDurableSafetyArtifact(
+                fileSystem,
+                artifactsBeforePublish,
+                artifactsAfterPublish,
+                runStagingPath,
+                publishResult.RecoveryPath
             );
-            return PostComputeOutcome.EnqueueRecovery;
+
+            if (ownDurableArtifact is not null)
+            {
+                // This run's publish produced or reported a durable recovery artifact: preserve
+                // everything, do not mark the chapter upscaled, and hand the preserved files to
+                // integrity recovery.
+                await ReloadChapterContextAsync(dbContext, chapter, cancellationToken);
+                logger.LogWarning(
+                    "Upscaled chapter {ChapterId} was not marked upscaled because the publish did not complete: {Reason} This run's durable recovery artifact '{OwnDurableArtifact}' was preserved. All files were preserved for integrity recovery.",
+                    chapter.Id,
+                    publishResult.Reason,
+                    ownDurableArtifact
+                );
+                return PostComputeOutcome.EnqueueRecovery;
+            }
+
+            // No durable artifact was produced by this run and the directories could be examined:
+            // the computed output would otherwise be silently discarded by the private-artifact
+            // cleanup with the task reported as successful. Fail retryably, preserving the
+            // boundary's reason.
+            logger.LogWarning(
+                "Publishing upscaled output for chapter {ChapterId} did not complete and this run produced no durable recovery artifact: {Reason} The task will be retried.",
+                chapter.Id,
+                publishResult.Reason
+            );
+            throw new IOException(
+                $"Publishing upscaled output for chapter {chapter.Id} did not complete and this run produced no durable staged/backup recovery artifact near the staging archive or the destination: {publishResult.Reason ?? "no reason was reported"} The task will be retried."
+            );
         }
 
         string committedPath = publishResult.FinalPath ?? publishTarget;
@@ -1370,13 +1473,24 @@ public class UpscaleTask : BaseTask, IChapterTask
     ///     meantime: the current row, library roots, source existence, source/target identity and
     ///     original-archive protection are re-checked, refreshing the versioned index when a
     ///     mutation completed and retrying a bounded number of times while the state converges.
-    ///     No copy is made: the private input already owns its bytes.
+    ///     When <paramref name="expectedFingerprint" /> is supplied, the source's current identity is
+    ///     compared against it as well: a different source path, a replaced/rewritten source, or a
+    ///     source that never reappears makes the prefetched bytes stale (the caller re-materializes
+    ///     them from a fresh snapshot) instead of feeding them to inference. No copy is made: the
+    ///     private input already owns its bytes.
     /// </summary>
-    private static async Task ValidatePrefetchedInputAsync(
+    /// <returns>
+    ///     <see cref="PrefetchedInputValidation.Valid" /> when the prefetched input may be fed to
+    ///     inference; <see cref="PrefetchedInputValidation.Stale" /> when its bytes no longer
+    ///     correspond to the chapter's current source. Refusals (protection/identity/gate failures)
+    ///     still throw.
+    /// </returns>
+    private static async Task<PrefetchedInputValidation> ValidatePrefetchedInputAsync(
         ApplicationDbContext dbContext,
         Chapter chapter,
         Library originalLibrary,
         OriginalArchiveIndex protectedOriginals,
+        SourceArchiveFingerprint? expectedFingerprint,
         ILogger logger,
         CancellationToken cancellationToken
     )
@@ -1488,7 +1602,41 @@ public class UpscaleTask : BaseTask, IChapterTask
                         throw new InvalidOperationException(message);
                     }
 
-                    if (!File.Exists(currentSourcePath))
+                    if (expectedFingerprint is not null)
+                    {
+                        // The prefetched bytes were produced from the fingerprinted source. If the
+                        // chapter now points at a different path, the input is stale (a rename or
+                        // library change moved it) and must be re-materialized.
+                        if (
+                            !string.Equals(
+                                NormalizeSourcePathForComparison(currentSourcePath),
+                                NormalizeSourcePathForComparison(expectedFingerprint.SourcePath),
+                                StringComparison.Ordinal
+                            )
+                        )
+                        {
+                            return PrefetchedInputValidation.Stale;
+                        }
+
+                        if (!File.Exists(currentSourcePath))
+                        {
+                            // The source may be mid-rename; retry so it can reappear. If it never
+                            // does, the exhausted loop reports stale.
+                            retry = true;
+                        }
+                        else if (
+                            !SourceArchiveFingerprint.TryCapture(
+                                currentSourcePath,
+                                out SourceArchiveFingerprint? currentFingerprint
+                            ) || !expectedFingerprint.Matches(currentFingerprint)
+                        )
+                        {
+                            // The source was rewritten/replaced after the prefetch (or became
+                            // unreadable): the prefetched bytes no longer correspond to it.
+                            return PrefetchedInputValidation.Stale;
+                        }
+                    }
+                    else if (!File.Exists(currentSourcePath))
                     {
                         // The source may be mid-rename; retry so it can reappear at its new path.
                         retry = true;
@@ -1504,14 +1652,24 @@ public class UpscaleTask : BaseTask, IChapterTask
 
             if (!retry)
             {
-                return;
+                return PrefetchedInputValidation.Valid;
             }
+        }
+
+        if (expectedFingerprint is not null)
+        {
+            // The source never reappeared at the fingerprinted path, so the prefetched bytes cannot
+            // be validated. Report stale so the caller re-materializes them from a fresh snapshot.
+            return PrefetchedInputValidation.Stale;
         }
 
         throw new FileNotFoundException(
             $"Refusing to upscale chapter \"{chapter.FileName}\" of {chapter.Manga?.PrimaryTitle}: the source archive could not be located while validating the prefetched input."
         );
     }
+
+    private static string NormalizeSourcePathForComparison(string path) =>
+        PhysicalPathResolver.TryNormalizeFullPath(path, out string normalized) ? normalized : path;
 
     private static bool IsStrictlyUnderAnyRoot(string? path, string[] roots)
     {
@@ -1932,13 +2090,42 @@ public class UpscaleTask : BaseTask, IChapterTask
             chapter.RelativePath
         );
 
+        // Capture the source archive's identity before preprocessing so the consuming task can later
+        // verify the prefetched bytes still correspond to the chapter's current source. When the
+        // source is not stable across the preprocess (capture fails, or the before/after identities
+        // differ), the result is discarded without being cached.
+        if (
+            !SourceArchiveFingerprint.TryCapture(
+                currentStoragePath,
+                out SourceArchiveFingerprint? capturedBefore
+            )
+        )
+        {
+            return null;
+        }
+
+        SourceArchiveFingerprint fingerprintBefore = capturedBefore!;
         var upscaler = services.GetRequiredService<IUpscaler>();
         IPreprocessedInput preprocessed = await upscaler.PreprocessAsync(
             currentStoragePath,
             profile,
             cancellationToken
         );
-        if (preprocessed is not IPrivatePreprocessedInput)
+
+        if (
+            !SourceArchiveFingerprint.TryCapture(
+                currentStoragePath,
+                out SourceArchiveFingerprint? capturedAfter
+            ) || !fingerprintBefore.Matches(capturedAfter)
+        )
+        {
+            // The source was rewritten/replaced (or became unreadable) while preprocessing ran: the
+            // result no longer corresponds to a stable source. Discard it.
+            preprocessed.Dispose();
+            return null;
+        }
+
+        if (preprocessed is not IPrivatePreprocessedInput privatePreprocessed)
         {
             // A pass-through result only references the live library source path, which a
             // concurrent rename may move before the consuming task reads it. Never hand it over:
@@ -1947,7 +2134,27 @@ public class UpscaleTask : BaseTask, IChapterTask
             return null;
         }
 
-        return preprocessed;
+        // Hand the private result over wrapped with the captured fingerprint so the consuming task
+        // can detect a source that went stale before feeding the prefetched bytes to inference.
+        return new FingerprintedPrivatePreprocessedInput(privatePreprocessed, fingerprintBefore);
+    }
+
+    /// <summary>
+    ///     Wraps a private preprocessed input together with the source fingerprint captured around
+    ///     preprocessing, so the consuming task can verify the prefetched bytes still correspond to
+    ///     the chapter's current source before inference. Forwards <see cref="InputPath" /> and
+    ///     <see cref="Dispose" /> to the wrapped input.
+    /// </summary>
+    private sealed class FingerprintedPrivatePreprocessedInput(
+        IPrivatePreprocessedInput inner,
+        SourceArchiveFingerprint fingerprint
+    ) : IPrivatePreprocessedInput
+    {
+        public string InputPath => inner.InputPath;
+
+        public SourceArchiveFingerprint? SourceFingerprint { get; } = fingerprint;
+
+        public void Dispose() => inner.Dispose();
     }
 
     /// <summary>

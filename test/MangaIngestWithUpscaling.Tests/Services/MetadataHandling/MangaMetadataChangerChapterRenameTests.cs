@@ -515,6 +515,265 @@ public class MangaMetadataChangerChapterRenameTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
+    public async Task RenameChapterFileAsync_WhenCancelledDuringUpscaledMoveAndRollbackFails_EnqueuesIntegrityRecoveryOnceAndPreservesArchives()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        Library library = CreateLibrary();
+        Manga manga = CreateManga(library, "Test Title");
+        Chapter chapter = CreateChapter(manga, "old.cbz", isUpscaled: true);
+        manga.Chapters.Add(chapter);
+        db.Libraries.Add(library);
+        db.MangaSeries.Add(manga);
+        db.Chapters.Add(chapter);
+        await db.SaveChangesAsync(ct);
+
+        string oldOriginal = Path.Combine(library.NotUpscaledLibraryPath, chapter.RelativePath);
+        string oldUpscaled = Path.Combine(library.UpscaledLibraryPath!, chapter.RelativePath);
+        CreateCbz(oldOriginal, ["001.png"], ComicInfoXml("Test Title", "Chapter 1", "1"));
+        CreateCbz(oldUpscaled, ["001.png"], ComicInfoXml("Test Title", "Chapter 1", "1"));
+        const string newFileName = "renamed.cbz";
+        string newRelative = ChapterArchivePath.Relative("Test Title", newFileName);
+        string newOriginal = Path.Combine(library.NotUpscaledLibraryPath, newRelative);
+        string newUpscaled = Path.Combine(library.UpscaledLibraryPath!, newRelative);
+
+        using CancellationTokenSource cts = new();
+        var fileSystem = new FailingMoveFileSystem
+        {
+            // The rollback move of the original archive back to the source path fails.
+            ShouldFailMove = (_, destination, _) => PathEquals(destination, oldOriginal),
+        };
+        // The upscaled reconciliation reads a differing series, so the boundary takes the write
+        // path; the metadata write hook cancels the rename token and throws OCE after the
+        // original archive has moved and before the upscaled archive has moved.
+        var metadata = Substitute.For<IMetadataHandlingService>();
+        metadata
+            .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
+            .Returns(_ => Task.FromResult(new ExtractedMetadata("Old Series", "Chapter 1", "1")));
+        metadata
+            .WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>())
+            .Returns(_ =>
+            {
+                cts.Cancel();
+                throw new OperationCanceledException(cts.Token);
+            });
+        ITaskQueue taskQueue = Substitute.For<ITaskQueue>();
+        MangaMetadataChanger changer = CreateChanger(
+            db,
+            fileSystem,
+            taskQueue: taskQueue,
+            metadata: metadata
+        );
+
+        await Assert.ThrowsAsync<OperationCanceledException>(() =>
+            changer.RenameChapterFileAsync(chapter, newFileName, cts.Token)
+        );
+
+        // The rollback could not restore the moved original archive: recovery is enqueued once.
+        await taskQueue
+            .Received(1)
+            .EnqueueAsync(Arg.Is<LibraryIntegrityCheckTask>(task => task.LibraryId == library.Id));
+        // Fail closed: the moved original is preserved at the target and the upscaled archive,
+        // which never moved, is preserved at the source. Nothing was deleted.
+        Assert.False(File.Exists(oldOriginal));
+        Assert.True(File.Exists(newOriginal));
+        Assert.True(File.Exists(oldUpscaled));
+        Assert.False(File.Exists(newUpscaled));
+        // The cancellation escaped before the row save: the row is untouched and fail-closed.
+        Assert.Equal("old.cbz", chapter.FileName);
+        Assert.Equal(Path.Combine("Test Title", "old.cbz"), chapter.RelativePath);
+        await using (ApplicationDbContext verify = await _database.CreateContextAsync(ct))
+        {
+            Chapter stored = await verify
+                .Chapters.AsNoTracking()
+                .SingleAsync(c => c.Id == chapter.Id, ct);
+            Assert.Equal("old.cbz", stored.FileName);
+            Assert.Equal(Path.Combine("Test Title", "old.cbz"), stored.RelativePath);
+        }
+
+        Assert.False(LibraryArchiveMutationGate.IsTracked(library.NotUpscaledLibraryPath));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(library.UpscaledLibraryPath));
+        Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(library.NotUpscaledLibraryPath));
+        Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(library.UpscaledLibraryPath));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task RenameChapterFileAsync_WhenCancelledDuringRowSaveAndRollbackFails_EnqueuesIntegrityRecoveryOnceAndPreservesArchives()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Library library;
+        Manga manga;
+        Chapter chapter;
+        await using (ApplicationDbContext seed = await _database.CreateContextAsync(ct))
+        {
+            library = CreateLibrary();
+            manga = CreateManga(library, "Test Title");
+            chapter = CreateChapter(manga, "old.cbz", isUpscaled: true);
+            manga.Chapters.Add(chapter);
+            seed.Libraries.Add(library);
+            seed.MangaSeries.Add(manga);
+            seed.Chapters.Add(chapter);
+            await seed.SaveChangesAsync(ct);
+        }
+
+        string oldRelative = Path.Combine("Test Title", "old.cbz");
+        string oldOriginal = Path.Combine(library.NotUpscaledLibraryPath, oldRelative);
+        string oldUpscaled = Path.Combine(library.UpscaledLibraryPath!, oldRelative);
+        CreateCbz(oldOriginal, ["001.png"], ComicInfoXml("Test Title", "Chapter 1", "1"));
+        CreateCbz(oldUpscaled, ["001.png"], ComicInfoXml("Test Title", "Chapter 1", "1"));
+        const string newFileName = "renamed.cbz";
+        string newRelative = ChapterArchivePath.Relative("Test Title", newFileName);
+        string newOriginal = Path.Combine(library.NotUpscaledLibraryPath, newRelative);
+        string newUpscaled = Path.Combine(library.UpscaledLibraryPath!, newRelative);
+
+        using CancellationTokenSource cts = new();
+        var interceptor = new FailingChapterUpdateInterceptor
+        {
+            // The chapter row UPDATE cancels the rename token and throws OCE after both moves.
+            ExceptionFactory = () =>
+            {
+                cts.Cancel();
+                return new OperationCanceledException(cts.Token);
+            },
+        };
+        var fileSystem = new FailingMoveFileSystem
+        {
+            // Both rollback moves back to the source paths fail.
+            ShouldFailMove = (_, destination, _) =>
+                PathEquals(destination, oldOriginal) || PathEquals(destination, oldUpscaled),
+        };
+        ITaskQueue taskQueue = Substitute.For<ITaskQueue>();
+        await using ApplicationDbContext db = MutationGateTestSupport.CreateContextWithInterceptor(
+            _database,
+            interceptor
+        );
+        await db.Database.EnsureCreatedAsync(ct);
+        Manga trackedManga = await db
+            .MangaSeries.Include(m => m.Library)
+            .Include(m => m.Chapters)
+            .FirstAsync(m => m.Id == manga.Id, ct);
+        Chapter trackedChapter = trackedManga.Chapters.Single();
+        MangaMetadataChanger changer = CreateChanger(db, fileSystem, taskQueue: taskQueue);
+        interceptor.Enabled = true;
+
+        await Assert.ThrowsAsync<OperationCanceledException>(() =>
+            changer.RenameChapterFileAsync(trackedChapter, newFileName, cts.Token)
+        );
+
+        Assert.Equal(1, interceptor.TriggerCount);
+        // The rollback could not restore either moved archive: recovery is enqueued once.
+        await taskQueue
+            .Received(1)
+            .EnqueueAsync(Arg.Is<LibraryIntegrityCheckTask>(task => task.LibraryId == library.Id));
+        // Fail closed: both moved archives are preserved at the targets. Nothing was deleted.
+        Assert.True(File.Exists(newOriginal));
+        Assert.False(File.Exists(oldOriginal));
+        Assert.True(File.Exists(newUpscaled));
+        Assert.False(File.Exists(oldUpscaled));
+        // The cancelled UPDATE never reached the database: the stored row is unchanged.
+        Assert.Equal("old.cbz", trackedChapter.FileName);
+        Assert.Equal(oldRelative, trackedChapter.RelativePath);
+        await using (ApplicationDbContext verify = await _database.CreateContextAsync(ct))
+        {
+            Chapter stored = await verify
+                .Chapters.AsNoTracking()
+                .SingleAsync(c => c.Id == chapter.Id, ct);
+            Assert.Equal("old.cbz", stored.FileName);
+            Assert.Equal(oldRelative, stored.RelativePath);
+        }
+
+        Assert.False(LibraryArchiveMutationGate.IsTracked(library.NotUpscaledLibraryPath));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(library.UpscaledLibraryPath));
+        Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(library.NotUpscaledLibraryPath));
+        Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(library.UpscaledLibraryPath));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task RenameChapterFileAsync_WhenCancelledDuringRowSaveAndRollbackSucceeds_RestoresArchivesWithoutEnqueueingRecovery()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Library library;
+        Manga manga;
+        Chapter chapter;
+        await using (ApplicationDbContext seed = await _database.CreateContextAsync(ct))
+        {
+            library = CreateLibrary();
+            manga = CreateManga(library, "Test Title");
+            chapter = CreateChapter(manga, "old.cbz", isUpscaled: true);
+            manga.Chapters.Add(chapter);
+            seed.Libraries.Add(library);
+            seed.MangaSeries.Add(manga);
+            seed.Chapters.Add(chapter);
+            await seed.SaveChangesAsync(ct);
+        }
+
+        string oldRelative = Path.Combine("Test Title", "old.cbz");
+        string oldOriginal = Path.Combine(library.NotUpscaledLibraryPath, oldRelative);
+        string oldUpscaled = Path.Combine(library.UpscaledLibraryPath!, oldRelative);
+        CreateCbz(oldOriginal, ["001.png"], ComicInfoXml("Test Title", "Chapter 1", "1"));
+        CreateCbz(oldUpscaled, ["001.png"], ComicInfoXml("Test Title", "Chapter 1", "1"));
+        const string newFileName = "renamed.cbz";
+        string newRelative = ChapterArchivePath.Relative("Test Title", newFileName);
+        string newOriginal = Path.Combine(library.NotUpscaledLibraryPath, newRelative);
+        string newUpscaled = Path.Combine(library.UpscaledLibraryPath!, newRelative);
+
+        using CancellationTokenSource cts = new();
+        var interceptor = new FailingChapterUpdateInterceptor
+        {
+            // The chapter row UPDATE cancels the rename token and throws OCE after both moves.
+            ExceptionFactory = () =>
+            {
+                cts.Cancel();
+                return new OperationCanceledException(cts.Token);
+            },
+        };
+        ITaskQueue taskQueue = Substitute.For<ITaskQueue>();
+        await using ApplicationDbContext db = MutationGateTestSupport.CreateContextWithInterceptor(
+            _database,
+            interceptor
+        );
+        await db.Database.EnsureCreatedAsync(ct);
+        Manga trackedManga = await db
+            .MangaSeries.Include(m => m.Library)
+            .Include(m => m.Chapters)
+            .FirstAsync(m => m.Id == manga.Id, ct);
+        Chapter trackedChapter = trackedManga.Chapters.Single();
+        MangaMetadataChanger changer = CreateChanger(db, taskQueue: taskQueue);
+        interceptor.Enabled = true;
+
+        await Assert.ThrowsAsync<OperationCanceledException>(() =>
+            changer.RenameChapterFileAsync(trackedChapter, newFileName, cts.Token)
+        );
+
+        Assert.Equal(1, interceptor.TriggerCount);
+        // The rollback restored both archives: the file system is back to the pre-rename state,
+        // so no integrity recovery may be enqueued.
+        await taskQueue.DidNotReceive().EnqueueAsync(Arg.Any<LibraryIntegrityCheckTask>());
+        Assert.True(File.Exists(oldOriginal));
+        Assert.True(File.Exists(oldUpscaled));
+        Assert.False(File.Exists(newOriginal));
+        Assert.False(File.Exists(newUpscaled));
+        Assert.Equal("old.cbz", trackedChapter.FileName);
+        Assert.Equal(oldRelative, trackedChapter.RelativePath);
+        await using (ApplicationDbContext verify = await _database.CreateContextAsync(ct))
+        {
+            Chapter stored = await verify
+                .Chapters.AsNoTracking()
+                .SingleAsync(c => c.Id == chapter.Id, ct);
+            Assert.Equal("old.cbz", stored.FileName);
+            Assert.Equal(oldRelative, stored.RelativePath);
+        }
+
+        Assert.False(LibraryArchiveMutationGate.IsTracked(library.NotUpscaledLibraryPath));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(library.UpscaledLibraryPath));
+        Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(library.NotUpscaledLibraryPath));
+        Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(library.UpscaledLibraryPath));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
     public async Task RenameChapterFileAsync_WhenChapterIsDetached_RefusesBeforeAnyFileOrRowChange()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
@@ -1274,16 +1533,18 @@ public class MangaMetadataChangerChapterRenameTests : IAsyncDisposable
         ApplicationDbContext db,
         IFileSystem? fileSystem = null,
         IChapterChangedNotifier? notifier = null,
-        ITaskQueue? taskQueue = null
+        ITaskQueue? taskQueue = null,
+        IMetadataHandlingService? metadata = null
     )
     {
         IFileSystem effectiveFileSystem = fileSystem ?? new GenericFileSystem();
-        var metadata = new MetadataHandlingService(
-            Substitute.For<ILogger<MetadataHandlingService>>(),
-            new GenericFileSystem()
-        );
+        IMetadataHandlingService effectiveMetadata = metadata
+            ?? new MetadataHandlingService(
+                Substitute.For<ILogger<MetadataHandlingService>>(),
+                new GenericFileSystem()
+            );
         return new MangaMetadataChanger(
-            metadata,
+            effectiveMetadata,
             db,
             Substitute.For<IDialogService>(),
             Substitute.For<ILogger<MangaMetadataChanger>>(),
@@ -1456,6 +1717,13 @@ public class MangaMetadataChangerChapterRenameTests : IAsyncDisposable
     {
         public bool Enabled { get; set; }
         public Action? BeforeThrow { get; set; }
+
+        /// <summary>
+        ///     Supplies the exception thrown when a chapter UPDATE fires; defaults to
+        ///     <see cref="InvalidOperationException" />. A factory that cancels a token and
+        ///     returns <see cref="OperationCanceledException" /> drives the cancellation paths.
+        /// </summary>
+        public Func<Exception>? ExceptionFactory { get; set; }
         public int TriggerCount { get; private set; }
 
         public override ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(
@@ -1513,7 +1781,8 @@ public class MangaMetadataChangerChapterRenameTests : IAsyncDisposable
 
             TriggerCount++;
             BeforeThrow?.Invoke();
-            throw new InvalidOperationException("injected save failure");
+            throw ExceptionFactory?.Invoke()
+                ?? new InvalidOperationException("injected save failure");
         }
     }
 
