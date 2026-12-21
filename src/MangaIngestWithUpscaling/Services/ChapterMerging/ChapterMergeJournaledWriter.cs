@@ -19,6 +19,22 @@ public sealed record ChapterMergeConsumedFileCandidate(
 );
 
 /// <summary>
+///     Test-only counter for the strict structural page validations the journaled writer performs
+///     (one per <c>ReadImagePageNames</c> call). Scope it with
+///     <see cref="ChapterMergeJournaledWriter.BeginWriterValidationMetricsScopeForTest" />.
+/// </summary>
+internal sealed class ChapterMergeWriterValidationMetrics
+{
+    private int _sourcePageValidationCount;
+
+    /// <summary>Strict page validations completed so far.</summary>
+    public int SourcePageValidationCount => Volatile.Read(ref _sourcePageValidationCount);
+
+    internal void RecordSourcePageValidation() =>
+        Interlocked.Increment(ref _sourcePageValidationCount);
+}
+
+/// <summary>
 ///     Inputs for one journaled publish operation. All source/target paths are already resolved by
 ///     the coordinator; the writer never derives a destination from a manga title.
 /// </summary>
@@ -121,6 +137,13 @@ public static class ChapterMergeJournaledWriter
         public string? RawComicInfoXml { get; init; }
         public ExtractedMetadata? Metadata { get; init; }
         public IReadOnlyList<string>? SourcePageNames { get; init; }
+
+        /// <summary>
+        ///     Set once the strict structural preflight read validated one side of this source, so
+        ///     a later copy-time check that matches the trusted preflight hash may skip repeating
+        ///     the page decompression.
+        /// </summary>
+        public bool PreflightValidated { get; set; }
         public string? UpscaledSourceFullPath { get; set; }
         public string? UpscaledContentHash { get; set; }
         public IReadOnlyList<string>? UpscaledSourcePageNames { get; set; }
@@ -160,6 +183,55 @@ public static class ChapterMergeJournaledWriter
     private sealed class AfterSourceCopyHookScope(Action<string>? previous) : IDisposable
     {
         public void Dispose() => AfterSourceCopyHookForTest.Value = previous;
+    }
+
+    private static readonly AsyncLocal<Action<ChapterMergeWriteRequest>?> AfterUpscaledSnapshotHookForTest =
+        new();
+
+    /// <summary>
+    ///     Test-only hook fired right after the writer captured its immutable upscaled-target
+    ///     snapshot and before the snapshot is used for consumed-file tracking, the journal or the
+    ///     build, so a race can be injected between capture and first use.
+    /// </summary>
+    internal static IDisposable BeginAfterUpscaledSnapshotHookForTest(
+        Action<ChapterMergeWriteRequest> hook
+    )
+    {
+        ArgumentNullException.ThrowIfNull(hook);
+        Action<ChapterMergeWriteRequest>? previous = AfterUpscaledSnapshotHookForTest.Value;
+        AfterUpscaledSnapshotHookForTest.Value = hook;
+        return new AfterUpscaledSnapshotHookScope(previous);
+    }
+
+    private sealed class AfterUpscaledSnapshotHookScope(Action<ChapterMergeWriteRequest>? previous)
+        : IDisposable
+    {
+        public void Dispose() => AfterUpscaledSnapshotHookForTest.Value = previous;
+    }
+
+    private static readonly AsyncLocal<ChapterMergeWriterValidationMetrics?> WriterValidationMetricsForTest =
+        new();
+
+    /// <summary>
+    ///     Test-only scope counting the writer's strict page validations (one per
+    ///     <c>ReadImagePageNames</c> call), so tests can pin that a trusted preflight hash skips
+    ///     the redundant copy-time revalidation instead of merely observing the merge outcome.
+    /// </summary>
+    internal static ChapterMergeWriterValidationMetrics BeginWriterValidationMetricsScopeForTest(
+        out IDisposable scope
+    )
+    {
+        ChapterMergeWriterValidationMetrics metrics = new();
+        ChapterMergeWriterValidationMetrics? previous = WriterValidationMetricsForTest.Value;
+        WriterValidationMetricsForTest.Value = metrics;
+        scope = new WriterValidationMetricsScope(previous);
+        return metrics;
+    }
+
+    private sealed class WriterValidationMetricsScope(ChapterMergeWriterValidationMetrics? previous)
+        : IDisposable
+    {
+        public void Dispose() => WriterValidationMetricsForTest.Value = previous;
     }
 
     private static readonly AsyncLocal<Action<ChapterMergeWriteRequest>?> BeforeFinalSourceRecheckHookForTest =
@@ -329,7 +401,7 @@ public static class ChapterMergeJournaledWriter
         bool buildUpscaled = false;
         bool clearUpscaled = request.ClearUpscaled;
         bool upscaledPreflightRan = false;
-        string? upscaledPreflightTargetHash = null;
+        UpscaledTargetSnapshot? upscaledTargetSnapshot = null;
         if (
             buildsUpscaledPlan
             && !clearUpscaled
@@ -348,7 +420,7 @@ public static class ChapterMergeJournaledWriter
             );
             upscaledPreflightRan = true;
             buildUpscaled = outcome.BuildUpscaled;
-            upscaledPreflightTargetHash = outcome.TargetPreHash;
+            upscaledTargetSnapshot = outcome.Snapshot;
             if (!buildUpscaled)
             {
                 clearUpscaled = true;
@@ -383,38 +455,45 @@ public static class ChapterMergeJournaledWriter
             );
         }
 
-        string? upscaledPreHash = upscaledPreflightTargetHash;
-        if (
-            !upscaledPreflightRan
-            && buildsUpscaledPlan
-            && !clearUpscaled
-            && upscaledTargetFullPath is not null
-            && HasExpectedUpscaledTarget(request)
-        )
+        // The upscaled target is snapshotted exactly once: every later decision (pre-hash, the
+        // journal's pre-existed facts, consumed-file tracking and the post-build verification)
+        // compares against this immutable capture instead of re-reading the live filesystem, so a
+        // target that appears, disappears or changes after capture is refused instead of being
+        // silently overwritten, published over without a backup or consumed.
+        if (!upscaledPreflightRan && upscaledTargetFullPath is not null)
         {
-            UpscaledTargetValidation validation = await ValidateUpscaledTargetAsync(
-                request,
-                upscaledTargetFullPath,
-                cancellationToken
-            );
-            upscaledPreHash ??= validation.PreHash;
+            if (buildsUpscaledPlan && !clearUpscaled && HasExpectedUpscaledTarget(request))
+            {
+                // Planning validated strict facts for this target: keep enforcing them and fold
+                // the validated hash into the snapshot.
+                UpscaledTargetValidation validation = await ValidateUpscaledTargetAsync(
+                    request,
+                    upscaledTargetFullPath,
+                    cancellationToken
+                );
+                upscaledTargetSnapshot = validation.PreHash is null
+                    ? new UpscaledTargetSnapshot(false, false, null)
+                    : new UpscaledTargetSnapshot(true, false, validation.PreHash);
+            }
+            else
+            {
+                // Clear, downgrade and plain non-build plans must not require the outdated
+                // archive to be valid or unchanged; capture presence, symlink state and hash
+                // only, purely as race protection.
+                upscaledTargetSnapshot = await CaptureUpscaledTargetSnapshotAsync(
+                    upscaledTargetFullPath,
+                    cancellationToken
+                );
+            }
         }
-        else if (
-            buildUpscaled
-            && upscaledPreHash is null
-            && upscaledTargetFullPath is not null
-            && PathEntryExists(upscaledTargetFullPath)
-        )
-        {
-            upscaledPreHash = await ContentHash.ComputeSha256HexAsync(
-                upscaledTargetFullPath,
-                cancellationToken
-            );
-        }
+
+        AfterUpscaledSnapshotHookForTest.Value?.Invoke(request);
+
+        string? upscaledPreHash = upscaledTargetSnapshot?.PreHash;
         bool upscaledTargetPreExisted =
             buildUpscaled
             && upscaledTargetFullPath is not null
-            && PathEntryExists(upscaledTargetFullPath);
+            && upscaledTargetSnapshot?.Exists == true;
 
         List<OriginalChapterPart> resultingParts = BuildResultingParts(plan, descriptors);
         List<ChapterMergeJournalConsumedFile> consumedFiles = await BuildConsumedFilesAsync(
@@ -432,6 +511,7 @@ public static class ChapterMergeJournaledWriter
                 descriptors,
                 buildUpscaled,
                 upscaledTargetFullPath,
+                upscaledTargetSnapshot,
                 additionalRoots,
                 cancellationToken
             );
@@ -599,12 +679,16 @@ public static class ChapterMergeJournaledWriter
                 upscaled: false,
                 cancellationToken
             );
-            if (buildUpscaled && upscaledTargetFullPath is not null)
+            if (upscaledTargetFullPath is not null && upscaledTargetSnapshot is not null)
             {
+                // Build, downgrade and clear plans all leave the live upscaled target untouched
+                // until publish, so the live entry must still match the immutable snapshot; a
+                // mismatch means the target appeared, disappeared, changed or became a symbolic
+                // link after capture and the merge must refuse before UpdatePhase/backup/publish.
                 await VerifyTargetArchiveAfterBuildAsync(
                     upscaledTargetFullPath,
-                    upscaledTargetPreExisted,
-                    upscaledPreHash,
+                    upscaledTargetSnapshot.Exists,
+                    upscaledTargetSnapshot.PreHash,
                     upscaled: true,
                     cancellationToken
                 );
@@ -1461,6 +1545,7 @@ public static class ChapterMergeJournaledWriter
                     SourceFullPath = sourceFullPath,
                     ContentHash = hash,
                     SourcePageNames = pages,
+                    PreflightValidated = true,
                     ImageCount = pages.Count,
                     RawComicInfoXml = rawXml,
                     Metadata = metadata,
@@ -1555,9 +1640,40 @@ public static class ChapterMergeJournaledWriter
         }
     }
 
-    private sealed record UpscaledPreflightResult(bool BuildUpscaled, string? TargetPreHash);
+    /// <summary>
+    ///     Immutable view of the upscaled target archive captured once at preflight (or, for plans
+    ///     that do not run the upscaled preflight, once before the journal and consumed-file build).
+    ///     <paramref name="PreHash" /> is only set when the target existed at capture time; for
+    ///     build plans it comes from the strict planning validation, for clear/downgrade plans from
+    ///     a plain hash read so a corrupt-but-unchanged outdated archive can still be cleared.
+    /// </summary>
+    private sealed record UpscaledTargetSnapshot(bool Exists, bool IsSymlink, string? PreHash);
+
+    private sealed record UpscaledPreflightResult(
+        bool BuildUpscaled,
+        UpscaledTargetSnapshot Snapshot
+    );
 
     private sealed record UpscaledTargetValidation(string? PreHash, List<string>? Pages);
+
+    private static async Task<UpscaledTargetSnapshot> CaptureUpscaledTargetSnapshotAsync(
+        string upscaledTargetFullPath,
+        CancellationToken cancellationToken
+    )
+    {
+        bool exists = PathEntryExists(upscaledTargetFullPath);
+        bool symlink = PathEntryIsSymlink(upscaledTargetFullPath);
+        if (!exists || symlink)
+        {
+            return new UpscaledTargetSnapshot(exists, symlink, null);
+        }
+
+        string hash = await ContentHash.ComputeSha256HexAsync(
+            upscaledTargetFullPath,
+            cancellationToken
+        );
+        return new UpscaledTargetSnapshot(true, false, hash);
+    }
 
     private static bool HasExpectedUpscaledTarget(ChapterMergeWriteRequest request) =>
         !string.IsNullOrWhiteSpace(request.ExpectedUpscaledTargetPreHash)
@@ -1678,11 +1794,12 @@ public static class ChapterMergeJournaledWriter
             : relativePath.Replace('\\', '/').Trim('/');
 
     /// <summary>
-    ///     Computes every archive path the journaled writer may read, stage, back up or consume for
-    ///     <paramref name="request" /> so the caller can hold the chapter write gate and mutation
-    ///     permit across all merge sources as well as the targets. Paths the writer would refuse
-    ///     as unresolved or outside the allowed roots are skipped here; the writer still refuses
-    ///     them before any mutation.
+    ///     Computes every source/target archive path the journaled writer reads, backs up or
+    ///     consumes for <paramref name="request" /> so the caller can hold the chapter write gate
+    ///     and mutation permit across all merge sources as well as the targets. The role enumeration
+    ///     is shared with the planning probe via <see cref="ChapterMergeArchiveRoleResolver" />;
+    ///     paths the writer would refuse as unresolved or outside the allowed roots are skipped
+    ///     here; the writer still refuses them before any mutation.
     /// </summary>
     internal static IReadOnlyList<string> CollectExclusiveWritePaths(
         ChapterMergeWriteRequest request
@@ -1690,6 +1807,21 @@ public static class ChapterMergeJournaledWriter
     {
         ArgumentNullException.ThrowIfNull(request);
         List<string> additionalRoots = NormalizeAdditionalRoots(request);
+        IReadOnlyList<ChapterMergeArchiveRolePath> rolePaths =
+            ChapterMergeArchiveRoleResolver.ResolveRolePaths(
+                request.Plan,
+                request.LibraryRoot,
+                request.UpscaledLibraryRoot,
+                request.AdditionalConsumedFiles,
+                request.AdditionalConsumedUpscaledFiles,
+                additionalRoots,
+                new ChapterMergeArchiveRoleResolverOptions
+                {
+                    ExplicitTargetFullPath = request.TargetFullPath,
+                    ExplicitUpscaledTargetFullPath = request.UpscaledTargetFullPath,
+                }
+            );
+
         var paths = new List<string>();
         void AddNormalized(string? path)
         {
@@ -1702,79 +1834,53 @@ public static class ChapterMergeJournaledWriter
             }
         }
 
-        AddNormalized(request.TargetFullPath);
-        AddNormalized(request.UpscaledTargetFullPath);
-
-        foreach (
-            ChapterMergePlannedMember member in request.Plan.Members.Concat(request.Plan.NewMembers)
-        )
+        foreach (ChapterMergeArchiveRolePath rolePath in rolePaths)
         {
-            if (member.IsExistingMergedMember)
+            switch (rolePath.Role)
             {
-                continue;
-            }
+                case ChapterMergeArchiveRole.AdditionalConsumed:
+                    // Gate-side allowlist: skip outside-root candidates; the writer refuses them.
+                    if (
+                        !string.IsNullOrWhiteSpace(rolePath.FullPath)
+                        && PhysicalPathResolver.TryNormalizeFullPath(
+                            rolePath.FullPath,
+                            out string consumedNormalized
+                        )
+                        && IsUnderAllowedRoots(
+                            consumedNormalized,
+                            request.LibraryRoot,
+                            additionalRoots
+                        )
+                    )
+                    {
+                        paths.Add(consumedNormalized);
+                    }
 
-            (string? normalSource, string? _) = ResolveSourcePath(
-                request.LibraryRoot,
-                member.RelativePath,
-                member.SourceFullPath,
-                additionalRoots
-            );
-            AddNormalized(normalSource);
+                    break;
+                case ChapterMergeArchiveRole.AdditionalConsumedUpscaled:
+                    if (
+                        !string.IsNullOrWhiteSpace(request.UpscaledLibraryRoot)
+                        && !string.IsNullOrWhiteSpace(rolePath.FullPath)
+                        && PhysicalPathResolver.TryNormalizeFullPath(
+                            rolePath.FullPath,
+                            out string upscaledConsumedNormalized
+                        )
+                        && IsUnderAllowedRoots(
+                            upscaledConsumedNormalized,
+                            request.UpscaledLibraryRoot,
+                            additionalRoots
+                        )
+                    )
+                    {
+                        paths.Add(upscaledConsumedNormalized);
+                    }
 
-            if (
-                !string.IsNullOrWhiteSpace(request.UpscaledLibraryRoot)
-                && !string.IsNullOrWhiteSpace(member.RelativePath)
-                && ChapterArchivePath.TryResolveForMutation(
-                    request.UpscaledLibraryRoot,
-                    member.RelativePath,
-                    out string upscaledSource,
-                    out _
-                )
-            )
-            {
-                AddNormalized(upscaledSource);
-            }
-        }
-
-        (string? targetRowSource, string? _) = ResolveSourcePath(
-            request.LibraryRoot,
-            request.Plan.TargetRowSourceRelativePath,
-            request.Plan.TargetRowSourceFullPath,
-            additionalRoots
-        );
-        AddNormalized(targetRowSource);
-
-        foreach (ChapterMergeConsumedFileCandidate candidate in request.AdditionalConsumedFiles)
-        {
-            if (
-                !string.IsNullOrWhiteSpace(candidate.FullPath)
-                && PhysicalPathResolver.TryNormalizeFullPath(
-                    candidate.FullPath,
-                    out string normalized
-                )
-                && IsUnderAllowedRoots(normalized, request.LibraryRoot, additionalRoots)
-            )
-            {
-                paths.Add(normalized);
-            }
-        }
-
-        foreach (
-            ChapterMergeConsumedFileCandidate candidate in request.AdditionalConsumedUpscaledFiles
-        )
-        {
-            if (
-                !string.IsNullOrWhiteSpace(request.UpscaledLibraryRoot)
-                && !string.IsNullOrWhiteSpace(candidate.FullPath)
-                && PhysicalPathResolver.TryNormalizeFullPath(
-                    candidate.FullPath,
-                    out string normalized
-                )
-                && IsUnderAllowedRoots(normalized, request.UpscaledLibraryRoot, additionalRoots)
-            )
-            {
-                paths.Add(normalized);
+                    break;
+                default:
+                    // Unresolved member/target-row roles carry no path and are skipped here exactly
+                    // as before; the writer still refuses them before any mutation.
+                    AddNormalized(rolePath.FullPath);
+                    break;
             }
         }
 
@@ -1815,6 +1921,19 @@ public static class ChapterMergeJournaledWriter
         }
 
         if (!validatePages)
+        {
+            return;
+        }
+
+        // The strict structural preflight read already validated this exact source, and the hash
+        // match above proves the bytes are still identical, so decompressing the same pages again
+        // would repeat trusted work. Without the preflight marker (or with a hash mismatch that
+        // already threw) the strict revalidation stays the fallback.
+        if (
+            descriptor.PreflightValidated
+            && (upscaled ? descriptor.UpscaledSourcePageNames : descriptor.SourcePageNames)
+                is not null
+        )
         {
             return;
         }
@@ -1956,7 +2075,10 @@ public static class ChapterMergeJournaledWriter
                 "Downgrading upscaled merge for base {BaseNumber}: existing upscaled merged archive is missing.",
                 plan.BaseChapterNumber
             );
-            return new UpscaledPreflightResult(BuildUpscaled: false, TargetPreHash: null);
+            return new UpscaledPreflightResult(
+                BuildUpscaled: false,
+                Snapshot: new UpscaledTargetSnapshot(targetPresent, targetSymlink, null)
+            );
         }
 
         if (targetPresent && !targetSymlink)
@@ -2007,7 +2129,11 @@ public static class ChapterMergeJournaledWriter
                     );
                     return new UpscaledPreflightResult(
                         BuildUpscaled: false,
-                        TargetPreHash: targetPreHash
+                        Snapshot: new UpscaledTargetSnapshot(
+                            targetPresent,
+                            targetSymlink,
+                            targetPreHash
+                        )
                     );
                 }
             }
@@ -2028,7 +2154,11 @@ public static class ChapterMergeJournaledWriter
             {
                 return new UpscaledPreflightResult(
                     BuildUpscaled: false,
-                    TargetPreHash: targetPreHash
+                    Snapshot: new UpscaledTargetSnapshot(
+                        targetPresent,
+                        targetSymlink,
+                        targetPreHash
+                    )
                 );
             }
         }
@@ -2046,18 +2176,20 @@ public static class ChapterMergeJournaledWriter
             {
                 return new UpscaledPreflightResult(
                     BuildUpscaled: false,
-                    TargetPreHash: targetPreHash
+                    Snapshot: new UpscaledTargetSnapshot(
+                        targetPresent,
+                        targetSymlink,
+                        targetPreHash
+                    )
                 );
             }
 
-            if (
-                !ChapterArchivePath.TryResolveForMutation(
-                    upscaledRoot,
-                    member.RelativePath,
-                    out string upscaledSource,
-                    out _
-                )
-            )
+            (string? upscaledSource, string? _) =
+                ChapterMergeArchiveRoleResolver.ResolveUpscaledMemberSourcePath(
+                    member,
+                    upscaledRoot
+                );
+            if (upscaledSource is null)
             {
                 logger.LogInformation(
                     "Downgrading upscaled merge for base {BaseNumber}: upscaled part '{RelativePath}' is missing.",
@@ -2066,7 +2198,11 @@ public static class ChapterMergeJournaledWriter
                 );
                 return new UpscaledPreflightResult(
                     BuildUpscaled: false,
-                    TargetPreHash: targetPreHash
+                    Snapshot: new UpscaledTargetSnapshot(
+                        targetPresent,
+                        targetSymlink,
+                        targetPreHash
+                    )
                 );
             }
 
@@ -2098,7 +2234,11 @@ public static class ChapterMergeJournaledWriter
                 );
                 return new UpscaledPreflightResult(
                     BuildUpscaled: false,
-                    TargetPreHash: targetPreHash
+                    Snapshot: new UpscaledTargetSnapshot(
+                        targetPresent,
+                        targetSymlink,
+                        targetPreHash
+                    )
                 );
             }
 
@@ -2130,7 +2270,11 @@ public static class ChapterMergeJournaledWriter
                 );
                 return new UpscaledPreflightResult(
                     BuildUpscaled: false,
-                    TargetPreHash: targetPreHash
+                    Snapshot: new UpscaledTargetSnapshot(
+                        targetPresent,
+                        targetSymlink,
+                        targetPreHash
+                    )
                 );
             }
 
@@ -2165,9 +2309,13 @@ public static class ChapterMergeJournaledWriter
             descriptor.UpscaledContentHash = hash;
             descriptor.UpscaledSourcePageNames = upscaledPages;
             descriptor.UpscaledImageCount = upscaledPages.Count;
+            descriptor.PreflightValidated = true;
         }
 
-        return new UpscaledPreflightResult(BuildUpscaled: true, TargetPreHash: targetPreHash);
+        return new UpscaledPreflightResult(
+            BuildUpscaled: true,
+            Snapshot: new UpscaledTargetSnapshot(targetPresent, targetSymlink, targetPreHash)
+        );
     }
 
     private static bool IsUpscaledInPlaceMemberSource(
@@ -2412,6 +2560,7 @@ public static class ChapterMergeJournaledWriter
         List<SourceDescriptor> descriptors,
         bool buildUpscaled,
         string? upscaledTargetFullPath,
+        UpscaledTargetSnapshot? upscaledTargetSnapshot,
         IReadOnlyCollection<string> additionalRoots,
         CancellationToken cancellationToken
     )
@@ -2509,17 +2658,12 @@ public static class ChapterMergeJournaledWriter
                 && !string.IsNullOrWhiteSpace(descriptor.Member.RelativePath)
             )
             {
-                if (
-                    ChapterArchivePath.TryResolveForMutation(
-                        upscaledRoot,
-                        descriptor.Member.RelativePath,
-                        out string candidatePath,
-                        out _
-                    )
-                )
-                {
-                    upscaledSource = candidatePath;
-                }
+                (string? candidatePath, string? _) =
+                    ChapterMergeArchiveRoleResolver.ResolveUpscaledMemberSourcePath(
+                        descriptor.Member,
+                        upscaledRoot
+                    );
+                upscaledSource = candidatePath;
             }
 
             await AddAsync(
@@ -2546,14 +2690,21 @@ public static class ChapterMergeJournaledWriter
 
         if (!buildUpscaled && !string.IsNullOrWhiteSpace(upscaledTargetFullPath))
         {
-            await AddAsync(
-                upscaledTargetFullPath,
-                request.UpscaledTargetRelativePath,
-                plan.TargetChapterId ?? request.TargetChapterId,
-                null,
-                "OutdatedUpscaledArchive",
-                allowTargetPath: true
-            );
+            // The outdated archive is only tracked when the immutable snapshot saw it existing at
+            // capture time: a target that appeared after the snapshot must not be consumed (and a
+            // changed or missing one is refused by the post-build snapshot verification), so the
+            // recorded hash is the snapshot hash rather than a fresh live read.
+            if (upscaledTargetSnapshot is { Exists: true })
+            {
+                await AddAsync(
+                    upscaledTargetFullPath,
+                    request.UpscaledTargetRelativePath,
+                    plan.TargetChapterId ?? request.TargetChapterId,
+                    upscaledTargetSnapshot.PreHash,
+                    "OutdatedUpscaledArchive",
+                    allowTargetPath: true
+                );
+            }
         }
 
         return consumed;
@@ -3331,35 +3482,15 @@ public static class ChapterMergeJournaledWriter
         string? relativePath,
         string? explicitFullPath,
         IReadOnlyCollection<string> additionalRoots
-    )
-    {
-        if (!string.IsNullOrWhiteSpace(explicitFullPath))
-        {
-            if (
-                !PhysicalPathResolver.TryNormalizeFullPath(explicitFullPath, out string normalized)
-                || !IsUnderAllowedRoots(normalized, libraryRoot, additionalRoots)
-            )
-            {
-                return (null, "the source path is outside the library root");
-            }
-
-            return (normalized, null);
-        }
-
-        if (!string.IsNullOrWhiteSpace(relativePath))
-        {
-            return ChapterArchivePath.TryResolveForMutation(
-                libraryRoot,
-                relativePath,
-                out string resolved,
-                out string error
-            )
-                ? (resolved, null)
-                : (null, error);
-        }
-
-        return (null, "the source path is missing");
-    }
+    ) =>
+        // Shared role-resolution rules: the planning probe and the gate collection resolve the
+        // same member/target-row paths through the same allowlist implementation.
+        ChapterMergeArchiveRoleResolver.ResolveRootedPath(
+            libraryRoot,
+            relativePath,
+            explicitFullPath,
+            additionalRoots
+        );
 
     /// <summary>
     /// Normalizes the optional additional roots (ingest paths) accepted as source/consumed locations.
@@ -3464,6 +3595,7 @@ public static class ChapterMergeJournaledWriter
 
     private static List<string> ReadImagePageNames(string archivePath)
     {
+        WriterValidationMetricsForTest.Value?.RecordSourcePageValidation();
         if (
             !ChapterArchiveValidator.TryValidateAllUsablePages(
                 archivePath,

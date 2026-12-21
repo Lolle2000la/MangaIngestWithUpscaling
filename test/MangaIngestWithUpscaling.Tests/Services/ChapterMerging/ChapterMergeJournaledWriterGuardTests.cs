@@ -276,6 +276,71 @@ public class ChapterMergeJournaledWriterGuardTests : IDisposable
         }
     }
 
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void CollectExclusiveWritePaths_EnumeratesSharedRolePathsInGateOrder()
+    {
+        CollectScenario scenario = CreateCollectScenario();
+        using (scenario)
+        {
+            ChapterMergeWriteRequest request = scenario.Request;
+            IReadOnlyList<ChapterMergeArchiveRolePath> rolePaths =
+                ChapterMergeArchiveRoleResolver.ResolveRolePaths(
+                    request.Plan,
+                    request.LibraryRoot,
+                    request.UpscaledLibraryRoot,
+                    request.AdditionalConsumedFiles,
+                    request.AdditionalConsumedUpscaledFiles,
+                    null,
+                    new ChapterMergeArchiveRoleResolverOptions
+                    {
+                        ExplicitTargetFullPath = request.TargetFullPath,
+                        ExplicitUpscaledTargetFullPath = request.UpscaledTargetFullPath,
+                    }
+                );
+
+            // The shared enumeration covers every role the gate must serialise, in gate order:
+            // target, upscaled target, per-member normal then upscaled sources (the scenario's
+            // member appears in both Members and NewMembers, exactly as the gate iterated it
+            // before the resolver), target-row source, then additional consumed candidates.
+            Assert.Equal(
+                new[]
+                {
+                    ChapterMergeArchiveRole.Target,
+                    ChapterMergeArchiveRole.UpscaledTarget,
+                    ChapterMergeArchiveRole.MemberSource,
+                    ChapterMergeArchiveRole.UpscaledMemberSource,
+                    ChapterMergeArchiveRole.MemberSource,
+                    ChapterMergeArchiveRole.UpscaledMemberSource,
+                    ChapterMergeArchiveRole.TargetRowSource,
+                    ChapterMergeArchiveRole.AdditionalConsumed,
+                    ChapterMergeArchiveRole.AdditionalConsumed,
+                    ChapterMergeArchiveRole.AdditionalConsumedUpscaled,
+                },
+                rolePaths.Select(rolePath => rolePath.Role).ToArray()
+            );
+
+            IReadOnlyList<string> paths = ChapterMergeJournaledWriter.CollectExclusiveWritePaths(
+                request
+            );
+
+            // The gate covers every resolved role path and skips only the outside-root candidate
+            // the role enumeration emits unfiltered, so gate and resolver cannot drift apart.
+            HashSet<string> resolverPaths = rolePaths
+                .Where(rolePath => rolePath.FullPath is not null)
+                .Select(rolePath => Normalize(rolePath.FullPath!))
+                .ToHashSet(StringComparer.Ordinal);
+            HashSet<string> gatePaths = paths.Select(Normalize).ToHashSet(StringComparer.Ordinal);
+            Assert.Equal(
+                resolverPaths,
+                gatePaths
+                    .Concat([Normalize(scenario.OutsidePath)])
+                    .ToHashSet(StringComparer.Ordinal)
+            );
+            Assert.DoesNotContain(Normalize(scenario.OutsidePath), gatePaths);
+        }
+    }
+
     private sealed record CollectScenario(
         ChapterMergeWriteRequest Request,
         LibraryMutationSession Session,

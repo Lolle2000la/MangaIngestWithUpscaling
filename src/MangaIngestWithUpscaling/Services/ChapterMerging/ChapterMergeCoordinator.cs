@@ -4037,6 +4037,33 @@ public class ChapterMergeCoordinator(
         bool IsUpscaled
     );
 
+    /// <summary>
+    ///     Fact-dictionary keying for one member source resolved by the planning probe: the
+    ///     relative path the fact is stored under, the optional full-path alias (ingest candidate
+    ///     source path) and the pre-resolved candidate full path for ingest members.
+    /// </summary>
+    private sealed record ChapterMergeMemberProbeKey(
+        string RelativePath,
+        string? FullPathAlias,
+        string? ResolvedFullPath
+    );
+
+    /// <summary>
+    ///     Historical probe order: member sources, target, target-row source, upscaled target,
+    ///     upscaled member sources. The shared resolver enumerates roles in gate order; this keeps
+    ///     the probe's fact-dictionary merge results identical to the pre-resolver enumeration.
+    /// </summary>
+    private static int ProbeRoleOrder(ChapterMergeArchiveRole role) =>
+        role switch
+        {
+            ChapterMergeArchiveRole.MemberSource => 0,
+            ChapterMergeArchiveRole.Target => 1,
+            ChapterMergeArchiveRole.TargetRowSource => 2,
+            ChapterMergeArchiveRole.UpscaledTarget => 3,
+            ChapterMergeArchiveRole.UpscaledMemberSource => 4,
+            _ => 5,
+        };
+
     private static bool TryGetBaseNumber(string? chapterNumber, out decimal baseNumber)
     {
         baseNumber = 0m;
@@ -4582,6 +4609,12 @@ public class ChapterMergeCoordinator(
 
         foreach (ChapterMergePlan plan in plans)
         {
+            // Fact keys for member sources: database members key by the freshly loaded chapter
+            // row's relative path, ingest members by the matched candidate's relative path plus
+            // its source alias. A member without a key is never probed as a normal member source
+            // (exactly as the pre-resolver probe behaved), but its upscaled role still applies.
+            var memberProbeKeys =
+                new Dictionary<ChapterMergePlannedMember, ChapterMergeMemberProbeKey>();
             foreach (ChapterMergePlannedMember member in plan.Members.Concat(plan.NewMembers))
             {
                 if (member.IsExistingMergedMember)
@@ -4594,15 +4627,13 @@ public class ChapterMergeCoordinator(
                     if (
                         chaptersById.TryGetValue(chapterId, out Chapter? chapter)
                         && !string.IsNullOrWhiteSpace(chapter.RelativePath)
-                        && ChapterArchivePath.TryResolveForMutation(
-                            library.NotUpscaledLibraryPath,
-                            chapter.RelativePath,
-                            out string chapterFullPath,
-                            out _
-                        )
                     )
                     {
-                        AddRequest(chapterFullPath, chapter.RelativePath, isTarget: false);
+                        memberProbeKeys[member] = new ChapterMergeMemberProbeKey(
+                            chapter.RelativePath,
+                            null,
+                            null
+                        );
                     }
 
                     continue;
@@ -4645,102 +4676,117 @@ public class ChapterMergeCoordinator(
                     )
                 )
                 {
-                    AddRequest(
-                        candidatePath,
+                    memberProbeKeys[member] = new ChapterMergeMemberProbeKey(
                         candidate.RelativePath,
-                        isTarget: false,
-                        fullPathAlias: candidate.SourceFullPath
+                        candidate.SourceFullPath,
+                        candidatePath
                     );
                 }
-            }
-
-            if (
-                !string.IsNullOrWhiteSpace(plan.TargetRelativePath)
-                && ChapterArchivePath.TryResolveForMutation(
-                    library.NotUpscaledLibraryPath,
-                    plan.TargetRelativePath,
-                    out string targetFullPath,
-                    out _
-                )
-            )
-            {
-                AddRequest(targetFullPath, plan.TargetRelativePath, isTarget: true);
-            }
-
-            if (
-                !string.IsNullOrWhiteSpace(plan.TargetRowSourceRelativePath)
-                && ChapterArchivePath.TryResolveForMutation(
-                    library.NotUpscaledLibraryPath,
-                    plan.TargetRowSourceRelativePath,
-                    out string targetRowSourceFullPath,
-                    out _
-                )
-            )
-            {
-                AddRequest(
-                    targetRowSourceFullPath,
-                    plan.TargetRowSourceRelativePath,
-                    isTarget: false
-                );
             }
 
             // Only plans that publish upscaled content need strict upscaled target/source facts.
             // Clear/requeue plans delete outdated upscaled archives after commit and must not
             // require them to be valid or unchanged.
-            if (
-                !string.IsNullOrWhiteSpace(library.UpscaledLibraryPath)
-                && plan.UpscalePlan.Action
-                    is ChapterMergeUpscaledAction.MergeUpscaledParts
-                        or ChapterMergeUpscaledAction.RebuildUpscaledParts
+            bool buildsUpscaledPlan =
+                plan.UpscalePlan.Action
+                is ChapterMergeUpscaledAction.MergeUpscaledParts
+                    or ChapterMergeUpscaledAction.RebuildUpscaledParts;
+            IReadOnlyList<ChapterMergeArchiveRolePath> rolePaths =
+                ChapterMergeArchiveRoleResolver.ResolveRolePaths(
+                    plan,
+                    library.NotUpscaledLibraryPath,
+                    buildsUpscaledPlan ? library.UpscaledLibraryPath : null,
+                    additionalConsumedFiles: null,
+                    additionalConsumedUpscaledFiles: null,
+                    additionalRoots: normalizedIngestRoots,
+                    new ChapterMergeArchiveRoleResolverOptions
+                    {
+                        IncludeUpscaledRoles = buildsUpscaledPlan,
+                        MemberRelativePathOverride = member =>
+                            member.ChapterId is not null
+                            && memberProbeKeys.TryGetValue(
+                                member,
+                                out ChapterMergeMemberProbeKey? memberKey
+                            )
+                            && memberKey is not null
+                                ? memberKey.RelativePath
+                                : null,
+                        MemberFullPathOverride = member =>
+                            member.ChapterId is null
+                            && memberProbeKeys.TryGetValue(
+                                member,
+                                out ChapterMergeMemberProbeKey? memberKey
+                            )
+                            && memberKey is not null
+                                ? memberKey.ResolvedFullPath
+                                : null,
+                        SkipMemberSource = member => !memberProbeKeys.ContainsKey(member),
+                    }
+                );
+
+            // Add requests in the historical probe order (member sources, target, target-row
+            // source, upscaled target, upscaled member sources) so fact-dictionary merge results
+            // stay identical to the pre-resolver enumeration.
+            foreach (
+                ChapterMergeArchiveRolePath rolePath in rolePaths.OrderBy(rolePath =>
+                    ProbeRoleOrder(rolePath.Role)
+                )
             )
             {
-                string upscaledRoot = library.UpscaledLibraryPath;
-                if (
-                    !string.IsNullOrWhiteSpace(plan.TargetRelativePath)
-                    && ChapterArchivePath.TryResolveForMutation(
-                        upscaledRoot,
-                        plan.TargetRelativePath,
-                        out string upscaledTargetFullPath,
-                        out _
-                    )
-                )
+                if (string.IsNullOrWhiteSpace(rolePath.FullPath))
                 {
-                    AddRequest(
-                        upscaledTargetFullPath,
-                        relativePath: null,
-                        isTarget: true,
-                        fullPathAlias: null,
-                        isUpscaled: true
-                    );
+                    continue;
                 }
 
-                foreach (ChapterMergePlannedMember member in plan.Members.Concat(plan.NewMembers))
+                switch (rolePath.Role)
                 {
-                    if (
-                        member.IsExistingMergedMember
-                        || string.IsNullOrWhiteSpace(member.RelativePath)
-                    )
-                    {
-                        continue;
-                    }
-
-                    if (
-                        ChapterArchivePath.TryResolveForMutation(
-                            upscaledRoot,
-                            member.RelativePath,
-                            out string upscaledSourceFullPath,
-                            out _
+                    case ChapterMergeArchiveRole.MemberSource:
+                        if (
+                            rolePath.Member is not null
+                            && memberProbeKeys.TryGetValue(
+                                rolePath.Member,
+                                out ChapterMergeMemberProbeKey? memberKey
+                            )
+                            && memberKey is not null
                         )
-                    )
-                    {
+                        {
+                            AddRequest(
+                                rolePath.FullPath,
+                                memberKey.RelativePath,
+                                isTarget: false,
+                                fullPathAlias: memberKey.FullPathAlias
+                            );
+                        }
+
+                        break;
+                    case ChapterMergeArchiveRole.Target:
+                        AddRequest(rolePath.FullPath, plan.TargetRelativePath, isTarget: true);
+                        break;
+                    case ChapterMergeArchiveRole.TargetRowSource:
                         AddRequest(
-                            upscaledSourceFullPath,
+                            rolePath.FullPath,
+                            plan.TargetRowSourceRelativePath,
+                            isTarget: false
+                        );
+                        break;
+                    case ChapterMergeArchiveRole.UpscaledTarget:
+                        AddRequest(
+                            rolePath.FullPath,
+                            relativePath: null,
+                            isTarget: true,
+                            fullPathAlias: null,
+                            isUpscaled: true
+                        );
+                        break;
+                    case ChapterMergeArchiveRole.UpscaledMemberSource:
+                        AddRequest(
+                            rolePath.FullPath,
                             relativePath: null,
                             isTarget: false,
                             fullPathAlias: null,
                             isUpscaled: true
                         );
-                    }
+                        break;
                 }
             }
         }
