@@ -2488,13 +2488,31 @@ public class ChapterMergeCoordinator(
 
         OriginalArchiveIndex freshOriginals = mergeLibrarySession.Index;
 
+        var legacyGatePaths = new List<string> { existingMergedFilePath };
+        foreach (OriginalChapterPart newPart in newParts)
+        {
+            if (string.IsNullOrWhiteSpace(newPart.FileName))
+            {
+                continue;
+            }
+
+            string newPartPath = Path.Combine(seriesLibraryPath, newPart.FileName);
+            if (
+                PhysicalPathResolver.TryNormalizeFullPath(
+                    newPartPath,
+                    out string normalizedNewPartPath
+                ) && ArchiveFileSafety.IsStrictlyUnderDirectory(normalizedNewPartPath, libraryRoot)
+            )
+            {
+                legacyGatePaths.Add(normalizedNewPartPath);
+            }
+        }
+
         using IDisposable chapterLock = await ChapterArchiveWriteGate.AcquireExclusiveAsync(
-            [existingMergedFilePath],
+            legacyGatePaths,
             cancellationToken
         );
-        using IDisposable chapterPermit = ArchiveMutationPermit.CreateScope([
-            existingMergedFilePath,
-        ]);
+        using IDisposable chapterPermit = ArchiveMutationPermit.CreateScope(legacyGatePaths);
 
         OriginalArchiveIndex? lockedOriginals = await EnsureFreshUnderHeldLibraryGateAsync(
             freshOriginals,
@@ -4685,7 +4703,6 @@ public class ChapterMergeCoordinator(
                         out string upscaledTargetFullPath,
                         out _
                     )
-                    && IsEntryPresent(upscaledTargetFullPath)
                 )
                 {
                     AddRequest(
@@ -4713,7 +4730,7 @@ public class ChapterMergeCoordinator(
                             member.RelativePath,
                             out string upscaledSourceFullPath,
                             out _
-                        ) && IsEntryPresent(upscaledSourceFullPath)
+                        )
                     )
                     {
                         AddRequest(
@@ -5791,9 +5808,8 @@ public class ChapterMergeCoordinator(
                     AdditionalConsumedUpscaledFiles = additionalUpscaled,
                 };
 
-                string[] chapterWritePaths = string.IsNullOrWhiteSpace(upscaledTargetFullPath)
-                    ? [targetFullPath]
-                    : [targetFullPath, upscaledTargetFullPath];
+                IReadOnlyList<string> chapterWritePaths =
+                    ChapterMergeJournaledWriter.CollectExclusiveWritePaths(request);
                 using IDisposable chapterGate = await ChapterArchiveWriteGate.AcquireExclusiveAsync(
                     chapterWritePaths,
                     cancellationToken

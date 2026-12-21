@@ -120,9 +120,31 @@ public static class ChapterMergeJournaledWriter
         public int OldEnd { get; init; }
         public string? RawComicInfoXml { get; init; }
         public ExtractedMetadata? Metadata { get; init; }
+        public IReadOnlyList<string>? SourcePageNames { get; init; }
         public string? UpscaledSourceFullPath { get; set; }
         public string? UpscaledContentHash { get; set; }
+        public IReadOnlyList<string>? UpscaledSourcePageNames { get; set; }
         public int UpscaledImageCount { get; set; }
+    }
+
+    private static readonly AsyncLocal<Action<ChapterMergeWriteRequest>?> AfterJournaledSourcePreflightHookForTest =
+        new();
+
+    internal static IDisposable BeginAfterJournaledSourcePreflightHookForTest(
+        Action<ChapterMergeWriteRequest> hook
+    )
+    {
+        ArgumentNullException.ThrowIfNull(hook);
+        Action<ChapterMergeWriteRequest>? previous = AfterJournaledSourcePreflightHookForTest.Value;
+        AfterJournaledSourcePreflightHookForTest.Value = hook;
+        return new AfterJournaledSourcePreflightHookScope(previous);
+    }
+
+    private sealed class AfterJournaledSourcePreflightHookScope(
+        Action<ChapterMergeWriteRequest>? previous
+    ) : IDisposable
+    {
+        public void Dispose() => AfterJournaledSourcePreflightHookForTest.Value = previous;
     }
 
     public static async Task<ChapterMergeWriteResult> WriteAsync(
@@ -468,10 +490,12 @@ public static class ChapterMergeJournaledWriter
 
         await ChapterMergeJournal.WriteAsync(journalPath, record, cancellationToken);
         bool journalCreated = true;
+        bool publishPhaseStarted = false;
         AtomicFileReplacement? normalReplacement = null;
         AtomicFileReplacement? upscaledReplacement = null;
         try
         {
+            AfterJournaledSourcePreflightHookForTest.Value?.Invoke(request);
             normalReplacement = AtomicFileReplacement.BeginWithTempPath(
                 targetFullPath,
                 stagingTempPath,
@@ -533,6 +557,26 @@ public static class ChapterMergeJournaledWriter
                 );
             }
 
+            await VerifyTargetArchiveAfterBuildAsync(
+                targetFullPath,
+                targetEntryExists,
+                targetPreHash,
+                upscaled: false,
+                cancellationToken
+            );
+            if (buildUpscaled && upscaledTargetFullPath is not null)
+            {
+                await VerifyTargetArchiveAfterBuildAsync(
+                    upscaledTargetFullPath,
+                    upscaledTargetPreExisted,
+                    upscaledPreHash,
+                    upscaled: true,
+                    cancellationToken
+                );
+            }
+
+            await VerifyBuildSourcesUnchangedAsync(descriptors, buildUpscaled, cancellationToken);
+
             await ChapterMergeJournal.UpdatePhaseAsync(
                 journalPath,
                 ChapterMergeJournalPhase.Prepared,
@@ -553,6 +597,7 @@ public static class ChapterMergeJournaledWriter
                 cancellationToken: cancellationToken
             );
 
+            publishPhaseStarted = true;
             if (targetEntryExists)
             {
                 MoveFileToBackup(request.FileSystem, targetFullPath, backupPath, cancellationToken);
@@ -770,6 +815,27 @@ public static class ChapterMergeJournaledWriter
                         journalPath,
                         recovery.Reason
                     );
+
+                    if (!publishPhaseStarted && File.Exists(journalPath))
+                    {
+                        // This process has not started moving or publishing the target (only the
+                        // journal and staging temp were created). If an external target swap made
+                        // the generic rollback leave the journal for attention, removing the
+                        // journal and staging temp is still safe: no target, backup or database
+                        // state was changed. Anything after this point keeps the journal.
+                        try
+                        {
+                            ChapterMergeJournal.Delete(journalPath);
+                        }
+                        catch (Exception deleteEx)
+                        {
+                            logger.LogWarning(
+                                deleteEx,
+                                "Could not remove pre-publish merge journal {JournalPath} after rollback needed attention.",
+                                journalPath
+                            );
+                        }
+                    }
                 }
             }
 
@@ -1358,6 +1424,7 @@ public static class ChapterMergeJournaledWriter
                     IsExistingMergedMember = false,
                     SourceFullPath = sourceFullPath,
                     ContentHash = hash,
+                    SourcePageNames = pages,
                     ImageCount = pages.Count,
                     RawComicInfoXml = rawXml,
                     Metadata = metadata,
@@ -1573,6 +1640,256 @@ public static class ChapterMergeJournaledWriter
         string.IsNullOrWhiteSpace(relativePath)
             ? string.Empty
             : relativePath.Replace('\\', '/').Trim('/');
+
+    /// <summary>
+    ///     Computes every archive path the journaled writer may read, stage, back up or consume for
+    ///     <paramref name="request" /> so the caller can hold the chapter write gate and mutation
+    ///     permit across all merge sources as well as the targets. Paths the writer would refuse
+    ///     as unresolved or outside the allowed roots are skipped here; the writer still refuses
+    ///     them before any mutation.
+    /// </summary>
+    internal static IReadOnlyList<string> CollectExclusiveWritePaths(
+        ChapterMergeWriteRequest request
+    )
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        List<string> additionalRoots = NormalizeAdditionalRoots(request);
+        var paths = new List<string>();
+        void AddNormalized(string? path)
+        {
+            if (
+                !string.IsNullOrWhiteSpace(path)
+                && PhysicalPathResolver.TryNormalizeFullPath(path, out string normalized)
+            )
+            {
+                paths.Add(normalized);
+            }
+        }
+
+        AddNormalized(request.TargetFullPath);
+        AddNormalized(request.UpscaledTargetFullPath);
+
+        foreach (
+            ChapterMergePlannedMember member in request.Plan.Members.Concat(request.Plan.NewMembers)
+        )
+        {
+            if (member.IsExistingMergedMember)
+            {
+                continue;
+            }
+
+            (string? normalSource, string? _) = ResolveSourcePath(
+                request.LibraryRoot,
+                member.RelativePath,
+                member.SourceFullPath,
+                additionalRoots
+            );
+            AddNormalized(normalSource);
+
+            if (
+                !string.IsNullOrWhiteSpace(request.UpscaledLibraryRoot)
+                && !string.IsNullOrWhiteSpace(member.RelativePath)
+                && ChapterArchivePath.TryResolveForMutation(
+                    request.UpscaledLibraryRoot,
+                    member.RelativePath,
+                    out string upscaledSource,
+                    out _
+                )
+            )
+            {
+                AddNormalized(upscaledSource);
+            }
+        }
+
+        (string? targetRowSource, string? _) = ResolveSourcePath(
+            request.LibraryRoot,
+            request.Plan.TargetRowSourceRelativePath,
+            request.Plan.TargetRowSourceFullPath,
+            additionalRoots
+        );
+        AddNormalized(targetRowSource);
+
+        foreach (ChapterMergeConsumedFileCandidate candidate in request.AdditionalConsumedFiles)
+        {
+            if (
+                !string.IsNullOrWhiteSpace(candidate.FullPath)
+                && PhysicalPathResolver.TryNormalizeFullPath(
+                    candidate.FullPath,
+                    out string normalized
+                )
+                && IsUnderAllowedRoots(normalized, request.LibraryRoot, additionalRoots)
+            )
+            {
+                paths.Add(normalized);
+            }
+        }
+
+        foreach (
+            ChapterMergeConsumedFileCandidate candidate in request.AdditionalConsumedUpscaledFiles
+        )
+        {
+            if (
+                !string.IsNullOrWhiteSpace(request.UpscaledLibraryRoot)
+                && !string.IsNullOrWhiteSpace(candidate.FullPath)
+                && PhysicalPathResolver.TryNormalizeFullPath(
+                    candidate.FullPath,
+                    out string normalized
+                )
+                && IsUnderAllowedRoots(normalized, request.UpscaledLibraryRoot, additionalRoots)
+            )
+            {
+                paths.Add(normalized);
+            }
+        }
+
+        return paths;
+    }
+
+    private static async Task VerifyCopySourceAsync(
+        SourceDescriptor descriptor,
+        string sourcePath,
+        bool upscaled,
+        bool validatePages,
+        string stage,
+        CancellationToken cancellationToken
+    )
+    {
+        string label = upscaled ? "upscaled source archive" : "source archive";
+        string? expectedHash = upscaled ? descriptor.UpscaledContentHash : descriptor.ContentHash;
+        if (string.IsNullOrWhiteSpace(expectedHash))
+        {
+            throw new InvalidOperationException(
+                $"Refusing to merge '{sourcePath}': no verified preflight hash is available for the {label}. No files were changed."
+            );
+        }
+
+        if (!PathEntryExists(sourcePath) || PathEntryIsSymlink(sourcePath))
+        {
+            throw new InvalidOperationException(
+                $"Refusing to merge '{sourcePath}': the {label} changed after planning ({stage}: missing or symbolic link). No files were changed."
+            );
+        }
+
+        string actualHash = await ContentHash.ComputeSha256HexAsync(sourcePath, cancellationToken);
+        if (!ContentHash.Matches(expectedHash, actualHash))
+        {
+            throw new InvalidOperationException(
+                $"Refusing to merge '{sourcePath}': the {label} changed after planning ({stage}: expected hash {expectedHash}, actual {actualHash}). No files were changed."
+            );
+        }
+
+        if (!validatePages)
+        {
+            return;
+        }
+
+        List<string> pages = ReadImagePageNames(sourcePath);
+        int expectedCount =
+            descriptor.PlannedPart.EndPageIndex - descriptor.PlannedPart.StartPageIndex + 1;
+        if (pages.Count != expectedCount)
+        {
+            throw new InvalidOperationException(
+                $"Refusing to merge '{sourcePath}': the {label} has {pages.Count} pages but the plan expects {expectedCount} ({stage}). No files were changed."
+            );
+        }
+
+        IReadOnlyList<string>? expectedPages = upscaled
+            ? descriptor.UpscaledSourcePageNames
+            : descriptor.SourcePageNames;
+        if (
+            expectedPages is not null
+            && !expectedPages.SequenceEqual(pages, StringComparer.Ordinal)
+        )
+        {
+            throw new InvalidOperationException(
+                $"Refusing to merge '{sourcePath}': the {label} page names changed after planning ({stage}: expected [{string.Join(", ", expectedPages)}], actual [{string.Join(", ", pages)}]). No files were changed."
+            );
+        }
+    }
+
+    private static async Task VerifyTargetArchiveAfterBuildAsync(
+        string targetPath,
+        bool expectedExists,
+        string? expectedPreHash,
+        bool upscaled,
+        CancellationToken cancellationToken
+    )
+    {
+        string label = upscaled ? "upscaled target archive" : "target archive";
+        bool exists = PathEntryExists(targetPath);
+        if (!expectedExists)
+        {
+            if (exists)
+            {
+                throw new InvalidOperationException(
+                    $"Refusing to merge '{targetPath}': the {label} appeared after planning. No files were changed."
+                );
+            }
+
+            return;
+        }
+
+        if (!exists || PathEntryIsSymlink(targetPath))
+        {
+            throw new InvalidOperationException(
+                $"Refusing to merge '{targetPath}': the {label} is missing or is a symbolic link after planning. No files were changed."
+            );
+        }
+
+        if (string.IsNullOrWhiteSpace(expectedPreHash))
+        {
+            throw new InvalidOperationException(
+                $"Refusing to merge '{targetPath}': no verified preflight hash is available for the {label}. No files were changed."
+            );
+        }
+
+        string actualHash = await ContentHash.ComputeSha256HexAsync(targetPath, cancellationToken);
+        if (!ContentHash.Matches(expectedPreHash, actualHash))
+        {
+            throw new InvalidOperationException(
+                $"Refusing to merge '{targetPath}': the {label} changed after planning (expected pre-hash {expectedPreHash}, actual {actualHash}). No files were changed."
+            );
+        }
+    }
+
+    private static async Task VerifyBuildSourcesUnchangedAsync(
+        IEnumerable<SourceDescriptor> descriptors,
+        bool buildUpscaled,
+        CancellationToken cancellationToken
+    )
+    {
+        foreach (SourceDescriptor descriptor in descriptors)
+        {
+            if (descriptor.IsExistingMergedMember)
+            {
+                continue;
+            }
+
+            if (!string.IsNullOrWhiteSpace(descriptor.SourceFullPath))
+            {
+                await VerifyCopySourceAsync(
+                    descriptor,
+                    descriptor.SourceFullPath!,
+                    upscaled: false,
+                    validatePages: false,
+                    stage: "before publish",
+                    cancellationToken
+                );
+            }
+
+            if (buildUpscaled && !string.IsNullOrWhiteSpace(descriptor.UpscaledSourceFullPath))
+            {
+                await VerifyCopySourceAsync(
+                    descriptor,
+                    descriptor.UpscaledSourceFullPath!,
+                    upscaled: true,
+                    validatePages: false,
+                    stage: "before publish",
+                    cancellationToken
+                );
+            }
+        }
+    }
 
     private static async Task<UpscaledPreflightResult> TryPreflightUpscaledAsync(
         ChapterMergeWriteRequest request,
@@ -1810,6 +2127,7 @@ public static class ChapterMergeJournaledWriter
 
             descriptor.UpscaledSourceFullPath = upscaledSource;
             descriptor.UpscaledContentHash = hash;
+            descriptor.UpscaledSourcePageNames = upscaledPages;
             descriptor.UpscaledImageCount = upscaledPages.Count;
         }
 
@@ -2353,41 +2671,61 @@ public static class ChapterMergeJournaledWriter
                 continue;
             }
 
-            string sourcePath =
-                upscaled && descriptor.UpscaledSourceFullPath is not null
-                    ? descriptor.UpscaledSourceFullPath
-                    : descriptor.SourceFullPath
-                        ?? throw new InvalidOperationException(
-                            $"Merge source for '{descriptor.Member.FileName}' is missing."
-                        );
-            await using ZipArchive partArchive = await ZipFile.OpenReadAsync(
+            bool usesUpscaledSource = upscaled && descriptor.UpscaledSourceFullPath is not null;
+            string sourcePath = usesUpscaledSource
+                ? descriptor.UpscaledSourceFullPath!
+                : descriptor.SourceFullPath
+                    ?? throw new InvalidOperationException(
+                        $"Merge source for '{descriptor.Member.FileName}' is missing."
+                    );
+            await VerifyCopySourceAsync(
+                descriptor,
                 sourcePath,
+                usesUpscaledSource,
+                validatePages: true,
+                stage: "before copy",
                 cancellationToken
             );
-            List<ZipArchiveEntry> partPages = partArchive
-                .Entries.Where(e =>
-                    !e.FullName.EndsWith('/') && ImageConstants.IsSupportedImageFileName(e.Name)
-                )
-                .OrderBy(e => e.Name, new NaturalStringComparer())
-                .ToList();
+
             int expectedCount =
                 descriptor.PlannedPart.EndPageIndex - descriptor.PlannedPart.StartPageIndex + 1;
-            if (partPages.Count != expectedCount)
             {
-                throw new InvalidOperationException(
-                    $"Merge source '{sourcePath}' has {partPages.Count} pages, expected {expectedCount}."
+                await using ZipArchive partArchive = await ZipFile.OpenReadAsync(
+                    sourcePath,
+                    cancellationToken
                 );
+                List<ZipArchiveEntry> partPages = partArchive
+                    .Entries.Where(e =>
+                        !e.FullName.EndsWith('/') && ImageConstants.IsSupportedImageFileName(e.Name)
+                    )
+                    .OrderBy(e => e.Name, new NaturalStringComparer())
+                    .ToList();
+                if (partPages.Count != expectedCount)
+                {
+                    throw new InvalidOperationException(
+                        $"Merge source '{sourcePath}' has {partPages.Count} pages, expected {expectedCount}."
+                    );
+                }
+
+                foreach (ZipArchiveEntry entry in partPages)
+                {
+                    string newName = $"{pageCounter:D4}{Path.GetExtension(entry.Name)}";
+                    ZipArchiveEntry newEntry = staging.CreateEntry(newName);
+                    await using Stream source = await entry.OpenAsync(cancellationToken);
+                    await using Stream target = await newEntry.OpenAsync(cancellationToken);
+                    await source.CopyToAsync(target, cancellationToken);
+                    pageCounter++;
+                }
             }
 
-            foreach (ZipArchiveEntry entry in partPages)
-            {
-                string newName = $"{pageCounter:D4}{Path.GetExtension(entry.Name)}";
-                ZipArchiveEntry newEntry = staging.CreateEntry(newName);
-                await using Stream source = await entry.OpenAsync(cancellationToken);
-                await using Stream target = await newEntry.OpenAsync(cancellationToken);
-                await source.CopyToAsync(target, cancellationToken);
-                pageCounter++;
-            }
+            await VerifyCopySourceAsync(
+                descriptor,
+                sourcePath,
+                usesUpscaledSource,
+                validatePages: false,
+                stage: "after copy",
+                cancellationToken
+            );
         }
     }
 
@@ -2456,25 +2794,46 @@ public static class ChapterMergeJournaledWriter
             }
             else
             {
-                string? firstSource = descriptors
-                    .FirstOrDefault(d => !d.IsExistingMergedMember && d.SourceFullPath is not null)
-                    ?.SourceFullPath;
-                if (firstSource is not null)
+                SourceDescriptor? firstDescriptor = descriptors.FirstOrDefault(d =>
+                    !d.IsExistingMergedMember && d.SourceFullPath is not null
+                );
+                if (firstDescriptor is not null)
                 {
-                    await using ZipArchive firstArchive = await ZipFile.OpenReadAsync(
+                    string firstSource = firstDescriptor.SourceFullPath!;
+                    await VerifyCopySourceAsync(
+                        firstDescriptor,
                         firstSource,
+                        upscaled: false,
+                        validatePages: true,
+                        stage: "before copy",
                         cancellationToken
                     );
-                    ZipArchiveEntry? comicInfo = firstArchive.Entries.FirstOrDefault(entry =>
-                        IsComicInfoEntry(entry)
-                    );
-                    if (comicInfo is not null)
                     {
-                        ZipArchiveEntry copy = staging.CreateEntry("ComicInfo.xml");
-                        await using Stream source = await comicInfo.OpenAsync(cancellationToken);
-                        await using Stream target = await copy.OpenAsync(cancellationToken);
-                        await source.CopyToAsync(target, cancellationToken);
+                        await using ZipArchive firstArchive = await ZipFile.OpenReadAsync(
+                            firstSource,
+                            cancellationToken
+                        );
+                        ZipArchiveEntry? comicInfo = firstArchive.Entries.FirstOrDefault(entry =>
+                            IsComicInfoEntry(entry)
+                        );
+                        if (comicInfo is not null)
+                        {
+                            ZipArchiveEntry copy = staging.CreateEntry("ComicInfo.xml");
+                            await using Stream source = await comicInfo.OpenAsync(
+                                cancellationToken
+                            );
+                            await using Stream target = await copy.OpenAsync(cancellationToken);
+                            await source.CopyToAsync(target, cancellationToken);
+                        }
                     }
+                    await VerifyCopySourceAsync(
+                        firstDescriptor,
+                        firstSource,
+                        upscaled: false,
+                        validatePages: false,
+                        stage: "after copy",
+                        cancellationToken
+                    );
                 }
             }
 
@@ -2500,6 +2859,8 @@ public static class ChapterMergeJournaledWriter
 
                 var sourcePages = new List<(string Name, Func<Task<Stream>> Open)>();
                 ZipArchive? partArchive = null;
+                string? verifiedSourcePath = null;
+                bool verifiedSourceUpscaled = false;
                 try
                 {
                     if (descriptor.IsExistingMergedMember)
@@ -2526,13 +2887,24 @@ public static class ChapterMergeJournaledWriter
                     }
                     else
                     {
-                        string sourcePath =
-                            upscaled && descriptor.UpscaledSourceFullPath is not null
-                                ? descriptor.UpscaledSourceFullPath
-                                : descriptor.SourceFullPath
-                                    ?? throw new InvalidOperationException(
-                                        $"Merge source for '{descriptor.Member.FileName}' is missing."
-                                    );
+                        bool usesUpscaledSource =
+                            upscaled && descriptor.UpscaledSourceFullPath is not null;
+                        string sourcePath = usesUpscaledSource
+                            ? descriptor.UpscaledSourceFullPath!
+                            : descriptor.SourceFullPath
+                                ?? throw new InvalidOperationException(
+                                    $"Merge source for '{descriptor.Member.FileName}' is missing."
+                                );
+                        verifiedSourcePath = sourcePath;
+                        verifiedSourceUpscaled = usesUpscaledSource;
+                        await VerifyCopySourceAsync(
+                            descriptor,
+                            sourcePath,
+                            usesUpscaledSource,
+                            validatePages: true,
+                            stage: "before copy",
+                            cancellationToken
+                        );
                         partArchive = await ZipFile.OpenReadAsync(sourcePath, cancellationToken);
                         List<ZipArchiveEntry> partPages = partArchive
                             .Entries.Where(e =>
@@ -2582,6 +2954,18 @@ public static class ChapterMergeJournaledWriter
                     {
                         await partArchive.DisposeAsync();
                     }
+                }
+
+                if (verifiedSourcePath is not null)
+                {
+                    await VerifyCopySourceAsync(
+                        descriptor,
+                        verifiedSourcePath,
+                        verifiedSourceUpscaled,
+                        validatePages: false,
+                        stage: "after copy",
+                        cancellationToken
+                    );
                 }
             }
         }

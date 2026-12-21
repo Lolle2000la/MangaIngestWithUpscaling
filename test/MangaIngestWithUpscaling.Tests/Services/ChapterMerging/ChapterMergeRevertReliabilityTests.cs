@@ -1325,6 +1325,8 @@ public class ChapterMergeRevertReliabilityTests : IAsyncDisposable
             [("0000.png", "u1"u8.ToArray()), ("0001.png", "u2"u8.ToArray())],
             null
         );
+        byte[] mergedBefore = await File.ReadAllBytesAsync(mergedPath, ct);
+        byte[] upscaledMergedBefore = await File.ReadAllBytesAsync(upscaledMergedPath, ct);
 
         await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
         Chapter loaded = await db
@@ -1350,16 +1352,104 @@ public class ChapterMergeRevertReliabilityTests : IAsyncDisposable
             revertService.RevertMergedChapterAsync(loaded, ct)
         );
 
-        // The metadata write changed archive bytes before the journal hash update; recovery must
-        // refuse to silently roll back or advance over the mismatched files.
-        Assert.True(File.Exists(mergedPath));
-        Assert.True(File.Exists(upscaledMergedPath));
+        // The metadata write changed the first restored upscaled archive before the journal hash
+        // update, then threw. Every restored part stays readable and uncorrupted, the unmodified
+        // part still matches its journal hash, and the mutated part's recorded hash no longer
+        // matches its bytes.
+        string restoredNormal1 = Path.Combine(seriesDir, "Chapter 20.1.cbz");
+        string restoredNormal2 = Path.Combine(seriesDir, "Chapter 20.2.cbz");
+        string restoredUpscaled1 = Path.Combine(upscaledSeriesDir, "Chapter 20.1.cbz");
+        string restoredUpscaled2 = Path.Combine(upscaledSeriesDir, "Chapter 20.2.cbz");
+        AssertCbzContains(restoredNormal1, [("0000.png", "n1"u8.ToArray())]);
+        AssertCbzContains(restoredNormal2, [("0001.png", "n2"u8.ToArray())]);
+        AssertCbzContains(restoredUpscaled1, [("0000.png", "u1"u8.ToArray())]);
+        AssertCbzContains(restoredUpscaled2, [("0001.png", "u2"u8.ToArray())]);
+        AssertCbzHasUpscalerJson(restoredUpscaled1);
+        using (ZipArchive untouchedUpscaled = ZipFile.OpenRead(restoredUpscaled2))
+        {
+            Assert.Null(untouchedUpscaled.GetEntry("upscaler.json"));
+        }
+
+        Assert.Equal(mergedBefore, await File.ReadAllBytesAsync(mergedPath, ct));
+        Assert.Equal(upscaledMergedBefore, await File.ReadAllBytesAsync(upscaledMergedPath, ct));
         string journalPath = Assert.Single(
             ChapterMergeJournal.EnumerateJournalFiles(_notUpscaledRoot)
         );
         ChapterMergeJournalReadResult read = await ChapterMergeJournal.ReadAsync(journalPath, ct);
         Assert.Equal(ChapterMergeJournalReadStatus.Valid, read.Status);
+        Assert.NotNull(read.Record);
+        ChapterMergeJournalRevertFiles revert = Assert.IsType<ChapterMergeJournalRevertFiles>(
+            read.Record!.Revert
+        );
+        StringComparison pathComparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+        ChapterMergeJournalConsumedFile mutatedEntry = revert.RestoredUpscaledParts.Single(entry =>
+            string.Equals(entry.FullPath, restoredUpscaled1, pathComparison)
+        );
+        ChapterMergeJournalConsumedFile untouchedEntry = revert.RestoredUpscaledParts.Single(
+            entry => string.Equals(entry.FullPath, restoredUpscaled2, pathComparison)
+        );
+        string mutatedActualHash = await ContentHash.ComputeSha256HexAsync(restoredUpscaled1, ct);
+        Assert.False(ContentHash.Matches(mutatedEntry.ContentHash, mutatedActualHash));
+        Assert.True(
+            ContentHash.Matches(
+                untouchedEntry.ContentHash,
+                await ContentHash.ComputeSha256HexAsync(restoredUpscaled2, ct)
+            )
+        );
+
+        byte[] restoredNormal1Bytes = await File.ReadAllBytesAsync(restoredNormal1, ct);
+        byte[] restoredNormal2Bytes = await File.ReadAllBytesAsync(restoredNormal2, ct);
+        byte[] restoredUpscaled1Bytes = await File.ReadAllBytesAsync(restoredUpscaled1, ct);
+        byte[] restoredUpscaled2Bytes = await File.ReadAllBytesAsync(restoredUpscaled2, ct);
         await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        ChapterMergeDbCommitState witness = await ChapterMergePendingRecovery.GetDbCommitStateAsync(
+            verify,
+            read.Record,
+            ct
+        );
+        Assert.Equal(ChapterMergeDbCommitState.NotCommitted, witness);
+        ChapterMergeRecoveryMutationGuard recoveryGuard =
+            ChapterMergeRecoveryMutationGuard.CreateForLibrary(
+                verify,
+                loaded.Manga.Library,
+                heldBatch: null,
+                NullLogger.Instance
+            );
+        ChapterMergeRecoveryResult recovery = await ChapterMergeJournalRecovery.RecoverAsync(
+            journalPath,
+            (_, _) => Task.FromResult(witness),
+            heldBatch: null,
+            NullLogger.Instance,
+            ct,
+            mutationGuard: recoveryGuard
+        );
+        Assert.Equal(ChapterMergeRecoveryOutcome.NeedsAttention, recovery.Outcome);
+        Assert.False(recovery.DbCommitted);
+        Assert.Contains(
+            $"restored part '{restoredUpscaled1}'",
+            recovery.Reason ?? string.Empty,
+            StringComparison.Ordinal
+        );
+        Assert.Contains(
+            "changed since this attempt published it",
+            recovery.Reason ?? string.Empty,
+            StringComparison.Ordinal
+        );
+
+        // Recovery refused to silently roll back or roll forward over the mismatched files.
+        Assert.True(File.Exists(journalPath));
+        Assert.Equal(
+            ChapterMergeJournalReadStatus.Valid,
+            (await ChapterMergeJournal.ReadAsync(journalPath, ct)).Status
+        );
+        Assert.Equal(mergedBefore, await File.ReadAllBytesAsync(mergedPath, ct));
+        Assert.Equal(upscaledMergedBefore, await File.ReadAllBytesAsync(upscaledMergedPath, ct));
+        Assert.Equal(restoredNormal1Bytes, await File.ReadAllBytesAsync(restoredNormal1, ct));
+        Assert.Equal(restoredNormal2Bytes, await File.ReadAllBytesAsync(restoredNormal2, ct));
+        Assert.Equal(restoredUpscaled1Bytes, await File.ReadAllBytesAsync(restoredUpscaled1, ct));
+        Assert.Equal(restoredUpscaled2Bytes, await File.ReadAllBytesAsync(restoredUpscaled2, ct));
         Assert.True(await verify.Chapters.AnyAsync(c => c.Id == mergedRow.Id, ct));
         Assert.Equal(1, await verify.Chapters.CountAsync(c => c.MangaId == manga.Id, ct));
     }
