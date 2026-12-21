@@ -1928,7 +1928,426 @@ public class ChapterListMergingTests : BunitContext
         _subFileSystem.DidNotReceive().Move(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<bool>());
     }
 
+    [Fact]
+    public async Task ChapterList_InlineRename_ShowsBusyAndCancelWhileChangerBlocked()
+    {
+        (Manga manga, Library library, List<Chapter> chapters) = await CreateTestDataAsync();
+        _subMetadataHandler
+            .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
+            .Returns(Task.FromResult(new ExtractedMetadata("Test Series", "Test Chapter", "1")));
+        _subMergeCoordinator
+            .GetPossibleMergeActionsAsync(
+                Arg.Any<List<Chapter>>(),
+                Arg.Any<bool>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(new MergeActionInfo());
+
+        var started = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var release = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        CancellationToken capturedToken = default;
+        _subMangaMetadataChanger
+            .ChangeChapterTitle(Arg.Any<Chapter>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(call =>
+            {
+                capturedToken = call.ArgAt<CancellationToken>(2);
+                started.TrySetResult(true);
+                return release.Task;
+            });
+
+        IRenderedComponent<ChapterList> component = RenderComponentWithProviders<ChapterList>(
+            parameters => parameters.Add(p => p.Manga, manga)
+        );
+        await BeginInlineTitleEditCommitAsync(component, "Renamed Chapter");
+
+        component.WaitForAssertion(
+            () =>
+            {
+                Assert.True(started.Task.IsCompletedSuccessfully);
+                Assert.Contains("Renaming Chapter 1.1.cbz...", component.Markup);
+                Assert.NotEmpty(component.FindComponents<MudProgressLinear>());
+                Assert.Contains(component.FindAll("button"), b => b.TextContent.Contains("Cancel"));
+                Assert.False(capturedToken.IsCancellationRequested);
+            },
+            TimeSpan.FromSeconds(10)
+        );
+
+        release.TrySetResult(true);
+
+        component.WaitForAssertion(
+            () =>
+            {
+                Assert.Empty(component.FindComponents<MudProgressLinear>());
+                Assert.DoesNotContain(component.FindAll("button"), b =>
+                    b.TextContent.Contains("Cancel")
+                );
+                Assert.Contains(component.FindAll("td"), td =>
+                    td.TextContent.Contains("Renamed Chapter")
+                );
+            },
+            TimeSpan.FromSeconds(10)
+        );
+    }
+
+    [Fact]
+    public async Task ChapterList_InlineRename_CancelCancelsTokenAndShowsWarningNotError()
+    {
+        (Manga manga, Library library, List<Chapter> chapters) = await CreateTestDataAsync();
+        _subMetadataHandler
+            .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
+            .Returns(Task.FromResult(new ExtractedMetadata("Test Series", "Test Chapter", "1")));
+        _subMergeCoordinator
+            .GetPossibleMergeActionsAsync(
+                Arg.Any<List<Chapter>>(),
+                Arg.Any<bool>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(new MergeActionInfo());
+
+        var started = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        CancellationToken capturedToken = default;
+        _subMangaMetadataChanger
+            .ChangeChapterTitle(Arg.Any<Chapter>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(async call =>
+            {
+                capturedToken = call.ArgAt<CancellationToken>(2);
+                started.TrySetResult(true);
+                await Task.Delay(Timeout.Infinite, capturedToken);
+            });
+
+        IRenderedComponent<ChapterList> component = RenderComponentWithProviders<ChapterList>(
+            parameters => parameters.Add(p => p.Manga, manga)
+        );
+        await BeginInlineTitleEditCommitAsync(component, "Renamed Chapter");
+
+        component.WaitForAssertion(
+            () =>
+            {
+                Assert.True(started.Task.IsCompletedSuccessfully);
+                Assert.Contains(component.FindAll("button"), b => b.TextContent.Contains("Cancel"));
+            },
+            TimeSpan.FromSeconds(10)
+        );
+
+        IElement cancelButton = component
+            .FindAll("button")
+            .First(b => b.TextContent.Contains("Cancel"));
+        await component.InvokeAsync(() => cancelButton.Click(new MouseEventArgs()));
+
+        component.WaitForAssertion(
+            () =>
+            {
+                Assert.True(capturedToken.IsCancellationRequested);
+                Assert.Empty(component.FindComponents<MudProgressLinear>());
+                Assert.DoesNotContain(component.FindAll("button"), b =>
+                    b.TextContent.Contains("Cancel")
+                );
+                _subSnackbar.Received(1).Add("Chapter rename cancelled.", Severity.Warning);
+            },
+            TimeSpan.FromSeconds(10)
+        );
+
+        // The persisted metadata is unchanged, so refreshing from disk must restore the editor
+        // fields to the old values rather than leaving the cancelled edit ("Renamed Chapter") or
+        // claiming a rollback that never read the source.
+        IReadOnlyList<IRenderedComponent<MudInput<string>>> inputs = await EnterInlineEditAsync(
+            component
+        );
+        Assert.Equal("Test Chapter", GetMudInputValue(inputs[0]));
+        Assert.Equal("Chapter 1.1", GetMudInputValue(inputs[1]));
+        await _subMetadataHandler
+            .Received(2)
+            .GetSeriesAndTitleFromComicInfoAsync(
+                Arg.Is<string>(path => path.EndsWith("Chapter 1.1.cbz"))
+            );
+        _subSnackbar
+            .DidNotReceive()
+            .Add(Arg.Any<string>(), Severity.Error, Arg.Any<Action<SnackbarOptions>?>());
+    }
+
+    [Fact]
+    public async Task ChapterList_InlineRename_CancelAfterPersistedMetadataChangeShowsPersistedTitle()
+    {
+        (Manga manga, Library library, List<Chapter> chapters) = await CreateTestDataAsync();
+        bool persistedMetadataCommitted = false;
+        _subMetadataHandler
+            .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
+            .Returns(_ =>
+                Task.FromResult(
+                    new ExtractedMetadata(
+                        "Test Series",
+                        persistedMetadataCommitted ? "Persisted Chapter Title" : "Test Chapter",
+                        "1"
+                    )
+                )
+            );
+        _subMergeCoordinator
+            .GetPossibleMergeActionsAsync(
+                Arg.Any<List<Chapter>>(),
+                Arg.Any<bool>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(new MergeActionInfo());
+
+        var started = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        _subMangaMetadataChanger
+            .ChangeChapterTitle(Arg.Any<Chapter>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(async call =>
+            {
+                CancellationToken token = call.ArgAt<CancellationToken>(2);
+                started.TrySetResult(true);
+                try
+                {
+                    await Task.Delay(Timeout.Infinite, token);
+                }
+                catch (OperationCanceledException)
+                {
+                    // Simulate the changer having already written the original archive metadata
+                    // before cancellation.
+                    persistedMetadataCommitted = true;
+                    throw;
+                }
+            });
+
+        IRenderedComponent<ChapterList> component = RenderComponentWithProviders<ChapterList>(
+            parameters => parameters.Add(p => p.Manga, manga)
+        );
+        await BeginInlineTitleEditCommitAsync(component, "Renamed Chapter");
+
+        component.WaitForAssertion(
+            () =>
+            {
+                Assert.True(started.Task.IsCompletedSuccessfully);
+                Assert.Contains(component.FindAll("button"), b => b.TextContent.Contains("Cancel"));
+            },
+            TimeSpan.FromSeconds(10)
+        );
+
+        IElement cancelButton = component
+            .FindAll("button")
+            .First(b => b.TextContent.Contains("Cancel"));
+        await component.InvokeAsync(() => cancelButton.Click(new MouseEventArgs()));
+
+        component.WaitForAssertion(
+            () =>
+            {
+                IElement row = component
+                    .FindAll("tr")
+                    .First(tr =>
+                        tr.QuerySelectorAll("td").Any()
+                        && tr.TextContent.Contains("Chapter 1.1.cbz")
+                    );
+                Assert.Contains("Persisted Chapter Title", row.TextContent);
+                Assert.DoesNotContain("Test Chapter", row.TextContent);
+                Assert.Empty(component.FindComponents<MudProgressLinear>());
+                _subSnackbar.Received(1).Add("Chapter rename cancelled.", Severity.Warning);
+            },
+            TimeSpan.FromSeconds(10)
+        );
+
+        IReadOnlyList<IRenderedComponent<MudInput<string>>> inputs = await EnterInlineEditAsync(
+            component
+        );
+        Assert.Equal("Persisted Chapter Title", GetMudInputValue(inputs[0]));
+        _subSnackbar
+            .DidNotReceive()
+            .Add(Arg.Any<string>(), Severity.Error, Arg.Any<Action<SnackbarOptions>?>());
+    }
+
+    [Fact]
+    public async Task ChapterList_InlineFileNameRename_CancelCancelsTokenAndRestoresPersistedFields()
+    {
+        (Manga manga, Library library, List<Chapter> chapters) = await CreateTestDataAsync();
+        _subMetadataHandler
+            .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
+            .Returns(Task.FromResult(new ExtractedMetadata("Test Series", "Test Chapter", "1")));
+        _subMergeCoordinator
+            .GetPossibleMergeActionsAsync(
+                Arg.Any<List<Chapter>>(),
+                Arg.Any<bool>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(new MergeActionInfo());
+
+        var started = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        CancellationToken capturedToken = default;
+        string? capturedFileName = null;
+        _subMangaMetadataChanger
+            .RenameChapterFileAsync(
+                Arg.Any<Chapter>(),
+                Arg.Any<string>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(async call =>
+            {
+                capturedFileName = call.ArgAt<string>(1);
+                capturedToken = call.ArgAt<CancellationToken>(2);
+                started.TrySetResult(true);
+                await Task.Delay(Timeout.Infinite, capturedToken);
+                return new ChapterRenameResult(ChapterRenameStatus.Succeeded);
+            });
+
+        IRenderedComponent<ChapterList> component = RenderComponentWithProviders<ChapterList>(
+            parameters => parameters.Add(p => p.Manga, manga)
+        );
+        IReadOnlyList<IRenderedComponent<MudInput<string>>> editInputs = await EnterInlineEditAsync(
+            component
+        );
+        await component.InvokeAsync(() =>
+            editInputs[1].Instance.ValueChanged.InvokeAsync("Renamed File")
+        );
+        await CommitInlineEditAsync(component);
+
+        component.WaitForAssertion(
+            () =>
+            {
+                Assert.True(started.Task.IsCompletedSuccessfully);
+                Assert.Equal("Renamed File.cbz", capturedFileName);
+                Assert.False(capturedToken.IsCancellationRequested);
+                Assert.Contains("Renaming file Renamed File.cbz...", component.Markup);
+                Assert.NotEmpty(component.FindComponents<MudProgressLinear>());
+                Assert.Contains(component.FindAll("button"), b => b.TextContent.Contains("Cancel"));
+            },
+            TimeSpan.FromSeconds(10)
+        );
+
+        IElement cancelButton = component
+            .FindAll("button")
+            .First(b => b.TextContent.Contains("Cancel"));
+        await component.InvokeAsync(() => cancelButton.Click(new MouseEventArgs()));
+
+        component.WaitForAssertion(
+            () =>
+            {
+                Assert.True(capturedToken.IsCancellationRequested);
+                Assert.Empty(component.FindComponents<MudProgressLinear>());
+                Assert.DoesNotContain(component.FindAll("button"), b =>
+                    b.TextContent.Contains("Cancel")
+                );
+                _subSnackbar.Received(1).Add("Chapter rename cancelled.", Severity.Warning);
+            },
+            TimeSpan.FromSeconds(10)
+        );
+
+        IReadOnlyList<IRenderedComponent<MudInput<string>>> inputs = await EnterInlineEditAsync(
+            component
+        );
+        Assert.Equal("Test Chapter", GetMudInputValue(inputs[0]));
+        Assert.Equal("Chapter 1.1", GetMudInputValue(inputs[1]));
+        _subSnackbar
+            .DidNotReceive()
+            .Add(Arg.Any<string>(), Severity.Error, Arg.Any<Action<SnackbarOptions>?>());
+    }
+
+    [Fact]
+    public async Task ChapterList_DisabledParameter_DisablesRowActionsAndInlineEditing()
+    {
+        (Manga manga, Library library, List<Chapter> chapters) = await CreateTestDataAsync();
+        _subMergeCoordinator
+            .GetPossibleMergeActionsAsync(
+                Arg.Any<List<Chapter>>(),
+                Arg.Any<bool>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(new MergeActionInfo());
+
+        IRenderedComponent<ChapterList> component = RenderComponentWithProviders<ChapterList>(
+            parameters =>
+            {
+                parameters.Add(p => p.Manga, manga);
+                parameters.Add(p => p.Disabled, true);
+            }
+        );
+        component.WaitForAssertion(
+            () => Assert.NotEmpty(component.FindAll("tr")),
+            TimeSpan.FromSeconds(10)
+        );
+
+        IElement row = GetChapterRow(component);
+        IReadOnlyList<IElement> rowButtons = row.QuerySelectorAll("button").ToList();
+        Assert.NotEmpty(rowButtons);
+        Assert.All(rowButtons, button =>
+            Assert.True(
+                button.HasAttribute("disabled") || button.ClassList.Contains("mud-disabled"),
+                "Row action buttons must be disabled while ChapterList.Disabled is true"
+            )
+        );
+
+        // The pager's rows-per-page select renders one MudInput; entering row edit mode adds the
+        // title and filename editors (two more).
+        int inputsBefore = component.FindComponents<MudInput<string>>().Count;
+        await component.InvokeAsync(() => row.ClickAsync(new MouseEventArgs()));
+        Assert.Equal(inputsBefore, component.FindComponents<MudInput<string>>().Count);
+    }
+
     #region Helper Methods
+
+    private static IElement GetChapterRow(IRenderedComponent<ChapterList> component)
+    {
+        component.WaitForAssertion(
+            () =>
+                Assert.Contains(component.FindAll("tr"), row =>
+                    row.QuerySelectorAll("td").Any() && row.TextContent.Contains("Chapter 1.1.cbz")
+                ),
+            TimeSpan.FromSeconds(10)
+        );
+        return component
+            .FindAll("tr")
+            .First(tr =>
+                tr.QuerySelectorAll("td").Any() && tr.TextContent.Contains("Chapter 1.1.cbz")
+            );
+    }
+
+    private static async Task<
+        IReadOnlyList<IRenderedComponent<MudInput<string>>>
+    > EnterInlineEditAsync(IRenderedComponent<ChapterList> component)
+    {
+        IElement editableRow = GetChapterRow(component);
+        await component.InvokeAsync(() => editableRow.ClickAsync(new MouseEventArgs()));
+        component.WaitForAssertion(
+            () => Assert.True(component.FindComponents<MudInput<string>>().Count >= 2),
+            TimeSpan.FromSeconds(10)
+        );
+        return component.FindComponents<MudInput<string>>();
+    }
+
+    private static async Task CommitInlineEditAsync(IRenderedComponent<ChapterList> component)
+    {
+        IElement? commitButton = component
+            .FindAll("button")
+            .FirstOrDefault(b => b.GetAttribute("aria-label")?.Contains("Commit edit") == true);
+        Assert.NotNull(commitButton);
+        // Fire-and-forget click: the commit handler blocks until the fake changer returns.
+        await component.InvokeAsync(() => commitButton!.Click(new MouseEventArgs()));
+    }
+
+    private static string GetMudInputValue(IRenderedComponent<MudInput<string>> input)
+    {
+        IElement element = input.Find("input");
+        return element.GetAttribute("value") ?? string.Empty;
+    }
+
+    private static async Task BeginInlineTitleEditCommitAsync(
+        IRenderedComponent<ChapterList> component,
+        string newTitle
+    )
+    {
+        IReadOnlyList<IRenderedComponent<MudInput<string>>> inputs = await EnterInlineEditAsync(
+            component
+        );
+        await component.InvokeAsync(() => inputs[0].Instance.ValueChanged.InvokeAsync(newTitle));
+        await CommitInlineEditAsync(component);
+    }
 
     private sealed class RecordingLogger<T> : ILogger<T>
     {

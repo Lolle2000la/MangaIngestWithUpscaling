@@ -389,6 +389,55 @@ public class TempSiblingPathTests : IDisposable
         Assert.True(File.Exists(legacy));
     }
 
+    [Theory]
+    [InlineData(".miwu-upscale-0123456789abcdef0123456789abcdef.cbz", true)]
+    [InlineData(".miwu-upscale-0123456789abcdef0123456789abcdef.source.cbz", true)]
+    [InlineData(".miwu-staged-0123456789abcdef0123456789abcdef.cbz", false)]
+    [InlineData(".miwu-backup-0123456789abcdef0123456789abcdef.cbz", false)]
+    [InlineData("chapter.cbz", false)]
+    [InlineData(".miwu-upscale", false)]
+    public void IsUpscaleRunArtifactName_MatchesOnlyRunOwnedPrefix(string name, bool expected)
+    {
+        Assert.Equal(expected, TempSiblingPath.IsUpscaleRunArtifactName(name));
+    }
+
+    [Fact]
+    public void DeleteStaleSiblings_PreservesUpscaleRunArtifactsWithoutWarning()
+    {
+        string directory = Path.Combine(_tempRoot, "upscaled_root");
+        Directory.CreateDirectory(directory);
+        string staging = Path.Combine(
+            directory,
+            ".miwu-upscale-0123456789abcdef0123456789abcdef.cbz"
+        );
+        string snapshot = Path.Combine(
+            directory,
+            ".miwu-upscale-0123456789abcdef0123456789abcdef.source.cbz"
+        );
+        File.WriteAllText(staging, "staging");
+        File.WriteAllText(snapshot, "snapshot");
+        DateTime old = DateTime.UtcNow - TimeSpan.FromDays(2);
+        File.SetLastWriteTimeUtc(staging, old);
+        File.SetLastWriteTimeUtc(snapshot, old);
+        var logger = new CapturingLogger();
+
+        TempSiblingPath.DeleteStaleSiblings(directory, logger);
+
+        // They are private run-owned transient artifacts, never swept and never surfaced as
+        // preserved safety artifacts (an upscale may be active without holding the library gate).
+        Assert.True(File.Exists(staging));
+        Assert.True(File.Exists(snapshot));
+        Assert.Equal("staging", File.ReadAllText(staging));
+        Assert.Equal("snapshot", File.ReadAllText(snapshot));
+        Assert.DoesNotContain(logger.Entries, e =>
+            e.Level == LogLevel.Warning
+            && (
+                e.Message.Contains(staging, StringComparison.Ordinal)
+                || e.Message.Contains(snapshot, StringComparison.Ordinal)
+            )
+        );
+    }
+
     private sealed class CapturingLogger : ILogger
     {
         public List<(LogLevel Level, string Message)> Entries { get; } = [];

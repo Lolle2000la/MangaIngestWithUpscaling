@@ -308,43 +308,42 @@ public class UpscaleTask : BaseTask, IChapterTask
             }
         }
 
-        // Stage the upscaler output at a run-owned sibling path under the target directory. The
-        // upscaler never writes directly onto an existing chapter archive; the staged artifact is
-        // published through the mutation boundary below.
-        string stagingDirectory = Path.GetDirectoryName(upscaleTargetPath)
-            ?? chapter.Manga.Library.UpscaledLibraryPath!;
+        // Stage the upscaler output at a run-owned private path directly under the upscaled library
+        // root (stable across series-directory renames and on the same volume as the final path).
+        // The upscaler never writes directly onto an existing chapter archive; the staged artifact
+        // is published through the mutation boundary below. A private source snapshot lets the
+        // upscaler read stable bytes even if a rename moves the original during the long inference.
+        string upscaledRootPath = originalLibrary.UpscaledLibraryPath!;
+        string runId = Guid.NewGuid().ToString("N");
         string runStagingPath = Path.Combine(
-            stagingDirectory,
-            $".miwu-upscale-{Guid.NewGuid():N}.cbz"
+            upscaledRootPath,
+            $"{TempSiblingPath.UpscaleRunArtifactPrefix}{runId}.cbz"
         );
+        string sourceSnapshotPath = Path.Combine(
+            upscaledRootPath,
+            $"{TempSiblingPath.UpscaleRunArtifactPrefix}{runId}.source.cbz"
+        );
+        // Every private artifact path this run may touch is tracked so the finally cleanup removes
+        // leftovers at the original root and at any relocated root after a library-root change.
+        var runPrivateArtifacts = new List<string> { runStagingPath, sourceSnapshotPath };
 
         var upscaler = services.GetRequiredService<IUpscaler>();
-        string[] stagingLibraryRoots = BuildLibraryRoots(
-            originalLibrary.NotUpscaledLibraryPath,
-            originalLibrary.UpscaledLibraryPath
-        );
-        LibraryMutationBatch? stagingBatch = null;
-        bool createdStagingDirectory = false;
         try
         {
-            if (stagingLibraryRoots.Length > 0)
+            string upscalerInputPath = currentStoragePath;
+            if (preprocessed is null)
             {
-                stagingBatch = await LibraryArchiveMutationGate.AcquireBatchAsync(
-                    stagingLibraryRoots,
+                upscalerInputPath = await CreatePrivateSourceSnapshotAsync(
+                    dbContext,
+                    chapter,
+                    originalLibrary,
+                    protectedOriginals,
+                    sourceSnapshotPath,
+                    logger,
                     cancellationToken
                 );
             }
 
-            if (!Directory.Exists(stagingDirectory))
-            {
-                stagingBatch?.MarkMutationStarting();
-                fileSystem.CreateDirectory(stagingDirectory);
-                createdStagingDirectory = true;
-            }
-
-            // The run-owned staging archive is written under the upscaled library root, so the
-            // library gate is held and the mutation marked before the upscaler writes it.
-            stagingBatch?.MarkMutationStarting();
             var reporter = new Progress<UpscaleProgress>(p =>
             {
                 if (p.Total.HasValue)
@@ -363,422 +362,87 @@ public class UpscaleTask : BaseTask, IChapterTask
                 }
             });
 
-            if (preprocessed is not null)
-            {
-                await upscaler.UpscalePreprocessedAsync(
-                    preprocessed,
-                    runStagingPath,
-                    upscalerProfile,
-                    reporter,
-                    cancellationToken
-                );
-            }
-            else
-            {
-                await upscaler.Upscale(
-                    currentStoragePath,
-                    runStagingPath,
-                    upscalerProfile,
-                    reporter,
-                    cancellationToken
-                );
-            }
-
-            _ = chapterChangedNotifier.Notify(chapter, true);
-        }
-        catch (Exception ex)
-        {
-            if (targetExistedBeforeRun)
-            {
-                // Never delete a pre-existing upscaled archive because this run failed or was
-                // cancelled: it may be the user's only copy. Preserve it and let recovery decide.
-                logger.LogWarning(
-                    ex,
-                    "Upscaling chapter {ChapterId} failed or was cancelled; preserving the pre-existing upscaled archive at {UpscaledPath}.",
-                    chapter.Id,
-                    upscaleTargetPath
-                );
-            }
-            else
-            {
-                logger.LogWarning(
-                    ex,
-                    "Upscaling chapter {ChapterId} failed or was cancelled; preserving the destination {UpscaledPath} (if any) and removing only this run's staging artifact at {StagingPath}.",
-                    chapter.Id,
-                    upscaleTargetPath,
-                    runStagingPath
-                );
-            }
-
-            // Cleanup only the run-owned staging path; never delete the destination, even when it
-            // did not exist before this run (another writer may have created it while the upscale
-            // was in progress). The staging artifact and created staging directory live under the
-            // library root, so the held staging batch is marked before removing them.
-            CleanupFailedStagingArtifacts(
-                runStagingPath,
-                stagingDirectory,
-                createdStagingDirectory,
-                stagingLibraryRoots,
-                stagingBatch,
-                logger
-            );
-
-            throw;
-        }
-        finally
-        {
-            if (stagingBatch is not null)
-            {
-                await stagingBatch.DisposeAsync();
-            }
-        }
-
-        try
-        {
-            // A rename may commit before/during/after the upscale: reload to get the current row
-            // path and publish the staged output to the current canonical location through the
-            // boundary (which classifies an existing destination and backs up/replaces or preserves
-            // and stages).
-            await ReloadChapterContextAsync(dbContext, chapter, cancellationToken);
-            string? publishTarget = chapter.UpscaledFullPath;
-            Library publishLibrary = chapter.Manga?.Library ?? originalLibrary;
-            if (
-                publishTarget is null
-                || string.IsNullOrWhiteSpace(publishLibrary.UpscaledLibraryPath)
-            )
-            {
-                string reason =
-                    "The chapter has no current upscaled path or library root after upscaling.";
-                logger.LogWarning(
-                    "Upscaled chapter {ChapterId} could not be published: {Reason} Preserving all files for integrity recovery.",
-                    chapter.Id,
-                    reason
-                );
-                await TryEnqueueIntegrityRecoveryAsync(services, chapter, logger);
-                return;
-            }
-
-            if (protectedOriginals.IsStale)
-            {
-                protectedOriginals = await OriginalArchiveIndex.LoadForLibraryAsync(
-                    dbContext,
-                    publishLibrary,
-                    cancellationToken
-                );
-            }
-
-            string? publishDirectory = Path.GetDirectoryName(publishTarget);
-            bool createdPublishDirectory = false;
-            if (!string.IsNullOrEmpty(publishDirectory) && !Directory.Exists(publishDirectory))
-            {
-                string[] publishLibraryRoots = BuildLibraryRoots(
-                    publishLibrary.NotUpscaledLibraryPath,
-                    publishLibrary.UpscaledLibraryPath
-                );
-                LibraryMutationBatch? directoryBatch = null;
-                try
-                {
-                    if (publishLibraryRoots.Length > 0)
-                    {
-                        directoryBatch = await LibraryArchiveMutationGate.AcquireBatchAsync(
-                            publishLibraryRoots,
-                            cancellationToken
-                        );
-                    }
-
-                    directoryBatch?.MarkMutationStarting();
-                    fileSystem.CreateDirectory(publishDirectory);
-                    createdPublishDirectory = true;
-                }
-                finally
-                {
-                    if (directoryBatch is not null)
-                    {
-                        await directoryBatch.DisposeAsync();
-                    }
-                }
-            }
-
-            OriginalArchiveIndex publishOriginals = protectedOriginals;
-            string expectedSeries = chapter.Manga?.PrimaryTitle ?? string.Empty;
-            IReadOnlyCollection<string> publishOwnedTitles =
-                await MangaOwnership.LoadOwnedSeriesTitlesAsync(
-                    dbContext,
-                    chapter,
-                    logger,
-                    cancellationToken
-                );
-
-            async Task<ArchivePublishTargetDecision> ClassifyExistingTargetAsync(
-                string existingTarget,
-                CancellationToken classifyToken
-            )
-            {
-                await ReloadChapterContextAsync(dbContext, chapter, classifyToken);
-                string freshSeries = chapter.Manga?.PrimaryTitle ?? expectedSeries;
-                IReadOnlyCollection<string> freshOwnedTitles =
-                    await MangaOwnership.LoadOwnedSeriesTitlesAsync(
-                        dbContext,
-                        chapter,
-                        logger,
-                        classifyToken
-                    );
-                Library currentPublishLibrary = chapter.Manga?.Library ?? publishLibrary;
-                OriginalArchiveIndex freshOriginals =
-                    await OriginalArchiveIndex.LoadForLibraryAsync(
-                        dbContext,
-                        currentPublishLibrary,
-                        classifyToken
-                    );
-                (bool verified, string? failureReason) =
-                    await UpscaledChapterFileHelper.TryVerifyAdoptableTargetAsync(
-                        fileSystem,
-                        metadataHandling,
-                        logger,
-                        chapter,
-                        currentStoragePath,
-                        existingTarget,
-                        freshSeries,
-                        freshOwnedTitles,
-                        classifyToken,
-                        freshOriginals,
-                        currentStoragePath
-                    );
-                if (!verified)
-                {
-                    string reason = failureReason
-                        ?? "the existing target could not be verified as this chapter's upscaled archive";
-                    logger.LogWarning(
-                        "Existing destination {DestinationPath} for chapter {ChapterId} could not be strictly verified: {Reason}. Preserving it and staging the new output durably.",
-                        existingTarget,
-                        chapter.Id,
-                        reason
-                    );
-                    return ArchivePublishTargetDecision.PreserveAndStage(reason);
-                }
-
-                if (UpdateIfProfileNew)
-                {
-                    return ArchivePublishTargetDecision.ReplaceVerifiedPrevious(
-                        "the existing destination was verified as this chapter's previous upscaled archive and an explicit profile update was requested"
-                    );
-                }
-
-                return ArchivePublishTargetDecision.PreserveAndStage(
-                    "the existing destination was verified as this chapter's upscaled archive but no explicit profile update was requested; preserving it and staging the new output durably"
-                );
-            }
-
-            UpscaledFileReconciliationResult publishResult;
             try
             {
-                publishResult = await ArchiveMutationBoundary.PublishStagedArchiveAsync(
-                    new ArchivePublishRequest(
+                // Inference runs with no library mutation gate held: a rename, integrity scan or
+                // other library mutation may complete while the upscaler works (~minutes). The
+                // output lands at the private run staging path and is published under a short
+                // post-compute transaction below.
+                if (preprocessed is not null)
+                {
+                    await upscaler.UpscalePreprocessedAsync(
+                        preprocessed,
                         runStagingPath,
-                        publishTarget,
-                        publishLibrary.UpscaledLibraryPath!,
-                        publishOriginals,
-                        chapter.Id,
-                        ClassifyExistingTargetAsync,
-                        FreshOriginalsLoader: token =>
-                            OriginalArchiveIndex.LoadForLibraryAsync(
-                                dbContext,
-                                publishLibrary,
-                                token
-                            )
-                    ),
-                    fileSystem,
-                    logger,
-                    cancellationToken
-                );
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                throw;
+                        upscalerProfile,
+                        reporter,
+                        cancellationToken
+                    );
+                }
+                else
+                {
+                    await upscaler.Upscale(
+                        upscalerInputPath,
+                        runStagingPath,
+                        upscalerProfile,
+                        reporter,
+                        cancellationToken
+                    );
+                }
+
+                _ = chapterChangedNotifier.Notify(chapter, true);
             }
             catch (Exception ex)
             {
-                if (createdPublishDirectory)
+                if (targetExistedBeforeRun)
                 {
-                    await CleanupCreatedLibraryDirectoryAsync(
-                        publishLibrary,
-                        publishDirectory,
-                        logger,
-                        cancellationToken
+                    // Never delete a pre-existing upscaled archive because this run failed or was
+                    // cancelled: it may be the user's only copy. Preserve it and let recovery decide.
+                    logger.LogWarning(
+                        ex,
+                        "Upscaling chapter {ChapterId} failed or was cancelled; preserving the pre-existing upscaled archive at {UpscaledPath}.",
+                        chapter.Id,
+                        upscaleTargetPath
                     );
                 }
-
-                logger.LogError(
-                    ex,
-                    "Publishing the upscaled output for chapter {ChapterId} failed unexpectedly; preserving all files and leaving the chapter without marking it upscaled for integrity recovery.",
-                    chapter.Id
-                );
-                await TryEnqueueIntegrityRecoveryAsync(services, chapter, logger);
-                return;
-            }
-
-            if (!publishResult.IsSatisfied)
-            {
-                if (createdPublishDirectory)
-                {
-                    await CleanupCreatedLibraryDirectoryAsync(
-                        publishLibrary,
-                        publishDirectory,
-                        logger,
-                        cancellationToken
-                    );
-                }
-
-                if (
-                    publishResult.Status == UpscaledReconciliationStatus.Refused
-                    && !string.IsNullOrWhiteSpace(publishResult.RecoveryPath)
-                )
+                else
                 {
                     logger.LogWarning(
-                        "Publishing upscaled output for chapter {ChapterId} hit a storage failure: {Reason} The run staging artifact will be cleaned up and the task retried.",
+                        ex,
+                        "Upscaling chapter {ChapterId} failed or was cancelled; preserving the destination {UpscaledPath} (if any) and removing only this run's staging artifact at {StagingPath}.",
                         chapter.Id,
-                        publishResult.Reason
-                    );
-                    throw new IOException(
-                        publishResult.Reason
-                            ?? $"publishing upscaled output for chapter {chapter.Id} failed"
-                    );
-                }
-
-                if (
-                    publishResult.Status == UpscaledReconciliationStatus.NeedsRecovery
-                    && !IsDurableRecoveryArtifact(
-                        fileSystem,
-                        publishResult.RecoveryPath,
+                        upscaleTargetPath,
                         runStagingPath
-                    )
-                )
-                {
-                    logger.LogWarning(
-                        "Publishing upscaled output for chapter {ChapterId} returned NeedsRecovery without a durable staged/backup artifact (reported recovery path: '{RecoveryPath}'): {Reason} The task will be retried.",
-                        chapter.Id,
-                        publishResult.RecoveryPath ?? "(none)",
-                        publishResult.Reason
-                    );
-                    throw new IOException(
-                        publishResult.Reason
-                            ?? $"publishing upscaled output for chapter {chapter.Id} failed without a durable recovery artifact"
                     );
                 }
 
-                // A durable staged/backup artifact exists or the publish was refused without a
-                // storage failure: preserve everything, do not mark the chapter upscaled, and hand
-                // the preserved files to integrity recovery.
-                await ReloadChapterContextAsync(dbContext, chapter, cancellationToken);
-                logger.LogWarning(
-                    "Upscaled chapter {ChapterId} was not marked upscaled because the publish did not complete: {Reason} Recovery artifact: '{RecoveryPath}'. All files were preserved for integrity recovery.",
-                    chapter.Id,
-                    publishResult.Reason,
-                    publishResult.RecoveryPath ?? "(none)"
-                );
-                await TryEnqueueIntegrityRecoveryAsync(services, chapter, logger);
-                return;
-            }
-
-            string committedPath = publishResult.FinalPath ?? publishTarget;
-            await CleanupEmptySourceDirectoryUnderGateAsync(
-                chapter,
-                runStagingPath,
-                publishLibrary,
-                logger
-            );
-
-            // Reconcile the committed/adopted archive with the chapter's current row path/series;
-            // a rename may commit while the publish/reconciliation is finishing.
-            UpscaledFileReconciliationResult? reconciliation;
-            try
-            {
-                reconciliation =
-                    await UpscaledChapterFileHelper.ReconcileCommittedUpscaledOutputAsync(
-                        fileSystem,
-                        metadataHandling,
-                        logger,
-                        chapter,
-                        committedPath,
-                        token => ReloadChapterContextAsync(dbContext, chapter, token),
-                        cancellationToken,
-                        publishOwnedTitles,
-                        publishOriginals,
-                        token =>
-                            OriginalArchiveIndex.LoadForLibraryAsync(
-                                dbContext,
-                                chapter.Manga?.Library ?? originalLibrary,
-                                token
-                            )
-                    );
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
                 throw;
             }
-            catch (Exception ex)
-            {
-                logger.LogError(
-                    ex,
-                    "Reconciling committed upscaled output for chapter {ChapterId} failed unexpectedly; preserving all files and leaving the chapter without marking it upscaled for integrity recovery.",
-                    chapter.Id
-                );
-                try
-                {
-                    await ReloadChapterContextAsync(dbContext, chapter, cancellationToken);
-                }
-                catch (Exception reloadEx)
-                {
-                    logger.LogWarning(
-                        reloadEx,
-                        "Could not reload chapter {ChapterId} after reconciliation failure; scheduling integrity recovery with the current tracked library.",
-                        chapter.Id
-                    );
-                }
 
-                await TryEnqueueIntegrityRecoveryAsync(services, chapter, logger);
-                return;
-            }
-
-            if (reconciliation is { IsSatisfied: true })
-            {
-                chapter.IsUpscaled = true;
-                chapter.UpscalerProfileId = upscalerProfile.Id;
-                await LibraryGraphMutationVersioning.SaveGraphChangesAsync(
-                    dbContext,
-                    LibraryGraphMutationVersioning.ConfiguredRoots(
-                        chapter.Manga?.Library ?? publishLibrary
-                    ),
-                    token => dbContext.SaveChangesAsync(token),
-                    cancellationToken
-                );
-                return;
-            }
-
-            // Never mark the chapter upscaled on an unverified/conflicting result. Reload the fresh
-            // row (preserving whatever flags the database actually holds) and hand the preserved
-            // files to integrity recovery.
-            await ReloadChapterContextAsync(dbContext, chapter, cancellationToken);
-            logger.LogWarning(
-                "Upscaled chapter {ChapterId} was not marked upscaled after reconciliation failed: {Reason} All files were preserved for integrity recovery.",
-                chapter.Id,
-                reconciliation?.Reason ?? "the reconciliation helper returned no result"
+            await PublishAndReconcileUpscaledOutputAsync(
+                services,
+                dbContext,
+                metadataHandling,
+                fileSystem,
+                logger,
+                chapter,
+                upscalerProfile,
+                originalLibrary,
+                protectedOriginals,
+                upscaleTargetPath,
+                runStagingPath,
+                runPrivateArtifacts,
+                cancellationToken
             );
-            await TryEnqueueIntegrityRecoveryAsync(services, chapter, logger);
         }
         finally
         {
-            // On success the staging artifact was moved away (by the boundary or to a durable
-            // staged/backup path) so this only removes the run-owned staging file when it is still
-            // present; it never touches the destination or any durable recovery artifact. The
-            // run-owned artifact lives under the upscaled library root, so removal is performed
-            // under a held, marked library mutation batch; a path outside every configured library
-            // root is pure scratch and can only ever be the run-owned ".miwu-upscale-" file.
-            await CleanupRunStagingFileUnderLibraryGateAsync(
-                runStagingPath,
-                originalLibrary,
-                logger
-            );
+            // Run-owned private artifacts are not library mutations: remove only this run's exact
+            // staging/snapshot files (at the original and any relocated library root), never the
+            // destination or a durable staged/backup artifact.
+            foreach (string artifactPath in runPrivateArtifacts)
+            {
+                DeleteRunPrivateArtifact(artifactPath, logger);
+            }
         }
     }
 
@@ -847,10 +511,689 @@ public class UpscaleTask : BaseTask, IChapterTask
         }
     }
 
-    private static bool IsRunOwnedStagingFile(string runStagingPath) =>
-        !string.IsNullOrWhiteSpace(runStagingPath)
-        && Path.GetFileName(runStagingPath).StartsWith(".miwu-upscale-", StringComparison.Ordinal)
-        && File.Exists(runStagingPath);
+    private enum PostComputeOutcome
+    {
+        Completed,
+        Retry,
+        EnqueueRecovery,
+    }
+
+    /// <summary>
+    ///     Publishes the run's private staging archive to the chapter's current canonical path and
+    ///     reconciles the committed output, holding the library mutation gate only for this short
+    ///     post-compute transaction (never for inference). A rename may complete at any point before
+    ///     the gate is acquired; the chapter row and library roots are reloaded and the protected
+    ///     original index is reloaded fresh under the held gate. If the library roots change while
+    ///     waiting for the gate, the transaction is retried against the current roots (bounded).
+    /// </summary>
+    private async Task PublishAndReconcileUpscaledOutputAsync(
+        IServiceProvider services,
+        ApplicationDbContext dbContext,
+        IMetadataHandlingService metadataHandling,
+        IFileSystem fileSystem,
+        ILogger logger,
+        Chapter chapter,
+        UpscalerProfile upscalerProfile,
+        Library originalLibrary,
+        OriginalArchiveIndex protectedOriginals,
+        string oldTargetPath,
+        string runStagingPath,
+        List<string> runPrivateArtifacts,
+        CancellationToken cancellationToken
+    )
+    {
+        const int maxAttempts = 4;
+        string currentRunStagingPath = runStagingPath;
+        for (int attempt = 0; attempt < maxAttempts; attempt++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            await ReloadChapterContextAsync(dbContext, chapter, cancellationToken);
+            Library currentLibrary = chapter.Manga?.Library ?? originalLibrary;
+            string? publishTarget = chapter.UpscaledFullPath;
+            if (
+                publishTarget is null
+                || string.IsNullOrWhiteSpace(currentLibrary.UpscaledLibraryPath)
+            )
+            {
+                string reason =
+                    "The chapter has no current upscaled path or library root after upscaling.";
+                logger.LogWarning(
+                    "Upscaled chapter {ChapterId} could not be published: {Reason} Preserving all files for integrity recovery.",
+                    chapter.Id,
+                    reason
+                );
+                await TryEnqueueIntegrityRecoveryAsync(services, chapter, logger);
+                return;
+            }
+
+            string[] currentRoots = BuildLibraryRoots(
+                currentLibrary.NotUpscaledLibraryPath,
+                currentLibrary.UpscaledLibraryPath
+            );
+            LibraryMutationSession? session = await LibraryMutationSession.TryAcquireAsync(
+                currentRoots,
+                protectedOriginals,
+                token => OriginalArchiveIndex.LoadForLibraryAsync(dbContext, currentLibrary, token),
+                logger,
+                cancellationToken
+            );
+            if (session is null)
+            {
+                logger.LogWarning(
+                    "Upscaled chapter {ChapterId} could not be published: a current versioned original archive index could not be validated under the library mutation gate after upscaling. Preserving all files for integrity recovery.",
+                    chapter.Id
+                );
+                await TryEnqueueIntegrityRecoveryAsync(services, chapter, logger);
+                return;
+            }
+
+            bool retry = false;
+            PostComputeOutcome outcome;
+            try
+            {
+                // Re-read the row under the held gate: the chapter may have been renamed (or moved
+                // to another library) while waiting for the gate.
+                await ReloadChapterContextAsync(dbContext, chapter, cancellationToken);
+                Library publishLibrary = chapter.Manga?.Library ?? currentLibrary;
+                publishTarget = chapter.UpscaledFullPath;
+                string[] requiredRoots = BuildLibraryRoots(
+                    publishLibrary.NotUpscaledLibraryPath,
+                    publishLibrary.UpscaledLibraryPath
+                );
+                if (
+                    publishTarget is null
+                    || string.IsNullOrWhiteSpace(publishLibrary.UpscaledLibraryPath)
+                )
+                {
+                    logger.LogWarning(
+                        "Upscaled chapter {ChapterId} could not be published: The chapter has no current upscaled path or library root after upscaling. Preserving all files for integrity recovery.",
+                        chapter.Id
+                    );
+                    outcome = PostComputeOutcome.EnqueueRecovery;
+                }
+                else if (!session.Batch.CoversAll(requiredRoots))
+                {
+                    // The library roots changed while this attempt waited for the gate; dispose and
+                    // retry against the current roots (bounded). The staging artifact is relocated
+                    // only on the retry attempt, under the fresh session that actually covers the
+                    // new library root.
+                    retry = true;
+                    outcome = PostComputeOutcome.Retry;
+                }
+                else if (
+                    !TryRelocateRunStagingArtifact(
+                        fileSystem,
+                        session,
+                        publishLibrary.UpscaledLibraryPath!,
+                        currentRunStagingPath,
+                        runPrivateArtifacts,
+                        chapter.Id,
+                        logger,
+                        out string relocatedRunStagingPath
+                    )
+                )
+                {
+                    logger.LogWarning(
+                        "Upscaled chapter {ChapterId} could not be published: this run's staging archive at {StagingPath} could not be relocated to the chapter's current upscaled library root '{UpscaledRoot}'. Preserving all files for integrity recovery.",
+                        chapter.Id,
+                        currentRunStagingPath,
+                        publishLibrary.UpscaledLibraryPath
+                    );
+                    outcome = PostComputeOutcome.EnqueueRecovery;
+                }
+                else
+                {
+                    currentRunStagingPath = relocatedRunStagingPath;
+                    outcome = await RunPostComputeTransactionAsync(
+                        dbContext,
+                        metadataHandling,
+                        fileSystem,
+                        logger,
+                        chapter,
+                        upscalerProfile,
+                        publishLibrary,
+                        publishTarget,
+                        oldTargetPath,
+                        currentRunStagingPath,
+                        session,
+                        cancellationToken
+                    );
+                }
+            }
+            finally
+            {
+                await session.DisposeAsync();
+            }
+
+            if (retry)
+            {
+                continue;
+            }
+
+            if (outcome == PostComputeOutcome.EnqueueRecovery)
+            {
+                await TryEnqueueIntegrityRecoveryAsync(services, chapter, logger);
+            }
+
+            return;
+        }
+
+        logger.LogWarning(
+            "Upscaled chapter {ChapterId} could not be published because the chapter's library kept changing while waiting for the library mutation gate; preserving all files for integrity recovery.",
+            chapter.Id
+        );
+        await TryEnqueueIntegrityRecoveryAsync(services, chapter, logger);
+    }
+
+    private async Task<PostComputeOutcome> RunPostComputeTransactionAsync(
+        ApplicationDbContext dbContext,
+        IMetadataHandlingService metadataHandling,
+        IFileSystem fileSystem,
+        ILogger logger,
+        Chapter chapter,
+        UpscalerProfile upscalerProfile,
+        Library publishLibrary,
+        string publishTarget,
+        string oldTargetPath,
+        string runStagingPath,
+        LibraryMutationSession session,
+        CancellationToken cancellationToken
+    )
+    {
+        string? publishDirectory = Path.GetDirectoryName(publishTarget);
+        bool createdPublishDirectory = false;
+        if (!string.IsNullOrEmpty(publishDirectory) && !Directory.Exists(publishDirectory))
+        {
+            session.MarkMutationStarting();
+            fileSystem.CreateDirectory(publishDirectory);
+            createdPublishDirectory = true;
+        }
+
+        OriginalArchiveIndex publishOriginals = session.Index;
+        string expectedSeries = chapter.Manga?.PrimaryTitle ?? string.Empty;
+        IReadOnlyCollection<string> publishOwnedTitles =
+            await MangaOwnership.LoadOwnedSeriesTitlesAsync(
+                dbContext,
+                chapter,
+                logger,
+                cancellationToken
+            );
+
+        async Task<ArchivePublishTargetDecision> ClassifyExistingTargetAsync(
+            string existingTarget,
+            CancellationToken classifyToken
+        )
+        {
+            await ReloadChapterContextAsync(dbContext, chapter, classifyToken);
+            string freshSeries = chapter.Manga?.PrimaryTitle ?? expectedSeries;
+            Library currentPublishLibrary = chapter.Manga?.Library ?? publishLibrary;
+            string[] classifierRoots = BuildLibraryRoots(
+                currentPublishLibrary.NotUpscaledLibraryPath,
+                currentPublishLibrary.UpscaledLibraryPath
+            );
+            if (!session.Batch.CoversAll(classifierRoots))
+            {
+                return ArchivePublishTargetDecision.PreserveAndStage(
+                    "the chapter's library root changed while classifying the existing upscaled target; preserving it and staging the new output durably"
+                );
+            }
+
+            string? freshSourcePath = string.IsNullOrWhiteSpace(
+                currentPublishLibrary.NotUpscaledLibraryPath
+            )
+                ? null
+                : Path.Combine(currentPublishLibrary.NotUpscaledLibraryPath, chapter.RelativePath);
+            if (freshSourcePath is null)
+            {
+                return ArchivePublishTargetDecision.PreserveAndStage(
+                    "the chapter has no current original archive path to verify the existing upscaled target; preserving it and staging the new output durably"
+                );
+            }
+
+            IReadOnlyCollection<string> freshOwnedTitles =
+                await MangaOwnership.LoadOwnedSeriesTitlesAsync(
+                    dbContext,
+                    chapter,
+                    logger,
+                    classifyToken
+                );
+            // The session's versioned index was loaded under this still-held gate and no mutation
+            // version has been published yet, so it is the current under-gate snapshot (no extra
+            // index load needed while classifying).
+            (bool verified, string? failureReason) =
+                await UpscaledChapterFileHelper.TryVerifyAdoptableTargetAsync(
+                    fileSystem,
+                    metadataHandling,
+                    logger,
+                    chapter,
+                    freshSourcePath,
+                    existingTarget,
+                    freshSeries,
+                    freshOwnedTitles,
+                    classifyToken,
+                    session.Index,
+                    freshSourcePath
+                );
+            if (!verified)
+            {
+                string reason = failureReason
+                    ?? "the existing target could not be verified as this chapter's upscaled archive";
+                logger.LogWarning(
+                    "Existing destination {DestinationPath} for chapter {ChapterId} could not be strictly verified: {Reason}. Preserving it and staging the new output durably.",
+                    existingTarget,
+                    chapter.Id,
+                    reason
+                );
+                return ArchivePublishTargetDecision.PreserveAndStage(reason);
+            }
+
+            if (UpdateIfProfileNew)
+            {
+                return ArchivePublishTargetDecision.ReplaceVerifiedPrevious(
+                    "the existing destination was verified as this chapter's previous upscaled archive and an explicit profile update was requested"
+                );
+            }
+
+            return ArchivePublishTargetDecision.PreserveAndStage(
+                "the existing destination was verified as this chapter's upscaled archive but no explicit profile update was requested; preserving it and staging the new output durably"
+            );
+        }
+
+        UpscaledFileReconciliationResult publishResult;
+        try
+        {
+            publishResult = await ArchiveMutationBoundary.PublishStagedArchiveAsync(
+                new ArchivePublishRequest(
+                    runStagingPath,
+                    publishTarget,
+                    publishLibrary.UpscaledLibraryPath!,
+                    publishOriginals,
+                    chapter.Id,
+                    ClassifyExistingTargetAsync
+                ),
+                fileSystem,
+                logger,
+                cancellationToken,
+                heldLibraryBatch: session.Batch
+            );
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            if (createdPublishDirectory)
+            {
+                CleanupCreatedLibraryDirectory(
+                    publishDirectory,
+                    publishLibrary,
+                    logger,
+                    session.Batch
+                );
+            }
+
+            logger.LogError(
+                ex,
+                "Publishing the upscaled output for chapter {ChapterId} failed unexpectedly; preserving all files and leaving the chapter without marking it upscaled for integrity recovery.",
+                chapter.Id
+            );
+            return PostComputeOutcome.EnqueueRecovery;
+        }
+
+        if (!publishResult.IsSatisfied)
+        {
+            if (createdPublishDirectory)
+            {
+                CleanupCreatedLibraryDirectory(
+                    publishDirectory,
+                    publishLibrary,
+                    logger,
+                    session.Batch
+                );
+            }
+
+            if (
+                publishResult.Status == UpscaledReconciliationStatus.Refused
+                && !string.IsNullOrWhiteSpace(publishResult.RecoveryPath)
+            )
+            {
+                logger.LogWarning(
+                    "Publishing upscaled output for chapter {ChapterId} hit a storage failure: {Reason} The run staging artifact will be cleaned up and the task retried.",
+                    chapter.Id,
+                    publishResult.Reason
+                );
+                throw new IOException(
+                    publishResult.Reason
+                        ?? $"publishing upscaled output for chapter {chapter.Id} failed"
+                );
+            }
+
+            if (
+                publishResult.Status == UpscaledReconciliationStatus.NeedsRecovery
+                && !IsDurableRecoveryArtifact(
+                    fileSystem,
+                    publishResult.RecoveryPath,
+                    runStagingPath
+                )
+            )
+            {
+                logger.LogWarning(
+                    "Publishing upscaled output for chapter {ChapterId} returned NeedsRecovery without a durable staged/backup artifact (reported recovery path: '{RecoveryPath}'): {Reason} The task will be retried.",
+                    chapter.Id,
+                    publishResult.RecoveryPath ?? "(none)",
+                    publishResult.Reason
+                );
+                throw new IOException(
+                    publishResult.Reason
+                        ?? $"publishing upscaled output for chapter {chapter.Id} failed without a durable recovery artifact"
+                );
+            }
+
+            // A durable staged/backup artifact exists or the publish was refused without a storage
+            // failure: preserve everything, do not mark the chapter upscaled, and hand the preserved
+            // files to integrity recovery.
+            await ReloadChapterContextAsync(dbContext, chapter, cancellationToken);
+            logger.LogWarning(
+                "Upscaled chapter {ChapterId} was not marked upscaled because the publish did not complete: {Reason} Recovery artifact: '{RecoveryPath}'. All files were preserved for integrity recovery.",
+                chapter.Id,
+                publishResult.Reason,
+                publishResult.RecoveryPath ?? "(none)"
+            );
+            return PostComputeOutcome.EnqueueRecovery;
+        }
+
+        string committedPath = publishResult.FinalPath ?? publishTarget;
+        CleanupEmptySourceDirectoryUnderHeldBatch(
+            chapter,
+            oldTargetPath,
+            publishLibrary,
+            logger,
+            session.Batch
+        );
+
+        // Reconcile the committed/adopted archive with the chapter's current row path/series; a
+        // rename may commit while the publish/reconciliation is finishing.
+        UpscaledFileReconciliationResult? reconciliation;
+        try
+        {
+            reconciliation = await UpscaledChapterFileHelper.ReconcileCommittedUpscaledOutputAsync(
+                fileSystem,
+                metadataHandling,
+                logger,
+                chapter,
+                committedPath,
+                token => ReloadChapterContextAsync(dbContext, chapter, token),
+                cancellationToken,
+                publishOwnedTitles,
+                publishOriginals,
+                token =>
+                    OriginalArchiveIndex.LoadForLibraryAsync(
+                        dbContext,
+                        chapter.Manga?.Library ?? publishLibrary,
+                        token
+                    ),
+                null,
+                session.Batch
+            );
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(
+                ex,
+                "Reconciling committed upscaled output for chapter {ChapterId} failed unexpectedly; preserving all files and leaving the chapter without marking it upscaled for integrity recovery.",
+                chapter.Id
+            );
+            try
+            {
+                await ReloadChapterContextAsync(dbContext, chapter, cancellationToken);
+            }
+            catch (Exception reloadEx)
+            {
+                logger.LogWarning(
+                    reloadEx,
+                    "Could not reload chapter {ChapterId} after reconciliation failure; scheduling integrity recovery with the current tracked library.",
+                    chapter.Id
+                );
+            }
+
+            return PostComputeOutcome.EnqueueRecovery;
+        }
+
+        if (reconciliation is { IsSatisfied: true })
+        {
+            chapter.IsUpscaled = true;
+            chapter.UpscalerProfileId = upscalerProfile.Id;
+            // Save the row while the library mutation gate is still held (the session covers the
+            // configured roots and was marked for the publish mutation); disposing the session then
+            // publishes the single mutation version while still holding the gate, so no rename can
+            // interleave between the publish and this commit. A nested SaveGraphChangesAsync would
+            // try to re-acquire the non-reentrant gate, so the commit is performed directly here.
+            session.MarkMutationStarting();
+            await dbContext.SaveChangesAsync(cancellationToken);
+            return PostComputeOutcome.Completed;
+        }
+
+        // Never mark the chapter upscaled on an unverified/conflicting result. Reload the fresh row
+        // (preserving whatever flags the database actually holds) and hand the preserved files to
+        // integrity recovery.
+        await ReloadChapterContextAsync(dbContext, chapter, cancellationToken);
+        logger.LogWarning(
+            "Upscaled chapter {ChapterId} was not marked upscaled after reconciliation failed: {Reason} All files were preserved for integrity recovery.",
+            chapter.Id,
+            reconciliation?.Reason ?? "the reconciliation helper returned no result"
+        );
+        return PostComputeOutcome.EnqueueRecovery;
+    }
+
+    /// <summary>
+    ///     Copies the current source archive into a private run snapshot under the upscaled library
+    ///     root so the long inference can run without holding the library mutation gate and even if
+    ///     a rename moves the source while it runs. The brief read lease validates the source/target
+    ///     protection against a current versioned original index, opens the source stream with
+    ///     rename-friendly sharing and is released without marking any mutation before the copy.
+    /// </summary>
+    private static async Task<string> CreatePrivateSourceSnapshotAsync(
+        ApplicationDbContext dbContext,
+        Chapter chapter,
+        Library originalLibrary,
+        OriginalArchiveIndex protectedOriginals,
+        string snapshotPath,
+        ILogger logger,
+        CancellationToken cancellationToken
+    )
+    {
+        const int maxAttempts = 3;
+        FileStream? openedSource = null;
+        string? attemptedSourcePath = null;
+
+        for (int attempt = 0; attempt < maxAttempts; attempt++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            await ReloadChapterContextAsync(dbContext, chapter, cancellationToken);
+            Library snapshotLibrary = chapter.Manga?.Library ?? originalLibrary;
+            string[] libraryRoots = BuildLibraryRoots(
+                snapshotLibrary.NotUpscaledLibraryPath,
+                snapshotLibrary.UpscaledLibraryPath
+            );
+
+            LibraryMutationSession? readLease = await LibraryMutationSession.TryAcquireAsync(
+                libraryRoots,
+                protectedOriginals,
+                freshOriginalsLoader: null,
+                logger,
+                cancellationToken
+            );
+            if (readLease is null)
+            {
+                // Another mutation completed since the pre-validation snapshot was loaded; reload a
+                // fresh versioned index under the gate and re-run the protection checks.
+                readLease = await LibraryMutationSession.TryAcquireAsync(
+                    libraryRoots,
+                    null,
+                    token =>
+                        OriginalArchiveIndex.LoadForLibraryAsync(dbContext, snapshotLibrary, token),
+                    logger,
+                    cancellationToken
+                );
+            }
+
+            if (readLease is null)
+            {
+                throw new InvalidOperationException(
+                    $"Refusing to upscale chapter \"{chapter.FileName}\" of {chapter.Manga?.PrimaryTitle}: a current versioned original archive index could not be validated under the library mutation gate before reading the source archive."
+                );
+            }
+
+            bool retry = false;
+            try
+            {
+                await ReloadChapterContextAsync(dbContext, chapter, cancellationToken);
+                Library currentLibrary = chapter.Manga?.Library ?? snapshotLibrary;
+                string[] currentRoots = BuildLibraryRoots(
+                    currentLibrary.NotUpscaledLibraryPath,
+                    currentLibrary.UpscaledLibraryPath
+                );
+                if (!readLease.Batch.CoversAll(currentRoots))
+                {
+                    retry = true;
+                }
+                else
+                {
+                    attemptedSourcePath = Path.Combine(
+                        currentLibrary.NotUpscaledLibraryPath,
+                        chapter.RelativePath
+                    );
+                    string? currentTargetPath = chapter.UpscaledFullPath;
+                    if (currentTargetPath is null)
+                    {
+                        throw new InvalidOperationException(
+                            $"Refusing to upscale chapter \"{chapter.FileName}\" of {chapter.Manga?.PrimaryTitle}: the upscaled library path is not set."
+                        );
+                    }
+
+                    if (
+                        ArchiveFileSafety.ClassifyPathIdentity(
+                            attemptedSourcePath,
+                            currentTargetPath
+                        ) != PathIdentity.Different
+                    )
+                    {
+                        string message =
+                            $"Refusing to upscale chapter \"{chapter.FileName}\" of {chapter.Manga?.PrimaryTitle}: source {attemptedSourcePath} and target {currentTargetPath} resolve to the same physical file (equal, aliased or unverifiable paths). The original archive must not be overwritten.";
+                        logger.LogError(message);
+                        throw new InvalidOperationException(message);
+                    }
+
+                    ArchiveDecision currentSourceProtection = readLease.Index.Evaluate(
+                        attemptedSourcePath,
+                        chapter.Id,
+                        operationTargetsOwnOriginal: true,
+                        logger
+                    );
+                    ArchiveDecision currentTargetProtection =
+                        currentSourceProtection.Action == ArchiveMutationDecision.Proceed
+                            ? readLease.Index.Evaluate(
+                                currentTargetPath,
+                                chapter.Id,
+                                operationTargetsOwnOriginal: false,
+                                logger
+                            )
+                            : currentSourceProtection;
+                    if (
+                        currentSourceProtection.Action != ArchiveMutationDecision.Proceed
+                        || currentTargetProtection.Action != ArchiveMutationDecision.Proceed
+                    )
+                    {
+                        string refusalReason =
+                            currentSourceProtection.Action != ArchiveMutationDecision.Proceed
+                                ? currentSourceProtection.Reason
+                                : currentTargetProtection.Reason;
+                        string message =
+                            $"Refusing to upscale chapter \"{chapter.FileName}\" of {chapter.Manga?.PrimaryTitle}: the source or upscale target was refused by original archive protection: {refusalReason}. The original archive must not be overwritten.";
+                        logger.LogError(message);
+                        throw new InvalidOperationException(message);
+                    }
+
+                    try
+                    {
+                        openedSource = new FileStream(
+                            attemptedSourcePath,
+                            FileMode.Open,
+                            FileAccess.Read,
+                            FileShare.ReadWrite | FileShare.Delete,
+                            bufferSize: 81920,
+                            FileOptions.Asynchronous | FileOptions.SequentialScan
+                        );
+                    }
+                    catch (FileNotFoundException)
+                    {
+                        retry = true;
+                    }
+                    catch (DirectoryNotFoundException)
+                    {
+                        retry = true;
+                    }
+                }
+            }
+            finally
+            {
+                // The read lease never marks a mutation (so no version is published) and is released
+                // before copying. The opened handle keeps the archive readable if a rename moves or
+                // deletes the original path while the private snapshot is copied.
+                await readLease.DisposeAsync();
+            }
+
+            if (openedSource is not null)
+            {
+                break;
+            }
+
+            if (!retry || attempt == maxAttempts - 1)
+            {
+                throw new FileNotFoundException(
+                    $"Refusing to upscale chapter \"{chapter.FileName}\" of {chapter.Manga?.PrimaryTitle}: the source archive '{attemptedSourcePath}' could not be opened for a private snapshot."
+                );
+            }
+        }
+
+        if (openedSource is null)
+        {
+            throw new IOException(
+                $"Refusing to upscale chapter \"{chapter.FileName}\" of {chapter.Manga?.PrimaryTitle}: the private source snapshot could not be opened."
+            );
+        }
+
+        try
+        {
+            await using (openedSource)
+            await using (
+                FileStream snapshot = new(
+                    snapshotPath,
+                    FileMode.CreateNew,
+                    FileAccess.Write,
+                    FileShare.None,
+                    bufferSize: 81920,
+                    FileOptions.Asynchronous | FileOptions.SequentialScan
+                )
+            )
+            {
+                await openedSource.CopyToAsync(snapshot, cancellationToken);
+            }
+
+            return snapshotPath;
+        }
+        catch
+        {
+            DeleteRunPrivateArtifact(snapshotPath, logger);
+            throw;
+        }
+    }
 
     private static bool IsStrictlyUnderAnyRoot(string? path, string[] roots)
     {
@@ -873,139 +1216,244 @@ public class UpscaleTask : BaseTask, IChapterTask
         return false;
     }
 
+    private static bool IsRunOwnedPrivateArtifactPath(string? path) =>
+        !string.IsNullOrWhiteSpace(path)
+        && TempSiblingPath.IsUpscaleRunArtifactName(Path.GetFileName(path));
+
     /// <summary>
-    ///     Cleans the run-owned staging file and optionally the staging directory created by this
-    ///     run after a failure while the staging <see cref="LibraryMutationBatch" /> is still held.
-    ///     Library-root artifacts are only removed after the batch is marked (so the mutation version
-    ///     is published while the library gate is still held); a staging path outside every library
-    ///     root is pure scratch.
+    ///     True when <paramref name="path" /> is strictly inside <paramref name="upscaledRoot" /> by
+    ///     the same normalized lexical/physical rule the publish boundary applies to a staged archive.
     /// </summary>
-    private static void CleanupFailedStagingArtifacts(
-        string runStagingPath,
-        string stagingDirectory,
-        bool createdStagingDirectory,
-        string[] stagingLibraryRoots,
-        LibraryMutationBatch? stagingBatch,
-        ILogger logger
-    )
+    private static bool IsStrictlyUnderUpscaledRoot(string? path, string? upscaledRoot)
     {
-        bool fileWillBeRemoved = IsRunOwnedStagingFile(runStagingPath);
-        bool fileUnderLibrary =
-            fileWillBeRemoved && IsStrictlyUnderAnyRoot(runStagingPath, stagingLibraryRoots);
-        bool directoryWillBeRemoved =
-            createdStagingDirectory
-            && IsStrictlyUnderAnyRoot(stagingDirectory, stagingLibraryRoots)
-            && EmptyDirectoryCleanup.IsDeletableEmptyDirectory(
-                stagingDirectory,
-                stagingLibraryRoots
-            );
-        if (!fileWillBeRemoved && !directoryWillBeRemoved)
+        if (string.IsNullOrWhiteSpace(path) || string.IsNullOrWhiteSpace(upscaledRoot))
         {
-            return;
+            return false;
         }
 
-        bool touchesLibrary = fileUnderLibrary || directoryWillBeRemoved;
-        if (touchesLibrary && stagingBatch is null)
+        if (
+            !PhysicalPathResolver.TryNormalizeFullPath(path, out string normalizedPath)
+            || !PhysicalPathResolver.TryNormalizeFullPath(upscaledRoot, out string normalizedRoot)
+        )
         {
-            logger.LogWarning(
-                "Skipping cleanup of failed upscale staging artifacts '{StagingPath}' and '{StagingDirectory}' because no library mutation batch is held for their library root.",
-                runStagingPath,
-                stagingDirectory
-            );
-            return;
+            return false;
         }
 
-        if (fileWillBeRemoved && (!fileUnderLibrary || stagingBatch is not null))
-        {
-            if (CleanupRunStagingFile(runStagingPath, logger) && fileUnderLibrary)
-            {
-                stagingBatch?.MarkMutationStarting();
-            }
-        }
-
-        if (directoryWillBeRemoved && stagingBatch is not null)
-        {
-            EmptyDirectoryCleanup.DeleteIfEmpty(
-                stagingDirectory,
-                logger,
-                stagingLibraryRoots,
-                stagingBatch.MarkMutationStarting
-            );
-        }
+        return ArchiveFileSafety.IsStrictlyUnderDirectory(normalizedPath, normalizedRoot);
     }
 
     /// <summary>
-    ///     Removes the run-owned staging file when it is still present, holding and marking a library
-    ///     mutation batch when the path is inside a configured library root. A path outside every
-    ///     configured library root is scratch and can only ever be the run-owned ".miwu-upscale-"
-    ///     file.
+    ///     Relocates the run's private staging archive into the chapter's current upscaled library
+    ///     root when a library configuration change moved that root during inference. Called while
+    ///     the library mutation session covering the new root is held; the mutation is marked before
+    ///     any write. Never overwrites an existing file at the target path: a failed relocation
+    ///     leaves the chapter destination untouched and returns false so the caller fails safe to
+    ///     integrity recovery. Both the old and new paths are tracked in
+    ///     <paramref name="runPrivateArtifacts" /> for the run's final cleanup.
     /// </summary>
-    private static async Task CleanupRunStagingFileUnderLibraryGateAsync(
-        string runStagingPath,
-        Library library,
-        ILogger logger
+    private static bool TryRelocateRunStagingArtifact(
+        IFileSystem fileSystem,
+        LibraryMutationSession session,
+        string upscaledLibraryRoot,
+        string currentRunStagingPath,
+        List<string> runPrivateArtifacts,
+        int chapterId,
+        ILogger logger,
+        out string relocatedRunStagingPath,
+        CancellationToken cancellationToken = default
     )
     {
-        if (!IsRunOwnedStagingFile(runStagingPath))
+        relocatedRunStagingPath = currentRunStagingPath;
+        if (IsStrictlyUnderUpscaledRoot(currentRunStagingPath, upscaledLibraryRoot))
         {
-            return;
+            return true;
         }
 
-        string[] roots = BuildLibraryRoots(
-            library.NotUpscaledLibraryPath,
-            library.UpscaledLibraryPath
-        );
-        if (!IsStrictlyUnderAnyRoot(runStagingPath, roots))
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (!IsRunOwnedPrivateArtifactPath(currentRunStagingPath))
         {
-            CleanupRunStagingFile(runStagingPath, logger);
-            return;
+            logger.LogWarning(
+                "Refusing to relocate staging archive {StagingPath} for chapter {ChapterId}: the path is not a run-owned upscale artifact.",
+                currentRunStagingPath,
+                chapterId
+            );
+            return false;
         }
 
-        LibraryMutationBatch? batch = null;
+        string stagingName = Path.GetFileName(currentRunStagingPath);
+        string targetPath = Path.Combine(upscaledLibraryRoot, stagingName);
+        if (File.Exists(targetPath) || fileSystem.FileExists(targetPath))
+        {
+            logger.LogWarning(
+                "Cannot relocate staging archive {StagingPath} for chapter {ChapterId} to '{TargetPath}': a file already exists at the target path. Preserving both files for recovery.",
+                currentRunStagingPath,
+                chapterId,
+                targetPath
+            );
+            return false;
+        }
+
+        bool SourceExists() =>
+            File.Exists(currentRunStagingPath) || fileSystem.FileExists(currentRunStagingPath);
+        bool TargetExists() => File.Exists(targetPath) || fileSystem.FileExists(targetPath);
+
+        if (!SourceExists())
+        {
+            logger.LogWarning(
+                "Cannot relocate staging archive {StagingPath} for chapter {ChapterId} to the current upscaled library root '{UpscaledRoot}': the staging archive does not exist.",
+                currentRunStagingPath,
+                chapterId,
+                upscaledLibraryRoot
+            );
+            return false;
+        }
+
+        if (!Directory.Exists(upscaledLibraryRoot))
+        {
+            session.MarkMutationStarting();
+            fileSystem.CreateDirectory(upscaledLibraryRoot);
+        }
+
+        // Track the target before writing so a partial/failed move or copy is cleaned by the run
+        // cleanup; it was verified absent above and uses this run's private staging file name.
+        runPrivateArtifacts.Add(targetPath);
+        session.MarkMutationStarting();
+
+        bool moveReportedFailure = false;
+        Exception? moveFailure = null;
         try
         {
-            batch = await LibraryArchiveMutationGate.AcquireBatchAsync(
-                roots,
-                CancellationToken.None
-            );
-            if (!IsRunOwnedStagingFile(runStagingPath))
-            {
-                return;
-            }
+            fileSystem.Move(currentRunStagingPath, targetPath, overwrite: false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            moveReportedFailure = true;
+            moveFailure = ex;
+        }
 
-            if (CleanupRunStagingFile(runStagingPath, logger))
+        if (TargetExists() && !SourceExists())
+        {
+            relocatedRunStagingPath = targetPath;
+            return true;
+        }
+
+        if (moveReportedFailure && SourceExists() && !TargetExists())
+        {
+            // A move across volumes fails instead of copying; copy and then remove the old-root
+            // copy, preserving the source when anything fails.
+            try
             {
-                batch.MarkMutationStarting();
+                File.Copy(currentRunStagingPath, targetPath, overwrite: false);
+                if (!File.Exists(targetPath))
+                {
+                    throw new IOException(
+                        $"the copied staging archive '{targetPath}' could not be verified"
+                    );
+                }
+
+                try
+                {
+                    File.Delete(currentRunStagingPath);
+                }
+                catch (Exception deleteEx)
+                {
+                    logger.LogWarning(
+                        deleteEx,
+                        "Relocated staging archive for chapter {ChapterId} to '{TargetPath}' but could not delete the old copy '{SourcePath}'; the run cleanup will remove it.",
+                        chapterId,
+                        targetPath,
+                        currentRunStagingPath
+                    );
+                }
+
+                relocatedRunStagingPath = targetPath;
+                return true;
             }
+            catch (Exception copyEx)
+            {
+                logger.LogWarning(
+                    copyEx,
+                    "Could not relocate staging archive {StagingPath} for chapter {ChapterId} to '{TargetPath}' (move error: {MoveError}); preserving all files for recovery.",
+                    currentRunStagingPath,
+                    chapterId,
+                    targetPath,
+                    moveFailure?.Message ?? "(none)"
+                );
+                return false;
+            }
+        }
+
+        if (moveReportedFailure)
+        {
+            logger.LogWarning(
+                moveFailure,
+                "Could not relocate staging archive {StagingPath} for chapter {ChapterId} to '{TargetPath}'; preserving all files for recovery.",
+                currentRunStagingPath,
+                chapterId,
+                targetPath
+            );
+            return false;
+        }
+
+        if (!TargetExists() || SourceExists())
+        {
+            logger.LogWarning(
+                "Could not verify relocation of staging archive {StagingPath} for chapter {ChapterId} to '{TargetPath}' (source exists: {SourceExists}, target exists: {TargetExists}); preserving all files for recovery.",
+                currentRunStagingPath,
+                chapterId,
+                targetPath,
+                SourceExists(),
+                TargetExists()
+            );
+            return false;
+        }
+
+        relocatedRunStagingPath = targetPath;
+        return true;
+    }
+
+    /// <summary>
+    ///     Removes this run's exact private staging/snapshot file if it still exists. These are
+    ///     run-owned transient artifacts (never the destination or a durable staged/backup recovery
+    ///     artifact) and are not library mutations, so removal is a direct delete.
+    /// </summary>
+    private static void DeleteRunPrivateArtifact(string artifactPath, ILogger logger)
+    {
+        if (!IsRunOwnedPrivateArtifactPath(artifactPath) || !File.Exists(artifactPath))
+        {
+            return;
+        }
+
+        try
+        {
+            File.Delete(artifactPath);
         }
         catch (Exception ex)
         {
             logger.LogWarning(
                 ex,
-                "Could not remove this run's staging artifact {StagingPath} under the library mutation gate; leaving it in place.",
-                runStagingPath
+                "Could not remove this run's private upscale artifact {ArtifactPath}; the destination was not touched.",
+                artifactPath
             );
-        }
-        finally
-        {
-            if (batch is not null)
-            {
-                await batch.DisposeAsync();
-            }
         }
     }
 
     /// <summary>
-    ///     Removes a publish directory created by this run when it is still empty. The directory is
-    ///     inside the upscaled library root, so removal is serialized under a library mutation batch
-    ///     and marked before the delete (and the emptiness re-checked under the gate so a concurrent
-    ///     writer's content is never deleted).
+    ///     Removes a publish directory created by this run when it is still empty while the caller's
+    ///     library mutation batch is held. The directory is inside the upscaled library root, so the
+    ///     held batch is marked only if the directory is actually deleted (and a concurrent writer's
+    ///     content is never deleted).
     /// </summary>
-    private static async Task CleanupCreatedLibraryDirectoryAsync(
-        Library library,
+    private static void CleanupCreatedLibraryDirectory(
         string? directory,
+        Library library,
         ILogger logger,
-        CancellationToken cancellationToken
+        LibraryMutationBatch heldBatch
     )
     {
         if (string.IsNullOrEmpty(directory))
@@ -1024,56 +1472,24 @@ public class UpscaleTask : BaseTask, IChapterTask
 
         if (!IsStrictlyUnderAnyRoot(directory, roots))
         {
-            // Outside every configured library root: scratch directory, only removed when empty.
             EmptyDirectoryCleanup.DeleteIfEmpty(directory, logger, roots);
             return;
         }
 
-        LibraryMutationBatch? batch = null;
-        try
-        {
-            batch = await LibraryArchiveMutationGate.AcquireBatchAsync(roots, cancellationToken);
-            if (!EmptyDirectoryCleanup.IsDeletableEmptyDirectory(directory, roots))
-            {
-                return;
-            }
-
-            EmptyDirectoryCleanup.DeleteIfEmpty(
-                directory,
-                logger,
-                roots,
-                batch.MarkMutationStarting
-            );
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            logger.LogWarning(
-                "Skipped cleanup of created publish directory {Directory} because the operation was cancelled before its library mutation gate could be acquired.",
-                directory
-            );
-        }
-        catch (Exception ex)
-        {
-            logger.LogWarning(
-                ex,
-                "Could not clean up created publish directory {Directory} under the library mutation gate; leaving it in place.",
-                directory
-            );
-        }
-        finally
-        {
-            if (batch is not null)
-            {
-                await batch.DisposeAsync();
-            }
-        }
+        EmptyDirectoryCleanup.DeleteIfEmpty(
+            directory,
+            logger,
+            roots,
+            heldBatch.MarkMutationStarting
+        );
     }
 
-    private static async Task CleanupEmptySourceDirectoryUnderGateAsync(
+    private static void CleanupEmptySourceDirectoryUnderHeldBatch(
         Chapter chapter,
         string sourcePath,
         Library library,
-        ILogger logger
+        ILogger logger,
+        LibraryMutationBatch heldBatch
     )
     {
         string? directory = Path.GetDirectoryName(sourcePath);
@@ -1102,59 +1518,13 @@ public class UpscaleTask : BaseTask, IChapterTask
             return;
         }
 
-        LibraryMutationBatch? batch = null;
-        try
-        {
-            batch = await LibraryArchiveMutationGate.AcquireBatchAsync(
-                roots,
-                CancellationToken.None
-            );
-            UpscaledChapterFileHelper.CleanupEmptySourceDirectory(
-                chapter,
-                sourcePath,
-                logger,
-                batch,
-                roots
-            );
-        }
-        catch (Exception ex)
-        {
-            logger.LogWarning(
-                ex,
-                "Could not clean up empty source directory for '{SourcePath}' under the library mutation gate; leaving it in place.",
-                sourcePath
-            );
-        }
-        finally
-        {
-            if (batch is not null)
-            {
-                await batch.DisposeAsync();
-            }
-        }
-    }
-
-    private static bool CleanupRunStagingFile(string runStagingPath, ILogger logger)
-    {
-        try
-        {
-            if (!IsRunOwnedStagingFile(runStagingPath))
-            {
-                return false;
-            }
-
-            File.Delete(runStagingPath);
-            return true;
-        }
-        catch (Exception ex)
-        {
-            logger.LogWarning(
-                ex,
-                "Could not remove this run's staging artifact {StagingPath}; the destination was not touched.",
-                runStagingPath
-            );
-            return false;
-        }
+        UpscaledChapterFileHelper.CleanupEmptySourceDirectory(
+            chapter,
+            sourcePath,
+            logger,
+            heldBatch,
+            roots
+        );
     }
 
     private static async Task ReloadChapterContextAsync(

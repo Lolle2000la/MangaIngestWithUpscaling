@@ -500,6 +500,64 @@ public sealed class OriginalArchiveIndex
         );
     }
 
+    /// <summary>
+    ///     Same result and failure semantics as <see cref="LoadForLibraryAsync" />, but all EF
+    ///     queries run on the caller's synchronization context/thread and only the pure CPU-heavy
+    ///     index construction (entry path building and physical-path resolution) runs off-circuit
+    ///     through <c>Task.Run</c>. The scoped <see cref="ApplicationDbContext" />
+    ///     is never touched inside the off-circuit build, so a Blazor circuit can stay interactive
+    ///     without concurrent DbContext use.
+    /// </summary>
+    internal static async Task<OriginalArchiveIndex> LoadForLibraryWithOffCircuitBuildAsync(
+        ApplicationDbContext dbContext,
+        Library library,
+        CancellationToken cancellationToken = default
+    )
+    {
+        OriginalArchiveIndex? invalidInput = ValidateLoadInputs(
+            dbContext,
+            library,
+            out string notRoot
+        );
+        if (invalidInput is not null)
+        {
+            return invalidInput;
+        }
+
+        string[] capturedRoots = NormalizeLibraryRoots([notRoot, library.UpscaledLibraryPath]);
+        IReadOnlyDictionary<string, long> mutationVersions =
+            LibraryArchiveMutationGate.GetMutationVersions(capturedRoots);
+        (LoadedLibraryArchiveData? data, OriginalArchiveIndex? incomplete) =
+            await LoadLibraryArchiveDataAsync(
+                dbContext,
+                library,
+                preloadedLibraryMangas: null,
+                notRoot,
+                capturedRoots,
+                mutationVersions,
+                cancellationToken
+            );
+        if (data is null)
+        {
+            return incomplete!;
+        }
+
+        try
+        {
+            return await Task.Run(() => BuildLoadedIndex(data), cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return Incomplete(
+                $"could not load original archive paths for library {library.Id}: {ex.Message}"
+            );
+        }
+    }
+
     private static async Task<OriginalArchiveIndex> LoadForLibraryCoreAsync(
         ApplicationDbContext dbContext,
         Library library,
@@ -507,6 +565,57 @@ public sealed class OriginalArchiveIndex
         CancellationToken cancellationToken
     )
     {
+        OriginalArchiveIndex? invalidInput = ValidateLoadInputs(
+            dbContext,
+            library,
+            out string notRoot
+        );
+        if (invalidInput is not null)
+        {
+            return invalidInput;
+        }
+
+        string[] capturedRoots = NormalizeLibraryRoots([notRoot, library.UpscaledLibraryPath]);
+        IReadOnlyDictionary<string, long> mutationVersions =
+            LibraryArchiveMutationGate.GetMutationVersions(capturedRoots);
+        (LoadedLibraryArchiveData? data, OriginalArchiveIndex? incomplete) =
+            await LoadLibraryArchiveDataAsync(
+                dbContext,
+                library,
+                preloadedLibraryMangas,
+                notRoot,
+                capturedRoots,
+                mutationVersions,
+                cancellationToken
+            );
+        if (data is null)
+        {
+            return incomplete!;
+        }
+
+        try
+        {
+            return BuildLoadedIndex(data);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return Incomplete(
+                $"could not load original archive paths for library {library.Id}: {ex.Message}"
+            );
+        }
+    }
+
+    private static OriginalArchiveIndex? ValidateLoadInputs(
+        ApplicationDbContext dbContext,
+        Library library,
+        out string notRoot
+    )
+    {
+        notRoot = string.Empty;
         if (dbContext is null)
         {
             return Incomplete("the database context is null");
@@ -517,16 +626,16 @@ public sealed class OriginalArchiveIndex
             return Incomplete("the library is null");
         }
 
-        string notRoot = library.NotUpscaledLibraryPath;
-        if (string.IsNullOrWhiteSpace(notRoot))
+        string candidateNotRoot = library.NotUpscaledLibraryPath;
+        if (string.IsNullOrWhiteSpace(candidateNotRoot))
         {
             return Incomplete("the library's not-upscaled root is not configured");
         }
 
-        if (!PhysicalPathResolver.TryNormalizeFullPath(notRoot, out _))
+        if (!PhysicalPathResolver.TryNormalizeFullPath(candidateNotRoot, out _))
         {
             return Incomplete(
-                $"the library's not-upscaled root '{notRoot}' is not a valid file system path"
+                $"the library's not-upscaled root '{candidateNotRoot}' is not a valid file system path"
             );
         }
 
@@ -535,9 +644,23 @@ public sealed class OriginalArchiveIndex
             return Incomplete("the library has no persisted identity to load original paths for");
         }
 
-        string[] capturedRoots = NormalizeLibraryRoots([notRoot, library.UpscaledLibraryPath]);
-        IReadOnlyDictionary<string, long> mutationVersions =
-            LibraryArchiveMutationGate.GetMutationVersions(capturedRoots);
+        notRoot = candidateNotRoot;
+        return null;
+    }
+
+    private static async Task<(
+        LoadedLibraryArchiveData? Data,
+        OriginalArchiveIndex? IncompleteIndex
+    )> LoadLibraryArchiveDataAsync(
+        ApplicationDbContext dbContext,
+        Library library,
+        IReadOnlyList<Manga>? preloadedLibraryMangas,
+        string notRoot,
+        string[] capturedRoots,
+        IReadOnlyDictionary<string, long> mutationVersions,
+        CancellationToken cancellationToken
+    )
+    {
         try
         {
             IReadOnlyList<Manga> libraryMangas = preloadedLibraryMangas
@@ -600,19 +723,15 @@ public sealed class OriginalArchiveIndex
                 .Select(c => new ChapterRow(c.Id, c.MangaId, c.RelativePath, c.FileName))
                 .ToListAsync(cancellationToken);
 
-            List<OriginalArchiveEntry> entries = BuildEntries(
-                notRoot,
-                storedTitlesByMangaId,
-                chapterRows
-            );
-            return new OriginalArchiveIndex(
-                entries,
-                isComplete: true,
-                failureReason: null,
-                notRoot: notRoot,
-                titlesByMangaId: storedTitlesByMangaId,
-                libraryMutationVersions: mutationVersions,
-                capturedLibraryRoots: capturedRoots
+            return (
+                new LoadedLibraryArchiveData(
+                    notRoot,
+                    storedTitlesByMangaId,
+                    chapterRows,
+                    mutationVersions,
+                    capturedRoots
+                ),
+                null
             );
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -621,11 +740,40 @@ public sealed class OriginalArchiveIndex
         }
         catch (Exception ex)
         {
-            return Incomplete(
-                $"could not load original archive paths for library {library.Id}: {ex.Message}"
+            return (
+                null,
+                Incomplete(
+                    $"could not load original archive paths for library {library.Id}: {ex.Message}"
+                )
             );
         }
     }
+
+    private static OriginalArchiveIndex BuildLoadedIndex(LoadedLibraryArchiveData data)
+    {
+        List<OriginalArchiveEntry> entries = BuildEntries(
+            data.NotRoot,
+            data.TitlesByMangaId,
+            data.ChapterRows
+        );
+        return new OriginalArchiveIndex(
+            entries,
+            isComplete: true,
+            failureReason: null,
+            notRoot: data.NotRoot,
+            titlesByMangaId: data.TitlesByMangaId,
+            libraryMutationVersions: data.MutationVersions,
+            capturedLibraryRoots: data.CapturedRoots
+        );
+    }
+
+    private sealed record LoadedLibraryArchiveData(
+        string NotRoot,
+        IReadOnlyDictionary<int, IReadOnlyList<string>> TitlesByMangaId,
+        List<ChapterRow> ChapterRows,
+        IReadOnlyDictionary<string, long> MutationVersions,
+        string[] CapturedRoots
+    );
 
     /// <summary>
     /// Fallback index for direct helper/unit tests when only the chapter graph exists. Includes the

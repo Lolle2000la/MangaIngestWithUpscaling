@@ -172,4 +172,16 @@
   <data name="Rename_Cancelled" xml:space="preserve">
     <value>Umbenennung abgebrochen</value>
   </data>
+  <data name="Rename_Preparing" xml:space="preserve">
+    <value>Umbenennung wird vorbereitet...</value>
+  </data>
+  <data name="Rename_WaitingForGate" xml:space="preserve">
+    <value>Warte, bis die Bibliothek verfügbar ist...</value>
+  </data>
+  <data name="Rename_Cancel" xml:space="preserve">
+    <value>Abbrechen</value>
+  </data>
+  <data name="Rename_Cancelling" xml:space="preserve">
+    <value>Umbenennung wird abgebrochen...</value>
+  </data>
 </root>

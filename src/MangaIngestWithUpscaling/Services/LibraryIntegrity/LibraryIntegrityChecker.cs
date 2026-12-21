@@ -754,6 +754,15 @@ public partial class LibraryIntegrityChecker(
                 }
 
                 string name = Path.GetFileName(file);
+                if (TempSiblingPath.IsUpscaleRunArtifactName(name))
+                {
+                    // Run-owned transient staging output / private source snapshot of an active (or
+                    // interrupted) upscale. Upscaling no longer holds the library gate during
+                    // inference, so a scan can observe these legitimately; they are not preserved
+                    // recovery artifacts and must not be surfaced as warnings.
+                    continue;
+                }
+
                 bool isSafetyArtifact = name.StartsWith(
                     TempSiblingPath.SafetyTempPrefix,
                     StringComparison.Ordinal

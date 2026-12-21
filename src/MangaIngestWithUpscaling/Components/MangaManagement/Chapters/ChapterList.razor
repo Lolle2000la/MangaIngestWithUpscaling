@@ -45,35 +45,51 @@
 @inject IServiceProvider ServiceProvider
 
 <MudTable T="ChapterItem" @bind-SelectedItems="selectedChapters" Items="@chapterItems" Dense="true"
-          MultiSelection="true" CanCancelEdit="true" RowEditCommit="r => OnChapterMetadataCommit(r as ChapterItem)"
+          MultiSelection="true" CanCancelEdit="true" ReadOnly="@IsInteractionDisabled"
+          RowEditCommit="r => OnChapterMetadataCommit(r as ChapterItem)"
           RowEditCancel="r => OnChapterMetadataDiscard(r as ChapterItem)">
     <ToolBarContent>
         <MudStack Row>
             <MudButton StartIcon="@Icons.Material.Filled.Delete" Color="Color.Error" Variant="Variant.Text"
-                       Disabled="selectedChapters.Count == 0" OnClick="@(async () => await DeleteSelected())">
+                       Disabled="@(IsInteractionDisabled || selectedChapters.Count == 0)"
+                       OnClick="@(async () => await DeleteSelected())">
                 @Loc["Button_DeleteSelected"]
             </MudButton>
             <MudButton StartIcon="@Icons.Material.Filled.ArrowUpward" Color="Color.Primary" Variant="Variant.Text"
-                       Disabled="selectedChapters.Count == 0 || selectedChapters.All(c => c.Chapter.IsUpscaled)"
+                       Disabled="@(IsInteractionDisabled || selectedChapters.Count == 0 || selectedChapters.All(c => c.Chapter.IsUpscaled))"
                        OnClick="@UpscaleSelectedChapters">
                 @Loc["Button_UpscaleSelected"]
             </MudButton>
             <MudButton StartIcon="@Icons.Material.Filled.ArrowDownward" Color="Color.Secondary" Variant="Variant.Text"
-                       Disabled="selectedChapters.Count == 0 || !selectedChapters.Any(c => c.Chapter.IsUpscaled)"
+                       Disabled="@(IsInteractionDisabled || selectedChapters.Count == 0 || !selectedChapters.Any(c => c.Chapter.IsUpscaled))"
                        OnClick="@DeleteSelectedUpscaled">
                 @Loc["Button_DeleteUpscaledSelected"]
             </MudButton>
             <MudButton StartIcon="@Icons.Material.Filled.Undo" Color="Color.Warning" Variant="Variant.Text"
-                       Disabled="selectedChapters.Count == 0 || !selectedChapters.Any(c => c.IsMerged)"
+                       Disabled="@(IsInteractionDisabled || selectedChapters.Count == 0 || !selectedChapters.Any(c => c.IsMerged))"
                        OnClick="@RevertSelectedMergedChapters">
                 @Loc["Button_RevertSelectedMerged"]
             </MudButton>
             <MudButton StartIcon="@Icons.Material.Filled.MergeType" Color="Color.Info" Variant="Variant.Text"
-                       Disabled="selectedChapters.Count == 0 || !CanAnySelectedBeMerged"
+                       Disabled="@(IsInteractionDisabled || selectedChapters.Count == 0 || !CanAnySelectedBeMerged)"
                        OnClick="@MergeSelectedChapters">
                 @Loc["Button_MergeSelected"]
             </MudButton>
         </MudStack>
+        @if (_isChapterRenaming)
+        {
+            <MudStack Spacing="1" Class="mt-1">
+                <MudProgressLinear Indeterminate="true" Color="Color.Primary" />
+                <MudStack Row="true" AlignItems="AlignItems.Center" Spacing="2">
+                    <MudText Typo="Typo.caption" Color="Color.Info">@_chapterRenameStatus</MudText>
+                    <MudButton Variant="Variant.Text" Color="Color.Warning" Size="Size.Small"
+                               StartIcon="@Icons.Material.Filled.Cancel" OnClick="CancelChapterRename"
+                               Disabled="@_chapterRenameCancelling">
+                        @Loc["Button_CancelRename"]
+                    </MudButton>
+                </MudStack>
+            </MudStack>
+        }
         @if (WebHostEnvironment.IsDevelopment())
         {
             <MudText Typo="Typo.caption" Color="Color.Secondary" Style="margin-top: 8px;">
@@ -121,14 +137,15 @@
             @if (!context.Chapter.IsUpscaled)
             {
                 <MudIconButton Icon="@Icons.Material.Filled.ArrowUpward" Color="Color.Primary" Variant="Variant.Text"
-                               OnClick="@(() => UpscaleChapter(context.Chapter))" title="@Loc["Tooltip_Upscale"]"/>
+                               OnClick="@(() => UpscaleChapter(context.Chapter))" title="@Loc["Tooltip_Upscale"]"
+                               Disabled="@IsInteractionDisabled"/>
             }
             else
             {
                 <MudIconButton Icon="@Icons.Material.Filled.ArrowDownward" Color="Color.Secondary"
                                Variant="Variant.Text"
                                OnClick="@(() => DeleteUpscaledConfirm(context.Chapter))"
-                               title="@Loc["Tooltip_DeleteUpscaled"]"/>
+                               title="@Loc["Tooltip_DeleteUpscaled"]" Disabled="@IsInteractionDisabled"/>
             }
         </MudTd>
         <MudTd DataLabel="@Loc["Header_Splits"]">
@@ -149,17 +166,17 @@
                 {
                     <MudIconButton Icon="@Icons.Material.Filled.Undo" Color="Color.Warning" Variant="Variant.Text"
                                    OnClick="@(() => RevertMergedChapterConfirm(context.Chapter))"
-                                   title="@Loc["Tooltip_RevertMerged"]"/>
+                                   title="@Loc["Tooltip_RevertMerged"]" Disabled="@IsInteractionDisabled"/>
                 }
                 @if (CanManualMergeChapterSync(context.Chapter))
                 {
                     <MudIconButton Icon="@Icons.Material.Filled.MergeType" Color="Color.Info" Variant="Variant.Text"
                                    OnClick="@(() => MergeChapterConfirm(context.Chapter))"
-                                   title="@Loc["Tooltip_MergeChapter"]"/>
+                                   title="@Loc["Tooltip_MergeChapter"]" Disabled="@IsInteractionDisabled"/>
                 }
                 <MudIconButton Icon="@Icons.Material.Filled.Delete" Color="Color.Error" Variant="Variant.Text"
                                OnClick="@(() => DeleteChapterConfirm(context.Chapter))"
-                               title="@Loc["Tooltip_DeleteChapter"]"/>
+                               title="@Loc["Tooltip_DeleteChapter"]" Disabled="@IsInteractionDisabled"/>
             </MudStack>
         </MudTd>
     </RowTemplate>
@@ -186,14 +203,15 @@
             @if (!context.Chapter.IsUpscaled)
             {
                 <MudIconButton Icon="@Icons.Material.Filled.ArrowUpward" Color="Color.Primary" Variant="Variant.Text"
-                               OnClick="@(() => UpscaleChapter(context.Chapter))" title="@Loc["Tooltip_Upscale"]"/>
+                               OnClick="@(() => UpscaleChapter(context.Chapter))" title="@Loc["Tooltip_Upscale"]"
+                               Disabled="@IsInteractionDisabled"/>
             }
             else
             {
                 <MudIconButton Icon="@Icons.Material.Filled.ArrowDownward" Color="Color.Secondary"
                                Variant="Variant.Text"
                                OnClick="@(() => DeleteUpscaledConfirm(context.Chapter))"
-                               title="@Loc["Tooltip_DeleteUpscaled"]"/>
+                               title="@Loc["Tooltip_DeleteUpscaled"]" Disabled="@IsInteractionDisabled"/>
             }
         </MudTd>
         <MudTd DataLabel="@Loc["Header_UpscalerProfile"]">
@@ -217,6 +235,15 @@
 @code {
     [Parameter] public required Manga Manga { get; set; }
 
+    /// <summary>
+    /// When true, inline editing and chapter actions are disabled, e.g. while a parent page runs a
+    /// manga-level operation.
+    /// </summary>
+    [Parameter]
+    public bool Disabled { get; set; }
+
+    private bool IsInteractionDisabled => Disabled || _isChapterRenaming;
+
     private ReadOnlyObservableCollection<ChapterItem> chapterItems = new([]);
     private SourceList<ChapterItem> chapters = new();
 
@@ -227,6 +254,11 @@
     private readonly AsyncGate _dbGate = new();
 
     private HashSet<ChapterItem> selectedChapters = new();
+
+    private bool _isChapterRenaming;
+    private bool _chapterRenameCancelling;
+    private string _chapterRenameStatus = string.Empty;
+    private CancellationTokenSource? _chapterRenameCts;
 
 
     private Task DeleteSelected() => _dbGate.RunAsync(DeleteSelectedCore);
@@ -448,39 +480,157 @@
         }
     }
 
-    private async Task OnChapterMetadataCommitCore(ChapterItem? chapter)
+    private async Task RefreshAsync()
     {
-        if (chapter == null) return;
-
-        if (chapter.ExtractedMetadata?.ChapterTitle != chapter.NewTitle)
-        {
-            await MangaMetadataChanger.ChangeChapterTitle(chapter.Chapter, chapter.NewTitle);
-            if (chapter.ExtractedMetadata != null)
-            {
-                chapter.ExtractedMetadata = chapter.ExtractedMetadata with { ChapterTitle = chapter.NewTitle };
-            }
-        }
-
-        if (Path.GetFileNameWithoutExtension(chapter.Chapter.FileName) != chapter.NewFileName)
-        {
-            if (!await RenameChapterFile(chapter.Chapter, chapter.NewFileName + ".cbz"))
-            {
-                chapter.NewFileName = Path.GetFileNameWithoutExtension(chapter.Chapter.FileName);
-            }
-        }
-
-        // RowEditCommit is Action<object?>, so async handlers run fire-and-forget. InvokeAsync
-        // marshals back to the renderer; catches handle disposal if the user navigated away.
         try
         {
             await InvokeAsync(StateHasChanged);
         }
-        catch (ObjectDisposedException)
+        catch (ObjectDisposedException) { }
+        catch (InvalidOperationException) { }
+    }
+
+    private void CancelChapterRename()
+    {
+        if (!_isChapterRenaming)
         {
+            return;
         }
-        catch (InvalidOperationException)
+
+        _chapterRenameCancelling = true;
+        _chapterRenameStatus = Loc["ChapterRename_Cancelling"];
+        try
         {
+            _chapterRenameCts?.Cancel();
         }
+        catch (ObjectDisposedException) { }
+        _ = RefreshAsync();
+    }
+
+    /// <summary>
+    /// Reloads the row from persisted state after a cancelled rename. The metadata changer writes
+    /// the original archive first and can be cancelled after that write, so reflecting the
+    /// in-memory metadata record would claim a rollback that may not exist on disk.
+    /// </summary>
+    private async Task RefreshChapterAfterCancelledRenameAsync(ChapterItem chapter)
+    {
+        try
+        {
+            var chapterEntry = DbContext.Entry(chapter.Chapter);
+            if (chapterEntry.State != EntityState.Detached)
+            {
+                await chapterEntry.ReloadAsync();
+            }
+            else
+            {
+                Chapter? persisted = await DbContext
+                    .Chapters.AsNoTracking()
+                    .FirstOrDefaultAsync(c => c.Id == chapter.Chapter.Id);
+                if (persisted != null)
+                {
+                    chapter.Chapter.FileName = persisted.FileName;
+                    chapter.Chapter.RelativePath = persisted.RelativePath;
+                }
+            }
+
+            string? notUpscaledRoot = Manga.Library?.NotUpscaledLibraryPath;
+            if (string.IsNullOrEmpty(notUpscaledRoot) || string.IsNullOrEmpty(chapter.Chapter.RelativePath))
+            {
+                throw new InvalidOperationException(
+                    "The library path or chapter relative path is not configured, so the persisted metadata could not be read.");
+            }
+
+            ExtractedMetadata? persistedMetadata = await MetadataHandler.GetSeriesAndTitleFromComicInfoAsync(
+                Path.Combine(notUpscaledRoot, chapter.Chapter.RelativePath));
+            chapter.ExtractedMetadata = persistedMetadata;
+            chapter.NewTitle = persistedMetadata?.ChapterTitle ?? string.Empty;
+            chapter.NewFileName = Path.GetFileNameWithoutExtension(chapter.Chapter.FileName);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(
+                ex,
+                "Failed to refresh persisted state for chapter {ChapterId} after a cancelled rename",
+                chapter.Chapter.Id);
+            chapter.NewFileName = Path.GetFileNameWithoutExtension(chapter.Chapter.FileName);
+            Snackbar.Add(
+                string.Format(Loc["Snackbar_RenameRecovery_Failure"], chapter.Chapter.FileName),
+                Severity.Warning);
+        }
+    }
+
+    private async Task OnChapterMetadataCommitCore(ChapterItem? chapter)
+    {
+        if (chapter == null) return;
+        if (Disabled) return;
+        if (_isChapterRenaming) return;
+
+        bool titleChanged = chapter.ExtractedMetadata?.ChapterTitle != chapter.NewTitle;
+        bool fileNameChanged =
+            Path.GetFileNameWithoutExtension(chapter.Chapter.FileName) != chapter.NewFileName;
+        if (!titleChanged && !fileNameChanged)
+        {
+            await RefreshAsync();
+            return;
+        }
+
+        _isChapterRenaming = true;
+        _chapterRenameCancelling = false;
+        _chapterRenameStatus = string.Format(Loc["ChapterRename_Started"], chapter.Chapter.FileName);
+        // Render the busy indicator before awaiting the changer, which can block on the library
+        // mutation gate.
+        await RefreshAsync();
+
+        var renameCts = new CancellationTokenSource();
+        _chapterRenameCts = renameCts;
+        try
+        {
+            if (titleChanged)
+            {
+                await MangaMetadataChanger.ChangeChapterTitle(
+                    chapter.Chapter,
+                    chapter.NewTitle,
+                    renameCts.Token
+                );
+                if (chapter.ExtractedMetadata != null)
+                {
+                    chapter.ExtractedMetadata = chapter.ExtractedMetadata with { ChapterTitle = chapter.NewTitle };
+                }
+            }
+
+            if (fileNameChanged)
+            {
+                _chapterRenameStatus = string.Format(
+                    Loc["ChapterRename_File"],
+                    chapter.NewFileName + ".cbz"
+                );
+                await RefreshAsync();
+                if (!await RenameChapterFile(chapter.Chapter, chapter.NewFileName + ".cbz", renameCts.Token))
+                {
+                    chapter.NewFileName = Path.GetFileNameWithoutExtension(chapter.Chapter.FileName);
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            Snackbar.Add(Loc["Snackbar_RenameCancelled"], Severity.Warning);
+            // The changer may have written metadata or persisted the renamed row before cancelling;
+            // refresh the row from the actual persisted source rather than assuming a rollback.
+            await RefreshChapterAfterCancelledRenameAsync(chapter);
+        }
+        finally
+        {
+            _isChapterRenaming = false;
+            _chapterRenameCancelling = false;
+            _chapterRenameStatus = string.Empty;
+            _chapterRenameCts = null;
+            renameCts.Dispose();
+            await RefreshAsync();
+        }
+
+        // RowEditCommit is Action<object?>, so async handlers run fire-and-forget. InvokeAsync
+        // marshals back to the renderer; catches handle disposal if the user navigated away.
+        await RefreshAsync();
     }
 
     private void OnChapterMetadataDiscard(ChapterItem? chapter)
@@ -594,7 +744,10 @@
         DeleteFailureReporter.ReportUpscaledFileFailure(SharedLoc, Logger, Snackbar, chapter, result);
     }
 
-    private async Task<bool> RenameChapterFile(Chapter chapter, string newFileName)
+    private async Task<bool> RenameChapterFile(
+        Chapter chapter,
+        string newFileName,
+        CancellationToken cancellationToken)
     {
         ChapterRenameResult result;
         try
@@ -602,7 +755,11 @@
             result = await MangaMetadataChanger.RenameChapterFileAsync(
                 chapter,
                 newFileName,
-                CancellationToken.None);
+                cancellationToken);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
         }
         catch (Exception e)
         {
@@ -1318,6 +1475,7 @@
 
     private void DetectSplits(Chapter chapter)
     {
+        if (IsInteractionDisabled) return;
         _ = InvokeAsync(() => _dbGate.RunAsync(() => DetectSplitsCore(chapter)));
     }
 
@@ -1347,6 +1505,7 @@
 
     private void ViewSplits(Chapter chapter)
     {
+        if (IsInteractionDisabled) return;
         _ = InvokeAsync(() => _dbGate.RunAsync(() => ViewSplitsCore(chapter)));
     }
 
@@ -1372,6 +1531,7 @@
 
     private void ApplySplits(Chapter chapter)
     {
+        if (IsInteractionDisabled) return;
         _ = InvokeAsync(() => _dbGate.RunAsync(() => ApplySplitsCore(chapter)));
     }
 
@@ -1444,6 +1604,7 @@
 
     private void ManualSplit(Chapter chapter)
     {
+        if (IsInteractionDisabled) return;
         _ = InvokeAsync(() => _dbGate.RunAsync(() => ManualSplitCore(chapter)));
     }
 

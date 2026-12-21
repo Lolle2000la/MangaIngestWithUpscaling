@@ -172,4 +172,16 @@
   <data name="Rename_Cancelled" xml:space="preserve">
     <value>Rename cancelled</value>
   </data>
+  <data name="Rename_Preparing" xml:space="preserve">
+    <value>Preparing rename...</value>
+  </data>
+  <data name="Rename_WaitingForGate" xml:space="preserve">
+    <value>Waiting for the library to be free...</value>
+  </data>
+  <data name="Rename_Cancel" xml:space="preserve">
+    <value>Cancel</value>
+  </data>
+  <data name="Rename_Cancelling" xml:space="preserve">
+    <value>Cancelling rename...</value>
+  </data>
 </root>

@@ -209,10 +209,7 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
                 // row points there, but the upscaler still writes its result to the old target.
                 await RenameMangaAsync(mangaId, ct);
 
-                Assert.Equal(
-                    Path.GetDirectoryName(oldUpscaledPath),
-                    Path.GetDirectoryName(outputPath)
-                );
+                Assert.Equal(upscaledRoot, Path.GetDirectoryName(outputPath));
                 Assert.StartsWith(".miwu-upscale-", Path.GetFileName(outputPath));
                 Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
                 CreateCbz(
@@ -350,10 +347,7 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
                 );
 
                 // The upscaler still writes its (differing) result to the run's staging path.
-                Assert.Equal(
-                    Path.GetDirectoryName(oldUpscaledPath),
-                    Path.GetDirectoryName(outputPath)
-                );
+                Assert.Equal(upscaledRoot, Path.GetDirectoryName(outputPath));
                 Assert.StartsWith(".miwu-upscale-", Path.GetFileName(outputPath));
                 CreateCbz(
                     outputPath,
@@ -390,6 +384,8 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
         Assert.Empty(
             Directory.GetFiles(Path.GetDirectoryName(newUpscaledPath)!, ".miwu-upscale-*")
         );
+        // The run's private root-level source snapshot and staging path are cleaned up too.
+        Assert.Empty(Directory.GetFiles(upscaledRoot, ".miwu-upscale-*"));
 
         using (ZipArchive archive = ZipFile.OpenRead(newUpscaledPath))
         {
@@ -511,10 +507,7 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
                     ("002.webp", new byte[] { 8, 8, 8 }),
                     ("ComicInfo.xml", ComicInfo("Old Title"))
                 );
-                Assert.Equal(
-                    Path.GetDirectoryName(oldUpscaledPath),
-                    Path.GetDirectoryName(outputPath)
-                );
+                Assert.Equal(upscaledRoot, Path.GetDirectoryName(outputPath));
                 Assert.StartsWith(".miwu-upscale-", Path.GetFileName(outputPath));
                 CreateCbz(
                     outputPath,
@@ -630,10 +623,7 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
             .Returns(callInfo =>
             {
                 string outputPath = callInfo.ArgAt<string>(1);
-                Assert.Equal(
-                    Path.GetDirectoryName(oldUpscaledPath),
-                    Path.GetDirectoryName(outputPath)
-                );
+                Assert.Equal(upscaledRoot, Path.GetDirectoryName(outputPath));
                 Assert.StartsWith(".miwu-upscale-", Path.GetFileName(outputPath));
                 CreateCbz(
                     outputPath,
@@ -777,10 +767,7 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
                     await moveDb.SaveChangesAsync(ct);
                 }
 
-                Assert.Equal(
-                    Path.GetDirectoryName(legacyUpscaled),
-                    Path.GetDirectoryName(outputPath)
-                );
+                Assert.Equal(upscaledRoot, Path.GetDirectoryName(outputPath));
                 Assert.StartsWith(".miwu-upscale-", Path.GetFileName(outputPath));
                 CreateCbz(
                     outputPath,
@@ -1537,9 +1524,156 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
         Assert.Equal(newProfileId, verified.UpscalerProfileId);
     }
 
+    [Theory]
+    [Trait("Category", "Integration")]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ProcessAsync_WhenLibraryUpscaledRootChangesDuringInference_RelocatesStagingAndPublishesToNewRoot(
+        bool preexistingDifferingDestination
+    )
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string name = preexistingDifferingDestination
+            ? "root-change-preserve"
+            : "root-change-publish";
+        string notUpscaledRoot = Path.Combine(_root, name, "not_upscaled");
+        string oldUpscaledRoot = Path.Combine(_root, name, "upscaled_old");
+        string newUpscaledRoot = Path.Combine(_root, name, "upscaled_new");
+        Directory.CreateDirectory(notUpscaledRoot);
+        Directory.CreateDirectory(oldUpscaledRoot);
+        Directory.CreateDirectory(newUpscaledRoot);
+        const string relativePath = "Series/Chapter 1.cbz";
+        string sourcePath = Path.Combine(notUpscaledRoot, relativePath);
+        string oldTargetPath = Path.Combine(oldUpscaledRoot, relativePath);
+        string newTargetPath = Path.Combine(newUpscaledRoot, relativePath);
+        CreateCbz(
+            sourcePath,
+            ("001.jpg", new byte[] { 1, 2, 3 }),
+            ("ComicInfo.xml", ComicInfo("Series"))
+        );
+        byte[] existingDifferentBytes = "pre-existing differing destination"u8.ToArray();
+        if (preexistingDifferingDestination)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(newTargetPath)!);
+            await File.WriteAllBytesAsync(newTargetPath, existingDifferentBytes, ct);
+        }
+
+        (int chapterId, int profileId) = await SeedUpscaleGuardChapterAsync(
+            notUpscaledRoot,
+            oldUpscaledRoot,
+            relativePath,
+            ct
+        );
+        int libraryId;
+        await using (ApplicationDbContext lookup = await _database.CreateContextAsync(ct))
+        {
+            libraryId = (
+                await lookup.Libraries.FirstAsync(l => l.UpscaledLibraryPath == oldUpscaledRoot, ct)
+            ).Id;
+        }
+
+        var inferenceEntered = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var releaseInference = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        string observedOutput = string.Empty;
+        _upscaler
+            .Upscale(
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<UpscalerProfile>(),
+                Arg.Any<IProgress<UpscaleProgress>>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(async callInfo =>
+            {
+                observedOutput = callInfo.ArgAt<string>(1);
+                inferenceEntered.TrySetResult();
+                await releaseInference.Task.WaitAsync(TimeSpan.FromSeconds(15), ct);
+                CreateCbz(
+                    observedOutput,
+                    ("001.webp", new byte[] { 3, 2, 1 }),
+                    ("ComicInfo.xml", ComicInfo("Series"))
+                );
+            });
+
+        var task = new UpscaleTask { ChapterId = chapterId, UpscalerProfileId = profileId };
+        Task processTask = task.ProcessAsync(_provider, ct);
+        await inferenceEntered.Task.WaitAsync(TimeSpan.FromSeconds(15), ct);
+
+        // Simulate a library configuration/relocation change of the upscaled root while inference
+        // runs: the staging artifact was written under the old upscaled root.
+        await using (ApplicationDbContext changeDb = await _database.CreateContextAsync(ct))
+        {
+            Library library = await changeDb.Libraries.FirstAsync(l => l.Id == libraryId, ct);
+            library.UpscaledLibraryPath = newUpscaledRoot;
+            await changeDb.SaveChangesAsync(ct);
+        }
+
+        Assert.Equal(oldUpscaledRoot, Path.GetDirectoryName(observedOutput));
+        Assert.StartsWith(".miwu-upscale-", Path.GetFileName(observedOutput));
+        Assert.False(processTask.IsCompleted);
+
+        releaseInference.TrySetResult();
+        await processTask.WaitAsync(TimeSpan.FromSeconds(15), ct);
+
+        // The run staging artifact was relocated into the new root and published/cleaned there; no
+        // run-owned private artifact remains in either root.
+        Assert.Empty(Directory.GetFiles(oldUpscaledRoot, ".miwu-upscale-*"));
+        Assert.Empty(Directory.GetFiles(newUpscaledRoot, ".miwu-upscale-*"));
+        Assert.False(File.Exists(oldTargetPath));
+
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Chapter verifiedChapter = await verify
+            .Chapters.Include(c => c.Manga)
+                .ThenInclude(m => m.Library)
+            .FirstAsync(c => c.Id == chapterId, ct);
+        Assert.Equal(newUpscaledRoot, verifiedChapter.Manga.Library.UpscaledLibraryPath);
+        Assert.Equal(newTargetPath, verifiedChapter.UpscaledFullPath);
+
+        if (!preexistingDifferingDestination)
+        {
+            Assert.True(verifiedChapter.IsUpscaled);
+            Assert.True(File.Exists(newTargetPath));
+            using (ZipArchive archive = ZipFile.OpenRead(newTargetPath))
+            {
+                Assert.Equal(new byte[] { 3, 2, 1 }, ReadEntry(archive, "001.webp"));
+            }
+
+            ExtractedMetadata metadata =
+                await _metadataHandling.GetSeriesAndTitleFromComicInfoAsync(newTargetPath);
+            Assert.Equal("Series", metadata.Series);
+            await _taskQueue.DidNotReceive().EnqueueAsync(Arg.Any<LibraryIntegrityCheckTask>());
+        }
+        else
+        {
+            // A pre-existing differing destination at the new root is preserved byte-for-byte; the
+            // relocated output is staged durably for recovery and the chapter is not marked upscaled.
+            Assert.False(verifiedChapter.IsUpscaled);
+            Assert.True(File.Exists(newTargetPath));
+            Assert.Equal(existingDifferentBytes, await File.ReadAllBytesAsync(newTargetPath, ct));
+            string stagedPath = Assert.Single(
+                Directory.GetFiles(
+                    Path.GetDirectoryName(newTargetPath)!,
+                    TempSiblingPath.StagedSafetyPrefix + "*"
+                )
+            );
+            using (ZipArchive staged = ZipFile.OpenRead(stagedPath))
+            {
+                Assert.Equal(new byte[] { 3, 2, 1 }, ReadEntry(staged, "001.webp"));
+            }
+
+            await _taskQueue
+                .Received(1)
+                .EnqueueAsync(Arg.Is<LibraryIntegrityCheckTask>(t => t.LibraryId == libraryId));
+        }
+    }
+
     [Fact]
     [Trait("Category", "Integration")]
-    public async Task ProcessAsync_SerializesStagingWriteWithActiveLibraryMutationBatch()
+    public async Task ProcessAsync_DoesNotHoldLibraryGateDuringInferenceAndWaitsForActiveBatchAtPublish()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         string notUpscaledRoot = Path.Combine(_root, "not-upscaled-serialize");
@@ -1561,7 +1695,383 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
             ct
         );
 
+        var inferenceEntered = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var releaseInference = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
         bool upscalerCalled = false;
+        _upscaler
+            .Upscale(
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<UpscalerProfile>(),
+                Arg.Any<IProgress<UpscaleProgress>>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(async callInfo =>
+            {
+                upscalerCalled = true;
+                string outputPath = callInfo.ArgAt<string>(1);
+                inferenceEntered.TrySetResult();
+                await releaseInference.Task.WaitAsync(TimeSpan.FromSeconds(15), ct);
+                CreateCbz(
+                    outputPath,
+                    ("001.webp", new byte[] { 3, 2, 1 }),
+                    ("ComicInfo.xml", ComicInfo("Series"))
+                );
+            });
+
+        long versionBefore = MutationGateTestSupport.Version([notUpscaledRoot, upscaledRoot]);
+        var task = new UpscaleTask { ChapterId = chapterId, UpscalerProfileId = profileId };
+        Task processTask = task.ProcessAsync(_provider, ct);
+
+        await inferenceEntered.Task.WaitAsync(TimeSpan.FromSeconds(15), ct);
+        Assert.True(upscalerCalled);
+
+        // While the (slow) inference runs, no library mutation gate is held: another mutation
+        // session acquires it immediately and keeps it across the end of inference.
+        await using ApplicationDbContext gateDb = await _database.CreateContextAsync(ct);
+        Library gateLibrary = await gateDb.Libraries.FirstAsync(
+            l => l.UpscaledLibraryPath == upscaledRoot,
+            ct
+        );
+        LibraryMutationSession? concurrentSession = await LibraryMutationSession.TryAcquireAsync(
+            [notUpscaledRoot, upscaledRoot],
+            snapshot: null,
+            freshOriginalsLoader: token =>
+                OriginalArchiveIndex.LoadForLibraryAsync(gateDb, gateLibrary, token),
+            cancellationToken: ct
+        );
+        Assert.NotNull(concurrentSession);
+        try
+        {
+            releaseInference.TrySetResult();
+
+            // The post-compute publish/reconcile must wait for the active library mutation batch
+            // (gate keys are acquired in sorted order, so the waiter queues on the first key).
+            await LibraryArchiveMutationGate.WaitForReferencesAtLeastAsync(
+                notUpscaledRoot,
+                expected: 2,
+                ct
+            );
+            Assert.False(processTask.IsCompleted);
+        }
+        finally
+        {
+            await concurrentSession!.DisposeAsync();
+        }
+
+        await processTask.WaitAsync(TimeSpan.FromSeconds(15), ct);
+        Assert.True(File.Exists(targetPath));
+        Assert.True(
+            MutationGateTestSupport.Version([notUpscaledRoot, upscaledRoot]) > versionBefore
+        );
+        Assert.Empty(Directory.GetFiles(upscaledRoot, ".miwu-upscale-*"));
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Chapter verified = await verify
+            .Chapters.Include(c => c.Manga)
+            .FirstAsync(c => c.Id == chapterId, ct);
+        Assert.True(verified.IsUpscaled);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ProcessAsync_DuringSlowInference_HoldsNoLibraryMutationGate()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string notUpscaledRoot = Path.Combine(_root, "not-upscaled-snapshot");
+        string upscaledRoot = Path.Combine(_root, "upscaled-snapshot");
+        Directory.CreateDirectory(notUpscaledRoot);
+        Directory.CreateDirectory(upscaledRoot);
+        const string relativePath = "Series/Chapter 1.cbz";
+        string sourcePath = Path.Combine(notUpscaledRoot, relativePath);
+        string targetPath = Path.Combine(upscaledRoot, relativePath);
+        CreateCbz(
+            sourcePath,
+            ("001.jpg", new byte[] { 1, 2, 3 }),
+            ("ComicInfo.xml", ComicInfo("Series"))
+        );
+        (int chapterId, int profileId) = await SeedUpscaleGuardChapterAsync(
+            notUpscaledRoot,
+            upscaledRoot,
+            relativePath,
+            ct
+        );
+
+        var inferenceEntered = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var releaseInference = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        string observedInput = string.Empty;
+        string observedOutput = string.Empty;
+        bool snapshotExistedDuringInference = false;
+        _upscaler
+            .Upscale(
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<UpscalerProfile>(),
+                Arg.Any<IProgress<UpscaleProgress>>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(async callInfo =>
+            {
+                observedInput = callInfo.ArgAt<string>(0);
+                observedOutput = callInfo.ArgAt<string>(1);
+                snapshotExistedDuringInference = File.Exists(observedInput);
+                inferenceEntered.TrySetResult();
+                await releaseInference.Task.WaitAsync(TimeSpan.FromSeconds(15), ct);
+                CreateCbz(
+                    observedOutput,
+                    ("001.webp", new byte[] { 3, 2, 1 }),
+                    ("ComicInfo.xml", ComicInfo("Series"))
+                );
+            });
+
+        var task = new UpscaleTask { ChapterId = chapterId, UpscalerProfileId = profileId };
+        Task processTask = task.ProcessAsync(_provider, ct);
+        await inferenceEntered.Task.WaitAsync(TimeSpan.FromSeconds(15), ct);
+
+        // No library-wide mutation gate is held while inference is blocked.
+        LibraryMutationBatch? probe = LibraryArchiveMutationGate.TryAcquireBatch([
+            notUpscaledRoot,
+            upscaledRoot,
+        ]);
+        Assert.NotNull(probe);
+        await probe!.DisposeAsync();
+
+        // The upscaler reads a private run-owned snapshot under the upscaled root, not the live
+        // original path, and writes its staging output at the root (not under a series directory).
+        Assert.NotEqual(sourcePath, observedInput);
+        Assert.Equal(upscaledRoot, Path.GetDirectoryName(observedInput));
+        Assert.StartsWith(".miwu-upscale-", Path.GetFileName(observedInput));
+        Assert.EndsWith(".source.cbz", observedInput, StringComparison.Ordinal);
+        Assert.True(snapshotExistedDuringInference);
+        Assert.True(File.Exists(observedInput));
+        Assert.Equal(upscaledRoot, Path.GetDirectoryName(observedOutput));
+        Assert.StartsWith(".miwu-upscale-", Path.GetFileName(observedOutput));
+        Assert.False(processTask.IsCompleted);
+
+        releaseInference.TrySetResult();
+        await processTask.WaitAsync(TimeSpan.FromSeconds(15), ct);
+
+        Assert.True(File.Exists(targetPath));
+        Assert.Empty(Directory.GetFiles(upscaledRoot, ".miwu-upscale-*"));
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Chapter verified = await verify
+            .Chapters.Include(c => c.Manga)
+            .FirstAsync(c => c.Id == chapterId, ct);
+        Assert.True(verified.IsUpscaled);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ProcessAsync_WhenRealRenameCompletesDuringInference_PublishesToNewPathAndCurrentSeries()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string notUpscaledRoot = Path.Combine(_root, "not_upscaled_real_rename");
+        string upscaledRoot = Path.Combine(_root, "upscaled_real_rename");
+        Directory.CreateDirectory(notUpscaledRoot);
+        Directory.CreateDirectory(upscaledRoot);
+
+        string relativePath = Path.Combine("Old Title", "Chapter 1.cbz");
+        string oldSourcePath = Path.Combine(notUpscaledRoot, relativePath);
+        string oldUpscaledPath = Path.Combine(upscaledRoot, relativePath);
+        string newRelativePath = ChapterArchivePath.Relative("New Title", "Chapter 1.cbz");
+        string newSourcePath = Path.Combine(notUpscaledRoot, newRelativePath);
+        string newUpscaledPath = Path.Combine(upscaledRoot, newRelativePath);
+        Directory.CreateDirectory(Path.GetDirectoryName(oldSourcePath)!);
+        CreateCbz(
+            oldSourcePath,
+            ("001.jpg", new byte[] { 1, 2, 3 }),
+            ("002.jpg", new byte[] { 4, 5, 6 }),
+            ("ComicInfo.xml", ComicInfo("Old Title"))
+        );
+
+        int chapterId;
+        int profileId;
+        int mangaId;
+        await using (ApplicationDbContext seed = await _database.CreateContextAsync(ct))
+        {
+            var profile = new UpscalerProfile
+            {
+                Name = "Test Profile",
+                ScalingFactor = ScaleFactor.TwoX,
+                CompressionFormat = CompressionFormat.Png,
+                Quality = 90,
+            };
+            var library = new Library
+            {
+                Name = "Test Library",
+                NotUpscaledLibraryPath = notUpscaledRoot,
+                UpscaledLibraryPath = upscaledRoot,
+            };
+            var manga = new Manga
+            {
+                PrimaryTitle = "Old Title",
+                Library = library,
+                UpscalerProfilePreference = profile,
+            };
+            var chapter = new Chapter
+            {
+                Manga = manga,
+                FileName = "Chapter 1.cbz",
+                RelativePath = relativePath,
+                UpscalerProfile = profile,
+                IsUpscaled = false,
+            };
+            manga.Chapters.Add(chapter);
+            seed.AddRange(library, profile, manga, chapter);
+            await seed.SaveChangesAsync(ct);
+            chapterId = chapter.Id;
+            profileId = profile.Id;
+            mangaId = manga.Id;
+        }
+
+        var inferenceEntered = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var releaseInference = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        string observedInput = string.Empty;
+        string observedOutput = string.Empty;
+        _upscaler
+            .Upscale(
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<UpscalerProfile>(),
+                Arg.Any<IProgress<UpscaleProgress>>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(async callInfo =>
+            {
+                observedInput = callInfo.ArgAt<string>(0);
+                observedOutput = callInfo.ArgAt<string>(1);
+                inferenceEntered.TrySetResult();
+                await releaseInference.Task.WaitAsync(TimeSpan.FromSeconds(15), ct);
+                CreateCbz(
+                    observedOutput,
+                    ("001.webp", new byte[] { 3, 2, 1 }),
+                    ("002.webp", new byte[] { 6, 5, 4 }),
+                    ("ComicInfo.xml", ComicInfo("Old Title"))
+                );
+            });
+
+        var task = new UpscaleTask { ChapterId = chapterId, UpscalerProfileId = profileId };
+        Task processTask = task.ProcessAsync(_provider, ct);
+        await inferenceEntered.Task.WaitAsync(TimeSpan.FromSeconds(15), ct);
+        Assert.False(processTask.IsCompleted);
+
+        // A real rename runs in its own DI scope/context while the task is blocked inside
+        // inference. It must acquire the library mutation gate itself and complete.
+        await using ApplicationDbContext renameDb = await _database.CreateContextAsync(ct);
+        Manga mangaToRename = await renameDb
+            .MangaSeries.Include(m => m.Library)
+            .Include(m => m.Chapters)
+            .FirstAsync(m => m.Id == mangaId, ct);
+        var renameChanger = new MangaMetadataChanger(
+            _metadataHandling,
+            renameDb,
+            Substitute.For<IDialogService>(),
+            Substitute.For<ILogger<MangaMetadataChanger>>(),
+            Substitute.For<ITaskQueue>(),
+            new GenericFileSystem(),
+            Substitute.For<IChapterChangedNotifier>(),
+            Substitute.For<IStringLocalizer<MangaMetadataChanger>>()
+        );
+        RenameResult renameResult = await renameChanger.ChangeMangaTitle(
+            mangaToRename,
+            "New Title",
+            cancellationToken: ct
+        );
+        Assert.Equal(RenameResult.Ok, renameResult);
+        Assert.False(processTask.IsCompleted);
+        Assert.True(File.Exists(newSourcePath));
+        Assert.False(File.Exists(oldSourcePath));
+        Assert.False(File.Exists(oldUpscaledPath));
+        Assert.False(File.Exists(newUpscaledPath));
+
+        releaseInference.TrySetResult();
+        await processTask.WaitAsync(TimeSpan.FromSeconds(15), ct);
+
+        Assert.StartsWith(".miwu-upscale-", Path.GetFileName(observedInput));
+        Assert.Equal(upscaledRoot, Path.GetDirectoryName(observedOutput));
+
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Chapter verifiedChapter = await verify
+            .Chapters.Include(c => c.Manga)
+            .FirstAsync(c => c.Id == chapterId, ct);
+        Assert.Equal("New Title", verifiedChapter.Manga.PrimaryTitle);
+        Assert.Equal(newRelativePath, verifiedChapter.RelativePath);
+        Assert.True(verifiedChapter.IsUpscaled);
+
+        Assert.True(File.Exists(newSourcePath));
+        Assert.False(File.Exists(oldSourcePath));
+        Assert.True(File.Exists(newUpscaledPath));
+        Assert.False(File.Exists(oldUpscaledPath));
+        Assert.False(Directory.Exists(Path.GetDirectoryName(oldUpscaledPath)!));
+        Assert.Empty(Directory.GetFiles(upscaledRoot, ".miwu-upscale-*"));
+
+        ExtractedMetadata metadata = await _metadataHandling.GetSeriesAndTitleFromComicInfoAsync(
+            newUpscaledPath
+        );
+        Assert.Equal("New Title", metadata.Series);
+        Assert.Equal("Chapter 1", metadata.ChapterTitle);
+        Assert.Equal("1", metadata.Number);
+
+        using ZipArchive archive = ZipFile.OpenRead(newUpscaledPath);
+        Assert.Equal(new byte[] { 3, 2, 1 }, ReadEntry(archive, "001.webp"));
+        Assert.Equal(new byte[] { 6, 5, 4 }, ReadEntry(archive, "002.webp"));
+
+        await _taskQueue.DidNotReceive().EnqueueAsync(Arg.Any<LibraryIntegrityCheckTask>());
+    }
+
+    [Theory]
+    [Trait("Category", "Integration")]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ProcessAsync_WhenInferenceFailsOrCancels_CleansOnlyRunOwnedArtifactsAndReleasesGate(
+        bool cancel
+    )
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string name = cancel ? "inference-cancel-cleanup" : "inference-error-cleanup";
+        string notUpscaledRoot = Path.Combine(_root, name, "not_upscaled");
+        string upscaledRoot = Path.Combine(_root, name, "upscaled");
+        Directory.CreateDirectory(notUpscaledRoot);
+        Directory.CreateDirectory(upscaledRoot);
+        const string relativePath = "Series/Chapter 1.cbz";
+        string sourcePath = Path.Combine(notUpscaledRoot, relativePath);
+        string targetPath = Path.Combine(upscaledRoot, relativePath);
+        CreateCbz(
+            sourcePath,
+            ("001.jpg", new byte[] { 1, 2, 3 }),
+            ("ComicInfo.xml", ComicInfo("Series"))
+        );
+        Directory.CreateDirectory(Path.GetDirectoryName(targetPath)!);
+        byte[] existingBytes = "pre-existing valid upscaled archive"u8.ToArray();
+        await File.WriteAllBytesAsync(targetPath, existingBytes, ct);
+        byte[] originalBytes = await File.ReadAllBytesAsync(sourcePath, ct);
+
+        // Another run's private artifact must never be removed by this run's cleanup.
+        string otherRunArtifact = Path.Combine(
+            upscaledRoot,
+            $"{TempSiblingPath.UpscaleRunArtifactPrefix}otherrun.cbz"
+        );
+        byte[] otherRunBytes = "other run artifact"u8.ToArray();
+        await File.WriteAllBytesAsync(otherRunArtifact, otherRunBytes, ct);
+
+        (int chapterId, int profileId) = await SeedUpscaleGuardChapterAsync(
+            notUpscaledRoot,
+            upscaledRoot,
+            relativePath,
+            ct
+        );
+
         _upscaler
             .Upscale(
                 Arg.Any<string>(),
@@ -1572,45 +2082,54 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
             )
             .Returns(callInfo =>
             {
-                upscalerCalled = true;
                 string outputPath = callInfo.ArgAt<string>(1);
-                CreateCbz(
-                    outputPath,
-                    ("001.webp", new byte[] { 3, 2, 1 }),
-                    ("ComicInfo.xml", ComicInfo("Series"))
-                );
-                return Task.CompletedTask;
+                File.WriteAllBytes(outputPath, new byte[] { 7, 7, 7 });
+                return cancel
+                    ? Task.FromException(new OperationCanceledException())
+                    : Task.FromException(new IOException("inference failed"));
             });
 
-        long versionBefore = MutationGateTestSupport.Version([notUpscaledRoot, upscaledRoot]);
-        await using LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
-            [notUpscaledRoot, upscaledRoot],
-            ct
-        );
         var task = new UpscaleTask { ChapterId = chapterId, UpscalerProfileId = profileId };
-        Task processTask = task.ProcessAsync(_provider, ct);
 
-        await LibraryArchiveMutationGate.WaitForReferencesAtLeastAsync(
-            notUpscaledRoot,
-            expected: 2,
-            ct
-        );
-        Assert.False(processTask.IsCompleted);
-        Assert.False(upscalerCalled);
+        if (cancel)
+        {
+            await Assert.ThrowsAsync<OperationCanceledException>(() =>
+                task.ProcessAsync(_provider, ct)
+            );
+        }
+        else
+        {
+            await Assert.ThrowsAsync<IOException>(() => task.ProcessAsync(_provider, ct));
+        }
 
-        held.Dispose();
-
-        await processTask.WaitAsync(TimeSpan.FromSeconds(15), ct);
-        Assert.True(upscalerCalled);
+        // Pre-existing destination and original are untouched.
         Assert.True(File.Exists(targetPath));
-        Assert.True(
-            MutationGateTestSupport.Version([notUpscaledRoot, upscaledRoot]) > versionBefore
+        Assert.Equal(existingBytes, await File.ReadAllBytesAsync(targetPath, ct));
+        Assert.True(File.Exists(sourcePath));
+        Assert.Equal(originalBytes, await File.ReadAllBytesAsync(sourcePath, ct));
+
+        // Only this run's private staging/source snapshot were removed; the other run's artifact
+        // is preserved byte-for-byte.
+        Assert.True(File.Exists(otherRunArtifact));
+        Assert.Equal(otherRunBytes, await File.ReadAllBytesAsync(otherRunArtifact, ct));
+        Assert.Equal(
+            otherRunArtifact,
+            Assert.Single(Directory.GetFiles(upscaledRoot, ".miwu-upscale-*"))
         );
+
+        // No library mutation gate remains held after failure/cancellation.
+        LibraryMutationBatch? probe = LibraryArchiveMutationGate.TryAcquireBatch([
+            notUpscaledRoot,
+            upscaledRoot,
+        ]);
+        Assert.NotNull(probe);
+        await probe!.DisposeAsync();
+
         await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
         Chapter verified = await verify
             .Chapters.Include(c => c.Manga)
             .FirstAsync(c => c.Id == chapterId, ct);
-        Assert.True(verified.IsUpscaled);
+        Assert.False(verified.IsUpscaled);
     }
 
     private async Task<(int ChapterId, int ProfileId)> SeedUpscaleGuardChapterAsync(

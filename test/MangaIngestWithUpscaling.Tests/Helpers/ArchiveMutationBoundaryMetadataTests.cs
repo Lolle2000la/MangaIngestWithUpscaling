@@ -5,6 +5,7 @@ using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using Microsoft.Extensions.Logging.Abstractions;
+using NSubstitute;
 
 namespace MangaIngestWithUpscaling.Tests.Helpers;
 
@@ -420,6 +421,206 @@ public class ArchiveMutationBoundaryMetadataTests : IDisposable
         Assert.Equal(MetadataEnsureStatus.Updated, result.Status);
         Assert.True(result.IsSatisfied);
         Assert.Equal(1, confirmed.WriteCount);
+        Assert.False(File.Exists(path));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task EnsureSeriesMetadataAsync_WithCachedUnchangedMetadata_ReturnsAlreadyCorrectWithoutReadingProbingOrWriting()
+    {
+        string path = Path.Combine(_tempDir, "CachedSeries", "unchanged.cbz");
+        var metadata = Substitute.For<IMetadataHandlingService>();
+
+        MetadataEnsureResult result = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
+            metadata,
+            NullLogger.Instance,
+            path,
+            "Series",
+            TestContext.Current.CancellationToken,
+            protectedOriginals: CreateVersionedIndex(),
+            libraryRoots: [_tempDir],
+            existingMetadata: new ExtractedMetadata("Series", "Chapter 5", "5")
+        );
+
+        Assert.Equal(MetadataEnsureStatus.AlreadyCorrect, result.Status);
+        Assert.True(result.IsSatisfied);
+        await metadata.DidNotReceiveWithAnyArgs().GetSeriesAndTitleFromComicInfoAsync(default!);
+        await metadata
+            .DidNotReceiveWithAnyArgs()
+            .WriteComicInfoAsync(default(string)!, default(ExtractedMetadata)!);
+        await metadata.DidNotReceiveWithAnyArgs().ReadComicInfoAsync(default!);
+        Assert.False(File.Exists(path));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task EnsureSeriesMetadataAsync_WithCachedChangedMetadata_WritesAndVerifiesReadbackWithoutReadingOriginal()
+    {
+        string path = CreateCbz(
+            "CachedSeries/changed.cbz",
+            new ExtractedMetadata("Old Series", "Chapter 5", "5")
+        );
+        var metadata = Substitute.For<IMetadataHandlingService>();
+        var corrected = new ExtractedMetadata("New Series", "Chapter 5", "5");
+        metadata
+            .WriteComicInfoAsync(path, Arg.Any<ExtractedMetadata>())
+            .Returns(Task.CompletedTask);
+        metadata
+            .ReadComicInfoAsync(path)
+            .Returns(Task.FromResult(new ComicInfoReadResult(true, corrected)));
+
+        MetadataEnsureResult result = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
+            metadata,
+            NullLogger.Instance,
+            path,
+            "New Series",
+            TestContext.Current.CancellationToken,
+            protectedOriginals: CreateVersionedIndex(),
+            libraryRoots: [_tempDir],
+            existingMetadata: new ExtractedMetadata("Old Series", "Chapter 5", "5")
+        );
+
+        Assert.Equal(MetadataEnsureStatus.Updated, result.Status);
+        Assert.True(result.IsSatisfied);
+        await metadata
+            .Received(1)
+            .WriteComicInfoAsync(
+                path,
+                Arg.Is<ExtractedMetadata>(m =>
+                    m.Series == "New Series" && m.ChapterTitle == "Chapter 5" && m.Number == "5"
+                )
+            );
+        await metadata.Received(1).ReadComicInfoAsync(path);
+        await metadata.DidNotReceiveWithAnyArgs().GetSeriesAndTitleFromComicInfoAsync(default!);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task EnsureSeriesMetadataAsync_WithCachedChangedMetadataAndUnreadableArchivePath_FailsProbeWithoutWriting()
+    {
+        string path = Path.Combine(_tempDir, "CachedSeries", "directory.cbz");
+        Directory.CreateDirectory(path);
+        var metadata = Substitute.For<IMetadataHandlingService>();
+
+        MetadataEnsureResult result = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
+            metadata,
+            NullLogger.Instance,
+            path,
+            "New Series",
+            TestContext.Current.CancellationToken,
+            protectedOriginals: CreateVersionedIndex(),
+            libraryRoots: [_tempDir],
+            existingMetadata: new ExtractedMetadata("Old Series", "Chapter 5", "5")
+        );
+
+        Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
+        Assert.False(result.IsSatisfied);
+        Assert.Contains("missing or unreadable", result.Reason);
+        Assert.Contains("directory", result.Reason);
+        await metadata
+            .DidNotReceiveWithAnyArgs()
+            .WriteComicInfoAsync(default(string)!, default(ExtractedMetadata)!);
+        await metadata.DidNotReceiveWithAnyArgs().ReadComicInfoAsync(default!);
+        await metadata.DidNotReceiveWithAnyArgs().GetSeriesAndTitleFromComicInfoAsync(default!);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task EnsureSeriesMetadataAsync_WithCachedChangedMetadataAndReadbackMismatch_Fails()
+    {
+        string path = CreateCbz(
+            "CachedSeries/readback-mismatch.cbz",
+            new ExtractedMetadata("Old Series", "Chapter 5", "5")
+        );
+        var metadata = Substitute.For<IMetadataHandlingService>();
+        metadata
+            .WriteComicInfoAsync(path, Arg.Any<ExtractedMetadata>())
+            .Returns(Task.CompletedTask);
+        metadata
+            .ReadComicInfoAsync(path)
+            .Returns(
+                Task.FromResult(
+                    new ComicInfoReadResult(
+                        true,
+                        new ExtractedMetadata("Old Series", "Chapter 5", "5")
+                    )
+                )
+            );
+
+        MetadataEnsureResult result = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
+            metadata,
+            NullLogger.Instance,
+            path,
+            "New Series",
+            TestContext.Current.CancellationToken,
+            protectedOriginals: CreateVersionedIndex(),
+            libraryRoots: [_tempDir],
+            existingMetadata: new ExtractedMetadata("Old Series", "Chapter 5", "5")
+        );
+
+        Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
+        Assert.False(result.IsSatisfied);
+        Assert.Contains("did not match", result.Reason);
+        await metadata.Received(1).WriteComicInfoAsync(path, Arg.Any<ExtractedMetadata>());
+        await metadata.Received(1).ReadComicInfoAsync(path);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task EnsureSeriesMetadataAsync_WithUncachedUnchangedMetadata_ReadsOnceWithoutProbingWritingOrReadingBack()
+    {
+        // A directory at the archive path would fail the readable-file probe; returning
+        // AlreadyCorrect proves the unchanged read skips the probe entirely.
+        string path = Path.Combine(_tempDir, "UncachedSeries", "unchanged.cbz");
+        Directory.CreateDirectory(path);
+        var metadata = Substitute.For<IMetadataHandlingService>();
+        metadata
+            .GetSeriesAndTitleFromComicInfoAsync(path)
+            .Returns(Task.FromResult(new ExtractedMetadata("Series", "Chapter 5", "5")));
+
+        MetadataEnsureResult result = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
+            metadata,
+            NullLogger.Instance,
+            path,
+            "Series",
+            TestContext.Current.CancellationToken,
+            protectedOriginals: CreateVersionedIndex(),
+            libraryRoots: [_tempDir]
+        );
+
+        Assert.Equal(MetadataEnsureStatus.AlreadyCorrect, result.Status);
+        Assert.True(result.IsSatisfied);
+        await metadata.Received(1).GetSeriesAndTitleFromComicInfoAsync(path);
+        await metadata
+            .DidNotReceiveWithAnyArgs()
+            .WriteComicInfoAsync(default(string)!, default(ExtractedMetadata)!);
+        await metadata.DidNotReceiveWithAnyArgs().ReadComicInfoAsync(default!);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task EnsureSeriesMetadataAsync_WithCachedUnchangedMetadataAndMissingRealArchive_ReturnsFailedWithoutWriting()
+    {
+        var metadata = new MetadataHandlingService(
+            NullLogger<MetadataHandlingService>.Instance,
+            new GenericFileSystem()
+        );
+        string path = Path.Combine(_tempDir, "CachedReal", "missing.cbz");
+
+        MetadataEnsureResult result = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
+            metadata,
+            NullLogger.Instance,
+            path,
+            "Series",
+            TestContext.Current.CancellationToken,
+            protectedOriginals: CreateVersionedIndex(),
+            libraryRoots: [_tempDir],
+            existingMetadata: new ExtractedMetadata("Series", "Chapter 5", "5")
+        );
+
+        Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
+        Assert.False(result.IsSatisfied);
+        Assert.Contains("missing", result.Reason);
         Assert.False(File.Exists(path));
     }
 

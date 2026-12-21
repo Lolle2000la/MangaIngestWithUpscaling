@@ -202,7 +202,8 @@ public sealed class LibraryMutationSession : IDisposable, IAsyncDisposable
         CancellationToken cancellationToken = default,
         ArchiveMutationProtectionMode? sourceProtection = null,
         ArchiveMutationProtectionMode? targetProtection = null,
-        bool invalidateProtectedOriginals = true
+        bool invalidateProtectedOriginals = true,
+        bool preserveProtectedOriginalsOnVerifiedSuccess = false
     ) =>
         ArchiveMutationBoundary.MoveFileWithHeldLibraryGateAsync(
             Batch,
@@ -217,7 +218,8 @@ public sealed class LibraryMutationSession : IDisposable, IAsyncDisposable
             cancellationToken,
             sourceProtection,
             targetProtection,
-            invalidateProtectedOriginals
+            invalidateProtectedOriginals,
+            preserveProtectedOriginalsOnVerifiedSuccess
         );
 
     /// <summary>

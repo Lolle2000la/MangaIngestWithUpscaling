@@ -172,4 +172,16 @@
   <data name="Rename_Cancelled" xml:space="preserve">
     <value>名前の変更をキャンセルしました</value>
   </data>
+  <data name="Rename_Preparing" xml:space="preserve">
+    <value>名前の変更を準備中...</value>
+  </data>
+  <data name="Rename_WaitingForGate" xml:space="preserve">
+    <value>ライブラリが空くのを待機中...</value>
+  </data>
+  <data name="Rename_Cancel" xml:space="preserve">
+    <value>キャンセル</value>
+  </data>
+  <data name="Rename_Cancelling" xml:space="preserve">
+    <value>名前の変更をキャンセル中...</value>
+  </data>
 </root>

@@ -229,10 +229,19 @@ public class MangaMetadataChangerTests : IAsyncDisposable
 
         // Assert
         Assert.Equal(RenameResult.Ok, result);
+        Assert.Contains(reports, r => r.Phase == RenamePhase.Preparing);
+        Assert.Contains(reports, r => r.Phase == RenamePhase.WaitingForGate);
         Assert.Contains(reports, r => r.Phase == RenamePhase.Checking);
         Assert.Contains(reports, r => r.Phase == RenamePhase.Moving);
         Assert.Equal(RenamePhase.Completed, reports[^1].Phase);
         Assert.Equal(reports[^1].Total, reports[^1].Current);
+        int preparingIndex = reports.FindIndex(r => r.Phase == RenamePhase.Preparing);
+        int waitingIndex = reports.FindIndex(r => r.Phase == RenamePhase.WaitingForGate);
+        int checkingIndex = reports.FindIndex(r => r.Phase == RenamePhase.Checking);
+        int movingIndex = reports.FindIndex(r => r.Phase == RenamePhase.Moving);
+        Assert.True(preparingIndex < waitingIndex);
+        Assert.True(waitingIndex < checkingIndex);
+        Assert.True(checkingIndex < movingIndex);
     }
 
     [Fact]
@@ -412,7 +421,11 @@ public class MangaMetadataChangerTests : IAsyncDisposable
         var newTitle = "New Chapter Title";
 
         // Act
-        await _metadataChanger.ChangeChapterTitle(chapter, newTitle);
+        await _metadataChanger.ChangeChapterTitle(
+            chapter,
+            newTitle,
+            cancellationToken: TestContext.Current.CancellationToken
+        );
 
         // Assert
         // Verify both files were updated
@@ -462,7 +475,11 @@ public class MangaMetadataChangerTests : IAsyncDisposable
         var newTitle = "New Chapter Title";
 
         // Act
-        await _metadataChanger.ChangeChapterTitle(chapter, newTitle);
+        await _metadataChanger.ChangeChapterTitle(
+            chapter,
+            newTitle,
+            cancellationToken: TestContext.Current.CancellationToken
+        );
 
         // Assert
         // Verify only not-upscaled file was updated
@@ -1318,7 +1335,11 @@ public class MangaMetadataChangerTests : IAsyncDisposable
         var newTitle = "New Chapter Title";
 
         // Act
-        await _metadataChanger.ChangeChapterTitle(chapter, newTitle);
+        await _metadataChanger.ChangeChapterTitle(
+            chapter,
+            newTitle,
+            cancellationToken: TestContext.Current.CancellationToken
+        );
 
         // Assert
         await _mockMetadataHandling
@@ -2979,7 +3000,11 @@ public class MangaMetadataChangerTests : IAsyncDisposable
             .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
             .Returns(Task.FromResult(new ExtractedMetadata("Test Manga", "Old", "1")));
 
-        await _metadataChanger.ChangeChapterTitle(chapter, "New Chapter Title");
+        await _metadataChanger.ChangeChapterTitle(
+            chapter,
+            "New Chapter Title",
+            cancellationToken: TestContext.Current.CancellationToken
+        );
 
         await _mockMetadataHandling
             .Received(1)
@@ -3037,7 +3062,11 @@ public class MangaMetadataChangerTests : IAsyncDisposable
             .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
             .Returns(Task.FromResult(new ExtractedMetadata("Test Manga", "Old", "1")));
 
-        await _metadataChanger.ChangeChapterTitle(chapter, "New Chapter Title");
+        await _metadataChanger.ChangeChapterTitle(
+            chapter,
+            "New Chapter Title",
+            cancellationToken: TestContext.Current.CancellationToken
+        );
 
         await _mockMetadataHandling
             .Received(1)
@@ -3360,7 +3389,11 @@ public class MangaMetadataChangerTests : IAsyncDisposable
             .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
             .Returns(Task.FromResult(new ExtractedMetadata("Test Manga", "Old", "1")));
 
-        await _metadataChanger.ChangeChapterTitle(chapter, "New Chapter Title");
+        await _metadataChanger.ChangeChapterTitle(
+            chapter,
+            "New Chapter Title",
+            cancellationToken: TestContext.Current.CancellationToken
+        );
 
         await _mockMetadataHandling
             .Received(1)
