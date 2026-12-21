@@ -5,7 +5,7 @@ namespace MangaIngestWithUpscaling.Shared.Services.ChapterRecognition;
 
 public static partial class ChapterArchiveValidator
 {
-    private const int PageReadBufferSize = 81920;
+    internal const int PageReadBufferSize = 81920;
 
     private static readonly uint[] Crc32Table = CreateCrc32Table();
 
@@ -1118,6 +1118,7 @@ public static partial class ChapterArchiveValidator
         private readonly long _archiveBytesBeforeEntry;
         private readonly CancellationToken _cancellationToken;
         private readonly Action<long>? _progress;
+        private readonly PageValidationTelemetry? _telemetry;
         private readonly byte[] _buffer;
         private int _bufferPos;
         private int _bufferLen;
@@ -1134,7 +1135,8 @@ public static partial class ChapterArchiveValidator
             long archiveBytesBeforeEntry,
             CancellationToken cancellationToken,
             Action<long>? progress,
-            byte[] readBuffer
+            byte[] readBuffer,
+            PageValidationTelemetry? telemetry = null
         )
         {
             _stream = stream;
@@ -1146,6 +1148,7 @@ public static partial class ChapterArchiveValidator
             _cancellationToken = cancellationToken;
             _progress = progress;
             _buffer = readBuffer;
+            _telemetry = telemetry;
         }
 
         public long TotalRead { get; private set; }
@@ -1187,6 +1190,7 @@ public static partial class ChapterArchiveValidator
                 return;
             }
 
+            _telemetry?.RecordBufferConsume();
             ReadOnlySpan<byte> source = _buffer.AsSpan(_bufferPos, count);
             _bufferPos += count;
             UpdateCrc(source);
@@ -1195,6 +1199,7 @@ public static partial class ChapterArchiveValidator
 
         public int Read(Span<byte> destination)
         {
+            _telemetry?.RecordRead();
             if (destination.Length == 0)
             {
                 return 0;
@@ -1271,6 +1276,7 @@ public static partial class ChapterArchiveValidator
 
         public int ReadByte()
         {
+            _telemetry?.RecordByteRead();
             if (_bufferPos >= _bufferLen && !FillBuffer())
             {
                 return -1;
@@ -1339,6 +1345,7 @@ public static partial class ChapterArchiveValidator
                 int read;
                 try
                 {
+                    _telemetry?.RecordUnderlyingStreamRead();
                     read = _stream.Read(_buffer, total, _buffer.Length - total);
                 }
                 catch (OperationCanceledException) when (_cancellationToken.IsCancellationRequested)

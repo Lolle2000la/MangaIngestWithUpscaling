@@ -575,6 +575,7 @@ public class ChapterArchiveValidatorTests : IDisposable
         string archivePath = CreateArchive(("001.jpg", jpeg));
         int progressCalls = 0;
         long lastProgress = 0;
+        var telemetry = new PageValidationTelemetry();
 
         bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
             archivePath,
@@ -587,21 +588,42 @@ public class ChapterArchiveValidatorTests : IDisposable
                 progressCalls++;
                 Assert.True(bytesRead > lastProgress);
                 lastProgress = bytesRead;
-            }
+            },
+            telemetry
         );
 
         Assert.True(result, $"reason: {failureReason}");
         Assert.Equal(string.Empty, failureReason);
         Assert.Equal(jpeg.Length, lastProgress);
-        // A 1 MiB page spans at most ceil(length / 80 KiB) buffered chunks; byte-at-a-time
-        // stream reads would invoke progress once per byte (~1M calls).
+
+        // Progress callbacks alone do not prove chunked scanning: they fire from FillBuffer once
+        // per buffered refill, so a scanner that consumed the same buffered chunks byte by byte
+        // would still produce ~13 callbacks for a 1 MiB page and pass a progress-only bound.
+        // The telemetry counters count the scanner's own calls instead: the fixture's sparse
+        // FF00/RST markers keep the chunked scanner in the tens, while a per-byte
+        // ReadByte/Read/Consume regression over the 1 MiB payload would push each counter to
+        // ~1M and fail the bounds below. The lower halves prove the counters were exercised at
+        // all (header parsing and the scan both must run), so the bounds cannot pass vacuously.
         Assert.InRange(progressCalls, 1, 32);
+        Assert.True(
+            telemetry.UnderlyingStreamReadCalls is > 0 and < 32,
+            $"underlying stream reads: {telemetry.UnderlyingStreamReadCalls}"
+        );
+        Assert.True(
+            telemetry.ByteReadCalls is > 0 and < 256,
+            $"byte reads: {telemetry.ByteReadCalls}"
+        );
+        Assert.True(telemetry.ReadCalls is > 0 and < 256, $"span reads: {telemetry.ReadCalls}");
+        Assert.True(
+            telemetry.BufferConsumeCalls is > 0 and < 256,
+            $"buffered consumes: {telemetry.BufferConsumeCalls}"
+        );
     }
 
     [Fact]
     public void TryValidateAllUsablePages_WhenJpegEoiPrefixSplitsAcrossBufferBoundary_Passes()
     {
-        const int bufferSize = 81920;
+        const int bufferSize = ChapterArchiveValidator.PageReadBufferSize;
         byte[] jpeg = StructuralImageFixtures.JpegWithEoiPrefixAcrossBufferBoundary();
         Assert.Equal(bufferSize + 1, jpeg.Length);
         Assert.Equal((byte)0xFF, jpeg[bufferSize - 1]);
@@ -620,7 +642,7 @@ public class ChapterArchiveValidatorTests : IDisposable
     [Fact]
     public void TryValidateAllUsablePages_WhenJpegEntropyCarriesPrefixAcrossAllFfChunk_Passes()
     {
-        const int bufferSize = 81920;
+        const int bufferSize = ChapterArchiveValidator.PageReadBufferSize;
         byte[] jpeg = StructuralImageFixtures.JpegWithLongFillRunAcrossBufferBoundaries();
         Assert.Equal(bufferSize * 2 + 1, jpeg.Length);
         Assert.Equal((byte)0xFF, jpeg[bufferSize - 1]);

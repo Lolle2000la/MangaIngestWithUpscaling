@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Text;
 using MangaIngestWithUpscaling.Shared.Constants;
+using MangaIngestWithUpscaling.Shared.Services.ChapterRecognition;
 
 namespace MangaIngestWithUpscaling.Testing;
 
@@ -264,11 +265,22 @@ internal static class StructuralImageFixtures
     }
 
     /// <summary>
+    /// Data bytes written between the FF00/RST markers of
+    /// <see cref="JpegWithLargeEntropyPayload"/>. 64 KiB keeps the marker count in the tens for
+    /// megabyte-sized payloads, so the buffered-chunk entropy scanner does O(chunks + markers)
+    /// work while a byte-wise scanner would still touch every payload byte.
+    /// </summary>
+    private const int EntropyMarkerSpacing = 64 * 1024;
+
+    /// <summary>
     /// Builds a structurally valid baseline JPEG whose entropy-coded scan is
-    /// <paramref name="entropyPayloadBytes"/> bytes long, containing regular non-FF data,
-    /// <c>FF00</c> byte stuffing and RST0-RST7 restart markers. Used to prove the validator reads
-    /// the payload in buffered chunks (bounded progress callbacks) rather than byte-at-a-time
-    /// stream reads. Like every fixture here it is framing-only and not decodable.
+    /// <paramref name="entropyPayloadBytes"/> bytes long: mostly regular non-FF data carrying a
+    /// small, controlled number of <c>FF00</c> byte-stuffing and RST0-RST7 restart markers spaced
+    /// <see cref="EntropyMarkerSpacing"/> data bytes apart. The sparse markers keep the
+    /// buffered-chunk scanner's work at a few dozen buffered consumes for a megabyte payload,
+    /// while a byte-at-a-time scanner would call ReadByte/Read/Consume roughly once per payload
+    /// byte. Used to prove the validator reads the payload in buffered chunks. Like every
+    /// fixture here it is framing-only and not decodable.
     /// </summary>
     public static byte[] JpegWithLargeEntropyPayload(int entropyPayloadBytes, byte variant = 0)
     {
@@ -288,7 +300,7 @@ internal static class StructuralImageFixtures
         int phase = 0;
         while (written < entropyPayloadBytes)
         {
-            for (int i = 0; i < 8 && written < entropyPayloadBytes; i++)
+            for (int i = 0; i < EntropyMarkerSpacing && written < entropyPayloadBytes; i++)
             {
                 bytes.Add((byte)(0x10 + ((written + variant) & 0x0F)));
                 written++;
@@ -325,7 +337,7 @@ internal static class StructuralImageFixtures
     public static byte[] JpegWithEoiPrefixAcrossBufferBoundary(byte variant = 0)
     {
         const int entropyStartOffset = 38;
-        const int bufferSize = 81920;
+        const int bufferSize = ChapterArchiveValidator.PageReadBufferSize;
         var bytes = new List<byte>(bufferSize + 1);
         AppendBaselineJpegHeaderWithSos(bytes, variant);
         for (int offset = entropyStartOffset; offset < bufferSize - 1; offset++)
@@ -348,7 +360,7 @@ internal static class StructuralImageFixtures
     public static byte[] JpegWithLongFillRunAcrossBufferBoundaries(byte variant = 0)
     {
         const int entropyStartOffset = 38;
-        const int bufferSize = 81920;
+        const int bufferSize = ChapterArchiveValidator.PageReadBufferSize;
         var bytes = new List<byte>(bufferSize * 2 + 1);
         AppendBaselineJpegHeaderWithSos(bytes, variant);
         for (int offset = entropyStartOffset; offset < bufferSize - 1; offset++)

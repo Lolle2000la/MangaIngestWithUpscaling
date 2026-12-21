@@ -133,7 +133,9 @@ public static partial class ChapterArchiveValidator
     /// decompressed bytes fetched from the stream per buffered read chunk through
     /// <paramref name="pageValidationProgress"/>, checks cancellation per buffered chunk and
     /// before opening, and enforces both the per-entry and cumulative declared and actual
-    /// decompressed byte ceilings.
+    /// decompressed byte ceilings. When <paramref name="telemetry"/> is supplied it records the
+    /// reader's per-call counters (underlying stream reads, byte/span reads and buffered
+    /// consumes) so tests can prove the scan is chunked rather than byte-at-a-time.
     /// </summary>
     internal static bool TryValidateAllUsablePages(
         string archivePath,
@@ -141,7 +143,8 @@ public static partial class ChapterArchiveValidator
         long maxEntryBytes,
         long maxArchiveBytes,
         out string failureReason,
-        Action<long>? pageValidationProgress = null
+        Action<long>? pageValidationProgress = null,
+        PageValidationTelemetry? telemetry = null
     )
     {
         if (maxEntryBytes <= 0)
@@ -226,7 +229,8 @@ public static partial class ChapterArchiveValidator
                         archiveBytesBeforeEntry,
                         cancellationToken,
                         pageValidationProgress,
-                        readBuffer
+                        readBuffer,
+                        telemetry
                     );
                     ValidateImageStructure(format, reader);
                     reader.DrainRemaining();
