@@ -4666,9 +4666,14 @@ public class ChapterMergeCoordinator(
                 );
             }
 
+            // Only plans that publish upscaled content need strict upscaled target/source facts.
+            // Clear/requeue plans delete outdated upscaled archives after commit and must not
+            // require them to be valid or unchanged.
             if (
                 !string.IsNullOrWhiteSpace(library.UpscaledLibraryPath)
-                && plan.UpscalePlan.Action != ChapterMergeUpscaledAction.None
+                && plan.UpscalePlan.Action
+                    is ChapterMergeUpscaledAction.MergeUpscaledParts
+                        or ChapterMergeUpscaledAction.RebuildUpscaledParts
             )
             {
                 string upscaledRoot = library.UpscaledLibraryPath;
@@ -5454,9 +5459,13 @@ public class ChapterMergeCoordinator(
                 }
             }
 
+            // ClearUpscaledAndRequeue plans do not build upscaled output; an outdated, corrupt,
+            // missing or changed upscaled target is consumed/deleted after commit, not validated.
             if (
                 !string.IsNullOrWhiteSpace(library.UpscaledLibraryPath)
-                && plan.UpscalePlan.Action != ChapterMergeUpscaledAction.None
+                && plan.UpscalePlan.Action
+                    is ChapterMergeUpscaledAction.MergeUpscaledParts
+                        or ChapterMergeUpscaledAction.RebuildUpscaledParts
             )
             {
                 string upscaledRoot = library.UpscaledLibraryPath;
@@ -5499,60 +5508,53 @@ public class ChapterMergeCoordinator(
                     }
                 }
 
-                if (
-                    plan.UpscalePlan.Action
-                    is ChapterMergeUpscaledAction.MergeUpscaledParts
-                        or ChapterMergeUpscaledAction.RebuildUpscaledParts
-                )
+                foreach (ChapterMergePlannedMember member in plan.Members)
                 {
-                    foreach (ChapterMergePlannedMember member in plan.Members)
+                    if (
+                        member.IsExistingMergedMember
+                        || string.IsNullOrWhiteSpace(member.RelativePath)
+                    )
                     {
-                        if (
-                            member.IsExistingMergedMember
-                            || string.IsNullOrWhiteSpace(member.RelativePath)
-                        )
-                        {
-                            continue;
-                        }
+                        continue;
+                    }
 
-                        if (
-                            !ChapterArchivePath.TryResolveForMutation(
-                                upscaledRoot,
-                                member.RelativePath,
-                                out string upscaledSourceFullPath,
-                                out _
-                            ) || !IsEntryPresent(upscaledSourceFullPath)
-                        )
-                        {
-                            continue;
-                        }
+                    if (
+                        !ChapterArchivePath.TryResolveForMutation(
+                            upscaledRoot,
+                            member.RelativePath,
+                            out string upscaledSourceFullPath,
+                            out _
+                        ) || !IsEntryPresent(upscaledSourceFullPath)
+                    )
+                    {
+                        continue;
+                    }
 
-                        if (
-                            !TryGetFact(
-                                facts,
-                                null,
-                                upscaledSourceFullPath,
-                                out ChapterMergeFileFacts? upscaledSourceFacts
-                            ) || upscaledSourceFacts is null
-                        )
-                        {
-                            throw new InvalidOperationException(
-                                $"Refusing to merge '{member.FileName}': no validated file facts are available for the upscaled source archive."
-                            );
-                        }
+                    if (
+                        !TryGetFact(
+                            facts,
+                            null,
+                            upscaledSourceFullPath,
+                            out ChapterMergeFileFacts? upscaledSourceFacts
+                        ) || upscaledSourceFacts is null
+                    )
+                    {
+                        throw new InvalidOperationException(
+                            $"Refusing to merge '{member.FileName}': no validated file facts are available for the upscaled source archive."
+                        );
+                    }
 
-                        if (
-                            upscaledSourceFacts.IsValidArchive != true
-                            || !string.IsNullOrWhiteSpace(upscaledSourceFacts.Problem)
-                        )
-                        {
-                            string reason = string.IsNullOrWhiteSpace(upscaledSourceFacts.Problem)
-                                ? "it did not pass strict archive validation"
-                                : upscaledSourceFacts.Problem;
-                            throw new InvalidOperationException(
-                                $"Refusing to merge '{member.FileName}': the upscaled source archive is not valid ({reason})."
-                            );
-                        }
+                    if (
+                        upscaledSourceFacts.IsValidArchive != true
+                        || !string.IsNullOrWhiteSpace(upscaledSourceFacts.Problem)
+                    )
+                    {
+                        string reason = string.IsNullOrWhiteSpace(upscaledSourceFacts.Problem)
+                            ? "it did not pass strict archive validation"
+                            : upscaledSourceFacts.Problem;
+                        throw new InvalidOperationException(
+                            $"Refusing to merge '{member.FileName}': the upscaled source archive is not valid ({reason})."
+                        );
                     }
                 }
             }
@@ -5658,6 +5660,10 @@ public class ChapterMergeCoordinator(
                     profileId = distinctProfiles[0];
                 }
 
+                bool buildsUpscaledPlan =
+                    orderedPlan.UpscalePlan.Action
+                    is ChapterMergeUpscaledAction.MergeUpscaledParts
+                        or ChapterMergeUpscaledAction.RebuildUpscaledParts;
                 ChapterMergeFileFacts? expectedTargetFacts = null;
                 if (
                     TryGetFact(
@@ -5673,7 +5679,8 @@ public class ChapterMergeCoordinator(
 
                 ChapterMergeFileFacts? expectedUpscaledTargetFacts = null;
                 if (
-                    !string.IsNullOrWhiteSpace(upscaledTargetFullPath)
+                    buildsUpscaledPlan
+                    && !string.IsNullOrWhiteSpace(upscaledTargetFullPath)
                     && TryGetFact(
                         facts,
                         null,
@@ -5715,12 +5722,7 @@ public class ChapterMergeCoordinator(
                     : null;
 
                 var expectedUpscaledSourceFacts = new List<ChapterMergeFileFacts>();
-                if (
-                    !string.IsNullOrWhiteSpace(library.UpscaledLibraryPath)
-                    && orderedPlan.UpscalePlan.Action
-                        is ChapterMergeUpscaledAction.MergeUpscaledParts
-                            or ChapterMergeUpscaledAction.RebuildUpscaledParts
-                )
+                if (!string.IsNullOrWhiteSpace(library.UpscaledLibraryPath) && buildsUpscaledPlan)
                 {
                     foreach (ChapterMergePlannedMember member in orderedPlan.Members)
                     {
@@ -5769,10 +5771,7 @@ public class ChapterMergeCoordinator(
                     TargetMetadata = targetMetadata,
                     Session = session,
                     FileSystem = fileSystem,
-                    RequestUpscaled =
-                        orderedPlan.UpscalePlan.Action
-                            is ChapterMergeUpscaledAction.MergeUpscaledParts
-                                or ChapterMergeUpscaledAction.RebuildUpscaledParts,
+                    RequestUpscaled = buildsUpscaledPlan,
                     ClearUpscaled =
                         orderedPlan.UpscalePlan.Action
                             == ChapterMergeUpscaledAction.ClearUpscaledAndRequeue

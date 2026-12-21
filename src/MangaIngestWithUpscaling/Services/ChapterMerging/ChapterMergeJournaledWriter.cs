@@ -265,11 +265,20 @@ public static class ChapterMergeJournaledWriter
             cancellationToken
         );
 
+        bool buildsUpscaledPlan =
+            plan.UpscalePlan.Action
+            is ChapterMergeUpscaledAction.MergeUpscaledParts
+                or ChapterMergeUpscaledAction.RebuildUpscaledParts;
         bool buildUpscaled = false;
         bool clearUpscaled = request.ClearUpscaled;
         bool upscaledPreflightRan = false;
         string? upscaledPreflightTargetHash = null;
-        if (!clearUpscaled && request.RequestUpscaled && upscaledTargetFullPath is not null)
+        if (
+            buildsUpscaledPlan
+            && !clearUpscaled
+            && request.RequestUpscaled
+            && upscaledTargetFullPath is not null
+        )
         {
             UpscaledPreflightResult outcome = await TryPreflightUpscaledAsync(
                 request,
@@ -320,6 +329,8 @@ public static class ChapterMergeJournaledWriter
         string? upscaledPreHash = upscaledPreflightTargetHash;
         if (
             !upscaledPreflightRan
+            && buildsUpscaledPlan
+            && !clearUpscaled
             && upscaledTargetFullPath is not null
             && HasExpectedUpscaledTarget(request)
         )
@@ -1597,10 +1608,12 @@ public static class ChapterMergeJournaledWriter
 
         if (targetPresent && !targetSymlink)
         {
-            if (existingMergedTarget && !hasExpectedUpscaledTarget)
+            if (!hasExpectedUpscaledTarget)
             {
-                // Accepting an unvalidated pre-existing upscaled target would let an archive
-                // swapped after the execution probe be copied into the published merge.
+                // Accepting a pre-existing upscaled target without facts validated during
+                // planning (for example a base-in-place source exception or a new leftover
+                // that appeared after probing) would let an unvalidated archive be published
+                // over or used as merged content.
                 throw new InvalidOperationException(
                     $"Refusing to merge '{upscaledTargetFullPath}': no validated planning facts are available for the pre-existing upscaled target archive. No files were changed."
                 );
