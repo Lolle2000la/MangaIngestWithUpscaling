@@ -13,6 +13,7 @@ using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
+using MangaIngestWithUpscaling.Testing;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -249,8 +250,14 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
         Assert.Equal("1", metadata.Number);
 
         using ZipArchive archive = ZipFile.OpenRead(newUpscaledPath);
-        Assert.Equal(new byte[] { 3, 2, 1 }, ReadEntry(archive, "001.webp"));
-        Assert.Equal(new byte[] { 6, 5, 4 }, ReadEntry(archive, "002.webp"));
+        Assert.Equal(
+            StructuralImageFixtures.WithPayload(".webp", new byte[] { 3, 2, 1 }),
+            ReadRawEntry(archive, "001.webp")
+        );
+        Assert.Equal(
+            StructuralImageFixtures.WithPayload(".webp", new byte[] { 6, 5, 4 }),
+            ReadRawEntry(archive, "002.webp")
+        );
     }
 
     [Fact]
@@ -389,14 +396,20 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
 
         using (ZipArchive archive = ZipFile.OpenRead(newUpscaledPath))
         {
-            Assert.Equal(adoptedPage1, ReadEntry(archive, "001.webp"));
-            Assert.Equal(adoptedPage2, ReadEntry(archive, "002.webp"));
+            Assert.Equal(adoptedPage1, ReadFixturePayload(archive, "001.webp"));
+            Assert.Equal(adoptedPage2, ReadFixturePayload(archive, "002.webp"));
         }
 
         using (ZipArchive archive = ZipFile.OpenRead(stagedPath))
         {
-            Assert.Equal(new byte[] { 1, 1, 1 }, ReadEntry(archive, "001.webp"));
-            Assert.Equal(new byte[] { 2, 2, 2 }, ReadEntry(archive, "002.webp"));
+            Assert.Equal(
+                StructuralImageFixtures.WithPayload(".webp", new byte[] { 1, 1, 1 }),
+                ReadRawEntry(archive, "001.webp")
+            );
+            Assert.Equal(
+                StructuralImageFixtures.WithPayload(".webp", new byte[] { 2, 2, 2 }),
+                ReadRawEntry(archive, "002.webp")
+            );
         }
 
         // The conflicted canonical target is left untouched (stale series, not rewritten).
@@ -668,8 +681,14 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
         Assert.Equal("Chapter 1", metadata.ChapterTitle);
 
         using ZipArchive archive = ZipFile.OpenRead(newUpscaledPath);
-        Assert.Equal(new byte[] { 3, 2, 1 }, ReadEntry(archive, "001.webp"));
-        Assert.Equal(new byte[] { 6, 5, 4 }, ReadEntry(archive, "002.webp"));
+        Assert.Equal(
+            StructuralImageFixtures.WithPayload(".webp", new byte[] { 3, 2, 1 }),
+            ReadRawEntry(archive, "001.webp")
+        );
+        Assert.Equal(
+            StructuralImageFixtures.WithPayload(".webp", new byte[] { 6, 5, 4 }),
+            ReadRawEntry(archive, "002.webp")
+        );
 
         await _taskQueue.DidNotReceive().EnqueueAsync(Arg.Any<LibraryIntegrityCheckTask>());
     }
@@ -804,8 +823,14 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
         Assert.Equal(title, metadata.Series);
 
         using ZipArchive archive = ZipFile.OpenRead(canonicalUpscaled);
-        Assert.Equal(new byte[] { 3, 2, 1 }, ReadEntry(archive, "001.webp"));
-        Assert.Equal(new byte[] { 6, 5, 4 }, ReadEntry(archive, "002.webp"));
+        Assert.Equal(
+            StructuralImageFixtures.WithPayload(".webp", new byte[] { 3, 2, 1 }),
+            ReadRawEntry(archive, "001.webp")
+        );
+        Assert.Equal(
+            StructuralImageFixtures.WithPayload(".webp", new byte[] { 6, 5, 4 }),
+            ReadRawEntry(archive, "002.webp")
+        );
     }
 
     [Fact]
@@ -846,8 +871,8 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
                 new[] { "001.jpg", "002.jpg", "ComicInfo.xml" },
                 archive.Entries.Select(e => e.FullName).ToArray()
             );
-            Assert.Equal(new byte[] { 1, 2, 3 }, ReadEntry(archive, "001.jpg"));
-            Assert.Equal(new byte[] { 4, 5, 6 }, ReadEntry(archive, "002.jpg"));
+            Assert.Equal(new byte[] { 1, 2, 3 }, ReadFixturePayload(archive, "001.jpg"));
+            Assert.Equal(new byte[] { 4, 5, 6 }, ReadFixturePayload(archive, "002.jpg"));
         }
 
         await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
@@ -1409,8 +1434,14 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
         );
         using (ZipArchive staged = ZipFile.OpenRead(stagedPath))
         {
-            Assert.Equal(new byte[] { 3, 2, 1 }, ReadEntry(staged, "001.webp"));
-            Assert.Equal(new byte[] { 6, 5, 4 }, ReadEntry(staged, "002.webp"));
+            Assert.Equal(
+                StructuralImageFixtures.WithPayload(".webp", new byte[] { 3, 2, 1 }),
+                ReadRawEntry(staged, "001.webp")
+            );
+            Assert.Equal(
+                StructuralImageFixtures.WithPayload(".webp", new byte[] { 6, 5, 4 }),
+                ReadRawEntry(staged, "002.webp")
+            );
         }
 
         await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
@@ -1507,8 +1538,14 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
 
         using (ZipArchive current = ZipFile.OpenRead(targetPath))
         {
-            Assert.Equal(new byte[] { 3, 2, 1 }, ReadEntry(current, "001.webp"));
-            Assert.Equal(new byte[] { 6, 5, 4 }, ReadEntry(current, "002.webp"));
+            Assert.Equal(
+                StructuralImageFixtures.WithPayload(".webp", new byte[] { 3, 2, 1 }),
+                ReadRawEntry(current, "001.webp")
+            );
+            Assert.Equal(
+                StructuralImageFixtures.WithPayload(".webp", new byte[] { 6, 5, 4 }),
+                ReadRawEntry(current, "002.webp")
+            );
         }
 
         string backupPath = Assert.Single(
@@ -1649,7 +1686,10 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
             Assert.True(File.Exists(newTargetPath));
             using (ZipArchive archive = ZipFile.OpenRead(newTargetPath))
             {
-                Assert.Equal(new byte[] { 3, 2, 1 }, ReadEntry(archive, "001.webp"));
+                Assert.Equal(
+                    StructuralImageFixtures.WithPayload(".webp", new byte[] { 3, 2, 1 }),
+                    ReadRawEntry(archive, "001.webp")
+                );
             }
 
             ExtractedMetadata metadata =
@@ -1672,7 +1712,10 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
             );
             using (ZipArchive staged = ZipFile.OpenRead(stagedPath))
             {
-                Assert.Equal(new byte[] { 3, 2, 1 }, ReadEntry(staged, "001.webp"));
+                Assert.Equal(
+                    StructuralImageFixtures.WithPayload(".webp", new byte[] { 3, 2, 1 }),
+                    ReadRawEntry(staged, "001.webp")
+                );
             }
 
             await _taskQueue
@@ -2034,8 +2077,14 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
         Assert.Equal("1", metadata.Number);
 
         using ZipArchive archive = ZipFile.OpenRead(newUpscaledPath);
-        Assert.Equal(new byte[] { 3, 2, 1 }, ReadEntry(archive, "001.webp"));
-        Assert.Equal(new byte[] { 6, 5, 4 }, ReadEntry(archive, "002.webp"));
+        Assert.Equal(
+            StructuralImageFixtures.WithPayload(".webp", new byte[] { 3, 2, 1 }),
+            ReadRawEntry(archive, "001.webp")
+        );
+        Assert.Equal(
+            StructuralImageFixtures.WithPayload(".webp", new byte[] { 6, 5, 4 }),
+            ReadRawEntry(archive, "002.webp")
+        );
 
         await _taskQueue.DidNotReceive().EnqueueAsync(Arg.Any<LibraryIntegrityCheckTask>());
     }
@@ -2361,7 +2410,10 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
         Assert.Equal("New Title", metadata.Series);
 
         using ZipArchive archive = ZipFile.OpenRead(newUpscaledPath);
-        Assert.Equal(new byte[] { 3, 2, 1 }, ReadEntry(archive, "001.webp"));
+        Assert.Equal(
+            StructuralImageFixtures.WithPayload(".webp", new byte[] { 3, 2, 1 }),
+            ReadRawEntry(archive, "001.webp")
+        );
 
         // The consuming task disposed the pass-through handle, removed all run-owned private
         // artifacts, and left the old path's state exactly as the rename left it (no untracked
@@ -2457,7 +2509,10 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
         Assert.False(File.Exists(sourcePath));
 
         using ZipArchive archive = ZipFile.OpenRead(upscaledPath);
-        Assert.Equal(new byte[] { 3, 2, 1 }, ReadEntry(archive, "001.webp"));
+        Assert.Equal(
+            StructuralImageFixtures.WithPayload(".webp", new byte[] { 3, 2, 1 }),
+            ReadRawEntry(archive, "001.webp")
+        );
 
         Assert.True(passThrough.Disposed);
         Assert.Empty(Directory.GetFiles(upscaledRoot, ".miwu-upscale-*"));
@@ -2823,11 +2878,29 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
         {
             ZipArchiveEntry entry = archive.CreateEntry(name);
             using Stream entryStream = entry.Open();
-            entryStream.Write(content);
+            if (IsWrappedImageEntry(name))
+            {
+                entryStream.Write(
+                    StructuralImageFixtures.WithPayload(Path.GetExtension(name), content)
+                );
+            }
+            else
+            {
+                entryStream.Write(content);
+            }
         }
     }
 
-    private static byte[] ReadEntry(ZipArchive archive, string name)
+    private static bool IsWrappedImageEntry(string name) =>
+        Path.GetExtension(name).ToLowerInvariant() is ".png" or ".jpg" or ".jpeg" or ".webp";
+
+    // Fixture-written pages (original/adopted/backup content) must still carry the structural
+    // wrapper with its payload marker; a raw byte comparison would silently accept a dropped wrapper.
+    private static byte[] ReadFixturePayload(ZipArchive archive, string name) =>
+        StructuralImageFixtures.ExtractPayload(ReadRawEntry(archive, name));
+
+    // Pages produced by the fake upscaler are expected byte-for-byte, wrapper included.
+    private static byte[] ReadRawEntry(ZipArchive archive, string name)
     {
         using Stream stream = archive.GetEntry(name)!.Open();
         using var buffer = new MemoryStream();

@@ -28,6 +28,7 @@ using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.ImageProcessing;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
+using MangaIngestWithUpscaling.Testing;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Builder;
@@ -509,7 +510,7 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
         Directory.CreateDirectory(Path.GetDirectoryName(_upscaledPath)!);
         WriteCbz(
             _upscaledPath,
-            new[] { ("001.webp", new byte[] { 9, 9, 9 }), ("002.webp", new byte[] { 8, 8, 8 }) },
+            new[] { ("001.webp", ValidWebpPage(9)), ("002.webp", ValidWebpPage(8)) },
             ComicInfoXml("Series", "Chapter 1", "1"),
             ValidUpscalerJson
         );
@@ -566,8 +567,8 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
         string backupPath = Assert.Single(backups);
         using (ZipArchive backup = ZipFile.OpenRead(backupPath))
         {
-            Assert.Equal(new byte[] { 9, 9, 9 }, ReadEntry(backup, "001.webp"));
-            Assert.Equal(new byte[] { 8, 8, 8 }, ReadEntry(backup, "002.webp"));
+            Assert.Equal(ValidWebpPage(9), ReadEntry(backup, "001.webp"));
+            Assert.Equal(ValidWebpPage(8), ReadEntry(backup, "002.webp"));
         }
 
         await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
@@ -673,8 +674,8 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
         Directory.CreateDirectory(Path.GetDirectoryName(newDestination)!);
         using (ZipArchive zip = ZipFile.Open(newDestination, ZipArchiveMode.Create))
         {
-            WriteEntry(zip, "001.webp", new byte[] { 9, 9, 9 });
-            WriteEntry(zip, "002.webp", new byte[] { 8, 8, 8 });
+            WriteEntry(zip, "001.webp", ValidWebpPage(9));
+            WriteEntry(zip, "002.webp", ValidWebpPage(8));
             WriteEntry(
                 zip,
                 "ComicInfo.xml",
@@ -708,8 +709,8 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
         Assert.False(File.Exists(_upscaledPath));
         Assert.True(File.Exists(newDestination));
         using ZipArchive result = ZipFile.OpenRead(newDestination);
-        Assert.Equal(new byte[] { 9, 9, 9 }, ReadEntry(result, "001.webp"));
-        Assert.Equal(new byte[] { 8, 8, 8 }, ReadEntry(result, "002.webp"));
+        Assert.Equal(ValidWebpPage(9), ReadEntry(result, "001.webp"));
+        Assert.Equal(ValidWebpPage(8), ReadEntry(result, "002.webp"));
         await _metadata
             .Received(1)
             .WriteComicInfoAsync(
@@ -822,8 +823,8 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
         Directory.CreateDirectory(Path.GetDirectoryName(newDestination)!);
         using (ZipArchive zip = ZipFile.Open(newDestination, ZipArchiveMode.Create))
         {
-            WriteEntry(zip, "001.webp", new byte[] { 9, 9, 9 });
-            WriteEntry(zip, "002.webp", new byte[] { 8, 8, 8 });
+            WriteEntry(zip, "001.webp", ValidWebpPage(9));
+            WriteEntry(zip, "002.webp", ValidWebpPage(8));
             WriteEntry(
                 zip,
                 "ComicInfo.xml",
@@ -873,8 +874,8 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
 
         // The valid adopted target keeps its bytes; the worker's output must not replace it.
         using ZipArchive result = ZipFile.OpenRead(newDestination);
-        Assert.Equal(new byte[] { 9, 9, 9 }, ReadEntry(result, "001.webp"));
-        Assert.Equal(new byte[] { 8, 8, 8 }, ReadEntry(result, "002.webp"));
+        Assert.Equal(ValidWebpPage(9), ReadEntry(result, "001.webp"));
+        Assert.Equal(ValidWebpPage(8), ReadEntry(result, "002.webp"));
         await _metadata
             .Received(1)
             .WriteComicInfoAsync(
@@ -2784,6 +2785,9 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
         WriteEntry(zip, "002.jpg", new byte[] { 4, 5, 6 });
         WriteEntry(zip, "ComicInfo.xml", "<ComicInfo/>"u8.ToArray());
     }
+
+    private static byte[] ValidWebpPage(byte variant) =>
+        StructuralImageFixtures.Valid(".webp", variant);
 
     private static void WriteEntry(ZipArchive zip, string name, byte[] data)
     {

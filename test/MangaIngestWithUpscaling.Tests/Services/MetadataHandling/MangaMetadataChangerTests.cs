@@ -13,6 +13,7 @@ using MangaIngestWithUpscaling.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
+using MangaIngestWithUpscaling.Testing;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Localization;
@@ -4129,7 +4130,7 @@ public class MangaMetadataChangerTests : IAsyncDisposable
         {
             ZipArchiveEntry entry = archive.CreateEntry(page);
             using Stream entryStream = entry.Open();
-            entryStream.Write([1, 2, 3]);
+            entryStream.Write(ValidPageBytes(page));
         }
 
         if (comicInfoXml is not null)
@@ -4145,6 +4146,13 @@ public class MangaMetadataChangerTests : IAsyncDisposable
             using Stream entryStream = entry.Open();
             entryStream.Write(Encoding.UTF8.GetBytes(upscalerJson));
         }
+    }
+
+    private static byte[] ValidPageBytes(string page)
+    {
+        string extension = Path.GetExtension(page).ToLowerInvariant();
+        byte variant = (byte)(page.Length % 251);
+        return StructuralImageFixtures.Valid(extension, variant);
     }
 
     private void AssertWarningLogged(string fragment)

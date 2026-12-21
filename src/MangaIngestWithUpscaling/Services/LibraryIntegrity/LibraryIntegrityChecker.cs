@@ -1083,10 +1083,29 @@ public partial class LibraryIntegrityChecker(
         int ownerChapterId,
         bool operationTargetsOwnOriginal,
         string operation
+    ) =>
+        EvaluateOriginalGuard(
+            index,
+            candidatePath,
+            ownerChapterId,
+            operationTargetsOwnOriginal,
+            operation,
+            out _
+        );
+
+    private bool EvaluateOriginalGuard(
+        OriginalArchiveIndex index,
+        string? candidatePath,
+        int ownerChapterId,
+        bool operationTargetsOwnOriginal,
+        string operation,
+        out string? refusalReason
     )
     {
+        refusalReason = null;
         if (string.IsNullOrWhiteSpace(candidatePath))
         {
+            refusalReason = "the candidate archive path is empty or unavailable";
             logger.LogWarning(
                 "Preserving archive during {Operation}: the candidate archive path is empty or unavailable.",
                 operation
@@ -1105,6 +1124,7 @@ public partial class LibraryIntegrityChecker(
             return true;
         }
 
+        refusalReason = decision.Reason;
         logger.LogWarning(
             "Preserving archive '{CandidatePath}' during {Operation}: {Reason}",
             candidatePath,
@@ -1124,11 +1144,14 @@ public partial class LibraryIntegrityChecker(
         OriginalArchiveIndex index,
         string? candidatePath,
         int ownerChapterId,
-        string operation
+        string operation,
+        out string? refusalReason
     )
     {
+        refusalReason = null;
         if (string.IsNullOrWhiteSpace(candidatePath))
         {
+            refusalReason = "the candidate original path is empty or unavailable";
             logger.LogWarning(
                 "Preserving archive during {Operation}: the candidate original path is empty or unavailable.",
                 operation
@@ -1136,34 +1159,24 @@ public partial class LibraryIntegrityChecker(
             return false;
         }
 
-        ArchiveDecision ownDecision = index.Evaluate(
+        ArchiveDecision decision = ArchiveFileSafety.EvaluateDuplicateDeletePath(
+            index,
             candidatePath,
             ownerChapterId,
-            operationTargetsOwnOriginal: true,
+            ArchiveMutationProtectionMode.OwnOriginalOrDistinct,
             logger
         );
-        if (ownDecision.Action == ArchiveMutationDecision.Proceed)
+        if (decision.Action == ArchiveMutationDecision.Proceed)
         {
             return true;
         }
 
-        ArchiveDecision distinctDecision = index.Evaluate(
-            candidatePath,
-            ownerChapterId,
-            operationTargetsOwnOriginal: false,
-            logger
-        );
-        if (distinctDecision.Action == ArchiveMutationDecision.Proceed)
-        {
-            return true;
-        }
-
+        refusalReason = decision.Reason;
         logger.LogWarning(
-            "Preserving archive '{CandidatePath}' during {Operation}: candidate could not be proven safe ({OwnReason}; {DistinctReason}).",
+            "Preserving archive '{CandidatePath}' during {Operation}: {Reason}.",
             candidatePath,
             operation,
-            ownDecision.Reason,
-            distinctDecision.Reason
+            decision.Reason
         );
         return false;
     }
@@ -1219,12 +1232,390 @@ public partial class LibraryIntegrityChecker(
     }
 
     /// <summary>
-    /// Guarded duplicate deletion under the alias-aware chapter write gate: the root mutation
-    /// policy and both archive paths are evaluated (own-original vs distinct semantics per path)
-    /// before and inside the gate, then the byte-identical duplicate protocol runs without
-    /// overwriting the preserved target.
+    /// Outcome of a guarded quarantine-then-delete operation: <see cref="Deleted" /> is true only
+    /// when the source was removed after the shared quarantine protocol verified the preserved
+    /// target, <see cref="Verified" /> records the target's last verification state, and
+    /// <see cref="Reason" /> carries the refusal/verification/restore reason otherwise.
     /// </summary>
-    private async Task<bool> TryDeleteDuplicateFileGuardedAsync(
+    internal sealed record GuardedArchiveDeleteOutcome(bool Deleted, bool Verified, string? Reason);
+
+    /// <summary>
+    /// Shared guarded skeleton for quarantine-then-delete operations (byte-identical duplicate
+    /// deletion and semantic superseded-upscaled deletion). Enforces the uniform safety ordering:
+    /// root mutation policy, mutation epoch, activated batch context, protected-original guards
+    /// before and under the alias-aware chapter write gate and mutation permit, moved-original
+    /// conflict, configured-root containment/context validation (batch coverage, current complete
+    /// versioned snapshot and both-ways path containment) before and under the gate, then delegates
+    /// the filesystem protocol to <paramref name="executeAsync" />. The mutation version is marked
+    /// only through the <c>markMutationStarting</c> callback before the source move (never on a
+    /// pre-move refusal or verification failure). On success the delete deltas and empty-directory
+    /// cleanup are applied; on failure a missing source path or durable quarantine artifact poisons
+    /// the epoch and invalidates the shared original index, otherwise only filename maps/cache are
+    /// invalidated. Cancellation performs the same dirty/poison/invalidation handling and rethrows.
+    /// </summary>
+    private async Task<GuardedArchiveDeleteOutcome> TryDeleteQuarantinedArchiveGuardedAsync(
+        string sourcePath,
+        string preservedTargetPath,
+        ApplicationDbContext context,
+        Library library,
+        LibraryScanCache? scanCache,
+        int ownerChapterId,
+        bool sourceTargetsOwnOriginal,
+        bool preservedTargetTargetsOwnOriginal,
+        string? sourceGuardRefusalPrefix,
+        string? preservedTargetGuardRefusalPrefix,
+        string operation,
+        QuarantineDeleteContextPolicy contextPolicy,
+        Func<Library, string, string, (string? Root, string? RefusalReason)> resolveRoot,
+        Func<
+            OriginalArchiveIndex,
+            string,
+            Action,
+            CancellationToken,
+            Task<QuarantineDeleteCoreResult>
+        > executeAsync,
+        CancellationToken cancellationToken
+    )
+    {
+        if (!await EnsureRootAllowsMutationAsync(library, operation, scanCache, cancellationToken))
+        {
+            scanCache?.InvalidateFilenameIndexesForPaths(sourcePath, preservedTargetPath);
+            return new GuardedArchiveDeleteOutcome(
+                false,
+                false,
+                $"the library root mutation policy refused {operation}"
+            );
+        }
+
+        (OriginalArchiveIndex? epochIndex, LibraryScanCache.LibraryMutationCommitEpoch? epoch) =
+            await EnsureMutationEpochAsync(context, library, scanCache, cancellationToken);
+        if (epochIndex is null || epoch is null)
+        {
+            string reason =
+                "a fresh complete original archive index under the library mutation gate is unavailable";
+            logger.LogWarning(
+                "Refusing {Operation} of '{SourcePath}': {Reason}. Preserving both archives.",
+                operation,
+                sourcePath,
+                reason
+            );
+            scanCache?.InvalidateFilenameIndexesForPaths(sourcePath, preservedTargetPath);
+            return new GuardedArchiveDeleteOutcome(false, false, reason);
+        }
+
+        ActivateMutationBatchContext(epoch);
+        try
+        {
+            try
+            {
+                bool EvaluateBoth(OriginalArchiveIndex currentIndex, out string? refusalReason)
+                {
+                    refusalReason = null;
+                    bool sourceOk;
+                    string? sourceRefusal = null;
+                    if (sourceTargetsOwnOriginal)
+                    {
+                        sourceOk = EvaluateOwnOriginalCandidateGuard(
+                            currentIndex,
+                            sourcePath,
+                            ownerChapterId,
+                            operation,
+                            out sourceRefusal
+                        );
+                    }
+                    else
+                    {
+                        sourceOk = EvaluateOriginalGuard(
+                            currentIndex,
+                            sourcePath,
+                            ownerChapterId,
+                            operationTargetsOwnOriginal: false,
+                            operation,
+                            out sourceRefusal
+                        );
+                    }
+
+                    if (!sourceOk)
+                    {
+                        string reason = sourceRefusal
+                            ?? "the protected original archive guard refused the source";
+                        refusalReason = sourceGuardRefusalPrefix is null
+                            ? reason
+                            : $"{sourceGuardRefusalPrefix}{reason}";
+                        return false;
+                    }
+
+                    bool targetOk = EvaluateOriginalGuard(
+                        currentIndex,
+                        preservedTargetPath,
+                        ownerChapterId,
+                        preservedTargetTargetsOwnOriginal,
+                        operation,
+                        out string? targetRefusal
+                    );
+                    if (!targetOk)
+                    {
+                        refusalReason = preservedTargetGuardRefusalPrefix is null
+                            ? targetRefusal
+                            : $"{preservedTargetGuardRefusalPrefix}{targetRefusal}";
+                        return false;
+                    }
+
+                    return true;
+                }
+
+                if (!EvaluateBoth(epochIndex, out string? preGateGuardRefusal))
+                {
+                    scanCache?.InvalidateFilenameIndexesForPaths(sourcePath, preservedTargetPath);
+                    epoch.InvalidateFilenameMapsForPaths(sourcePath, preservedTargetPath);
+                    return new GuardedArchiveDeleteOutcome(false, false, preGateGuardRefusal);
+                }
+
+                (string? resolvedRoot, string? rootRefusal) = resolveRoot(
+                    library,
+                    sourcePath,
+                    preservedTargetPath
+                );
+                if (resolvedRoot is null)
+                {
+                    string reason = rootRefusal
+                        ?? $"no configured library root strictly contains both '{sourcePath}' and '{preservedTargetPath}' in their normalized lexical and symlink-resolved physical paths";
+                    logger.LogWarning(
+                        "Refusing {Operation} of '{SourcePath}': {Reason}. Preserving both archives.",
+                        operation,
+                        sourcePath,
+                        reason
+                    );
+                    scanCache?.InvalidateFilenameIndexesForPaths(sourcePath, preservedTargetPath);
+                    epoch.InvalidateFilenameMapsForPaths(sourcePath, preservedTargetPath);
+                    return new GuardedArchiveDeleteOutcome(false, false, reason);
+                }
+
+                if (
+                    !ArchiveFileSafety.ValidateQuarantineDeleteContext(
+                        sourcePath,
+                        preservedTargetPath,
+                        resolvedRoot,
+                        epoch.Batch,
+                        epochIndex,
+                        out string? preGateContextFailure,
+                        policy: contextPolicy
+                    )
+                )
+                {
+                    logger.LogWarning(
+                        "Refusing {Operation} of '{SourcePath}': {Reason}. Preserving both archives.",
+                        operation,
+                        sourcePath,
+                        preGateContextFailure
+                    );
+                    scanCache?.InvalidateFilenameIndexesForPaths(sourcePath, preservedTargetPath);
+                    epoch.InvalidateFilenameMapsForPaths(sourcePath, preservedTargetPath);
+                    return new GuardedArchiveDeleteOutcome(false, false, preGateContextFailure);
+                }
+
+                // Path gate + permit are acquired after the epoch's library gate.
+                using IDisposable gate = await ChapterArchiveWriteGate.AcquireAsync(
+                    [sourcePath, preservedTargetPath],
+                    cancellationToken
+                );
+                using IDisposable permit = ArchiveMutationPermit.CreateScope([
+                    sourcePath,
+                    preservedTargetPath,
+                ]);
+
+                OriginalArchiveIndex? currentIndex = epoch.CurrentIndex;
+                if (currentIndex is null)
+                {
+                    string reason =
+                        "a fresh complete original archive index is unavailable under the chapter write gate";
+                    logger.LogWarning(
+                        "Refusing {Operation} of '{SourcePath}': {Reason}. Preserving both archives.",
+                        operation,
+                        sourcePath,
+                        reason
+                    );
+                    epoch.InvalidateFilenameMapsForPaths(sourcePath, preservedTargetPath);
+                    scanCache?.InvalidateFilenameIndexesForPaths(sourcePath, preservedTargetPath);
+                    return new GuardedArchiveDeleteOutcome(false, false, reason);
+                }
+
+                if (!EvaluateBoth(currentIndex, out string? gateGuardRefusal))
+                {
+                    epoch.InvalidateFilenameMapsForPaths(sourcePath, preservedTargetPath);
+                    scanCache?.InvalidateFilenameIndexesForPaths(sourcePath, preservedTargetPath);
+                    return new GuardedArchiveDeleteOutcome(false, false, gateGuardRefusal);
+                }
+
+                if (
+                    !ArchiveFileSafety.ValidateQuarantineDeleteContext(
+                        sourcePath,
+                        preservedTargetPath,
+                        resolvedRoot,
+                        epoch.Batch,
+                        currentIndex,
+                        out string? gateContextFailure,
+                        policy: contextPolicy
+                    )
+                )
+                {
+                    logger.LogWarning(
+                        "Refusing {Operation} of '{SourcePath}': {Reason}. Preserving both archives.",
+                        operation,
+                        sourcePath,
+                        gateContextFailure
+                    );
+                    epoch.InvalidateFilenameMapsForPaths(sourcePath, preservedTargetPath);
+                    scanCache?.InvalidateFilenameIndexesForPaths(sourcePath, preservedTargetPath);
+                    return new GuardedArchiveDeleteOutcome(false, false, gateContextFailure);
+                }
+
+                string? movedConflict = FindFirstMovedOriginalConflict(
+                    epoch,
+                    currentIndex,
+                    ownerChapterId,
+                    (sourcePath, sourceTargetsOwnOriginal),
+                    (preservedTargetPath, preservedTargetTargetsOwnOriginal)
+                );
+                if (movedConflict is not null)
+                {
+                    logger.LogWarning(
+                        "Preserving archive during {Operation}: {Reason}.",
+                        operation,
+                        movedConflict
+                    );
+                    epoch.InvalidateFilenameMapsForPaths(sourcePath, preservedTargetPath);
+                    scanCache?.InvalidateFilenameIndexesForPaths(sourcePath, preservedTargetPath);
+                    return new GuardedArchiveDeleteOutcome(false, false, movedConflict);
+                }
+
+                Action markMutationStarting = () => epoch.Batch.MarkMutationStarting();
+                QuarantineDeleteCoreResult coreResult = await executeAsync(
+                    currentIndex,
+                    resolvedRoot,
+                    markMutationStarting,
+                    cancellationToken
+                );
+
+                MarkSafetyArtifactsDirty(library, scanCache);
+                if (coreResult.Deleted)
+                {
+                    scanCache?.ApplySuccessfulFileDelete(sourcePath);
+                    epoch.ApplyFileDelete(sourcePath);
+                    if (
+                        sourceTargetsOwnOriginal
+                        && !epoch.TryRemoveChapterPathIfIndexed(ownerChapterId, sourcePath)
+                    )
+                    {
+                        epoch.Poison();
+                    }
+
+                    InvalidateSharedOriginalIndex(library, scanCache);
+                    CleanupEmptyDirectoriesAfterGuardedMutation(
+                        library,
+                        sourcePath,
+                        libraryRoot: null
+                    );
+                    return new GuardedArchiveDeleteOutcome(true, coreResult.Verified, null);
+                }
+
+                if (
+                    !File.Exists(sourcePath)
+                    || !string.IsNullOrEmpty(coreResult.RemainingQuarantinePath)
+                )
+                {
+                    // The delete failed but the source is absent or a durable quarantine copy
+                    // remains: the epoch state is ambiguous, so poison and refresh the index.
+                    logger.LogWarning(
+                        "Poisoning library mutation epoch for library {LibraryName} after {Operation} of '{SourcePath}': the source is absent or a durable quarantine artifact remains ({QuarantinePath}).",
+                        library.Name,
+                        operation,
+                        sourcePath,
+                        coreResult.RemainingQuarantinePath ?? "(none)"
+                    );
+                    _testSeams.InvokeAfterGuardedArchiveDeleteEpochPoisoned(sourcePath);
+                    epoch.Poison();
+                    InvalidateSharedOriginalIndex(library, scanCache);
+                }
+                else
+                {
+                    epoch.InvalidateFilenameMapsForPaths(sourcePath, preservedTargetPath);
+                }
+
+                scanCache?.InvalidateFilenameIndexesForPaths(sourcePath, preservedTargetPath);
+                return new GuardedArchiveDeleteOutcome(
+                    false,
+                    coreResult.Verified,
+                    coreResult.FailureReason
+                );
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                MarkSafetyArtifactsDirty(library, scanCache);
+                if (
+                    !File.Exists(sourcePath)
+                    || HasDurableQuarantineArtifactInSourceDirectory(sourcePath)
+                )
+                {
+                    _testSeams.InvokeAfterGuardedArchiveDeleteEpochPoisoned(sourcePath);
+                    epoch.Poison();
+                    InvalidateSharedOriginalIndex(library, scanCache);
+                }
+                else
+                {
+                    epoch.InvalidateFilenameMapsForPaths(sourcePath, preservedTargetPath);
+                }
+
+                scanCache?.InvalidateFilenameIndexesForPaths(sourcePath, preservedTargetPath);
+                throw;
+            }
+        }
+        finally
+        {
+            await DisposeTransientEpochAsync(epoch);
+        }
+    }
+
+    /// <summary>
+    /// True when a durable <c>.miwu-delete-*</c> quarantine sibling remains beside
+    /// <paramref name="sourcePath" /> after an exception path (where the core cannot return its
+    /// <see cref="QuarantineDeleteCoreResult.RemainingQuarantinePath" />). Fails closed when the
+    /// directory cannot be inspected.
+    /// </summary>
+    private static bool HasDurableQuarantineArtifactInSourceDirectory(string sourcePath)
+    {
+        try
+        {
+            string? directory = Path.GetDirectoryName(sourcePath);
+            if (string.IsNullOrEmpty(directory) || !Directory.Exists(directory))
+            {
+                return false;
+            }
+
+            foreach (string entry in Directory.EnumerateFiles(directory))
+            {
+                if (TempSiblingPath.IsSafetyQuarantineName(Path.GetFileName(entry)))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Guarded duplicate deletion under the alias-aware chapter write gate: the root mutation
+    /// policy, protected-original guards, root containment/context validation and shared guarded
+    /// skeleton enforce the same ordering as every guarded archive delete, then the byte-identical
+    /// duplicate protocol runs without overwriting the preserved target. The batch mutation version
+    /// is marked immediately before the source-to-quarantine move.
+    /// </summary>
+    internal async Task<GuardedArchiveDeleteOutcome> TryDeleteDuplicateFileGuardedWithOutcomeAsync(
         string sourcePath,
         string preservedTargetPath,
         ApplicationDbContext context,
@@ -1237,177 +1628,188 @@ public partial class LibraryIntegrityChecker(
         CancellationToken cancellationToken
     )
     {
-        if (!await EnsureRootAllowsMutationAsync(library, operation, scanCache, cancellationToken))
-        {
-            return false;
-        }
-
-        (OriginalArchiveIndex? epochIndex, LibraryScanCache.LibraryMutationCommitEpoch? epoch) =
-            await EnsureMutationEpochAsync(context, library, scanCache, cancellationToken);
-        if (epochIndex is null || epoch is null)
-        {
-            logger.LogWarning(
-                "Refusing {Operation} of '{SourcePath}': a fresh complete original archive index under the library mutation gate is unavailable. Preserving both archives.",
-                operation,
-                sourcePath
-            );
-            scanCache?.InvalidateFilenameIndexesForPaths(sourcePath, preservedTargetPath);
-            return false;
-        }
-
-        ActivateMutationBatchContext(epoch);
-        try
-        {
-            bool EvaluateBoth(OriginalArchiveIndex currentIndex)
+        return await TryDeleteQuarantinedArchiveGuardedAsync(
+            sourcePath,
+            preservedTargetPath,
+            context,
+            library,
+            scanCache,
+            ownerChapterId,
+            sourceTargetsOwnOriginal,
+            preservedTargetTargetsOwnOriginal,
+            sourceGuardRefusalPrefix: null,
+            preservedTargetGuardRefusalPrefix: null,
+            operation,
+            contextPolicy: QuarantineDeleteContextPolicy.Duplicate,
+            resolveRoot: (lib, source, target) =>
             {
-                bool sourceOk = sourceTargetsOwnOriginal
-                    ? EvaluateOwnOriginalCandidateGuard(
-                        currentIndex,
-                        sourcePath,
-                        ownerChapterId,
-                        operation
+                string? root = ResolveDuplicateDeleteLibraryRoot(lib, source, target);
+                return root is null
+                    ? (
+                        null,
+                        "no configured library root strictly contains both the duplicate source and preserved target in their normalized lexical and symlink-resolved physical paths"
                     )
-                    : EvaluateOriginalGuard(
-                        currentIndex,
-                        sourcePath,
-                        ownerChapterId,
-                        operationTargetsOwnOriginal: false,
-                        operation
-                    );
-                if (!sourceOk)
-                {
-                    return false;
-                }
+                    : (root, null);
+            },
+            executeAsync: (currentIndex, resolvedRoot, markMutationStarting, ct) =>
+                ArchiveFileSafety.TryDeleteQuarantinedSourceCoreAsync(
+                    sourcePath,
+                    preservedTargetPath,
+                    logger,
+                    (candidate, _) =>
+                        Task.FromResult(
+                            (
+                                ArchiveFileSafety.FilesAreByteIdentical(
+                                    candidate,
+                                    preservedTargetPath
+                                ),
+                                (string?)null
+                            )
+                        ),
+                    File.Move,
+                    File.Delete,
+                    File.Exists,
+                    ArchiveFileSafety.QuarantineDeleteProtocolPolicy.Duplicate,
+                    ct,
+                    beforeFirstWrite: markMutationStarting
+                ),
+            cancellationToken
+        );
+    }
 
-                return preservedTargetTargetsOwnOriginal
-                    ? EvaluateOriginalGuard(
-                        currentIndex,
-                        preservedTargetPath,
-                        ownerChapterId,
-                        operationTargetsOwnOriginal: true,
-                        operation
-                    )
-                    : EvaluateOriginalGuard(
-                        currentIndex,
-                        preservedTargetPath,
-                        ownerChapterId,
-                        operationTargetsOwnOriginal: false,
-                        operation
-                    );
-            }
-
-            if (!EvaluateBoth(epochIndex))
-            {
-                scanCache?.InvalidateFilenameIndexesForPaths(sourcePath, preservedTargetPath);
-                epoch.InvalidateFilenameMapsForPaths(sourcePath, preservedTargetPath);
-                return false;
-            }
-
-            // Path gate + permit are acquired after the epoch's library gate.
-            using IDisposable gate = await ChapterArchiveWriteGate.AcquireAsync(
-                [sourcePath, preservedTargetPath],
-                cancellationToken
-            );
-            using IDisposable permit = ArchiveMutationPermit.CreateScope([
+    /// <summary>
+    /// Boolean form of <see cref="TryDeleteDuplicateFileGuardedWithOutcomeAsync" /> for production
+    /// callers that only need to know whether the source was deleted.
+    /// </summary>
+    private async Task<bool> TryDeleteDuplicateFileGuardedAsync(
+        string sourcePath,
+        string preservedTargetPath,
+        ApplicationDbContext context,
+        Library library,
+        LibraryScanCache? scanCache,
+        int ownerChapterId,
+        bool sourceTargetsOwnOriginal,
+        bool preservedTargetTargetsOwnOriginal,
+        string operation,
+        CancellationToken cancellationToken
+    ) =>
+        (
+            await TryDeleteDuplicateFileGuardedWithOutcomeAsync(
                 sourcePath,
                 preservedTargetPath,
-            ]);
-            OriginalArchiveIndex? currentIndex = epoch.CurrentIndex;
-            if (currentIndex is null || !EvaluateBoth(currentIndex))
-            {
-                epoch.InvalidateFilenameMapsForPaths(sourcePath, preservedTargetPath);
-                return false;
-            }
-
-            string? movedConflict = FindFirstMovedOriginalConflict(
-                epoch,
-                currentIndex,
-                ownerChapterId,
-                (sourcePath, sourceTargetsOwnOriginal),
-                (preservedTargetPath, preservedTargetTargetsOwnOriginal)
-            );
-            if (movedConflict is not null)
-            {
-                logger.LogWarning(
-                    "Preserving archive during {Operation}: {Reason}.",
-                    operation,
-                    movedConflict
-                );
-                return false;
-            }
-
-            string? duplicateLibraryRoot = ResolveDuplicateDeleteLibraryRoot(
+                context,
                 library,
-                sourcePath,
-                preservedTargetPath
-            );
-            if (duplicateLibraryRoot is null)
-            {
-                logger.LogWarning(
-                    "Refusing {Operation} of '{SourcePath}': no configured library root strictly contains both the duplicate source and preserved target in their normalized lexical and symlink-resolved physical paths.",
-                    operation,
-                    sourcePath
-                );
-                scanCache?.InvalidateFilenameIndexesForPaths(sourcePath, preservedTargetPath);
-                epoch.InvalidateFilenameMapsForPaths(sourcePath, preservedTargetPath);
-                return false;
-            }
+                scanCache,
+                ownerChapterId,
+                sourceTargetsOwnOriginal,
+                preservedTargetTargetsOwnOriginal,
+                operation,
+                cancellationToken
+            )
+        ).Deleted;
 
-            ArchiveMutationProtectionMode sourceProtection = sourceTargetsOwnOriginal
-                ? ArchiveMutationProtectionMode.OwnOriginalOrDistinct
-                : ArchiveMutationProtectionMode.Distinct;
-            ArchiveMutationProtectionMode targetProtection = preservedTargetTargetsOwnOriginal
-                ? ArchiveMutationProtectionMode.OwnOriginal
-                : ArchiveMutationProtectionMode.Distinct;
-
-            bool deleted = ArchiveFileSafety.TryDeleteDuplicateFile(
-                sourcePath,
-                preservedTargetPath,
-                logger,
-                duplicateLibraryRoot,
-                epoch.Batch,
-                currentIndex,
-                ownerChapterId: ownerChapterId,
-                sourceProtection: sourceProtection,
-                preservedTargetProtection: targetProtection,
-                invalidateProtectedOriginalsOnDelete: false
-            );
-            MarkSafetyArtifactsDirty(library, scanCache);
-            if (deleted)
+    /// <summary>
+    /// Guarded deletion of a superseded upscaled orphan source whose preserved canonical target
+    /// differs byte-wise. Runs through the shared guarded skeleton (root mutation policy, mutation
+    /// epoch, protected-original guards before and under the alias-aware write gate, mutation
+    /// permit, moved-original conflict, both-ways upscaled-root containment/context validation) and
+    /// requires the preserved target to pass strict adoptable-target verification (metadata,
+    /// marker, page stems, and structural/CRC32 validation of every supported image page within the
+    /// shared size bounds; non-image entries skipped and no full image decode performed) both
+    /// before the source is quarantined and again after the move. The held batch is marked as mutated
+    /// immediately before the source-to-quarantine move (after all pre-move refusals and
+    /// pre-verification), so the shared quarantine protocol publishes the mutation version whenever
+    /// any filesystem write begins, including post-move verification failure, cancellation or a
+    /// quarantine/restore failure. Restore is non-overwriting: if a restore fails leaving a durable
+    /// <c>.miwu-delete-*.tmp</c> quarantine copy or the source absent, the epoch is poisoned and the
+    /// shared original index invalidated. The preserved target is never mutated.
+    /// </summary>
+    private async Task<GuardedArchiveDeleteOutcome> TryDeleteSupersededUpscaledSourceGuardedAsync(
+        string sourcePath,
+        string preservedTargetPath,
+        ApplicationDbContext context,
+        Library library,
+        LibraryScanCache? scanCache,
+        Chapter chapter,
+        Manga manga,
+        IReadOnlyCollection<string> ownedSeriesTitles,
+        string originalArchivePath,
+        string operation,
+        CancellationToken cancellationToken
+    )
+    {
+        return await TryDeleteQuarantinedArchiveGuardedAsync(
+            sourcePath,
+            preservedTargetPath,
+            context,
+            library,
+            scanCache,
+            chapter.Id,
+            sourceTargetsOwnOriginal: false,
+            preservedTargetTargetsOwnOriginal: false,
+            sourceGuardRefusalPrefix: "the protected original archive guard refused the superseded source: ",
+            preservedTargetGuardRefusalPrefix: "the protected original archive guard refused the preserved target: ",
+            operation,
+            contextPolicy: QuarantineDeleteContextPolicy.SupersededUpscaledSource,
+            resolveRoot: (lib, source, target) =>
             {
-                scanCache?.ApplySuccessfulFileDelete(sourcePath);
-                epoch.ApplyFileDelete(sourcePath);
-                if (sourceTargetsOwnOriginal)
+                string? upscaledRoot = lib.UpscaledLibraryPath;
+                if (
+                    string.IsNullOrWhiteSpace(upscaledRoot)
+                    || !ArchiveFileSafety.IsStrictlyUnderDirectoryBothWays(source, upscaledRoot)
+                    || !ArchiveFileSafety.IsStrictlyUnderDirectoryBothWays(target, upscaledRoot)
+                )
                 {
-                    if (!epoch.TryRemoveChapterPathIfIndexed(ownerChapterId, sourcePath))
-                    {
-                        epoch.Poison();
-                    }
+                    return (
+                        null,
+                        $"the superseded source '{source}' and preserved target '{target}' must both lie strictly under the configured upscaled library root '{upscaledRoot}' in their normalized lexical and symlink-resolved physical paths"
+                    );
                 }
 
-                InvalidateSharedOriginalIndex(library, scanCache);
-                CleanupEmptyDirectoriesAfterGuardedMutation(library, sourcePath, libraryRoot: null);
-                return true;
-            }
-
-            if (!File.Exists(sourcePath))
+                return (upscaledRoot, null);
+            },
+            executeAsync: (currentIndex, resolvedRoot, markMutationStarting, ct) =>
             {
-                // The delete failed but the source is now absent: file state is ambiguous.
-                epoch.Poison();
-                InvalidateSharedOriginalIndex(library, scanCache);
-            }
-            else
-            {
-                epoch.InvalidateFilenameMapsForPaths(sourcePath, preservedTargetPath);
-            }
+                OriginalArchiveIndex indexForVerification = currentIndex;
+                Task<(bool Verified, string? Reason)> VerifyTargetAsync(
+                    CancellationToken verificationCancellationToken
+                ) =>
+                    UpscaledChapterFileHelper.TryVerifyAdoptableTargetAsync(
+                        new GenericFileSystem(),
+                        metadataHandling,
+                        logger,
+                        chapter,
+                        sourcePath,
+                        preservedTargetPath,
+                        manga.PrimaryTitle,
+                        ownedSeriesTitles,
+                        verificationCancellationToken,
+                        protectedOriginals: indexForVerification,
+                        originalArchivePathOverride: originalArchivePath,
+                        suppressFailureWarning: true
+                    );
 
-            scanCache?.InvalidateFilenameIndexesForPaths(sourcePath, preservedTargetPath);
-            return false;
-        }
-        finally
-        {
-            await DisposeTransientEpochAsync(epoch);
-        }
+                return ArchiveFileSafety.TryDeleteQuarantinedSourceCoreAsync(
+                    sourcePath,
+                    preservedTargetPath,
+                    logger,
+                    (_, verificationCancellationToken) =>
+                        VerifyTargetAsync(verificationCancellationToken),
+                    File.Move,
+                    File.Delete,
+                    File.Exists,
+                    ArchiveFileSafety.QuarantineDeleteProtocolPolicy.SupersededUpscaledSource,
+                    ct,
+                    beforeFirstWrite: markMutationStarting,
+                    afterSourceMoved: () =>
+                        _testSeams.InvokeAfterSupersededUpscaledSourceMoved(
+                            sourcePath,
+                            preservedTargetPath
+                        )
+                );
+            },
+            cancellationToken
+        );
     }
 
     /// <summary>
@@ -1468,7 +1870,8 @@ public partial class LibraryIntegrityChecker(
                     epochIndex,
                     sourcePath,
                     ownerChapterId,
-                    operation
+                    operation,
+                    out _
                 )
                 : EvaluateOriginalGuard(
                     epochIndex,
@@ -1883,7 +2286,6 @@ public partial class LibraryIntegrityChecker(
             }
 
             using ZipArchive archive = ZipFile.OpenRead(path);
-            byte[] header = new byte[32];
             foreach (ZipArchiveEntry entry in archive.Entries)
             {
                 string currentExtension = Path.GetExtension(entry.FullName);
@@ -1892,23 +2294,10 @@ public partial class LibraryIntegrityChecker(
                     continue;
                 }
 
-                int read = 0;
+                // Read the bounded full ftyp box for AVIF so a compatible brand beyond the old
+                // 64-byte sniffing window is detected consistently.
                 using Stream entryStream = entry.Open();
-                while (read < header.Length)
-                {
-                    int chunk = entryStream.Read(header, read, header.Length - read);
-                    if (chunk <= 0)
-                    {
-                        break;
-                    }
-
-                    read += chunk;
-                }
-
-                if (
-                    ImageConstants.DetectImageFormatFromHeader(header.AsSpan(0, read))
-                    is ImageFormat detected
-                )
+                if (ImageConstants.DetectImageFormatFromStream(entryStream) is ImageFormat detected)
                 {
                     string detectedExtension = ImageConstants.ToExtension(detected);
                     if (
