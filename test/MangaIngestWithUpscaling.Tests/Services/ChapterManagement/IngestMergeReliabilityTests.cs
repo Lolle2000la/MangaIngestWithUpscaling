@@ -2943,6 +2943,79 @@ public class IngestMergeReliabilityTests : IAsyncDisposable
         }
     }
 
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task MergeIngestedChapterParts_WhenAnotherWriterHoldsIngestSourceGate_MergeWaitsForSourceGate()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (Library library, Manga manga) = await SeedLibraryAsync("Test Manga", ct);
+        await SeedExistingChapterAsync(library, manga, "Chapter 2.cbz", "2", ct);
+        string ingestSeriesDir = Path.Combine(_ingestRoot, "Test Manga");
+        string part1Path = Path.Combine(ingestSeriesDir, "Chapter 1.1.cbz");
+        string part2Path = Path.Combine(ingestSeriesDir, "Chapter 1.2.cbz");
+        WriteCbz(part1Path, "01.png");
+        WriteCbz(part2Path, "02.png");
+        byte[] part1Before = await File.ReadAllBytesAsync(part1Path, ct);
+        byte[] part2Before = await File.ReadAllBytesAsync(part2Path, ct);
+        string targetPath = Path.Combine(_notUpscaledRoot, "Test Manga", "Chapter 1.cbz");
+
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        IngestHarness harness = await CreateHarnessAsync(db, library.Id, manga.Id, [], ct);
+        Library loadedLibrary = await db
+            .Libraries.Include(l => l.IngestPaths)
+            .SingleAsync(l => l.Id == library.Id, ct);
+        Manga loadedManga = await db.MangaSeries.SingleAsync(m => m.Id == manga.Id, ct);
+
+        IDisposable held = await ChapterArchiveWriteGate.AcquireExclusiveAsync([part1Path], ct);
+        Task<ChapterMergeIngestMergeResult> mergeTask;
+        try
+        {
+            mergeTask = harness.Coordinator.MergeIngestedChapterPartsAsync(
+                loadedLibrary,
+                loadedManga,
+                [
+                    new ChapterMergeIngestCandidate(
+                        "Chapter 1.1.cbz",
+                        Path.Combine("Test Manga", "Chapter 1.1.cbz"),
+                        part1Path,
+                        "1.1",
+                        new ExtractedMetadata("Test Manga", "Chapter 1.1", "1.1")
+                    ),
+                    new ChapterMergeIngestCandidate(
+                        "Chapter 1.2.cbz",
+                        Path.Combine("Test Manga", "Chapter 1.2.cbz"),
+                        part2Path,
+                        "1.2",
+                        new ExtractedMetadata("Test Manga", "Chapter 1.2", "1.2")
+                    ),
+                ],
+                [_ingestRoot],
+                ct
+            );
+            await ChapterArchiveWriteGate
+                .WaitForReferencesAtLeastAsync([part1Path], expected: 2, ct)
+                .WaitAsync(TimeSpan.FromSeconds(10), ct);
+            Assert.False(mergeTask.IsCompleted);
+            Assert.False(File.Exists(targetPath));
+            Assert.Equal(part1Before, await File.ReadAllBytesAsync(part1Path, ct));
+            Assert.Equal(part2Before, await File.ReadAllBytesAsync(part2Path, ct));
+        }
+        finally
+        {
+            held.Dispose();
+        }
+
+        ChapterMergeIngestMergeResult result = await mergeTask.WaitAsync(
+            TimeSpan.FromSeconds(30),
+            ct
+        );
+        Assert.NotEmpty(result.Merges);
+        Assert.True(File.Exists(targetPath));
+        Assert.False(File.Exists(part1Path));
+        Assert.False(File.Exists(part2Path));
+        Assert.Empty(ChapterMergeJournal.EnumerateJournalFiles(_root));
+    }
+
     private async Task<(Library Library, Manga Manga)> SeedLibraryAsync(
         string title,
         CancellationToken ct,

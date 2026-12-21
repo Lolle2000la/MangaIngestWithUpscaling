@@ -161,6 +161,41 @@ public class ChapterMergeCoordinatorPublishTests : IDisposable
 
     [Fact]
     [Trait("Category", "Unit")]
+    public async Task AddPartsToExistingMergedChapter_WhenAnotherRewriteHoldsTheNewPartSourceGate_WaitsForTheGate()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        CreateChapter(_mergedPath, "0001.png");
+        CreateChapter(_newPartPath, "0001.png");
+        byte[] before = await File.ReadAllBytesAsync(_mergedPath, ct);
+        ChapterMergeCoordinator coordinator = CreateCoordinator(
+            CreateRecordingFileSystem(new List<(string, string)>())
+        );
+        using IDisposable held = await ChapterArchiveWriteGate.AcquireExclusiveAsync(
+            [_newPartPath],
+            ct
+        );
+
+        Task merge = Task.Run(
+            () => InvokeAddPartsAsync(coordinator),
+            TestContext.Current.CancellationToken
+        );
+        await ChapterArchiveWriteGate
+            .WaitForReferencesAtLeastAsync([_newPartPath], expected: 2, ct)
+            .WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+        Assert.False(merge.IsCompleted);
+        Assert.Equal(before, await File.ReadAllBytesAsync(_mergedPath, ct));
+
+        held.Dispose();
+        await merge.WaitAsync(TimeSpan.FromSeconds(30), ct);
+        using var archive = ZipFile.OpenRead(_mergedPath);
+        Assert.Equal(2, archive.Entries.Count);
+        Assert.True(File.Exists(_newPartPath));
+        Assert.Empty(ChapterMergeJournal.EnumerateJournalFiles(_libraryRoot));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public async Task AddPartsToExistingMergedChapter_WhenProtectedMergedPathAliasesAnotherOriginal_RefusesAndPreserves()
     {
         Assert.SkipWhen(

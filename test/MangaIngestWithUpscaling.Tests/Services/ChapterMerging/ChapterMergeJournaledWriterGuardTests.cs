@@ -218,6 +218,208 @@ public class ChapterMergeJournaledWriterGuardTests : IDisposable
         Assert.Empty(ChapterMergeJournal.EnumerateJournalFiles(root));
     }
 
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void CollectExclusiveWritePaths_IncludesTargetRowSourceAndAdditionalConsumedSources()
+    {
+        CollectScenario scenario = CreateCollectScenario();
+        using (scenario)
+        {
+            IReadOnlyList<string> paths = ChapterMergeJournaledWriter.CollectExclusiveWritePaths(
+                scenario.Request
+            );
+
+            Assert.Contains(Normalize(scenario.TargetFullPath), paths);
+            Assert.Contains(Normalize(scenario.UpscaledTargetFullPath), paths);
+            Assert.Contains(Normalize(scenario.MemberSourcePath), paths);
+            Assert.Contains(Normalize(scenario.UpscaledMemberSourcePath), paths);
+            Assert.Contains(Normalize(scenario.TargetRowSourcePath), paths);
+            Assert.Contains(Normalize(scenario.AdditionalNormalPath), paths);
+            Assert.Contains(Normalize(scenario.AdditionalUpscaledPath), paths);
+            Assert.DoesNotContain(Normalize(scenario.OutsidePath), paths);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task CollectExclusiveWritePaths_WhenTargetRowOrAdditionalConsumedGateIsHeld_WaitsUntilReleased()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        CollectScenario scenario = CreateCollectScenario();
+        using (scenario)
+        {
+            IReadOnlyList<string> paths = ChapterMergeJournaledWriter.CollectExclusiveWritePaths(
+                scenario.Request
+            );
+
+            foreach (
+                (string Label, string Path) in new[]
+                {
+                    ("target-row source", scenario.TargetRowSourcePath),
+                    ("additional consumed normal source", scenario.AdditionalNormalPath),
+                    ("additional consumed upscaled source", scenario.AdditionalUpscaledPath),
+                }
+            )
+            {
+                Task<IDisposable> acquire;
+                using (await ChapterArchiveWriteGate.AcquireExclusiveAsync([Path], ct))
+                {
+                    acquire = ChapterArchiveWriteGate.AcquireExclusiveAsync(paths, ct);
+                    await ChapterArchiveWriteGate
+                        .WaitForReferencesAtLeastAsync([Path], expected: 2, ct)
+                        .WaitAsync(TimeSpan.FromSeconds(10), ct);
+                    Assert.False(acquire.IsCompleted, $"gate acquisition did not wait on {Label}");
+                }
+
+                using IDisposable scope = await acquire.WaitAsync(TimeSpan.FromSeconds(30), ct);
+            }
+        }
+    }
+
+    private sealed record CollectScenario(
+        ChapterMergeWriteRequest Request,
+        LibraryMutationSession Session,
+        string TargetFullPath,
+        string UpscaledTargetFullPath,
+        string MemberSourcePath,
+        string UpscaledMemberSourcePath,
+        string TargetRowSourcePath,
+        string AdditionalNormalPath,
+        string AdditionalUpscaledPath,
+        string OutsidePath
+    ) : IDisposable
+    {
+        public void Dispose() => Session.Dispose();
+    }
+
+    private CollectScenario CreateCollectScenario()
+    {
+        string libraryRoot = Path.Combine(_root, "collect-library");
+        string additionalRoot = Path.Combine(_root, "collect-additional");
+        string upscaledRoot = Path.Combine(_root, "collect-upscaled");
+        Directory.CreateDirectory(libraryRoot);
+        Directory.CreateDirectory(additionalRoot);
+        Directory.CreateDirectory(upscaledRoot);
+        OriginalArchiveIndex index = OriginalArchiveIndex.FromEntries(
+            [],
+            libraryRoots: [libraryRoot, upscaledRoot, additionalRoot]
+        );
+        LibraryMutationSession session = CreateSession(
+            index,
+            [libraryRoot, upscaledRoot, additionalRoot],
+            [libraryRoot, upscaledRoot, additionalRoot]
+        );
+        string targetRelative = Path.Combine("Series", "Chapter 5.cbz");
+        string targetFullPath = Path.Combine(libraryRoot, targetRelative);
+        string upscaledTargetFullPath = Path.Combine(upscaledRoot, targetRelative);
+        string memberRelative = Path.Combine("Series", "Chapter 5.2.cbz");
+        string memberSourcePath = Path.Combine(libraryRoot, memberRelative);
+        string upscaledMemberSourcePath = Path.Combine(upscaledRoot, memberRelative);
+        string targetRowRelative = Path.Combine("Series", "Chapter 5.1.cbz");
+        string targetRowSourcePath = Path.Combine(libraryRoot, targetRowRelative);
+        string additionalNormalPath = Path.Combine(
+            additionalRoot,
+            Path.Combine("Series", "Chapter 5.3.cbz")
+        );
+        string additionalUpscaledPath = Path.Combine(
+            upscaledRoot,
+            Path.Combine("Series", "Chapter 5.3.cbz")
+        );
+        string outsidePath = Path.Combine(_root, "collect-outside", "Chapter 5.4.cbz");
+        var member = new ChapterMergePlannedMember
+        {
+            Identity = memberRelative,
+            FileName = "Chapter 5.2.cbz",
+            RelativePath = memberRelative,
+            SourceFullPath = memberSourcePath,
+            ChapterNumber = "5.2",
+            ParsedChapterNumber = 5.2m,
+            StartPageIndex = 0,
+            EndPageIndex = 0,
+            PageNames = ["0001.png"],
+            ResultingPageNames = ["0000.png"],
+        };
+        var request = new ChapterMergeWriteRequest
+        {
+            Plan = new ChapterMergePlan
+            {
+                BaseChapterNumber = "5",
+                BaseNumber = 5m,
+                Action = ChapterMergePlanAction.CreateNewMerge,
+                Members = [member],
+                NewMembers = [member],
+                ResultingOriginalParts = [],
+                TargetFileName = "Chapter 5.cbz",
+                TargetRelativePath = targetRelative,
+                TargetFullPath = targetFullPath,
+                TargetPreExistsOnDisk = false,
+                TargetRowSourceRelativePath = targetRowRelative,
+                TargetRowSourceFullPath = targetRowSourcePath,
+                ExpectedPageCount = 1,
+                ExpectedMergedPageNames = ["0000.png"],
+            },
+            OperationId = "collect1",
+            LibraryRoot = libraryRoot,
+            AdditionalSourceRoots = [additionalRoot],
+            UpscaledLibraryRoot = upscaledRoot,
+            LibraryId = 1,
+            MangaId = 2,
+            TargetChapterId = 3,
+            TargetFullPath = targetFullPath,
+            TargetRelativePath = targetRelative,
+            TargetFileName = "Chapter 5.cbz",
+            TargetMetadata = new ExtractedMetadata("Test Manga", "Chapter 5", "5"),
+            Session = session,
+            WriteMetadata = false,
+            UpscaledTargetFullPath = upscaledTargetFullPath,
+            UpscaledTargetRelativePath = targetRelative,
+            AdditionalConsumedFiles =
+            [
+                new ChapterMergeConsumedFileCandidate(
+                    additionalNormalPath,
+                    Path.Combine("Series", "Chapter 5.3.cbz"),
+                    4,
+                    null,
+                    "OriginalPart"
+                ),
+                new ChapterMergeConsumedFileCandidate(
+                    outsidePath,
+                    Path.Combine("outside", "Chapter 5.4.cbz"),
+                    5,
+                    null,
+                    "OriginalPart"
+                ),
+            ],
+            AdditionalConsumedUpscaledFiles =
+            [
+                new ChapterMergeConsumedFileCandidate(
+                    additionalUpscaledPath,
+                    Path.Combine("Series", "Chapter 5.3.cbz"),
+                    4,
+                    null,
+                    "UpscaledPart"
+                ),
+            ],
+        };
+        return new CollectScenario(
+            request,
+            session,
+            targetFullPath,
+            upscaledTargetFullPath,
+            memberSourcePath,
+            upscaledMemberSourcePath,
+            targetRowSourcePath,
+            additionalNormalPath,
+            additionalUpscaledPath,
+            outsidePath
+        );
+    }
+
+    private static string Normalize(string path) =>
+        PhysicalPathResolver.TryNormalizeFullPath(path, out string normalized)
+            ? normalized
+            : Path.GetFullPath(path);
+
     private static LibraryMutationSession CreateSession(
         OriginalArchiveIndex index,
         string[] batchRoots,

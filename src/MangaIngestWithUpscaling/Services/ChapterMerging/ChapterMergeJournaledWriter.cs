@@ -147,6 +147,41 @@ public static class ChapterMergeJournaledWriter
         public void Dispose() => AfterJournaledSourcePreflightHookForTest.Value = previous;
     }
 
+    private static readonly AsyncLocal<Action<string>?> AfterSourceCopyHookForTest = new();
+
+    internal static IDisposable BeginAfterSourceCopyHookForTest(Action<string> hook)
+    {
+        ArgumentNullException.ThrowIfNull(hook);
+        Action<string>? previous = AfterSourceCopyHookForTest.Value;
+        AfterSourceCopyHookForTest.Value = hook;
+        return new AfterSourceCopyHookScope(previous);
+    }
+
+    private sealed class AfterSourceCopyHookScope(Action<string>? previous) : IDisposable
+    {
+        public void Dispose() => AfterSourceCopyHookForTest.Value = previous;
+    }
+
+    private static readonly AsyncLocal<Action<ChapterMergeWriteRequest>?> BeforeFinalSourceRecheckHookForTest =
+        new();
+
+    internal static IDisposable BeginBeforeFinalSourceRecheckHookForTest(
+        Action<ChapterMergeWriteRequest> hook
+    )
+    {
+        ArgumentNullException.ThrowIfNull(hook);
+        Action<ChapterMergeWriteRequest>? previous = BeforeFinalSourceRecheckHookForTest.Value;
+        BeforeFinalSourceRecheckHookForTest.Value = hook;
+        return new BeforeFinalSourceRecheckHookScope(previous);
+    }
+
+    private sealed class BeforeFinalSourceRecheckHookScope(
+        Action<ChapterMergeWriteRequest>? previous
+    ) : IDisposable
+    {
+        public void Dispose() => BeforeFinalSourceRecheckHookForTest.Value = previous;
+    }
+
     public static async Task<ChapterMergeWriteResult> WriteAsync(
         ChapterMergeWriteRequest request,
         IMetadataHandlingService metadataHandling,
@@ -575,6 +610,7 @@ public static class ChapterMergeJournaledWriter
                 );
             }
 
+            BeforeFinalSourceRecheckHookForTest.Value?.Invoke(request);
             await VerifyBuildSourcesUnchangedAsync(descriptors, buildUpscaled, cancellationToken);
 
             await ChapterMergeJournal.UpdatePhaseAsync(
@@ -2718,6 +2754,7 @@ public static class ChapterMergeJournaledWriter
                 }
             }
 
+            AfterSourceCopyHookForTest.Value?.Invoke(sourcePath);
             await VerifyCopySourceAsync(
                 descriptor,
                 sourcePath,
@@ -2826,6 +2863,7 @@ public static class ChapterMergeJournaledWriter
                             await source.CopyToAsync(target, cancellationToken);
                         }
                     }
+                    AfterSourceCopyHookForTest.Value?.Invoke(firstSource);
                     await VerifyCopySourceAsync(
                         firstDescriptor,
                         firstSource,
@@ -2958,6 +2996,7 @@ public static class ChapterMergeJournaledWriter
 
                 if (verifiedSourcePath is not null)
                 {
+                    AfterSourceCopyHookForTest.Value?.Invoke(verifiedSourcePath);
                     await VerifyCopySourceAsync(
                         descriptor,
                         verifiedSourcePath,
