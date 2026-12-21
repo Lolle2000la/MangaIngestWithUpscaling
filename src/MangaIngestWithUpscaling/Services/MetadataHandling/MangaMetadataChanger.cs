@@ -393,7 +393,9 @@ public class MangaMetadataChanger(
             !await TryRecoverPendingMergeJournalsAsync(
                 manga.Library,
                 $"rename manga {manga.Id}",
-                cancellationToken
+                cancellationToken,
+                manga.Chapters,
+                [manga.PrimaryTitle, newTitle]
             )
         )
         {
@@ -1523,7 +1525,9 @@ public class MangaMetadataChanger(
             !await TryRecoverPendingMergeJournalsAsync(
                 library,
                 $"update chapter {chapter.Id} title",
-                cancellationToken
+                cancellationToken,
+                [chapter],
+                [chapter.Manga?.PrimaryTitle]
             )
         )
         {
@@ -1970,25 +1974,36 @@ public class MangaMetadataChanger(
             return new ChapterRenameResult(ChapterRenameStatus.Refused, rootDecision.Reason);
         }
 
-        ChapterMergePendingRecoverySummary renameRecovery =
-            await ChapterMergePendingRecovery.RecoverLibraryAsync(
-                dbContext,
-                library,
-                logger,
-                cancellationToken,
-                postCommitRecoveryService is null ? null : postCommitRecoveryService.HandleAsync
-            );
-        if (renameRecovery.NeedsAttention)
+        if (
+            ChapterMergePendingRecovery.HasPendingJournalInDirectoryScopes(
+                ChapterMergePendingRecovery.BuildRelevantJournalScopes(
+                    library,
+                    [chapter],
+                    [manga.PrimaryTitle]
+                )
+            )
+        )
         {
-            string refusal =
-                $"pending merge/revert journal recovery needs attention ({renameRecovery.ConflictReason})";
-            logger.LogError(
-                "Refusing to rename chapter {ChapterId} file to '{NewFileName}': {Reason}. No files or metadata were changed.",
-                chapter.Id,
-                newFileName,
-                refusal
-            );
-            return new ChapterRenameResult(ChapterRenameStatus.Refused, refusal);
+            ChapterMergePendingRecoverySummary renameRecovery =
+                await ChapterMergePendingRecovery.RecoverLibraryAsync(
+                    dbContext,
+                    library,
+                    logger,
+                    cancellationToken,
+                    postCommitRecoveryService is null ? null : postCommitRecoveryService.HandleAsync
+                );
+            if (renameRecovery.NeedsAttention)
+            {
+                string refusal =
+                    $"pending merge/revert journal recovery needs attention ({renameRecovery.ConflictReason})";
+                logger.LogError(
+                    "Refusing to rename chapter {ChapterId} file to '{NewFileName}': {Reason}. No files or metadata were changed.",
+                    chapter.Id,
+                    newFileName,
+                    refusal
+                );
+                return new ChapterRenameResult(ChapterRenameStatus.Refused, refusal);
+            }
         }
 
         string mangaTitle = string.IsNullOrWhiteSpace(manga.PrimaryTitle)
@@ -3957,9 +3972,26 @@ public class MangaMetadataChanger(
     private async Task<bool> TryRecoverPendingMergeJournalsAsync(
         Library library,
         string operation,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        IEnumerable<Chapter>? chapters = null,
+        IEnumerable<string?>? seriesTitles = null
     )
     {
+        // Only probe the directories that can hold a journal relevant to this edit; a full
+        // recursive journal enumeration per title change would defeat the near-linear rename path.
+        if (
+            !ChapterMergePendingRecovery.HasPendingJournalInDirectoryScopes(
+                ChapterMergePendingRecovery.BuildRelevantJournalScopes(
+                    library,
+                    chapters,
+                    seriesTitles
+                )
+            )
+        )
+        {
+            return true;
+        }
+
         ChapterMergePendingRecoverySummary summary =
             await ChapterMergePendingRecovery.RecoverLibraryAsync(
                 dbContext,

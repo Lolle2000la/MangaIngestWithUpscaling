@@ -25,6 +25,7 @@ using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Services.QuietHours;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
+using MangaIngestWithUpscaling.Tests.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
@@ -3798,7 +3799,10 @@ public class ChapterMergeFixRoundTests : IAsyncDisposable
         {
             ZipArchiveEntry entry = archive.CreateEntry(name);
             using Stream entryStream = entry.Open();
-            entryStream.Write(bytes, 0, bytes.Length);
+            byte[] content = ImageConstants.IsSupportedImageFileName(name)
+                ? MergeTestPageFixtures.FromPayload(name, bytes)
+                : bytes;
+            entryStream.Write(content, 0, content.Length);
         }
     }
 
@@ -4704,7 +4708,8 @@ public class ChapterMergeFixRoundTests : IAsyncDisposable
         {
             ZipArchiveEntry entry = archive.CreateEntry(name);
             using Stream pageStream = entry.Open();
-            pageStream.Write(bytes, 0, bytes.Length);
+            byte[] pageBytes = MergeTestPageFixtures.FromPayload(name, bytes);
+            pageStream.Write(pageBytes, 0, pageBytes.Length);
         }
     }
 

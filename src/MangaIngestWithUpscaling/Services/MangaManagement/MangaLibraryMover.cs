@@ -125,14 +125,25 @@ public class MangaLibraryMover(
             }
         }
 
-        ChapterMergePendingRecoverySummary oldJournalRecovery =
-            await ChapterMergePendingRecovery.RecoverLibraryAsync(
+        ChapterMergePendingRecoverySummary oldJournalRecovery = new(false, false, [], null);
+        if (
+            ChapterMergePendingRecovery.HasPendingJournalInDirectoryScopes(
+                ChapterMergePendingRecovery.BuildRelevantJournalScopes(
+                    oldLibrary,
+                    manga.Chapters,
+                    [manga.PrimaryTitle]
+                )
+            )
+        )
+        {
+            oldJournalRecovery = await ChapterMergePendingRecovery.RecoverLibraryAsync(
                 dbContext,
                 oldLibrary,
                 logger,
                 cancellationToken,
                 postCommitRecoveryService is null ? null : postCommitRecoveryService.HandleAsync
             );
+        }
         if (oldJournalRecovery.NeedsAttention)
         {
             logger.LogError(
@@ -144,14 +155,25 @@ public class MangaLibraryMover(
             return;
         }
 
-        ChapterMergePendingRecoverySummary targetJournalRecovery =
-            await ChapterMergePendingRecovery.RecoverLibraryAsync(
+        ChapterMergePendingRecoverySummary targetJournalRecovery = new(false, false, [], null);
+        if (
+            ChapterMergePendingRecovery.HasPendingJournalInDirectoryScopes(
+                ChapterMergePendingRecovery.BuildRelevantJournalScopes(
+                    targetLibrary,
+                    manga.Chapters,
+                    [manga.PrimaryTitle]
+                )
+            )
+        )
+        {
+            targetJournalRecovery = await ChapterMergePendingRecovery.RecoverLibraryAsync(
                 dbContext,
                 targetLibrary,
                 logger,
                 cancellationToken,
                 postCommitRecoveryService is null ? null : postCommitRecoveryService.HandleAsync
             );
+        }
         if (targetJournalRecovery.NeedsAttention)
         {
             logger.LogError(

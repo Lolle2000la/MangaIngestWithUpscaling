@@ -14,6 +14,7 @@ using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
+using MangaIngestWithUpscaling.Tests.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -1188,7 +1189,8 @@ public class ChapterMergeRevertReliabilityTests : IAsyncDisposable
         {
             ZipArchiveEntry entry = archive.CreateEntry(name);
             using Stream pageStream = entry.Open();
-            pageStream.Write(bytes, 0, bytes.Length);
+            byte[] pageBytes = MergeTestPageFixtures.FromPayload(name, bytes);
+            pageStream.Write(pageBytes, 0, pageBytes.Length);
         }
     }
 
@@ -1218,7 +1220,7 @@ public class ChapterMergeRevertReliabilityTests : IAsyncDisposable
                 using Stream stream = e.Open();
                 using var memory = new MemoryStream();
                 stream.CopyTo(memory);
-                return (e.Name, memory.ToArray());
+                return (e.Name, MergeTestPageFixtures.ReadPayload(memory.ToArray()));
             })
             .ToList();
     }
@@ -1254,7 +1256,7 @@ public class ChapterMergeRevertReliabilityTests : IAsyncDisposable
                 using Stream stream = e.Open();
                 using var memory = new MemoryStream();
                 stream.CopyTo(memory);
-                return (e.Name, memory.ToArray());
+                return (e.Name, MergeTestPageFixtures.ReadPayload(memory.ToArray()));
             })
             .ToList();
         Assert.Equal(expectedPages.Select(p => p.Name), pages.Select(p => p.Name));
@@ -1285,7 +1287,7 @@ public class ChapterMergeRevertReliabilityTests : IAsyncDisposable
             using Stream stream = entry.Open();
             using var memory = new MemoryStream();
             stream.CopyTo(memory);
-            Assert.Equal(bytes, memory.ToArray());
+            Assert.Equal(bytes, MergeTestPageFixtures.ReadPayload(memory.ToArray()));
         }
     }
 

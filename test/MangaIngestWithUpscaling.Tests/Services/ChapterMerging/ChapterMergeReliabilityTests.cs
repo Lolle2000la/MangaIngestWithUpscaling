@@ -14,6 +14,7 @@ using MangaIngestWithUpscaling.Shared.Services.ChapterRecognition;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
+using MangaIngestWithUpscaling.Tests.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging;
@@ -1249,8 +1250,12 @@ public class ChapterMergeReliabilityTests : IAsyncDisposable
                     .OrderBy(n => n, StringComparer.Ordinal)
             );
             using Stream extensible = archive.GetEntry("0001.png")!.Open();
-            using var reader = new StreamReader(extensible);
-            Assert.Equal("page bytes for mid.png", await reader.ReadToEndAsync(ct));
+            using var memory = new MemoryStream();
+            await extensible.CopyToAsync(memory, ct);
+            Assert.Equal(
+                "page bytes for mid.png",
+                Encoding.UTF8.GetString(MergeTestPageFixtures.ReadPayload(memory.ToArray()))
+            );
         }
 
         Assert.False(File.Exists(Path.Combine(seriesDir, "Chapter 20.2.cbz")));
@@ -2037,7 +2042,11 @@ public class ChapterMergeReliabilityTests : IAsyncDisposable
         foreach (string pageName in pageNames)
         {
             using Stream stream = archive.CreateEntry(pageName).Open();
-            stream.Write(Encoding.UTF8.GetBytes($"page bytes for {pageName}"));
+            byte[] pageBytes = MergeTestPageFixtures.FromText(
+                pageName,
+                $"page bytes for {pageName}"
+            );
+            stream.Write(pageBytes);
         }
     }
 

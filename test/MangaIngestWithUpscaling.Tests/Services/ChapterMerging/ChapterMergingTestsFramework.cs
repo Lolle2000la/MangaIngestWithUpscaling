@@ -18,6 +18,7 @@ using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Services.QuietHours;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
+using MangaIngestWithUpscaling.Tests.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Localization;
@@ -1654,7 +1655,8 @@ public class ChapterMergeRevertServiceTests : IAsyncDisposable
             {
                 ZipArchiveEntry page = archive.CreateEntry("0001.png");
                 using Stream pageStream = page.Open();
-                pageStream.Write([1, 2, 3]);
+                byte[] pageBytes = MergeTestPageFixtures.FromPayload("0001.png", [1, 2, 3]);
+                pageStream.Write(pageBytes, 0, pageBytes.Length);
             }
 
             _mockChapterPartMerger
@@ -3417,10 +3419,8 @@ public class PartialUpscalingMergeTests : IAsyncDisposable
         {
             var entry = zip.CreateEntry($"{i:D3}.jpg");
             using var stream = entry.Open();
-            using var writer = new BinaryWriter(stream);
-            // Write minimal JPEG header
-            writer.Write(new byte[] { 0xFF, 0xD8, 0xFF, 0xE0 });
-            writer.Write(CreateTestImageBytes());
+            byte[] pageBytes = MergeTestPageFixtures.FromPayload(".jpg", CreateTestImageBytes());
+            stream.Write(pageBytes, 0, pageBytes.Length);
         }
 
         // Add ComicInfo.xml
@@ -4754,10 +4754,8 @@ public class ChapterMergeRevertCornerCaseTests : IAsyncDisposable
         {
             var entry = zip.CreateEntry($"{i:D3}.jpg");
             using var stream = entry.Open();
-            using var writer = new BinaryWriter(stream);
-            // Write minimal JPEG header
-            writer.Write(new byte[] { 0xFF, 0xD8, 0xFF, 0xE0 });
-            writer.Write(CreateTestImageBytes());
+            byte[] pageBytes = MergeTestPageFixtures.FromPayload(".jpg", CreateTestImageBytes());
+            stream.Write(pageBytes, 0, pageBytes.Length);
         }
 
         // Add ComicInfo.xml
@@ -5635,7 +5633,8 @@ public class ChapterMergeSaveOrderingTests : IAsyncDisposable
         foreach (string name in entryNames)
         {
             using Stream stream = archive.CreateEntry(name).Open();
-            stream.Write(System.Text.Encoding.UTF8.GetBytes($"page bytes for {name}"));
+            byte[] pageBytes = MergeTestPageFixtures.FromText(name, $"page bytes for {name}");
+            stream.Write(pageBytes, 0, pageBytes.Length);
         }
     }
 

@@ -260,7 +260,7 @@ public partial class LibraryIntegrityChecker(
             return false;
         }
 
-        bool mergeRecoveryChanged = await RecoverPendingMergeJournalsForLibraryAsync(
+        (bool mergeRecoveryChanged, _) = await RecoverPendingMergeJournalsForLibraryAsync(
             library,
             "library scan",
             ct,
@@ -419,12 +419,14 @@ public partial class LibraryIntegrityChecker(
 
         bool mergeRecoveryChanged = library is null
             ? false
-            : await RecoverPendingMergeJournalsForLibraryAsync(
-                library,
-                $"manga scan of '{manga.PrimaryTitle}'",
-                ct,
-                scanCache
-            );
+            : (
+                await RecoverPendingMergeJournalsForLibraryAsync(
+                    library,
+                    $"manga scan of '{manga.PrimaryTitle}'",
+                    ct,
+                    scanCache
+                )
+            ).Changed;
 
         int totalChapters = await dbContext
             .Chapters.Where(c => c.MangaId == manga.Id)
@@ -661,7 +663,10 @@ public partial class LibraryIntegrityChecker(
         return null;
     }
 
-    private async Task<bool> RecoverPendingMergeJournalsForLibraryAsync(
+    private async Task<(
+        bool Changed,
+        bool NeedsAttention
+    )> RecoverPendingMergeJournalsForLibraryAsync(
         Library library,
         string scanScope,
         CancellationToken cancellationToken,
@@ -677,7 +682,7 @@ public partial class LibraryIntegrityChecker(
                 )
             )
             {
-                return false;
+                return (false, false);
             }
 
             ChapterMergePendingRecoverySummary summary =
@@ -707,7 +712,7 @@ public partial class LibraryIntegrityChecker(
                 );
             }
 
-            return summary.Changed;
+            return (summary.Changed, summary.NeedsAttention);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -721,7 +726,7 @@ public partial class LibraryIntegrityChecker(
                 library.Name,
                 scanScope
             );
-            return false;
+            return (false, true);
         }
     }
 
@@ -775,12 +780,13 @@ public partial class LibraryIntegrityChecker(
             return false;
         }
 
-        return await RecoverPendingMergeJournalsForLibraryAsync(
+        (bool changed, _) = await RecoverPendingMergeJournalsForLibraryAsync(
             library,
             scanScope,
             cancellationToken,
             scanCache
         );
+        return changed;
     }
 
     /// <summary>

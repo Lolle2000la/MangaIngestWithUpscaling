@@ -16,6 +16,7 @@ using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
+using MangaIngestWithUpscaling.Tests.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -891,7 +892,10 @@ public class ChapterMergeRenameInteractionTests : IAsyncDisposable
         }
 
         Assert.True(File.Exists(orphanTarget));
-        Assert.Equal("SOURCE"u8.ToArray(), ReadPageBytes(orphanTarget, "a.png"));
+        Assert.Equal(
+            "SOURCE"u8.ToArray(),
+            MergeTestPageFixtures.ReadPayload(ReadPageBytes(orphanTarget, "a.png"))
+        );
         Assert.Empty(ChapterMergeJournal.EnumerateJournalFiles(_notUpscaledRoot));
 
         // Unrelated orphan conflict without a journal refuses the rename untouched.
@@ -937,6 +941,189 @@ public class ChapterMergeRenameInteractionTests : IAsyncDisposable
         Assert.False(File.Exists(Path.Combine(conflictNewDir, "Chapter 7.1.cbz")));
     }
 
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ChangeMangaTitle_WithUnrelatedDeepJournal_DoesNotWalkOrRecoverIt()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Manga manga;
+        await using (ApplicationDbContext setup = await _database.CreateContextAsync(ct))
+        {
+            (_, manga, _) = await SeedAsync(setup, "Old Title", ["Chapter 5.cbz"], ct);
+        }
+
+        string oldDir = Path.Combine(_notUpscaledRoot, "Old Title");
+        CreateCbz(
+            Path.Combine(oldDir, "Chapter 5.cbz"),
+            [("a.png", "A"u8.ToArray())],
+            "Old Title",
+            "5"
+        );
+        string unrelatedTarget = Path.Combine(
+            _notUpscaledRoot,
+            "Unrelated",
+            "Deep",
+            "Nested",
+            "Chapter 99.cbz"
+        );
+        Directory.CreateDirectory(Path.GetDirectoryName(unrelatedTarget)!);
+        byte[] unrelatedBytes = "unrelated-target-bytes"u8.ToArray();
+        await File.WriteAllBytesAsync(unrelatedTarget, unrelatedBytes, ct);
+        string unrelatedJournal = await WritePrecommitJournalAsync(
+            unrelatedTarget,
+            Path.Combine("Unrelated", "Deep", "Nested", "Chapter 99.cbz"),
+            "unrelateddeep",
+            manga.Id,
+            unrelatedBytes,
+            ct
+        );
+
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        Manga loaded = await db
+            .MangaSeries.Include(m => m.Library)
+            .Include(m => m.Chapters)
+            .SingleAsync(m => m.Id == manga.Id, ct);
+        MangaMetadataChanger changer = CreateChanger(db);
+        RenameResult result = await changer
+            .ChangeMangaTitle(loaded, "New Title", addOldToAlternative: false, ct)
+            .WaitAsync(TimeSpan.FromSeconds(30), ct);
+
+        Assert.Equal(RenameResult.Ok, result);
+        Assert.True(File.Exists(Path.Combine(_notUpscaledRoot, "New Title", "Chapter 5.cbz")));
+        Assert.True(File.Exists(unrelatedJournal));
+        Assert.Equal(unrelatedBytes, await File.ReadAllBytesAsync(unrelatedTarget, ct));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task RenameChapterFileAsync_WithUnrelatedDeepJournal_DoesNotWalkOrRecoverIt()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Manga manga;
+        await using (ApplicationDbContext setup = await _database.CreateContextAsync(ct))
+        {
+            (_, manga, _) = await SeedAsync(setup, "Test Title", ["Chapter 1.cbz"], ct);
+        }
+
+        string seriesDir = Path.Combine(_notUpscaledRoot, "Test Title");
+        CreateCbz(
+            Path.Combine(seriesDir, "Chapter 1.cbz"),
+            [("a.png", "A"u8.ToArray())],
+            "Test Title",
+            "1"
+        );
+        string unrelatedTarget = Path.Combine(
+            _notUpscaledRoot,
+            "Unrelated",
+            "Deep",
+            "Nested",
+            "Chapter 99.cbz"
+        );
+        Directory.CreateDirectory(Path.GetDirectoryName(unrelatedTarget)!);
+        byte[] unrelatedBytes = "unrelated-target-bytes"u8.ToArray();
+        await File.WriteAllBytesAsync(unrelatedTarget, unrelatedBytes, ct);
+        string unrelatedJournal = await WritePrecommitJournalAsync(
+            unrelatedTarget,
+            Path.Combine("Unrelated", "Deep", "Nested", "Chapter 99.cbz"),
+            "unrelatedrenamedeep",
+            manga.Id,
+            unrelatedBytes,
+            ct
+        );
+
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        Chapter chapter = await db
+            .Chapters.Include(c => c.Manga)
+                .ThenInclude(m => m.Library)
+            .SingleAsync(c => c.MangaId == manga.Id, ct);
+        MangaMetadataChanger changer = CreateChanger(db);
+        ChapterRenameResult result = await changer
+            .RenameChapterFileAsync(chapter, "Chapter 2.cbz", ct)
+            .WaitAsync(TimeSpan.FromSeconds(30), ct);
+
+        Assert.True(result.Succeeded, result.Reason);
+        Assert.True(File.Exists(Path.Combine(seriesDir, "Chapter 2.cbz")));
+        Assert.False(File.Exists(Path.Combine(seriesDir, "Chapter 1.cbz")));
+        Assert.True(File.Exists(unrelatedJournal));
+        Assert.Equal(unrelatedBytes, await File.ReadAllBytesAsync(unrelatedTarget, ct));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task RenameChapterFileAsync_WithRelevantJournalInSeriesDir_RecoversBeforeRename()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Manga manga;
+        await using (ApplicationDbContext setup = await _database.CreateContextAsync(ct))
+        {
+            (_, manga, _) = await SeedAsync(setup, "Test Title", ["Chapter 1.cbz"], ct);
+        }
+
+        string seriesDir = Path.Combine(_notUpscaledRoot, "Test Title");
+        CreateCbz(
+            Path.Combine(seriesDir, "Chapter 1.cbz"),
+            [("a.png", "A"u8.ToArray())],
+            "Test Title",
+            "1"
+        );
+        string recoverableTarget = Path.Combine(seriesDir, "Chapter 9.cbz");
+        byte[] recoverableBytes = "orphan-merged-target"u8.ToArray();
+        await File.WriteAllBytesAsync(recoverableTarget, recoverableBytes, ct);
+        string journal = await WritePrecommitJournalAsync(
+            recoverableTarget,
+            Path.Combine("Test Title", "Chapter 9.cbz"),
+            "relevantrename",
+            manga.Id,
+            recoverableBytes,
+            ct
+        );
+
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        Chapter chapter = await db
+            .Chapters.Include(c => c.Manga)
+                .ThenInclude(m => m.Library)
+            .SingleAsync(c => c.MangaId == manga.Id, ct);
+        MangaMetadataChanger changer = CreateChanger(db);
+        ChapterRenameResult result = await changer
+            .RenameChapterFileAsync(chapter, "Chapter 2.cbz", ct)
+            .WaitAsync(TimeSpan.FromSeconds(30), ct);
+
+        Assert.True(result.Succeeded, result.Reason);
+        Assert.False(File.Exists(journal));
+        Assert.False(File.Exists(recoverableTarget));
+        Assert.True(File.Exists(Path.Combine(seriesDir, "Chapter 2.cbz")));
+    }
+
+    private async Task<string> WritePrecommitJournalAsync(
+        string targetPath,
+        string targetRelativePath,
+        string operationId,
+        int mangaId,
+        byte[] targetBytes,
+        CancellationToken ct
+    )
+    {
+        string journalPath = ChapterMergeJournal.GetJournalPath(targetPath, operationId);
+        await ChapterMergeJournal.WriteAsync(
+            journalPath,
+            new ChapterMergeJournalRecord
+            {
+                OperationId = operationId,
+                Kind = ChapterMergeJournalKind.Merge,
+                LibraryId = 1,
+                MangaId = mangaId,
+                LibraryRoot = _notUpscaledRoot,
+                TargetFullPath = targetPath,
+                TargetRelativePath = targetRelativePath,
+                TargetPreExisted = false,
+                TargetPostHash = ContentHash.ComputeSha256Hex(targetBytes),
+                Phase = ChapterMergeJournalPhase.Prepared,
+            },
+            ct
+        );
+        return journalPath;
+    }
+
     private static byte[] ReadPageBytes(string archivePath, string entryName)
     {
         using ZipArchive archive = ZipFile.OpenRead(archivePath);
@@ -970,7 +1157,8 @@ public class ChapterMergeRenameInteractionTests : IAsyncDisposable
         {
             ZipArchiveEntry entry = archive.CreateEntry(name);
             using Stream pageStream = entry.Open();
-            pageStream.Write(bytes, 0, bytes.Length);
+            byte[] pageBytes = MergeTestPageFixtures.FromPayload(name, bytes);
+            pageStream.Write(pageBytes, 0, pageBytes.Length);
         }
     }
 

@@ -58,6 +58,111 @@ public static class ChapterMergePendingRecovery
         return false;
     }
 
+    /// <summary>
+    ///     Cheap shallow existence probe for rename/metadata/edit fast paths: inspects only the
+    ///     directories that can hold a journal relevant to the edited chapter(s), never the whole
+    ///     library tree. Each scope is a directory plus the configured root it must stay under.
+    /// </summary>
+    internal static bool HasPendingJournalInDirectoryScopes(
+        IEnumerable<(string? Root, string? Directory)> scopes
+    )
+    {
+        foreach ((string? root, string? directory) in scopes)
+        {
+            if (
+                string.IsNullOrWhiteSpace(directory)
+                || ChapterMergeJournal.EnumerateJournalFilesInDirectory(directory, root).Count == 0
+            )
+            {
+                continue;
+            }
+
+            return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    ///     Builds the shallow directory scopes relevant to a single-chapter or manga operation:
+    ///     each configured library root itself, the directories of the chapters supplied, and (when
+    ///     a rename target is known) the current and target series title directories under every
+    ///     root. Deduplicated and normalized; never recurses.
+    /// </summary>
+    internal static IReadOnlyList<(string? Root, string? Directory)> BuildRelevantJournalScopes(
+        Library library,
+        IEnumerable<Chapter>? chapters = null,
+        IEnumerable<string?>? seriesTitles = null
+    )
+    {
+        var scopes = new List<(string? Root, string? Directory)>();
+        var seen = new HashSet<string>(
+            OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal
+        );
+        var titles = seriesTitles?.Where(title => !string.IsNullOrWhiteSpace(title)).ToList() ?? [];
+
+        void Add(string root, string? directory)
+        {
+            if (string.IsNullOrWhiteSpace(directory))
+            {
+                return;
+            }
+
+            if (
+                !PhysicalPathResolver.TryNormalizeFullPath(root, out string normalizedRoot)
+                || !PhysicalPathResolver.TryNormalizeFullPath(directory, out string normalizedDir)
+            )
+            {
+                return;
+            }
+
+            if (seen.Add($"{normalizedRoot}\0{normalizedDir}"))
+            {
+                scopes.Add((normalizedRoot, normalizedDir));
+            }
+        }
+
+        foreach (string? root in ChapterMergeLibraryMutation.Roots(library))
+        {
+            if (string.IsNullOrWhiteSpace(root))
+            {
+                continue;
+            }
+
+            if (!PhysicalPathResolver.TryNormalizeFullPath(root, out string normalizedRoot))
+            {
+                continue;
+            }
+
+            Add(normalizedRoot, normalizedRoot);
+
+            foreach (string? title in titles)
+            {
+                Add(normalizedRoot, ChapterArchivePath.SeriesDirectory(normalizedRoot, title!));
+            }
+
+            if (chapters is null)
+            {
+                continue;
+            }
+
+            foreach (Chapter chapter in chapters)
+            {
+                if (string.IsNullOrWhiteSpace(chapter.RelativePath))
+                {
+                    continue;
+                }
+
+                string? directory = Path.GetDirectoryName(
+                    Path.Combine(normalizedRoot, chapter.RelativePath)
+                );
+                Add(normalizedRoot, directory);
+            }
+        }
+
+        return scopes;
+    }
+
     public static async Task<ChapterMergePendingRecoverySummary> RecoverRootsAsync(
         IEnumerable<string?> roots,
         Func<

@@ -13,6 +13,7 @@ using MangaIngestWithUpscaling.Shared.Services.ChapterRecognition;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
+using MangaIngestWithUpscaling.Tests.Testing;
 using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging;
 using NSubstitute;
@@ -536,7 +537,8 @@ public class ChapterMergeCoordinatorPublishTests : IDisposable
         foreach (string name in entryNames)
         {
             using Stream stream = archive.CreateEntry(name).Open();
-            stream.Write(System.Text.Encoding.UTF8.GetBytes($"page bytes for {name}"));
+            byte[] pageBytes = MergeTestPageFixtures.FromText(name, $"page bytes for {name}");
+            stream.Write(pageBytes, 0, pageBytes.Length);
         }
     }
 

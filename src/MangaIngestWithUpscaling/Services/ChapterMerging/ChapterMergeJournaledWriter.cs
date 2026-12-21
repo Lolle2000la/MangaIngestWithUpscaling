@@ -3,6 +3,7 @@ using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Shared.Constants;
 using MangaIngestWithUpscaling.Shared.Helpers;
+using MangaIngestWithUpscaling.Shared.Services.ChapterRecognition;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using Microsoft.Extensions.Logging;
@@ -2284,6 +2285,13 @@ public static class ChapterMergeJournaledWriter
 
     private static List<string> ValidateReadableArchive(string path, string label)
     {
+        if (!ChapterArchiveValidator.TryValidateAllUsablePages(path, out string failureReason))
+        {
+            throw new InvalidOperationException(
+                $"The {label} '{path}' failed structural validation: {failureReason}"
+            );
+        }
+
         try
         {
             using ZipArchive archive = ZipFile.OpenRead(path);
@@ -2619,6 +2627,18 @@ public static class ChapterMergeJournaledWriter
 
     private static List<string> ReadImagePageNames(string archivePath)
     {
+        if (
+            !ChapterArchiveValidator.TryValidateAllUsablePages(
+                archivePath,
+                out string failureReason
+            )
+        )
+        {
+            throw new InvalidOperationException(
+                $"Archive '{archivePath}' failed structural validation: {failureReason}"
+            );
+        }
+
         try
         {
             using ZipArchive archive = ZipFile.OpenRead(archivePath);

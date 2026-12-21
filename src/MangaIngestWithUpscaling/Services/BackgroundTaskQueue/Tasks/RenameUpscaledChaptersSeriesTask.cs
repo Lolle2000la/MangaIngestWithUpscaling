@@ -85,20 +85,31 @@ public class RenameUpscaledChaptersSeriesTask : BaseTask, IChapterTask
         Library currentLibrary = chapter.Manga.Library;
         IChapterMergePostCommitRecoveryService? postCommitRecovery =
             services.GetService<IChapterMergePostCommitRecoveryService>();
-        ChapterMergePendingRecoverySummary journalRecovery =
-            await ChapterMergePendingRecovery.RecoverLibraryAsync(
-                dbContext,
-                currentLibrary,
-                logger,
-                cancellationToken,
-                postCommitRecovery is null ? null : postCommitRecovery.HandleAsync
-            );
-        if (journalRecovery.NeedsAttention)
+        if (
+            ChapterMergePendingRecovery.HasPendingJournalInDirectoryScopes(
+                ChapterMergePendingRecovery.BuildRelevantJournalScopes(
+                    currentLibrary,
+                    [chapter],
+                    [chapter.Manga.PrimaryTitle, NewTitle]
+                )
+            )
+        )
         {
-            string refusal =
-                $"Refusing to rename upscaled chapter {chapter.Id} ({chapter.FileName}) to title '{NewTitle}': pending merge/revert journal recovery needs attention ({journalRecovery.ConflictReason}). No files were moved or deleted.";
-            logger.LogError(refusal);
-            throw new InvalidOperationException(refusal);
+            ChapterMergePendingRecoverySummary journalRecovery =
+                await ChapterMergePendingRecovery.RecoverLibraryAsync(
+                    dbContext,
+                    currentLibrary,
+                    logger,
+                    cancellationToken,
+                    postCommitRecovery is null ? null : postCommitRecovery.HandleAsync
+                );
+            if (journalRecovery.NeedsAttention)
+            {
+                string refusal =
+                    $"Refusing to rename upscaled chapter {chapter.Id} ({chapter.FileName}) to title '{NewTitle}': pending merge/revert journal recovery needs attention ({journalRecovery.ConflictReason}). No files were moved or deleted.";
+                logger.LogError(refusal);
+                throw new InvalidOperationException(refusal);
+            }
         }
 
         string origChapterPath = ChapterFullPath;

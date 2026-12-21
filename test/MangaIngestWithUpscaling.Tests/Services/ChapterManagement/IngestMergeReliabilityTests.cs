@@ -26,6 +26,7 @@ using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Services.QuietHours;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
+using MangaIngestWithUpscaling.Tests.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Localization;
@@ -3049,13 +3050,10 @@ public class IngestMergeReliabilityTests : IAsyncDisposable
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         using var archive = ZipFile.Open(path, ZipArchiveMode.Create);
-        byte[] pngHeader = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
         foreach (string pageName in pageNames)
         {
             using Stream stream = archive.CreateEntry(pageName).Open();
-            stream.Write(pngHeader);
-            byte[] payload = Encoding.UTF8.GetBytes($"page bytes for {pageName}");
-            stream.Write(payload);
+            stream.Write(MergeTestPageFixtures.FromText(pageName, $"page bytes for {pageName}"));
         }
     }
 

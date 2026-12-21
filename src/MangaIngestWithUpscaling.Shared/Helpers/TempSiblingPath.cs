@@ -39,7 +39,6 @@ public static class TempSiblingPath
     public const string BackupSafetyPrefix = ".miwu-backup-";
 
     /// <summary>
-    /// <summary>
     ///     Durable merge/revert journal sibling to its target:
     ///     <c>.miwu-merge-journal-&lt;operationId&gt;.json</c>. Never swept; a stale journal is the
     ///     recovery record of an interrupted operation.
@@ -306,7 +305,6 @@ public static class TempSiblingPath
     public static bool IsUpscaleRunArtifactName(string name) =>
         name.StartsWith(UpscaleRunArtifactPrefix, StringComparison.Ordinal);
 
-    /// <summary>
     /// <summary>
     ///     True for durable merge/revert journals (<c>.miwu-merge-journal-&lt;operationId&gt;.json</c>).
     /// </summary>

@@ -12,6 +12,7 @@ using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
+using MangaIngestWithUpscaling.Tests.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging;
@@ -84,8 +85,8 @@ public class ChapterMergeCoordinatorGraphSaveTests : IAsyncDisposable
         string firstPath = Path.Combine(_libraryRoot, first.RelativePath);
         string secondPath = Path.Combine(_libraryRoot, second.RelativePath);
         Directory.CreateDirectory(Path.GetDirectoryName(firstPath)!);
-        await File.WriteAllTextAsync(firstPath, "part one", ct);
-        await File.WriteAllTextAsync(secondPath, "part two", ct);
+        CreateValidCbz(firstPath, "0001.png");
+        CreateValidCbz(secondPath, "0001.png");
         string mergedRelative = ChapterArchivePath.RelativeKeepingFileName(
             "Test Manga",
             "Chapter 1.cbz"
@@ -199,5 +200,23 @@ public class ChapterMergeCoordinatorGraphSaveTests : IAsyncDisposable
                 ),
             ct
         );
+    }
+
+    private static void CreateValidCbz(string path, params string[] pageNames)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        using var archive = System.IO.Compression.ZipFile.Open(
+            path,
+            System.IO.Compression.ZipArchiveMode.Create
+        );
+        foreach (string pageName in pageNames)
+        {
+            using var stream = archive.CreateEntry(pageName).Open();
+            byte[] pageBytes = MergeTestPageFixtures.FromText(
+                pageName,
+                $"page bytes for {pageName}"
+            );
+            stream.Write(pageBytes, 0, pageBytes.Length);
+        }
     }
 }

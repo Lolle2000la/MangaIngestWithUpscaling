@@ -10,6 +10,7 @@ using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
+using MangaIngestWithUpscaling.Tests.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging;
@@ -313,7 +314,8 @@ public class ChapterMergeRevertGateTests : IAsyncDisposable
         for (int i = 0; i < pageCount; i++)
         {
             using Stream stream = archive.CreateEntry($"{i:D4}.jpg").Open();
-            stream.Write([0xFF, 0xD8, 0xFF, 0xE0, (byte)i]);
+            byte[] pageBytes = MergeTestPageFixtures.FromPayload(".jpg", [(byte)i]);
+            stream.Write(pageBytes, 0, pageBytes.Length);
         }
     }
 }
@@ -566,7 +568,7 @@ public class ChapterMergeRevertSaveAndSafetyTests : IAsyncDisposable
         // upscaled part through the internal symlink, preserving the restored original bytes.
         Assert.True(File.Exists(restoredOriginalPath));
         byte[] firstRestoredPage = ReadFirstPageBytes(restoredOriginalPath);
-        Assert.Equal((byte)0, firstRestoredPage[^1]);
+        Assert.Equal((byte)0, MergeTestPageFixtures.ReadPayload(firstRestoredPage)[^1]);
         Assert.True(File.Exists(upscaledMergedPath));
         Assert.True(File.Exists(upscaledPartPath));
         await context.DisposeAsync();
@@ -690,7 +692,8 @@ public class ChapterMergeRevertSaveAndSafetyTests : IAsyncDisposable
         for (int i = 0; i < pageCount; i++)
         {
             using Stream stream = archive.CreateEntry($"{i:D4}.jpg").Open();
-            stream.Write([0xFF, 0xD8, 0xFF, 0xE0, (byte)(marker + i)]);
+            byte[] pageBytes = MergeTestPageFixtures.FromPayload(".jpg", [(byte)(marker + i)]);
+            stream.Write(pageBytes, 0, pageBytes.Length);
         }
     }
 

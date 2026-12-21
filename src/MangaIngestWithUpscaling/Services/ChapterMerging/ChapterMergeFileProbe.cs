@@ -59,7 +59,7 @@ public static class ChapterMergeFileProbe
                 FileOptions.SequentialScan
             );
             string hash = ContentHash.ComputeSha256Hex(hashStream);
-            return ProbeArchive(fullPath, relativePath, hash);
+            return ProbeArchive(fullPath, relativePath, hash, CancellationToken.None);
         }
         catch (Exception ex)
             when (ex
@@ -123,7 +123,7 @@ public static class ChapterMergeFileProbe
             }
 
             string hash = await ContentHash.ComputeSha256HexAsync(fullPath, cancellationToken);
-            return ProbeArchive(fullPath, relativePath, hash);
+            return ProbeArchive(fullPath, relativePath, hash, cancellationToken);
         }
         catch (Exception ex)
             when (ex
@@ -148,17 +148,24 @@ public static class ChapterMergeFileProbe
     private static ChapterMergeFileFacts ProbeArchive(
         string fullPath,
         string? relativePath,
-        string? hash
+        string? hash,
+        CancellationToken cancellationToken
     )
     {
         try
         {
-            // Structural validation through the shared validator distinguishes a genuinely
-            // unreadable archive from a structurally readable one. The validator's strict magic-byte
-            // "usable page" check is deliberately not required here: chapter archives in this
-            // pipeline may be minimal fixtures, while pageless/unreadable archives must fail closed.
-            ChapterArchiveValidationResult validation = ChapterArchiveValidator.Validate(fullPath);
-            if (validation == ChapterArchiveValidationResult.Unreadable)
+            // Every archive the merge planner or writer trusts must pass the same strict structural
+            // validation upstream #580 applies to preserved/canonical archives: supported pages must
+            // be non-empty, CRC32-valid and structurally framed for their extension, and at least
+            // one usable page must exist. A lenient check here would let a merge publish or consume
+            // pages upstream validation refuses.
+            if (
+                !ChapterArchiveValidator.TryValidateAllUsablePages(
+                    fullPath,
+                    cancellationToken,
+                    out string failureReason
+                )
+            )
             {
                 return new ChapterMergeFileFacts
                 {
@@ -166,7 +173,8 @@ public static class ChapterMergeFileProbe
                     FullPath = fullPath,
                     Exists = true,
                     IsValidArchive = false,
-                    Problem = "archive could not be read",
+                    ContentHash = hash,
+                    Problem = $"archive failed structural validation: {failureReason}",
                 };
             }
 
@@ -178,6 +186,19 @@ public static class ChapterMergeFileProbe
                 )
                 .OrderBy(entry => entry.Name, new NaturalStringComparer())
                 .ToList();
+
+            if (pageEntries.Count == 0)
+            {
+                return new ChapterMergeFileFacts
+                {
+                    RelativePath = relativePath,
+                    FullPath = fullPath,
+                    Exists = true,
+                    IsValidArchive = false,
+                    ContentHash = hash,
+                    Problem = "archive contains no supported image pages",
+                };
+            }
 
             if (pageEntries.Any(entry => entry.Length <= 0))
             {
