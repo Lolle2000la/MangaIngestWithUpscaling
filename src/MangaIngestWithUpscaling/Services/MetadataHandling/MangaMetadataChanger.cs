@@ -750,6 +750,15 @@ public class MangaMetadataChanger(
             new MangaRenameProgress(renameOperations.Count, 0, RenamePhase.Moving, null)
         );
 
+        // Snapshot the tracked graph this transaction mutates before it starts: EF does not unwind
+        // the change tracker when a transaction rolls back, so a failed save/commit would otherwise
+        // leave the half-applied title change (and the interceptor-bumped timestamps) dirty in the
+        // caller's context. Unrelated unsaved edits are captured too and preserved by the restore.
+        TitleTransactionGraphSnapshot graphSnapshot = CaptureTitleTransactionGraphSnapshot(
+            manga,
+            renameOperations
+        );
+
         await using IDbContextTransaction transaction =
             await dbContext.Database.BeginTransactionAsync(cancellationToken);
         try
@@ -791,11 +800,26 @@ public class MangaMetadataChanger(
                 );
             }
 
+            TryRestoreTitleTransactionGraph(manga, graphSnapshot, "cancellation");
+
             throw;
         }
         catch (Exception ex)
         {
-            await transaction.RollbackAsync(CancellationToken.None);
+            try
+            {
+                await transaction.RollbackAsync(CancellationToken.None);
+            }
+            catch (Exception rollbackEx)
+            {
+                // A rollback failure must not mask the original failure that triggered this catch.
+                logger.LogWarning(
+                    rollbackEx,
+                    "Failed to roll back database transaction after a failure during manga rename; the original failure is preserved."
+                );
+            }
+
+            TryRestoreTitleTransactionGraph(manga, graphSnapshot, "a database failure");
             logger.LogError(ex, "Database transaction failed during manga rename. Rolling back.");
             return RenameResult.Cancelled;
         }
@@ -1972,6 +1996,19 @@ public class MangaMetadataChanger(
                 _ = chapterChangedNotifier.Notify(chapter, true);
             }
         }
+        else if (
+            result.RollbackFailed
+            || result.UpscaledRollbackFailed
+            || (result.OriginalMoved && !result.RolledBack)
+        )
+        {
+            // The rename mutated files but no rollback restored the pre-rename state (or a moved
+            // original was left unrolled): schedule integrity recovery so the checker reconciles
+            // the archives. Best-effort; never changes the returned result. A successful rollback
+            // (RolledBack without RollbackFailed) leaves the file system as it was and must not
+            // enqueue a duplicate recovery.
+            await TryEnqueueIntegrityRecoveryAsync(library);
+        }
 
         return result;
     }
@@ -2236,12 +2273,23 @@ public class MangaMetadataChanger(
             bool originalMaybeMoved =
                 FileOrEntryExists(fileSystem, targetPath)
                 && !FileOrEntryExists(fileSystem, sourcePath);
+            OriginalArchiveIndex? rollbackOriginals = protectedOriginals;
             if (originalMaybeMoved)
             {
-                // The original may have moved but the outcome was not a verified success; never
-                // reuse the working snapshot for rollback after an ambiguous mutation.
-                protectedOriginals?.Invalidate();
-                protectedOriginals = null;
+                // The original may have moved but the outcome was not a verified success; the
+                // working snapshot no longer describes the file system (the boundary invalidates
+                // it on an ambiguous failure). Derive a snapshot for the ambiguous state — or
+                // load a fresh complete one — so the rollback can move the archive back under
+                // the protected-original protections instead of failing closed.
+                rollbackOriginals = await TryDeriveAmbiguousMoveRollbackSnapshotAsync(
+                    protectedOriginals,
+                    chapter,
+                    library,
+                    session,
+                    sourcePath,
+                    targetPath,
+                    CancellationToken.None
+                );
             }
 
             var rollback = await RollbackRenameMovesAsync(
@@ -2252,7 +2300,7 @@ public class MangaMetadataChanger(
                 targetPath,
                 upscaledSourcePath,
                 upscaledTargetPath,
-                protectedOriginals,
+                rollbackOriginals,
                 originalMoved: originalMaybeMoved,
                 upscaledMaybeMoved: false,
                 targetDirectory,
@@ -2295,10 +2343,22 @@ public class MangaMetadataChanger(
                 originalMoveDecision.Action == ArchiveMutationDecision.Preserve
                 && FileOrEntryExists(fileSystem, targetPath)
                 && !FileOrEntryExists(fileSystem, sourcePath);
+            OriginalArchiveIndex? rollbackOriginals = protectedOriginals;
             if (originalMaybeMoved)
             {
-                protectedOriginals?.Invalidate();
-                protectedOriginals = null;
+                // The preserved outcome was ambiguous: the original may sit at the target while
+                // the working snapshot no longer describes the file system. Derive a snapshot for
+                // the ambiguous state (or load a fresh complete one) so the rollback can move the
+                // archive back instead of failing closed on the invalidated working snapshot.
+                rollbackOriginals = await TryDeriveAmbiguousMoveRollbackSnapshotAsync(
+                    protectedOriginals,
+                    chapter,
+                    library,
+                    session,
+                    sourcePath,
+                    targetPath,
+                    CancellationToken.None
+                );
             }
 
             var rollback = await RollbackRenameMovesAsync(
@@ -2309,7 +2369,7 @@ public class MangaMetadataChanger(
                 targetPath,
                 upscaledSourcePath,
                 upscaledTargetPath,
-                protectedOriginals,
+                rollbackOriginals,
                 originalMoved: originalMaybeMoved,
                 upscaledMaybeMoved: false,
                 targetDirectory,
@@ -3229,6 +3289,78 @@ public class MangaMetadataChanger(
         return protectedOriginals.TryMoveChapterPath(chapterId, protectedPath, protectedPath);
     }
 
+    /// <summary>
+    ///     Derives a protected-original snapshot for an ambiguous original move whose outcome was
+    ///     not a verified success: the chapter's recorded original path is replaced by the target
+    ///     path so the rollback can move the archive back under the protected-original protections.
+    ///     A usable working snapshot is derived without invalidating it; when it is null or
+    ///     unusable (the boundary invalidates it on an ambiguous failure), a fresh complete index
+    ///     is loaded under the still-held session gate. Returns null — fail closed — when the gate
+    ///     does not cover the library, the fresh index is incomplete/stale, or no entry for the
+    ///     recorded source path exists.
+    /// </summary>
+    private async Task<OriginalArchiveIndex?> TryDeriveAmbiguousMoveRollbackSnapshotAsync(
+        OriginalArchiveIndex? protectedOriginals,
+        Chapter chapter,
+        Library library,
+        LibraryMutationSession session,
+        string sourcePath,
+        string targetPath,
+        CancellationToken cancellationToken
+    )
+    {
+        if (
+            protectedOriginals is not null
+            && protectedOriginals.IsChapterPathLookupUsable
+            && protectedOriginals.HasChapterPath(chapter.Id, sourcePath)
+        )
+        {
+            return protectedOriginals.TryMoveChapterPath(chapter.Id, sourcePath, targetPath);
+        }
+
+        if (!session.CoversRoot(library.NotUpscaledLibraryPath))
+        {
+            logger.LogWarning(
+                "Cannot derive a rollback snapshot for chapter {ChapterId}: the held library mutation session does not cover library root '{Root}'.",
+                chapter.Id,
+                library.NotUpscaledLibraryPath
+            );
+            return null;
+        }
+
+        OriginalArchiveIndex? fresh;
+        try
+        {
+            fresh = await OriginalArchiveIndex.LoadForLibraryAsync(
+                dbContext,
+                library,
+                cancellationToken
+            );
+        }
+        catch (Exception ex)
+        {
+            // Never let the rollback-snapshot derivation replace the failure that reached the
+            // ambiguous-move catch with a second exception.
+            logger.LogWarning(
+                ex,
+                "Could not load a fresh original archive index to roll back chapter {ChapterId}.",
+                chapter.Id
+            );
+            return null;
+        }
+
+        if (fresh is null || !fresh.IsComplete || fresh.IsStale)
+        {
+            logger.LogWarning(
+                "Could not derive a rollback snapshot for chapter {ChapterId}: the fresh original archive index is incomplete or stale.",
+                chapter.Id
+            );
+            return null;
+        }
+
+        return fresh.TryMoveChapterPath(chapter.Id, sourcePath, targetPath);
+    }
+
     private static string[] BuildLibraryRoots(Library library)
     {
         var roots = new List<string>();
@@ -3389,6 +3521,146 @@ public class MangaMetadataChanger(
             : normalizedRoot + Path.DirectorySeparatorChar;
         return normalizedPath.Length > prefix.Length
             && normalizedPath.StartsWith(prefix, comparison);
+    }
+
+    /// <summary>
+    ///     The tracked library-graph state the manga-title transaction mutates, captured before the
+    ///     transaction starts so a failed save/commit can restore it in place after the rollback.
+    ///     EF does not unwind the change tracker when a transaction rolls back, and the timestamp
+    ///     interceptor has already bumped the tracked entities' ModifiedAt by the time the save
+    ///     fails.
+    /// </summary>
+    private sealed record TitleTransactionGraphSnapshot(
+        string PrimaryTitle,
+        DateTime ModifiedAt,
+        EntityState MangaState,
+        IReadOnlyList<TrackedAlternativeTitleSnapshot> AlternativeTitles,
+        IReadOnlyList<TrackedChapterSnapshot> Chapters
+    );
+
+    private sealed record TrackedAlternativeTitleSnapshot(
+        MangaAlternativeTitle Title,
+        EntityState State
+    );
+
+    private sealed record TrackedChapterSnapshot(
+        Chapter Chapter,
+        string RelativePath,
+        DateTime ModifiedAt,
+        EntityState State
+    );
+
+    private TitleTransactionGraphSnapshot CaptureTitleTransactionGraphSnapshot(
+        Manga manga,
+        IReadOnlyList<ChapterRenameOperation> renameOperations
+    ) =>
+        new(
+            manga.PrimaryTitle,
+            manga.ModifiedAt,
+            TryGetTrackedEntityState(dbContext, manga),
+            manga
+                .OtherTitles.Select(t => new TrackedAlternativeTitleSnapshot(
+                    t,
+                    TryGetTrackedEntityState(dbContext, t)
+                ))
+                .ToList(),
+            renameOperations
+                .Select(op => new TrackedChapterSnapshot(
+                    op.Chapter,
+                    op.Chapter.RelativePath,
+                    op.Chapter.ModifiedAt,
+                    TryGetTrackedEntityState(dbContext, op.Chapter)
+                ))
+                .ToList()
+        );
+
+    private void TryRestoreTitleTransactionGraph(
+        Manga manga,
+        TitleTransactionGraphSnapshot snapshot,
+        string failureContext
+    )
+    {
+        // Best-effort: a restore failure must never mask the failure that triggered it.
+        try
+        {
+            RestoreTitleTransactionGraph(manga, snapshot);
+        }
+        catch (Exception restoreEx)
+        {
+            logger.LogWarning(
+                restoreEx,
+                "Failed to restore the tracked library graph after {FailureContext} during manga rename; the change tracker may retain uncommitted changes.",
+                failureContext
+            );
+        }
+    }
+
+    private void RestoreTitleTransactionGraph(Manga manga, TitleTransactionGraphSnapshot snapshot)
+    {
+        // Entities ChangePrimaryTitle introduced are not part of the pre-transaction graph:
+        // detach them so the tracker does not keep an Added row the rolled-back save never
+        // committed.
+        foreach (MangaAlternativeTitle current in manga.OtherTitles.ToList())
+        {
+            if (
+                !snapshot.AlternativeTitles.Any(captured =>
+                    ReferenceEquals(captured.Title, current)
+                )
+            )
+            {
+                TrySetTrackedEntityState(dbContext, current, EntityState.Detached);
+            }
+        }
+
+        manga.OtherTitles.Clear();
+        foreach (TrackedAlternativeTitleSnapshot captured in snapshot.AlternativeTitles)
+        {
+            manga.OtherTitles.Add(captured.Title);
+            TrySetTrackedEntityState(dbContext, captured.Title, captured.State);
+        }
+
+        manga.PrimaryTitle = snapshot.PrimaryTitle;
+        manga.ModifiedAt = snapshot.ModifiedAt;
+        TrySetTrackedEntityState(dbContext, manga, snapshot.MangaState);
+
+        foreach (TrackedChapterSnapshot captured in snapshot.Chapters)
+        {
+            captured.Chapter.RelativePath = captured.RelativePath;
+            captured.Chapter.ModifiedAt = captured.ModifiedAt;
+            TrySetTrackedEntityState(dbContext, captured.Chapter, captured.State);
+        }
+    }
+
+    private static EntityState TryGetTrackedEntityState(
+        ApplicationDbContext dbContext,
+        object entity
+    )
+    {
+        try
+        {
+            return dbContext.Entry(entity).State;
+        }
+        catch (InvalidOperationException)
+        {
+            // The entity is not tracked by this context; there is no tracker state to restore.
+            return EntityState.Detached;
+        }
+    }
+
+    private static void TrySetTrackedEntityState(
+        ApplicationDbContext dbContext,
+        object entity,
+        EntityState state
+    )
+    {
+        try
+        {
+            dbContext.Entry(entity).State = state;
+        }
+        catch (InvalidOperationException)
+        {
+            // The entity left the tracker meanwhile; there is nothing to restore.
+        }
     }
 
     private class ChapterRenameOperation

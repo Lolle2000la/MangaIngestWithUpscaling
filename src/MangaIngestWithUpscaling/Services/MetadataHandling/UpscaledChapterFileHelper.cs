@@ -2089,9 +2089,11 @@ public static class UpscaledChapterFileHelper
                 ? Array.Empty<string?>()
                 : new string?[] { library.NotUpscaledLibraryPath, library.UpscaledLibraryPath }
         );
-        // The safe cleanup helper never removes a configured library root (or an alias/ancestor of
-        // one), and marks the held batch only after a directory was actually deleted.
-        EmptyDirectoryCleanup.DeleteIfEmpty(
+        // The safe cleanup helper walks upward through empty parents (so a nested chapter directory
+        // chain is cleaned completely, not just one level), never removes a configured library root
+        // (or an alias/ancestor of one), and marks the held batch only after a directory was
+        // actually deleted.
+        EmptyDirectoryCleanup.DeleteEmptyParents(
             directory,
             logger,
             roots,

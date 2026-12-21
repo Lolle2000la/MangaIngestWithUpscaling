@@ -190,33 +190,6 @@
   <data name="Loading" xml:space="preserve">
     <value>読み込み中...</value>
   </data>
-  <data name="Rename_Started" xml:space="preserve">
-    <value>「{0}」へ名前を変更中...</value>
-  </data>
-  <data name="Rename_Preparing" xml:space="preserve">
-    <value>名前の変更を準備中...</value>
-  </data>
-  <data name="Rename_WaitingForGate" xml:space="preserve">
-    <value>ライブラリが空くのを待機中...</value>
-  </data>
-  <data name="Rename_Checking" xml:space="preserve">
-    <value>チャプターを確認中 {0}/{1}...</value>
-  </data>
-  <data name="Rename_Moving" xml:space="preserve">
-    <value>チャプターを移動中 {0}/{1}...</value>
-  </data>
-  <data name="Rename_Completed" xml:space="preserve">
-    <value>仕上げ中...</value>
-  </data>
-  <data name="Rename_Cancel" xml:space="preserve">
-    <value>キャンセル</value>
-  </data>
-  <data name="Rename_Cancelling" xml:space="preserve">
-    <value>名前の変更をキャンセル中...</value>
-  </data>
-  <data name="Rename_Cancelled" xml:space="preserve">
-    <value>名前の変更をキャンセルしました</value>
-  </data>
   <data name="Error_RenameStateRefresh" xml:space="preserve">
     <value>名前の変更はキャンセルされましたが、マンガを再読み込みできませんでした。保存する前にページを再読み込みしてください。</value>
   </data>

@@ -1405,6 +1405,44 @@ public class UpscaledChapterFileHelperTests : IDisposable
 
     [Fact]
     [Trait("Category", "Unit")]
+    public void CleanupEmptySourceDirectory_RemovesNestedEmptyParentsUpToLibraryRoot()
+    {
+        string notUpscaledRoot = Path.Combine(_tempDir, "nested-source-cleanup", "not_upscaled");
+        string upscaledRoot = Path.Combine(_tempDir, "nested-source-cleanup", "upscaled");
+        Directory.CreateDirectory(notUpscaledRoot);
+        Directory.CreateDirectory(upscaledRoot);
+        var chapter = new Chapter
+        {
+            FileName = "Chapter 1.cbz",
+            RelativePath = Path.Combine("Old Title", "Volume", "Chapter 1.cbz"),
+            Manga = new Manga
+            {
+                PrimaryTitle = "Old Title",
+                Library = new Library
+                {
+                    Name = "Library",
+                    NotUpscaledLibraryPath = notUpscaledRoot,
+                    UpscaledLibraryPath = upscaledRoot,
+                },
+            },
+        };
+        string sourcePath = Path.Combine(notUpscaledRoot, chapter.RelativePath);
+        string volumeDirectory = Path.GetDirectoryName(sourcePath)!;
+        string titleDirectory = Path.GetDirectoryName(volumeDirectory)!;
+        Directory.CreateDirectory(volumeDirectory);
+
+        UpscaledChapterFileHelper.CleanupEmptySourceDirectory(chapter, sourcePath, _logger);
+
+        // The whole nested empty chain below the library root is removed, not just the single
+        // directory that held the chapter file, and the configured roots themselves survive.
+        Assert.False(Directory.Exists(volumeDirectory));
+        Assert.False(Directory.Exists(titleDirectory));
+        Assert.True(Directory.Exists(notUpscaledRoot));
+        Assert.True(Directory.Exists(upscaledRoot));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public async Task ReconcileCommittedUpscaledOutput_WhenCanonicalPathIsNull_ReturnsNotReconciled()
     {
         string committedPath = Path.Combine(_tempDir, "out.cbz");

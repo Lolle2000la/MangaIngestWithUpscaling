@@ -100,7 +100,7 @@ public class MockStringLocalizer<T> : IStringLocalizer<T>
         { "Menu_ViewEdit", "View/Edit" },
         { "Menu_ApplySplits", "Apply Splits" },
         { "Suffix_Old", "(Old)" },
-        // Rename progress / cancellation (Mangas, EditManga, ChapterList)
+        // Rename progress / cancellation (RenameProgressState shared keys; Mangas, EditManga, ChapterList)
         { "Rename_Started", "Renaming to \"{0}\"..." },
         { "Rename_Preparing", "Preparing rename..." },
         { "Rename_WaitingForGate", "Waiting for the library to be free..." },

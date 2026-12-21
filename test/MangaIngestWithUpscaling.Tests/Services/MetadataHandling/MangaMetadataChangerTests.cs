@@ -778,6 +778,15 @@ public class MangaMetadataChangerTests : IAsyncDisposable
 
         var metadata = new ExtractedMetadata("Original Title", "Chapter 1", "1");
 
+        // The unconditional write-path probe reads the archive from disk, so the simulated source
+        // file must really exist for the rename to reach the move.
+        Directory.CreateDirectory(Path.GetDirectoryName(chapterPath)!);
+        await File.WriteAllTextAsync(
+            chapterPath,
+            "dummy content",
+            TestContext.Current.CancellationToken
+        );
+
         // Set up mocks - source file exists, target doesn't
         SimulateMockFileMove(chapterPath, newChapterPath);
         _mockMetadataHandling
@@ -898,15 +907,23 @@ public class MangaMetadataChangerTests : IAsyncDisposable
 
         var metadata = new ExtractedMetadata("Original Title", "Chapter 1", "1");
 
-        // Set up mocks - all source files exist, no target conflicts. The boundary and helper verify
-        // the moved source is gone and the target exists after each move, so simulate both states.
-        bool upscaledMoved = false;
+        // The unconditional write-path probe reads each archive from disk, so both simulated source
+        // files must really exist. SimulateMockFileMove also performs the real move, keeping the
+        // on-disk state consistent with the mock's FileExists answers for the post-move verification.
+        Directory.CreateDirectory(Path.GetDirectoryName(chapterPath)!);
+        await File.WriteAllTextAsync(
+            chapterPath,
+            "dummy content",
+            TestContext.Current.CancellationToken
+        );
+        Directory.CreateDirectory(Path.GetDirectoryName(upscaledPath)!);
+        await File.WriteAllTextAsync(
+            upscaledPath,
+            "dummy content",
+            TestContext.Current.CancellationToken
+        );
         SimulateMockFileMove(chapterPath, newChapterPath);
-        _mockFileSystem.FileExists(upscaledPath).Returns(_ => !upscaledMoved);
-        _mockFileSystem.FileExists(newUpscaledPath).Returns(_ => upscaledMoved);
-        _mockFileSystem
-            .When(x => x.Move(upscaledPath, newUpscaledPath, false))
-            .Do(_ => upscaledMoved = true);
+        SimulateMockFileMove(upscaledPath, newUpscaledPath);
         _mockMetadataHandling
             .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
             .Returns(Task.FromResult(metadata));
@@ -3913,6 +3930,10 @@ public class MangaMetadataChangerTests : IAsyncDisposable
             PathEscaper.EscapeFileName(newTitle),
             PathEscaper.EscapeFileName(chapter.FileName)
         );
+        // The unconditional write-path probe reads the archive from disk, so the simulated source
+        // file must really exist for the rename to reach the move.
+        Directory.CreateDirectory(Path.GetDirectoryName(chapterPath)!);
+        await File.WriteAllTextAsync(chapterPath, "dummy content", ct);
         SimulateMockFileMove(chapterPath, newChapterPath);
 
         var metadata = Substitute.For<IMetadataHandlingService>();

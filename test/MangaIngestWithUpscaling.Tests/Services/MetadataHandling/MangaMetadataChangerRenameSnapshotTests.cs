@@ -479,6 +479,208 @@ public class MangaMetadataChangerRenameSnapshotTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
+    public async Task ChangeMangaTitle_WhenSaveChangesCancelled_RestoresTrackedGraphAndPersistsNothing()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Library library = CreateLibrary("save-cancelled");
+        string oldTitle = "Old Title";
+        string newTitle = "New Title";
+        Manga manga = CreateManga(library, oldTitle);
+        Chapter chapter = AddChapter(manga, "chapter1.cbz");
+        // An alternative title equal to the new title is removed by ChangePrimaryTitle, and the
+        // old title is added back as an alternative: both list mutations must be undone.
+        manga.OtherTitles.Add(new MangaAlternativeTitle { Title = newTitle, Manga = manga });
+        await SeedAsync(library, manga, ct);
+
+        string root = library.NotUpscaledLibraryPath!;
+        string oldPath = Path.Combine(root, oldTitle, chapter.FileName);
+        Directory.CreateDirectory(Path.GetDirectoryName(oldPath)!);
+        await File.WriteAllTextAsync(oldPath, "original bytes", ct);
+        string?[] roots = [library.NotUpscaledLibraryPath, library.UpscaledLibraryPath];
+
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var saveInterceptor = new ThrowingSaveChangesInterceptor(cts, null);
+        await using ApplicationDbContext db = MutationGateTestSupport.CreateContextWithInterceptor(
+            _database,
+            saveInterceptor
+        );
+        Manga trackedManga = await db
+            .MangaSeries.Include(m => m.Library)
+            .Include(m => m.Chapters)
+            .Include(m => m.OtherTitles)
+            .FirstAsync(m => m.Id == manga.Id, ct);
+        IMetadataHandlingService metadata = Substitute.For<IMetadataHandlingService>();
+        metadata
+            .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
+            .Returns(_ => Task.FromResult(new ExtractedMetadata(oldTitle, "Chapter 1", "1")));
+        ITaskQueue taskQueue = Substitute.For<ITaskQueue>();
+        var changer = CreateChanger(db, metadata, taskQueue);
+        long versionBefore = MutationGateTestSupport.Version(roots);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            changer
+                .ChangeMangaTitle(
+                    trackedManga,
+                    newTitle,
+                    addOldToAlternative: true,
+                    cancellationToken: cts.Token
+                )
+                .WaitAsync(TimeSpan.FromSeconds(30), ct)
+        );
+
+        Assert.True(saveInterceptor.Triggered);
+        // The rolled-back transaction never committed: the database keeps the old title, the old
+        // chapter path and no alternative-title rows.
+        await using (ApplicationDbContext verify = await _database.CreateContextAsync(ct))
+        {
+            Manga stored = await verify
+                .MangaSeries.AsNoTracking()
+                .SingleAsync(m => m.Id == manga.Id, ct);
+            Assert.Equal(oldTitle, stored.PrimaryTitle);
+            // The alternative title equal to the new title was seeded before the transaction and
+            // must still be there; the old title added by ChangePrimaryTitle must not have been
+            // committed.
+            Assert.Equal(
+                1,
+                await verify
+                    .MangaAlternativeTitles.AsNoTracking()
+                    .CountAsync(t => t.MangaId == manga.Id && t.Title == newTitle, ct)
+            );
+            Assert.Equal(
+                0,
+                await verify
+                    .MangaAlternativeTitles.AsNoTracking()
+                    .CountAsync(t => t.MangaId == manga.Id && t.Title == oldTitle, ct)
+            );
+            Chapter storedChapter = await verify
+                .Chapters.AsNoTracking()
+                .SingleAsync(c => c.Id == chapter.Id, ct);
+            Assert.Equal(Path.Combine(oldTitle, chapter.FileName), storedChapter.RelativePath);
+        }
+
+        // The pre-commit failure never reached the file-moving step.
+        Assert.True(File.Exists(oldPath));
+        Assert.Equal("original bytes", await File.ReadAllTextAsync(oldPath, ct));
+        Assert.False(File.Exists(Path.Combine(root, newTitle, chapter.FileName)));
+
+        // Nothing was published and the library gate was released.
+        Assert.Equal(versionBefore, MutationGateTestSupport.Version(roots));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(root));
+        Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(root));
+
+        // A pre-commit failure needs no integrity recovery.
+        await taskQueue.DidNotReceive().EnqueueAsync(Arg.Any<LibraryIntegrityCheckTask>());
+
+        // The tracked graph was restored in place: no dirty entries, original values intact and
+        // the alternative-title list back to its pre-transaction contents. The tracked chapter is
+        // the instance the changer mutated, not the seeding-time instance.
+        Assert.False(db.ChangeTracker.HasChanges());
+        Assert.Equal(oldTitle, trackedManga.PrimaryTitle);
+        Chapter trackedChapter = trackedManga.Chapters.Single(c => c.Id == chapter.Id);
+        Assert.Equal(Path.Combine(oldTitle, chapter.FileName), trackedChapter.RelativePath);
+        var restoredTitle = Assert.Single(trackedManga.OtherTitles);
+        Assert.Equal(newTitle, restoredTitle.Title);
+        Assert.Equal(EntityState.Unchanged, db.Entry(trackedChapter).State);
+        Assert.Equal(EntityState.Unchanged, db.Entry(trackedManga).State);
+
+        // An explicit save after the restore persists nothing.
+        Assert.Equal(0, await db.SaveChangesAsync(ct));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ChangeMangaTitle_WhenSaveChangesFails_RestoresTrackedGraphAndCancelsWithoutPersisting()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Library library = CreateLibrary("save-failed");
+        string oldTitle = "Old Title";
+        string newTitle = "New Title";
+        Manga manga = CreateManga(library, oldTitle);
+        Chapter chapter = AddChapter(manga, "chapter1.cbz");
+        manga.OtherTitles.Add(new MangaAlternativeTitle { Title = newTitle, Manga = manga });
+        await SeedAsync(library, manga, ct);
+
+        string root = library.NotUpscaledLibraryPath!;
+        string oldPath = Path.Combine(root, oldTitle, chapter.FileName);
+        Directory.CreateDirectory(Path.GetDirectoryName(oldPath)!);
+        await File.WriteAllTextAsync(oldPath, "original bytes", ct);
+        string?[] roots = [library.NotUpscaledLibraryPath, library.UpscaledLibraryPath];
+
+        var saveInterceptor = new ThrowingSaveChangesInterceptor(
+            null,
+            new InvalidOperationException("injected save failure")
+        );
+        await using ApplicationDbContext db = MutationGateTestSupport.CreateContextWithInterceptor(
+            _database,
+            saveInterceptor
+        );
+        Manga trackedManga = await db
+            .MangaSeries.Include(m => m.Library)
+            .Include(m => m.Chapters)
+            .Include(m => m.OtherTitles)
+            .FirstAsync(m => m.Id == manga.Id, ct);
+        IMetadataHandlingService metadata = Substitute.For<IMetadataHandlingService>();
+        metadata
+            .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
+            .Returns(_ => Task.FromResult(new ExtractedMetadata(oldTitle, "Chapter 1", "1")));
+        ITaskQueue taskQueue = Substitute.For<ITaskQueue>();
+        var changer = CreateChanger(db, metadata, taskQueue);
+        long versionBefore = MutationGateTestSupport.Version(roots);
+
+        RenameResult result = await changer
+            .ChangeMangaTitle(
+                trackedManga,
+                newTitle,
+                addOldToAlternative: true,
+                cancellationToken: ct
+            )
+            .WaitAsync(TimeSpan.FromSeconds(30), ct);
+
+        Assert.Equal(RenameResult.Cancelled, result);
+        Assert.True(saveInterceptor.Triggered);
+        await using (ApplicationDbContext verify = await _database.CreateContextAsync(ct))
+        {
+            Manga stored = await verify
+                .MangaSeries.AsNoTracking()
+                .SingleAsync(m => m.Id == manga.Id, ct);
+            Assert.Equal(oldTitle, stored.PrimaryTitle);
+            Assert.Equal(
+                1,
+                await verify
+                    .MangaAlternativeTitles.AsNoTracking()
+                    .CountAsync(t => t.MangaId == manga.Id && t.Title == newTitle, ct)
+            );
+            Assert.Equal(
+                0,
+                await verify
+                    .MangaAlternativeTitles.AsNoTracking()
+                    .CountAsync(t => t.MangaId == manga.Id && t.Title == oldTitle, ct)
+            );
+            Chapter storedChapter = await verify
+                .Chapters.AsNoTracking()
+                .SingleAsync(c => c.Id == chapter.Id, ct);
+            Assert.Equal(Path.Combine(oldTitle, chapter.FileName), storedChapter.RelativePath);
+        }
+
+        Assert.True(File.Exists(oldPath));
+        Assert.False(File.Exists(Path.Combine(root, newTitle, chapter.FileName)));
+        Assert.Equal(versionBefore, MutationGateTestSupport.Version(roots));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(root));
+        Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(root));
+        await taskQueue.DidNotReceive().EnqueueAsync(Arg.Any<LibraryIntegrityCheckTask>());
+
+        Assert.False(db.ChangeTracker.HasChanges());
+        Assert.Equal(oldTitle, trackedManga.PrimaryTitle);
+        Chapter trackedChapter = trackedManga.Chapters.Single(c => c.Id == chapter.Id);
+        Assert.Equal(Path.Combine(oldTitle, chapter.FileName), trackedChapter.RelativePath);
+        var restoredTitle = Assert.Single(trackedManga.OtherTitles);
+        Assert.Equal(newTitle, restoredTitle.Title);
+        Assert.Equal(EntityState.Unchanged, db.Entry(trackedChapter).State);
+        Assert.Equal(0, await db.SaveChangesAsync(ct));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
     public async Task ChangeMangaTitle_WhenOriginalsAlreadyMatchNewSeries_ReusesPreflightMetadataWithoutRewriting()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
@@ -1101,6 +1303,54 @@ public class MangaMetadataChangerRenameSnapshotTests : IAsyncDisposable
 
             cts.Cancel();
             throw new OperationCanceledException(cts.Token);
+        }
+    }
+
+    private sealed class ThrowingSaveChangesInterceptor(
+        CancellationTokenSource? cancel,
+        Exception? throwInstead
+    ) : SaveChangesInterceptor
+    {
+        private int _triggered;
+
+        public bool Triggered => Volatile.Read(ref _triggered) != 0;
+
+        public override InterceptionResult<int> SavingChanges(
+            DbContextEventData eventData,
+            InterceptionResult<int> result
+        )
+        {
+            Trigger();
+            return result;
+        }
+
+        public override ValueTask<InterceptionResult<int>> SavingChangesAsync(
+            DbContextEventData eventData,
+            InterceptionResult<int> result,
+            CancellationToken cancellationToken = default
+        )
+        {
+            Trigger();
+            return ValueTask.FromResult(result);
+        }
+
+        private void Trigger()
+        {
+            if (Interlocked.Exchange(ref _triggered, 1) != 0)
+            {
+                return;
+            }
+
+            if (cancel is not null)
+            {
+                cancel.Cancel();
+                throw new OperationCanceledException(cancel.Token);
+            }
+
+            if (throwInstead is not null)
+            {
+                throw throwInstead;
+            }
         }
     }
 

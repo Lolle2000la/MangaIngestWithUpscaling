@@ -24,6 +24,7 @@ using Microsoft.AspNetCore.Components;
 using Microsoft.AspNetCore.Components.Web;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.ChangeTracking;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging;
@@ -489,6 +490,114 @@ public class EditMangaRenameTests : BunitContext
                 Arg.Any<CancellationToken>(),
                 Arg.Any<IProgress<MangaRenameProgress>>()
             );
+    }
+
+    [Fact]
+    public async Task EditManga_RenameCancelWithCommittedChapterPathsDetachesTrackedChaptersAndReloadsPersistedState()
+    {
+        await SeedMangaAsync();
+        await SeedChapterAsync();
+
+        // Pin the component's own detach contract instead of EF's incidental behaviour: with the
+        // default Immediate cascade timing, detaching the manga already removes the tracked
+        // chapters from the change tracker, so the test would pass even if EditManga stopped
+        // detaching them explicitly. Never makes the explicit chapter detach load-bearing.
+        _dbContext.ChangeTracker.CascadeDeleteTiming = CascadeTiming.Never;
+
+        var started = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        CancellationToken capturedToken = default;
+
+        _metadataChanger
+            .ChangeMangaTitle(
+                Arg.Any<Manga>(),
+                Arg.Any<string>(),
+                Arg.Any<bool>(),
+                Arg.Any<CancellationToken>(),
+                Arg.Any<IProgress<MangaRenameProgress>>()
+            )
+            .Returns(async call =>
+            {
+                string newTitle = call.ArgAt<string>(1);
+                bool addOld = call.ArgAt<bool>(2);
+                capturedToken = call.ArgAt<CancellationToken>(3);
+
+                // The backend commits the title and the chapter paths before the file moves and
+                // can then observe cancellation. Commit through a dedicated context on the thread
+                // pool so the fake backend writer never races the component-scoped context.
+                await Task.Run(async () =>
+                {
+                    await using ApplicationDbContext backendContext = _testDb.CreateContext();
+                    Manga persistedManga = await backendContext
+                        .MangaSeries.Include(m => m.OtherTitles)
+                        .SingleAsync(m => m.Id == 1, CancellationToken.None)
+                        .ConfigureAwait(false);
+                    persistedManga.ChangePrimaryTitle(newTitle, addOld);
+
+                    Chapter persistedChapter = await backendContext
+                        .Chapters.SingleAsync(c => c.Id == 1, CancellationToken.None)
+                        .ConfigureAwait(false);
+                    persistedChapter.RelativePath = "New Title/Chapter 1.cbz";
+                    await backendContext
+                        .SaveChangesAsync(CancellationToken.None)
+                        .ConfigureAwait(false);
+                });
+
+                // The changer also mutates the entities it was handed, which are tracked by the
+                // component-scoped context; without detaching them on cancellation those
+                // modifications would stay pending and could be persisted over the committed row.
+                // Resumed on the renderer synchronization context, so no render races the writes.
+                Manga trackedManga = _dbContext.MangaSeries.Local.Single(m => m.Id == 1);
+                Chapter trackedChapter = _dbContext.Chapters.Local.Single(c => c.Id == 1);
+                trackedManga.PrimaryTitle = newTitle;
+                trackedChapter.RelativePath = "New Title/Chapter 1.cbz";
+
+                started.TrySetResult(true);
+                await Task.Delay(Timeout.Infinite, capturedToken).ConfigureAwait(false);
+                return RenameResult.Ok;
+            });
+
+        IRenderedComponent<EditManga> component = RenderEditManga();
+        await TriggerSaveAsync(component, "New Title");
+
+        // Wait on the TCS itself: no component render happens between the commit and the cancel.
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(10), CancellationToken.None);
+        Assert.True(started.Task.IsCompletedSuccessfully);
+        component.WaitForAssertion(
+            () => Assert.NotNull(FindEnabledCancelButton(component)),
+            TimeSpan.FromSeconds(10)
+        );
+
+        IElement cancelButton = FindEnabledCancelButton(component)!;
+        await component.InvokeAsync(() => cancelButton.Click(new MouseEventArgs()));
+
+        component.WaitForAssertion(
+            () =>
+            {
+                Assert.True(capturedToken.IsCancellationRequested);
+                Assert.Empty(component.FindComponents<MudProgressLinear>());
+                Assert.Null(FindEnabledCancelButton(component));
+                // The cancelled rename must show the persisted title, not the pre-rename one.
+                Assert.Contains("New Title", component.Markup);
+                Assert.Contains(
+                    "New Title",
+                    component.FindComponents<MudTextField<string>>().First().Markup
+                );
+                _snackbar.Received(1).Add("Rename cancelled", Severity.Warning);
+            },
+            TimeSpan.FromSeconds(10)
+        );
+        _snackbar
+            .DidNotReceive()
+            .Add(Arg.Any<string>(), Severity.Error, Arg.Any<Action<SnackbarOptions>?>());
+
+        // The reloaded chapter carries the committed path, and no stale modification may remain
+        // pending on the component context: a later save must not write the cancelled rename's
+        // in-memory chapter state over the database.
+        Chapter trackedChapterAfterReload = _dbContext.Chapters.Local.Single(c => c.Id == 1);
+        Assert.Equal("New Title/Chapter 1.cbz", trackedChapterAfterReload.RelativePath);
+        Assert.False(_dbContext.ChangeTracker.HasChanges());
     }
 
     [Fact]

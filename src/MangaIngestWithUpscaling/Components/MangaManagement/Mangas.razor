@@ -20,6 +20,7 @@
 @inject ISnackbar Snackbar
 @inject ILogger<Mangas> Logger
 @inject IStringLocalizer<Mangas> Loc
+@inject IStringLocalizer<RenameProgressState> RenameLoc
 
 <PageTitle>@Loc["PageTitle"]</PageTitle>
 
@@ -66,18 +67,18 @@
                     </MudButton>
                 </MudStack>
             </MudItem>
-            @if (_isRenaming)
+            @if (Rename.IsRenaming)
             {
                 <MudItem xs="12">
                     <MudStack Spacing="1" Class="mt-1">
-                        <MudProgressLinear Indeterminate="@(RenamePercent is null)" Value="@(RenamePercent ?? 0)"
+                        <MudProgressLinear Indeterminate="@(Rename.Percent is null)" Value="@(Rename.Percent ?? 0)"
                             Color="Color.Primary" />
                         <MudStack Row="true" AlignItems="AlignItems.Center" Spacing="2">
-                            <MudText Typo="Typo.caption" Color="Color.Info">@_renameStatus</MudText>
+                            <MudText Typo="Typo.caption" Color="Color.Info">@Rename.Status</MudText>
                             <MudButton Variant="Variant.Text" Color="Color.Warning" Size="Size.Small"
-                                StartIcon="@Icons.Material.Filled.Cancel" OnClick="CancelRename"
-                                Disabled="@_renameCancelling">
-                                @Loc["Rename_Cancel"]
+                                StartIcon="@Icons.Material.Filled.Cancel" OnClick="Rename.CancelRename"
+                                Disabled="@Rename.IsCancelling">
+                                @RenameLoc["Rename_Cancel"]
                             </MudButton>
                         </MudStack>
                     </MudStack>
@@ -158,12 +159,8 @@
     private bool _parametersInitialized = false;
     private bool _isOwnNavigation = false;
     private bool _isProcessing;
-    private bool _isRenaming;
-    private bool _renameCancelling;
-    private string _renameStatus = string.Empty;
-    private MangaRenameProgress? _renameProgress;
-    private CancellationTokenSource? _renameCts;
-    private int _renameRefreshPending;
+    private RenameProgressState? _rename;
+    private RenameProgressState Rename => _rename ??= new RenameProgressState(RenameLoc, RefreshAsync);
     private readonly Subject<string> _searchSubject = new();
 
     [Parameter]
@@ -468,10 +465,6 @@
         }
     }
 
-    private double? RenamePercent => _renameProgress is { Total: > 0 } p
-        ? Math.Clamp((p.Current ?? 0) * 100.0 / p.Total.Value, 0, 100)
-        : null;
-
     private async Task RefreshAsync()
     {
         try
@@ -480,78 +473,6 @@
         }
         catch (ObjectDisposedException) { }
         catch (InvalidOperationException) { }
-    }
-
-    private string FormatRenameStatus(MangaRenameProgress progress)
-    {
-        var status = progress.Phase switch
-        {
-            RenamePhase.Preparing => Loc["Rename_Preparing"],
-            RenamePhase.WaitingForGate => Loc["Rename_WaitingForGate"],
-            RenamePhase.Checking => string.Format(Loc["Rename_Checking"], progress.Current, progress.Total),
-            RenamePhase.Moving => string.Format(Loc["Rename_Moving"], progress.Current, progress.Total),
-            RenamePhase.Completed => Loc["Rename_Completed"],
-            _ => Loc["Rename_Completed"],
-        };
-        if (!string.IsNullOrWhiteSpace(progress.StatusMessage))
-        {
-            status = $"{status} ({progress.StatusMessage})";
-        }
-
-        return status;
-    }
-
-    // Coalesce progress updates: a large series can report once per chapter, and rendering on every
-    // report floods the renderer. At most one StateHasChanged is queued at a time; it always reads
-    // the latest fields.
-    private void ScheduleRenameRefresh()
-    {
-        if (Interlocked.Exchange(ref _renameRefreshPending, 1) == 1)
-        {
-            return;
-        }
-
-        try
-        {
-            _ = InvokeAsync(() =>
-            {
-                try
-                {
-                    StateHasChanged();
-                }
-                catch (ObjectDisposedException) { }
-                catch (InvalidOperationException) { }
-                finally
-                {
-                    Interlocked.Exchange(ref _renameRefreshPending, 0);
-                }
-            });
-        }
-        catch (ObjectDisposedException)
-        {
-            Interlocked.Exchange(ref _renameRefreshPending, 0);
-        }
-        catch (InvalidOperationException)
-        {
-            Interlocked.Exchange(ref _renameRefreshPending, 0);
-        }
-    }
-
-    private void CancelRename()
-    {
-        if (!_isRenaming)
-        {
-            return;
-        }
-
-        _renameCancelling = true;
-        _renameStatus = Loc["Rename_Cancelling"];
-        try
-        {
-            _renameCts?.Cancel();
-        }
-        catch (ObjectDisposedException) { }
-        ScheduleRenameRefresh();
     }
 
     private void BackupBeforeEdit(object manga)
@@ -609,23 +530,14 @@
                 var newTitle = manga.PrimaryTitle.Trim();
                 manga.PrimaryTitle = mangaBeforeEdit.PrimaryTitle;
 
-                _isRenaming = true;
-                _renameCancelling = false;
-                _renameProgress = null;
-                _renameStatus = string.Format(Loc["Rename_Started"], newTitle);
+                Rename.BeginRename(string.Format(RenameLoc["Rename_Started"], newTitle));
                 // Render the progress bar, status and cancel button before awaiting the changer:
                 // it can block on the library mutation gate / index for a long time, and without
                 // this render nothing appears until the first progress callback arrives.
                 await RefreshAsync();
 
-                var renameCts = new CancellationTokenSource();
-                _renameCts = renameCts;
-                var renameProgress = new InlineProgress<MangaRenameProgress>(p =>
-                {
-                    _renameProgress = p;
-                    _renameStatus = FormatRenameStatus(p);
-                    ScheduleRenameRefresh();
-                });
+                CancellationToken renameToken = Rename.BeginCancellation();
+                var renameProgress = Rename.CreateProgress();
 
                 var stopwatch = Stopwatch.StartNew();
                 try
@@ -633,7 +545,7 @@
                     var renameResult = await MangaMetadataChanger.ChangeMangaTitle(
                         manga,
                         newTitle,
-                        cancellationToken: renameCts.Token,
+                        cancellationToken: renameToken,
                         progress: renameProgress
                     );
                     stopwatch.Stop();
@@ -654,7 +566,7 @@
                             Snackbar.Add(Loc["Rename_Merged"], Severity.Info);
                             break;
                         case RenameResult.Cancelled:
-                            Snackbar.Add(Loc["Rename_Cancelled"], Severity.Warning);
+                            Snackbar.Add(RenameLoc["Rename_Cancelled"], Severity.Warning);
                             break;
                     }
 
@@ -666,7 +578,7 @@
                 catch (OperationCanceledException)
                 {
                     stopwatch.Stop();
-                    Snackbar.Add(Loc["Rename_Cancelled"], Severity.Warning);
+                    Snackbar.Add(RenameLoc["Rename_Cancelled"], Severity.Warning);
                     // The changer may have committed a partial rename; reload the table so the
                     // UI reflects the persisted state instead of the in-memory guess.
                     return true;
@@ -679,13 +591,7 @@
                 }
                 finally
                 {
-                    _isRenaming = false;
-                    _renameCancelling = false;
-                    _renameProgress = null;
-                    _renameStatus = string.Empty;
-                    _renameCts = null;
-                    renameCts.Dispose();
-                    Interlocked.Exchange(ref _renameRefreshPending, 0);
+                    Rename.EndRename();
                     await RefreshAsync();
                 }
             }
@@ -709,11 +615,6 @@
             _isProcessing = false;
             await RefreshAsync();
         }
-    }
-
-    private sealed class InlineProgress<T>(Action<T> handler) : IProgress<T>
-    {
-        public void Report(T value) => handler(value);
     }
 
     public void Dispose()

@@ -2983,14 +2983,10 @@ public static class ArchiveMutationBoundary
             if (corrected == original)
             {
                 // A cached unchanged payload still names a real archive: never report success for a
-                // missing archive the real service would silently ignore. This cheap existence
-                // guard opens, reads, writes and reads back nothing; substitute services simulating
-                // a file system with nonexistent paths keep their existing behaviour.
-                if (
-                    existingMetadata is not null
-                    && (metadataHandling is MetadataHandlingService || HasFileSystemEntry(filePath))
-                    && !HasFileSystemEntry(filePath)
-                )
+                // missing archive. The existence guard is unconditional — a decorator or alternate
+                // IMetadataHandlingService must not be able to skip it — and opens, reads, writes
+                // and reads back nothing.
+                if (existingMetadata is not null && !HasFileSystemEntry(filePath))
                 {
                     logger.LogWarning(
                         "Could not ensure metadata for archive {FilePath} while ensuring series {ExpectedSeries}: the archive does not exist; leaving the archive unchanged.",
@@ -3007,18 +3003,12 @@ public static class ArchiveMutationBoundary
                 );
             }
 
-            // The real metadata service silently returns for a missing file, so every real
-            // metadata write is probed for an existing, readable target. A substituted service that
-            // does not touch a real archive (its caller may simulate the file system) is only
-            // probed when the path actually exists; callers that require nonexistent targets to
-            // fail use the real service. The probe is deferred until a write is actually needed so
-            // an unchanged cached read costs neither a probe nor a readback.
-            bool requireFileProbe =
-                metadataHandling is MetadataHandlingService || HasFileSystemEntry(filePath);
-            if (
-                requireFileProbe
-                && !TryProbeReadableArchive(filePath, out _, out string beforeReason)
-            )
+            // The real metadata service silently returns for a missing file, so every metadata
+            // write is probed for an existing, readable target regardless of the service type —
+            // a decorator or alternate implementation must not be able to skip the fail-closed
+            // guard. The probe is deferred until a write is actually needed so an unchanged
+            // cached read costs neither a probe nor a readback.
+            if (!TryProbeReadableArchive(filePath, out _, out string beforeReason))
             {
                 logger.LogWarning(
                     "Could not read metadata for archive {FilePath} while ensuring series {ExpectedSeries}: {Reason}; leaving the archive unchanged.",
@@ -3047,10 +3037,7 @@ public static class ArchiveMutationBoundary
 
             await writeTask;
 
-            if (
-                requireFileProbe
-                && !TryProbeReadableArchive(filePath, out _, out string afterReason)
-            )
+            if (!TryProbeReadableArchive(filePath, out _, out string afterReason))
             {
                 logger.LogWarning(
                     "Could not verify metadata for archive {FilePath} while ensuring series {ExpectedSeries}: {Reason}; the archive is missing or unreadable after the write.",

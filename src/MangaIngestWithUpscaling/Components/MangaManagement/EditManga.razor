@@ -10,6 +10,7 @@
 @inject ISnackbar Snackbar
 @inject ILogger<EditManga> Logger
 @inject IStringLocalizer<EditManga> Loc
+@inject IStringLocalizer<RenameProgressState> RenameLoc
 
 @if (manga is not null)
 {
@@ -21,7 +22,7 @@
             <MudStack Row="true" AlignItems="AlignItems.Center" Spacing="3">
                 <MudTooltip Text="@Loc["Tooltip_Back"]">
                     <MudIconButton Href="mangas" Icon="@Icons.Material.Filled.ArrowBack" Color="Color.Primary"
-                        Size="Size.Large" Disabled="@_isRenaming" />
+                        Size="Size.Large" Disabled="@Rename.IsRenaming" />
                 </MudTooltip>
                 <div>
                     <MudText Typo="Typo.h4" Class="mb-1">@Loc["Header_EditManga"]</MudText>
@@ -51,17 +52,17 @@
                         <MudItem xs="12">
                             <MudTextField Label="@Loc["Label_PrimaryTitle"]" @bind-Value="manga.PrimaryTitle"
                                 Immediate="true" Variant="Variant.Outlined"
-                                HelperText="@Loc["Helper_PrimaryTitle"]" Required Disabled="@_isRenaming" />
+                                HelperText="@Loc["Helper_PrimaryTitle"]" Required Disabled="@Rename.IsRenaming" />
                             <MudCheckBox T="bool" Label="@Loc["Label_AddOldTitle"]"
                                 @bind-Value="addOldTitleToOtherTitles" Size="Size.Small" Class="mt-2"
-                                Disabled="@_isRenaming" />
+                                Disabled="@Rename.IsRenaming" />
                         </MudItem>
 
                         <MudItem md="6" xs="12">
                             <MudSelect T="int?" Label="@Loc["Label_UpscalerProfile"]"
                                 @bind-Value="manga.UpscalerProfilePreferenceId"
                                 HelperText="@Loc["Helper_UpscalerProfile"]" Variant="Variant.Outlined"
-                                Disabled="@_isRenaming">
+                                Disabled="@Rename.IsRenaming">
                                 <MudSelectItem T="int?" Value="@((int?)null)">@Loc["Option_None"]</MudSelectItem>
                                 @foreach (var profile in upscalerProfiles)
                                 {
@@ -73,7 +74,7 @@
                         <MudItem md="6" xs="12">
                             <MudSelect T="bool?" Label="@Loc["Label_ChapterMerging"]"
                                 @bind-Value="manga.MergeChapterParts" HelperText="@Loc["Helper_ChapterMerging"]"
-                                Variant="Variant.Outlined" Disabled="@_isRenaming">
+                                Variant="Variant.Outlined" Disabled="@Rename.IsRenaming">
                                 <MudSelectItem T="bool?" Value="@((bool?)null)">@Loc["Option_Default"]
                                 </MudSelectItem>
                                 <MudSelectItem T="bool?" Value="@true">@Loc["Option_AlwaysMerge"]</MudSelectItem>
@@ -120,7 +121,7 @@
                                         HelperText="@Loc["Helper_AltTitle"]" />
                                     <MudButton StartIcon="@Icons.Material.Filled.Add" Variant="Variant.Filled"
                                         Color="Color.Primary"
-                                        Disabled="@(string.IsNullOrWhiteSpace(newTitle) || _isRenaming)"
+                                        Disabled="@(string.IsNullOrWhiteSpace(newTitle) || Rename.IsRenaming)"
                                         OnClick="_ => AddAlternativeTitle()" Class="flex-shrink-0">
                                         @Loc["Button_AddTitle"]
                                     </MudButton>
@@ -157,7 +158,7 @@
                                                         <MudIconButton Icon="@Icons.Material.Filled.Delete" Color="Color.Error"
                                                             Size="Size.Small"
                                                             OnClick="() => manga.OtherTitles.Remove(title)"
-                                                            Disabled="@_isRenaming" />
+                                                            Disabled="@Rename.IsRenaming" />
                                                     </MudTooltip>
                                                 </MudStack>
                                             </MudPaper>
@@ -190,25 +191,25 @@
                         </MudItem>
 
                         <MudItem xs="12">
-                            <ChapterList Manga="manga" Disabled="_isRenaming" />
+                            <ChapterList Manga="manga" Disabled="Rename.IsRenaming" />
                         </MudItem>
                     </MudGrid>
                 </MudTabPanel>
             </MudTabs>
         </MudForm>
 
-        @if (_isRenaming)
+        @if (Rename.IsRenaming)
         {
             <MudPaper Elevation="2" Class="pa-4">
                 <MudStack Spacing="1">
-                    <MudProgressLinear Indeterminate="@(RenamePercent is null)" Value="@(RenamePercent ?? 0)"
+                    <MudProgressLinear Indeterminate="@(Rename.Percent is null)" Value="@(Rename.Percent ?? 0)"
                         Color="Color.Primary" />
                     <MudStack Row="true" AlignItems="AlignItems.Center" Spacing="2">
-                        <MudText Typo="Typo.caption" Color="Color.Info">@_renameStatus</MudText>
+                        <MudText Typo="Typo.caption" Color="Color.Info">@Rename.Status</MudText>
                         <MudButton Variant="Variant.Text" Color="Color.Warning" Size="Size.Small"
-                            StartIcon="@Icons.Material.Filled.Cancel" OnClick="CancelRename"
-                            Disabled="@_renameCancelling">
-                            @Loc["Rename_Cancel"]
+                            StartIcon="@Icons.Material.Filled.Cancel" OnClick="Rename.CancelRename"
+                            Disabled="@Rename.IsCancelling">
+                            @RenameLoc["Rename_Cancel"]
                         </MudButton>
                     </MudStack>
                 </MudStack>
@@ -231,12 +232,12 @@
 
                 <MudStack Row="true" Spacing="2">
                     <MudButton Href="mangas" StartIcon="@Icons.Material.Filled.Cancel" Variant="Variant.Text"
-                        Color="Color.Default" Disabled="@_isRenaming">
+                        Color="Color.Default" Disabled="@Rename.IsRenaming">
                         @Loc["Button_Cancel"]
                     </MudButton>
                     <MudButton StartIcon="@Icons.Material.Filled.Save" Variant="Variant.Filled" Color="Color.Primary"
                         OnClick="Save"
-                        Disabled="@(!isTouched || !isValid || _isRenaming || _renameStateUncertain)">
+                        Disabled="@(!isTouched || !isValid || Rename.IsRenaming || _renameStateUncertain)">
                         @Loc["Button_SaveChanges"]
                     </MudButton>
                 </MudStack>
@@ -260,13 +261,10 @@ else
     private bool addOldTitleToOtherTitles = true;
     private List<UpscalerProfile> upscalerProfiles = [];
 
-    private bool _isRenaming;
-    private bool _renameCancelling;
+    private RenameProgressState? _rename;
+    private RenameProgressState Rename => _rename ??= new RenameProgressState(RenameLoc, RefreshAsync);
+
     private bool _renameStateUncertain;
-    private string _renameStatus = string.Empty;
-    private MangaRenameProgress? _renameProgress;
-    private CancellationTokenSource? _renameCts;
-    private int _renameRefreshPending;
 
     private IReadOnlyCollection<MangaAlternativeTitle>? selectedTitles;
 
@@ -309,10 +307,6 @@ else
     }
 
 
-    private double? RenamePercent => _renameProgress is { Total: > 0 } p
-        ? Math.Clamp((p.Current ?? 0) * 100.0 / p.Total.Value, 0, 100)
-        : null;
-
     private async Task RefreshAsync()
     {
         try
@@ -321,77 +315,6 @@ else
         }
         catch (ObjectDisposedException) { }
         catch (InvalidOperationException) { }
-    }
-
-    private string FormatRenameStatus(MangaRenameProgress progress)
-    {
-        var status = progress.Phase switch
-        {
-            RenamePhase.Preparing => Loc["Rename_Preparing"],
-            RenamePhase.WaitingForGate => Loc["Rename_WaitingForGate"],
-            RenamePhase.Checking => string.Format(Loc["Rename_Checking"], progress.Current, progress.Total),
-            RenamePhase.Moving => string.Format(Loc["Rename_Moving"], progress.Current, progress.Total),
-            RenamePhase.Completed => Loc["Rename_Completed"],
-            _ => Loc["Rename_Completed"],
-        };
-        if (!string.IsNullOrWhiteSpace(progress.StatusMessage))
-        {
-            status = $"{status} ({progress.StatusMessage})";
-        }
-
-        return status;
-    }
-
-    // Coalesce progress updates so a large series does not trigger one render per chapter; at most
-    // one StateHasChanged is queued at a time and it reads the latest fields.
-    private void ScheduleRenameRefresh()
-    {
-        if (Interlocked.Exchange(ref _renameRefreshPending, 1) == 1)
-        {
-            return;
-        }
-
-        try
-        {
-            _ = InvokeAsync(() =>
-            {
-                try
-                {
-                    StateHasChanged();
-                }
-                catch (ObjectDisposedException) { }
-                catch (InvalidOperationException) { }
-                finally
-                {
-                    Interlocked.Exchange(ref _renameRefreshPending, 0);
-                }
-            });
-        }
-        catch (ObjectDisposedException)
-        {
-            Interlocked.Exchange(ref _renameRefreshPending, 0);
-        }
-        catch (InvalidOperationException)
-        {
-            Interlocked.Exchange(ref _renameRefreshPending, 0);
-        }
-    }
-
-    private void CancelRename()
-    {
-        if (!_isRenaming)
-        {
-            return;
-        }
-
-        _renameCancelling = true;
-        _renameStatus = Loc["Rename_Cancelling"];
-        try
-        {
-            _renameCts?.Cancel();
-        }
-        catch (ObjectDisposedException) { }
-        ScheduleRenameRefresh();
     }
 
     private async Task<bool> ReloadMangaStateAfterCancellationAsync()
@@ -406,6 +329,11 @@ else
             // A cancelled rename may already have committed the title and chapter paths in its
             // database transaction, so local form state is no longer trustworthy. Detach this
             // graph and reload the persisted row so originalTitle and the form match the database.
+            // Chapters must be detached too: the changer mutates their tracked RelativePath while
+            // moving files, and leaving those modifications tracked would let a later save
+            // persist stale paths over the committed ones. Detaching the manga alone does not
+            // guarantee this — EF only removes tracked dependents with it when the change tracker
+            // cascade timing is Immediate — so detach them explicitly.
             foreach (
                 var altEntry in DbContext
                     .ChangeTracker.Entries<MangaAlternativeTitle>()
@@ -414,6 +342,15 @@ else
             )
             {
                 altEntry.State = EntityState.Detached;
+            }
+            foreach (
+                var chapterEntry in DbContext
+                    .ChangeTracker.Entries<Chapter>()
+                    .Where(c => c.Entity.MangaId == MangaId || c.Entity.Manga?.Id == MangaId)
+                    .ToList()
+            )
+            {
+                chapterEntry.State = EntityState.Detached;
             }
             DbContext.Entry(manga).State = EntityState.Detached;
 
@@ -452,7 +389,7 @@ else
 
     private async Task Save()
     {
-        if (manga is null || _isRenaming || _renameStateUncertain)
+        if (manga is null || Rename.IsRenaming || _renameStateUncertain)
         {
             return;
         }
@@ -471,22 +408,13 @@ else
                 var newTitle = manga.PrimaryTitle;
                 manga.PrimaryTitle = originalTitle;
 
-                _isRenaming = true;
-                _renameCancelling = false;
-                _renameProgress = null;
-                _renameStatus = string.Format(Loc["Rename_Started"], newTitle);
+                Rename.BeginRename(string.Format(RenameLoc["Rename_Started"], newTitle));
                 // Render the progress bar and status before the changer can block on the library
                 // mutation gate or index.
                 await RefreshAsync();
 
-                var renameCts = new CancellationTokenSource();
-                _renameCts = renameCts;
-                var renameProgress = new InlineProgress<MangaRenameProgress>(p =>
-                {
-                    _renameProgress = p;
-                    _renameStatus = FormatRenameStatus(p);
-                    ScheduleRenameRefresh();
-                });
+                CancellationToken renameToken = Rename.BeginCancellation();
+                var renameProgress = Rename.CreateProgress();
 
                 RenameResult result;
                 try
@@ -495,13 +423,13 @@ else
                         manga,
                         newTitle,
                         addOldTitleToOtherTitles,
-                        cancellationToken: renameCts.Token,
+                        cancellationToken: renameToken,
                         progress: renameProgress
                     );
                 }
                 catch (OperationCanceledException)
                 {
-                    Snackbar.Add(Loc["Rename_Cancelled"], Severity.Warning);
+                    Snackbar.Add(RenameLoc["Rename_Cancelled"], Severity.Warning);
                     if (!await ReloadMangaStateAfterCancellationAsync())
                     {
                         _renameStateUncertain = true;
@@ -511,13 +439,7 @@ else
                 }
                 finally
                 {
-                    _isRenaming = false;
-                    _renameCancelling = false;
-                    _renameProgress = null;
-                    _renameStatus = string.Empty;
-                    _renameCts = null;
-                    renameCts.Dispose();
-                    Interlocked.Exchange(ref _renameRefreshPending, 0);
+                    Rename.EndRename();
                     await RefreshAsync();
                 }
 
@@ -539,10 +461,4 @@ else
             Logger.LogError(e, Loc["Error_Saving"], manga.Id);
         }
     }
-
-    private sealed class InlineProgress<T>(Action<T> handler) : IProgress<T>
-    {
-        public void Report(T value) => handler(value);
-    }
-
 }

@@ -331,6 +331,7 @@ public class UpscaleTask : BaseTask, IChapterTask
         try
         {
             string upscalerInputPath = currentStoragePath;
+            IPreprocessedInput? inferenceInput = preprocessed;
             if (preprocessed is null)
             {
                 upscalerInputPath = await CreatePrivateSourceSnapshotAsync(
@@ -342,6 +343,38 @@ public class UpscaleTask : BaseTask, IChapterTask
                     logger,
                     cancellationToken
                 );
+            }
+            else if (preprocessed is IPrivatePreprocessedInput)
+            {
+                // The private input already owns its bytes, but the prefetch ran before this task
+                // consumed it: a rename or library change may have moved the chapter in the
+                // meantime. Re-validate the current source/target state under a brief library
+                // mutation read lease before inference (no copy is needed).
+                await ValidatePrefetchedInputAsync(
+                    dbContext,
+                    chapter,
+                    originalLibrary,
+                    protectedOriginals,
+                    logger,
+                    cancellationToken
+                );
+            }
+            else
+            {
+                // A pass-through prefetch only references the live library source path, which a
+                // concurrent rename may move mid-inference. Materialize the private source
+                // snapshot (already tracked in runPrivateArtifacts) and feed inference through a
+                // no-op-dispose wrapper so inference never reads a library-owned path.
+                upscalerInputPath = await CreatePrivateSourceSnapshotAsync(
+                    dbContext,
+                    chapter,
+                    originalLibrary,
+                    protectedOriginals,
+                    sourceSnapshotPath,
+                    logger,
+                    cancellationToken
+                );
+                inferenceInput = new PrivateSourceSnapshotInput(upscalerInputPath);
             }
 
             var reporter = new Progress<UpscaleProgress>(p =>
@@ -368,10 +401,25 @@ public class UpscaleTask : BaseTask, IChapterTask
                 // other library mutation may complete while the upscaler works (~minutes). The
                 // output lands at the private run staging path and is published under a short
                 // post-compute transaction below.
-                if (preprocessed is not null)
+                if (inferenceInput is PrivateSourceSnapshotInput snapshotHandle)
+                {
+                    // The wrapper owns no resources: the snapshot file is removed by the run's
+                    // private-artifact cleanup below, so disposing it is a no-op.
+                    using (snapshotHandle)
+                    {
+                        await upscaler.UpscalePreprocessedAsync(
+                            snapshotHandle,
+                            runStagingPath,
+                            upscalerProfile,
+                            reporter,
+                            cancellationToken
+                        );
+                    }
+                }
+                else if (inferenceInput is not null)
                 {
                     await upscaler.UpscalePreprocessedAsync(
-                        preprocessed,
+                        inferenceInput,
                         runStagingPath,
                         upscalerProfile,
                         reporter,
@@ -511,6 +559,62 @@ public class UpscaleTask : BaseTask, IChapterTask
         }
     }
 
+    /// <summary>
+    ///     Decides whether a publish attempt that produced no durable outcome should fail the task
+    ///     retryably instead of handing the library to integrity recovery. When this run still owns
+    ///     its staging artifact and none of <paramref name="durableArtifactDirectories" /> contains
+    ///     a durable staged/backup safety artifact, the run's work would otherwise be silently
+    ///     discarded by the private-artifact cleanup with the task reported as successful: throw a
+    ///     retryable IOException so the task is re-run. When a durable artifact exists (or the
+    ///     staging is not run-owned), keep the fail-safe recovery handoff.
+    /// </summary>
+    private static bool ShouldRetryPublishWithoutDurableArtifact(
+        string runStagingPath,
+        params string?[] durableArtifactDirectories
+    )
+    {
+        if (!IsRunOwnedPrivateArtifactPath(runStagingPath))
+        {
+            return false;
+        }
+
+        foreach (string? directory in durableArtifactDirectories)
+        {
+            if (string.IsNullOrWhiteSpace(directory))
+            {
+                continue;
+            }
+
+            try
+            {
+                if (!Directory.Exists(directory))
+                {
+                    continue;
+                }
+
+                foreach (string entry in Directory.EnumerateFiles(directory))
+                {
+                    string name = Path.GetFileName(entry);
+                    if (
+                        TempSiblingPath.IsStagedSafetyName(name)
+                        || TempSiblingPath.IsBackupSafetyName(name)
+                    )
+                    {
+                        return false;
+                    }
+                }
+            }
+            catch (Exception)
+            {
+                // Fail closed: an uninspectable directory may hold a durable artifact, so keep the
+                // recovery handoff instead of retrying over it.
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     private enum PostComputeOutcome
     {
         Completed,
@@ -563,6 +667,18 @@ public class UpscaleTask : BaseTask, IChapterTask
                     chapter.Id,
                     reason
                 );
+                if (
+                    ShouldRetryPublishWithoutDurableArtifact(
+                        currentRunStagingPath,
+                        Path.GetDirectoryName(currentRunStagingPath)
+                    )
+                )
+                {
+                    throw new IOException(
+                        $"Upscaled chapter {chapter.Id} could not be published: {reason} No durable recovery artifact exists and this run still owns its staging archive '{currentRunStagingPath}', so the task will be retried."
+                    );
+                }
+
                 await TryEnqueueIntegrityRecoveryAsync(services, chapter, logger);
                 return;
             }
@@ -584,6 +700,18 @@ public class UpscaleTask : BaseTask, IChapterTask
                     "Upscaled chapter {ChapterId} could not be published: a current versioned original archive index could not be validated under the library mutation gate after upscaling. Preserving all files for integrity recovery.",
                     chapter.Id
                 );
+                if (
+                    ShouldRetryPublishWithoutDurableArtifact(
+                        currentRunStagingPath,
+                        Path.GetDirectoryName(currentRunStagingPath)
+                    )
+                )
+                {
+                    throw new IOException(
+                        $"Upscaled chapter {chapter.Id} could not be published: a current versioned original archive index could not be validated under the library mutation gate after upscaling, and no durable recovery artifact exists for this run's staging archive '{currentRunStagingPath}'. The task will be retried."
+                    );
+                }
+
                 await TryEnqueueIntegrityRecoveryAsync(services, chapter, logger);
                 return;
             }
@@ -640,6 +768,19 @@ public class UpscaleTask : BaseTask, IChapterTask
                         currentRunStagingPath,
                         publishLibrary.UpscaledLibraryPath
                     );
+                    if (
+                        ShouldRetryPublishWithoutDurableArtifact(
+                            currentRunStagingPath,
+                            Path.GetDirectoryName(currentRunStagingPath),
+                            publishLibrary.UpscaledLibraryPath
+                        )
+                    )
+                    {
+                        throw new IOException(
+                            $"Upscaled chapter {chapter.Id} could not be published: this run's staging archive at {currentRunStagingPath} could not be relocated to the chapter's current upscaled library root '{publishLibrary.UpscaledLibraryPath}' and no durable recovery artifact exists. The task will be retried."
+                        );
+                    }
+
                     outcome = PostComputeOutcome.EnqueueRecovery;
                 }
                 else
@@ -683,6 +824,18 @@ public class UpscaleTask : BaseTask, IChapterTask
             "Upscaled chapter {ChapterId} could not be published because the chapter's library kept changing while waiting for the library mutation gate; preserving all files for integrity recovery.",
             chapter.Id
         );
+        if (
+            ShouldRetryPublishWithoutDurableArtifact(
+                currentRunStagingPath,
+                Path.GetDirectoryName(currentRunStagingPath)
+            )
+        )
+        {
+            throw new IOException(
+                $"Upscaled chapter {chapter.Id} could not be published because the chapter's library kept changing while waiting for the library mutation gate, and no durable recovery artifact exists for this run's staging archive '{currentRunStagingPath}'. The task will be retried."
+            );
+        }
+
         await TryEnqueueIntegrityRecoveryAsync(services, chapter, logger);
     }
 
@@ -839,6 +992,21 @@ public class UpscaleTask : BaseTask, IChapterTask
                 "Publishing the upscaled output for chapter {ChapterId} failed unexpectedly; preserving all files and leaving the chapter without marking it upscaled for integrity recovery.",
                 chapter.Id
             );
+
+            if (
+                ShouldRetryPublishWithoutDurableArtifact(
+                    runStagingPath,
+                    Path.GetDirectoryName(runStagingPath),
+                    Path.GetDirectoryName(publishTarget)
+                )
+            )
+            {
+                throw new IOException(
+                    $"Publishing the upscaled output for chapter {chapter.Id} failed unexpectedly and no durable staged/backup recovery artifact exists near the staging archive or the destination; the task will be retried.",
+                    ex
+                );
+            }
+
             return PostComputeOutcome.EnqueueRecovery;
         }
 
@@ -1195,6 +1363,156 @@ public class UpscaleTask : BaseTask, IChapterTask
         }
     }
 
+    /// <summary>
+    ///     Validates the chapter's current source/target state under a brief library mutation read
+    ///     lease before a private prefetched input is fed to inference. The prefetch ran before
+    ///     this task consumed it, so a rename or library change may have moved the chapter in the
+    ///     meantime: the current row, library roots, source existence, source/target identity and
+    ///     original-archive protection are re-checked, refreshing the versioned index when a
+    ///     mutation completed and retrying a bounded number of times while the state converges.
+    ///     No copy is made: the private input already owns its bytes.
+    /// </summary>
+    private static async Task ValidatePrefetchedInputAsync(
+        ApplicationDbContext dbContext,
+        Chapter chapter,
+        Library originalLibrary,
+        OriginalArchiveIndex protectedOriginals,
+        ILogger logger,
+        CancellationToken cancellationToken
+    )
+    {
+        const int maxAttempts = 3;
+        for (int attempt = 0; attempt < maxAttempts; attempt++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            await ReloadChapterContextAsync(dbContext, chapter, cancellationToken);
+            Library snapshotLibrary = chapter.Manga?.Library ?? originalLibrary;
+            string[] libraryRoots = BuildLibraryRoots(
+                snapshotLibrary.NotUpscaledLibraryPath,
+                snapshotLibrary.UpscaledLibraryPath
+            );
+
+            LibraryMutationSession? readLease = await LibraryMutationSession.TryAcquireAsync(
+                libraryRoots,
+                protectedOriginals,
+                freshOriginalsLoader: null,
+                logger,
+                cancellationToken
+            );
+            if (readLease is null)
+            {
+                // Another mutation completed since the pre-validation snapshot was loaded; reload
+                // a fresh versioned index under the gate and re-run the protection checks.
+                readLease = await LibraryMutationSession.TryAcquireAsync(
+                    libraryRoots,
+                    null,
+                    token =>
+                        OriginalArchiveIndex.LoadForLibraryAsync(dbContext, snapshotLibrary, token),
+                    logger,
+                    cancellationToken
+                );
+            }
+
+            if (readLease is null)
+            {
+                throw new InvalidOperationException(
+                    $"Refusing to upscale chapter \"{chapter.FileName}\" of {chapter.Manga?.PrimaryTitle}: a current versioned original archive index could not be validated under the library mutation gate before upscaling the prefetched input."
+                );
+            }
+
+            bool retry = false;
+            try
+            {
+                await ReloadChapterContextAsync(dbContext, chapter, cancellationToken);
+                Library currentLibrary = chapter.Manga?.Library ?? snapshotLibrary;
+                string[] currentRoots = BuildLibraryRoots(
+                    currentLibrary.NotUpscaledLibraryPath,
+                    currentLibrary.UpscaledLibraryPath
+                );
+                if (!readLease.Batch.CoversAll(currentRoots))
+                {
+                    retry = true;
+                }
+                else
+                {
+                    string currentSourcePath = Path.Combine(
+                        currentLibrary.NotUpscaledLibraryPath,
+                        chapter.RelativePath
+                    );
+                    string? currentTargetPath = chapter.UpscaledFullPath;
+                    if (currentTargetPath is null)
+                    {
+                        throw new InvalidOperationException(
+                            $"Refusing to upscale chapter \"{chapter.FileName}\" of {chapter.Manga?.PrimaryTitle}: the upscaled library path is not set."
+                        );
+                    }
+
+                    if (
+                        ArchiveFileSafety.ClassifyPathIdentity(currentSourcePath, currentTargetPath)
+                        != PathIdentity.Different
+                    )
+                    {
+                        string message =
+                            $"Refusing to upscale chapter \"{chapter.FileName}\" of {chapter.Manga?.PrimaryTitle}: source {currentSourcePath} and target {currentTargetPath} resolve to the same physical file (equal, aliased or unverifiable paths). The original archive must not be overwritten.";
+                        logger.LogError(message);
+                        throw new InvalidOperationException(message);
+                    }
+
+                    ArchiveDecision currentSourceProtection = readLease.Index.Evaluate(
+                        currentSourcePath,
+                        chapter.Id,
+                        operationTargetsOwnOriginal: true,
+                        logger
+                    );
+                    ArchiveDecision currentTargetProtection =
+                        currentSourceProtection.Action == ArchiveMutationDecision.Proceed
+                            ? readLease.Index.Evaluate(
+                                currentTargetPath,
+                                chapter.Id,
+                                operationTargetsOwnOriginal: false,
+                                logger
+                            )
+                            : currentSourceProtection;
+                    if (
+                        currentSourceProtection.Action != ArchiveMutationDecision.Proceed
+                        || currentTargetProtection.Action != ArchiveMutationDecision.Proceed
+                    )
+                    {
+                        string refusalReason =
+                            currentSourceProtection.Action != ArchiveMutationDecision.Proceed
+                                ? currentSourceProtection.Reason
+                                : currentTargetProtection.Reason;
+                        string message =
+                            $"Refusing to upscale chapter \"{chapter.FileName}\" of {chapter.Manga?.PrimaryTitle}: the source or upscale target was refused by original archive protection: {refusalReason}. The original archive must not be overwritten.";
+                        logger.LogError(message);
+                        throw new InvalidOperationException(message);
+                    }
+
+                    if (!File.Exists(currentSourcePath))
+                    {
+                        // The source may be mid-rename; retry so it can reappear at its new path.
+                        retry = true;
+                    }
+                }
+            }
+            finally
+            {
+                // The read lease never marks a mutation (so no version is published) and is
+                // released before inference starts.
+                await readLease.DisposeAsync();
+            }
+
+            if (!retry)
+            {
+                return;
+            }
+        }
+
+        throw new FileNotFoundException(
+            $"Refusing to upscale chapter \"{chapter.FileName}\" of {chapter.Manga?.PrimaryTitle}: the source archive could not be located while validating the prefetched input."
+        );
+    }
+
     private static bool IsStrictlyUnderAnyRoot(string? path, string[] roots)
     {
         if (string.IsNullOrWhiteSpace(path))
@@ -1509,11 +1827,13 @@ public class UpscaleTask : BaseTask, IChapterTask
 
         if (!IsStrictlyUnderAnyRoot(directory, roots))
         {
-            UpscaledChapterFileHelper.CleanupEmptySourceDirectory(
-                chapter,
-                sourcePath,
-                logger,
-                protectedLibraryRoots: roots
+            // The library root moved during inference: the old target directory lies outside every
+            // root the held batch covers, so removing it (or any of its ancestors) would be an
+            // untracked mutation. Leave the stale tree to the user / integrity recovery.
+            logger.LogDebug(
+                "Skipping empty-directory cleanup for chapter {ChapterId}: the source directory '{Directory}' is not strictly inside a library root covered by the held mutation batch.",
+                chapter.Id,
+                directory
             );
             return;
         }
@@ -1613,6 +1933,32 @@ public class UpscaleTask : BaseTask, IChapterTask
         );
 
         var upscaler = services.GetRequiredService<IUpscaler>();
-        return await upscaler.PreprocessAsync(currentStoragePath, profile, cancellationToken);
+        IPreprocessedInput preprocessed = await upscaler.PreprocessAsync(
+            currentStoragePath,
+            profile,
+            cancellationToken
+        );
+        if (preprocessed is not IPrivatePreprocessedInput)
+        {
+            // A pass-through result only references the live library source path, which a
+            // concurrent rename may move before the consuming task reads it. Never hand it over:
+            // dispose it and let the consumer fall back to its private source snapshot.
+            preprocessed.Dispose();
+            return null;
+        }
+
+        return preprocessed;
+    }
+
+    /// <summary>
+    ///     Wraps a private source snapshot path as a preprocessed-input handle for inference. The
+    ///     snapshot file is tracked in the run's private-artifact list and removed by the run
+    ///     cleanup, so disposing the wrapper is a no-op.
+    /// </summary>
+    private sealed class PrivateSourceSnapshotInput(string inputPath) : IPreprocessedInput
+    {
+        public string InputPath { get; } = inputPath;
+
+        public void Dispose() { }
     }
 }
