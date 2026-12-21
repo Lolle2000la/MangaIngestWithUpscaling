@@ -1135,11 +1135,14 @@ public partial class LibraryIntegrityChecker(
         OriginalArchiveIndex index,
         string? candidatePath,
         int ownerChapterId,
-        string operation
+        string operation,
+        out string? refusalReason
     )
     {
+        refusalReason = null;
         if (string.IsNullOrWhiteSpace(candidatePath))
         {
+            refusalReason = "the candidate original path is empty or unavailable";
             logger.LogWarning(
                 "Preserving archive during {Operation}: the candidate original path is empty or unavailable.",
                 operation
@@ -1147,34 +1150,24 @@ public partial class LibraryIntegrityChecker(
             return false;
         }
 
-        ArchiveDecision ownDecision = index.Evaluate(
+        ArchiveDecision decision = ArchiveFileSafety.EvaluateDuplicateDeletePath(
+            index,
             candidatePath,
             ownerChapterId,
-            operationTargetsOwnOriginal: true,
+            ArchiveMutationProtectionMode.OwnOriginalOrDistinct,
             logger
         );
-        if (ownDecision.Action == ArchiveMutationDecision.Proceed)
+        if (decision.Action == ArchiveMutationDecision.Proceed)
         {
             return true;
         }
 
-        ArchiveDecision distinctDecision = index.Evaluate(
-            candidatePath,
-            ownerChapterId,
-            operationTargetsOwnOriginal: false,
-            logger
-        );
-        if (distinctDecision.Action == ArchiveMutationDecision.Proceed)
-        {
-            return true;
-        }
-
+        refusalReason = decision.Reason;
         logger.LogWarning(
-            "Preserving archive '{CandidatePath}' during {Operation}: candidate could not be proven safe ({OwnReason}; {DistinctReason}).",
+            "Preserving archive '{CandidatePath}' during {Operation}: {Reason}.",
             candidatePath,
             operation,
-            ownDecision.Reason,
-            distinctDecision.Reason
+            decision.Reason
         );
         return false;
     }
@@ -1310,16 +1303,16 @@ public partial class LibraryIntegrityChecker(
                 {
                     refusalReason = null;
                     bool sourceOk;
-                    string? sourceRefusal;
+                    string? sourceRefusal = null;
                     if (sourceTargetsOwnOriginal)
                     {
                         sourceOk = EvaluateOwnOriginalCandidateGuard(
                             currentIndex,
                             sourcePath,
                             ownerChapterId,
-                            operation
+                            operation,
+                            out sourceRefusal
                         );
-                        sourceRefusal = null;
                     }
                     else
                     {
@@ -1335,9 +1328,11 @@ public partial class LibraryIntegrityChecker(
 
                     if (!sourceOk)
                     {
+                        string reason = sourceRefusal
+                            ?? "the protected original archive guard refused the source";
                         refusalReason = sourceGuardRefusalPrefix is null
-                            ? sourceRefusal
-                            : $"{sourceGuardRefusalPrefix}{sourceRefusal}";
+                            ? reason
+                            : $"{sourceGuardRefusalPrefix}{reason}";
                         return false;
                     }
 
@@ -1611,7 +1606,7 @@ public partial class LibraryIntegrityChecker(
     /// duplicate protocol runs without overwriting the preserved target. The batch mutation version
     /// is marked immediately before the source-to-quarantine move.
     /// </summary>
-    private async Task<bool> TryDeleteDuplicateFileGuardedAsync(
+    internal async Task<GuardedArchiveDeleteOutcome> TryDeleteDuplicateFileGuardedWithOutcomeAsync(
         string sourcePath,
         string preservedTargetPath,
         ApplicationDbContext context,
@@ -1624,7 +1619,7 @@ public partial class LibraryIntegrityChecker(
         CancellationToken cancellationToken
     )
     {
-        GuardedArchiveDeleteOutcome outcome = await TryDeleteQuarantinedArchiveGuardedAsync(
+        return await TryDeleteQuarantinedArchiveGuardedAsync(
             sourcePath,
             preservedTargetPath,
             context,
@@ -1671,8 +1666,38 @@ public partial class LibraryIntegrityChecker(
                 ),
             cancellationToken
         );
-        return outcome.Deleted;
     }
+
+    /// <summary>
+    /// Boolean form of <see cref="TryDeleteDuplicateFileGuardedWithOutcomeAsync" /> for production
+    /// callers that only need to know whether the source was deleted.
+    /// </summary>
+    private async Task<bool> TryDeleteDuplicateFileGuardedAsync(
+        string sourcePath,
+        string preservedTargetPath,
+        ApplicationDbContext context,
+        Library library,
+        LibraryScanCache? scanCache,
+        int ownerChapterId,
+        bool sourceTargetsOwnOriginal,
+        bool preservedTargetTargetsOwnOriginal,
+        string operation,
+        CancellationToken cancellationToken
+    ) =>
+        (
+            await TryDeleteDuplicateFileGuardedWithOutcomeAsync(
+                sourcePath,
+                preservedTargetPath,
+                context,
+                library,
+                scanCache,
+                ownerChapterId,
+                sourceTargetsOwnOriginal,
+                preservedTargetTargetsOwnOriginal,
+                operation,
+                cancellationToken
+            )
+        ).Deleted;
 
     /// <summary>
     /// Guarded deletion of a superseded upscaled orphan source whose preserved canonical target
@@ -1836,7 +1861,8 @@ public partial class LibraryIntegrityChecker(
                     epochIndex,
                     sourcePath,
                     ownerChapterId,
-                    operation
+                    operation,
+                    out _
                 )
                 : EvaluateOriginalGuard(
                     epochIndex,

@@ -939,6 +939,55 @@ public class ArchiveFileSafetyTests : IDisposable
 
     [Fact]
     [Trait("Category", "Unit")]
+    public async Task TryDeleteDuplicateFile_WhenPostMoveVerificationFails_RestoresSourceAndLogsReason()
+    {
+        string sourceDirectory = Path.Combine(_tempDir, "source-dir");
+        string targetDirectory = Path.Combine(_tempDir, "target-dir");
+        Directory.CreateDirectory(sourceDirectory);
+        Directory.CreateDirectory(targetDirectory);
+        string source = Path.Combine(sourceDirectory, "chapter.cbz");
+        string target = Path.Combine(targetDirectory, "chapter.cbz");
+        byte[] bytes = "identical-archive"u8.ToArray();
+        await File.WriteAllBytesAsync(source, bytes, TestContext.Current.CancellationToken);
+        await File.WriteAllBytesAsync(target, bytes, TestContext.Current.CancellationToken);
+
+        int verificationCalls = 0;
+        bool result = ArchiveFileSafety.TryDeleteDuplicateFile(
+            source,
+            target,
+            _logger,
+            File.Move,
+            File.Delete,
+            File.Exists,
+            (candidate, preservedTarget) =>
+            {
+                Assert.Equal(target, preservedTarget);
+                return Interlocked.Increment(ref verificationCalls) == 1;
+            }
+        );
+
+        Assert.False(result);
+        Assert.Equal(2, verificationCalls);
+        Assert.True(File.Exists(target));
+        Assert.Equal(
+            bytes,
+            await File.ReadAllBytesAsync(source, TestContext.Current.CancellationToken)
+        );
+        Assert.Equal(
+            bytes,
+            await File.ReadAllBytesAsync(target, TestContext.Current.CancellationToken)
+        );
+        Assert.Empty(
+            Directory.GetFiles(sourceDirectory, ".miwu-delete-*.tmp", SearchOption.TopDirectoryOnly)
+        );
+        AssertWarningLoggedContainingAll(
+            "the preserved target is no longer byte-identical to the moved source copy",
+            "the source is missing, unreadable or not byte-identical to the preserved target"
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public async Task TryDeleteDuplicateFile_WhenTargetDisappearsAndRestoreFails_LeavesTempFileAndLogsItsPath()
     {
         string sourceDirectory = Path.Combine(_tempDir, "source-dir");

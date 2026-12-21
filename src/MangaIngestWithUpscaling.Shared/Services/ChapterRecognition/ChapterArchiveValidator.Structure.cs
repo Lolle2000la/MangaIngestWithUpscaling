@@ -40,6 +40,9 @@ public static partial class ChapterArchiveValidator
 
     private static void ValidateImageStructure(ImageFormat format, PageEntryReader reader)
     {
+        // Structural container/framing validation only: no image codec is invoked and pixels are
+        // not decoded. A payload whose codec data is corrupt can still pass when its framing is
+        // well formed and the entry's ZIP CRC32 matches.
         switch (format)
         {
             case ImageFormat.Png:
@@ -507,33 +510,45 @@ public static partial class ChapterArchiveValidator
 
     private static int ScanJpegEntropyCodedScan(PageEntryReader reader)
     {
+        // Scans the entropy-coded segment in buffered chunks instead of one byte per read:
+        // data bytes are skipped with a vectorized search for the 0xFF marker prefix, and a
+        // prefix run is carried across chunk boundaries. FF00 (byte stuffing) and RST0-RST7
+        // continue the same scan; any other marker code ends it and is returned to the caller.
+        bool sawPrefix = false;
         while (true)
         {
-            int value = reader.ReadByte();
-            if (value < 0)
+            if (!reader.TryGetBuffered(out ReadOnlySpan<byte> chunk))
             {
                 throw new ImageStructureException(
                     "truncated entropy-coded scan before the next marker"
                 );
             }
 
-            if (value != 0xFF)
+            if (!sawPrefix)
             {
+                int prefixIndex = chunk.IndexOf((byte)0xFF);
+                if (prefixIndex < 0)
+                {
+                    reader.Consume(chunk.Length);
+                    continue;
+                }
+
+                reader.Consume(prefixIndex + 1);
+                sawPrefix = true;
                 continue;
             }
 
-            int code;
-            do
+            int codeIndex = chunk.IndexOfAnyExcept((byte)0xFF);
+            if (codeIndex < 0)
             {
-                code = reader.ReadByte();
-                if (code < 0)
-                {
-                    throw new ImageStructureException(
-                        "truncated entropy-coded scan before the next marker"
-                    );
-                }
-            } while (code == 0xFF);
+                // The chunk was all 0xFF; the prefix run continues in the next chunk.
+                reader.Consume(chunk.Length);
+                continue;
+            }
 
+            byte code = chunk[codeIndex];
+            reader.Consume(codeIndex + 1);
+            sawPrefix = false;
             if (code == 0x00 || (code >= 0xD0 && code <= 0xD7))
             {
                 continue;
@@ -651,17 +666,15 @@ public static partial class ChapterArchiveValidator
         while (reader.TotalRead < totalLength)
         {
             long boxStart = reader.TotalRead;
-            uint size32;
             string boxType;
             if (firstBox)
             {
                 int headerLength = reader.ReadUpTo(boxHeader);
-                if (headerLength < 8 || !IsFtypBoxType(boxHeader[4..8]))
+                if (headerLength < 8 || !ImageConstants.IsFtypBoxType(boxHeader[4..8]))
                 {
                     throw new NotRecognizedImageHeaderException();
                 }
 
-                size32 = ReadUInt32BigEndian(boxHeader[0..4]);
                 boxType = "ftyp";
             }
             else
@@ -676,33 +689,39 @@ public static partial class ChapterArchiveValidator
                     throw new ImageStructureException("truncated ISO-BMFF top-level box header");
                 }
 
-                size32 = ReadUInt32BigEndian(boxHeader[0..4]);
                 boxType = Encoding.ASCII.GetString(boxHeader[4..8]);
             }
 
-            int headerSize = 8;
-            long boxSize;
+            uint size32 = ReadUInt32BigEndian(boxHeader[0..4]);
+            ulong largeSize = 0;
             if (size32 == 1)
             {
                 reader.ReadExactly(extendedSizeBytes, "ISO-BMFF extended box size");
-                ulong largeSize = ReadUInt64BigEndian(extendedSizeBytes);
-                if (largeSize < 16 || largeSize > long.MaxValue)
-                {
-                    throw new ImageStructureException(
-                        $"ISO-BMFF box '{boxType}' has an invalid 64-bit size"
-                    );
-                }
-
-                boxSize = (long)largeSize;
-                headerSize = 16;
+                largeSize = ReadUInt64BigEndian(extendedSizeBytes);
             }
-            else if (size32 == 0)
+
+            if (
+                !ImageConstants.TryInterpretIsobmffBoxSize(
+                    size32,
+                    largeSize,
+                    out long interpretedSize,
+                    out int headerSize
+                )
+            )
+            {
+                throw new ImageStructureException(
+                    $"ISO-BMFF box '{boxType}' has an invalid 64-bit size"
+                );
+            }
+
+            long boxSize;
+            if (size32 == 0)
             {
                 boxSize = totalLength - boxStart;
             }
             else
             {
-                boxSize = size32;
+                boxSize = interpretedSize;
                 if (boxSize < 8)
                 {
                     throw new ImageStructureException(
@@ -742,18 +761,11 @@ public static partial class ChapterArchiveValidator
                     );
                 }
 
+                // The declared box fits the entry and the cap, so reading exactly the payload
+                // bounds the shared brand scan to the complete ftyp box.
                 byte[] payload = new byte[(int)payloadSize];
                 reader.ReadExactly(payload, "ftyp payload");
-                bool hasAvifBrand = ImageConstants.IsAvifBrand(payload.AsSpan(0, 4));
-                for (int offset = 8; offset + 4 <= payload.Length && !hasAvifBrand; offset += 4)
-                {
-                    if (ImageConstants.IsAvifBrand(payload.AsSpan(offset, 4)))
-                    {
-                        hasAvifBrand = true;
-                    }
-                }
-
-                if (!hasAvifBrand)
+                if (!ImageConstants.FtypBrandsContainAvifBrand(payload))
                 {
                     throw new NotRecognizedImageHeaderException();
                 }
@@ -807,13 +819,6 @@ public static partial class ChapterArchiveValidator
             throw new ImageStructureException("AVIF entry has no non-empty mdat box");
         }
     }
-
-    private static bool IsFtypBoxType(ReadOnlySpan<byte> boxType) =>
-        boxType.Length == 4
-        && boxType[0] == (byte)'f'
-        && boxType[1] == (byte)'t'
-        && boxType[2] == (byte)'y'
-        && boxType[3] == (byte)'p';
 
     private static void ValidateTiffStructure(PageEntryReader reader)
     {
@@ -1113,7 +1118,11 @@ public static partial class ChapterArchiveValidator
         private readonly long _archiveBytesBeforeEntry;
         private readonly CancellationToken _cancellationToken;
         private readonly Action<long>? _progress;
-        private readonly byte[] _scratch;
+        private readonly byte[] _buffer;
+        private int _bufferPos;
+        private int _bufferLen;
+        private bool _streamEnded;
+        private long _bytesFetched;
         private uint _crc = 0xFFFFFFFFu;
 
         public PageEntryReader(
@@ -1125,7 +1134,7 @@ public static partial class ChapterArchiveValidator
             long archiveBytesBeforeEntry,
             CancellationToken cancellationToken,
             Action<long>? progress,
-            byte[] scratch
+            byte[] readBuffer
         )
         {
             _stream = stream;
@@ -1136,7 +1145,7 @@ public static partial class ChapterArchiveValidator
             _archiveBytesBeforeEntry = archiveBytesBeforeEntry;
             _cancellationToken = cancellationToken;
             _progress = progress;
-            _scratch = scratch;
+            _buffer = readBuffer;
         }
 
         public long TotalRead { get; private set; }
@@ -1145,6 +1154,45 @@ public static partial class ChapterArchiveValidator
 
         public uint ComputeCrc() => _crc ^ 0xFFFFFFFFu;
 
+        /// <summary>
+        /// Returns the currently buffered bytes without consuming them, refilling the internal
+        /// buffer (one underlying stream read batch, one progress callback) when it is exhausted.
+        /// </summary>
+        public bool TryGetBuffered(out ReadOnlySpan<byte> chunk)
+        {
+            if (_bufferPos >= _bufferLen && !FillBuffer())
+            {
+                chunk = default;
+                return false;
+            }
+
+            chunk = _buffer.AsSpan(_bufferPos, _bufferLen - _bufferPos);
+            return true;
+        }
+
+        /// <summary>
+        /// Consumes <paramref name="count"/> bytes from the buffered chunk returned by
+        /// <see cref="TryGetBuffered"/>, updating the CRC32 and logical position over exactly
+        /// those bytes.
+        /// </summary>
+        public void Consume(int count)
+        {
+            if (count < 0 || count > _bufferLen - _bufferPos)
+            {
+                throw new ArgumentOutOfRangeException(nameof(count));
+            }
+
+            if (count == 0)
+            {
+                return;
+            }
+
+            ReadOnlySpan<byte> source = _buffer.AsSpan(_bufferPos, count);
+            _bufferPos += count;
+            UpdateCrc(source);
+            TotalRead += count;
+        }
+
         public int Read(Span<byte> destination)
         {
             if (destination.Length == 0)
@@ -1152,60 +1200,15 @@ public static partial class ChapterArchiveValidator
                 return 0;
             }
 
-            while (true)
+            if (_bufferPos >= _bufferLen && !FillBuffer())
             {
-                _cancellationToken.ThrowIfCancellationRequested();
-                int read;
-                try
-                {
-                    read = _stream.Read(destination);
-                }
-                catch (OperationCanceledException) when (_cancellationToken.IsCancellationRequested)
-                {
-                    throw;
-                }
-                catch (Exception ex)
-                    when (ex
-                            is IOException
-                                or InvalidDataException
-                                or UnauthorizedAccessException
-                                or NotSupportedException
-                    )
-                {
-                    throw new EntryReadException();
-                }
-
-                if (read <= 0)
-                {
-                    return 0;
-                }
-
-                if (read > _entryLength - TotalRead)
-                {
-                    throw new EntryReadException();
-                }
-
-                if (read > _maxEntryBytes - TotalRead)
-                {
-                    throw new PageFailureException(
-                        $"page entry '{_fullName}' exceeds the maximum allowed entry size of {_maxEntryBytes} bytes"
-                    );
-                }
-
-                long archiveRemaining = _maxArchiveBytes - _archiveBytesBeforeEntry - TotalRead;
-                if (read > archiveRemaining)
-                {
-                    throw new PageFailureException(
-                        $"archive decompressed size would exceed the maximum allowed total of {_maxArchiveBytes} bytes while reading page entry '{_fullName}'"
-                    );
-                }
-
-                UpdateCrc(destination[..read]);
-                TotalRead += read;
-                _progress?.Invoke(TotalRead);
-                _cancellationToken.ThrowIfCancellationRequested();
-                return read;
+                return 0;
             }
+
+            int count = Math.Min(_bufferLen - _bufferPos, destination.Length);
+            _buffer.AsSpan(_bufferPos, count).CopyTo(destination);
+            Consume(count);
+            return count;
         }
 
         public int ReadUpTo(Span<byte> destination)
@@ -1268,31 +1271,139 @@ public static partial class ChapterArchiveValidator
 
         public int ReadByte()
         {
-            Span<byte> single = stackalloc byte[1];
-            int read = Read(single);
-            return read <= 0 ? -1 : single[0];
+            if (_bufferPos >= _bufferLen && !FillBuffer())
+            {
+                return -1;
+            }
+
+            byte value = _buffer[_bufferPos++];
+            UpdateCrc(value);
+            TotalRead++;
+            return value;
         }
 
         public void Skip(long count, string detail)
         {
             while (count > 0)
             {
-                int chunk = (int)Math.Min(count, _scratch.Length);
-                int read = Read(_scratch.AsSpan(0, chunk));
-                if (read <= 0)
+                if (_bufferPos >= _bufferLen && !FillBuffer())
                 {
                     throw new ImageStructureException(
                         $"unexpected end of entry while reading {detail}"
                     );
                 }
 
-                count -= read;
+                int take = (int)Math.Min(count, _bufferLen - _bufferPos);
+                ReadOnlySpan<byte> source = _buffer.AsSpan(_bufferPos, take);
+                _bufferPos += take;
+                UpdateCrc(source);
+                TotalRead += take;
+                count -= take;
             }
         }
 
         public void DrainRemaining()
         {
-            while (Read(_scratch) > 0) { }
+            while (true)
+            {
+                if (_bufferPos < _bufferLen)
+                {
+                    int remaining = _bufferLen - _bufferPos;
+                    ReadOnlySpan<byte> source = _buffer.AsSpan(_bufferPos, remaining);
+                    _bufferPos = _bufferLen;
+                    UpdateCrc(source);
+                    TotalRead += remaining;
+                    continue;
+                }
+
+                if (!FillBuffer())
+                {
+                    return;
+                }
+            }
+        }
+
+        private bool FillBuffer()
+        {
+            if (_streamEnded)
+            {
+                return false;
+            }
+
+            _bufferPos = 0;
+            _bufferLen = 0;
+            int total = 0;
+            _cancellationToken.ThrowIfCancellationRequested();
+            while (total < _buffer.Length)
+            {
+                int read;
+                try
+                {
+                    read = _stream.Read(_buffer, total, _buffer.Length - total);
+                }
+                catch (OperationCanceledException) when (_cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                    when (ex
+                            is IOException
+                                or InvalidDataException
+                                or UnauthorizedAccessException
+                                or NotSupportedException
+                    )
+                {
+                    throw new EntryReadException();
+                }
+
+                if (read <= 0)
+                {
+                    _streamEnded = true;
+                    break;
+                }
+
+                long fetched = _bytesFetched + total;
+                if (read > _entryLength - fetched)
+                {
+                    throw new EntryReadException();
+                }
+
+                if (read > _maxEntryBytes - fetched)
+                {
+                    throw new PageFailureException(
+                        $"page entry '{_fullName}' exceeds the maximum allowed entry size of {_maxEntryBytes} bytes"
+                    );
+                }
+
+                long archiveRemaining = _maxArchiveBytes - _archiveBytesBeforeEntry - fetched;
+                if (read > archiveRemaining)
+                {
+                    throw new PageFailureException(
+                        $"archive decompressed size would exceed the maximum allowed total of {_maxArchiveBytes} bytes while reading page entry '{_fullName}'"
+                    );
+                }
+
+                total += read;
+                _cancellationToken.ThrowIfCancellationRequested();
+            }
+
+            if (total == 0)
+            {
+                return false;
+            }
+
+            _bufferLen = total;
+            _bytesFetched += total;
+            // Progress is reported per underlying buffered chunk, never per consumed byte, so a
+            // large JPEG scan cannot amplify callbacks into one per byte.
+            _progress?.Invoke(_bytesFetched);
+            _cancellationToken.ThrowIfCancellationRequested();
+            return true;
+        }
+
+        private void UpdateCrc(byte value)
+        {
+            _crc = Crc32Table[(_crc ^ value) & 0xFF] ^ (_crc >> 8);
         }
 
         private void UpdateCrc(ReadOnlySpan<byte> data)

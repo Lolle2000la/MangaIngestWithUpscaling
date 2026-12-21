@@ -8155,6 +8155,126 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
         Assert.Equal(layout.CanonicalRelative, reloaded.RelativePath);
     }
 
+    public static IEnumerable<object[]> RealEncoderImageAssets =>
+        [
+            new object[] { "real.png", ".png" },
+            new object[] { "real-baseline.jpg", ".jpg" },
+            new object[] { "real-progressive.jpg", ".jpg" },
+            new object[] { "real.webp", ".webp" },
+            new object[] { "real-animated.webp", ".webp" },
+            new object[] { "real.avif", ".avif" },
+            new object[] { "real.tiff", ".tiff" },
+            new object[] { "real.bmp", ".bmp" },
+        ];
+
+    [Theory]
+    [MemberData(nameof(RealEncoderImageAssets))]
+    [Trait("Category", "Integration")]
+    public async Task CheckIntegrity_SupersededUpscaledOrphan_WhenTargetIsRealEncoderOutput_DeletesOldTitleOrphan(
+        string assetFileName,
+        string extension
+    )
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        byte[] realAssetBytes = LoadRealEncoderImageAsset(assetFileName);
+        Assert.NotEmpty(realAssetBytes);
+        await using ApplicationDbContext ctx = _db.CreateContext();
+        using SupersededOrphanLayout layout = await SetupSupersededOrphanAsync(
+            ctx,
+            chapterMarkedUpscaled: true
+        );
+
+        CreateCbz(
+            layout.OriginalPath,
+            ("ComicInfo.xml", SupersededComicInfoBytes("New Title", "Chapter 1", "1")),
+            ("001.png", LoadRealEncoderImageAsset("real.png"))
+        );
+        CreateCbz(
+            layout.CanonicalUpscaledPath,
+            ("ComicInfo.xml", SupersededComicInfoBytes("New Title", "Chapter 1", "1")),
+            ("upscaler.json", SupersededUpscalerMarkerBytes()),
+            ($"001{extension}", realAssetBytes)
+        );
+        CreateCbz(
+            layout.OrphanPath,
+            ("ComicInfo.xml", SupersededComicInfoBytes("Old Title", "Chapter 1", "1")),
+            ("upscaler.json", SupersededUpscalerMarkerBytes()),
+            ($"001{extension}", realAssetBytes)
+        );
+        byte[] originalBytes = await File.ReadAllBytesAsync(layout.OriginalPath, ct);
+        byte[] targetBytes = await File.ReadAllBytesAsync(layout.CanonicalUpscaledPath, ct);
+        byte[] orphanBytes = await File.ReadAllBytesAsync(layout.OrphanPath, ct);
+        Assert.False(
+            originalBytes.SequenceEqual(targetBytes),
+            "test setup must keep original and target archive bytes distinct"
+        );
+        Assert.False(
+            targetBytes.SequenceEqual(orphanBytes),
+            "test setup must keep canonical target and old-title orphan archive bytes distinct"
+        );
+
+        var logger = new CapturingLogger<LibraryIntegrityChecker>();
+        LibraryIntegrityChecker checker = CreateChecker(
+            ctx,
+            new GenericFileSystem(),
+            logger,
+            metadata: CreateRealMetadataHandling()
+        );
+
+        bool changed = await InvokeCheckForOrphanedFilesAsync(
+            checker,
+            layout.Library,
+            CreateScanCache(),
+            ct
+        );
+
+        Assert.True(changed);
+        Assert.False(File.Exists(layout.OrphanPath));
+        Assert.False(Directory.Exists(layout.OldTitleDirectory));
+        Assert.True(File.Exists(layout.OriginalPath));
+        Assert.Equal(originalBytes, await File.ReadAllBytesAsync(layout.OriginalPath, ct));
+        Assert.True(File.Exists(layout.CanonicalUpscaledPath));
+        Assert.Equal(targetBytes, await File.ReadAllBytesAsync(layout.CanonicalUpscaledPath, ct));
+        Assert.Empty(GetDeleteQuarantineTempFiles(layout.Temp));
+        Assert.Empty(
+            Directory.EnumerateFileSystemEntries(
+                layout.UpscaledRoot,
+                ".miwu-delete-*",
+                SearchOption.AllDirectories
+            )
+        );
+        Assert.True(
+            HasLogEntry(
+                logger,
+                LogLevel.Information,
+                "Deleted superseded upscaled orphan file",
+                "passed strong verification",
+                "differing metadata/zip bytes no longer block deletion"
+            )
+        );
+        Assert.DoesNotContain(logger.Entries, entry =>
+            entry.Level == LogLevel.Warning && entry.Message.Contains("unusable pages")
+        );
+        Assert.DoesNotContain(logger.Entries, entry =>
+            entry.Level == LogLevel.Warning
+            && entry.Message.Contains("byte-identical", StringComparison.Ordinal)
+        );
+        Assert.False(HasLogEntry(logger, LogLevel.Warning, "Restored superseded upscaled source"));
+        var reloaded = await ctx
+            .Chapters.AsNoTracking()
+            .FirstAsync(c => c.Id == layout.Chapter.Id, ct);
+        Assert.True(reloaded.IsUpscaled);
+        Assert.Equal(layout.CanonicalRelative, reloaded.RelativePath);
+        Assert.Equal(1, await ctx.Chapters.CountAsync(ct));
+    }
+
+    private static byte[] LoadRealEncoderImageAsset(string fileName)
+    {
+        string path = Path.Combine(AppContext.BaseDirectory, "TestAssets", "RealImages", fileName);
+        Assert.True(File.Exists(path), $"missing real encoder image asset '{path}'");
+        return File.ReadAllBytes(path);
+    }
+
     [Fact]
     [Trait("Category", "Integration")]
     public async Task CheckIntegrity_SupersededUpscaledOrphan_RestoreRefusedBecauseSourceRecreated_LeavesDurableQuarantineTempAndPoisons()
@@ -22696,6 +22816,103 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             {
                 await batch.DisposeAsync();
             }
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task TryDeleteDuplicateFileGuarded_DuplicateOwnOriginalGuardRefusal_PopulatesReason()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using ApplicationDbContext ctx = _db.CreateContext();
+        string temp = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string notRoot = Path.Combine(temp, "orig");
+            string upscaledRoot = Path.Combine(temp, "up");
+            Directory.CreateDirectory(notRoot);
+            Directory.CreateDirectory(upscaledRoot);
+            Directory.CreateDirectory(Path.Combine(notRoot, "Series"));
+            Directory.CreateDirectory(Path.Combine(notRoot, "Old"));
+            var library = new Library
+            {
+                Name = "Lib",
+                NotUpscaledLibraryPath = notRoot,
+                UpscaledLibraryPath = upscaledRoot,
+            };
+            var manga = new Manga { PrimaryTitle = "Series", Library = library };
+            var ownerChapter = new Chapter
+            {
+                FileName = "Owner.cbz",
+                RelativePath = Path.Combine("Series", "Owner.cbz"),
+                Manga = manga,
+                IsUpscaled = false,
+            };
+            var otherChapter = new Chapter
+            {
+                FileName = "Ch1.cbz",
+                RelativePath = Path.Combine("Old", "Ch1.cbz"),
+                Manga = manga,
+                IsUpscaled = false,
+            };
+            manga.Chapters.Add(ownerChapter);
+            manga.Chapters.Add(otherChapter);
+            library.MangaSeries.Add(manga);
+            ctx.Libraries.Add(library);
+            await ctx.SaveChangesAsync(ct);
+
+            string sourcePath = Path.Combine(notRoot, "Series", "Ch1.cbz");
+            string preservedTargetPath = Path.Combine(notRoot, "Series", "Owner.cbz");
+            await File.WriteAllTextAsync(sourcePath, "other chapter original", ct);
+            await File.WriteAllTextAsync(preservedTargetPath, "owner original", ct);
+
+            var logger = new CapturingLogger<LibraryIntegrityChecker>();
+            LibraryIntegrityChecker checker = CreateChecker(ctx, new GenericFileSystem(), logger);
+
+            LibraryIntegrityChecker.GuardedArchiveDeleteOutcome outcome =
+                await checker.TryDeleteDuplicateFileGuardedWithOutcomeAsync(
+                    sourcePath,
+                    preservedTargetPath,
+                    ctx,
+                    library,
+                    null,
+                    ownerChapter.Id,
+                    sourceTargetsOwnOriginal: true,
+                    preservedTargetTargetsOwnOriginal: true,
+                    operation: "duplicate original path cleanup",
+                    cancellationToken: ct
+                );
+
+            Assert.False(outcome.Deleted);
+            Assert.False(outcome.Verified);
+            Assert.NotNull(outcome.Reason);
+            Assert.False(string.IsNullOrWhiteSpace(outcome.Reason));
+            Assert.Contains(
+                "candidate could not be proven safe",
+                outcome.Reason,
+                StringComparison.Ordinal
+            );
+            Assert.Contains(
+                $"owned by chapter {otherChapter.Id}",
+                outcome.Reason,
+                StringComparison.Ordinal
+            );
+            Assert.True(File.Exists(sourcePath));
+            Assert.Equal("other chapter original", await File.ReadAllTextAsync(sourcePath, ct));
+            Assert.True(File.Exists(preservedTargetPath));
+            Assert.Equal("owner original", await File.ReadAllTextAsync(preservedTargetPath, ct));
+            Assert.Contains(logger.Entries, entry =>
+                entry.Level == LogLevel.Warning
+                && entry.Message.Contains(
+                    "candidate could not be proven safe",
+                    StringComparison.Ordinal
+                )
+                && entry.Message.Contains(sourcePath, StringComparison.Ordinal)
+            );
         }
         finally
         {

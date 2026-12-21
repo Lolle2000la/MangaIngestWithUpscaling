@@ -5,10 +5,12 @@ using MangaIngestWithUpscaling.Shared.Constants;
 namespace MangaIngestWithUpscaling.Testing;
 
 /// <summary>
-/// Builds minimal structurally valid image payloads for every supported extension plus matching
-/// header-only, truncated and deliberately malformed variants. The bytes are not meant for a real
-/// decoder; they exercise <c>ChapterArchiveValidator</c>'s streamed structural and CRC32 checks
-/// without NetVips.
+/// Builds synthetic framing-only image payloads for every supported extension plus matching
+/// header-only, truncated and deliberately malformed variants. The bytes are deliberately not
+/// decodable by a real image decoder (synthetic headers/frames and opaque payload bytes): they
+/// exercise <c>ChapterArchiveValidator</c>'s streamed structural and CRC32 checks without
+/// NetVips. Real encoder-generated positive fixtures live under
+/// <c>TestAssets/RealImages</c> instead.
 /// </summary>
 internal static class StructuralImageFixtures
 {
@@ -259,6 +261,119 @@ internal static class StructuralImageFixtures
         bytes.AddRange([0x33, 0x44]);
         bytes.AddRange([0xFF, 0xD9]);
         return [.. bytes];
+    }
+
+    /// <summary>
+    /// Builds a structurally valid baseline JPEG whose entropy-coded scan is
+    /// <paramref name="entropyPayloadBytes"/> bytes long, containing regular non-FF data,
+    /// <c>FF00</c> byte stuffing and RST0-RST7 restart markers. Used to prove the validator reads
+    /// the payload in buffered chunks (bounded progress callbacks) rather than byte-at-a-time
+    /// stream reads. Like every fixture here it is framing-only and not decodable.
+    /// </summary>
+    public static byte[] JpegWithLargeEntropyPayload(int entropyPayloadBytes, byte variant = 0)
+    {
+        if (entropyPayloadBytes < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(entropyPayloadBytes));
+        }
+
+        var bytes = new List<byte>(entropyPayloadBytes + 64);
+        bytes.AddRange([0xFF, 0xD8]);
+        bytes.AddRange([0xFF, 0xFE, 0x00, 0x05, variant, 0x41, 0x42]);
+        bytes.AddRange([0xFF, 0xC0, 0x00, 0x11, 0x08, 0x00, 0x01, 0x00, 0x01, 0x03]);
+        bytes.AddRange([0x01, 0x11, 0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00]);
+        bytes.AddRange([0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00]);
+
+        int written = 0;
+        int phase = 0;
+        while (written < entropyPayloadBytes)
+        {
+            for (int i = 0; i < 8 && written < entropyPayloadBytes; i++)
+            {
+                bytes.Add((byte)(0x10 + ((written + variant) & 0x0F)));
+                written++;
+            }
+
+            if (written + 2 > entropyPayloadBytes)
+            {
+                while (written < entropyPayloadBytes)
+                {
+                    bytes.Add((byte)(0x10 + ((written + variant) & 0x0F)));
+                    written++;
+                }
+
+                break;
+            }
+
+            bytes.Add(0xFF);
+            bytes.Add((phase & 1) == 0 ? (byte)0x00 : (byte)(0xD0 + (phase % 8)));
+            written += 2;
+            phase++;
+        }
+
+        bytes.AddRange([0xFF, 0xD9]);
+        return [.. bytes];
+    }
+
+    /// <summary>
+    /// Baseline JPEG whose EOI marker prefix straddles the validator's 80 KiB read buffer
+    /// boundary: the 0xFF prefix is the last byte of the first buffered chunk (absolute offset
+    /// 81919) and the 0xD9 EOI code is the first byte of the second chunk (absolute offset
+    /// 81920). Strict validation only succeeds if the entropy scanner carries its pending marker
+    /// prefix across the buffer boundary.
+    /// </summary>
+    public static byte[] JpegWithEoiPrefixAcrossBufferBoundary(byte variant = 0)
+    {
+        const int entropyStartOffset = 38;
+        const int bufferSize = 81920;
+        var bytes = new List<byte>(bufferSize + 1);
+        AppendBaselineJpegHeaderWithSos(bytes, variant);
+        for (int offset = entropyStartOffset; offset < bufferSize - 1; offset++)
+        {
+            bytes.Add(0x11);
+        }
+
+        bytes.Add(0xFF); // absolute offset 81919: last byte of the first buffered chunk
+        bytes.Add(0xD9); // absolute offset 81920: EOI code, first byte of the second chunk
+        return [.. bytes];
+    }
+
+    /// <summary>
+    /// Baseline JPEG whose entropy scan carries a 0xFF prefix across an entirely 0xFF second
+    /// buffered chunk: the 0xFF at absolute offset 81919 is followed by 81920 bytes of 0xFF fill
+    /// (the whole second 80 KiB chunk, absolute offsets 81920..163839) and then the 0xD9 EOI code
+    /// at absolute offset 163840. Exercises the scanner's all-0xFF chunk branch while a pending
+    /// marker prefix is carried across buffer boundaries.
+    /// </summary>
+    public static byte[] JpegWithLongFillRunAcrossBufferBoundaries(byte variant = 0)
+    {
+        const int entropyStartOffset = 38;
+        const int bufferSize = 81920;
+        var bytes = new List<byte>(bufferSize * 2 + 1);
+        AppendBaselineJpegHeaderWithSos(bytes, variant);
+        for (int offset = entropyStartOffset; offset < bufferSize - 1; offset++)
+        {
+            bytes.Add(0x11);
+        }
+
+        bytes.Add(0xFF); // absolute offset 81919: last byte of the first buffered chunk
+        for (int index = 0; index < bufferSize; index++)
+        {
+            bytes.Add(0xFF); // second buffered chunk (offsets 81920..163839) all 0xFF fill
+        }
+
+        bytes.Add(0xD9); // absolute offset 163840: EOI code, first byte after the all-FF chunk
+        return [.. bytes];
+    }
+
+    private static void AppendBaselineJpegHeaderWithSos(List<byte> bytes, byte variant)
+    {
+        // SOI (2) + COM (7) + SOF0 (19) + SOS (10) = 38 bytes before entropy-coded data.
+        bytes.AddRange([0xFF, 0xD8]);
+        bytes.AddRange([0xFF, 0xFE, 0x00, 0x05, variant, 0x41, 0x42]);
+        bytes.AddRange([0xFF, 0xC0, 0x00, 0x11, 0x08, 0x00, 0x01, 0x00, 0x01, 0x03]);
+        bytes.AddRange([0x01, 0x11, 0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00]);
+        bytes.AddRange([0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00]);
     }
 
     public static byte[] Webp(byte variant = 0)

@@ -411,7 +411,7 @@ public class ChapterArchiveValidatorTests : IDisposable
     }
 
     [Fact]
-    public void TryValidateAllUsablePages_WhenGoodAndStructurallyCorruptPages_Fails()
+    public void TryValidateAllUsablePages_WhenGoodAndStructurallyMalformedPages_Fails()
     {
         string archivePath = CreateArchive(
             ("001.png", StructuralImageFixtures.Png(1)),
@@ -534,7 +534,8 @@ public class ChapterArchiveValidatorTests : IDisposable
     public void TryValidateAllUsablePages_WhenCanceledFromProgressCallback_ThrowsOperationCanceled()
     {
         using var cts = new CancellationTokenSource();
-        string archivePath = CreateArchive(("001.png", StructuralImageFixtures.Png(3)));
+        byte[] page = StructuralImageFixtures.Png(3);
+        string archivePath = CreateArchive(("001.png", page));
         long lastProgress = 0;
         int progressCalls = 0;
 
@@ -559,9 +560,81 @@ public class ChapterArchiveValidatorTests : IDisposable
             );
         });
 
-        Assert.True(progressCalls >= 2);
-        Assert.True(lastProgress >= 20);
+        // Progress is reported per buffered chunk: the whole small page arrives in one read
+        // batch, and cancellation raised from that callback still propagates.
+        Assert.Equal(1, progressCalls);
+        Assert.Equal(page.Length, lastProgress);
         Assert.True(File.Exists(archivePath));
+    }
+
+    [Fact]
+    public void TryValidateAllUsablePages_WhenJpegEntropyPayloadIsLarge_ReportsBoundedProgress()
+    {
+        const int entropyPayloadBytes = 1024 * 1024;
+        byte[] jpeg = StructuralImageFixtures.JpegWithLargeEntropyPayload(entropyPayloadBytes);
+        string archivePath = CreateArchive(("001.jpg", jpeg));
+        int progressCalls = 0;
+        long lastProgress = 0;
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            CancellationToken.None,
+            8 * 1024 * 1024,
+            8 * 1024 * 1024,
+            out string failureReason,
+            bytesRead =>
+            {
+                progressCalls++;
+                Assert.True(bytesRead > lastProgress);
+                lastProgress = bytesRead;
+            }
+        );
+
+        Assert.True(result, $"reason: {failureReason}");
+        Assert.Equal(string.Empty, failureReason);
+        Assert.Equal(jpeg.Length, lastProgress);
+        // A 1 MiB page spans at most ceil(length / 80 KiB) buffered chunks; byte-at-a-time
+        // stream reads would invoke progress once per byte (~1M calls).
+        Assert.InRange(progressCalls, 1, 32);
+    }
+
+    [Fact]
+    public void TryValidateAllUsablePages_WhenJpegEoiPrefixSplitsAcrossBufferBoundary_Passes()
+    {
+        const int bufferSize = 81920;
+        byte[] jpeg = StructuralImageFixtures.JpegWithEoiPrefixAcrossBufferBoundary();
+        Assert.Equal(bufferSize + 1, jpeg.Length);
+        Assert.Equal((byte)0xFF, jpeg[bufferSize - 1]);
+        Assert.Equal((byte)0xD9, jpeg[bufferSize]);
+        string archivePath = CreateArchive(("001.jpg", jpeg));
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            out string failureReason
+        );
+
+        Assert.True(result, $"reason: {failureReason}");
+        Assert.Equal(string.Empty, failureReason);
+    }
+
+    [Fact]
+    public void TryValidateAllUsablePages_WhenJpegEntropyCarriesPrefixAcrossAllFfChunk_Passes()
+    {
+        const int bufferSize = 81920;
+        byte[] jpeg = StructuralImageFixtures.JpegWithLongFillRunAcrossBufferBoundaries();
+        Assert.Equal(bufferSize * 2 + 1, jpeg.Length);
+        Assert.Equal((byte)0xFF, jpeg[bufferSize - 1]);
+        Assert.Equal(-1, jpeg.AsSpan(bufferSize, bufferSize).IndexOfAnyExcept((byte)0xFF));
+        Assert.Equal((byte)0xD9, jpeg[bufferSize * 2]);
+        string archivePath = CreateArchive(("001.jpg", jpeg));
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            out string failureReason
+        );
+
+        Assert.True(result, $"reason: {failureReason}");
+        Assert.Equal(string.Empty, failureReason);
     }
 
     [Fact]
@@ -859,6 +932,41 @@ public class ChapterArchiveValidatorTests : IDisposable
         Assert.False(result);
         Assert.Equal(
             "page entry '001.webp' is not a structurally valid WebP image: WebP chunk 'VP8L' extends past the end of the entry",
+            failureReason
+        );
+    }
+
+    [Fact]
+    public void TryValidateAllUsablePages_WhenAvifFtypDeclaresOnlyTwelveBytes_Fails()
+    {
+        // A 12-byte prefix (size + 'ftyp' + avif major brand) is enough for lenient format
+        // detection, but strict validation requires the ftyp box to carry the minor version and
+        // full payload; declared size 12 leaves only 4 payload bytes.
+        byte[] twelveByteFtyp =
+        [
+            0x00,
+            0x00,
+            0x00,
+            0x0C, // size = 12
+            0x66,
+            0x74,
+            0x79,
+            0x70, // ftyp
+            0x61,
+            0x76,
+            0x69,
+            0x66, // major brand avif
+        ];
+        string archivePath = CreateArchive(("001.avif", twelveByteFtyp));
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            out string failureReason
+        );
+
+        Assert.False(result);
+        Assert.Equal(
+            "page entry '001.avif' is not a structurally valid AVIF image: ftyp box is too small to carry a major brand and minor version",
             failureReason
         );
     }

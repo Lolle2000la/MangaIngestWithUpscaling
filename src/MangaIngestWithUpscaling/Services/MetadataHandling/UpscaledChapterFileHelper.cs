@@ -1175,14 +1175,18 @@ public static class UpscaledChapterFileHelper
     /// Strongly verifies that the existing upscaled archive at <paramref name="targetPath" /> can
     /// be adopted as <paramref name="chapter" />'s upscaled archive: expected canonical path,
     /// metadata (series, title, number), a valid recognized <c>upscaler.json</c> profile marker,
-    /// page stems matching the original archive, and a strict usable-page payload check over the
-    /// target archive (every supported image entry non-empty, completely readable within the
-    /// shared entry/archive size bounds, matching its central-directory CRC32, and structurally
-    /// valid for its extension; non-image entries are skipped and no full image decode is
-    /// performed). Cheap metadata and profile-marker checks run before page stems and the
-    /// streamed payload/CRC validation; <paramref name="cancellationToken" /> is observed
-    /// throughout and cancellation propagates as <see cref="OperationCanceledException"/>. Any
-    /// failure preserves the target and returns the precise reason.
+    /// page stems matching the original archive, target ownership/protected-original distinctness,
+    /// and a strict structural page check over the target archive (bounded streamed ZIP
+    /// central-directory CRC32 over every supported image entry plus recognized image container
+    /// framing: non-empty, completely readable within the shared entry/archive size bounds, CRC32
+    /// matching, and structurally valid for its extension; non-image entries are skipped and at
+    /// least one supported image page must exist). This is not a codec/image decode or semantic
+    /// pixel validation: a structurally framed payload whose ZIP CRC32 matches can still pass
+    /// when its inner codec data is corrupt. Cheap metadata and profile-marker checks run before
+    /// page stems and the streamed structural/CRC validation; <paramref name="cancellationToken" />
+    /// is observed throughout and cancellation propagates as
+    /// <see cref="OperationCanceledException"/>. Any failure preserves the target and returns
+    /// the precise reason.
     /// </summary>
     internal static async Task<(bool Verified, string? Reason)> TryVerifyAdoptableTargetAsync(
         IFileSystem fileSystem,
@@ -1425,7 +1429,7 @@ public static class UpscaledChapterFileHelper
             }
 
             // Cheap checks first: the profile marker is a small metadata entry, while page-stem
-            // enumeration and strict payload/CRC validation decompress every image entry.
+            // enumeration and strict structural/CRC validation decompress every image entry.
             cancellationToken.ThrowIfCancellationRequested();
             if (!TryReadUpscalerProfileMarker(targetPath, out _, out string markerFailure))
             {
@@ -1474,12 +1478,17 @@ public static class UpscaledChapterFileHelper
                 return (false, failureReason);
             }
 
-            // Page stems alone do not prove the target holds usable image bytes: a valid
-            // ComicInfo/upscaler.json archive with empty, corrupt, truncated or non-image page
-            // entries must fail closed and never authorize adopting the target (or deleting a
-            // source in callers that treat verification as permission to clean up). The strict
-            // check streams every supported image entry, verifies its structural framing and
-            // central-directory CRC32 within the shared size bounds, and honours cancellation.
+            // Page stems alone do not prove the target holds structurally usable image bytes: a
+            // valid ComicInfo/upscaler.json archive with empty, unreadable, truncated-stream,
+            // CRC32-mismatched, unrecognized-magic, malformed-framing or oversized page entries
+            // must fail closed and never authorize adopting the target (or deleting a source in
+            // callers that treat verification as permission to clean up). The strict check
+            // streams every supported image entry, verifies its container/frame structure and
+            // central-directory CRC32 within the shared size bounds, and honors cancellation.
+            // It does not decode image data or validate pixels, so a corrupt inner codec payload
+            // with valid framing and a matching CRC32 can pass; deletion safety rests on this
+            // check combined with target metadata/ownership, the expected canonical path, page
+            // stems, size bounds, and distinctness from the preserved original archive.
             cancellationToken.ThrowIfCancellationRequested();
             if (
                 !ChapterArchiveValidator.TryValidateAllUsablePages(

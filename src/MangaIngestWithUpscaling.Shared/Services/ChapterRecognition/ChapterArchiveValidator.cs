@@ -22,9 +22,12 @@ public enum ChapterArchiveValidationResult
 }
 
 /// <summary>
-/// Structural checks for chapter archives. Validation is structural only: it never performs a full
-/// image decode (no NetVips/libvips decode), it checks signatures, required structural framing,
-/// decompressed length, and the ZIP CRC32 of the decompressed bytes.
+/// Structural checks for chapter archives. Validation is structural only: it never decodes image
+/// data (no NetVips/libvips decode) and performs no semantic pixel validation. It combines a
+/// bounded, streamed ZIP central-directory CRC32 check with a recognized image
+/// container/framing check and requires at least one supported page. A payload whose container
+/// framing is valid and whose ZIP CRC32 matches can still pass when its inner codec data is
+/// corrupt.
 /// </summary>
 /// <remarks>
 /// A structurally valid ZIP can still hold no page a reader could open. Non-image entries
@@ -34,12 +37,13 @@ public enum ChapterArchiveValidationResult
 public static partial class ChapterArchiveValidator
 {
     /// <summary>
-    /// Lenient, fail-open structural check for ingest-time screening: determines whether the archive
+    /// Lenient, fail-open header screening for ingest-time use: determines whether the archive
     /// at <paramref name="archivePath"/> contains at least one usable image page: an entry with a
-    /// supported image extension, a non-zero uncompressed length, and content the magic-byte detector
-    /// recognises as an image. It only inspects headers, ignores other pages, does not check CRC32 or
-    /// full structure, skips non-image entries, and reports an unreadable archive/page as
-    /// <see cref="ChapterArchiveValidationResult.Unreadable"/> so callers fail open.
+    /// supported image extension, a non-zero uncompressed length, and content the magic-byte
+    /// detector recognises as an image. It only inspects headers, ignores other pages, does not
+    /// check CRC32 or full container framing, skips non-image entries, and reports an unreadable
+    /// archive/page as <see cref="ChapterArchiveValidationResult.Unreadable"/> so callers fail
+    /// open.
     /// </summary>
     /// <param name="archivePath">Path to the archive to inspect.</param>
     public static ChapterArchiveValidationResult Validate(string archivePath)
@@ -83,30 +87,32 @@ public static partial class ChapterArchiveValidator
     }
 
     /// <summary>
-    /// Strict positive validation for callers that are about to trust an archive as a preserved or
-    /// canonical copy. Unlike <see cref="Validate" /> (which is lenient and fails open), every entry
-    /// with a supported image extension must be non-empty, completely readable within the shared
-    /// entry/archive size ceilings, pass a streamed standard IEEE CRC32 check against the central
-    /// directory, and pass a format-specific structural check for the extension's
-    /// <see cref="ImageFormat"/> (signature, required headers/chunks/boxes and framing). Non-image
-    /// entries such as <c>ComicInfo.xml</c> and <c>upscaler.json</c> are skipped, and at least one
-    /// supported image page must exist. No full image decode is performed; validation is structural
-    /// and CRC32 only. Any empty/truncated/corrupt/unrecognised/missing-header/oversized page fails
-    /// closed, and cancellation propagates as <see cref="OperationCanceledException"/> rather than a
-    /// false result.
+    /// Strict positive structural validation for callers that are about to trust an archive as a
+    /// preserved or canonical copy. Unlike <see cref="Validate" /> (which is lenient and fails
+    /// open), every entry with a supported image extension must be non-empty, completely readable
+    /// within the shared entry/archive size ceilings, pass a streamed standard IEEE CRC32 check
+    /// against the central directory, and pass a format-specific container/framing check for the
+    /// extension's <see cref="ImageFormat"/> (signature, required headers/chunks/boxes and
+    /// framing). Non-image entries such as <c>ComicInfo.xml</c> and <c>upscaler.json</c> are
+    /// skipped, and at least one supported image page must exist. No full image decode or semantic
+    /// pixel validation is performed: a payload whose container framing is valid and whose ZIP
+    /// CRC32 matches can still pass even when its inner codec data is corrupt. Empty/unreadable
+    /// entries, truncated streams, CRC32 mismatches, unrecognized magic, malformed framing and
+    /// oversized entries fail closed, and cancellation propagates as
+    /// <see cref="OperationCanceledException"/> rather than a false result.
     /// </summary>
     /// <param name="archivePath">Path to the archive to inspect.</param>
     /// <param name="failureReason">
     /// Empty on success; otherwise a precise reason naming the offending page entry.</param>
-    /// <returns>True only when every supported image entry passed the strict payload check.</returns>
+    /// <returns>True only when every supported image entry passed the strict structural check.</returns>
     public static bool TryValidateAllUsablePages(string archivePath, out string failureReason) =>
         TryValidateAllUsablePages(archivePath, CancellationToken.None, out failureReason);
 
     /// <summary>
     /// Strict positive validation with cancellation. See
     /// <see cref="TryValidateAllUsablePages(string, out string)"/> for the checks; cancellation is
-    /// observed before opening and on every decompressed read chunk and propagates as
-    /// <see cref="OperationCanceledException"/>.
+    /// observed before opening, on each entry, and per buffered decompression chunk (not per
+    /// byte) and propagates as <see cref="OperationCanceledException"/>.
     /// </summary>
     public static bool TryValidateAllUsablePages(
         string archivePath,
@@ -124,9 +130,10 @@ public static partial class ChapterArchiveValidator
     /// <summary>
     /// Internal entry point used by tests to exercise small size ceilings and progress-driven
     /// cancellation without large allocations. Validates limits before reading, reports cumulative
-    /// decompressed bytes read per chunk through <paramref name="pageValidationProgress"/>, checks
-    /// cancellation on every read iteration, and enforces both the per-entry and cumulative declared
-    /// and actual decompressed byte ceilings.
+    /// decompressed bytes fetched from the stream per buffered read chunk through
+    /// <paramref name="pageValidationProgress"/>, checks cancellation per buffered chunk and
+    /// before opening, and enforces both the per-entry and cumulative declared and actual
+    /// decompressed byte ceilings.
     /// </summary>
     internal static bool TryValidateAllUsablePages(
         string archivePath,
@@ -158,7 +165,7 @@ public static partial class ChapterArchiveValidator
         try
         {
             using ZipArchive archive = ZipFile.OpenRead(archivePath);
-            byte[] scratch = new byte[PageReadBufferSize];
+            byte[] readBuffer = new byte[PageReadBufferSize];
             int pageCount = 0;
             long archiveBytes = 0;
             foreach (ZipArchiveEntry entry in archive.Entries)
@@ -219,7 +226,7 @@ public static partial class ChapterArchiveValidator
                         archiveBytesBeforeEntry,
                         cancellationToken,
                         pageValidationProgress,
-                        scratch
+                        readBuffer
                     );
                     ValidateImageStructure(format, reader);
                     reader.DrainRemaining();

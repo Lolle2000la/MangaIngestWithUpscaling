@@ -4007,6 +4007,77 @@ public class UpscaledChapterFileHelperTests : IDisposable
         Assert.True(File.Exists(targetPath));
     }
 
+    public static IEnumerable<object[]> RealEncoderImageAssets =>
+        [
+            new object[] { "real.png", ".png" },
+            new object[] { "real-baseline.jpg", ".jpg" },
+            new object[] { "real-progressive.jpg", ".jpg" },
+            new object[] { "real.webp", ".webp" },
+            new object[] { "real-animated.webp", ".webp" },
+            new object[] { "real.avif", ".avif" },
+            new object[] { "real.tiff", ".tiff" },
+            new object[] { "real.bmp", ".bmp" },
+        ];
+
+    [Theory]
+    [MemberData(nameof(RealEncoderImageAssets))]
+    [Trait("Category", "Unit")]
+    public async Task TryVerifyAdoptableTargetAsync_WhenTargetIsRealEncoderOutput_Passes(
+        string assetFileName,
+        string extension
+    )
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        byte[] realAssetBytes = LoadRealImageAsset(assetFileName);
+        Assert.NotEmpty(realAssetBytes);
+
+        var fileSystem = new GenericFileSystem();
+        var metadataHandling = CreateRealMetadataHandling();
+        (
+            Chapter chapter,
+            string originalPath,
+            string sourcePath,
+            string targetPath,
+            string upscaledRoot
+        ) = CreateAdoptionScenario("New Series", ["Old Series"]);
+
+        CreateAssetCbz(
+            originalPath,
+            "001.png",
+            LoadRealImageAsset("real.png"),
+            ComicInfoXml("Old Series", "Chapter 1", "1")
+        );
+        CreateAssetCbz(
+            targetPath,
+            $"001{extension}",
+            realAssetBytes,
+            ComicInfoXml("New Series", "Chapter 1", "1"),
+            ValidUpscalerJson
+        );
+
+        OriginalArchiveIndex protectedOriginals = OriginalArchiveIndex.FromEntries(
+            [new OriginalArchiveEntry(chapter.Id, originalPath)],
+            libraryRoots: [Path.Combine(_tempDir, "not_upscaled"), upscaledRoot]
+        );
+
+        (bool verified, string? reason) =
+            await UpscaledChapterFileHelper.TryVerifyAdoptableTargetAsync(
+                fileSystem,
+                metadataHandling,
+                _logger,
+                chapter,
+                sourcePath,
+                targetPath,
+                "New Series",
+                ["Old Series"],
+                ct,
+                protectedOriginals: protectedOriginals
+            );
+
+        Assert.True(verified, $"real encoder output '{assetFileName}' should verify: {reason}");
+        Assert.Null(reason);
+    }
+
     private OriginalArchiveIndex CreateVersionedIndex() =>
         OriginalArchiveIndex.FromEntries([], libraryRoots: [_tempDir]);
 
@@ -4056,6 +4127,40 @@ public class UpscaledChapterFileHelperTests : IDisposable
         }
 
         return new XDocument(root).ToString(SaveOptions.DisableFormatting);
+    }
+
+    private static byte[] LoadRealImageAsset(string fileName)
+    {
+        string path = Path.Combine(AppContext.BaseDirectory, "TestAssets", "RealImages", fileName);
+        Assert.True(File.Exists(path), $"missing real encoder image asset '{path}'");
+        return File.ReadAllBytes(path);
+    }
+
+    private static void CreateAssetCbz(
+        string path,
+        string pageName,
+        byte[] pageBytes,
+        string comicInfoXml,
+        string? upscalerJson = null
+    )
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        using FileStream stream = File.Create(path);
+        using var archive = new ZipArchive(stream, ZipArchiveMode.Create);
+
+        void WriteEntry(string name, byte[] content)
+        {
+            ZipArchiveEntry entry = archive.CreateEntry(name);
+            using Stream entryStream = entry.Open();
+            entryStream.Write(content);
+        }
+
+        WriteEntry(pageName, pageBytes);
+        WriteEntry("ComicInfo.xml", Encoding.UTF8.GetBytes(comicInfoXml));
+        if (upscalerJson is not null)
+        {
+            WriteEntry("upscaler.json", Encoding.UTF8.GetBytes(upscalerJson));
+        }
     }
 
     private static void CreateCbz(

@@ -267,6 +267,107 @@ public class ImageConstantsTests
     }
 
     [Fact]
+    public void DetectImageFormatFromHeader_DetectsAvifMajorBrandFromTwelveBytePrefix()
+    {
+        // Only the 8-byte box header plus the 4-byte major brand are present; declared box size
+        // is a valid 16 bytes (within the cap), so lenient detection accepts the major brand.
+        byte[] twelveBytePrefix =
+        [
+            0x00,
+            0x00,
+            0x00,
+            0x10, // size = 16
+            0x66,
+            0x74,
+            0x79,
+            0x70, // ftyp
+            0x61,
+            0x76,
+            0x69,
+            0x66, // major brand avif
+        ];
+
+        var result = ImageConstants.DetectImageFormatFromHeader(twelveBytePrefix);
+
+        Assert.Equal(ImageFormat.Avif, result);
+    }
+
+    [Fact]
+    public void DetectImageFormatFromHeader_DetectsAvifWithExtendedSizeFtyp()
+    {
+        byte[] avif = StructuralImageFixtures.AvifWithExtendedSizeFtyp();
+
+        Assert.Equal(ImageFormat.Avif, ImageConstants.DetectImageFormatFromHeader(avif));
+        using var stream = new MemoryStream(avif);
+        Assert.Equal(ImageFormat.Avif, ImageConstants.DetectImageFormatFromStream(stream));
+    }
+
+    [Fact]
+    public void DetectImageFormatFromHeader_DetectsAvifWithZeroSizeFtyp()
+    {
+        // size == 0 means the ftyp box runs to the end of the available bytes.
+        byte[] zeroSizeFtyp =
+        [
+            0x00,
+            0x00,
+            0x00,
+            0x00, // size = 0 (to end)
+            0x66,
+            0x74,
+            0x79,
+            0x70, // ftyp
+            0x6D,
+            0x69,
+            0x66,
+            0x31, // major brand mif1
+            0x00,
+            0x00,
+            0x00,
+            0x00, // minor version
+            0x61,
+            0x76,
+            0x69,
+            0x66, // compatible brand avif
+        ];
+
+        Assert.Equal(ImageFormat.Avif, ImageConstants.DetectImageFormatFromHeader(zeroSizeFtyp));
+        using var stream = new MemoryStream(zeroSizeFtyp);
+        Assert.Equal(ImageFormat.Avif, ImageConstants.DetectImageFormatFromStream(stream));
+    }
+
+    [Theory]
+    [InlineData(ImageConstants.MaxFtypBoxBytes - 4, ImageFormat.Avif)]
+    [InlineData(ImageConstants.MaxFtypBoxBytes, null)]
+    public void DetectImageFormatFromHeader_ScansFtypBrandsOnlyWithinCap(
+        int avifBrandOffset,
+        ImageFormat? expected
+    )
+    {
+        // Declared ftyp size exceeds the 64 KiB cap. Compatible brands scan stops at the cap, so
+        // a brand slot just inside it (absolute offset 65532) is seen and one at the cap boundary
+        // (65536) is not.
+        const int declaredBoxSize = ImageConstants.MaxFtypBoxBytes + 8;
+        int length = avifBrandOffset + 4;
+        byte[] bytes = new byte[length];
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(
+            bytes.AsSpan(0, 4),
+            (uint)declaredBoxSize
+        );
+        System.Text.Encoding.ASCII.GetBytes("ftyp").CopyTo(bytes, 4);
+        System.Text.Encoding.ASCII.GetBytes("mif1").CopyTo(bytes, 8);
+        for (int offset = 16; offset + 4 <= length; offset += 4)
+        {
+            System.Text.Encoding.ASCII.GetBytes("mif1").CopyTo(bytes, offset);
+        }
+
+        System.Text.Encoding.ASCII.GetBytes("avif").CopyTo(bytes, avifBrandOffset);
+
+        var result = ImageConstants.DetectImageFormatFromHeader(bytes);
+
+        Assert.Equal(expected, result);
+    }
+
+    [Fact]
     public void DetectImageFormatFromHeader_ReturnsNullForUnknownFormat()
     {
         byte[] unknownHeader = [0x00, 0x00, 0x00, 0x00];

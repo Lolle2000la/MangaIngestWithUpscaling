@@ -15,6 +15,12 @@ public static class ImageConstants
     public const int MaxFtypBoxBytes = 64 * 1024;
 
     /// <summary>
+    /// Sentinel size for an ISO-BMFF box whose 32-bit size field is zero: the box extends to the
+    /// end of the file/stream (bounded by <see cref="MaxFtypBoxBytes"/> when parsing <c>ftyp</c>).
+    /// </summary>
+    internal const long IsobmffBoxSizeToEndOfFile = long.MaxValue;
+
+    /// <summary>
     /// Accepted extension to canonical format. Aliases (.jpeg/.jpg, .tif/.tiff) share a format.
     /// </summary>
     internal static readonly IReadOnlyDictionary<string, ImageFormat> FormatByExtension =
@@ -149,10 +155,15 @@ public static class ImageConstants
     /// Detects the image format from the file header bytes.
     /// </summary>
     /// <param name="fileBytes">
-    /// The leading bytes of the file. For ISO-BMFF the span is parsed up to the declared ftyp box
-    /// size (or its end when that size is available), so an AVIF whose avif/avis brand is only a
-    /// compatible brand anywhere in a moderately sized ftyp box is detected without scanning past
-    /// the box.
+    /// The leading bytes of the file. For ISO-BMFF the <c>ftyp</c> box header is parsed with the
+    /// shared bounded parser: size 1 selects the 64-bit largesize field, size 0 means the box runs
+    /// to the end of the span, and a 4-byte major brand at the header end (<c>avif</c>/<c>avis</c>)
+    /// is recognized from as little as a 12-byte <c>size + 'ftyp' + majorBrand</c> prefix when the
+    /// declared box is otherwise valid. Compatible brands are scanned every 4 bytes after the
+    /// 4-byte minor version, bounded by the declared box size, the supplied span and
+    /// <see cref="MaxFtypBoxBytes"/>. A declared size past the cap still allows brands inside the
+    /// first 64 KiB to be recognized here; the strict streamed validator rejects such an oversized
+    /// <c>ftyp</c> box.
     /// </param>
     /// <returns>The detected format, or null if the format is not recognized</returns>
     public static ImageFormat? DetectImageFormatFromHeader(ReadOnlySpan<byte> fileBytes)
@@ -162,7 +173,7 @@ public static class ImageConstants
             return magicFormat;
 
         // AVIF: ISO-BMFF ftyp box. The box parser bounds its compatible-brand scan by the declared
-        // box size, so bytes after the box cannot produce a false positive.
+        // box size (and the cap), so bytes after the box cannot produce a false positive.
         if (fileBytes.Length >= 12 && IsFtypBoxType(fileBytes.Slice(4, 4)))
             return DetectAvifFormatInFtypSpan(fileBytes);
 
@@ -171,9 +182,11 @@ public static class ImageConstants
 
     /// <summary>
     /// Detects the image format from a readable stream, leaving its position advanced only by the
-    /// bytes inspected. AVIF detection reads at most <see cref="MaxFtypBoxBytes"/> bytes of the
-    /// declared ftyp box, so compatible brands beyond the old 64-byte sniffing window are covered
-    /// without allowing an unbounded read.
+    /// bytes inspected. AVIF detection uses the shared bounded <c>ftyp</c> parser: a 12-byte
+    /// prefix can recognize an <c>avif</c>/<c>avis</c> major brand, and otherwise at most
+    /// <see cref="MaxFtypBoxBytes"/> bytes of the declared <c>ftyp</c> box are read (or the box's
+    /// declared size when smaller) so compatible brands beyond the old 64-byte sniffing window are
+    /// covered without allowing an unbounded read.
     /// </summary>
     /// <param name="stream">Stream positioned at the start of the file bytes.</param>
     /// <returns>The detected format, or null if the format is not recognized</returns>
@@ -195,34 +208,32 @@ public static class ImageConstants
             return null;
 
         uint size32 = ReadUInt32BigEndian(prefix[..4]);
-        long declaredSize;
+        ulong largeSize = 0;
         if (size32 == 1)
         {
             if (prefixLength < 16)
                 return null;
 
-            ulong largeSize = ReadUInt64BigEndian(prefix.Slice(8, 8));
-            if (largeSize < 16 || largeSize > long.MaxValue)
-                return null;
+            largeSize = ReadUInt64BigEndian(prefix.Slice(8, 8));
+        }
 
-            declaredSize = (long)largeSize;
-        }
-        else if (size32 == 0)
-        {
-            // A zero size runs to EOF; the cap keeps the read bounded.
-            declaredSize = long.MaxValue;
-        }
-        else
-        {
-            declaredSize = size32;
-            if (declaredSize < 12)
-                return null;
-        }
+        if (
+            !TryInterpretIsobmffBoxSize(
+                size32,
+                largeSize,
+                out long declaredSize,
+                out int headerSize
+            )
+        )
+            return null;
 
         int boxReadLimit =
-            declaredSize == long.MaxValue
+            declaredSize == IsobmffBoxSizeToEndOfFile
                 ? MaxFtypBoxBytes
                 : (int)Math.Min(declaredSize, MaxFtypBoxBytes);
+        if (boxReadLimit <= headerSize)
+            return null;
+
         int bufferSize = Math.Max(prefixLength, boxReadLimit);
         byte[] buffer = ArrayPool<byte>.Shared.Rent(bufferSize);
         try
@@ -321,66 +332,104 @@ public static class ImageConstants
         return null;
     }
 
+    /// <summary>
+    /// Interprets an ISO-BMFF box header size field: a 32-bit size of 1 selects the 64-bit
+    /// <paramref name="largeSize"/> field, a size of 0 runs to the end of the file/stream
+    /// (<see cref="IsobmffBoxSizeToEndOfFile"/>) and any other value is the box size. Returns false
+    /// only when the 64-bit largesize is invalid (below its 16-byte header or above
+    /// <see cref="long.MaxValue"/>); callers enforce framing, fit and cap bounds themselves.
+    /// </summary>
+    internal static bool TryInterpretIsobmffBoxSize(
+        uint size32,
+        ulong largeSize,
+        out long declaredBoxSize,
+        out int headerSize
+    )
+    {
+        if (size32 == 1)
+        {
+            if (largeSize < 16 || largeSize > long.MaxValue)
+            {
+                declaredBoxSize = 0;
+                headerSize = 0;
+                return false;
+            }
+
+            declaredBoxSize = (long)largeSize;
+            headerSize = 16;
+            return true;
+        }
+
+        if (size32 == 0)
+        {
+            declaredBoxSize = IsobmffBoxSizeToEndOfFile;
+            headerSize = 8;
+            return true;
+        }
+
+        declaredBoxSize = size32;
+        headerSize = 8;
+        return true;
+    }
+
+    /// <summary>
+    /// Scans the brands of an ISO-BMFF <c>ftyp</c> box for an AVIF brand (<c>avif</c> or
+    /// <c>avis</c>). <paramref name="brands"/> starts immediately after the box header (at the
+    /// 4-byte major brand) and must already be bounded by the caller to the declared box size,
+    /// the available bytes and <see cref="MaxFtypBoxBytes"/>.
+    /// </summary>
+    /// <remarks>
+    /// The major brand is checked whenever its 4 bytes are present, so a 12-byte
+    /// <c>size + 'ftyp' + majorBrand</c> prefix is enough to recognize an AVIF major brand.
+    /// Compatible brands follow the 4-byte minor version in 4-byte slots, starting 8 bytes after
+    /// the major brand.
+    /// </remarks>
+    internal static bool FtypBrandsContainAvifBrand(ReadOnlySpan<byte> brands)
+    {
+        if (brands.Length >= 4 && IsAvifBrand(brands[..4]))
+            return true;
+
+        for (int offset = 8; offset + 4 <= brands.Length; offset += 4)
+        {
+            if (IsAvifBrand(brands.Slice(offset, 4)))
+                return true;
+        }
+
+        return false;
+    }
+
     private static ImageFormat? DetectAvifFormatInFtypSpan(ReadOnlySpan<byte> bytes)
     {
         if (bytes.Length < 12 || !IsFtypBoxType(bytes.Slice(4, 4)))
             return null;
 
         uint size32 = ReadUInt32BigEndian(bytes[..4]);
-        long declaredBoxSize;
-        int headerSize;
-        if (size32 == 1)
-        {
-            if (bytes.Length < 16)
-                return null;
+        ulong largeSize = 0;
+        if (size32 == 1 && bytes.Length >= 16)
+            largeSize = ReadUInt64BigEndian(bytes.Slice(8, 8));
 
-            ulong largeSize = ReadUInt64BigEndian(bytes.Slice(8, 8));
-            if (largeSize < 16 || largeSize > long.MaxValue)
-                return null;
+        if (
+            !TryInterpretIsobmffBoxSize(
+                size32,
+                largeSize,
+                out long declaredBoxSize,
+                out int headerSize
+            )
+        )
+            return null;
 
-            declaredBoxSize = (long)largeSize;
-            headerSize = 16;
-        }
-        else if (size32 == 0)
-        {
-            declaredBoxSize = long.MaxValue;
-            headerSize = 8;
-        }
-        else
-        {
-            declaredBoxSize = size32;
-            headerSize = 8;
-            if (declaredBoxSize < headerSize + 4)
-                return null;
-        }
+        // Scan only inside the declared ftyp box, the supplied bytes and the 64 KiB cap. A
+        // declared size past the cap still allows the major brand (and any compatible brand
+        // inside the first 64 KiB) to be detected; the strict streaming validator rejects the
+        // box as oversized.
+        long limit = Math.Min(Math.Min((long)bytes.Length, declaredBoxSize), MaxFtypBoxBytes);
+        if (limit <= headerSize)
+            return null;
 
-        // ISO-BMFF ftyp layout: header (8 bytes, or 16 with a 64-bit largesize), major brand
-        // (4 bytes), minor version (4 bytes), then 4-byte compatible brands.
-        int majorBrandOffset = headerSize;
-        if (majorBrandOffset + 4 <= bytes.Length)
-        {
-            if (declaredBoxSize == long.MaxValue || declaredBoxSize >= majorBrandOffset + 4L)
-            {
-                if (IsAvifBrand(bytes.Slice(majorBrandOffset, 4)))
-                    return ImageFormat.Avif;
-            }
-        }
-
-        long brandsStart = headerSize + 8L;
-        long scanEnd =
-            declaredBoxSize == long.MaxValue
-                ? bytes.Length
-                : Math.Min(declaredBoxSize, bytes.Length);
-        for (long offset = brandsStart; offset + 4 <= scanEnd; offset += 4)
-        {
-            if (IsAvifBrand(bytes.Slice((int)offset, 4)))
-                return ImageFormat.Avif;
-        }
-
-        return null;
+        return FtypBrandsContainAvifBrand(bytes[headerSize..(int)limit]) ? ImageFormat.Avif : null;
     }
 
-    private static bool IsFtypBoxType(ReadOnlySpan<byte> boxType) =>
+    internal static bool IsFtypBoxType(ReadOnlySpan<byte> boxType) =>
         boxType.Length == 4
         && boxType[0] == 0x66 // f
         && boxType[1] == 0x74 // t
