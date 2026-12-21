@@ -24,7 +24,20 @@ public record MergeInfo(
     FoundChapter MergedChapter,
     List<OriginalChapterPart> OriginalParts,
     string BaseChapterNumber
-);
+)
+{
+    /// <summary>
+    ///     Identifier of the database chapter row that became the merged target, when the planner
+    ///     chose a reused or existing row. Null for legacy callers that only know the first part.
+    /// </summary>
+    public int? TargetChapterId { get; init; }
+
+    /// <summary>
+    ///     True when the merge cleared upscaled state and the coordinator recorded the required
+    ///     full-upscale requeue in the durable journal and recovery handler.
+    /// </summary>
+    public bool UpscaledCleared { get; init; }
+}
 
 public interface IChapterPartMerger
 {

@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
+using MangaIngestWithUpscaling.Services.ChapterMerging;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using Microsoft.EntityFrameworkCore;
 
@@ -32,6 +33,67 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
     private readonly ConcurrentDictionary<string, RootFilenameEntry> _rootFilenameIndexes = new(
         StringComparer.Ordinal
     );
+
+    private sealed record JournalFilesCacheEntry(long MutationVersion, IReadOnlyList<string> Files);
+
+    private readonly ConcurrentDictionary<string, JournalFilesCacheEntry> _journalFilesByRoot = new(
+        StringComparer.Ordinal
+    );
+
+    /// <summary>
+    ///     Returns the merge/revert journal files under <paramref name="root" />, reusing the cached
+    ///     enumeration only while the root's published library mutation version is unchanged. A
+    ///     negative result is still the fast path that avoids a recursive walk per orphan/chapter, but
+    ///     a merge/revert that commits (or a recovery that deletes a journal) advances the version and
+    ///     invalidates the cached negative or stale positive result.
+    /// </summary>
+    public IReadOnlyList<string> GetJournalFilesForRoot(string? root)
+    {
+        if (string.IsNullOrWhiteSpace(root))
+        {
+            return [];
+        }
+
+        string key = NormalizeRootKey(root);
+        long version = CurrentMutationVersion(root);
+        if (
+            _journalFilesByRoot.TryGetValue(key, out JournalFilesCacheEntry? cached)
+            && cached.MutationVersion == version
+        )
+        {
+            return cached.Files;
+        }
+
+        IReadOnlyList<string> files = ChapterMergeJournal.EnumerateJournalFiles(root);
+        _journalFilesByRoot[key] = new JournalFilesCacheEntry(version, files);
+        return files;
+    }
+
+    private static long CurrentMutationVersion(string root)
+    {
+        IReadOnlyDictionary<string, long> versions =
+            LibraryArchiveMutationGate.GetMutationVersions([root]);
+        long sum = 0;
+        foreach (long value in versions.Values)
+        {
+            sum += value;
+        }
+
+        return sum;
+    }
+
+    public bool HasJournalFilesUnderAnyRoot(IEnumerable<string?> roots)
+    {
+        foreach (string? root in roots)
+        {
+            if (GetJournalFilesForRoot(root).Count > 0)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     private readonly ConcurrentDictionary<
         int,
@@ -127,6 +189,7 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
         _safetySurfaces.Clear();
         _resolvedRoots.Clear();
         _rootFilenameIndexes.Clear();
+        _journalFilesByRoot.Clear();
         _candidateOwnershipSnapshots.Clear();
     }
 
@@ -145,6 +208,7 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
         _safetySurfaces.Clear();
         _resolvedRoots.Clear();
         _rootFilenameIndexes.Clear();
+        _journalFilesByRoot.Clear();
         _candidateOwnershipSnapshots.Clear();
     }
 
@@ -695,6 +759,8 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
 
     public void InvalidateFilenameIndexesForPaths(params string?[] paths)
     {
+        // A path mutation may create or remove a journal (journal files are siblings of targets).
+        _journalFilesByRoot.Clear();
         RootFilenameEntry[] entries = SnapshotFilenameEntries();
         foreach (RootFilenameEntry entry in entries)
         {
@@ -1095,6 +1161,7 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
             cached.Invalidate();
         }
 
+        _journalFilesByRoot.Clear();
         _candidateOwnershipSnapshots.Clear();
     }
 

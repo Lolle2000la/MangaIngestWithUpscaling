@@ -2,6 +2,7 @@ using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
+using MangaIngestWithUpscaling.Services.ChapterMerging;
 using MangaIngestWithUpscaling.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using Microsoft.EntityFrameworkCore;
@@ -81,13 +82,31 @@ public class RenameUpscaledChaptersSeriesTask : BaseTask, IChapterTask
             throw new InvalidOperationException(message);
         }
 
+        Library currentLibrary = chapter.Manga.Library;
+        IChapterMergePostCommitRecoveryService? postCommitRecovery =
+            services.GetService<IChapterMergePostCommitRecoveryService>();
+        ChapterMergePendingRecoverySummary journalRecovery =
+            await ChapterMergePendingRecovery.RecoverLibraryAsync(
+                dbContext,
+                currentLibrary,
+                logger,
+                cancellationToken,
+                postCommitRecovery is null ? null : postCommitRecovery.HandleAsync
+            );
+        if (journalRecovery.NeedsAttention)
+        {
+            string refusal =
+                $"Refusing to rename upscaled chapter {chapter.Id} ({chapter.FileName}) to title '{NewTitle}': pending merge/revert journal recovery needs attention ({journalRecovery.ConflictReason}). No files were moved or deleted.";
+            logger.LogError(refusal);
+            throw new InvalidOperationException(refusal);
+        }
+
         string origChapterPath = ChapterFullPath;
         if (!File.Exists(origChapterPath))
         {
             throw new InvalidOperationException(localizer["Error_ChapterFileNotFound"]);
         }
 
-        Library currentLibrary = chapter.Manga.Library;
         OriginalArchiveIndex protectedOriginals = await OriginalArchiveIndex.LoadForLibraryAsync(
             dbContext,
             currentLibrary,
@@ -208,6 +227,30 @@ public class RenameUpscaledChaptersSeriesTask : BaseTask, IChapterTask
         ArchiveDecision targetProtection;
         await using (LibraryMutationSession preflightSession = acquiredPreflightSession)
         {
+            await using ApplicationDbContext? freshReadContext =
+                ChapterMergePendingRecovery.TryCreateFreshDbContext(dbContext);
+            ApplicationDbContext freshQueryContext = freshReadContext ?? dbContext;
+            Chapter? freshChapter = await freshQueryContext
+                .Chapters.AsNoTracking()
+                .FirstOrDefaultAsync(c => c.Id == chapter.Id, cancellationToken);
+            if (
+                freshChapter is null
+                || !freshChapter.IsUpscaled
+                || freshChapter.MangaId != chapter.MangaId
+                || !string.Equals(freshChapter.FileName, chapter.FileName, StringComparison.Ordinal)
+                || !string.Equals(
+                    freshChapter.RelativePath,
+                    chapter.RelativePath,
+                    StringComparison.Ordinal
+                )
+            )
+            {
+                string refusal =
+                    $"Refusing to rename upscaled chapter {chapter.Id} ({chapter.FileName}) to title '{NewTitle}': the chapter row changed or disappeared while waiting for the library mutation gate. No files were moved or deleted.";
+                logger.LogError(refusal);
+                throw new InvalidOperationException(refusal);
+            }
+
             string? chapterUpscaledPath = chapter.UpscaledFullPath;
             sourceProtection = preflightSession.Index.Evaluate(
                 origChapterPath,

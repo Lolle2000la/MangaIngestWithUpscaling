@@ -85,6 +85,32 @@ public static class ImageConstants
     }
 
     /// <summary>
+    /// Checks whether an archive or directory entry name has a supported image extension. This is the
+    /// single predicate used to decide whether a file (or a ZIP entry) is a chapter page, so merge,
+    /// add-parts and archive validation cannot drift apart. <c>.gif</c> is deliberately rejected
+    /// because the validator and magic-byte detector do not support it; <c>.tif</c>/<c>.tiff</c> are
+    /// accepted because both do.
+    /// </summary>
+    /// <param name="fileName">A file name or an archive entry path</param>
+    /// <returns>True when the name ends in a supported image extension</returns>
+    public static bool IsSupportedImageFileName(string? fileName)
+    {
+        if (string.IsNullOrWhiteSpace(fileName))
+            return false;
+
+        return IsSupportedImageExtension(GetExtension(fileName));
+    }
+
+    private static string GetExtension(string fileName)
+    {
+        int lastSeparator = Math.Max(fileName.LastIndexOf('/'), fileName.LastIndexOf('\\'));
+        ReadOnlySpan<char> name =
+            lastSeparator >= 0 ? fileName.AsSpan(lastSeparator + 1) : fileName.AsSpan();
+        int dot = name.LastIndexOf('.');
+        return dot < 0 ? string.Empty : name[dot..].ToString();
+    }
+
+    /// <summary>
     /// Resolves an accepted extension to its canonical format.
     /// </summary>
     /// <param name="extension">File extension (with or without dot)</param>

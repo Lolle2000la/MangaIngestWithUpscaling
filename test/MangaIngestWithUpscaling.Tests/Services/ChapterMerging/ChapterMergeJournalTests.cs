@@ -1,0 +1,999 @@
+using System.Diagnostics;
+using System.Text;
+using MangaIngestWithUpscaling.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Helpers;
+using MangaIngestWithUpscaling.Services.ChapterMerging;
+using MangaIngestWithUpscaling.Shared.Helpers;
+using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
+using Microsoft.Extensions.Logging.Abstractions;
+
+namespace MangaIngestWithUpscaling.Tests.Services.ChapterMerging;
+
+public class ChapterMergeJournalTests : IDisposable
+{
+    private readonly string _root;
+    private readonly string _seriesDir;
+
+    public ChapterMergeJournalTests()
+    {
+        _root = Directory.CreateTempSubdirectory("merge-journal-").FullName;
+        _seriesDir = Path.Combine(_root, "Series");
+        Directory.CreateDirectory(_seriesDir);
+    }
+
+    public void Dispose()
+    {
+        if (Directory.Exists(_root))
+        {
+            Directory.Delete(_root, true);
+        }
+    }
+
+    private string TargetPath => Path.Combine(_seriesDir, "Chapter 1.cbz");
+
+    private static ChapterMergeRecoveryMutationGuard CreateTestGuard() =>
+        new(
+            (requiredRoots, _) =>
+                Task.FromResult(OriginalArchiveIndex.FromEntries([], libraryRoots: requiredRoots)),
+            heldBatch: null
+        );
+
+    private ChapterMergeRecoveryMutationGuard CreatePreExistingTargetGuard()
+    {
+        string partPath = Path.Combine(_seriesDir, "Chapter 1.1.cbz");
+        return new ChapterMergeRecoveryMutationGuard(
+            (requiredRoots, _) =>
+                Task.FromResult(
+                    OriginalArchiveIndex.FromEntries(
+                        [
+                            new OriginalArchiveEntry(1, TargetPath),
+                            new OriginalArchiveEntry(11, partPath),
+                        ],
+                        libraryRoots: requiredRoots
+                    )
+                ),
+            heldBatch: null,
+            targetRowLoader: (chapterId, _) =>
+                Task.FromResult<ChapterMergeTargetRowIdentity?>(
+                    chapterId == 1
+                        ? new ChapterMergeTargetRowIdentity(
+                            1,
+                            2,
+                            1,
+                            Path.GetRelativePath(_root, TargetPath),
+                            HasTargetEvidence: true,
+                            FileName: "Chapter 1.cbz",
+                            MergedOriginalParts:
+                            [
+                                new OriginalChapterPart
+                                {
+                                    FileName = "Chapter 1.cbz",
+                                    ChapterNumber = "1",
+                                    OriginalRelativePath = "Series/Chapter 1.cbz",
+                                    OriginalChapterId = 1,
+                                    StartPageIndex = 0,
+                                    EndPageIndex = 1,
+                                },
+                                new OriginalChapterPart
+                                {
+                                    FileName = "Chapter 1.1.cbz",
+                                    ChapterNumber = "1.1",
+                                    OriginalRelativePath = "Series/Chapter 1.1.cbz",
+                                    OriginalChapterId = 11,
+                                    StartPageIndex = 0,
+                                    EndPageIndex = 1,
+                                },
+                            ]
+                        )
+                        : null
+                )
+        );
+    }
+
+    private string WriteContent(string path, string content)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllText(path, content);
+        return Hash(content);
+    }
+
+    private static string Hash(string content) =>
+        ContentHash.ComputeSha256Hex(Encoding.UTF8.GetBytes(content));
+
+    private static ChapterMergeJournalConsumedFile Consumed(
+        string path,
+        string? hash,
+        string role = "OriginalPart"
+    ) =>
+        new()
+        {
+            FullPath = path,
+            RelativePath = Path.GetFileName(path),
+            ContentHash = hash,
+            ChapterId = 1,
+            IsUpscaled = false,
+            Role = role,
+        };
+
+    private ChapterMergeJournalRecord Record(
+        string operationId,
+        string targetPath,
+        bool targetPreExisted,
+        string? preHash,
+        string? postHash,
+        string? backupPath = null,
+        string? stagingPath = null,
+        IReadOnlyList<ChapterMergeJournalConsumedFile>? consumed = null
+    ) =>
+        new()
+        {
+            OperationId = operationId,
+            Kind = ChapterMergeJournalKind.Merge,
+            LibraryId = 1,
+            MangaId = 2,
+            TargetChapterId = targetPreExisted ? 1 : null,
+            LibraryRoot = _root,
+            TargetFullPath = targetPath,
+            TargetRelativePath = Path.GetRelativePath(_root, targetPath),
+            TargetPreExisted = targetPreExisted,
+            BackupPath = backupPath,
+            StagingTempPath = stagingPath,
+            TargetPreHash = preHash,
+            TargetPostHash = postHash,
+            ExpectedPageCount = 2,
+            ExpectedPageNames = ["0000.jpg", "0001.jpg"],
+            ResultingOriginalParts = targetPreExisted
+                ?
+                [
+                    new OriginalChapterPart
+                    {
+                        FileName = "Chapter 1.cbz",
+                        ChapterNumber = "1",
+                        Metadata = new ExtractedMetadata("Series", "Chapter 1", "1"),
+                        PageNames = ["001.jpg", "002.jpg"],
+                        StartPageIndex = 0,
+                        EndPageIndex = 1,
+                        OriginalRelativePath = "Series/Chapter 1.cbz",
+                        OriginalChapterId = 1,
+                        ContentHash = preHash ?? "target-pre-hash",
+                        OperationId = operationId,
+                    },
+                    new OriginalChapterPart
+                    {
+                        FileName = "Chapter 1.1.cbz",
+                        ChapterNumber = "1.1",
+                        Metadata = new ExtractedMetadata("Series", "Chapter 1.1", "1.1"),
+                        PageNames = ["001.jpg", "002.jpg"],
+                        StartPageIndex = 0,
+                        EndPageIndex = 1,
+                        OriginalRelativePath = "Series/Chapter 1.1.cbz",
+                        OriginalChapterId = 11,
+                        ContentHash = "source-hash",
+                        OperationId = operationId,
+                    },
+                ]
+                :
+                [
+                    new OriginalChapterPart
+                    {
+                        FileName = "Chapter 1.1.cbz",
+                        ChapterNumber = "1.1",
+                        Metadata = new ExtractedMetadata("Series", "Chapter 1.1", "1.1"),
+                        PageNames = ["001.jpg", "002.jpg"],
+                        StartPageIndex = 0,
+                        EndPageIndex = 1,
+                        OriginalRelativePath = "Series/Chapter 1.1.cbz",
+                        OriginalChapterId = 11,
+                        ContentHash = "source-hash",
+                        OperationId = operationId,
+                    },
+                ],
+            ConsumedFiles = consumed?.ToList() ?? [],
+            Phase = ChapterMergeJournalPhase.Published,
+        };
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task WriteReadUpdatePhase_IsAtomicAndRoundTrips()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string journalPath = ChapterMergeJournal.GetJournalPath(TargetPath, "op-roundtrip");
+        ChapterMergeJournalRecord record = Record(
+            "op-roundtrip",
+            TargetPath,
+            targetPreExisted: true,
+            preHash: Hash("old"),
+            postHash: Hash("new")
+        );
+
+        await ChapterMergeJournal.WriteAsync(journalPath, record, ct);
+
+        Assert.True(File.Exists(journalPath));
+        Assert.EndsWith(
+            ".miwu-merge-journal-op-roundtrip.json",
+            journalPath,
+            StringComparison.Ordinal
+        );
+        Assert.DoesNotContain(Directory.EnumerateFiles(_seriesDir), path =>
+            path.EndsWith(".tmp", StringComparison.Ordinal)
+        );
+        Assert.True(TempSiblingPath.IsMergeJournalName(Path.GetFileName(journalPath)));
+        Assert.Contains(journalPath, ChapterMergeJournal.EnumerateJournalFiles(_root));
+
+        ChapterMergeJournalReadResult read = await ChapterMergeJournal.ReadAsync(journalPath, ct);
+        Assert.Equal(ChapterMergeJournalReadStatus.Valid, read.Status);
+        Assert.NotNull(read.Record);
+        Assert.Equal("op-roundtrip", read.Record!.OperationId);
+        Assert.Equal(TargetPath, read.Record.TargetFullPath);
+        Assert.Equal(record.TargetPreHash, read.Record.TargetPreHash);
+        Assert.Equal(record.TargetPostHash, read.Record.TargetPostHash);
+        Assert.Equal(2, read.Record.ResultingOriginalParts!.Count);
+        Assert.Equal("op-roundtrip", read.Record.ResultingOriginalParts![0].OperationId);
+        Assert.Equal(
+            "Series/Chapter 1.1.cbz",
+            read.Record.ResultingOriginalParts![1].OriginalRelativePath
+        );
+
+        await ChapterMergeJournal.UpdatePhaseAsync(
+            journalPath,
+            ChapterMergeJournalPhase.DbCommitted,
+            error: null,
+            mutate: r => r.ExpectedPageCount = 42,
+            cancellationToken: ct
+        );
+
+        ChapterMergeJournalReadResult updated = await ChapterMergeJournal.ReadAsync(
+            journalPath,
+            ct
+        );
+        Assert.Equal(ChapterMergeJournalReadStatus.Valid, updated.Status);
+        Assert.Equal(ChapterMergeJournalPhase.DbCommitted, updated.Record!.Phase);
+        Assert.Equal(42, updated.Record.ExpectedPageCount);
+
+        ChapterMergeJournal.Delete(journalPath);
+        Assert.Equal(
+            ChapterMergeJournalReadStatus.Missing,
+            (await ChapterMergeJournal.ReadAsync(journalPath, ct)).Status
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RecoverAsync_BeforeCommit_RestoresBackupDeletesStagingAndPreservesConsumed()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string backupPath = Path.Combine(_seriesDir, ".miwu-backup-op1.cbz");
+        string stagingPath = TempSiblingPath.For(TargetPath, "merge");
+        string consumedPath = Path.Combine(_seriesDir, "Chapter 1.1.cbz");
+        string oldHash = WriteContent(backupPath, "old-merged");
+        WriteContent(stagingPath, "half-built");
+        string consumedHash = WriteContent(consumedPath, "part-one");
+        string journalPath = ChapterMergeJournal.GetJournalPath(TargetPath, "op1");
+        await ChapterMergeJournal.WriteAsync(
+            journalPath,
+            Record(
+                "op1",
+                TargetPath,
+                targetPreExisted: true,
+                preHash: oldHash,
+                postHash: Hash("new-merged"),
+                backupPath: backupPath,
+                stagingPath: stagingPath,
+                consumed: [Consumed(consumedPath, consumedHash)]
+            ),
+            ct
+        );
+
+        ChapterMergeRecoveryResult result = await ChapterMergeJournalRecovery.RecoverAsync(
+            journalPath,
+            (_, _) => Task.FromResult(ChapterMergeDbCommitState.NotCommitted),
+            cancellationToken: ct,
+            mutationGuard: CreatePreExistingTargetGuard()
+        );
+
+        Assert.Equal(ChapterMergeRecoveryOutcome.RolledBack, result.Outcome);
+        Assert.False(result.DbCommitted);
+        Assert.Equal("old-merged", File.ReadAllText(TargetPath));
+        Assert.False(File.Exists(backupPath));
+        Assert.False(File.Exists(stagingPath));
+        Assert.True(File.Exists(consumedPath));
+        Assert.False(File.Exists(journalPath));
+        Assert.Equal(oldHash, Hash(File.ReadAllText(TargetPath)));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RecoverAsync_BeforeCommit_RemovesOwnPublishedTargetAndRestoresBackup()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string targetPath = TargetPath;
+        string backupPath = Path.Combine(_seriesDir, ".miwu-backup-op2.cbz");
+        WriteContent(targetPath, "new-merged");
+        string oldHash = WriteContent(backupPath, "old-merged");
+        string journalPath = ChapterMergeJournal.GetJournalPath(targetPath, "op2");
+        await ChapterMergeJournal.WriteAsync(
+            journalPath,
+            Record(
+                "op2",
+                targetPath,
+                targetPreExisted: true,
+                preHash: oldHash,
+                postHash: Hash("new-merged"),
+                backupPath: backupPath
+            ),
+            ct
+        );
+
+        ChapterMergeRecoveryResult result = await ChapterMergeJournalRecovery.RecoverAsync(
+            journalPath,
+            (_, _) => Task.FromResult(ChapterMergeDbCommitState.NotCommitted),
+            cancellationToken: ct,
+            mutationGuard: CreatePreExistingTargetGuard()
+        );
+
+        Assert.Equal(ChapterMergeRecoveryOutcome.RolledBack, result.Outcome);
+        Assert.Equal("old-merged", File.ReadAllText(targetPath));
+        Assert.False(File.Exists(backupPath));
+        Assert.False(File.Exists(journalPath));
+        Assert.Contains(result.Actions, action =>
+            action.Kind == ChapterMergeRecoveryActionKind.RestoreBackupToTarget
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RecoverAsync_BeforeCommit_ForNewTarget_DeletesPublishedTargetOnlyWhenHashMatches()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string targetPath = TargetPath;
+        string stagingPath = TempSiblingPath.For(TargetPath, "merge");
+        string consumedPath = Path.Combine(_seriesDir, "Chapter 1.1.cbz");
+        WriteContent(targetPath, "new-merged");
+        WriteContent(stagingPath, "temp");
+        string consumedHash = WriteContent(consumedPath, "part");
+        string journalPath = ChapterMergeJournal.GetJournalPath(targetPath, "op3");
+        await ChapterMergeJournal.WriteAsync(
+            journalPath,
+            Record(
+                "op3",
+                targetPath,
+                targetPreExisted: false,
+                preHash: null,
+                postHash: Hash("new-merged"),
+                stagingPath: stagingPath,
+                consumed: [Consumed(consumedPath, consumedHash)]
+            ),
+            ct
+        );
+
+        ChapterMergeRecoveryResult result = await ChapterMergeJournalRecovery.RecoverAsync(
+            journalPath,
+            (_, _) => Task.FromResult(ChapterMergeDbCommitState.NotCommitted),
+            cancellationToken: ct,
+            mutationGuard: CreateTestGuard()
+        );
+
+        Assert.Equal(ChapterMergeRecoveryOutcome.RolledBack, result.Outcome);
+        Assert.False(File.Exists(targetPath));
+        Assert.False(File.Exists(stagingPath));
+        Assert.True(File.Exists(consumedPath));
+        Assert.False(File.Exists(journalPath));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RecoverAsync_BeforeCommit_WhenTargetChanged_ReportsNeedsAttentionAndTouchesNothing()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string targetPath = TargetPath;
+        string backupPath = Path.Combine(_seriesDir, ".miwu-backup-op4.cbz");
+        string stagingPath = TempSiblingPath.For(TargetPath, "merge");
+        string consumedPath = Path.Combine(_seriesDir, "Chapter 1.1.cbz");
+        WriteContent(targetPath, "operator-replaced");
+        File.WriteAllText(Path.Combine(_seriesDir, "keep.txt"), "keep");
+        string oldHash = WriteContent(backupPath, "old-merged");
+        WriteContent(stagingPath, "temp");
+        string consumedHash = WriteContent(consumedPath, "part");
+        string journalPath = ChapterMergeJournal.GetJournalPath(targetPath, "op4");
+        await ChapterMergeJournal.WriteAsync(
+            journalPath,
+            Record(
+                "op4",
+                targetPath,
+                targetPreExisted: true,
+                preHash: oldHash,
+                postHash: Hash("new-merged"),
+                backupPath: backupPath,
+                stagingPath: stagingPath,
+                consumed: [Consumed(consumedPath, consumedHash)]
+            ),
+            ct
+        );
+
+        ChapterMergeRecoveryResult result = await ChapterMergeJournalRecovery.RecoverAsync(
+            journalPath,
+            (_, _) => Task.FromResult(ChapterMergeDbCommitState.NotCommitted),
+            cancellationToken: ct
+        );
+
+        Assert.Equal(ChapterMergeRecoveryOutcome.NeedsAttention, result.Outcome);
+        Assert.Equal("operator-replaced", File.ReadAllText(targetPath));
+        Assert.True(File.Exists(backupPath));
+        Assert.True(File.Exists(stagingPath));
+        Assert.True(File.Exists(consumedPath));
+        Assert.True(File.Exists(journalPath));
+        Assert.Contains("matches neither", result.Reason, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RecoverAsync_AfterCommit_DeletesVerifiedConsumedBackupAndStaging()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string targetPath = TargetPath;
+        string backupPath = Path.Combine(_seriesDir, ".miwu-backup-op5.cbz");
+        string stagingPath = TempSiblingPath.For(TargetPath, "merge");
+        string consumedPath = Path.Combine(_seriesDir, "Chapter 1.1.cbz");
+        string missingConsumedPath = Path.Combine(_seriesDir, "Chapter 1.2.cbz");
+        string postHash = WriteContent(targetPath, "new-merged");
+        WriteContent(backupPath, "old-merged");
+        WriteContent(stagingPath, "temp");
+        string consumedHash = WriteContent(consumedPath, "part-one");
+        string journalPath = ChapterMergeJournal.GetJournalPath(targetPath, "op5");
+        await ChapterMergeJournal.WriteAsync(
+            journalPath,
+            Record(
+                "op5",
+                targetPath,
+                targetPreExisted: true,
+                preHash: Hash("old-merged"),
+                postHash: postHash,
+                backupPath: backupPath,
+                stagingPath: stagingPath,
+                consumed:
+                [
+                    Consumed(consumedPath, consumedHash),
+                    Consumed(missingConsumedPath, Hash("part-two")),
+                ]
+            ),
+            ct
+        );
+
+        ChapterMergeRecoveryResult result = await ChapterMergeJournalRecovery.RecoverAsync(
+            journalPath,
+            (_, _) => Task.FromResult(ChapterMergeDbCommitState.Committed),
+            cancellationToken: ct,
+            mutationGuard: CreateTestGuard()
+        );
+
+        Assert.Equal(ChapterMergeRecoveryOutcome.RolledForward, result.Outcome);
+        Assert.True(result.DbCommitted);
+        Assert.Equal("new-merged", File.ReadAllText(targetPath));
+        Assert.False(File.Exists(consumedPath));
+        Assert.False(File.Exists(backupPath));
+        Assert.False(File.Exists(stagingPath));
+        Assert.False(File.Exists(journalPath));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RecoverAsync_AfterCommit_LeavesChangedConsumedFileAndJournal()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string targetPath = TargetPath;
+        string backupPath = Path.Combine(_seriesDir, ".miwu-backup-op6.cbz");
+        string verifiedConsumed = Path.Combine(_seriesDir, "Chapter 1.1.cbz");
+        string changedConsumed = Path.Combine(_seriesDir, "Chapter 1.2.cbz");
+        string postHash = WriteContent(targetPath, "new-merged");
+        WriteContent(backupPath, "old-merged");
+        string verifiedHash = WriteContent(verifiedConsumed, "part-one");
+        WriteContent(changedConsumed, "changed-later");
+        string journalPath = ChapterMergeJournal.GetJournalPath(targetPath, "op6");
+        await ChapterMergeJournal.WriteAsync(
+            journalPath,
+            Record(
+                "op6",
+                targetPath,
+                targetPreExisted: true,
+                preHash: Hash("old-merged"),
+                postHash: postHash,
+                backupPath: backupPath,
+                consumed:
+                [
+                    Consumed(verifiedConsumed, verifiedHash),
+                    Consumed(changedConsumed, Hash("part-two-original")),
+                ]
+            ),
+            ct
+        );
+
+        ChapterMergeRecoveryResult result = await ChapterMergeJournalRecovery.RecoverAsync(
+            journalPath,
+            (_, _) => Task.FromResult(ChapterMergeDbCommitState.Committed),
+            cancellationToken: ct,
+            mutationGuard: CreateTestGuard()
+        );
+
+        Assert.Equal(ChapterMergeRecoveryOutcome.NeedsAttention, result.Outcome);
+        Assert.True(result.DbCommitted);
+        Assert.False(File.Exists(verifiedConsumed));
+        Assert.True(File.Exists(changedConsumed));
+        Assert.Equal("changed-later", File.ReadAllText(changedConsumed));
+        Assert.True(File.Exists(journalPath));
+        Assert.Contains("changed or has no recorded hash", result.Reason, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [Trait("Category", "Unit")]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RecoverAsync_AfterCommit_TargetMissingOrMismatched_ReportsNeedsAttentionWithoutRestoringBackup(
+        bool targetExists
+    )
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string targetPath = TargetPath;
+        string backupPath = Path.Combine(_seriesDir, ".miwu-backup-op7.cbz");
+        string consumedPath = Path.Combine(_seriesDir, "Chapter 1.1.cbz");
+        if (targetExists)
+        {
+            WriteContent(targetPath, "unexpected-after-commit");
+        }
+
+        WriteContent(backupPath, "old-merged");
+        string consumedHash = WriteContent(consumedPath, "part-one");
+        string journalPath = ChapterMergeJournal.GetJournalPath(targetPath, "op7");
+        await ChapterMergeJournal.WriteAsync(
+            journalPath,
+            Record(
+                "op7",
+                targetPath,
+                targetPreExisted: true,
+                preHash: Hash("old-merged"),
+                postHash: Hash("new-merged"),
+                backupPath: backupPath,
+                consumed: [Consumed(consumedPath, consumedHash)]
+            ),
+            ct
+        );
+
+        ChapterMergeRecoveryResult result = await ChapterMergeJournalRecovery.RecoverAsync(
+            journalPath,
+            (_, _) => Task.FromResult(ChapterMergeDbCommitState.Committed),
+            cancellationToken: ct
+        );
+
+        Assert.Equal(ChapterMergeRecoveryOutcome.NeedsAttention, result.Outcome);
+        Assert.True(result.DbCommitted);
+        Assert.True(File.Exists(backupPath));
+        Assert.True(File.Exists(consumedPath));
+        Assert.True(File.Exists(journalPath));
+        Assert.False(File.Exists(targetPath) && targetExists == false);
+        if (targetExists)
+        {
+            Assert.Equal("unexpected-after-commit", File.ReadAllText(targetPath));
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RecoverAsync_MalformedOrForeignJournal_IsReportedAndLeftUntouched()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string malformedPath = ChapterMergeJournal.GetJournalPath(TargetPath, "malformed");
+        const string malformedJson = "{ this is not json";
+        await File.WriteAllTextAsync(malformedPath, malformedJson, ct);
+
+        ChapterMergeRecoveryResult malformed = await ChapterMergeJournalRecovery.RecoverAsync(
+            malformedPath,
+            (_, _) => Task.FromResult(ChapterMergeDbCommitState.NotCommitted),
+            cancellationToken: ct
+        );
+
+        Assert.Equal(ChapterMergeRecoveryOutcome.NeedsAttention, malformed.Outcome);
+        Assert.Equal(ChapterMergeJournalReadStatus.Malformed, malformed.JournalRead.Status);
+        Assert.Equal(malformedJson, await File.ReadAllTextAsync(malformedPath, ct));
+
+        string foreignPath = ChapterMergeJournal.GetJournalPath(TargetPath, "foreign");
+        string foreignJson = $$"""
+            {
+              "SchemaVersion": 99,
+              "OperationId": "foreign",
+              "Kind": "Merge",
+              "LibraryRoot": "{{_root.Replace("\\", "\\\\")}}",
+              "TargetFullPath": "{{TargetPath.Replace("\\", "\\\\")}}",
+              "Phase": "Published"
+            }
+            """;
+        await File.WriteAllTextAsync(foreignPath, foreignJson, ct);
+
+        ChapterMergeRecoveryResult foreign = await ChapterMergeJournalRecovery.RecoverAsync(
+            foreignPath,
+            (_, _) => Task.FromResult(ChapterMergeDbCommitState.NotCommitted),
+            cancellationToken: ct
+        );
+
+        Assert.Equal(ChapterMergeRecoveryOutcome.NeedsAttention, foreign.Outcome);
+        Assert.Equal(ChapterMergeJournalReadStatus.Foreign, foreign.JournalRead.Status);
+        Assert.Equal(foreignJson, await File.ReadAllTextAsync(foreignPath, ct));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RecoverAsync_JournalPathsOutsideRoot_IsTreatedAsForeignAndUntouched()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string journalPath = ChapterMergeJournal.GetJournalPath(TargetPath, "outside");
+        string outsidePath = Path.Combine(
+            Path.GetTempPath(),
+            "outside-" + Guid.NewGuid().ToString("N")
+        );
+        await ChapterMergeJournal.WriteAsync(
+            journalPath,
+            new ChapterMergeJournalRecord
+            {
+                OperationId = "outside",
+                Kind = ChapterMergeJournalKind.Merge,
+                LibraryRoot = _root,
+                TargetFullPath = outsidePath,
+                TargetPreExisted = false,
+                TargetPostHash = Hash("new"),
+                Phase = ChapterMergeJournalPhase.Published,
+            },
+            ct
+        );
+
+        ChapterMergeRecoveryResult result = await ChapterMergeJournalRecovery.RecoverAsync(
+            journalPath,
+            (_, _) => Task.FromResult(ChapterMergeDbCommitState.NotCommitted),
+            cancellationToken: ct
+        );
+
+        Assert.Equal(ChapterMergeJournalReadStatus.Foreign, result.JournalRead.Status);
+        Assert.Equal(ChapterMergeRecoveryOutcome.NeedsAttention, result.Outcome);
+        Assert.True(File.Exists(journalPath));
+        Assert.False(File.Exists(outsidePath));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void JournalNames_AreDurableSafetyArtifacts_NeverSweptOrTreatedAsReplacements()
+    {
+        string journalPath = Path.Combine(
+            _seriesDir,
+            TempSiblingPath.MergeJournalFileName("oldop")
+        );
+        string quarantinePath = Path.Combine(_seriesDir, ".miwu-quarantine-old.bin");
+        string staleProbe = Path.Combine(_seriesDir, ".miwu-root-alias-probe-old.tmp");
+        string staleTemp = Path.Combine(_seriesDir, ".Chapter 1.splits.abc.cbz.tmp");
+        File.WriteAllText(journalPath, "journal");
+        File.WriteAllText(quarantinePath, "quarantine");
+        File.WriteAllText(staleProbe, "probe");
+        File.WriteAllText(staleTemp, "temp");
+        DateTime old = DateTime.UtcNow.AddDays(-10);
+        File.SetLastWriteTimeUtc(journalPath, old);
+        File.SetLastWriteTimeUtc(quarantinePath, old);
+        File.SetLastWriteTimeUtc(staleProbe, old);
+        File.SetLastWriteTimeUtc(staleTemp, old);
+
+        string journalName = Path.GetFileName(journalPath);
+        Assert.True(TempSiblingPath.IsMergeJournalName(journalName));
+        Assert.False(TempSiblingPath.IsReplacementName(journalName));
+        Assert.True(TempSiblingPath.IsQuarantineSafetyName(Path.GetFileName(quarantinePath)));
+        Assert.True(TempSiblingPath.ContainsSafetyArtifact(_seriesDir));
+
+        TempSiblingPath.DeleteStaleSiblings(_seriesDir, NullLogger.Instance, TimeSpan.FromHours(1));
+
+        Assert.True(File.Exists(journalPath));
+        Assert.True(File.Exists(quarantinePath));
+        Assert.False(File.Exists(staleProbe));
+        Assert.False(File.Exists(staleTemp));
+
+        File.WriteAllText(staleProbe, "probe");
+        File.SetLastWriteTimeUtc(staleProbe, old);
+        TempSiblingPath.SweepStaleRootAliasProbes(
+            _seriesDir,
+            NullLogger.Instance,
+            TimeSpan.FromHours(1)
+        );
+        Assert.True(File.Exists(journalPath));
+        Assert.True(File.Exists(quarantinePath));
+        Assert.False(File.Exists(staleProbe));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RecoverAsync_CommittedForwardCleanupWithoutMutationGuard_RefusesAndPreservesBackup()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string postHash = WriteContent(TargetPath, "new-merged");
+        string backupPath = Path.Combine(_seriesDir, ".miwu-backup-op8.cbz");
+        WriteContent(backupPath, "old-merged");
+        string journalPath = ChapterMergeJournal.GetJournalPath(TargetPath, "op8");
+        await ChapterMergeJournal.WriteAsync(
+            journalPath,
+            Record(
+                "op8",
+                TargetPath,
+                targetPreExisted: true,
+                preHash: Hash("old-merged"),
+                postHash: postHash,
+                backupPath: backupPath
+            ),
+            ct
+        );
+
+        ChapterMergeRecoveryResult result = await ChapterMergeJournalRecovery.RecoverAsync(
+            journalPath,
+            (_, _) => Task.FromResult(ChapterMergeDbCommitState.Committed),
+            cancellationToken: ct
+        );
+
+        Assert.Equal(ChapterMergeRecoveryOutcome.NeedsAttention, result.Outcome);
+        Assert.True(result.DbCommitted);
+        Assert.Contains("no recovery mutation guard", result.Reason, StringComparison.Ordinal);
+        Assert.True(File.Exists(backupPath));
+        Assert.Equal("old-merged", File.ReadAllText(backupPath));
+        Assert.True(File.Exists(TargetPath));
+        Assert.True(File.Exists(journalPath));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RecoverAsync_BeforeCommitRollbackWithoutMutationGuard_RefusesDestructiveActionsAndPreservesFiles()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        WriteContent(TargetPath, "new-merged");
+        string backupPath = Path.Combine(_seriesDir, ".miwu-backup-op9.cbz");
+        WriteContent(backupPath, "old-merged");
+        string journalPath = ChapterMergeJournal.GetJournalPath(TargetPath, "op9");
+        await ChapterMergeJournal.WriteAsync(
+            journalPath,
+            Record(
+                "op9",
+                TargetPath,
+                targetPreExisted: true,
+                preHash: Hash("old-merged"),
+                postHash: Hash("new-merged"),
+                backupPath: backupPath
+            ),
+            ct
+        );
+
+        ChapterMergeRecoveryResult result = await ChapterMergeJournalRecovery.RecoverAsync(
+            journalPath,
+            (_, _) => Task.FromResult(ChapterMergeDbCommitState.NotCommitted),
+            cancellationToken: ct
+        );
+
+        Assert.Equal(ChapterMergeRecoveryOutcome.NeedsAttention, result.Outcome);
+        Assert.Contains("no recovery mutation guard", result.Reason, StringComparison.Ordinal);
+        Assert.Equal("new-merged", File.ReadAllText(TargetPath));
+        Assert.True(File.Exists(backupPath));
+        Assert.Equal("old-merged", File.ReadAllText(backupPath));
+        Assert.True(File.Exists(journalPath));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RecoverAsync_BeforeCommitRollbackTargetProtectedAlias_GuardRefusesAndPreserves()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        WriteContent(TargetPath, "new-merged");
+        string backupPath = Path.Combine(_seriesDir, ".miwu-backup-op10.cbz");
+        WriteContent(backupPath, "old-merged");
+        string journalPath = ChapterMergeJournal.GetJournalPath(TargetPath, "op10");
+        ChapterMergeJournalRecord record = Record(
+            "op10",
+            TargetPath,
+            targetPreExisted: true,
+            preHash: Hash("old-merged"),
+            postHash: Hash("new-merged"),
+            backupPath: backupPath
+        );
+        record.TargetChapterId = 1;
+        await ChapterMergeJournal.WriteAsync(journalPath, record, ct);
+        var guard = new ChapterMergeRecoveryMutationGuard(
+            (requiredRoots, _) =>
+                Task.FromResult(
+                    OriginalArchiveIndex.FromEntries(
+                        [new OriginalArchiveEntry(99, TargetPath)],
+                        libraryRoots: requiredRoots
+                    )
+                ),
+            heldBatch: null
+        );
+
+        ChapterMergeRecoveryResult result = await ChapterMergeJournalRecovery.RecoverAsync(
+            journalPath,
+            (_, _) => Task.FromResult(ChapterMergeDbCommitState.NotCommitted),
+            cancellationToken: ct,
+            mutationGuard: guard
+        );
+
+        Assert.Equal(ChapterMergeRecoveryOutcome.NeedsAttention, result.Outcome);
+        Assert.Contains("original archive path", result.Reason, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal("new-merged", File.ReadAllText(TargetPath));
+        Assert.True(File.Exists(backupPath));
+        Assert.Equal("old-merged", File.ReadAllText(backupPath));
+        Assert.True(File.Exists(journalPath));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RecoverAsync_BeforeCommitRevertRollbackRestoredPartProtectedAlias_GuardRefusesAndPreserves()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string restoredPath = Path.Combine(_seriesDir, "Chapter 1.1.cbz");
+        string restoredHash = WriteContent(restoredPath, "restored-part");
+        string journalPath = ChapterMergeJournal.GetJournalPath(TargetPath, "op11");
+        var record = new ChapterMergeJournalRecord
+        {
+            OperationId = "op11",
+            Kind = ChapterMergeJournalKind.Revert,
+            TargetChapterId = 1,
+            LibraryRoot = _root,
+            TargetFullPath = TargetPath,
+            TargetPreExisted = true,
+            Revert = new ChapterMergeJournalRevertFiles
+            {
+                RestoredParts =
+                [
+                    new ChapterMergeJournalConsumedFile
+                    {
+                        FullPath = restoredPath,
+                        RelativePath = Path.GetFileName(restoredPath),
+                        ContentHash = restoredHash,
+                        Role = "RestoredPart",
+                    },
+                ],
+            },
+            Phase = ChapterMergeJournalPhase.DbCommitted,
+        };
+        await ChapterMergeJournal.WriteAsync(journalPath, record, ct);
+        var guard = new ChapterMergeRecoveryMutationGuard(
+            (requiredRoots, _) =>
+                Task.FromResult(
+                    OriginalArchiveIndex.FromEntries(
+                        [new OriginalArchiveEntry(99, restoredPath)],
+                        libraryRoots: requiredRoots
+                    )
+                ),
+            heldBatch: null
+        );
+
+        ChapterMergeRecoveryResult result = await ChapterMergeJournalRecovery.RecoverAsync(
+            journalPath,
+            (_, _) => Task.FromResult(ChapterMergeDbCommitState.NotCommitted),
+            cancellationToken: ct,
+            mutationGuard: guard
+        );
+
+        Assert.Equal(ChapterMergeRecoveryOutcome.NeedsAttention, result.Outcome);
+        Assert.Contains("original archive path", result.Reason, StringComparison.OrdinalIgnoreCase);
+        Assert.True(File.Exists(restoredPath));
+        Assert.Equal("restored-part", File.ReadAllText(restoredPath));
+        Assert.True(File.Exists(journalPath));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void EnumerateJournalFiles_SkipsSymlinks()
+    {
+        Assert.SkipWhen(
+            OperatingSystem.IsWindows(),
+            "Symbolic links require elevated privileges on Windows."
+        );
+        string realJournal = Path.Combine(_seriesDir, TempSiblingPath.MergeJournalFileName("real"));
+        File.WriteAllText(realJournal, "{}");
+        string outside = Path.Combine(_root, "outside.json");
+        File.WriteAllText(outside, "{}");
+        string linkJournal = Path.Combine(_seriesDir, TempSiblingPath.MergeJournalFileName("link"));
+        try
+        {
+            File.CreateSymbolicLink(linkJournal, outside);
+        }
+        catch (Exception ex)
+            when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            Assert.Skip("Symbolic links are not supported in this environment.");
+        }
+
+        IReadOnlyList<string> journals = ChapterMergeJournal.EnumerateJournalFiles(_root);
+
+        string found = Assert.Single(journals);
+        Assert.Equal(Path.GetFullPath(realJournal), found, ignoreCase: false);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void EnumerateJournalFiles_VolumeRoot_IsSkippedSafely()
+    {
+        string realJournal = Path.Combine(
+            _seriesDir,
+            TempSiblingPath.MergeJournalFileName("volscan")
+        );
+        File.WriteAllText(realJournal, "{}");
+        string volumeRoot = Path.GetPathRoot(_root)!;
+
+        // The journal exists below the volume root, so a recursive scan that accepted the root
+        // would find it; rejection must return immediately without walking the filesystem.
+        Assert.Contains(
+            Path.GetFullPath(realJournal),
+            ChapterMergeJournal.EnumerateJournalFiles(_root)
+        );
+        Assert.False(ChapterMergeRootRules.TryNormalizeRoot(volumeRoot, out _));
+
+        Stopwatch stopwatch = Stopwatch.StartNew();
+        IReadOnlyList<string> scanned = ChapterMergeJournal.EnumerateJournalFiles(volumeRoot);
+        IReadOnlyList<string> direct = ChapterMergeJournal.EnumerateJournalFilesInDirectory(
+            volumeRoot
+        );
+        IReadOnlyList<string> pending = ChapterMergePendingRecovery.EnumerateJournalPaths([
+            volumeRoot,
+        ]);
+        bool hasPending = ChapterMergePendingRecovery.HasPendingJournals([volumeRoot]);
+        stopwatch.Stop();
+
+        Assert.Empty(scanned);
+        Assert.Empty(direct);
+        Assert.Empty(pending);
+        Assert.False(hasPending);
+        Assert.True(
+            stopwatch.Elapsed < TimeSpan.FromSeconds(2),
+            $"Volume-root journal enumeration must reject the root immediately, took {stopwatch.Elapsed}."
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task Schema1MergeJournal_IsRejectedAsForeignAndLeftUntouched_Schema1RevertStillReads()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string target = TargetPath;
+        WriteContent(target, "published");
+        string mergeJournal = ChapterMergeJournal.GetJournalPath(target, "schema1merge");
+        string mergeJson = $$"""
+            {
+              "SchemaVersion": 1,
+              "OperationId": "schema1merge",
+              "Kind": "Merge",
+              "LibraryRoot": "{{_root.Replace("\\", "\\\\")}}",
+              "TargetFullPath": "{{target.Replace("\\", "\\\\")}}",
+              "Phase": "Published"
+            }
+            """;
+        await File.WriteAllTextAsync(mergeJournal, mergeJson, ct);
+
+        ChapterMergeRecoveryResult recovery = await ChapterMergeJournalRecovery.RecoverAsync(
+            mergeJournal,
+            (_, _) => Task.FromResult(ChapterMergeDbCommitState.NotCommitted),
+            cancellationToken: ct
+        );
+
+        Assert.Equal(ChapterMergeRecoveryOutcome.NeedsAttention, recovery.Outcome);
+        Assert.Equal(ChapterMergeJournalReadStatus.Foreign, recovery.JournalRead.Status);
+        Assert.Equal(mergeJson, await File.ReadAllTextAsync(mergeJournal, ct));
+        Assert.Equal("published", await File.ReadAllTextAsync(target, ct));
+
+        string revertJournal = ChapterMergeJournal.GetJournalPath(target, "schema1revert");
+        await ChapterMergeJournal.WriteAsync(
+            revertJournal,
+            new ChapterMergeJournalRecord
+            {
+                SchemaVersion = 1,
+                OperationId = "schema1revert",
+                Kind = ChapterMergeJournalKind.Revert,
+                LibraryRoot = _root,
+                TargetFullPath = target,
+                TargetPreExisted = true,
+            },
+            ct
+        );
+        ChapterMergeJournalReadResult revertRead = await ChapterMergeJournal.ReadAsync(
+            revertJournal,
+            ct
+        );
+        Assert.Equal(ChapterMergeJournalReadStatus.Valid, revertRead.Status);
+    }
+}

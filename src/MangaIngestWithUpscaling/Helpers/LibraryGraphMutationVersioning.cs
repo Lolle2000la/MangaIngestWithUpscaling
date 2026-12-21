@@ -127,4 +127,60 @@ internal static class LibraryGraphMutationVersioning
         await saveAsync(cancellationToken);
         batch.PublishMutationVersion();
     }
+
+    /// <summary>
+    ///     Held-batch overload for a caller that already owns the non-reentrant library mutation gate.
+    ///     It validates that <paramref name="heldBatch" /> covers every root in
+    ///     <paramref name="libraryRoots" />, performs the save, and neither acquires another batch
+    ///     (which would deadlock) nor publishes a mutation version: the caller's session/batch owns
+    ///     <see cref="LibraryMutationBatch.MarkMutationStarting" /> and final publication on disposal.
+    /// </summary>
+    public static async Task SaveGraphChangesAsync(
+        ApplicationDbContext dbContext,
+        IEnumerable<string?> libraryRoots,
+        LibraryMutationBatch heldBatch,
+        Func<CancellationToken, Task> saveAsync,
+        CancellationToken cancellationToken
+    )
+    {
+        ArgumentNullException.ThrowIfNull(heldBatch);
+        if (!HasGraphChanges(dbContext))
+        {
+            await saveAsync(cancellationToken);
+            return;
+        }
+
+        string?[] roots = libraryRoots.ToArray();
+        if (!heldBatch.CoversAll(roots))
+        {
+            throw new InvalidOperationException(
+                "The held library mutation batch does not cover every library root required by this graph save."
+            );
+        }
+
+        await saveAsync(cancellationToken);
+    }
+
+    /// <summary>
+    ///     Held-session convenience overload; delegates to the held-batch overload with
+    ///     <see cref="LibraryMutationSession.Batch" />. Ownership is the same: the session owns the
+    ///     gate, mutation-start marking and final version publication.
+    /// </summary>
+    public static Task SaveGraphChangesAsync(
+        ApplicationDbContext dbContext,
+        IEnumerable<string?> libraryRoots,
+        LibraryMutationSession heldSession,
+        Func<CancellationToken, Task> saveAsync,
+        CancellationToken cancellationToken
+    )
+    {
+        ArgumentNullException.ThrowIfNull(heldSession);
+        return SaveGraphChangesAsync(
+            dbContext,
+            libraryRoots,
+            heldSession.Batch,
+            saveAsync,
+            cancellationToken
+        );
+    }
 }

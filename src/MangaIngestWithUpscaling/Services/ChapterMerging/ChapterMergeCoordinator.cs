@@ -1,4 +1,5 @@
 using System.IO.Compression;
+using System.Runtime.ExceptionServices;
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
@@ -7,13 +8,16 @@ using MangaIngestWithUpscaling.Services.Analysis;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
+using MangaIngestWithUpscaling.Shared.Constants;
 using MangaIngestWithUpscaling.Shared.Data.Analysis;
+using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.ChapterRecognition;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.Extensions.Localization;
 
 namespace MangaIngestWithUpscaling.Services.ChapterMerging;
@@ -28,7 +32,8 @@ public class ChapterMergeCoordinator(
     IFileSystem fileSystem,
     ISplitProcessingCoordinator splitProcessingCoordinator,
     IStringLocalizer<ChapterMergeCoordinator> localizer,
-    ILogger<ChapterMergeCoordinator> logger
+    ILogger<ChapterMergeCoordinator> logger,
+    IChapterMergePostCommitRecoveryService? postCommitRecoveryService = null
 ) : IChapterMergeCoordinator
 {
     public async Task ProcessExistingChapterPartsForMergingAsync(
@@ -36,6 +41,12 @@ public class ChapterMergeCoordinator(
         CancellationToken cancellationToken = default
     )
     {
+        if (chapterPartMerger is IChapterPartMergerGuarded)
+        {
+            await ProcessExistingChapterPartsForMergingWithPlannerAsync(manga, cancellationToken);
+            return;
+        }
+
         try
         {
             // Load the library if not already loaded
@@ -291,8 +302,12 @@ public class ChapterMergeCoordinator(
         CancellationToken cancellationToken = default
     )
     {
-        // Keep the first chapter record and update it to represent the merged chapter
-        Chapter primaryChapter = originalChapters.First();
+        // Keep the planner-selected target row (falling back to the first chapter for legacy
+        // callers) and update it to represent the merged chapter.
+        Chapter primaryChapter = mergeInfo.TargetChapterId is int targetChapterId
+            ? originalChapters.FirstOrDefault(chapter => chapter.Id == targetChapterId)
+                ?? originalChapters.First()
+            : originalChapters.First();
         primaryChapter.FileName = mergeInfo.MergedChapter.FileName;
 
         // Load library reference if not already loaded
@@ -313,26 +328,32 @@ public class ChapterMergeCoordinator(
         }
 
         Library library = primaryChapter.Manga.Library;
-        // The merge wrote its output into the series directory under the name the merger chose, so
-        // record exactly that: deriving either part again is how a row ends up pointing at nothing.
-        primaryChapter.RelativePath = ChapterArchivePath.RelativeKeepingFileName(
-            primaryChapter.Manga.PrimaryTitle!,
-            mergeInfo.MergedChapter.FileName
-        );
+        // The merge wrote its output at the target path the plan chose: keep that stored spelling
+        // when supplied, otherwise record the file name under the canonical series directory.
+        primaryChapter.RelativePath = !string.IsNullOrWhiteSpace(
+            mergeInfo.MergedChapter.RelativePath
+        )
+            ? mergeInfo.MergedChapter.RelativePath
+            : ChapterArchivePath.RelativeKeepingFileName(
+                primaryChapter.Manga.PrimaryTitle!,
+                mergeInfo.MergedChapter.FileName
+            );
 
         // Create merge tracking record
         var mergedChapterInfo = new MergedChapterInfo
         {
             ChapterId = primaryChapter.Id,
-            OriginalParts = mergeInfo.OriginalParts,
+            OriginalParts = mergeInfo.OriginalParts.ToList(),
             MergedChapterNumber = mergeInfo.BaseChapterNumber,
             CreatedAt = DateTime.UtcNow,
         };
 
         dbContext.MergedChapterInfos.Add(mergedChapterInfo);
 
-        // Remove the other chapter records
-        List<Chapter> chaptersToRemove = originalChapters.Skip(1).ToList();
+        // Remove every other original chapter record (not just those after the first).
+        List<Chapter> chaptersToRemove = originalChapters
+            .Where(chapter => !ReferenceEquals(chapter, primaryChapter))
+            .ToList();
         dbContext.Chapters.RemoveRange(chaptersToRemove);
     }
 
@@ -342,6 +363,12 @@ public class ChapterMergeCoordinator(
         CancellationToken cancellationToken = default
     )
     {
+        if (chapterPartMerger is IChapterPartMergerGuarded)
+        {
+            await MergeExplicitChaptersWithPlannerAsync(chapters, library, cancellationToken);
+            return;
+        }
+
         // Load necessary references
         await LoadChapterReferencesAsync(chapters, cancellationToken);
 
@@ -528,6 +555,15 @@ public class ChapterMergeCoordinator(
         if (!selectedChapters.Any())
         {
             return new List<MergeInfo>();
+        }
+
+        if (chapterPartMerger is IChapterPartMergerGuarded)
+        {
+            return await MergeSelectedChaptersWithPlannerAsync(
+                selectedChapters,
+                includeLatestChapters,
+                cancellationToken
+            );
         }
 
         // Load necessary references
@@ -797,6 +833,20 @@ public class ChapterMergeCoordinator(
             return new Dictionary<string, List<Chapter>>();
         }
 
+        if (chapterPartMerger is IChapterPartMergerGuarded)
+        {
+            MergeActionInfo actions = await ComputePlannerMergeActionsAsync(
+                selectedChapters,
+                includeLatestChapters,
+                cancellationToken
+            );
+            return actions.NewMergeGroups.ToDictionary(
+                pair => pair.Key,
+                pair => pair.Value,
+                StringComparer.Ordinal
+            );
+        }
+
         // Load necessary references
         await LoadChapterReferencesAsync(selectedChapters, cancellationToken);
 
@@ -837,6 +887,18 @@ public class ChapterMergeCoordinator(
         CancellationToken cancellationToken = default
     )
     {
+        if (chapterPartMerger is IChapterPartMergerGuarded)
+        {
+            MergeActionInfo actions = await ComputePlannerMergeActionsAsync(
+                [chapter],
+                includeLatestChapters: true,
+                cancellationToken
+            );
+            return actions.AdditionsToExistingMerged.Values.Any(list =>
+                list.Any(c => c.Id == chapter.Id || c.FileName == chapter.FileName)
+            );
+        }
+
         // Load necessary references
         await LoadChapterReferencesAsync([chapter], cancellationToken);
 
@@ -850,12 +912,12 @@ public class ChapterMergeCoordinator(
         }
 
         // Get the base chapter number
-        if (!decimal.TryParse(chapterNumber, out decimal fullNumber))
+        if (!ChapterNumberHelper.TryParseChapterNumber(chapterNumber, out decimal fullNumber))
         {
             return false;
         }
 
-        string baseNumber = Math.Floor(fullNumber).ToString();
+        string baseNumber = ChapterNumberHelper.FormatChapterNumber(Math.Floor(fullNumber));
 
         // Check if there's an existing merged chapter with this base number
         List<int> seriesChapterIds = manga.Chapters.Select(c => c.Id).ToList();
@@ -881,6 +943,20 @@ public class ChapterMergeCoordinator(
         CancellationToken cancellationToken = default
     )
     {
+        if (!chapters.Any())
+        {
+            return new MergeActionInfo();
+        }
+
+        if (chapterPartMerger is IChapterPartMergerGuarded)
+        {
+            return await ComputePlannerMergeActionsAsync(
+                chapters,
+                includeLatestChapters,
+                cancellationToken
+            );
+        }
+
         var result = new MergeActionInfo();
 
         if (!chapters.Any())
@@ -1032,25 +1108,87 @@ public class ChapterMergeCoordinator(
         CancellationToken cancellationToken = default
     )
     {
-        // Extract chapter number from filename
-        string? chapterNumber = ChapterNumberHelper.ExtractChapterNumber(chapterFileName);
-        if (chapterNumber == null)
+        if (dbContext is null)
         {
             return false;
         }
 
-        // Get all existing merged chapters for this manga
+        string? chapterNumber = ChapterNumberHelper.ExtractChapterNumber(chapterFileName);
+        Chapter? matchingRow = manga.Chapters.FirstOrDefault(chapter =>
+            string.Equals(chapter.FileName, chapterFileName, StringComparison.Ordinal)
+        );
+        if (matchingRow is null && dbContext is not null && manga.Id != 0)
+        {
+            matchingRow = await dbContext
+                .Chapters.AsNoTracking()
+                .FirstOrDefaultAsync(
+                    chapter => chapter.MangaId == manga.Id && chapter.FileName == chapterFileName,
+                    cancellationToken
+                );
+        }
+
         List<int> seriesChapterIds = manga.Chapters.Select(c => c.Id).ToList();
-        List<MergedChapterInfo> mergedChapterInfos = await dbContext
-            .MergedChapterInfos.Where(m => seriesChapterIds.Contains(m.ChapterId))
+        if (manga.Id != 0 && dbContext is not null)
+        {
+            seriesChapterIds = await dbContext
+                .Chapters.AsNoTracking()
+                .Where(c => c.MangaId == manga.Id)
+                .Select(c => c.Id)
+                .ToListAsync(cancellationToken);
+        }
+
+        if (seriesChapterIds.Count == 0)
+        {
+            return false;
+        }
+
+        List<MergedChapterInfo> mergedChapterInfos = await dbContext!
+            .MergedChapterInfos.AsNoTracking()
+            .Where(m => seriesChapterIds.Contains(m.ChapterId))
             .ToListAsync(cancellationToken);
 
-        // Check if this chapter filename is already part of any merged chapter
         foreach (MergedChapterInfo mergedInfo in mergedChapterInfos)
         {
-            if (mergedInfo.OriginalParts.Any(part => part.FileName == chapterFileName))
+            foreach (OriginalChapterPart part in mergedInfo.OriginalParts)
             {
-                return true;
+                if (
+                    matchingRow is not null
+                    && (
+                        part.OriginalChapterId == matchingRow.Id
+                        || (
+                            !string.IsNullOrWhiteSpace(part.OriginalRelativePath)
+                            && !string.IsNullOrWhiteSpace(matchingRow.RelativePath)
+                            && string.Equals(
+                                part.OriginalRelativePath.Replace('\\', '/').TrimStart('/'),
+                                matchingRow.RelativePath.Replace('\\', '/').TrimStart('/'),
+                                StringComparison.OrdinalIgnoreCase
+                            )
+                        )
+                    )
+                )
+                {
+                    return true;
+                }
+
+                if (
+                    string.Equals(part.FileName, chapterFileName, StringComparison.Ordinal)
+                    || (
+                        !string.IsNullOrWhiteSpace(chapterNumber)
+                        && ChapterNumberHelper.TryParseChapterNumber(
+                            part.ChapterNumber,
+                            out decimal partNumber
+                        )
+                        && ChapterNumberHelper.TryParseChapterNumber(
+                            chapterNumber,
+                            out decimal candidateNumber
+                        )
+                        && Math.Abs(partNumber - candidateNumber)
+                            < ChapterNumberHelper.DecimalComparisonTolerance
+                    )
+                )
+                {
+                    return true;
+                }
             }
         }
 
@@ -1689,6 +1827,23 @@ public class ChapterMergeCoordinator(
             return false;
         }
 
+        if (
+            ChapterMergeRootRules.ContainsVolumeRoot([
+                library.NotUpscaledLibraryPath,
+                library.UpscaledLibraryPath,
+            ])
+        )
+        {
+            logger.LogError(
+                "Refusing to {Operation}: library {LibraryId} root '{Root}' or upscaled root '{UpscaledRoot}' is a filesystem/volume root, which is never accepted. No files or database rows were changed.",
+                operation,
+                library.Id,
+                library.NotUpscaledLibraryPath,
+                library.UpscaledLibraryPath
+            );
+            return false;
+        }
+
         if (!string.IsNullOrWhiteSpace(library.UpscaledLibraryPath))
         {
             ArchiveDecision decision = await ArchiveFileSafety.EvaluateLibraryRootAliasesAsync(
@@ -2275,8 +2430,6 @@ public class ChapterMergeCoordinator(
             ? (library.UpscaledLibraryPath ?? string.Empty)
             : library.NotUpscaledLibraryPath;
 
-        // The chapter's stored path, not one recomputed from the title: the revert gates on the same
-        // string, and a title-derived path can differ from it.
         if (
             !ChapterArchivePath.TryResolveForMutation(
                 existingMergedChapter,
@@ -2302,11 +2455,6 @@ public class ChapterMergeCoordinator(
             ? "update existing upscaled merged chapter"
             : "update existing merged chapter";
 
-        // Canonical lock order: acquire the library mutation session for all owning roots first,
-        // then the chapter paths + permit. The session validates a versioned, current, root-covering
-        // snapshot under the held library gate (reloading through a fresh loader when stale or
-        // pre-epoch) and publishes the mutation version while the library gate is still held on
-        // completion or partial failure.
         await using LibraryMutationSession? mergeLibrarySession =
             await TryAcquireMergeMutationSessionAsync(
                 protectedOriginals,
@@ -2323,44 +2471,14 @@ public class ChapterMergeCoordinator(
 
         OriginalArchiveIndex freshOriginals = mergeLibrarySession.Index;
 
-        // Modifying the non-upscaled merged archive mutates that chapter's own original; modifying
-        // the upscaled archive must stay distinct from every recorded original.
-        ArchiveDecision mergedDecision = freshOriginals.Evaluate(
-            existingMergedFilePath,
-            existingMergedChapter.Id,
-            operationTargetsOwnOriginal: !upscaled,
-            logger
-        );
-        if (mergedDecision.Action != ArchiveMutationDecision.Proceed)
-        {
-            throw new InvalidOperationException(
-                $"Refusing to update existing merged chapter at '{existingMergedFilePath}': {mergedDecision.Reason}"
-            );
-        }
-
-        if (!IsEntryPresent(existingMergedFilePath))
-        {
-            throw new InvalidOperationException(
-                localizer["Error_ExistingMergedChapterFileNotFound", existingMergedFilePath]
-            );
-        }
-
-        // The updated chapter is built beside the merged chapter, not under the system temp directory.
-        // The exclusive gate + permit cover the whole compare -> copy -> edit -> publish sequence, so a
-        // merge and any other rewrite of this chapter cannot publish over each other.
-        string tempPath = TempSiblingPath.For(existingMergedFilePath, "merge");
         using IDisposable chapterLock = await ChapterArchiveWriteGate.AcquireExclusiveAsync(
-            [existingMergedFilePath, tempPath],
+            [existingMergedFilePath],
             cancellationToken
         );
-        using IDisposable mutationPermit = ArchiveMutationPermit.CreateScope([
+        using IDisposable chapterPermit = ArchiveMutationPermit.CreateScope([
             existingMergedFilePath,
-            tempPath,
         ]);
 
-        // Inside the chapter lock (but with the library gate still held): reload the index under the
-        // held library gate if it became stale while waiting, then re-evaluate the protected originals
-        // before touching the destination.
         OriginalArchiveIndex? lockedOriginals = await EnsureFreshUnderHeldLibraryGateAsync(
             freshOriginals,
             library,
@@ -2394,239 +2512,263 @@ public class ChapterMergeCoordinator(
             );
         }
 
+        string targetRelativePath = Path.GetRelativePath(libraryRoot, existingMergedFilePath);
         if (
-            ArchiveFileSafety.ClassifyPathIdentity(existingMergedFilePath, tempPath)
-            != PathIdentity.Different
-        )
-        {
-            throw new InvalidOperationException(
-                $"Refusing to update existing merged chapter at '{existingMergedFilePath}': the destination and its staging temp could not be proven distinct."
-            );
-        }
-
-        // First destructive write is the sibling staging temp sweep/copy below; mark before it so a
-        // partial failure still invalidates snapshots while the held library gate releases.
-        mergeLibrarySession.MarkMutationStarting();
-        // No evaluation follows this point in the update flow; invalidate both snapshots so a later
-        // destructive operation cannot reuse them even if the publish fails after this write.
-        mergeLibrarySession.Index.Invalidate();
-        protectedOriginals?.Invalidate();
-
-        using AtomicFileReplacement replacement = AtomicFileReplacement.BeginWithTempPath(
-            existingMergedFilePath,
-            tempPath,
-            logger
-        );
-
-        // Re-verify the current target state/identity before copying it as the base of the replacement.
-        byte[] snapshotHash = ComputeFileHash(existingMergedFilePath);
-
-        // Copy the existing merged chapter to temp location for modification
-        File.Copy(existingMergedFilePath, replacement.TempPath);
-
-        var consumedPartPaths = new List<string>();
-
-        // Add the new parts to the merged chapter
-        await using (
-            ZipArchive existingArchive = await ZipFile.OpenAsync(
-                replacement.TempPath,
-                ZipArchiveMode.Update,
-                cancellationToken
+            !ChapterArchivePath.TryResolveForMutation(
+                libraryRoot,
+                targetRelativePath,
+                out string normalizedTargetPath,
+                out string targetPathError
+            )
+            || !string.Equals(
+                normalizedTargetPath,
+                existingMergedFilePath,
+                OperatingSystem.IsWindows()
+                    ? StringComparison.OrdinalIgnoreCase
+                    : StringComparison.Ordinal
             )
         )
         {
-            // Find the current highest page number in the existing archive
-            int currentMaxPageNumber = 0;
-            foreach (ZipArchiveEntry entry in existingArchive.Entries)
-            {
-                if (IsImageFile(entry.Name))
-                {
-                    string nameWithoutExtension = Path.GetFileNameWithoutExtension(entry.Name);
-                    if (int.TryParse(nameWithoutExtension, out int pageNumber))
-                    {
-                        currentMaxPageNumber = Math.Max(currentMaxPageNumber, pageNumber);
-                    }
-                }
-            }
-
-            int pageCounter = currentMaxPageNumber + 1;
-
-            // Add pages from each new part
-            foreach (OriginalChapterPart newPart in newParts)
-            {
-                string newPartFilePath = Path.Combine(seriesLibraryPath, newPart.FileName);
-                if (!ArchiveFileSafety.IsStrictlyUnderDirectory(newPartFilePath, libraryRoot))
-                {
-                    throw new InvalidOperationException(
-                        $"Refusing to read new chapter part '{newPartFilePath}' because it is not strictly inside the library root '{libraryRoot}'."
-                    );
-                }
-
-                if (!File.Exists(newPartFilePath))
-                {
-                    logger.LogWarning("New part file not found: {FilePath}", newPartFilePath);
-                    continue;
-                }
-
-                // Update the page indices for the new part
-                newPart.StartPageIndex = pageCounter;
-
-                await using (
-                    ZipArchive newPartArchive = await ZipFile.OpenReadAsync(
-                        newPartFilePath,
-                        cancellationToken
-                    )
-                )
-                {
-                    List<ZipArchiveEntry> imageEntries = newPartArchive
-                        .Entries.Where(e => IsImageFile(e.Name) && !e.FullName.EndsWith("/"))
-                        .Select(e => new { Entry = e, Name = e.Name })
-                        .OrderBy(x => x.Name, NaturalEntryNameComparer.Instance)
-                        .Select(x => x.Entry)
-                        .ToList();
-
-                    foreach (ZipArchiveEntry entry in imageEntries)
-                    {
-                        string newPageName = $"{pageCounter:D4}{Path.GetExtension(entry.Name)}";
-
-                        ZipArchiveEntry newEntry = existingArchive.CreateEntry(newPageName);
-                        await using (
-                            Stream originalStream = await entry.OpenAsync(cancellationToken)
-                        )
-                        await using (Stream newStream = await newEntry.OpenAsync(cancellationToken))
-                        {
-                            await originalStream.CopyToAsync(newStream, cancellationToken);
-                        }
-
-                        pageCounter++;
-                    }
-                }
-
-                newPart.EndPageIndex = pageCounter - 1;
-                consumedPartPaths.Add(newPartFilePath);
-            }
-        }
-
-        if (
-            !IsEntryPresent(existingMergedFilePath)
-            || !ComputeFileHash(existingMergedFilePath).AsSpan().SequenceEqual(snapshotHash)
-        )
-        {
             throw new InvalidOperationException(
-                $"Refusing to publish updated merged chapter at '{existingMergedFilePath}': the destination changed before publish. The existing archive was preserved."
+                $"Refusing to update existing merged chapter at '{existingMergedFilePath}': {targetPathError}"
             );
         }
 
-        string directory = Path.GetDirectoryName(existingMergedFilePath)!;
-        string extension = Path.GetExtension(existingMergedFilePath);
-        string backupPath = Path.Combine(
-            directory,
-            $"{TempSiblingPath.BackupSafetyPrefix}{Guid.NewGuid():N}{extension}"
-        );
-        if (IsEntryPresent(backupPath))
-        {
-            throw new InvalidOperationException(
-                $"Refusing to update existing merged chapter at '{existingMergedFilePath}': backup path '{backupPath}' already exists."
-            );
-        }
-
-        try
-        {
-            fileSystem.Move(existingMergedFilePath, backupPath, overwrite: false);
-        }
-        catch (Exception ex)
-        {
-            bool destinationStill = IsEntryPresent(existingMergedFilePath);
-            bool backupExists = IsEntryPresent(backupPath);
-            if (destinationStill && !backupExists)
-            {
-                throw new InvalidOperationException(
-                    $"Refusing to replace existing merged chapter '{existingMergedFilePath}': could not back it up to '{backupPath}': {ex.Message}. The existing archive was preserved."
-                );
-            }
-
-            if (!destinationStill && backupExists)
-            {
-                bool restored = TryRestoreBackup(backupPath, existingMergedFilePath);
-                throw new InvalidOperationException(
-                    restored
-                        ? $"Could not update existing merged chapter '{existingMergedFilePath}': {ex.Message}; the previous archive was restored from backup."
-                        : $"Could not update existing merged chapter '{existingMergedFilePath}': {ex.Message}; restoring the previous archive from backup '{backupPath}' also failed and needs recovery."
-                );
-            }
-
-            throw new InvalidOperationException(
-                $"Could not back up existing merged chapter '{existingMergedFilePath}' to '{backupPath}' ({ex.Message}); ambiguous state requires recovery: destination exists: {destinationStill}, backup exists: {backupExists}."
-            );
-        }
-
-        bool backupPresent = IsEntryPresent(backupPath);
-        bool destinationAfterBackup = IsEntryPresent(existingMergedFilePath);
-        if (!backupPresent || destinationAfterBackup)
-        {
-            bool restored = !destinationAfterBackup
-                ? TryRestoreBackup(backupPath, existingMergedFilePath)
-                : false;
-            throw new InvalidOperationException(
-                $"Backup verification failed for existing merged chapter '{existingMergedFilePath}' (backup exists: {backupPresent}, destination still exists: {destinationAfterBackup}); "
-                    + (
-                        restored
-                            ? "the previous archive was restored from backup."
-                            : $"needs recovery; backup is at '{backupPath}'."
-                    )
-            );
-        }
-
-        try
-        {
-            replacement.CommitExclusive(fileSystem);
-        }
-        catch (Exception ex)
-        {
-            bool destinationNow = IsEntryPresent(existingMergedFilePath);
-            bool tempStill = File.Exists(tempPath);
-            if (!destinationNow)
-            {
-                bool restored = TryRestoreBackup(backupPath, existingMergedFilePath);
-                throw new InvalidOperationException(
-                    restored
-                        ? $"Could not publish updated merged chapter to '{existingMergedFilePath}': {ex.Message}; the previous archive was restored from backup and the staging temp was discarded."
-                        : $"Could not publish updated merged chapter to '{existingMergedFilePath}': {ex.Message}; restoring the previous archive from backup '{backupPath}' also failed and needs recovery (staging temp present: {tempStill})."
-                );
-            }
-
-            if (tempStill)
-            {
-                throw new InvalidOperationException(
-                    $"Publishing updated merged chapter to '{existingMergedFilePath}' failed with ambiguous state ({ex.Message}); backup is at '{backupPath}' and staging temp remains at '{tempPath}', recovery is required."
-                );
-            }
-        }
-
-        bool publishedExists = IsEntryPresent(existingMergedFilePath);
-        bool sourceTempRemains = File.Exists(tempPath);
-        bool publishedReadable = IsReadableArchiveFile(existingMergedFilePath);
-        if (!publishedExists || !publishedReadable || sourceTempRemains)
-        {
-            bool restored = !publishedExists
-                ? TryRestoreBackup(backupPath, existingMergedFilePath)
-                : false;
-            throw new InvalidOperationException(
-                $"Post-publish verification failed for updated merged chapter '{existingMergedFilePath}' (exists: {publishedExists}, readable: {publishedReadable}, source temp remains: {sourceTempRemains}); "
-                    + (
-                        restored
-                            ? "the previous archive was restored from backup."
-                            : $"backup is at '{backupPath}' and recovery is required."
-                    )
-            );
-        }
-
-        logger.LogDebug(
-            "Updated existing merged file: {FilePath} (previous archive preserved at {BackupPath})",
+        ChapterMergeFileFacts targetFacts = ChapterMergeFileProbe.Probe(
             existingMergedFilePath,
-            backupPath
+            targetRelativePath
         );
-        return consumedPartPaths;
+        if (targetFacts.IsValidArchive == false || !targetFacts.Exists)
+        {
+            throw new InvalidOperationException(
+                $"Refusing to update existing merged chapter at '{existingMergedFilePath}': the archive is not readable ({targetFacts.Problem ?? "missing"})."
+            );
+        }
+
+        List<string> existingMergedPages = targetFacts.PageNames?.ToList() ?? [];
+        int maxExistingPageNumber = 0;
+        foreach (string existingName in existingMergedPages)
+        {
+            if (
+                int.TryParse(Path.GetFileNameWithoutExtension(existingName), out int existingNumber)
+            )
+            {
+                maxExistingPageNumber = Math.Max(maxExistingPageNumber, existingNumber);
+            }
+        }
+
+        int nextPageNumber = maxExistingPageNumber + 1;
+        var expectedMergedPageNames = new List<string>(existingMergedPages);
+        var plannedMembers = new List<ChapterMergePlannedMember>();
+        var plannedParts = new List<OriginalChapterPart>();
+        var consumedPaths = new List<string>();
+        int pageCounter = existingMergedPages.Count;
+
+        foreach (OriginalChapterPart newPart in newParts)
+        {
+            string newPartFilePath = Path.Combine(seriesLibraryPath, newPart.FileName);
+            if (!ArchiveFileSafety.IsStrictlyUnderDirectory(newPartFilePath, libraryRoot))
+            {
+                throw new InvalidOperationException(
+                    $"Refusing to read new chapter part '{newPartFilePath}' because it is not strictly inside the library root '{libraryRoot}'."
+                );
+            }
+
+            if (!File.Exists(newPartFilePath))
+            {
+                throw new InvalidOperationException(
+                    $"New chapter part '{newPartFilePath}' was not found."
+                );
+            }
+
+            string relativePartPath = Path.GetRelativePath(libraryRoot, newPartFilePath);
+            if (
+                !ChapterArchivePath.TryResolveForMutation(
+                    libraryRoot,
+                    relativePartPath,
+                    out string normalizedPartPath,
+                    out string partPathError
+                )
+            )
+            {
+                throw new InvalidOperationException(
+                    $"Refusing to read new chapter part '{newPartFilePath}': {partPathError}."
+                );
+            }
+
+            ChapterMergeFileFacts partFacts = ChapterMergeFileProbe.Probe(
+                normalizedPartPath,
+                relativePartPath
+            );
+            if (
+                partFacts.IsValidArchive == false
+                || !partFacts.Exists
+                || partFacts.EffectivePageCount <= 0
+            )
+            {
+                throw new InvalidOperationException(
+                    $"New chapter part '{normalizedPartPath}' is not a readable archive with pages ({partFacts.Problem ?? "empty"})."
+                );
+            }
+
+            List<string> partPageNames = partFacts.PageNames?.ToList() ?? [];
+            var resultingPageNames = new List<string>();
+            foreach (string partPageName in partPageNames)
+            {
+                string generatedName = $"{nextPageNumber++:D4}{Path.GetExtension(partPageName)}";
+                resultingPageNames.Add(generatedName);
+                expectedMergedPageNames.Add(generatedName);
+            }
+
+            string chapterNumber = string.IsNullOrWhiteSpace(newPart.ChapterNumber)
+                ? ChapterNumberHelper.ExtractChapterNumber(newPart.FileName) ?? string.Empty
+                : newPart.ChapterNumber;
+            int start = pageCounter;
+            int end = pageCounter + partPageNames.Count - 1;
+            pageCounter += partPageNames.Count;
+            string identity = $"{relativePartPath}|{newPart.FileName}|{chapterNumber}";
+            plannedMembers.Add(
+                new ChapterMergePlannedMember
+                {
+                    Identity = identity,
+                    ChapterId = newPart.OriginalChapterId,
+                    FileName = newPart.FileName,
+                    RelativePath = relativePartPath,
+                    SourceFullPath = normalizedPartPath,
+                    ChapterNumber = chapterNumber,
+                    StartPageIndex = start,
+                    EndPageIndex = end,
+                    PageNames = partPageNames.ToList(),
+                    ResultingPageNames = resultingPageNames,
+                    Metadata = newPart.Metadata,
+                    OriginalComicInfoXml = newPart.OriginalComicInfoXml,
+                    ContentHash = partFacts.ContentHash,
+                    Facts = partFacts,
+                    ExistingOriginalPart = newPart,
+                }
+            );
+            plannedParts.Add(
+                new OriginalChapterPart
+                {
+                    FileName = newPart.FileName,
+                    ChapterNumber = chapterNumber,
+                    Metadata = newPart.Metadata
+                        ?? new ExtractedMetadata(string.Empty, null, chapterNumber),
+                    OriginalComicInfoXml = newPart.OriginalComicInfoXml,
+                    PageNames = partPageNames.ToList(),
+                    StartPageIndex = start,
+                    EndPageIndex = end,
+                    OriginalRelativePath = relativePartPath,
+                    OriginalChapterId = newPart.OriginalChapterId,
+                    ContentHash = partFacts.ContentHash,
+                    OperationId = string.Empty,
+                }
+            );
+            consumedPaths.Add(normalizedPartPath);
+        }
+
+        string baseChapterNumber = ChapterNumberHelper.TryGetBaseChapterNumber(
+            ChapterNumberHelper.ExtractChapterNumber(existingMergedChapter.FileName),
+            out string extractedBase
+        )
+            ? extractedBase
+            : "0";
+        string operationId = Guid.NewGuid().ToString("N");
+        var plannedMembersWithOp = plannedMembers.Select(member => member).ToList();
+        var plan = new ChapterMergePlan
+        {
+            BaseChapterNumber = baseChapterNumber,
+            BaseNumber = ChapterNumberHelper.TryParseChapterNumber(
+                baseChapterNumber,
+                out decimal baseDecimal
+            )
+                ? baseDecimal
+                : 0m,
+            Action = ChapterMergePlanAction.ExtendExistingMerged,
+            Members = plannedMembersWithOp,
+            TargetChapterId = existingMergedChapter.Id,
+            TargetFileName = Path.GetFileName(existingMergedFilePath),
+            TargetRelativePath = targetRelativePath,
+            TargetFullPath = existingMergedFilePath,
+            TargetIsExistingMerged = true,
+            ExistingMergedChapterId = existingMergedChapter.Id,
+            TargetPreExistsOnDisk = true,
+            ResultingOriginalParts = plannedParts
+                .Select(part => ClonePartForOperation(part, operationId))
+                .ToList(),
+            ExpectedPageCount = expectedMergedPageNames.Count,
+            ExpectedMergedPageNames = expectedMergedPageNames,
+        };
+
+        var request = new ChapterMergeWriteRequest
+        {
+            Plan = plan,
+            OperationId = operationId,
+            LibraryRoot = libraryRoot,
+            LibraryId = library.Id,
+            MangaId = existingMergedChapter.MangaId,
+            TargetChapterId = existingMergedChapter.Id,
+            TargetFullPath = existingMergedFilePath,
+            TargetRelativePath = targetRelativePath,
+            TargetFileName = plan.TargetFileName!,
+            TargetMetadata = new ExtractedMetadata(
+                existingMergedChapter.Manga?.PrimaryTitle ?? string.Empty,
+                Path.GetFileNameWithoutExtension(existingMergedChapter.FileName),
+                baseChapterNumber
+            ).CheckAndCorrect(),
+            Session = mergeLibrarySession,
+            FileSystem = fileSystem,
+            RequestUpscaled = false,
+            ClearUpscaled = false,
+            WriteMetadata = false,
+            AdditionalConsumedFiles = [],
+            AdditionalConsumedUpscaledFiles = [],
+        };
+
+        ChapterMergeWriteResult writeResult = await ChapterMergeJournaledWriter.WriteAsync(
+            request,
+            metadataHandlingService,
+            logger,
+            cancellationToken
+        );
+
+        // Legacy append primitive publishes before the caller's database save and returns consumed
+        // paths for the caller to delete after that save. Remove the merge journal/backup here so a
+        // later planner recovery cannot roll back a target whose legacy rows carry no operation id.
+        // This cleanup is best-effort only: a crash between the caller's save and this removal can
+        // leave a backup/journal for a target whose legacy rows carry no operation id, which planner
+        // recovery will refuse rather than guess. The guarded journaled planner path is the
+        // production flow; this legacy append path is deliberately not crash-safe.
+        try
+        {
+            if (
+                !string.IsNullOrWhiteSpace(writeResult.BackupPath)
+                && File.Exists(writeResult.BackupPath)
+            )
+            {
+                File.Delete(writeResult.BackupPath);
+            }
+
+            if (
+                !string.IsNullOrWhiteSpace(writeResult.UpscaledBackupPath)
+                && File.Exists(writeResult.UpscaledBackupPath)
+            )
+            {
+                File.Delete(writeResult.UpscaledBackupPath);
+            }
+
+            ChapterMergeJournal.Delete(writeResult.JournalPath);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(
+                ex,
+                "Could not remove legacy merge journal/backup for '{TargetPath}'.",
+                existingMergedFilePath
+            );
+        }
+
+        return consumedPaths;
     }
 
     private static bool IsEntryPresent(string path)
@@ -3002,11 +3144,8 @@ public class ChapterMergeCoordinator(
         );
     }
 
-    private static bool IsImageFile(string fileName)
-    {
-        string extension = Path.GetExtension(fileName).ToLowerInvariant();
-        return extension is ".jpg" or ".jpeg" or ".png" or ".gif" or ".bmp" or ".webp" or ".avif";
-    }
+    private static bool IsImageFile(string fileName) =>
+        ImageConstants.IsSupportedImageFileName(fileName);
 
     #region Helper Methods for Code Deduplication
 
@@ -3098,20 +3237,10 @@ public class ChapterMergeCoordinator(
     /// </summary>
     private static bool IsLatestChapterStatic(string baseNumber, HashSet<string> allChapterNumbers)
     {
-        if (!decimal.TryParse(baseNumber, out decimal baseNum))
+        if (!ChapterNumberHelper.TryParseChapterNumber(baseNumber, out decimal baseNum))
             return false;
 
-        foreach (string chapterNumber in allChapterNumbers)
-        {
-            if (decimal.TryParse(chapterNumber, out decimal num))
-            {
-                decimal chapterBaseNum = Math.Floor(num);
-                if (chapterBaseNum > baseNum)
-                    return false;
-            }
-        }
-
-        return true;
+        return ChapterNumberHelper.IsLatestChapterBase(Math.Floor(baseNum), allChapterNumbers);
     }
 
     /// <summary>
@@ -3195,6 +3324,2489 @@ public class ChapterMergeCoordinator(
             new PendingOriginalPartDeletion(mergeInfo, partRelativePaths, ownerChapterIds)
         );
     }
+
+    #region Planner-driven journaled merge flows
+
+    private sealed record FreshMergeRows(
+        Manga Manga,
+        List<Chapter> Chapters,
+        List<MergedChapterInfo> MergedInfos
+    );
+
+    private sealed record ChapterMergeJournaledExecutionOptions(
+        IReadOnlyList<string> AdditionalSourceRoots,
+        bool AllowNewTargetChapterRow,
+        bool ManageUpscaleTasks
+    )
+    {
+        public static ChapterMergeJournaledExecutionOptions PlannedDefault { get; } =
+            new([], AllowNewTargetChapterRow: false, ManageUpscaleTasks: true);
+    }
+
+    private async Task ProcessExistingChapterPartsForMergingWithPlannerAsync(
+        Manga manga,
+        CancellationToken cancellationToken
+    )
+    {
+        try
+        {
+            if (manga is null)
+            {
+                return;
+            }
+
+            Library? library = await LoadLibraryForMangaAsync(manga, cancellationToken);
+            if (library is null)
+            {
+                logger.LogError(
+                    "Refusing to merge existing chapter parts: the library for series {SeriesTitle} is unavailable.",
+                    manga.PrimaryTitle
+                );
+                return;
+            }
+
+            bool shouldMerge = manga.MergeChapterParts ?? library.MergeChapterParts;
+            if (!shouldMerge)
+            {
+                return;
+            }
+
+            if (
+                !await TryValidateLibraryRootsForMutationAsync(
+                    library,
+                    "merge existing chapter parts",
+                    cancellationToken
+                )
+            )
+            {
+                return;
+            }
+
+            LibraryMutationSession? session = await AcquireMergeSessionAndRecoverAsync(
+                library,
+                "merge existing chapter parts",
+                cancellationToken
+            );
+            if (session is null)
+            {
+                return;
+            }
+
+            await using LibraryMutationSession mergeSession = session;
+
+            FreshMergeRows? rows = await LoadFreshMergeRowsAsync(
+                manga.Id,
+                manga,
+                cancellationToken
+            );
+            if (rows is null)
+            {
+                return;
+            }
+
+            library = rows.Manga.Library;
+            if (!(rows.Manga.MergeChapterParts ?? library.MergeChapterParts))
+            {
+                return;
+            }
+
+            Dictionary<string, ChapterMergeFileFacts> facts = await ProbeChapterFactsAsync(
+                library,
+                rows.Chapters,
+                cancellationToken
+            );
+            var options = new ChapterMergeOptions
+            {
+                IncludeLatestChapters = false,
+                ValidateExistingPageMetadata = true,
+            };
+            ChapterMergePlanResult planResult = await PlanWithTargetFactsAsync(
+                rows,
+                rows.Chapters,
+                rows.MergedInfos,
+                options,
+                facts,
+                cancellationToken
+            );
+
+            foreach (ChapterMergeConflict conflict in planResult.Conflicts)
+            {
+                logger.LogWarning(
+                    "Merge plan conflict for series {SeriesTitle} ({Kind}): {Reason}",
+                    rows.Manga.PrimaryTitle,
+                    conflict.Kind,
+                    conflict.Reason
+                );
+            }
+
+            List<ChapterMergePlan> actionable = planResult
+                .Plans.Where(plan =>
+                    plan.Action
+                        is ChapterMergePlanAction.CreateNewMerge
+                            or ChapterMergePlanAction.ExtendExistingMerged
+                            or ChapterMergePlanAction.RebuildExistingMerged
+                )
+                .ToList();
+
+            // Additions to an existing merged row are continuation of an already-approved merge;
+            // they are not blocked by the "latest chapter" rule that protects new part groups.
+            HashSet<string> existingMergedBases = rows
+                .MergedInfos.Select(info =>
+                    ChapterNumberHelper.TryGetBaseChapterNumber(
+                        info.MergedChapterNumber,
+                        out string baseNumber
+                    )
+                        ? baseNumber
+                        : null
+                )
+                .Where(baseNumber => baseNumber is not null)
+                .Cast<string>()
+                .ToHashSet(StringComparer.Ordinal);
+            HashSet<string> latestExistingBases = planResult
+                .Plans.Where(plan =>
+                    plan.Action == ChapterMergePlanAction.None
+                    && plan.Reasons.Contains("latest_chapter_excluded", StringComparer.Ordinal)
+                    && existingMergedBases.Contains(plan.BaseChapterNumber)
+                )
+                .Select(plan => plan.BaseChapterNumber)
+                .ToHashSet(StringComparer.Ordinal);
+            if (latestExistingBases.Count > 0)
+            {
+                var latestOptions = new ChapterMergeOptions
+                {
+                    IncludeLatestChapters = true,
+                    ValidateExistingPageMetadata = true,
+                };
+                ChapterMergePlanResult latestPlanResult = await PlanWithTargetFactsAsync(
+                    rows,
+                    rows.Chapters,
+                    rows.MergedInfos,
+                    latestOptions,
+                    facts,
+                    cancellationToken
+                );
+                foreach (ChapterMergePlan latestPlan in latestPlanResult.Plans)
+                {
+                    if (
+                        latestExistingBases.Contains(latestPlan.BaseChapterNumber)
+                        && latestPlan.Action
+                            is ChapterMergePlanAction.ExtendExistingMerged
+                                or ChapterMergePlanAction.RebuildExistingMerged
+                        && !actionable.Any(plan =>
+                            plan.BaseChapterNumber == latestPlan.BaseChapterNumber
+                        )
+                    )
+                    {
+                        actionable.Add(latestPlan);
+                    }
+                }
+            }
+
+            if (actionable.Count == 0)
+            {
+                return;
+            }
+
+            await ExecuteJournaledPlansAsync(
+                library,
+                rows,
+                facts,
+                actionable,
+                mergeSession,
+                cancellationToken
+            );
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(
+                ex,
+                "Error during planner-driven chapter part merging for series {SeriesTitle}",
+                manga?.PrimaryTitle
+            );
+        }
+    }
+
+    /// <summary>
+    ///     Planner-driven, journaled merge for parts discovered during ingest. The candidates have no
+    ///     library chapter row yet; installed stored chapters and merged rows of the same manga are
+    ///     included in the snapshot so ingest-time merges share the coordinator's ordering, stored
+    ///     path and conflict semantics. One held library mutation session covers the library roots
+    ///     and the ingest roots, pending merge journals are recovered under that gate, and consumed
+    ///     ingest inputs are deleted only by post-commit journal recovery.
+    /// </summary>
+    public async Task<ChapterMergeIngestMergeResult> MergeIngestedChapterPartsAsync(
+        Library library,
+        Manga manga,
+        IReadOnlyList<ChapterMergeIngestCandidate> candidates,
+        IReadOnlyCollection<string> ingestRoots,
+        CancellationToken cancellationToken = default
+    )
+    {
+        if (candidates.Count == 0)
+        {
+            return ChapterMergeIngestMergeResult.Empty;
+        }
+
+        // Folder-stored candidates are converted and placed by the ingest pipeline; the merge
+        // writer only publishes archives and cannot consume a directory, so they stay off the
+        // merge path instead of being classified as missing sources and filtered out.
+        List<ChapterMergeIngestCandidate> mergeableCandidates = candidates
+            .Where(candidate => candidate.StorageType != ChapterStorageType.Folder)
+            .ToList();
+        if (mergeableCandidates.Count == 0)
+        {
+            return ChapterMergeIngestMergeResult.Empty;
+        }
+
+        var handled = new HashSet<string>(StringComparer.Ordinal);
+        IReadOnlyList<ChapterMergeConflict> conflicts = [];
+        bool executionAttempted = false;
+        try
+        {
+            if (library is null || manga is null)
+            {
+                logger.LogError(
+                    "Refusing to merge ingested chapter parts: the library or manga is unavailable. All input parts were preserved."
+                );
+                return ChapterMergeIngestMergeResult.Empty;
+            }
+
+            IEnumerable<string?> candidateIngestRoots = ingestRoots;
+            if (library.IngestPaths.Count > 0)
+            {
+                candidateIngestRoots = candidateIngestRoots.Concat(
+                    library.IngestPaths.Select(path => path.Path)
+                );
+            }
+
+            if (
+                !ChapterMergeRootRules.TryValidateIngestRootsAgainstLibraryRoots(
+                    candidateIngestRoots,
+                    library.NotUpscaledLibraryPath,
+                    library.UpscaledLibraryPath,
+                    out string ingestRootError
+                )
+            )
+            {
+                logger.LogError(
+                    "Refusing to merge ingested chapter parts for series {SeriesTitle}: {Reason}. All input parts were preserved.",
+                    manga.PrimaryTitle,
+                    ingestRootError
+                );
+                return ChapterMergeIngestMergeResult.Empty;
+            }
+
+            if (
+                !await TryValidateLibraryRootsForMutationAsync(
+                    library,
+                    "merge ingested chapter parts",
+                    cancellationToken
+                )
+            )
+            {
+                return ChapterMergeIngestMergeResult.Empty;
+            }
+
+            if (ChapterMergeRootRules.ContainsVolumeRoot(ingestRoots))
+            {
+                logger.LogError(
+                    "Refusing to merge ingested chapter parts for series {SeriesTitle}: an ingest root is a filesystem/volume root, which is never accepted as a merge source root. All input parts were preserved.",
+                    manga.PrimaryTitle
+                );
+                return ChapterMergeIngestMergeResult.Empty;
+            }
+
+            List<string> normalizedIngestRoots = NormalizeAdditionalRoots(ingestRoots);
+            List<ChapterMergeChapter> ingestChapters = BuildIngestChapters(mergeableCandidates);
+
+            FreshMergeRows? preRows = await LoadFreshMergeRowsAsync(
+                manga.Id,
+                manga,
+                cancellationToken
+            );
+            if (preRows is null)
+            {
+                logger.LogError(
+                    "Refusing to merge ingested chapter parts for series {SeriesTitle}: no current manga rows could be loaded. All input parts were preserved.",
+                    manga.PrimaryTitle
+                );
+                return ChapterMergeIngestMergeResult.Empty;
+            }
+
+            Library effectiveLibrary = preRows.Manga.Library ?? library;
+            Dictionary<string, ChapterMergeFileFacts> preFacts = await BuildIngestFactsAsync(
+                effectiveLibrary,
+                preRows.Chapters,
+                mergeableCandidates,
+                normalizedIngestRoots,
+                cancellationToken
+            );
+            var options = new ChapterMergeOptions
+            {
+                IncludeLatestChapters = false,
+                ValidateExistingPageMetadata = true,
+            };
+            ChapterMergePlanResult prePlan = await PlanWithTargetFactsAsync(
+                preRows,
+                preRows.Chapters,
+                preRows.MergedInfos,
+                options,
+                preFacts,
+                cancellationToken,
+                ingestChapters
+            );
+            LogMergePlanConflicts(prePlan.Conflicts, preRows.Manga.PrimaryTitle);
+            handled = CollectHandledCandidatePaths(prePlan, mergeableCandidates);
+            conflicts = prePlan.Conflicts;
+            bool preActionable = prePlan.Plans.Any(IsActionableMergePlan);
+            bool journalsPending = HasPendingMergeJournals(effectiveLibrary);
+            if (!preActionable && !journalsPending)
+            {
+                return new ChapterMergeIngestMergeResult([], handled, conflicts, false);
+            }
+
+            List<string?> sessionRoots = BuildIngestSessionRoots(
+                effectiveLibrary,
+                normalizedIngestRoots
+            );
+            if (journalsPending)
+            {
+                IReadOnlyList<string> pendingAdditionalRoots =
+                    await ChapterMergePendingRecovery.ReadPendingJournalAdditionalRootsAsync(
+                        dbContext,
+                        effectiveLibrary,
+                        ChapterMergeLibraryMutation.Roots(effectiveLibrary),
+                        cancellationToken
+                    );
+                sessionRoots = ChapterMergePendingRecovery
+                    .CombineRoots(sessionRoots, pendingAdditionalRoots)
+                    .ToList();
+            }
+
+            LibraryMutationSession? session = await LibraryMutationSession.TryAcquireAsync(
+                sessionRoots,
+                snapshot: null,
+                freshOriginalsLoader: ct =>
+                    LoadFreshIngestMergeIndexAsync(effectiveLibrary, sessionRoots, ct),
+                logger,
+                cancellationToken
+            );
+            if (session is null)
+            {
+                logger.LogError(
+                    "Refusing to merge ingested chapter parts for series {SeriesTitle}: no complete fresh original archive index is available under the library mutation gate. All input parts were preserved.",
+                    preRows.Manga.PrimaryTitle
+                );
+                return new ChapterMergeIngestMergeResult([], handled, conflicts, false);
+            }
+
+            await using (session)
+            {
+                string? recoveryConflict = await RecoverPendingMergeJournalsAsync(
+                    effectiveLibrary,
+                    session,
+                    cancellationToken
+                );
+                if (recoveryConflict is not null)
+                {
+                    logger.LogError(
+                        "Refusing to merge ingested chapter parts for series {SeriesTitle}: pending merge/revert journal recovery needs attention ({Reason}). All input parts were preserved.",
+                        preRows.Manga.PrimaryTitle,
+                        recoveryConflict
+                    );
+                    return new ChapterMergeIngestMergeResult([], handled, conflicts, false);
+                }
+
+                FreshMergeRows? rows = await LoadFreshMergeRowsAsync(
+                    manga.Id,
+                    manga,
+                    cancellationToken
+                );
+                if (rows is null)
+                {
+                    logger.LogError(
+                        "Refusing to merge ingested chapter parts for series {SeriesTitle}: no current manga rows could be loaded under the library mutation gate. All input parts were preserved.",
+                        manga.PrimaryTitle
+                    );
+                    return new ChapterMergeIngestMergeResult([], handled, conflicts, false);
+                }
+
+                Library freshLibrary = rows.Manga.Library ?? effectiveLibrary;
+                Dictionary<string, ChapterMergeFileFacts> facts = await BuildIngestFactsAsync(
+                    freshLibrary,
+                    rows.Chapters,
+                    mergeableCandidates,
+                    normalizedIngestRoots,
+                    cancellationToken
+                );
+                ChapterMergePlanResult planResult = await PlanWithTargetFactsAsync(
+                    rows,
+                    rows.Chapters,
+                    rows.MergedInfos,
+                    options,
+                    facts,
+                    cancellationToken,
+                    ingestChapters
+                );
+                LogMergePlanConflicts(planResult.Conflicts, rows.Manga.PrimaryTitle);
+                handled = CollectHandledCandidatePaths(planResult, mergeableCandidates);
+                conflicts = planResult.Conflicts;
+                List<ChapterMergePlan> actionable = planResult
+                    .Plans.Where(IsActionableMergePlan)
+                    .ToList();
+                if (actionable.Count == 0)
+                {
+                    return new ChapterMergeIngestMergeResult([], handled, conflicts, false);
+                }
+
+                executionAttempted = true;
+                try
+                {
+                    List<MergeInfo> merges = await ExecuteJournaledPlansAsync(
+                        freshLibrary,
+                        rows,
+                        facts,
+                        actionable,
+                        session,
+                        cancellationToken,
+                        new ChapterMergeJournaledExecutionOptions(
+                            normalizedIngestRoots,
+                            AllowNewTargetChapterRow: true,
+                            ManageUpscaleTasks: false
+                        )
+                    );
+                    return new ChapterMergeIngestMergeResult(
+                        merges,
+                        handled,
+                        conflicts,
+                        executionAttempted
+                    );
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    logger.LogError(
+                        ex,
+                        "Failed to merge ingested chapter parts for series {SeriesTitle}. All input parts were preserved.",
+                        rows.Manga.PrimaryTitle
+                    );
+                    return new ChapterMergeIngestMergeResult(
+                        [],
+                        handled,
+                        conflicts,
+                        executionAttempted
+                    );
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(
+                ex,
+                "Error during planner-driven merge of ingested chapter parts for series {SeriesTitle}. All input parts were preserved.",
+                manga?.PrimaryTitle
+            );
+            return new ChapterMergeIngestMergeResult([], handled, conflicts, executionAttempted);
+        }
+    }
+
+    private static bool IsActionableMergePlan(ChapterMergePlan plan) =>
+        plan.Action
+            is ChapterMergePlanAction.CreateNewMerge
+                or ChapterMergePlanAction.ExtendExistingMerged
+                or ChapterMergePlanAction.RebuildExistingMerged;
+
+    private static List<ChapterMergeChapter> BuildIngestChapters(
+        IReadOnlyList<ChapterMergeIngestCandidate> candidates
+    ) =>
+        candidates
+            .Where(candidate => candidate.StorageType != ChapterStorageType.Folder)
+            .Select(candidate => new ChapterMergeChapter
+            {
+                ChapterId = null,
+                FileName = candidate.FileName,
+                RelativePath = candidate.RelativePath,
+                SourceFullPath = string.IsNullOrWhiteSpace(candidate.SourceFullPath)
+                    ? null
+                    : candidate.SourceFullPath,
+                StorageType = candidate.StorageType,
+                IsUpscaled = false,
+                ChapterNumber = candidate.ChapterNumber,
+                Metadata = candidate.Metadata,
+            })
+            .ToList();
+
+    private static List<string> NormalizeAdditionalRoots(IEnumerable<string>? roots) =>
+        ChapterMergeRootRules.NormalizeRoots(roots);
+
+    private static List<string?> BuildIngestSessionRoots(
+        Library library,
+        IReadOnlyList<string> normalizedIngestRoots
+    )
+    {
+        var roots = new List<string?>();
+        foreach (
+            string? root in ChapterMergeLibraryMutation
+                .Roots(library)
+                .Concat<string?>(normalizedIngestRoots)
+        )
+        {
+            if (
+                !ChapterMergeRootRules.TryNormalizeRoot(root, out string normalized)
+                || roots.Any(existing =>
+                    existing is not null && ArchiveFileSafety.RootsAreSame(existing, normalized)
+                )
+            )
+            {
+                continue;
+            }
+
+            roots.Add(normalized);
+        }
+
+        return roots;
+    }
+
+    private async Task<OriginalArchiveIndex> LoadFreshIngestMergeIndexAsync(
+        Library library,
+        IReadOnlyCollection<string?> requiredRoots,
+        CancellationToken cancellationToken
+    )
+    {
+        OriginalArchiveIndex loaded = await OriginalArchiveIndex.LoadForLibraryAsync(
+            dbContext!,
+            library,
+            cancellationToken
+        );
+        if (loaded.GetMutationStaleReason() is not null)
+        {
+            return loaded;
+        }
+
+        if (OriginalArchiveIndex.TryValidateVersionedSnapshot(loaded, requiredRoots, out _))
+        {
+            return loaded;
+        }
+
+        // Capture the current gate versions for the extra ingest roots while the caller holds
+        // the library/ingest gate lease, retaining the complete entries loaded from the database.
+        return OriginalArchiveIndex.FromEntries(
+            loaded.Entries,
+            isComplete: true,
+            failureReason: null,
+            libraryRoots: requiredRoots
+        );
+    }
+
+    private static bool HasPendingMergeJournals(Library library)
+    {
+        foreach (string? root in ChapterMergeLibraryMutation.Roots(library))
+        {
+            if (
+                !string.IsNullOrWhiteSpace(root)
+                && ChapterMergeJournal.EnumerateJournalFiles(root).Count > 0
+            )
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private async Task<Dictionary<string, ChapterMergeFileFacts>> BuildIngestFactsAsync(
+        Library library,
+        IReadOnlyList<Chapter> chapters,
+        IReadOnlyList<ChapterMergeIngestCandidate> candidates,
+        IReadOnlyList<string> normalizedIngestRoots,
+        CancellationToken cancellationToken
+    )
+    {
+        Dictionary<string, ChapterMergeFileFacts> facts = await ProbeChapterFactsAsync(
+            library,
+            chapters,
+            cancellationToken
+        );
+        foreach (ChapterMergeIngestCandidate candidate in candidates)
+        {
+            if (candidate.StorageType == ChapterStorageType.Folder)
+            {
+                continue;
+            }
+
+            ChapterMergeFileFacts probe;
+            string? normalizedPath = null;
+            bool normalized = PhysicalPathResolver.TryNormalizeFullPath(
+                candidate.SourceFullPath,
+                out string candidatePath
+            );
+            bool underIngestRoot =
+                normalized
+                && normalizedIngestRoots.Any(root =>
+                    ArchiveFileSafety.IsStrictlyUnderDirectory(candidatePath, root)
+                );
+            if (!underIngestRoot)
+            {
+                probe = new ChapterMergeFileFacts
+                {
+                    RelativePath = candidate.RelativePath,
+                    FullPath = candidate.SourceFullPath,
+                    Exists = true,
+                    IsValidArchive = false,
+                    Problem = "source path is outside the configured ingest roots",
+                };
+            }
+            else
+            {
+                normalizedPath = candidatePath;
+                probe = await ChapterMergeFileProbe.ProbeAsync(
+                    candidatePath,
+                    candidate.RelativePath,
+                    cancellationToken
+                );
+            }
+
+            if (!string.IsNullOrWhiteSpace(candidate.RelativePath))
+            {
+                facts.TryAdd(candidate.RelativePath, probe);
+            }
+
+            if (!string.IsNullOrWhiteSpace(candidate.SourceFullPath))
+            {
+                facts[candidate.SourceFullPath] = probe;
+            }
+
+            if (!string.IsNullOrWhiteSpace(normalizedPath))
+            {
+                facts[normalizedPath] = probe;
+            }
+        }
+
+        return facts;
+    }
+
+    private static string NormalizePathKey(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return string.Empty;
+        }
+
+        try
+        {
+            if (PhysicalPathResolver.TryNormalizeFullPath(path, out string normalized))
+            {
+                return normalized;
+            }
+
+            return Path.GetFullPath(path);
+        }
+        catch
+        {
+            return path.Trim();
+        }
+    }
+
+    private static async Task<ChapterMergeFileFacts> AttachJournalFactsAsync(
+        ChapterMergeFileFacts facts,
+        string? containingRoot,
+        CancellationToken cancellationToken
+    )
+    {
+        if (string.IsNullOrWhiteSpace(facts.FullPath))
+        {
+            return facts;
+        }
+
+        string? directory = Path.GetDirectoryName(facts.FullPath);
+        if (string.IsNullOrWhiteSpace(directory))
+        {
+            return facts;
+        }
+
+        string targetKey = NormalizePathKey(facts.FullPath);
+        if (string.IsNullOrEmpty(targetKey))
+        {
+            return facts;
+        }
+
+        foreach (
+            string journalPath in ChapterMergeJournal.EnumerateJournalFilesInDirectory(
+                directory,
+                containingRoot
+            )
+        )
+        {
+            ChapterMergeJournalReadResult read = await ChapterMergeJournal.ReadAsync(
+                journalPath,
+                cancellationToken
+            );
+            if (
+                read.Status != ChapterMergeJournalReadStatus.Valid
+                || read.Record is null
+                || string.IsNullOrWhiteSpace(read.Record.TargetFullPath)
+                || NormalizePathKey(read.Record.TargetFullPath) != targetKey
+            )
+            {
+                continue;
+            }
+
+            bool committed =
+                read.Record.Phase
+                is ChapterMergeJournalPhase.DbCommitted
+                    or ChapterMergeJournalPhase.Cleanup
+                    or ChapterMergeJournalPhase.Completed;
+            return facts with
+            {
+                JournalPresent = true,
+                JournalCommitted = committed,
+                JournalOperationId = read.Record.OperationId,
+            };
+        }
+
+        return facts;
+    }
+
+    private static HashSet<string> CollectHandledCandidatePaths(
+        ChapterMergePlanResult planResult,
+        IReadOnlyList<ChapterMergeIngestCandidate> candidates
+    )
+    {
+        StringComparer comparer = OperatingSystem.IsWindows()
+            ? StringComparer.OrdinalIgnoreCase
+            : StringComparer.Ordinal;
+        var candidatesByKey = new Dictionary<string, string>(comparer);
+        foreach (ChapterMergeIngestCandidate candidate in candidates)
+        {
+            if (candidate.StorageType == ChapterStorageType.Folder)
+            {
+                continue;
+            }
+
+            string key = NormalizePathKey(candidate.SourceFullPath);
+            if (!string.IsNullOrEmpty(key))
+            {
+                candidatesByKey.TryAdd(key, candidate.SourceFullPath);
+            }
+        }
+
+        var handled = new HashSet<string>(StringComparer.Ordinal);
+        foreach (ChapterMergePlan plan in planResult.Plans)
+        {
+            foreach (ChapterMergePlannedMember member in plan.NewMembers)
+            {
+                string key = NormalizePathKey(member.SourceFullPath);
+                if (
+                    !string.IsNullOrEmpty(key)
+                    && candidatesByKey.TryGetValue(key, out string? rawPath)
+                )
+                {
+                    handled.Add(rawPath);
+                }
+            }
+        }
+
+        return handled;
+    }
+
+    private void LogMergePlanConflicts(
+        IEnumerable<ChapterMergeConflict> conflicts,
+        string? seriesTitle
+    )
+    {
+        foreach (ChapterMergeConflict conflict in conflicts)
+        {
+            logger.LogWarning(
+                "Merge plan conflict for series {SeriesTitle} ({Kind}): {Reason}",
+                seriesTitle,
+                conflict.Kind,
+                conflict.Reason
+            );
+        }
+    }
+
+    private async Task<List<MergeInfo>> MergeSelectedChaptersWithPlannerAsync(
+        List<Chapter> selectedChapters,
+        bool includeLatestChapters,
+        CancellationToken cancellationToken
+    )
+    {
+        try
+        {
+            int mangaId = await ResolveMangaIdAsync(selectedChapters, cancellationToken);
+            if (mangaId == 0)
+            {
+                return [];
+            }
+
+            Library? library = await LoadLibraryForMangaAsync(
+                selectedChapters[0],
+                cancellationToken
+            );
+            if (
+                library is null
+                || !await TryValidateLibraryRootsForMutationAsync(
+                    library,
+                    "merge selected chapters",
+                    cancellationToken
+                )
+            )
+            {
+                return [];
+            }
+
+            LibraryMutationSession? session = await AcquireMergeSessionAndRecoverAsync(
+                library,
+                "merge selected chapters",
+                cancellationToken
+            );
+            if (session is null)
+            {
+                return [];
+            }
+
+            await using LibraryMutationSession mergeSession = session;
+            FreshMergeRows? rows = await LoadFreshMergeRowsAsync(
+                mangaId,
+                selectedChapters[0].Manga,
+                cancellationToken
+            );
+            if (rows is null)
+            {
+                return [];
+            }
+
+            library = rows.Manga.Library;
+            (List<ChapterMergePlan> plans, Dictionary<string, ChapterMergeFileFacts> facts) =
+                await BuildSelectedPlansAsync(
+                    rows,
+                    selectedChapters,
+                    includeLatestChapters,
+                    cancellationToken
+                );
+            if (plans.Count == 0)
+            {
+                return [];
+            }
+
+            return await ExecuteJournaledPlansAsync(
+                library,
+                rows,
+                facts,
+                plans,
+                mergeSession,
+                cancellationToken
+            );
+        }
+        catch (InvalidOperationException ex)
+        {
+            logger.LogWarning(ex, "Refusing planner-driven selected merge: {Reason}", ex.Message);
+            return [];
+        }
+    }
+
+    private async Task MergeExplicitChaptersWithPlannerAsync(
+        List<Chapter> chapters,
+        Library library,
+        CancellationToken cancellationToken
+    )
+    {
+        if (chapters.Count == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            int mangaId = await ResolveMangaIdAsync(chapters, cancellationToken);
+            if (mangaId == 0)
+            {
+                return;
+            }
+
+            Library? effectiveLibrary = await LoadLibraryForMangaAsync(
+                chapters[0],
+                cancellationToken
+            );
+            effectiveLibrary ??= library;
+            if (
+                effectiveLibrary is null
+                || !await TryValidateLibraryRootsForMutationAsync(
+                    effectiveLibrary,
+                    "merge chapter parts",
+                    cancellationToken
+                )
+            )
+            {
+                return;
+            }
+
+            LibraryMutationSession? session = await AcquireMergeSessionAndRecoverAsync(
+                effectiveLibrary,
+                "merge chapter parts",
+                cancellationToken
+            );
+            if (session is null)
+            {
+                return;
+            }
+
+            await using LibraryMutationSession mergeSession = session;
+            FreshMergeRows? rows = await LoadFreshMergeRowsAsync(
+                mangaId,
+                chapters[0].Manga,
+                cancellationToken
+            );
+            if (rows is null)
+            {
+                return;
+            }
+
+            Library freshLibrary = rows.Manga.Library;
+            (List<ChapterMergePlan> plans, Dictionary<string, ChapterMergeFileFacts> facts) =
+                await BuildSelectedPlansAsync(
+                    rows,
+                    chapters,
+                    includeLatestChapters: true,
+                    cancellationToken
+                );
+            if (plans.Count == 0)
+            {
+                return;
+            }
+
+            List<MergeInfo> completed = await ExecuteJournaledPlansAsync(
+                freshLibrary,
+                rows,
+                facts,
+                plans,
+                mergeSession,
+                cancellationToken
+            );
+            logger.LogInformation(
+                "Successfully merged {MergeCount} chapter group(s) into {FileNames}",
+                completed.Count,
+                string.Join(", ", completed.Select(info => info.MergedChapter.FileName))
+            );
+        }
+        catch (InvalidOperationException ex)
+        {
+            logger.LogWarning(ex, "Refusing planner-driven explicit merge: {Reason}", ex.Message);
+        }
+    }
+
+    private async Task<MergeActionInfo> ComputePlannerMergeActionsAsync(
+        List<Chapter> chapters,
+        bool includeLatestChapters,
+        CancellationToken cancellationToken
+    )
+    {
+        var result = new MergeActionInfo();
+        if (chapters.Count == 0)
+        {
+            return result;
+        }
+
+        int mangaId = await ResolveMangaIdAsync(chapters, cancellationToken);
+        if (mangaId == 0)
+        {
+            return result;
+        }
+
+        FreshMergeRows? rows = await LoadFreshMergeRowsAsync(
+            mangaId,
+            chapters[0].Manga,
+            cancellationToken
+        );
+        if (rows is null)
+        {
+            return result;
+        }
+
+        Library library = rows.Manga.Library;
+        HashSet<int> inputIds = chapters
+            .Where(chapter => chapter.Id != 0)
+            .Select(chapter => chapter.Id)
+            .ToHashSet();
+        HashSet<string> inputNames = chapters
+            .Select(chapter => chapter.FileName)
+            .ToHashSet(StringComparer.Ordinal);
+        HashSet<int> mergedTargetIds = rows.MergedInfos.Select(info => info.ChapterId).ToHashSet();
+        List<Chapter> candidates = rows
+            .Chapters.Where(chapter =>
+                !mergedTargetIds.Contains(chapter.Id)
+                && (inputIds.Contains(chapter.Id) || inputNames.Contains(chapter.FileName))
+            )
+            .ToList();
+        if (candidates.Count == 0)
+        {
+            return result;
+        }
+
+        Dictionary<string, ChapterMergeFileFacts> facts = await ProbeChapterFactsAsync(
+            library,
+            rows.Chapters,
+            cancellationToken
+        );
+        var options = new ChapterMergeOptions
+        {
+            IncludeLatestChapters = includeLatestChapters,
+            ValidateExistingPageMetadata = true,
+        };
+        ChapterMergePlanResult planResult = await PlanWithTargetFactsAsync(
+            rows,
+            candidates,
+            rows.MergedInfos,
+            options,
+            facts,
+            cancellationToken
+        );
+        ChapterMergeActionGroups groups = ChapterMergePlanner.GetActionGroups(planResult);
+
+        Chapter? MapInput(ChapterMergePlannedMember member) =>
+            chapters.FirstOrDefault(chapter =>
+                (member.ChapterId is int id && chapter.Id == id)
+                || string.Equals(chapter.FileName, member.FileName, StringComparison.Ordinal)
+            )
+            ?? candidates.FirstOrDefault(chapter =>
+                (member.ChapterId is int id && chapter.Id == id)
+                || string.Equals(chapter.FileName, member.FileName, StringComparison.Ordinal)
+            );
+
+        foreach (
+            (
+                string baseNumber,
+                IReadOnlyList<ChapterMergePlannedMember> members
+            ) in groups.NewMergeGroups
+        )
+        {
+            List<Chapter> mapped = members
+                .Select(MapInput)
+                .Where(chapter => chapter is not null)
+                .Cast<Chapter>()
+                .ToList();
+            if (mapped.Count > 0)
+            {
+                result.NewMergeGroups[baseNumber] = mapped;
+            }
+        }
+
+        foreach (
+            (
+                string baseNumber,
+                IReadOnlyList<ChapterMergePlannedMember> members
+            ) in groups.AdditionsToExistingMerged
+        )
+        {
+            List<Chapter> mapped = members
+                .Select(MapInput)
+                .Where(chapter => chapter is not null)
+                .Cast<Chapter>()
+                .ToList();
+            if (mapped.Count > 0)
+            {
+                result.AdditionsToExistingMerged[baseNumber] = mapped;
+            }
+        }
+
+        return result;
+    }
+
+    private async Task<(
+        List<ChapterMergePlan> Plans,
+        Dictionary<string, ChapterMergeFileFacts> Facts
+    )> BuildSelectedPlansAsync(
+        FreshMergeRows rows,
+        List<Chapter> selectedChapters,
+        bool includeLatestChapters,
+        CancellationToken cancellationToken
+    )
+    {
+        HashSet<int> selectedIds = selectedChapters
+            .Where(chapter => chapter.Id != 0)
+            .Select(chapter => chapter.Id)
+            .ToHashSet();
+        HashSet<string> selectedNames = selectedChapters
+            .Select(chapter => chapter.FileName)
+            .ToHashSet(StringComparer.Ordinal);
+        HashSet<int> mergedTargetIds = rows.MergedInfos.Select(info => info.ChapterId).ToHashSet();
+        List<Chapter> candidates = rows
+            .Chapters.Where(chapter =>
+                !mergedTargetIds.Contains(chapter.Id)
+                && (
+                    (chapter.Id != 0 && selectedIds.Contains(chapter.Id))
+                    || selectedNames.Contains(chapter.FileName)
+                )
+            )
+            .ToList();
+        if (candidates.Count == 0)
+        {
+            return ([], []);
+        }
+
+        Dictionary<string, ChapterMergeFileFacts> facts = await ProbeChapterFactsAsync(
+            rows.Manga.Library,
+            rows.Chapters,
+            cancellationToken
+        );
+        var options = new ChapterMergeOptions
+        {
+            IncludeLatestChapters = includeLatestChapters,
+            ValidateExistingPageMetadata = true,
+        };
+        ChapterMergePlanResult planResult = await PlanWithTargetFactsAsync(
+            rows,
+            candidates,
+            rows.MergedInfos,
+            options,
+            facts,
+            cancellationToken
+        );
+
+        HashSet<string> selectedBases = candidates
+            .Select(chapter => ChapterNumberHelper.ExtractChapterNumber(chapter.FileName))
+            .Where(number => number is not null)
+            .Select(number =>
+                ChapterNumberHelper.TryGetBaseChapterNumber(number, out string b) ? b : null
+            )
+            .Where(baseNumber => baseNumber is not null)
+            .Cast<string>()
+            .ToHashSet(StringComparer.Ordinal);
+
+        List<ChapterMergePlan> plans = planResult
+            .Plans.Where(plan =>
+                selectedBases.Contains(plan.BaseChapterNumber)
+                && plan.Action
+                    is ChapterMergePlanAction.CreateNewMerge
+                        or ChapterMergePlanAction.ExtendExistingMerged
+                        or ChapterMergePlanAction.RebuildExistingMerged
+                && plan.NewMembers.All(member =>
+                    member.ChapterId is not int id
+                    || selectedIds.Contains(id)
+                    || selectedNames.Contains(member.FileName)
+                )
+                && plan.TargetChapterId is not null
+                && !string.IsNullOrWhiteSpace(plan.TargetRelativePath)
+            )
+            .ToList();
+        return (plans, facts);
+    }
+
+    private async Task<List<MergeInfo>> ExecuteJournaledPlansAsync(
+        Library library,
+        FreshMergeRows rows,
+        Dictionary<string, ChapterMergeFileFacts> facts,
+        IReadOnlyList<ChapterMergePlan> plans,
+        LibraryMutationSession session,
+        CancellationToken cancellationToken,
+        ChapterMergeJournaledExecutionOptions? executionOptions = null
+    )
+    {
+        if (plans.Count == 0)
+        {
+            return [];
+        }
+
+        ChapterMergeJournaledExecutionOptions options = executionOptions
+            ?? ChapterMergeJournaledExecutionOptions.PlannedDefault;
+        var written = new List<(ChapterMergePlan Plan, ChapterMergeWriteResult Result)>();
+        var targets = new List<Chapter>();
+        string?[] roots = ChapterMergeLibraryMutation.Roots(library);
+        bool dbCommitted = false;
+        bool dbApplyStarted = false;
+        bool saveAttempted = false;
+        var witnessHandledJournals = new HashSet<string>(StringComparer.Ordinal);
+        ChapterMergeRecoveryMutationGuard recoveryMutationGuard =
+            ChapterMergeRecoveryMutationGuard.CreateForLibrary(
+                dbContext,
+                library,
+                session.Batch,
+                logger
+            );
+
+        try
+        {
+            foreach (ChapterMergePlan plan in plans)
+            {
+                string operationId = Guid.NewGuid().ToString("N");
+                ChapterMergePlan orderedPlan = plan with
+                {
+                    ResultingOriginalParts = plan
+                        .ResultingOriginalParts.Select(part =>
+                            ClonePartForOperation(part, operationId)
+                        )
+                        .ToList(),
+                };
+                if (
+                    string.IsNullOrWhiteSpace(orderedPlan.TargetRelativePath)
+                    || string.IsNullOrWhiteSpace(orderedPlan.TargetFileName)
+                    || (orderedPlan.TargetChapterId is null && !options.AllowNewTargetChapterRow)
+                )
+                {
+                    throw new InvalidOperationException(
+                        $"Merge plan for base {plan.BaseChapterNumber} has no target chapter row or path."
+                    );
+                }
+
+                if (
+                    !ChapterArchivePath.TryResolveForMutation(
+                        library.NotUpscaledLibraryPath,
+                        orderedPlan.TargetRelativePath,
+                        out string targetFullPath,
+                        out string targetPathError
+                    )
+                )
+                {
+                    throw new InvalidOperationException(
+                        $"Refusing to merge base {plan.BaseChapterNumber}: {targetPathError}."
+                    );
+                }
+
+                ExtractedMetadata targetMetadata = BuildPlanTargetMetadata(
+                    rows.Manga,
+                    orderedPlan,
+                    facts
+                );
+                (
+                    List<ChapterMergeConsumedFileCandidate> additionalNormal,
+                    List<ChapterMergeConsumedFileCandidate> additionalUpscaled
+                ) = BuildAdditionalConsumedCandidates(library, rows.Chapters, orderedPlan);
+                string? upscaledTargetFullPath = !string.IsNullOrWhiteSpace(
+                    library.UpscaledLibraryPath
+                )
+                    ? ChapterArchivePath.In(
+                        library.UpscaledLibraryPath,
+                        orderedPlan.TargetRelativePath
+                    )
+                    : null;
+                int? profileId = null;
+                List<int?> distinctProfiles = plan
+                    .Members.Select(member => member.UpscalerProfileId)
+                    .Distinct()
+                    .ToList();
+                if (distinctProfiles.Count == 1)
+                {
+                    profileId = distinctProfiles[0];
+                }
+
+                var request = new ChapterMergeWriteRequest
+                {
+                    Plan = orderedPlan,
+                    OperationId = operationId,
+                    LibraryRoot = library.NotUpscaledLibraryPath,
+                    AdditionalSourceRoots = options.AdditionalSourceRoots,
+                    UpscaledLibraryRoot = library.UpscaledLibraryPath,
+                    LibraryId = library.Id,
+                    MangaId = rows.Manga.Id,
+                    TargetChapterId = orderedPlan.TargetChapterId,
+                    TargetFullPath = targetFullPath,
+                    TargetRelativePath = orderedPlan.TargetRelativePath,
+                    TargetFileName = orderedPlan.TargetFileName,
+                    TargetMetadata = targetMetadata,
+                    Session = session,
+                    FileSystem = fileSystem,
+                    RequestUpscaled =
+                        orderedPlan.UpscalePlan.Action
+                            is ChapterMergeUpscaledAction.MergeUpscaledParts
+                                or ChapterMergeUpscaledAction.RebuildUpscaledParts,
+                    ClearUpscaled =
+                        orderedPlan.UpscalePlan.Action
+                            == ChapterMergeUpscaledAction.ClearUpscaledAndRequeue
+                        || orderedPlan.ClearUpscaled,
+                    UpscaledTargetFullPath = upscaledTargetFullPath,
+                    UpscaledTargetRelativePath = orderedPlan.TargetRelativePath,
+                    UpscaledProfileId = profileId,
+                    WriteMetadata = true,
+                    AdditionalConsumedFiles = additionalNormal,
+                    AdditionalConsumedUpscaledFiles = additionalUpscaled,
+                };
+
+                string[] chapterWritePaths = string.IsNullOrWhiteSpace(upscaledTargetFullPath)
+                    ? [targetFullPath]
+                    : [targetFullPath, upscaledTargetFullPath];
+                using IDisposable chapterGate = await ChapterArchiveWriteGate.AcquireExclusiveAsync(
+                    chapterWritePaths,
+                    cancellationToken
+                );
+                using IDisposable chapterPermit = ArchiveMutationPermit.CreateScope(
+                    chapterWritePaths
+                );
+
+                ChapterMergeWriteResult writeResult = await ChapterMergeJournaledWriter.WriteAsync(
+                    request,
+                    metadataHandlingService,
+                    logger,
+                    cancellationToken
+                );
+                if (writeResult.UpscaledCleared)
+                {
+                    // Record the required full-upscale requeue in the durable journal before the
+                    // database save, independent of the caller (including ingest, which defers
+                    // live task scheduling), so crash recovery cannot finalize without it.
+                    await ChapterMergeJournal.UpdatePhaseAsync(
+                        writeResult.JournalPath,
+                        ChapterMergeJournalPhase.Published,
+                        mutate: record =>
+                        {
+                            record.PostCommit ??= new ChapterMergeJournalPostCommitActions();
+                            record.PostCommit.RequiresFullUpscale = true;
+                        },
+                        cancellationToken: cancellationToken
+                    );
+                }
+
+                written.Add((orderedPlan, writeResult));
+            }
+
+            dbApplyStarted = true;
+            foreach ((ChapterMergePlan plan, ChapterMergeWriteResult writeResult) in written)
+            {
+                Chapter target = await ApplyMergeWriteToDatabaseAsync(
+                    rows,
+                    plan,
+                    writeResult,
+                    cancellationToken,
+                    options.AllowNewTargetChapterRow
+                );
+                targets.Add(target);
+            }
+
+            bool allCommitted = true;
+            bool unresolvedCommit = false;
+            witnessHandledJournals.Clear();
+            saveAttempted = true;
+            try
+            {
+                await LibraryGraphMutationVersioning.SaveGraphChangesAsync(
+                    dbContext,
+                    roots,
+                    session,
+                    ct => dbContext.SaveChangesAsync(ct),
+                    cancellationToken
+                );
+                dbCommitted = true;
+            }
+            catch (Exception ex)
+            {
+                allCommitted = true;
+                foreach ((_, ChapterMergeWriteResult writeResult) in written)
+                {
+                    ChapterMergeRecoveryResult recovery =
+                        await ChapterMergeJournalRecovery.RecoverAsync(
+                            writeResult.JournalPath,
+                            GetJournalDbCommitStateAsync,
+                            session.Batch,
+                            logger,
+                            CancellationToken.None,
+                            HandleRecoveryPostCommitActionsAsync,
+                            recoveryMutationGuard
+                        );
+                    witnessHandledJournals.Add(writeResult.JournalPath);
+                    switch (recovery.Outcome)
+                    {
+                        case ChapterMergeRecoveryOutcome.RolledBack:
+                            allCommitted = false;
+                            break;
+                        case ChapterMergeRecoveryOutcome.RolledForward:
+                            // Only a resolution whose witness confirms the commit is treated as
+                            // committed; a rolled-forward outcome without that confirmation is
+                            // still unresolved and must not let the save failure pass as success.
+                            if (!recovery.DbCommitted)
+                            {
+                                unresolvedCommit = true;
+                                logger.LogError(
+                                    "Merge journal {JournalPath} rolled forward after a save failure without a confirmed committed witness: {Reason}",
+                                    writeResult.JournalPath,
+                                    recovery.Reason
+                                );
+                            }
+
+                            break;
+                        case ChapterMergeRecoveryOutcome.NeedsAttention:
+                        case ChapterMergeRecoveryOutcome.LeftUntouched:
+                        default:
+                            // Unknown witness, missing/untouched journal or a failed post-commit
+                            // action: the journal and files stay untouched for retry; never treat
+                            // this as a rollback of committed journals or as a successful commit.
+                            unresolvedCommit = true;
+                            logger.LogError(
+                                "Merge journal {JournalPath} needs attention after a save failure ({Outcome}): {Reason}",
+                                writeResult.JournalPath,
+                                recovery.Outcome,
+                                recovery.Reason
+                            );
+                            break;
+                    }
+                }
+
+                if (!allCommitted || unresolvedCommit)
+                {
+                    if (dbContext is not null)
+                    {
+                        dbContext.ChangeTracker.Clear();
+                    }
+
+                    ExceptionDispatchInfo.Capture(ex).Throw();
+                }
+
+                dbCommitted = true;
+            }
+
+            foreach ((_, ChapterMergeWriteResult writeResult) in written)
+            {
+                try
+                {
+                    await ChapterMergeJournal.UpdatePhaseAsync(
+                        writeResult.JournalPath,
+                        ChapterMergeJournalPhase.DbCommitted,
+                        cancellationToken: cancellationToken
+                    );
+                }
+                catch (Exception ex)
+                {
+                    logger.LogWarning(
+                        ex,
+                        "Could not update merge journal {JournalPath} to DbCommitted.",
+                        writeResult.JournalPath
+                    );
+                }
+            }
+
+            if (options.ManageUpscaleTasks)
+            {
+                for (int i = 0; i < written.Count; i++)
+                {
+                    (ChapterMergePlan plan, ChapterMergeWriteResult writeResult) = written[i];
+                    Chapter target = targets[i];
+                    bool scheduled = await HandleJournaledUpscaleTasksAsync(
+                        library,
+                        rows,
+                        target,
+                        plan,
+                        writeResult,
+                        cancellationToken
+                    );
+                    if (scheduled && writeResult.UpscaledCleared)
+                    {
+                        try
+                        {
+                            await ChapterMergeJournal.UpdatePhaseAsync(
+                                writeResult.JournalPath,
+                                ChapterMergeJournalPhase.DbCommitted,
+                                mutate: record => record.PostCommit = null,
+                                cancellationToken: cancellationToken
+                            );
+                        }
+                        catch (Exception ex)
+                        {
+                            logger.LogWarning(
+                                ex,
+                                "Could not clear the post-commit upscale requirement on merge journal {JournalPath}.",
+                                writeResult.JournalPath
+                            );
+                        }
+                    }
+                }
+            }
+
+            foreach ((_, ChapterMergeWriteResult writeResult) in written)
+            {
+                try
+                {
+                    ChapterMergeRecoveryResult recovery =
+                        await ChapterMergeJournalRecovery.RecoverAsync(
+                            writeResult.JournalPath,
+                            GetJournalDbCommitStateAsync,
+                            session.Batch,
+                            logger,
+                            cancellationToken,
+                            HandleRecoveryPostCommitActionsAsync,
+                            recoveryMutationGuard
+                        );
+                    if (recovery.Outcome == ChapterMergeRecoveryOutcome.NeedsAttention)
+                    {
+                        logger.LogError(
+                            "Merge journal {JournalPath} needs attention after commit: {Reason}",
+                            writeResult.JournalPath,
+                            recovery.Reason
+                        );
+                    }
+                }
+                catch (Exception ex)
+                {
+                    logger.LogWarning(
+                        ex,
+                        "Merge cleanup for journal {JournalPath} failed; the journal remains for recovery.",
+                        writeResult.JournalPath
+                    );
+                }
+            }
+
+            return written
+                .Select(
+                    (entry, index) =>
+                        new MergeInfo(
+                            new FoundChapter(
+                                entry.Result.TargetFileName,
+                                entry.Result.TargetRelativePath,
+                                ChapterStorageType.Cbz,
+                                entry.Result.TargetMetadata
+                            ),
+                            entry.Result.ResultingOriginalParts.ToList(),
+                            entry.Plan.BaseChapterNumber
+                        )
+                        {
+                            TargetChapterId = targets[index].Id,
+                            UpscaledCleared = entry.Result.UpscaledCleared,
+                        }
+                )
+                .ToList();
+        }
+        catch
+        {
+            if (dbApplyStarted && dbContext is not null)
+            {
+                // Tracked mutations from earlier plans in this batch must never survive a failed
+                // apply: the files for every plan are about to be rolled back, so a later scoped
+                // SaveChanges would otherwise commit rows that reference removed archives.
+                dbContext.ChangeTracker.Clear();
+            }
+
+            if (written.Count > 0)
+            {
+                foreach ((_, ChapterMergeWriteResult writeResult) in written)
+                {
+                    if (witnessHandledJournals.Contains(writeResult.JournalPath))
+                    {
+                        // The save-failure handler already resolved this journal through the
+                        // canonical witness (or intentionally left it NeedsAttention). Never force
+                        // a NotCommitted rollback over that resolution from the outer catch.
+                        continue;
+                    }
+
+                    try
+                    {
+                        // Only a failure before SaveChanges was attempted is definitively
+                        // uncommitted. Once SaveChanges was attempted, the canonical witness decides
+                        // (a forced NotCommitted rollback could delete a committed or unknown journal).
+                        Func<
+                            ChapterMergeJournalRecord,
+                            CancellationToken,
+                            Task<ChapterMergeDbCommitState>
+                        > witness =
+                            saveAttempted || dbCommitted
+                                ? GetJournalDbCommitStateAsync
+                                : (_, _) => Task.FromResult(ChapterMergeDbCommitState.NotCommitted);
+                        ChapterMergeRecoveryResult recovery =
+                            await ChapterMergeJournalRecovery.RecoverAsync(
+                                writeResult.JournalPath,
+                                witness,
+                                session.Batch,
+                                logger,
+                                CancellationToken.None,
+                                HandleRecoveryPostCommitActionsAsync,
+                                recoveryMutationGuard
+                            );
+                        if (recovery.Outcome == ChapterMergeRecoveryOutcome.NeedsAttention)
+                        {
+                            logger.LogError(
+                                "Merge cleanup for journal {JournalPath} needs attention: {Reason}",
+                                writeResult.JournalPath,
+                                recovery.Reason
+                            );
+                        }
+                    }
+                    catch (Exception recoveryEx)
+                    {
+                        logger.LogError(
+                            recoveryEx,
+                            "Merge recovery for journal {JournalPath} failed.",
+                            writeResult.JournalPath
+                        );
+                    }
+                }
+            }
+
+            throw;
+        }
+    }
+
+    private async Task<Chapter> ApplyMergeWriteToDatabaseAsync(
+        FreshMergeRows rows,
+        ChapterMergePlan plan,
+        ChapterMergeWriteResult writeResult,
+        CancellationToken cancellationToken,
+        bool allowNewTargetChapterRow = false
+    )
+    {
+        int? targetId = plan.TargetChapterId;
+        Chapter? target = null;
+        if (targetId is int existingTargetId)
+        {
+            target = await dbContext
+                .Chapters.Include(chapter => chapter.Manga)
+                .FirstOrDefaultAsync(chapter => chapter.Id == existingTargetId, cancellationToken);
+            if (target is null)
+            {
+                throw new InvalidOperationException(
+                    $"Merge target chapter row {existingTargetId} no longer exists."
+                );
+            }
+        }
+        else if (allowNewTargetChapterRow)
+        {
+            Manga? trackedManga = await dbContext
+                .MangaSeries.Include(manga => manga.Library)
+                .FirstOrDefaultAsync(manga => manga.Id == rows.Manga.Id, cancellationToken);
+            if (trackedManga is null)
+            {
+                throw new InvalidOperationException(
+                    $"Merge target manga row {rows.Manga.Id} no longer exists."
+                );
+            }
+
+            target = new Chapter
+            {
+                FileName = writeResult.TargetFileName,
+                RelativePath = writeResult.TargetRelativePath,
+                Manga = trackedManga,
+                MangaId = trackedManga.Id,
+            };
+            dbContext.Chapters.Add(target);
+        }
+        else
+        {
+            throw new InvalidOperationException(
+                $"Merge plan for base {plan.BaseChapterNumber} has no target chapter row."
+            );
+        }
+
+        target.FileName = writeResult.TargetFileName;
+        target.RelativePath = writeResult.TargetRelativePath;
+        if (writeResult.UpscaledWritten)
+        {
+            target.IsUpscaled = true;
+            target.UpscalerProfileId = writeResult.UpscaledProfileId;
+        }
+        else
+        {
+            target.IsUpscaled = false;
+            target.UpscalerProfileId = null;
+        }
+
+        MergedChapterInfo? info = targetId is int lookupTargetId
+            ? await dbContext.MergedChapterInfos.FirstOrDefaultAsync(
+                merged => merged.ChapterId == lookupTargetId,
+                cancellationToken
+            )
+            : null;
+        if (info is null && plan.ExistingMergedChapterInfoId is int existingInfoId)
+        {
+            info = await dbContext.MergedChapterInfos.FirstOrDefaultAsync(
+                merged => merged.Id == existingInfoId,
+                cancellationToken
+            );
+        }
+
+        if (info is null)
+        {
+            info = targetId is int existingId
+                ? new MergedChapterInfo { ChapterId = existingId, CreatedAt = DateTime.UtcNow }
+                : new MergedChapterInfo { Chapter = target, CreatedAt = DateTime.UtcNow };
+            dbContext.MergedChapterInfos.Add(info);
+        }
+
+        info.MergedChapterNumber = plan.BaseChapterNumber;
+        info.OriginalParts = writeResult
+            .ResultingOriginalParts.Select(ClonePartForOperation)
+            .ToList();
+
+        HashSet<int> resultingIds = writeResult
+            .ResultingOriginalParts.Select(part => part.OriginalChapterId)
+            .Where(id => id is not null)
+            .Select(id => id!.Value)
+            .ToHashSet();
+        foreach (ChapterMergePlannedMember member in plan.NewMembers)
+        {
+            if (member.ChapterId is int memberId)
+            {
+                resultingIds.Add(memberId);
+            }
+        }
+
+        HashSet<int> currentIds = rows.Chapters.Select(chapter => chapter.Id).ToHashSet();
+        List<int> removeIds = resultingIds
+            .Where(id => targetId is null || id != targetId.Value)
+            .Where(currentIds.Contains)
+            .ToList();
+        if (removeIds.Count > 0)
+        {
+            List<Chapter> consumedRows = await dbContext
+                .Chapters.Where(chapter => removeIds.Contains(chapter.Id))
+                .ToListAsync(cancellationToken);
+            dbContext.Chapters.RemoveRange(consumedRows);
+        }
+
+        return target;
+    }
+
+    private async Task<bool> HandleJournaledUpscaleTasksAsync(
+        Library library,
+        FreshMergeRows rows,
+        Chapter target,
+        ChapterMergePlan plan,
+        ChapterMergeWriteResult writeResult,
+        CancellationToken cancellationToken
+    )
+    {
+        try
+        {
+            HashSet<int> memberIds = writeResult
+                .ResultingOriginalParts.Select(part => part.OriginalChapterId)
+                .Where(id => id is not null)
+                .Select(id => id!.Value)
+                .ToHashSet();
+            foreach (ChapterMergePlannedMember member in plan.NewMembers)
+            {
+                if (member.ChapterId is int id)
+                {
+                    memberIds.Add(id);
+                }
+            }
+
+            var taskChapters = new List<Chapter> { target };
+            taskChapters.AddRange(
+                rows.Chapters.Where(chapter =>
+                        chapter.Id != target.Id && memberIds.Contains(chapter.Id)
+                    )
+                    .OrderBy(chapter => chapter.FileName, StringComparer.OrdinalIgnoreCase)
+            );
+            var mergedFound = new FoundChapter(
+                writeResult.TargetFileName,
+                writeResult.TargetRelativePath,
+                ChapterStorageType.Cbz,
+                writeResult.TargetMetadata
+            );
+            var mergeInfo = new MergeInfo(
+                mergedFound,
+                writeResult.ResultingOriginalParts.ToList(),
+                plan.BaseChapterNumber
+            )
+            {
+                TargetChapterId = target.Id,
+            };
+            UpscaledMergeResult upscaledResult = writeResult.UpscaledWritten
+                ? UpscaledMergeResult.CompleteMerge(writeResult.ResultingOriginalParts.Count)
+                : UpscaledMergeResult.NoUpscaledContent();
+            Task? task = upscaleTaskManager?.HandleUpscaleTaskManagementAsync(
+                taskChapters,
+                mergeInfo,
+                library,
+                upscaledResult,
+                cancellationToken
+            );
+            if (task is not null)
+            {
+                await task;
+            }
+
+            return true;
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(
+                ex,
+                "Upscale task management failed for merged chapter {ChapterId}.",
+                target.Id
+            );
+            return false;
+        }
+    }
+
+    private async Task<LibraryMutationSession?> AcquireMergeSessionAndRecoverAsync(
+        Library library,
+        string operation,
+        CancellationToken cancellationToken
+    )
+    {
+        string?[] libraryRoots = ChapterMergeLibraryMutation.Roots(library);
+        string?[] roots = libraryRoots;
+        if (ChapterMergePendingRecovery.HasPendingJournals(libraryRoots))
+        {
+            IReadOnlyList<string> additionalRoots =
+                await ChapterMergePendingRecovery.ReadPendingJournalAdditionalRootsAsync(
+                    dbContext!,
+                    library,
+                    libraryRoots,
+                    cancellationToken
+                );
+            roots = ChapterMergePendingRecovery.CombineRoots(libraryRoots, additionalRoots);
+        }
+
+        LibraryMutationSession? session = await LibraryMutationSession.TryAcquireAsync(
+            roots,
+            snapshot: null,
+            freshOriginalsLoader: ct =>
+                ChapterMergePendingRecovery.LoadFreshRecoveryIndexAsync(
+                    dbContext!,
+                    library,
+                    roots,
+                    ct
+                ),
+            logger,
+            cancellationToken
+        );
+        if (session is null)
+        {
+            logger.LogError(
+                "Refusing to {Operation} for library {LibraryId}: no complete fresh original archive index is available under the library mutation gate.",
+                operation,
+                library.Id
+            );
+            return null;
+        }
+
+        string? recoveryConflict = await RecoverPendingMergeJournalsAsync(
+            library,
+            session,
+            cancellationToken
+        );
+        if (recoveryConflict is not null)
+        {
+            logger.LogError(
+                "Refusing to {Operation} for library {LibraryId}: pending merge/revert journal recovery needs attention ({Reason}). No files or database rows were changed.",
+                operation,
+                library.Id,
+                recoveryConflict
+            );
+            session.Dispose();
+            return null;
+        }
+
+        return session;
+    }
+
+    /// <summary>
+    ///     Recovers pending journals under the held library mutation session. Returns null on
+    ///     success or a conflict reason when any journal needs attention; callers must refuse the
+    ///     merge/ingest operation in that case instead of racing an unresolved journal.
+    /// </summary>
+    private async Task<string?> RecoverPendingMergeJournalsAsync(
+        Library library,
+        LibraryMutationSession session,
+        CancellationToken cancellationToken
+    )
+    {
+        IReadOnlyList<string> journalPaths = ChapterMergePendingRecovery.EnumerateJournalPaths(
+            ChapterMergeLibraryMutation.Roots(library)
+        );
+        var conflicts = new List<string>();
+        ChapterMergeRecoveryMutationGuard mutationGuard =
+            ChapterMergeRecoveryMutationGuard.CreateForLibrary(
+                dbContext!,
+                library,
+                session.Batch,
+                logger
+            );
+        foreach (string journal in journalPaths)
+        {
+            try
+            {
+                ChapterMergeRecoveryResult recovery =
+                    await ChapterMergeJournalRecovery.RecoverAsync(
+                        journal,
+                        GetJournalDbCommitStateAsync,
+                        session.Batch,
+                        logger,
+                        cancellationToken,
+                        HandleRecoveryPostCommitActionsAsync,
+                        mutationGuard
+                    );
+                if (recovery.Outcome == ChapterMergeRecoveryOutcome.NeedsAttention)
+                {
+                    logger.LogError(
+                        "Pending merge journal {JournalPath} needs attention: {Reason}",
+                        journal,
+                        recovery.Reason
+                    );
+                    conflicts.Add($"{journal}: {recovery.Reason ?? "unresolved conflict"}");
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                logger.LogError(
+                    ex,
+                    "Pending merge journal recovery failed for {JournalPath}; it was left untouched.",
+                    journal
+                );
+                conflicts.Add($"{journal}: {ex.Message}");
+            }
+        }
+
+        return conflicts.Count > 0 ? string.Join("; ", conflicts) : null;
+    }
+
+    private async Task<ChapterMergeDbCommitState> GetJournalDbCommitStateAsync(
+        ChapterMergeJournalRecord record,
+        CancellationToken cancellationToken
+    ) =>
+        await ChapterMergePendingRecovery.GetDbCommitStateAsync(
+            dbContext,
+            record,
+            cancellationToken
+        );
+
+    private async Task HandleRecoveryPostCommitActionsAsync(
+        ChapterMergeRecoveryPostCommitRequest request,
+        CancellationToken cancellationToken
+    )
+    {
+        if (postCommitRecoveryService is not null)
+        {
+            await postCommitRecoveryService.HandleAsync(request, cancellationToken);
+            return;
+        }
+
+        ChapterMergeJournalRecord record = request.Record;
+        ChapterMergeJournalPostCommitActions? postCommit = record.PostCommit;
+        if (postCommit is null)
+        {
+            return;
+        }
+
+        if (record.Kind == ChapterMergeJournalKind.Revert)
+        {
+            await ChapterMergePostCommitRecoveryCore.HandleRevertAsync(
+                dbContext!,
+                upscalerJsonHandlingService: null,
+                taskQueue,
+                request,
+                record,
+                postCommit,
+                cancellationToken
+            );
+            return;
+        }
+
+        await ChapterMergePostCommitRecoveryCore.HandleMergeAsync(
+            dbContext!,
+            upscaleTaskManager,
+            request,
+            record,
+            postCommit,
+            cancellationToken
+        );
+    }
+
+    private ApplicationDbContext? TryCreateFreshDbContext()
+    {
+        if (dbContext is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            IDbContextOptions? options = dbContext.GetService<IDbContextOptions>();
+            if (options is DbContextOptions<ApplicationDbContext> typed)
+            {
+                return new ApplicationDbContext(typed);
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(ex, "Could not create a fresh DbContext for merge witness checks.");
+        }
+
+        return null;
+    }
+
+    private async Task<FreshMergeRows?> LoadFreshMergeRowsAsync(
+        int mangaId,
+        Manga? fallbackManga,
+        CancellationToken cancellationToken
+    )
+    {
+        ApplicationDbContext? fresh = TryCreateFreshDbContext();
+        if (fresh is not null)
+        {
+            await using (fresh)
+            {
+                Manga? manga = await fresh
+                    .MangaSeries.AsNoTracking()
+                    .Include(m => m.Library)
+                        .ThenInclude(l => l.UpscalerProfile)
+                    .Include(m => m.OtherTitles)
+                    .FirstOrDefaultAsync(m => m.Id == mangaId, cancellationToken);
+                if (manga is null)
+                {
+                    return null;
+                }
+
+                List<Chapter> chapters = await fresh
+                    .Chapters.AsNoTracking()
+                    .Where(chapter => chapter.MangaId == mangaId)
+                    .ToListAsync(cancellationToken);
+                foreach (Chapter chapter in chapters)
+                {
+                    chapter.Manga = manga;
+                }
+
+                manga.Chapters = chapters;
+                List<MergedChapterInfo> mergedInfos = await fresh
+                    .MergedChapterInfos.AsNoTracking()
+                    .Include(info => info.Chapter)
+                    .Where(info => info.Chapter.MangaId == mangaId)
+                    .ToListAsync(cancellationToken);
+                foreach (MergedChapterInfo info in mergedInfos)
+                {
+                    if (info.Chapter is not null)
+                    {
+                        info.Chapter.Manga = manga;
+                    }
+                }
+
+                return new FreshMergeRows(manga, chapters, mergedInfos);
+            }
+        }
+
+        if (fallbackManga is null || fallbackManga.Id == 0)
+        {
+            return null;
+        }
+
+        List<Chapter> fallbackChapters = fallbackManga.Chapters.ToList();
+        List<MergedChapterInfo> fallbackMerged = await dbContext!
+            .MergedChapterInfos.AsNoTracking()
+            .Include(info => info.Chapter)
+            .Where(info => info.Chapter.MangaId == mangaId)
+            .ToListAsync(cancellationToken);
+        return new FreshMergeRows(fallbackManga, fallbackChapters, fallbackMerged);
+    }
+
+    private async Task<int> ResolveMangaIdAsync(
+        IReadOnlyList<Chapter> chapters,
+        CancellationToken cancellationToken
+    )
+    {
+        if (chapters.Count == 0)
+        {
+            return 0;
+        }
+
+        Chapter first = chapters[0];
+        if (first.MangaId != 0)
+        {
+            return first.MangaId;
+        }
+
+        if (first.Manga?.Id > 0)
+        {
+            return first.Manga.Id;
+        }
+
+        if (dbContext is not null && first.Id != 0)
+        {
+            if (!dbContext.Entry(first).Reference(chapter => chapter.Manga).IsLoaded)
+            {
+                await dbContext
+                    .Entry(first)
+                    .Reference(chapter => chapter.Manga)
+                    .LoadAsync(cancellationToken);
+            }
+
+            return first.MangaId;
+        }
+
+        return 0;
+    }
+
+    private async Task<Library?> LoadLibraryForMangaAsync(
+        Manga manga,
+        CancellationToken cancellationToken
+    )
+    {
+        if (manga?.Id > 0)
+        {
+            ApplicationDbContext? fresh = TryCreateFreshDbContext();
+            if (fresh is not null)
+            {
+                await using (fresh)
+                {
+                    Library? library = await fresh
+                        .Libraries.AsNoTracking()
+                        .Include(l => l.UpscalerProfile)
+                        .FirstOrDefaultAsync(
+                            l => l.MangaSeries.Any(m => m.Id == manga.Id),
+                            cancellationToken
+                        );
+                    if (library is not null)
+                    {
+                        return library;
+                    }
+                }
+            }
+        }
+
+        if (manga?.Library is not null)
+        {
+            return manga.Library;
+        }
+
+        if (manga is not null && dbContext is not null && manga.Id != 0)
+        {
+            await dbContext.Entry(manga).Reference(m => m.Library).LoadAsync(cancellationToken);
+            return manga.Library;
+        }
+
+        return null;
+    }
+
+    private async Task<Library?> LoadLibraryForMangaAsync(
+        Chapter chapter,
+        CancellationToken cancellationToken
+    )
+    {
+        int mangaId = chapter.MangaId != 0 ? chapter.MangaId : chapter.Manga?.Id ?? 0;
+        if (mangaId > 0)
+        {
+            ApplicationDbContext? fresh = TryCreateFreshDbContext();
+            if (fresh is not null)
+            {
+                await using (fresh)
+                {
+                    Library? library = await fresh
+                        .Libraries.AsNoTracking()
+                        .Include(l => l.UpscalerProfile)
+                        .FirstOrDefaultAsync(
+                            l => l.MangaSeries.Any(m => m.Id == mangaId),
+                            cancellationToken
+                        );
+                    if (library is not null)
+                    {
+                        return library;
+                    }
+                }
+            }
+        }
+
+        if (chapter.Manga?.Library is not null)
+        {
+            return chapter.Manga.Library;
+        }
+
+        return null;
+    }
+
+    private async Task<Dictionary<string, ChapterMergeFileFacts>> ProbeChapterFactsAsync(
+        Library library,
+        IEnumerable<Chapter> chapters,
+        CancellationToken cancellationToken
+    )
+    {
+        var facts = new Dictionary<string, ChapterMergeFileFacts>(StringComparer.Ordinal);
+        foreach (Chapter chapter in chapters)
+        {
+            string relative = chapter.RelativePath;
+            if (string.IsNullOrWhiteSpace(relative))
+            {
+                continue;
+            }
+
+            if (
+                !ChapterArchivePath.TryResolveForMutation(
+                    library.NotUpscaledLibraryPath,
+                    relative,
+                    out string fullPath,
+                    out string error
+                )
+            )
+            {
+                var invalid = new ChapterMergeFileFacts
+                {
+                    RelativePath = relative,
+                    Exists = true,
+                    IsValidArchive = false,
+                    Problem = error,
+                };
+                facts[relative] = invalid;
+                continue;
+            }
+
+            ChapterMergeFileFacts probed = await ChapterMergeFileProbe.ProbeAsync(
+                fullPath,
+                relative,
+                cancellationToken
+            );
+            facts[relative] = probed;
+            facts[fullPath] = probed;
+        }
+
+        return facts;
+    }
+
+    private async Task<ChapterMergePlanResult> PlanWithTargetFactsAsync(
+        FreshMergeRows rows,
+        IEnumerable<Chapter> candidateChapters,
+        IEnumerable<MergedChapterInfo> mergedInfos,
+        ChapterMergeOptions options,
+        Dictionary<string, ChapterMergeFileFacts> facts,
+        CancellationToken cancellationToken,
+        IReadOnlyList<ChapterMergeChapter>? ingestCandidateChapters = null
+    )
+    {
+        List<Chapter> candidates = candidateChapters.ToList();
+        List<MergedChapterInfo> merged = mergedInfos.ToList();
+        ChapterMergePlanResult result = new();
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            ChapterMergeSnapshot snapshot = ChapterMergeSnapshotBuilder.FromManga(
+                rows.Manga,
+                candidates,
+                merged,
+                ingestCandidates: null,
+                knownChapterNumbers: null,
+                ingestCandidateChapters: ingestCandidateChapters
+            ) with
+            {
+                FileFacts = facts,
+            };
+            result = ChapterMergePlanner.CreatePlan(snapshot, options);
+            bool addedFact = false;
+            foreach (ChapterMergePlan plan in result.Plans)
+            {
+                if (
+                    plan.Action
+                    is not (
+                        ChapterMergePlanAction.CreateNewMerge
+                        or ChapterMergePlanAction.ExtendExistingMerged
+                        or ChapterMergePlanAction.RebuildExistingMerged
+                        or ChapterMergePlanAction.QuarantineOrphan
+                    )
+                )
+                {
+                    continue;
+                }
+
+                string? relative = plan.TargetRelativePath;
+                string? full = plan.TargetFullPath;
+                if (string.IsNullOrWhiteSpace(relative))
+                {
+                    continue;
+                }
+
+                if (
+                    !ChapterArchivePath.TryResolveForMutation(
+                        rows.Manga.Library.NotUpscaledLibraryPath,
+                        relative,
+                        out string resolvedFull,
+                        out string error
+                    )
+                )
+                {
+                    if (
+                        !facts.TryGetValue(relative, out ChapterMergeFileFacts? existingInvalid)
+                        || !string.IsNullOrWhiteSpace(existingInvalid.FullPath)
+                    )
+                    {
+                        facts[relative] = new ChapterMergeFileFacts
+                        {
+                            RelativePath = relative,
+                            FullPath = full,
+                            Exists = true,
+                            IsValidArchive = false,
+                            Problem = error,
+                        };
+                        addedFact = true;
+                    }
+
+                    continue;
+                }
+
+                bool hasTargetFact =
+                    facts.TryGetValue(resolvedFull, out ChapterMergeFileFacts? byFull)
+                        && (
+                            string.IsNullOrWhiteSpace(byFull.FullPath)
+                            || NormalizePathKey(byFull.FullPath) == NormalizePathKey(resolvedFull)
+                        )
+                    || facts.TryGetValue(relative, out ChapterMergeFileFacts? byRelative)
+                        && (
+                            string.IsNullOrWhiteSpace(byRelative.FullPath)
+                            || NormalizePathKey(byRelative.FullPath)
+                                == NormalizePathKey(resolvedFull)
+                        );
+                if (hasTargetFact)
+                {
+                    continue;
+                }
+
+                ChapterMergeFileFacts probed = await ChapterMergeFileProbe.ProbeAsync(
+                    resolvedFull,
+                    relative,
+                    cancellationToken
+                );
+                probed = await AttachJournalFactsAsync(
+                    probed,
+                    rows.Manga.Library.NotUpscaledLibraryPath,
+                    cancellationToken
+                );
+                facts[relative] = probed;
+                facts[resolvedFull] = probed;
+                if (!string.IsNullOrWhiteSpace(full))
+                {
+                    facts[full] = probed;
+                }
+
+                addedFact = true;
+            }
+
+            if (!addedFact)
+            {
+                break;
+            }
+        }
+
+        return result;
+    }
+
+    private ExtractedMetadata BuildPlanTargetMetadata(
+        Manga manga,
+        ChapterMergePlan plan,
+        IReadOnlyDictionary<string, ChapterMergeFileFacts> facts
+    )
+    {
+        ChapterMergePlannedMember? first = plan.Members.FirstOrDefault();
+        string? originalTitle = first?.Metadata?.ChapterTitle
+            ?? first?.ExistingOriginalPart?.Metadata?.ChapterTitle;
+        if (
+            string.IsNullOrWhiteSpace(originalTitle)
+            && first is not null
+            && !string.IsNullOrWhiteSpace(first.RelativePath)
+            && facts.TryGetValue(first.RelativePath, out ChapterMergeFileFacts? memberFacts)
+        )
+        {
+            originalTitle = memberFacts.Metadata?.ChapterTitle;
+        }
+
+        if (string.IsNullOrWhiteSpace(originalTitle))
+        {
+            originalTitle = Path.GetFileNameWithoutExtension(
+                first?.FileName ?? plan.BaseChapterNumber
+            );
+        }
+
+        string? mergedTitle = GenerateMergedChapterTitle(originalTitle, plan.BaseChapterNumber);
+        return new ExtractedMetadata(
+            manga.PrimaryTitle ?? string.Empty,
+            mergedTitle,
+            plan.BaseChapterNumber
+        ).CheckAndCorrect();
+    }
+
+    private static (
+        List<ChapterMergeConsumedFileCandidate> Normal,
+        List<ChapterMergeConsumedFileCandidate> Upscaled
+    ) BuildAdditionalConsumedCandidates(
+        Library library,
+        List<Chapter> freshChapters,
+        ChapterMergePlan plan
+    )
+    {
+        var normal = new List<ChapterMergeConsumedFileCandidate>();
+        var upscaled = new List<ChapterMergeConsumedFileCandidate>();
+        HashSet<int> ids = plan
+            .ResultingOriginalParts.Select(part => part.OriginalChapterId)
+            .Where(id => id is not null)
+            .Select(id => id!.Value)
+            .Concat(
+                plan.Members.Select(member => member.ChapterId)
+                    .Where(id => id is not null)
+                    .Select(id => id!.Value)
+            )
+            .ToHashSet();
+        int? targetId = plan.TargetChapterId;
+        foreach (Chapter chapter in freshChapters)
+        {
+            if (chapter.Id == targetId || !ids.Contains(chapter.Id))
+            {
+                continue;
+            }
+
+            if (
+                ChapterArchivePath.TryResolveForMutation(
+                    library.NotUpscaledLibraryPath,
+                    chapter.RelativePath,
+                    out string fullPath,
+                    out _
+                )
+            )
+            {
+                normal.Add(
+                    new ChapterMergeConsumedFileCandidate(
+                        fullPath,
+                        chapter.RelativePath,
+                        chapter.Id,
+                        null,
+                        "OriginalPart"
+                    )
+                );
+            }
+
+            if (
+                !string.IsNullOrWhiteSpace(library.UpscaledLibraryPath)
+                && ChapterArchivePath.TryResolveForMutation(
+                    library.UpscaledLibraryPath,
+                    chapter.RelativePath,
+                    out string upscaledFullPath,
+                    out _
+                )
+            )
+            {
+                upscaled.Add(
+                    new ChapterMergeConsumedFileCandidate(
+                        upscaledFullPath,
+                        chapter.RelativePath,
+                        chapter.Id,
+                        null,
+                        "UpscaledPart"
+                    )
+                );
+            }
+        }
+
+        return (normal, upscaled);
+    }
+
+    private static OriginalChapterPart ClonePartForOperation(
+        OriginalChapterPart part,
+        string operationId
+    ) =>
+        new()
+        {
+            FileName = part.FileName,
+            ChapterNumber = part.ChapterNumber,
+            Metadata = part.Metadata,
+            OriginalComicInfoXml = part.OriginalComicInfoXml,
+            PageNames = part.PageNames?.ToList() ?? [],
+            StartPageIndex = part.StartPageIndex,
+            EndPageIndex = part.EndPageIndex,
+            OriginalRelativePath = part.OriginalRelativePath,
+            OriginalChapterId = part.OriginalChapterId,
+            ContentHash = part.ContentHash,
+            OperationId = operationId,
+        };
+
+    private static OriginalChapterPart ClonePartForOperation(OriginalChapterPart part) =>
+        ClonePartForOperation(part, part.OperationId ?? string.Empty);
+
+    #endregion
 
     #endregion
 }

@@ -70,6 +70,28 @@ public class OriginalChapterPart
 
     public int EndPageIndex { get; set; }
 
+    /// <summary>
+    ///     Relative path of the source archive at merge time (stored chapter row path or ingest
+    ///     source path). Null for legacy rows; callers fall back to <see cref="FileName" /> matching.
+    /// </summary>
+    public string? OriginalRelativePath { get; set; }
+
+    /// <summary>
+    ///     Identifier of the source chapter row when it still had one at merge time.
+    /// </summary>
+    public int? OriginalChapterId { get; set; }
+
+    /// <summary>
+    ///     SHA-256 hex fingerprint of the source archive bytes at merge time.
+    /// </summary>
+    public string? ContentHash { get; set; }
+
+    /// <summary>
+    ///     Identifier of the durable merge journal operation that produced this membership. Used as the
+    ///     database-commit witness by crash recovery.
+    /// </summary>
+    public string? OperationId { get; set; }
+
     public override bool Equals(object? obj)
     {
         if (obj is not OriginalChapterPart other)
@@ -82,7 +104,11 @@ public class OriginalChapterPart
             && StartPageIndex == other.StartPageIndex
             && EndPageIndex == other.EndPageIndex
             && PageNames.SequenceEqual(other.PageNames)
-            && OriginalComicInfoXml == other.OriginalComicInfoXml;
+            && OriginalComicInfoXml == other.OriginalComicInfoXml
+            && OriginalRelativePath == other.OriginalRelativePath
+            && OriginalChapterId == other.OriginalChapterId
+            && ContentHash == other.ContentHash
+            && OperationId == other.OperationId;
     }
 
     public override int GetHashCode()
@@ -92,8 +118,12 @@ public class OriginalChapterPart
             ChapterNumber,
             StartPageIndex,
             EndPageIndex,
-            OriginalComicInfoXml
+            OriginalComicInfoXml,
+            OriginalRelativePath,
+            OriginalChapterId,
+            ContentHash
         );
+        hash = HashCode.Combine(hash, OperationId);
         foreach (string pageName in PageNames)
         {
             hash = HashCode.Combine(hash, pageName);

@@ -183,6 +183,35 @@ public static class ChapterArchiveWriteGate
     }
 
     /// <summary>
+    ///     Acquires the real gate for every path of <paramref name="paths" /> that the current
+    ///     <see cref="ArchiveMutationPermit" /> does not already cover. A nested operation whose
+    ///     caller already owns the real gate for a covered path (for example a base-in-place revert
+    ///     restoring a part onto the very path its own gate is held on) must not wait on the gate it
+    ///     already holds; every uncovered path is still acquired exclusively in the same sorted,
+    ///     deduped order as <see cref="AcquireExclusiveAsync" />, so unrelated writers serialise
+    ///     against it unchanged.
+    /// </summary>
+    public static Task<IDisposable> AcquireUncoveredAsync(
+        IReadOnlyCollection<string> paths,
+        CancellationToken cancellationToken = default
+    )
+    {
+        ArgumentNullException.ThrowIfNull(paths);
+        var uncovered = new List<string>(paths.Count);
+        foreach (string path in paths)
+        {
+            if (!ArchiveMutationPermit.IsCoveredByActivePermit(path))
+            {
+                uncovered.Add(path);
+            }
+        }
+
+        return uncovered.Count == 0
+            ? Task.FromResult<IDisposable>(NoOpScope.Instance)
+            : AcquireExclusiveAsync(uncovered, cancellationToken);
+    }
+
+    /// <summary>
     ///     Blocking variant for callers whose signature cannot become asynchronous. The wait is bounded
     ///     by another in-process rewrite of the same chapter.
     /// </summary>

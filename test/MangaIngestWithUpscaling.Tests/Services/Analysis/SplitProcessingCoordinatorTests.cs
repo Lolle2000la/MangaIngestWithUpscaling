@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Threading;
 using System.Threading.Tasks;
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.Analysis;
@@ -144,6 +145,58 @@ public class SplitProcessingCoordinatorTests : IAsyncDisposable
         await File.WriteAllTextAsync(chapterPath, content, TestContext.Current.CancellationToken);
 
         return (chapter, chapterPath);
+    }
+
+    [Fact]
+    public async Task EnqueueDetectionIfPlausibleAsync_ConcurrentCallersForSameChapter_EnqueueExactlyOnce()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var (chapter, _) = await CreateChapterWithFileAsync();
+        var queue = new PersistingDelayTaskQueue(_dbContext, TimeSpan.FromMilliseconds(150));
+        var coordinator = new SplitProcessingCoordinator(
+            _dbContext,
+            queue,
+            _chapterChangedNotifier,
+            _fileSystem,
+            _logger,
+            _stateManager
+        );
+        using var start = new ManualResetEventSlim(false);
+        Task<bool> first = Task.Run(
+            () =>
+            {
+                start.Wait(ct);
+                return coordinator.EnqueueDetectionIfPlausibleAsync(
+                    chapter.Id,
+                    cancellationToken: ct
+                );
+            },
+            ct
+        );
+        Task<bool> second = Task.Run(
+            () =>
+            {
+                start.Wait(ct);
+                return coordinator.EnqueueDetectionIfPlausibleAsync(
+                    chapter.Id,
+                    cancellationToken: ct
+                );
+            },
+            ct
+        );
+        start.Set();
+
+        bool[] results = await Task.WhenAll(first, second).WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+        Assert.Equal([true, true], results);
+        Assert.Equal(1, queue.Enqueued);
+        Assert.Equal(
+            1,
+            await _dbContext.PersistedTasks.CountAsync(
+                task => task.Status == PersistedTaskStatus.Pending,
+                ct
+            )
+        );
     }
 
     [Fact]
@@ -579,6 +632,64 @@ public class SplitProcessingCoordinatorTests : IAsyncDisposable
             );
     }
 
+    [Theory]
+    [InlineData(PersistedTaskStatus.Pending)]
+    [InlineData(PersistedTaskStatus.Processing)]
+    public async Task EnqueueDetectionIfPlausibleAsync_WhenDetectionTaskAlreadyExists_DoesNotEnqueueASecondTask(
+        PersistedTaskStatus existingStatus
+    )
+    {
+        var (chapter, _) = await CreateChapterWithFileAsync();
+        _dbContext.PersistedTasks.Add(
+            new PersistedTask
+            {
+                Data = new DetectSplitCandidatesTask(
+                    chapter.Id,
+                    SplitDetectionService.CURRENT_DETECTOR_VERSION
+                ),
+                Status = existingStatus,
+                Order = 1,
+            }
+        );
+        await _dbContext.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        bool enqueued = await _coordinator.EnqueueDetectionIfPlausibleAsync(
+            chapter.Id,
+            cancellationToken: TestContext.Current.CancellationToken
+        );
+
+        Assert.True(enqueued);
+        await _taskQueue.DidNotReceive().EnqueueAsync(Arg.Any<DetectSplitCandidatesTask>());
+        Assert.Equal(
+            1,
+            await _dbContext.PersistedTasks.CountAsync(
+                task => task.Status == existingStatus,
+                TestContext.Current.CancellationToken
+            )
+        );
+    }
+
+    [Fact]
+    public async Task EnqueueDetectionIfPlausibleAsync_WhenNoDetectionTaskExists_EnqueuesExactlyOnce()
+    {
+        var (chapter, _) = await CreateChapterWithFileAsync();
+
+        bool enqueued = await _coordinator.EnqueueDetectionIfPlausibleAsync(
+            chapter.Id,
+            cancellationToken: TestContext.Current.CancellationToken
+        );
+
+        Assert.True(enqueued);
+        await _taskQueue
+            .Received(1)
+            .EnqueueAsync(
+                Arg.Is<DetectSplitCandidatesTask>(t =>
+                    t.ChapterId == chapter.Id
+                    && t.DetectorVersion == SplitDetectionService.CURRENT_DETECTOR_VERSION
+                )
+            );
+    }
+
     [Fact]
     public async Task EnqueueDetectionIfPlausibleAsync_WhenTheChapterFailedAtTheCurrentVersion_StillEnqueues()
     {
@@ -617,5 +728,141 @@ public class SplitProcessingCoordinatorTests : IAsyncDisposable
                     && t.DetectorVersion == SplitDetectionService.CURRENT_DETECTOR_VERSION
                 )
             );
+    }
+
+    [Fact]
+    public async Task EnqueueDetectionAsync_WhenTaskQueueThrows_ReleasesGateEntry()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var (chapter, _) = await CreateChapterWithFileAsync();
+        var throwingQueue = Substitute.For<ITaskQueue>();
+        throwingQueue
+            .When(q => q.EnqueueAsync(Arg.Any<DetectSplitCandidatesTask>()))
+            .Do(_ => throw new IOException("queue down"));
+        var coordinator = new SplitProcessingCoordinator(
+            _dbContext,
+            throwingQueue,
+            _chapterChangedNotifier,
+            _fileSystem,
+            _logger,
+            _stateManager
+        );
+
+        await Assert.ThrowsAsync<IOException>(() =>
+            coordinator.EnqueueDetectionAsync(chapter.Id, cancellationToken: ct)
+        );
+
+        Assert.Equal(0, SplitProcessingCoordinator.TrackedDetectionEnqueueGateCount);
+        await _coordinator.EnqueueDetectionAsync(chapter.Id, cancellationToken: ct);
+        await _taskQueue
+            .Received(1)
+            .EnqueueAsync(Arg.Is<DetectSplitCandidatesTask>(t => t.ChapterId == chapter.Id));
+        Assert.Equal(0, SplitProcessingCoordinator.TrackedDetectionEnqueueGateCount);
+    }
+
+    [Fact]
+    public async Task EnqueueDetectionAsync_WhenCancelledWhileWaitingForGate_ReleasesWaiterEntry()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var (chapter, _) = await CreateChapterWithFileAsync();
+        var delayQueue = new PersistingDelayTaskQueue(_dbContext, TimeSpan.FromMilliseconds(300));
+        var coordinator = new SplitProcessingCoordinator(
+            _dbContext,
+            delayQueue,
+            _chapterChangedNotifier,
+            _fileSystem,
+            _logger,
+            _stateManager
+        );
+
+        Task first = coordinator.EnqueueDetectionAsync(chapter.Id, cancellationToken: ct);
+        using var waiterCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        waiterCts.CancelAfter(TimeSpan.FromMilliseconds(30));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            coordinator.EnqueueDetectionAsync(chapter.Id, cancellationToken: waiterCts.Token)
+        );
+        await first.WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+        Assert.Equal(1, delayQueue.Enqueued);
+        Assert.Equal(0, SplitProcessingCoordinator.TrackedDetectionEnqueueGateCount);
+    }
+
+    [Fact]
+    public async Task EnqueueDetectionAsync_ConcurrentCallsForSameChapter_EnqueueOnce()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var (chapter, _) = await CreateChapterWithFileAsync();
+        var delayQueue = new PersistingDelayTaskQueue(_dbContext, TimeSpan.FromMilliseconds(150));
+        var coordinator = new SplitProcessingCoordinator(
+            _dbContext,
+            delayQueue,
+            _chapterChangedNotifier,
+            _fileSystem,
+            _logger,
+            _stateManager
+        );
+
+        await Task.WhenAll(
+            coordinator.EnqueueDetectionAsync(chapter.Id, cancellationToken: ct),
+            coordinator.EnqueueDetectionAsync(chapter.Id, cancellationToken: ct)
+        );
+
+        Assert.Equal(1, delayQueue.Enqueued);
+        Assert.Equal(0, SplitProcessingCoordinator.TrackedDetectionEnqueueGateCount);
+    }
+
+    private sealed class PersistingDelayTaskQueue(ApplicationDbContext db, TimeSpan delay)
+        : ITaskQueue
+    {
+        private int _enqueued;
+
+        public int Enqueued => Volatile.Read(ref _enqueued);
+
+        public async Task EnqueueAsync<T>(T taskData)
+            where T : BaseTask
+        {
+            Interlocked.Increment(ref _enqueued);
+            if (delay > TimeSpan.Zero)
+            {
+                await Task.Delay(delay);
+            }
+
+            if (taskData is DetectSplitCandidatesTask detect)
+            {
+                db.PersistedTasks.Add(
+                    new PersistedTask
+                    {
+                        Data = detect,
+                        Status = PersistedTaskStatus.Pending,
+                        Order = 1,
+                    }
+                );
+                await db.SaveChangesAsync();
+            }
+        }
+
+        public Task RetryAsync(PersistedTask task) => throw new NotSupportedException();
+
+        public Task ReorderTaskAsync(PersistedTask task, int newOrder) =>
+            throw new NotSupportedException();
+
+        public Task RemoveTaskAsync(PersistedTask task) => throw new NotSupportedException();
+
+        public Task RemoveTasksAsync(IEnumerable<PersistedTask> tasks) =>
+            throw new NotSupportedException();
+
+        public Task ReplayPendingOrFailed(CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+
+        public IReadOnlyList<PersistedTask> GetStandardSnapshot() =>
+            throw new NotSupportedException();
+
+        public IReadOnlyList<PersistedTask> GetUpscaleSnapshot() =>
+            throw new NotSupportedException();
+
+        public Task MoveToFrontAsync(
+            PersistedTask task,
+            CancellationToken cancellationToken = default
+        ) => throw new NotSupportedException();
     }
 }

@@ -96,6 +96,7 @@ internal sealed class OrphanScanSnapshot
     private Dictionary<string, List<ChapterSnapshot>> _byRelativePath = new(StringComparer.Ordinal);
     private Dictionary<(int MangaId, string FileName), List<ChapterSnapshot>> _byMangaFileName =
         new();
+    private Dictionary<int, List<ChapterSnapshot>> _byManga = new();
 
     private OrphanScanSnapshot(
         IReadOnlyList<Manga> libraryMangas,
@@ -517,6 +518,51 @@ internal sealed class OrphanScanSnapshot
             : null;
     }
 
+    /// <summary>
+    ///     Returns true when this manga has a tracked chapter file in the same series directory whose
+    ///     number is a sibling part of <paramref name="baseNumber" />. Scoped to the owning manga and
+    ///     directory so an unrelated series' part does not block adopting an ordinary orphan.
+    /// </summary>
+    public bool HasSiblingPartChapterInSameSeries(
+        int mangaId,
+        string relativeDirectory,
+        string baseNumber,
+        string excludeFileName
+    )
+    {
+        if (!_byManga.TryGetValue(mangaId, out List<ChapterSnapshot>? chapters))
+        {
+            return false;
+        }
+
+        StringComparison comparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+        foreach (ChapterSnapshot chapter in chapters)
+        {
+            if (
+                string.Equals(chapter.FileName, excludeFileName, StringComparison.OrdinalIgnoreCase)
+            )
+            {
+                continue;
+            }
+
+            string directory = Path.GetDirectoryName(chapter.RelativePath) ?? string.Empty;
+            if (!string.Equals(directory, relativeDirectory, comparison))
+            {
+                continue;
+            }
+
+            string? number = ChapterNumberHelper.ExtractChapterNumber(chapter.FileName);
+            if (number is not null && ChapterNumberHelper.IsChapterPartNumber(number, baseNumber))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     public void Upsert(ChapterSnapshot chapter)
     {
         if (_byId.TryGetValue(chapter.Id, out ChapterSnapshot? existing))
@@ -533,6 +579,7 @@ internal sealed class OrphanScanSnapshot
         _byId = new Dictionary<int, ChapterSnapshot>(chapters.Count);
         _byRelativePath = new Dictionary<string, List<ChapterSnapshot>>(StringComparer.Ordinal);
         _byMangaFileName = new Dictionary<(int MangaId, string FileName), List<ChapterSnapshot>>();
+        _byManga = new Dictionary<int, List<ChapterSnapshot>>();
         foreach (ChapterSnapshot chapter in chapters)
         {
             _byId[chapter.Id] = chapter;
@@ -558,6 +605,14 @@ internal sealed class OrphanScanSnapshot
         }
 
         fileNameList.Add(chapter);
+
+        if (!_byManga.TryGetValue(chapter.MangaId, out var mangaList))
+        {
+            mangaList = [];
+            _byManga.Add(chapter.MangaId, mangaList);
+        }
+
+        mangaList.Add(chapter);
     }
 
     private void RemoveFromMaps(ChapterSnapshot chapter)
@@ -578,6 +633,15 @@ internal sealed class OrphanScanSnapshot
             if (fileNameList.Count == 0)
             {
                 _byMangaFileName.Remove(fileNameKey);
+            }
+        }
+
+        if (_byManga.TryGetValue(chapter.MangaId, out var mangaList))
+        {
+            mangaList.RemoveAll(existing => existing.Id == chapter.Id);
+            if (mangaList.Count == 0)
+            {
+                _byManga.Remove(chapter.MangaId);
             }
         }
     }

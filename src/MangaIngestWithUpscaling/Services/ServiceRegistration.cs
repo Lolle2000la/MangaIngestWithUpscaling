@@ -49,6 +49,11 @@ public static class ServiceRegistration
         services.AddHostedService(sp => sp.GetRequiredService<PeriodicTaskReplayer>());
         services.AddSingleton<TaskRegistry>();
         services.AddHostedService(sp => sp.GetRequiredService<TaskRegistry>());
+        services.AddScoped<
+            IChapterMergeJournalStartupRecovery,
+            ChapterMergeJournalStartupRecovery
+        >();
+        services.AddHostedService<ChapterMergeJournalStartupRecoveryHostedService>();
         services.AddSingleton<IPreprocessedInputCache, PreprocessedInputCache>();
         services.AddScoped<ILibraryRenamingService, LibraryRenamingService>();
         services.AddScoped<IRepairService, RepairService>();
