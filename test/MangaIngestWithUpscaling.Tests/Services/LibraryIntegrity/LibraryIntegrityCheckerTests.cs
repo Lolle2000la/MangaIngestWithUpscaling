@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Data.Common;
 using System.IO.Compression;
@@ -7219,6 +7220,38 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
         "truncatedHeaderBesideValid",
         "the target archive has unusable pages: page entry '002.png' does not have a recognized image header"
     )]
+    [InlineData(
+        "headerOnlyPng",
+        "the target archive has unusable pages: page entry '002.png' is not a structurally valid PNG image: missing IEND chunk"
+    )]
+    [InlineData(
+        "headerOnlyJpeg",
+        "the target archive has unusable pages: page entry '002.jpg' is not a structurally valid JPEG image: missing EOI marker before end of entry"
+    )]
+    [InlineData(
+        "headerOnlyBmp",
+        "the target archive has unusable pages: page entry '002.bmp' is not a structurally valid BMP image: BMP header is truncated"
+    )]
+    [InlineData(
+        "headerOnlyWebp",
+        "the target archive has unusable pages: page entry '002.webp' is not a structurally valid WebP image: WebP entry contains no chunks"
+    )]
+    [InlineData(
+        "headerOnlyAvif",
+        "the target archive has unusable pages: page entry '002.avif' is not a structurally valid AVIF image: AVIF entry has no meta box"
+    )]
+    [InlineData(
+        "truncatedMidPayload",
+        "the target archive has unusable pages: page entry '002.png' is not a structurally valid PNG image: chunk 'IEND' extends past the end of the entry"
+    )]
+    [InlineData(
+        "crcMismatchTarget",
+        "the target archive has unusable pages: page entry '001.png' failed its CRC32 integrity check"
+    )]
+    [InlineData(
+        "onlyNonImageEntries",
+        "the target archive page structure is invalid: archive contains no supported image pages"
+    )]
     [Trait("Category", "Integration")]
     public async Task CheckIntegrity_SupersededUpscaledOrphan_TargetVerificationFailure_PreservesBoth(
         string failureCase,
@@ -7259,7 +7292,7 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
         Assert.Equal(versionBefore, MutationGateTestSupport.Version([layout.UpscaledRoot]));
         Assert.True(
             HasWarningStartingWith(logger, "Preserving both upscaled archives", expectedReason),
-            $"Expected a preservation warning with '{expectedReason}'."
+            $"Expected a preservation warning with '{expectedReason}'. Warnings: {string.Join(" | ", logger.Entries.Where(entry => entry.Level == LogLevel.Warning).Select(entry => entry.Message))}"
         );
         Assert.DoesNotContain(logger.Entries, entry =>
             entry.Level == LogLevel.Warning
@@ -7328,6 +7361,69 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
         Assert.DoesNotContain(logger.Entries, entry =>
             entry.Level == LogLevel.Warning
             && entry.Message.Contains("byte-identical", StringComparison.Ordinal)
+        );
+        Assert.False(
+            HasLogEntry(logger, LogLevel.Information, "Deleted superseded upscaled orphan file")
+        );
+    }
+
+    [Theory]
+    [InlineData("missing", "upscaler.json entry is missing")]
+    [InlineData("malformed", "upscaler.json could not be parsed as a valid profile")]
+    [InlineData("invalidMethod", "upscaler.json has an undefined UpscalerMethod")]
+    [Trait("Category", "Integration")]
+    public async Task CheckIntegrity_SupersededUpscaledOrphan_MarkerAndCorruptPage_MarkerReasonWins_PreservesBoth(
+        string failureCase,
+        string expectedMarkerReason
+    )
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using ApplicationDbContext ctx = _db.CreateContext();
+        using SupersededOrphanLayout layout = await SetupSupersededOrphanAsync(
+            ctx,
+            chapterMarkedUpscaled: true
+        );
+        byte[] orphanBytes = await File.ReadAllBytesAsync(layout.OrphanPath, ct);
+        WriteSupersededTargetMarkerAndCorruptPageFailure(layout, failureCase);
+        byte[] targetBytes = await File.ReadAllBytesAsync(layout.CanonicalUpscaledPath, ct);
+        long versionBefore = MutationGateTestSupport.Version([layout.UpscaledRoot]);
+
+        var logger = new CapturingLogger<LibraryIntegrityChecker>();
+        LibraryIntegrityChecker checker = CreateChecker(
+            ctx,
+            new GenericFileSystem(),
+            logger,
+            metadata: CreateRealMetadataHandling()
+        );
+        bool changed = await InvokeCheckForOrphanedFilesAsync(
+            checker,
+            layout.Library,
+            CreateScanCache(),
+            ct
+        );
+
+        Assert.False(changed);
+        Assert.True(File.Exists(layout.OrphanPath));
+        Assert.Equal(orphanBytes, await File.ReadAllBytesAsync(layout.OrphanPath, ct));
+        Assert.True(File.Exists(layout.CanonicalUpscaledPath));
+        Assert.Equal(targetBytes, await File.ReadAllBytesAsync(layout.CanonicalUpscaledPath, ct));
+        Assert.Empty(GetDeleteQuarantineTempFiles(layout.Temp));
+        Assert.Equal(versionBefore, MutationGateTestSupport.Version([layout.UpscaledRoot]));
+        Assert.True(
+            HasWarningStartingWith(
+                logger,
+                "Preserving both upscaled archives",
+                expectedMarkerReason
+            ),
+            $"Expected the upscaler marker failure '{expectedMarkerReason}' to win."
+        );
+        Assert.DoesNotContain(logger.Entries, entry =>
+            entry.Level == LogLevel.Warning
+            && (
+                entry.Message.Contains("unusable pages", StringComparison.Ordinal)
+                || entry.Message.Contains("structurally valid", StringComparison.Ordinal)
+                || entry.Message.Contains("byte-identical", StringComparison.Ordinal)
+            )
         );
         Assert.False(
             HasLogEntry(logger, LogLevel.Information, "Deleted superseded upscaled orphan file")
@@ -8004,8 +8100,8 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             layout.CanonicalUpscaledPath,
             ("ComicInfo.xml", SupersededComicInfoBytes("New Title", "Chapter 1", "1")),
             ("upscaler.json", SupersededAvifUpscalerMarkerBytes()),
-            ("001.avif", SupersededAvifPage(11)),
-            ("002.avif", SupersededAvifPage(12))
+            ("001.avif", StructuralImageFixtures.AvifWithLargeFtypBox(11)),
+            ("002.avif", StructuralImageFixtures.AvifWithLargeFtypBox(12))
         );
         CreateCbz(
             layout.OrphanPath,
@@ -18074,6 +18170,47 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
         }
     }
 
+    private static void PatchCentralDirectoryCrc(string archivePath, string entryName)
+    {
+        byte[] bytes = File.ReadAllBytes(archivePath);
+        for (int i = 0; i + 46 <= bytes.Length; i++)
+        {
+            if (
+                bytes[i] != 0x50
+                || bytes[i + 1] != 0x4B
+                || bytes[i + 2] != 0x01
+                || bytes[i + 3] != 0x02
+            )
+            {
+                continue;
+            }
+
+            int nameLength = bytes[i + 28] | (bytes[i + 29] << 8);
+            int extraLength = bytes[i + 30] | (bytes[i + 31] << 8);
+            int commentLength = bytes[i + 32] | (bytes[i + 33] << 8);
+            if (i + 46 + nameLength > bytes.Length)
+            {
+                continue;
+            }
+
+            string name = Encoding.UTF8.GetString(bytes, i + 46, nameLength);
+            if (name == entryName)
+            {
+                uint crc = BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(i + 16, 4));
+                crc ^= 0xFFFFFFFFu;
+                BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(i + 16, 4), crc);
+                File.WriteAllBytes(archivePath, bytes);
+                return;
+            }
+
+            i += 45 + nameLength + extraLength + commentLength;
+        }
+
+        throw new InvalidOperationException(
+            $"central directory entry '{entryName}' was not found in '{archivePath}'"
+        );
+    }
+
     private const string SupersededValidUpscalerJson =
         "{\"name\":\"test\",\"upscalerMethod\":0,\"scalingFactor\":2,\"compressionFormat\":1,\"quality\":80}";
 
@@ -18095,31 +18232,13 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
         Encoding.UTF8.GetBytes(SupersededAvifUpscalerJson);
 
     private static byte[] SupersededPngPage(byte fill) =>
-        [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, fill, (byte)(fill + 1), (byte)(fill + 2)];
+        StructuralImageFixtures.Valid(".png", fill);
 
     private static byte[] SupersededJpegPage(byte fill) =>
-        [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, fill];
+        StructuralImageFixtures.Valid(".jpg", fill);
 
     private static byte[] SupersededAvifPage(byte fill) =>
-        [
-            0x00,
-            0x00,
-            0x00,
-            0x1C,
-            0x66,
-            0x74,
-            0x79,
-            0x70,
-            0x61,
-            0x76,
-            0x69,
-            0x66,
-            0x6D,
-            0x69,
-            0x66,
-            0x31,
-            fill,
-        ];
+        StructuralImageFixtures.Valid(".avif", fill);
 
     private static void WriteSupersededCanonicalOriginalArchive(
         string path,
@@ -18471,6 +18590,78 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                     ("002.png", p2[..4])
                 );
                 break;
+            case "headerOnlyPng":
+                CreateCbz(
+                    layout.CanonicalUpscaledPath,
+                    ("ComicInfo.xml", canonicalComicInfo),
+                    ("upscaler.json", marker),
+                    ("001.png", p1),
+                    ("002.png", StructuralImageFixtures.HeaderOnly(".png"))
+                );
+                break;
+            case "headerOnlyJpeg":
+                CreateCbz(
+                    layout.CanonicalUpscaledPath,
+                    ("ComicInfo.xml", canonicalComicInfo),
+                    ("upscaler.json", marker),
+                    ("001.png", p1),
+                    ("002.jpg", StructuralImageFixtures.HeaderOnly(".jpg"))
+                );
+                break;
+            case "headerOnlyBmp":
+                CreateCbz(
+                    layout.CanonicalUpscaledPath,
+                    ("ComicInfo.xml", canonicalComicInfo),
+                    ("upscaler.json", marker),
+                    ("001.png", p1),
+                    ("002.bmp", StructuralImageFixtures.HeaderOnly(".bmp"))
+                );
+                break;
+            case "headerOnlyWebp":
+                CreateCbz(
+                    layout.CanonicalUpscaledPath,
+                    ("ComicInfo.xml", canonicalComicInfo),
+                    ("upscaler.json", marker),
+                    ("001.png", p1),
+                    ("002.webp", StructuralImageFixtures.HeaderOnly(".webp"))
+                );
+                break;
+            case "headerOnlyAvif":
+                CreateCbz(
+                    layout.CanonicalUpscaledPath,
+                    ("ComicInfo.xml", canonicalComicInfo),
+                    ("upscaler.json", marker),
+                    ("001.png", p1),
+                    ("002.avif", StructuralImageFixtures.HeaderOnly(".avif"))
+                );
+                break;
+            case "truncatedMidPayload":
+                CreateCbz(
+                    layout.CanonicalUpscaledPath,
+                    ("ComicInfo.xml", canonicalComicInfo),
+                    ("upscaler.json", marker),
+                    ("001.png", p1),
+                    ("002.png", StructuralImageFixtures.TruncatedMidPayload(".png", 2))
+                );
+                break;
+            case "crcMismatchTarget":
+                CreateCbz(
+                    layout.CanonicalUpscaledPath,
+                    ("ComicInfo.xml", canonicalComicInfo),
+                    ("upscaler.json", marker),
+                    ("001.png", p1),
+                    ("002.png", p2)
+                );
+                PatchCentralDirectoryCrc(layout.CanonicalUpscaledPath, "001.png");
+                break;
+            case "onlyNonImageEntries":
+                CreateCbz(layout.OriginalPath, ("ComicInfo.xml", canonicalComicInfo));
+                CreateCbz(
+                    layout.CanonicalUpscaledPath,
+                    ("ComicInfo.xml", canonicalComicInfo),
+                    ("upscaler.json", marker)
+                );
+                break;
             default:
                 throw new ArgumentOutOfRangeException(nameof(failureCase));
         }
@@ -18507,6 +18698,32 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
         }
         entries.Add(("001.png", p1));
         entries.Add(("002.png", p2));
+        CreateCbz(layout.CanonicalUpscaledPath, entries.ToArray());
+    }
+
+    private void WriteSupersededTargetMarkerAndCorruptPageFailure(
+        SupersededOrphanLayout layout,
+        string failureCase
+    )
+    {
+        byte[] p1 = SupersededPngPage(11);
+        byte[] comicInfo = SupersededComicInfoBytes("New Title", "Chapter 1", "1");
+        var entries = new List<(string Name, byte[] Content)> { ("ComicInfo.xml", comicInfo) };
+        string? marker = failureCase switch
+        {
+            "missing" => null,
+            "malformed" => "{not valid json",
+            "invalidMethod" =>
+                "{\"name\":\"test\",\"upscalerMethod\":999,\"scalingFactor\":2,\"compressionFormat\":1,\"quality\":80}",
+            _ => throw new ArgumentOutOfRangeException(nameof(failureCase)),
+        };
+        if (marker is not null)
+        {
+            entries.Add(("upscaler.json", Encoding.UTF8.GetBytes(marker)));
+        }
+
+        entries.Add(("001.png", p1));
+        entries.Add(("002.png", StructuralImageFixtures.TruncatedMidPayload(".png", 12)));
         CreateCbz(layout.CanonicalUpscaledPath, entries.ToArray());
     }
 

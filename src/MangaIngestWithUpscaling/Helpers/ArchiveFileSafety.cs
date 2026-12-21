@@ -97,6 +97,17 @@ internal readonly record struct QuarantineDeleteCoreResult(
 );
 
 /// <summary>
+/// Wording/policy context for shared quarantine-delete validation. The duplicate path keeps the
+/// existing duplicate wording; the semantic superseded-upscaled-source path uses neutral
+/// superseded-source wording instead of calling the archive a duplicate.
+/// </summary>
+internal enum QuarantineDeleteContextPolicy
+{
+    Duplicate,
+    SupersededUpscaledSource,
+}
+
+/// <summary>
 /// Conservative path and byte-identity safety checks shared by rename, integrity recovery and
 /// upscale reconciliation. Path normalisation and symlink resolution are delegated to
 /// <see cref="PhysicalPathResolver" />; every helper refuses to treat two paths as distinct entries
@@ -898,8 +909,35 @@ public static class ArchiveFileSafety
             protectedOriginals,
             out failureReason,
             sourceRoot,
-            preservedTargetRoot
+            preservedTargetRoot,
+            QuarantineDeleteContextPolicy.Duplicate
         );
+
+    private readonly record struct QuarantineDeleteContextWording(
+        string SourceLabel,
+        string DeletionLabel,
+        string SourceLibraryRootLabel,
+        string PreservedTargetLibraryRootLabel
+    )
+    {
+        public static QuarantineDeleteContextWording For(QuarantineDeleteContextPolicy policy) =>
+            policy switch
+            {
+                QuarantineDeleteContextPolicy.Duplicate => new(
+                    "duplicate source",
+                    "duplicate archive deletion",
+                    "duplicate source library root",
+                    "preserved-target library root"
+                ),
+                QuarantineDeleteContextPolicy.SupersededUpscaledSource => new(
+                    "superseded source",
+                    "superseded upscaled source deletion",
+                    "superseded source library root",
+                    "preserved-target library root"
+                ),
+                _ => throw new ArgumentOutOfRangeException(nameof(policy)),
+            };
+    }
 
     /// <summary>
     /// Shared context validation for guarded quarantine-then-delete operations (duplicate delete
@@ -907,7 +945,8 @@ public static class ArchiveFileSafety
     /// source/target root pair, a held undisposed mutation batch covering every required root, a
     /// current complete versioned original-archive snapshot covering them, and both paths strictly
     /// under their roots in normalized lexical and symlink-resolved physical form. Fails closed
-    /// with the exact reason when any check is not met.
+    /// with the exact reason when any check is not met. <paramref name="policy"/> selects the
+    /// duplicate or superseded-source wording of the failure reasons.
     /// </summary>
     internal static bool ValidateQuarantineDeleteContext(
         string sourcePath,
@@ -917,10 +956,12 @@ public static class ArchiveFileSafety
         OriginalArchiveIndex? protectedOriginals,
         out string? failureReason,
         string? sourceRoot = null,
-        string? preservedTargetRoot = null
+        string? preservedTargetRoot = null,
+        QuarantineDeleteContextPolicy policy = QuarantineDeleteContextPolicy.Duplicate
     )
     {
         failureReason = null;
+        QuarantineDeleteContextWording wording = QuarantineDeleteContextWording.For(policy);
         if (
             string.IsNullOrWhiteSpace(libraryRoot)
             && string.IsNullOrWhiteSpace(sourceRoot)
@@ -928,7 +969,7 @@ public static class ArchiveFileSafety
         )
         {
             failureReason =
-                "a library root is required for a duplicate archive deletion so the library mutation gate and version are enforced";
+                $"a library root is required for a {wording.DeletionLabel} so the library mutation gate and version are enforced";
             return false;
         }
 
@@ -940,7 +981,8 @@ public static class ArchiveFileSafety
                 effectiveTargetRoot,
                 out string normalizedSourceRoot,
                 out string normalizedTargetRoot,
-                out failureReason
+                out failureReason,
+                policy
             )
         )
         {
@@ -950,7 +992,7 @@ public static class ArchiveFileSafety
         if (heldLibraryBatch is null || heldLibraryBatch.IsDisposed)
         {
             failureReason =
-                "a held library mutation batch is required for a duplicate archive deletion";
+                $"a held library mutation batch is required for a {wording.DeletionLabel}";
             return false;
         }
 
@@ -992,7 +1034,7 @@ public static class ArchiveFileSafety
         if (!sourceUnderRoot)
         {
             failureReason =
-                $"the duplicate source '{sourcePath}' is not strictly under library root '{normalizedSourceRoot}' in both its normalized lexical and symlink-resolved physical paths";
+                $"the {wording.SourceLabel} '{sourcePath}' is not strictly under library root '{normalizedSourceRoot}' in both its normalized lexical and symlink-resolved physical paths";
             return false;
         }
 
@@ -1010,39 +1052,43 @@ public static class ArchiveFileSafety
     }
 
     /// <summary>
-    /// Resolves the duplicate-delete source root and preserved-target root. The existing
+    /// Resolves the quarantine-delete source root and preserved-target root. The existing
     /// single-library-root contract passes the same root for both: an identical normalized pair is
     /// accepted as one root. Any other pair must be valid, proven distinct, and neither root may
-    /// overlap or alias the other.
+    /// overlap or alias the other. <paramref name="policy"/> selects duplicate or superseded-source
+    /// wording for failure reasons.
     /// </summary>
     internal static bool TryResolveDuplicateDeleteRoots(
         string? sourceRoot,
         string? preservedTargetRoot,
         out string normalizedSourceRoot,
         out string normalizedTargetRoot,
-        out string? failureReason
+        out string? failureReason,
+        QuarantineDeleteContextPolicy policy = QuarantineDeleteContextPolicy.Duplicate
     )
     {
         normalizedSourceRoot = string.Empty;
         normalizedTargetRoot = string.Empty;
         failureReason = null;
+        QuarantineDeleteContextWording wording = QuarantineDeleteContextWording.For(policy);
         if (string.IsNullOrWhiteSpace(sourceRoot))
         {
             failureReason =
-                "a duplicate source library root is required for a duplicate archive deletion";
+                $"a {wording.SourceLibraryRootLabel} is required for a {wording.DeletionLabel}";
             return false;
         }
 
         if (string.IsNullOrWhiteSpace(preservedTargetRoot))
         {
             failureReason =
-                "a preserved-target library root is required for a duplicate archive deletion";
+                $"a {wording.PreservedTargetLibraryRootLabel} is required for a {wording.DeletionLabel}";
             return false;
         }
 
         if (!PhysicalPathResolver.TryNormalizeFullPath(sourceRoot, out normalizedSourceRoot))
         {
-            failureReason = $"the duplicate source library root '{sourceRoot}' is not a valid path";
+            failureReason =
+                $"the {wording.SourceLibraryRootLabel} '{sourceRoot}' is not a valid path";
             return false;
         }
 
@@ -1054,7 +1100,7 @@ public static class ArchiveFileSafety
         )
         {
             failureReason =
-                $"the preserved-target library root '{preservedTargetRoot}' is not a valid path";
+                $"the {wording.PreservedTargetLibraryRootLabel} '{preservedTargetRoot}' is not a valid path";
             return false;
         }
 
@@ -1067,11 +1113,12 @@ public static class ArchiveFileSafety
         return TryValidateDistinctNonOverlappingRoots(
             normalizedSourceRoot,
             normalizedTargetRoot,
-            "duplicate source library root",
-            "preserved-target library root",
+            wording.SourceLibraryRootLabel,
+            wording.PreservedTargetLibraryRootLabel,
             out normalizedSourceRoot,
             out normalizedTargetRoot,
-            out failureReason
+            out failureReason,
+            wording.DeletionLabel
         );
     }
 
@@ -1087,7 +1134,8 @@ public static class ArchiveFileSafety
         string secondLabel,
         out string normalizedFirstRoot,
         out string normalizedSecondRoot,
-        out string? failureReason
+        out string? failureReason,
+        string deletionLabel = "duplicate archive deletion"
     )
     {
         normalizedFirstRoot = string.Empty;
@@ -1095,13 +1143,13 @@ public static class ArchiveFileSafety
         failureReason = null;
         if (string.IsNullOrWhiteSpace(firstRoot))
         {
-            failureReason = $"a {firstLabel} is required for a duplicate archive deletion";
+            failureReason = $"a {firstLabel} is required for a {deletionLabel}";
             return false;
         }
 
         if (string.IsNullOrWhiteSpace(secondRoot))
         {
-            failureReason = $"a {secondLabel} is required for a duplicate archive deletion";
+            failureReason = $"a {secondLabel} is required for a {deletionLabel}";
             return false;
         }
 
@@ -1352,7 +1400,10 @@ public static class ArchiveFileSafety
     /// the shared quarantine-then-delete core with the semantic (strong-verification) policy under
     /// the alias-aware chapter write gate when a gate can be acquired for both paths. Tests use this
     /// to exercise the protocol without the production library mutation epoch; production callers
-    /// hold the library gate and call the shared core directly through the guarded helper.
+    /// hold the library gate and call the shared core directly through the guarded helper. The
+    /// semantic strong verification validates every supported image page structurally (including
+    /// its central-directory CRC32) while skipping non-image entries and never performing a full
+    /// image decode.
     /// </summary>
     internal static async Task<QuarantineDeleteCoreResult> TryDeleteSupersededUpscaledSourceAsync(
         string sourcePath,

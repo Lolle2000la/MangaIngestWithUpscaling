@@ -1709,11 +1709,12 @@ public partial class LibraryIntegrityChecker
                     {
                         if (orphanSourceDiffers)
                         {
-                            // Adopting a page-verified canonical target is safe, but this scan only
-                            // deletes a differing-byte source when it is byte-identical to the
-                            // target. A differing source is preserved for now: the adoption marks
-                            // the chapter upscaled, so the next scan's existing-upscaled branch can
-                            // remove it only after strong verification and confident unique
+                            // Adopting a page-verified canonical target is safe, and this adoption
+                            // branch deletes the orphan source only when it is byte-identical to
+                            // that target. A differing-byte source is preserved here: adoption
+                            // marks the chapter upscaled, so a later existing-upscaled scan can
+                            // delete it through the semantic superseded-source path only after
+                            // strong verification of the canonical target and a confident unique
                             // association.
                             if (associationConfident && identical)
                             {

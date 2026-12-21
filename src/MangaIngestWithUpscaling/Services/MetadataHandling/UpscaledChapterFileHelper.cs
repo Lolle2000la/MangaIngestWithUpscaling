@@ -1174,10 +1174,15 @@ public static class UpscaledChapterFileHelper
     /// <summary>
     /// Strongly verifies that the existing upscaled archive at <paramref name="targetPath" /> can
     /// be adopted as <paramref name="chapter" />'s upscaled archive: expected canonical path,
-    /// metadata (series, title, number), page stems matching the original archive, a valid
-    /// recognized <c>upscaler.json</c> profile marker, and a strict usable-page payload check over
-    /// the target archive (non-empty, completely readable entries with recognized image headers).
-    /// Any failure preserves the target and returns the precise reason.
+    /// metadata (series, title, number), a valid recognized <c>upscaler.json</c> profile marker,
+    /// page stems matching the original archive, and a strict usable-page payload check over the
+    /// target archive (every supported image entry non-empty, completely readable within the
+    /// shared entry/archive size bounds, matching its central-directory CRC32, and structurally
+    /// valid for its extension; non-image entries are skipped and no full image decode is
+    /// performed). Cheap metadata and profile-marker checks run before page stems and the
+    /// streamed payload/CRC validation; <paramref name="cancellationToken" /> is observed
+    /// throughout and cancellation propagates as <see cref="OperationCanceledException"/>. Any
+    /// failure preserves the target and returns the precise reason.
     /// </summary>
     internal static async Task<(bool Verified, string? Reason)> TryVerifyAdoptableTargetAsync(
         IFileSystem fileSystem,
@@ -1220,6 +1225,7 @@ public static class UpscaledChapterFileHelper
 
         try
         {
+            cancellationToken.ThrowIfCancellationRequested();
             Library? library = chapter.Manga?.Library;
             string? upscaledRoot = library?.UpscaledLibraryPath;
             if (chapter.Manga is null || library is null || string.IsNullOrWhiteSpace(upscaledRoot))
@@ -1418,6 +1424,19 @@ public static class UpscaledChapterFileHelper
                 return (false, failureReason);
             }
 
+            // Cheap checks first: the profile marker is a small metadata entry, while page-stem
+            // enumeration and strict payload/CRC validation decompress every image entry.
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!TryReadUpscalerProfileMarker(targetPath, out _, out string markerFailure))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                Refuse(
+                    $"the target archive has no valid recognized upscaler.json marker: {markerFailure}"
+                );
+                return (false, failureReason);
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
             if (
                 !TryReadArchivePageStems(
                     targetPath,
@@ -1426,10 +1445,12 @@ public static class UpscaledChapterFileHelper
                 )
             )
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 Refuse($"the target archive page structure is invalid: {targetPageFailure}");
                 return (false, failureReason);
             }
 
+            cancellationToken.ThrowIfCancellationRequested();
             if (
                 !TryReadArchivePageStems(
                     originalPath,
@@ -1438,6 +1459,7 @@ public static class UpscaledChapterFileHelper
                 )
             )
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 Refuse(
                     $"the original archive page structure could not be verified: {originalPageFailure}"
                 );
@@ -1455,23 +1477,20 @@ public static class UpscaledChapterFileHelper
             // Page stems alone do not prove the target holds usable image bytes: a valid
             // ComicInfo/upscaler.json archive with empty, corrupt, truncated or non-image page
             // entries must fail closed and never authorize adopting the target (or deleting a
-            // source in callers that treat verification as permission to clean up).
+            // source in callers that treat verification as permission to clean up). The strict
+            // check streams every supported image entry, verifies its structural framing and
+            // central-directory CRC32 within the shared size bounds, and honours cancellation.
+            cancellationToken.ThrowIfCancellationRequested();
             if (
                 !ChapterArchiveValidator.TryValidateAllUsablePages(
                     targetPath,
+                    cancellationToken,
                     out string pagePayloadFailure
                 )
             )
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 Refuse($"the target archive has unusable pages: {pagePayloadFailure}");
-                return (false, failureReason);
-            }
-
-            if (!TryReadUpscalerProfileMarker(targetPath, out _, out string markerFailure))
-            {
-                Refuse(
-                    $"the target archive has no valid recognized upscaler.json marker: {markerFailure}"
-                );
                 return (false, failureReason);
             }
 

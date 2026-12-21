@@ -40,6 +40,12 @@
     <Using Include="Xunit" />
   </ItemGroup>
   <ItemGroup>
+    <Compile
+      Include="..\MangaIngestWithUpscaling.Shared.Tests\Testing\StructuralImageFixtures.cs"
+      Link="Testing\StructuralImageFixtures.cs"
+    />
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="..\..\src\MangaIngestWithUpscaling\MangaIngestWithUpscaling.csproj" />
     <ProjectReference Include="..\..\src\MangaIngestWithUpscaling.Shared\MangaIngestWithUpscaling.Shared.csproj" />
     <ProjectReference

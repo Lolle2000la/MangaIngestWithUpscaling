@@ -1,5 +1,9 @@
+using System.Buffers.Binary;
 using System.IO.Compression;
+using System.Text;
+using MangaIngestWithUpscaling.Shared.Constants;
 using MangaIngestWithUpscaling.Shared.Services.ChapterRecognition;
+using MangaIngestWithUpscaling.Testing;
 
 namespace MangaIngestWithUpscaling.Shared.Tests.Services.ChapterRecognition;
 
@@ -43,26 +47,6 @@ public class ChapterArchiveValidatorTests : IDisposable
         0x20,
     ];
 
-    private static readonly byte[] AvifHeader =
-    [
-        0x00,
-        0x00,
-        0x00,
-        0x1C,
-        0x66, // f
-        0x74, // t
-        0x79, // y
-        0x70, // p
-        0x61, // a
-        0x76, // v
-        0x69, // i
-        0x66, // f
-        0x6D,
-        0x69,
-        0x66,
-        0x31,
-    ];
-
     private static readonly byte[] AvifCompatibleBrandHeader =
     [
         0x00,
@@ -93,24 +77,6 @@ public class ChapterArchiveValidatorTests : IDisposable
         0x69,
         0x61,
         0x66, // compatible brand miaf
-    ];
-
-    private static readonly byte[] TiffHeader = [0x49, 0x49, 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00];
-
-    private static readonly byte[] BmpHeader =
-    [
-        0x42, // B
-        0x4D, // M
-        0x36,
-        0x00,
-        0x00,
-        0x00,
-        0x00,
-        0x00,
-        0x00,
-        0x00,
-        0x36,
-        0x00,
     ];
 
     private readonly List<string> _createdArchives = [];
@@ -228,31 +194,24 @@ public class ChapterArchiveValidatorTests : IDisposable
     }
 
     [Theory]
-    [InlineData(".png", Png)]
-    [InlineData(".jpg", Jpeg)]
-    [InlineData(".webp", Webp)]
-    [InlineData(".avif", Avif)]
-    [InlineData(".tiff", Tiff)]
-    [InlineData(".bmp", Bmp)]
-    public void TryValidateAllUsablePages_WhenEveryPageHasRecognizedMagicHeader_Passes(
-        string extension,
-        string headerKind
+    [InlineData(".png")]
+    [InlineData(".jpg")]
+    [InlineData(".jpeg")]
+    [InlineData(".webp")]
+    [InlineData(".avif")]
+    [InlineData(".tiff")]
+    [InlineData(".tif")]
+    [InlineData(".bmp")]
+    public void TryValidateAllUsablePages_WhenEverySupportedFormatIsStructurallyValid_Passes(
+        string extension
     )
     {
-        byte[] header = headerKind switch
-        {
-            Png => PngHeader,
-            Jpeg => JpegHeader,
-            Webp => WebpHeader,
-            Avif => AvifHeader,
-            Tiff => TiffHeader,
-            Bmp => BmpHeader,
-            _ => throw new ArgumentOutOfRangeException(nameof(headerKind)),
-        };
+        // Two pages with different variant bytes prove every page is validated, not just the first,
+        // while non-image entries are skipped.
         string archivePath = CreateArchive(
             ("ComicInfo.xml", "<ComicInfo></ComicInfo>"u8.ToArray()),
-            ($"001{extension}", header),
-            ($"002{extension}", [.. header, 0x01, 0x02])
+            ($"001{extension}", StructuralImageFixtures.Valid(extension, 1)),
+            ($"002{extension}", StructuralImageFixtures.Valid(extension, 2))
         );
 
         bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
@@ -265,11 +224,11 @@ public class ChapterArchiveValidatorTests : IDisposable
     }
 
     [Fact]
-    public void TryValidateAllUsablePages_WhenAvifUsesCompatibleBrandHeader_Passes()
+    public void TryValidateAllUsablePages_WhenAvifCompatibleBrandIsBeyondOffset60_Passes()
     {
         string archivePath = CreateArchive(
             ("ComicInfo.xml", "<ComicInfo></ComicInfo>"u8.ToArray()),
-            ("001.avif", AvifCompatibleBrandHeader)
+            ("001.avif", StructuralImageFixtures.AvifWithLargeFtypBox())
         );
 
         bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
@@ -314,7 +273,10 @@ public class ChapterArchiveValidatorTests : IDisposable
     [Fact]
     public void TryValidateAllUsablePages_WhenAZeroLengthPageSitsBesideAGoodPage_Fails()
     {
-        string archivePath = CreateArchive(("001.png", PngHeader), ("002.png", []));
+        string archivePath = CreateArchive(
+            ("001.png", StructuralImageFixtures.Png()),
+            ("002.png", [])
+        );
 
         bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
             archivePath,
@@ -385,7 +347,7 @@ public class ChapterArchiveValidatorTests : IDisposable
     [Fact]
     public void TryValidateAllUsablePages_WhenZipIsTruncated_Fails()
     {
-        string validPath = CreateArchive(("001.png", PngHeader));
+        string validPath = CreateArchive(("001.png", StructuralImageFixtures.Png()));
         byte[] bytes = File.ReadAllBytes(validPath);
         string truncatedPath = WriteRawFile(bytes[..(bytes.Length / 2)]);
 
@@ -398,14 +360,778 @@ public class ChapterArchiveValidatorTests : IDisposable
         Assert.StartsWith("the archive could not be opened or read", failureReason);
     }
 
-    private const string Png = "png";
-    private const string Jpeg = "jpeg";
-    private const string Webp = "webp";
-    private const string Avif = "avif";
-    private const string Tiff = "tiff";
-    private const string Bmp = "bmp";
+    [Theory]
+    [InlineData(".png")]
+    [InlineData(".jpg")]
+    [InlineData(".webp")]
+    [InlineData(".avif")]
+    [InlineData(".tiff")]
+    [InlineData(".bmp")]
+    public void TryValidateAllUsablePages_WhenOnlyTheMagicHeaderIsPresent_Fails(string extension)
+    {
+        string archivePath = CreateArchive(
+            ($"001{extension}", StructuralImageFixtures.HeaderOnly(extension))
+        );
 
-    private string CreateArchive(params (string Name, byte[] Content)[] entries)
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            out string failureReason
+        );
+
+        Assert.False(result);
+        Assert.StartsWith(
+            $"page entry '001{extension}' is not a structurally valid ",
+            failureReason
+        );
+    }
+
+    [Theory]
+    [InlineData(".png")]
+    [InlineData(".jpg")]
+    [InlineData(".webp")]
+    [InlineData(".avif")]
+    [InlineData(".tiff")]
+    [InlineData(".bmp")]
+    public void TryValidateAllUsablePages_WhenPayloadIsTruncatedMidStream_Fails(string extension)
+    {
+        string archivePath = CreateArchive(
+            ($"001{extension}", StructuralImageFixtures.TruncatedMidPayload(extension))
+        );
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            out string failureReason
+        );
+
+        Assert.False(result);
+        Assert.StartsWith(
+            $"page entry '001{extension}' is not a structurally valid ",
+            failureReason
+        );
+    }
+
+    [Fact]
+    public void TryValidateAllUsablePages_WhenGoodAndStructurallyCorruptPages_Fails()
+    {
+        string archivePath = CreateArchive(
+            ("001.png", StructuralImageFixtures.Png(1)),
+            ("002.png", StructuralImageFixtures.TruncatedMidPayload(".png", 2))
+        );
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            out string failureReason
+        );
+
+        Assert.False(result);
+        Assert.StartsWith(
+            "page entry '002.png' is not a structurally valid PNG image:",
+            failureReason
+        );
+    }
+
+    [Fact]
+    public void TryValidateAllUsablePages_WhenCentralDirectoryCrc32DoesNotMatch_Fails()
+    {
+        string archivePath = CreateArchive(
+            CompressionLevel.NoCompression,
+            ("001.png", StructuralImageFixtures.Png(3))
+        );
+        PatchCentralDirectoryCrc(archivePath, "001.png");
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            out string failureReason
+        );
+
+        Assert.False(result);
+        Assert.Equal("page entry '001.png' failed its CRC32 integrity check", failureReason);
+    }
+
+    [Fact]
+    public void TryValidateAllUsablePages_WhenEntryExceedsMaxEntryBytes_Fails()
+    {
+        byte[] page = StructuralImageFixtures.Png();
+        string archivePath = CreateArchive(("001.png", page));
+        long maxEntryBytes = page.Length - 1;
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            CancellationToken.None,
+            maxEntryBytes,
+            1024 * 1024,
+            out string failureReason
+        );
+
+        Assert.False(result);
+        Assert.Equal(
+            $"page entry '001.png' exceeds the maximum allowed entry size of {maxEntryBytes} bytes",
+            failureReason
+        );
+    }
+
+    [Fact]
+    public void TryValidateAllUsablePages_WhenArchiveExceedsMaxArchiveBytes_Fails()
+    {
+        byte[] first = StructuralImageFixtures.Png(1);
+        byte[] second = StructuralImageFixtures.Png(2);
+        string archivePath = CreateArchive(("001.png", first), ("002.png", second));
+        long maxArchiveBytes = first.Length + second.Length - 1;
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            CancellationToken.None,
+            first.Length,
+            maxArchiveBytes,
+            out string failureReason
+        );
+
+        Assert.False(result);
+        Assert.Equal(
+            $"archive decompressed size would exceed the maximum allowed total of {maxArchiveBytes} bytes",
+            failureReason
+        );
+    }
+
+    [Theory]
+    [InlineData(0, 1024)]
+    [InlineData(-1, 1024)]
+    [InlineData(1024, 0)]
+    [InlineData(1024, -1)]
+    public void TryValidateAllUsablePages_WhenLimitsAreNotPositive_Throws(
+        long maxEntryBytes,
+        long maxArchiveBytes
+    )
+    {
+        string archivePath = CreateArchive(("001.png", StructuralImageFixtures.Png()));
+
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            ChapterArchiveValidator.TryValidateAllUsablePages(
+                archivePath,
+                CancellationToken.None,
+                maxEntryBytes,
+                maxArchiveBytes,
+                out _
+            )
+        );
+    }
+
+    [Fact]
+    public void TryValidateAllUsablePages_WhenTokenIsPreCanceled_ThrowsOperationCanceled()
+    {
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        string archivePath = CreateArchive(("001.png", StructuralImageFixtures.Png()));
+
+        Assert.ThrowsAny<OperationCanceledException>(() =>
+        {
+            ChapterArchiveValidator.TryValidateAllUsablePages(archivePath, cts.Token, out _);
+        });
+        Assert.True(File.Exists(archivePath));
+    }
+
+    [Fact]
+    public void TryValidateAllUsablePages_WhenCanceledFromProgressCallback_ThrowsOperationCanceled()
+    {
+        using var cts = new CancellationTokenSource();
+        string archivePath = CreateArchive(("001.png", StructuralImageFixtures.Png(3)));
+        long lastProgress = 0;
+        int progressCalls = 0;
+
+        Assert.ThrowsAny<OperationCanceledException>(() =>
+        {
+            ChapterArchiveValidator.TryValidateAllUsablePages(
+                archivePath,
+                cts.Token,
+                1024 * 1024,
+                1024 * 1024,
+                out _,
+                bytesRead =>
+                {
+                    progressCalls++;
+                    Assert.True(bytesRead > lastProgress);
+                    lastProgress = bytesRead;
+                    if (bytesRead >= 20)
+                    {
+                        cts.Cancel();
+                    }
+                }
+            );
+        });
+
+        Assert.True(progressCalls >= 2);
+        Assert.True(lastProgress >= 20);
+        Assert.True(File.Exists(archivePath));
+    }
+
+    [Fact]
+    public void TryValidateAllUsablePages_WhenPngIsInterlaced_Passes()
+    {
+        string archivePath = CreateArchive(
+            ("001.png", StructuralImageFixtures.PngWithInterlace(1, 4))
+        );
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            out string failureReason
+        );
+
+        Assert.True(result, $"reason: {failureReason}");
+        Assert.Equal(string.Empty, failureReason);
+    }
+
+    [Fact]
+    public void TryValidateAllUsablePages_WhenPngInterlaceMethodIsInvalid_Fails()
+    {
+        string archivePath = CreateArchive(
+            ("001.png", StructuralImageFixtures.PngWithInterlace(2))
+        );
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            out string failureReason
+        );
+
+        Assert.False(result);
+        Assert.Equal(
+            "page entry '001.png' is not a structurally valid PNG image: IHDR compression and filter methods must be 0 and interlace must be 0 or 1",
+            failureReason
+        );
+    }
+
+    [Fact]
+    public void TryValidateAllUsablePages_WhenPngHasTrailingBytesAfterIend_Fails()
+    {
+        string archivePath = CreateArchive(
+            ("001.png", StructuralImageFixtures.PngWithTrailingBytes())
+        );
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            out string failureReason
+        );
+
+        Assert.False(result);
+        Assert.Equal(
+            "page entry '001.png' is not a structurally valid PNG image: trailing data after IEND",
+            failureReason
+        );
+    }
+
+    [Fact]
+    public void TryValidateAllUsablePages_WhenIndexedPngHasPlteBeforeIdat_Passes()
+    {
+        string archivePath = CreateArchive(
+            ("001.png", StructuralImageFixtures.PngIndexedWithPlte())
+        );
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            out string failureReason
+        );
+
+        Assert.True(result, $"reason: {failureReason}");
+        Assert.Equal(string.Empty, failureReason);
+    }
+
+    [Fact]
+    public void TryValidateAllUsablePages_WhenIndexedPngHasPlteAfterIdat_Fails()
+    {
+        string archivePath = CreateArchive(
+            ("001.png", StructuralImageFixtures.PngIndexedWithPlteAfterIdat())
+        );
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            out string failureReason
+        );
+
+        Assert.False(result);
+        Assert.Equal(
+            "page entry '001.png' is not a structurally valid PNG image: indexed-colour PNG is missing a PLTE chunk before IDAT",
+            failureReason
+        );
+    }
+
+    [Fact]
+    public void TryValidateAllUsablePages_WhenJpegSosPrecedesSof_Fails()
+    {
+        string archivePath = CreateArchive(
+            ("001.jpg", StructuralImageFixtures.JpegWithSosBeforeSof())
+        );
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            out string failureReason
+        );
+
+        Assert.False(result);
+        Assert.Equal(
+            "page entry '001.jpg' is not a structurally valid JPEG image: SOS encountered before a SOF marker",
+            failureReason
+        );
+    }
+
+    [Fact]
+    public void TryValidateAllUsablePages_WhenJpegHasDnlBeforeSos_Fails()
+    {
+        string archivePath = CreateArchive(
+            ("001.jpg", StructuralImageFixtures.JpegWithDnlBeforeSos())
+        );
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            out string failureReason
+        );
+
+        Assert.False(result);
+        Assert.Equal(
+            "page entry '001.jpg' is not a structurally valid JPEG image: DNL encountered before a SOS marker",
+            failureReason
+        );
+    }
+
+    [Fact]
+    public void TryValidateAllUsablePages_WhenJpegHasDnlInsideEntropyScan_Passes()
+    {
+        string archivePath = CreateArchive(
+            ("001.jpg", StructuralImageFixtures.JpegWithDnlInsideEntropyScan())
+        );
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            out string failureReason
+        );
+
+        Assert.True(result, $"reason: {failureReason}");
+        Assert.Equal(string.Empty, failureReason);
+    }
+
+    [Fact]
+    public void TryValidateAllUsablePages_WhenJpegDefersSofHeightToDnlInsideEntropyScan_Passes()
+    {
+        string archivePath = CreateArchive(
+            ("001.jpg", StructuralImageFixtures.JpegWithZeroSofHeightAndDnl())
+        );
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            out string failureReason
+        );
+
+        Assert.True(result, $"reason: {failureReason}");
+        Assert.Equal(string.Empty, failureReason);
+    }
+
+    [Fact]
+    public void TryValidateAllUsablePages_WhenJpegHasZeroSofHeightWithoutDnl_Fails()
+    {
+        string archivePath = CreateArchive(
+            ("001.jpg", StructuralImageFixtures.JpegWithZeroSofHeightWithoutDnl())
+        );
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            out string failureReason
+        );
+
+        Assert.False(result);
+        Assert.Equal(
+            "page entry '001.jpg' is not a structurally valid JPEG image: SOF height is zero but no DNL marker supplied a line count",
+            failureReason
+        );
+    }
+
+    [Fact]
+    public void TryValidateAllUsablePages_WhenJpegDnlSegmentLengthIsNotFour_Fails()
+    {
+        string archivePath = CreateArchive(
+            ("001.jpg", StructuralImageFixtures.JpegWithDnlInvalidSegmentLength())
+        );
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            out string failureReason
+        );
+
+        Assert.False(result);
+        Assert.Equal(
+            "page entry '001.jpg' is not a structurally valid JPEG image: DNL segment length 5 is not 4",
+            failureReason
+        );
+    }
+
+    [Fact]
+    public void TryValidateAllUsablePages_WhenJpegDnlLineCountIsZero_Fails()
+    {
+        string archivePath = CreateArchive(
+            ("001.jpg", StructuralImageFixtures.JpegWithDnlZeroLineCount())
+        );
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            out string failureReason
+        );
+
+        Assert.False(result);
+        Assert.Equal(
+            "page entry '001.jpg' is not a structurally valid JPEG image: DNL line count must be positive",
+            failureReason
+        );
+    }
+
+    [Fact]
+    public void TryValidateAllUsablePages_WhenJpegProgressiveHasMultipleScans_Passes()
+    {
+        string archivePath = CreateArchive(
+            ("001.jpg", StructuralImageFixtures.JpegProgressiveWithMultipleScans())
+        );
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            out string failureReason
+        );
+
+        Assert.True(result, $"reason: {failureReason}");
+        Assert.Equal(string.Empty, failureReason);
+    }
+
+    [Fact]
+    public void TryValidateAllUsablePages_WhenJpegIsTruncatedBeforeEoi_Fails()
+    {
+        byte[] valid = StructuralImageFixtures.Jpeg();
+        string archivePath = CreateArchive(("001.jpg", valid[..^2]));
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            out string failureReason
+        );
+
+        Assert.False(result);
+        Assert.Equal(
+            "page entry '001.jpg' is not a structurally valid JPEG image: truncated entropy-coded scan before the next marker",
+            failureReason
+        );
+    }
+
+    [Fact]
+    public void TryValidateAllUsablePages_WhenWebpIsAnimatedContainer_Passes()
+    {
+        string archivePath = CreateArchive(("001.webp", StructuralImageFixtures.WebpAnimated()));
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            out string failureReason
+        );
+
+        Assert.True(result, $"reason: {failureReason}");
+        Assert.Equal(string.Empty, failureReason);
+    }
+
+    [Fact]
+    public void TryValidateAllUsablePages_WhenWebpHasOddChunkPadding_Passes()
+    {
+        string archivePath = CreateArchive(
+            ("001.webp", StructuralImageFixtures.WebpWithOddChunkPadding())
+        );
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            out string failureReason
+        );
+
+        Assert.True(result, $"reason: {failureReason}");
+        Assert.Equal(string.Empty, failureReason);
+    }
+
+    [Fact]
+    public void TryValidateAllUsablePages_WhenWebpChunkIsTruncated_Fails()
+    {
+        string archivePath = CreateArchive(
+            ("001.webp", StructuralImageFixtures.WebpWithTruncatedChunk())
+        );
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            out string failureReason
+        );
+
+        Assert.False(result);
+        Assert.Equal(
+            "page entry '001.webp' is not a structurally valid WebP image: WebP chunk 'VP8L' extends past the end of the entry",
+            failureReason
+        );
+    }
+
+    [Fact]
+    public void TryValidateAllUsablePages_WhenAvifFtypUsesExtendedSize_Passes()
+    {
+        string archivePath = CreateArchive(
+            ("001.avif", StructuralImageFixtures.AvifWithExtendedSizeFtyp())
+        );
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            out string failureReason
+        );
+
+        Assert.True(result, $"reason: {failureReason}");
+        Assert.Equal(string.Empty, failureReason);
+    }
+
+    [Fact]
+    public void TryValidateAllUsablePages_WhenAvifLastBoxHasSizeZero_Passes()
+    {
+        string archivePath = CreateArchive(
+            ("001.avif", StructuralImageFixtures.AvifWithZeroSizeLastBox())
+        );
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            out string failureReason
+        );
+
+        Assert.True(result, $"reason: {failureReason}");
+        Assert.Equal(string.Empty, failureReason);
+    }
+
+    [Fact]
+    public void TryValidateAllUsablePages_WhenAvifFtypExceedsCap_Fails()
+    {
+        string archivePath = CreateArchive(
+            ("001.avif", StructuralImageFixtures.AvifWithOversizedFtypBox())
+        );
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            out string failureReason
+        );
+
+        Assert.False(result);
+        Assert.Equal(
+            $"page entry '001.avif' is not a structurally valid AVIF image: ftyp box size 65544 exceeds the maximum supported {ImageConstants.MaxFtypBoxBytes} bytes",
+            failureReason
+        );
+    }
+
+    [Fact]
+    public void TryValidateAllUsablePages_WhenAvifIsMissingMetaBox_Fails()
+    {
+        string archivePath = CreateArchive(("001.avif", StructuralImageFixtures.AvifWithoutMeta()));
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            out string failureReason
+        );
+
+        Assert.False(result);
+        Assert.Equal(
+            "page entry '001.avif' is not a structurally valid AVIF image: AVIF entry has no meta box",
+            failureReason
+        );
+    }
+
+    [Fact]
+    public void TryValidateAllUsablePages_WhenAvifIsMissingMdatBox_Fails()
+    {
+        string archivePath = CreateArchive(("001.avif", StructuralImageFixtures.AvifWithoutMdat()));
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            out string failureReason
+        );
+
+        Assert.False(result);
+        Assert.Equal(
+            "page entry '001.avif' is not a structurally valid AVIF image: AVIF entry has no non-empty mdat box",
+            failureReason
+        );
+    }
+
+    [Fact]
+    public void TryValidateAllUsablePages_WhenTiffIsBigEndian_Passes()
+    {
+        string archivePath = CreateArchive(("001.tiff", StructuralImageFixtures.TiffBigEndian()));
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            out string failureReason
+        );
+
+        Assert.True(result, $"reason: {failureReason}");
+        Assert.Equal(string.Empty, failureReason);
+    }
+
+    [Fact]
+    public void TryValidateAllUsablePages_WhenTiffIfdOffsetOverlapsHeader_Fails()
+    {
+        string archivePath = CreateArchive(
+            ("001.tiff", StructuralImageFixtures.TiffWithIfdOffset(4))
+        );
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            out string failureReason
+        );
+
+        Assert.False(result);
+        Assert.Equal(
+            "page entry '001.tiff' is not a structurally valid TIFF image: TIFF first IFD offset 4 overlaps the header",
+            failureReason
+        );
+    }
+
+    [Fact]
+    public void TryValidateAllUsablePages_WhenTiffIfdOffsetLiesPastEnd_Fails()
+    {
+        string archivePath = CreateArchive(
+            ("001.tiff", StructuralImageFixtures.TiffWithIfdOffset(4096))
+        );
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            out string failureReason
+        );
+
+        Assert.False(result);
+        Assert.Equal(
+            "page entry '001.tiff' is not a structurally valid TIFF image: TIFF first IFD offset lies past the end of the entry",
+            failureReason
+        );
+    }
+
+    [Fact]
+    public void TryValidateAllUsablePages_WhenTiffIfdHasNoEntries_Fails()
+    {
+        string archivePath = CreateArchive(
+            ("001.tiff", StructuralImageFixtures.TiffWithZeroEntryCount())
+        );
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            out string failureReason
+        );
+
+        Assert.False(result);
+        Assert.Equal(
+            "page entry '001.tiff' is not a structurally valid TIFF image: TIFF first IFD has no entries",
+            failureReason
+        );
+    }
+
+    [Fact]
+    public void TryValidateAllUsablePages_WhenTiffIfdTableExtendsPastEnd_Fails()
+    {
+        string archivePath = CreateArchive(
+            ("001.tiff", StructuralImageFixtures.TiffWithIfdTablePastEnd())
+        );
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            out string failureReason
+        );
+
+        Assert.False(result);
+        Assert.Equal(
+            "page entry '001.tiff' is not a structurally valid TIFF image: TIFF first IFD table extends past the end of the entry",
+            failureReason
+        );
+    }
+
+    [Fact]
+    public void TryValidateAllUsablePages_WhenBmpUsesCoreHeader_Passes()
+    {
+        string archivePath = CreateArchive(
+            ("001.bmp", StructuralImageFixtures.BmpWithCoreHeader())
+        );
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            out string failureReason
+        );
+
+        Assert.True(result, $"reason: {failureReason}");
+        Assert.Equal(string.Empty, failureReason);
+    }
+
+    [Fact]
+    public void TryValidateAllUsablePages_WhenBmpIsRle8Compressed_Passes()
+    {
+        string archivePath = CreateArchive(("001.bmp", StructuralImageFixtures.BmpRle8()));
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            out string failureReason
+        );
+
+        Assert.True(result, $"reason: {failureReason}");
+        Assert.Equal(string.Empty, failureReason);
+    }
+
+    [Fact]
+    public void TryValidateAllUsablePages_WhenBmpHasNegativeWidth_Fails()
+    {
+        string archivePath = CreateArchive(
+            ("001.bmp", StructuralImageFixtures.BmpWithNegativeWidth())
+        );
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            out string failureReason
+        );
+
+        Assert.False(result);
+        Assert.Equal(
+            "page entry '001.bmp' is not a structurally valid BMP image: BMP width must be positive",
+            failureReason
+        );
+    }
+
+    [Fact]
+    public void TryValidateAllUsablePages_WhenBmpHasZeroHeight_Fails()
+    {
+        string archivePath = CreateArchive(
+            ("001.bmp", StructuralImageFixtures.BmpWithZeroHeight())
+        );
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            out string failureReason
+        );
+
+        Assert.False(result);
+        Assert.Equal(
+            "page entry '001.bmp' is not a structurally valid BMP image: BMP height must not be zero",
+            failureReason
+        );
+    }
+
+    [Fact]
+    public void TryValidateAllUsablePages_WhenBmpPixelDataIsTruncated_Fails()
+    {
+        string archivePath = CreateArchive(
+            ("001.bmp", StructuralImageFixtures.BmpWithTruncatedPixels())
+        );
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            out string failureReason
+        );
+
+        Assert.False(result);
+        Assert.Equal(
+            "page entry '001.bmp' is not a structurally valid BMP image: BMP pixel data extends past the end of the entry",
+            failureReason
+        );
+    }
+
+    private string CreateArchive(params (string Name, byte[] Content)[] entries) =>
+        CreateArchive(CompressionLevel.Optimal, entries);
+
+    private string CreateArchive(
+        CompressionLevel compressionLevel,
+        params (string Name, byte[] Content)[] entries
+    )
     {
         string path = Path.Combine(Path.GetTempPath(), $"chapter_archive_{Guid.NewGuid():N}.cbz");
         using (var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write))
@@ -413,7 +1139,7 @@ public class ChapterArchiveValidatorTests : IDisposable
         {
             foreach ((string name, byte[] content) in entries)
             {
-                ZipArchiveEntry entry = archive.CreateEntry(name);
+                ZipArchiveEntry entry = archive.CreateEntry(name, compressionLevel);
                 using Stream entryStream = entry.Open();
                 entryStream.Write(content);
             }
@@ -421,6 +1147,47 @@ public class ChapterArchiveValidatorTests : IDisposable
 
         _createdArchives.Add(path);
         return path;
+    }
+
+    private static void PatchCentralDirectoryCrc(string archivePath, string entryName)
+    {
+        byte[] bytes = File.ReadAllBytes(archivePath);
+        for (int i = 0; i + 46 <= bytes.Length; i++)
+        {
+            if (
+                bytes[i] != 0x50
+                || bytes[i + 1] != 0x4B
+                || bytes[i + 2] != 0x01
+                || bytes[i + 3] != 0x02
+            )
+            {
+                continue;
+            }
+
+            int nameLength = bytes[i + 28] | (bytes[i + 29] << 8);
+            int extraLength = bytes[i + 30] | (bytes[i + 31] << 8);
+            int commentLength = bytes[i + 32] | (bytes[i + 33] << 8);
+            if (i + 46 + nameLength > bytes.Length)
+            {
+                continue;
+            }
+
+            string name = Encoding.UTF8.GetString(bytes, i + 46, nameLength);
+            if (name == entryName)
+            {
+                uint crc = BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(i + 16, 4));
+                crc ^= 0xFFFFFFFFu;
+                BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(i + 16, 4), crc);
+                File.WriteAllBytes(archivePath, bytes);
+                return;
+            }
+
+            i += 45 + nameLength + extraLength + commentLength;
+        }
+
+        throw new InvalidOperationException(
+            $"central directory entry '{entryName}' was not found in '{archivePath}'"
+        );
     }
 
     private string CreateCorruptEntryArchive(string entryName)

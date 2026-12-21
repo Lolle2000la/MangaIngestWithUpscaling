@@ -1263,6 +1263,7 @@ public partial class LibraryIntegrityChecker(
         string? sourceGuardRefusalPrefix,
         string? preservedTargetGuardRefusalPrefix,
         string operation,
+        QuarantineDeleteContextPolicy contextPolicy,
         Func<Library, string, string, (string? Root, string? RefusalReason)> resolveRoot,
         Func<
             OriginalArchiveIndex,
@@ -1393,7 +1394,8 @@ public partial class LibraryIntegrityChecker(
                         resolvedRoot,
                         epoch.Batch,
                         epochIndex,
-                        out string? preGateContextFailure
+                        out string? preGateContextFailure,
+                        policy: contextPolicy
                     )
                 )
                 {
@@ -1448,7 +1450,8 @@ public partial class LibraryIntegrityChecker(
                         resolvedRoot,
                         epoch.Batch,
                         currentIndex,
-                        out string? gateContextFailure
+                        out string? gateContextFailure,
+                        policy: contextPolicy
                     )
                 )
                 {
@@ -1633,6 +1636,7 @@ public partial class LibraryIntegrityChecker(
             sourceGuardRefusalPrefix: null,
             preservedTargetGuardRefusalPrefix: null,
             operation,
+            contextPolicy: QuarantineDeleteContextPolicy.Duplicate,
             resolveRoot: (lib, source, target) =>
             {
                 string? root = ResolveDuplicateDeleteLibraryRoot(lib, source, target);
@@ -1675,10 +1679,12 @@ public partial class LibraryIntegrityChecker(
     /// differs byte-wise. Runs through the shared guarded skeleton (root mutation policy, mutation
     /// epoch, protected-original guards before and under the alias-aware write gate, mutation
     /// permit, moved-original conflict, both-ways upscaled-root containment/context validation) and
-    /// requires the preserved target to pass strong adoptable-target verification both before the
-    /// source is quarantined and again after the move. The held batch is marked as mutated
+    /// requires the preserved target to pass strict adoptable-target verification (metadata,
+    /// marker, page stems, and structural/CRC32 validation of every supported image page within the
+    /// shared size bounds; non-image entries skipped and no full image decode performed) both
+    /// before the source is quarantined and again after the move. The held batch is marked as mutated
     /// immediately before the source-to-quarantine move (after all pre-move refusals and
-    /// pre-verification), so the duplicate-style protocol publishes the mutation version whenever
+    /// pre-verification), so the shared quarantine protocol publishes the mutation version whenever
     /// any filesystem write begins, including post-move verification failure, cancellation or a
     /// quarantine/restore failure. Restore is non-overwriting: if a restore fails leaving a durable
     /// <c>.miwu-delete-*.tmp</c> quarantine copy or the source absent, the epoch is poisoned and the
@@ -1710,6 +1716,7 @@ public partial class LibraryIntegrityChecker(
             sourceGuardRefusalPrefix: "the protected original archive guard refused the superseded source: ",
             preservedTargetGuardRefusalPrefix: "the protected original archive guard refused the preserved target: ",
             operation,
+            contextPolicy: QuarantineDeleteContextPolicy.SupersededUpscaledSource,
             resolveRoot: (lib, source, target) =>
             {
                 string? upscaledRoot = lib.UpscaledLibraryPath;
@@ -2244,7 +2251,6 @@ public partial class LibraryIntegrityChecker(
             }
 
             using ZipArchive archive = ZipFile.OpenRead(path);
-            byte[] header = new byte[64];
             foreach (ZipArchiveEntry entry in archive.Entries)
             {
                 string currentExtension = Path.GetExtension(entry.FullName);
@@ -2253,23 +2259,10 @@ public partial class LibraryIntegrityChecker(
                     continue;
                 }
 
-                int read = 0;
+                // Read the bounded full ftyp box for AVIF so a compatible brand beyond the old
+                // 64-byte sniffing window is detected consistently.
                 using Stream entryStream = entry.Open();
-                while (read < header.Length)
-                {
-                    int chunk = entryStream.Read(header, read, header.Length - read);
-                    if (chunk <= 0)
-                    {
-                        break;
-                    }
-
-                    read += chunk;
-                }
-
-                if (
-                    ImageConstants.DetectImageFormatFromHeader(header.AsSpan(0, read))
-                    is ImageFormat detected
-                )
+                if (ImageConstants.DetectImageFormatFromStream(entryStream) is ImageFormat detected)
                 {
                     string detectedExtension = ImageConstants.ToExtension(detected);
                     if (

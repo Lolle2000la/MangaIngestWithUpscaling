@@ -2694,6 +2694,180 @@ public class ArchiveFileSafetyTests : IDisposable
         );
     }
 
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task ValidateQuarantineDeleteContext_SupersededPolicy_SourceOutsideRootUsesSupersededWording()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string root = Path.Combine(_tempDir, "context-superseded-root");
+        string outside = Path.Combine(_tempDir, "context-superseded-outside");
+        Directory.CreateDirectory(root);
+        Directory.CreateDirectory(outside);
+        string source = Path.Combine(outside, "source.cbz");
+        string target = Path.Combine(root, "target.cbz");
+        byte[] bytes = "context-superseded"u8.ToArray();
+        await File.WriteAllBytesAsync(source, bytes, ct);
+        await File.WriteAllBytesAsync(target, bytes, ct);
+        OriginalArchiveIndex snapshot = OriginalArchiveIndex.FromEntries(
+            [],
+            isComplete: true,
+            libraryRoots: [root]
+        );
+
+        await using LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
+            [root],
+            ct
+        );
+        bool valid = ArchiveFileSafety.ValidateQuarantineDeleteContext(
+            source,
+            target,
+            root,
+            held,
+            snapshot,
+            out string? failureReason,
+            policy: QuarantineDeleteContextPolicy.SupersededUpscaledSource
+        );
+
+        Assert.False(valid);
+        Assert.NotNull(failureReason);
+        Assert.Contains("superseded source", failureReason!, StringComparison.Ordinal);
+        Assert.Contains("not strictly under library root", failureReason, StringComparison.Ordinal);
+        Assert.DoesNotContain("duplicate", failureReason, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task ValidateQuarantineDeleteContext_SupersededPolicy_RequiresLibraryRootAndHeldBatchWithoutDuplicateWording()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string root = Path.Combine(_tempDir, "context-superseded-required-root");
+        Directory.CreateDirectory(root);
+        string source = Path.Combine(root, "source.cbz");
+        string target = Path.Combine(root, "target.cbz");
+        byte[] bytes = "context-required"u8.ToArray();
+        await File.WriteAllBytesAsync(source, bytes, ct);
+        await File.WriteAllBytesAsync(target, bytes, ct);
+
+        bool missingRoot = ArchiveFileSafety.ValidateQuarantineDeleteContext(
+            source,
+            target,
+            libraryRoot: null,
+            heldLibraryBatch: null,
+            protectedOriginals: null,
+            out string? missingRootReason,
+            policy: QuarantineDeleteContextPolicy.SupersededUpscaledSource
+        );
+
+        Assert.False(missingRoot);
+        Assert.NotNull(missingRootReason);
+        Assert.Contains(
+            "a library root is required for a superseded upscaled source deletion",
+            missingRootReason!,
+            StringComparison.Ordinal
+        );
+        Assert.DoesNotContain("duplicate", missingRootReason, StringComparison.OrdinalIgnoreCase);
+
+        bool missingBatch = ArchiveFileSafety.ValidateQuarantineDeleteContext(
+            source,
+            target,
+            libraryRoot: root,
+            heldLibraryBatch: null,
+            protectedOriginals: null,
+            out string? missingBatchReason,
+            policy: QuarantineDeleteContextPolicy.SupersededUpscaledSource
+        );
+
+        Assert.False(missingBatch);
+        Assert.NotNull(missingBatchReason);
+        Assert.Contains(
+            "a held library mutation batch is required for a superseded upscaled source deletion",
+            missingBatchReason!,
+            StringComparison.Ordinal
+        );
+        Assert.DoesNotContain("duplicate", missingBatchReason, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task ValidateQuarantineDeleteContext_DuplicatePolicy_PreservesDuplicateWording()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string root = Path.Combine(_tempDir, "context-duplicate-root");
+        string outside = Path.Combine(_tempDir, "context-duplicate-outside");
+        Directory.CreateDirectory(root);
+        Directory.CreateDirectory(outside);
+        string outsideSource = Path.Combine(outside, "source.cbz");
+        string insideSource = Path.Combine(root, "source.cbz");
+        string target = Path.Combine(root, "target.cbz");
+        byte[] bytes = "context-duplicate"u8.ToArray();
+        await File.WriteAllBytesAsync(outsideSource, bytes, ct);
+        await File.WriteAllBytesAsync(insideSource, bytes, ct);
+        await File.WriteAllBytesAsync(target, bytes, ct);
+
+        bool missingRoot = ArchiveFileSafety.ValidateQuarantineDeleteContext(
+            insideSource,
+            target,
+            libraryRoot: null,
+            heldLibraryBatch: null,
+            protectedOriginals: null,
+            out string? missingRootReason,
+            policy: QuarantineDeleteContextPolicy.Duplicate
+        );
+
+        Assert.False(missingRoot);
+        Assert.NotNull(missingRootReason);
+        Assert.Contains(
+            "a library root is required for a duplicate archive deletion",
+            missingRootReason!,
+            StringComparison.Ordinal
+        );
+        Assert.DoesNotContain("superseded", missingRootReason, StringComparison.OrdinalIgnoreCase);
+
+        OriginalArchiveIndex snapshot = OriginalArchiveIndex.FromEntries(
+            [],
+            isComplete: true,
+            libraryRoots: [root]
+        );
+        await using LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
+            [root],
+            ct
+        );
+        bool outsideValid = ArchiveFileSafety.ValidateQuarantineDeleteContext(
+            outsideSource,
+            target,
+            root,
+            held,
+            snapshot,
+            out string? outsideReason,
+            policy: QuarantineDeleteContextPolicy.Duplicate
+        );
+
+        Assert.False(outsideValid);
+        Assert.NotNull(outsideReason);
+        Assert.Contains("duplicate source", outsideReason!, StringComparison.Ordinal);
+        Assert.Contains("not strictly under library root", outsideReason, StringComparison.Ordinal);
+        Assert.DoesNotContain("superseded", outsideReason, StringComparison.OrdinalIgnoreCase);
+
+        bool missingBatch = ArchiveFileSafety.ValidateQuarantineDeleteContext(
+            insideSource,
+            target,
+            libraryRoot: root,
+            heldLibraryBatch: null,
+            protectedOriginals: null,
+            out string? missingBatchReason,
+            policy: QuarantineDeleteContextPolicy.Duplicate
+        );
+
+        Assert.False(missingBatch);
+        Assert.NotNull(missingBatchReason);
+        Assert.Contains(
+            "a held library mutation batch is required for a duplicate archive deletion",
+            missingBatchReason!,
+            StringComparison.Ordinal
+        );
+        Assert.DoesNotContain("superseded", missingBatchReason, StringComparison.OrdinalIgnoreCase);
+    }
+
     private void AssertInformationLogged(string fragment)
     {
         _logger

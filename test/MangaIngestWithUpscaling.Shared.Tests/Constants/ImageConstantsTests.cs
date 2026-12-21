@@ -1,4 +1,5 @@
 using MangaIngestWithUpscaling.Shared.Constants;
+using MangaIngestWithUpscaling.Testing;
 
 namespace MangaIngestWithUpscaling.Shared.Tests.Constants;
 
@@ -287,6 +288,57 @@ public class ImageConstantsTests
         byte[] empty = [];
         var result = ImageConstants.DetectImageFormatFromHeader(empty);
         Assert.Null(result);
+    }
+
+    [Fact]
+    public void DetectImageFormatFromHeader_DetectsAvifCompatibleBrandBeyondOffset60()
+    {
+        byte[] avifBytes = StructuralImageFixtures.AvifWithLargeFtypBox();
+
+        var result = ImageConstants.DetectImageFormatFromHeader(avifBytes);
+
+        Assert.Equal(ImageFormat.Avif, result);
+    }
+
+    [Fact]
+    public void DetectImageFormatFromHeader_DoesNotDetectBrandBeyondSuppliedSpan()
+    {
+        // The compatible brand sits at offset 80 in a 128-byte ftyp box; a short 64-byte prefix
+        // does not contain it and must not be guessed.
+        byte[] avifBytes = StructuralImageFixtures.AvifWithLargeFtypBox();
+
+        var result = ImageConstants.DetectImageFormatFromHeader(avifBytes.AsSpan(0, 64));
+
+        Assert.Null(result);
+    }
+
+    [Fact]
+    public void DetectImageFormatFromFile_DetectsCompatibleBrandBeyondOffset60()
+    {
+        var tempFile = Path.GetTempFileName();
+        try
+        {
+            File.WriteAllBytes(tempFile, StructuralImageFixtures.AvifWithLargeFtypBox());
+
+            var result = ImageConstants.DetectImageFormatFromFile(tempFile);
+
+            Assert.Equal(ImageFormat.Avif, result);
+        }
+        finally
+        {
+            if (File.Exists(tempFile))
+                File.Delete(tempFile);
+        }
+    }
+
+    [Fact]
+    public void DetectImageFormatFromStream_DetectsCompatibleBrandBeyondOffset60()
+    {
+        using var stream = new MemoryStream(StructuralImageFixtures.AvifWithLargeFtypBox());
+
+        var result = ImageConstants.DetectImageFormatFromStream(stream);
+
+        Assert.Equal(ImageFormat.Avif, result);
     }
 
     [Fact]

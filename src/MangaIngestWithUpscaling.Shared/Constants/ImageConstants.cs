@@ -1,3 +1,5 @@
+using System.Buffers;
+
 namespace MangaIngestWithUpscaling.Shared.Constants;
 
 /// <summary>
@@ -5,6 +7,13 @@ namespace MangaIngestWithUpscaling.Shared.Constants;
 /// </summary>
 public static class ImageConstants
 {
+    /// <summary>
+    /// Upper bound on the ISO-BMFF <c>ftyp</c> box read while detecting an AVIF brand (64 KiB). A
+    /// declared box larger than this is not scanned further, so sniffing stays bounded for crafted
+    /// inputs while still covering every realistic compatible-brand list.
+    /// </summary>
+    public const int MaxFtypBoxBytes = 64 * 1024;
+
     /// <summary>
     /// Accepted extension to canonical format. Aliases (.jpeg/.jpg, .tif/.tiff) share a format.
     /// </summary>
@@ -137,14 +146,106 @@ public static class ImageConstants
 #pragma warning restore CS8524
 
     /// <summary>
-    /// Detects the image format from the file header (magic bytes)
+    /// Detects the image format from the file header bytes.
     /// </summary>
     /// <param name="fileBytes">
-    /// The leading bytes of the file (at least 16 bytes for ISO-BMFF; include the full ftyp box so
-    /// AVIF files whose avif/avis brand is only a compatible brand can be detected)
+    /// The leading bytes of the file. For ISO-BMFF the span is parsed up to the declared ftyp box
+    /// size (or its end when that size is available), so an AVIF whose avif/avis brand is only a
+    /// compatible brand anywhere in a moderately sized ftyp box is detected without scanning past
+    /// the box.
     /// </param>
     /// <returns>The detected format, or null if the format is not recognized</returns>
     public static ImageFormat? DetectImageFormatFromHeader(ReadOnlySpan<byte> fileBytes)
+    {
+        ImageFormat? magicFormat = DetectImageFormatFromMagicBytes(fileBytes);
+        if (magicFormat is not null)
+            return magicFormat;
+
+        // AVIF: ISO-BMFF ftyp box. The box parser bounds its compatible-brand scan by the declared
+        // box size, so bytes after the box cannot produce a false positive.
+        if (fileBytes.Length >= 12 && IsFtypBoxType(fileBytes.Slice(4, 4)))
+            return DetectAvifFormatInFtypSpan(fileBytes);
+
+        return null;
+    }
+
+    /// <summary>
+    /// Detects the image format from a readable stream, leaving its position advanced only by the
+    /// bytes inspected. AVIF detection reads at most <see cref="MaxFtypBoxBytes"/> bytes of the
+    /// declared ftyp box, so compatible brands beyond the old 64-byte sniffing window are covered
+    /// without allowing an unbounded read.
+    /// </summary>
+    /// <param name="stream">Stream positioned at the start of the file bytes.</param>
+    /// <returns>The detected format, or null if the format is not recognized</returns>
+    public static ImageFormat? DetectImageFormatFromStream(Stream stream)
+    {
+        if (stream is null)
+            return null;
+
+        Span<byte> prefix = stackalloc byte[16];
+        int prefixLength = ReadUpTo(stream, prefix);
+        if (prefixLength == 0)
+            return null;
+
+        ImageFormat? magicFormat = DetectImageFormatFromMagicBytes(prefix[..prefixLength]);
+        if (magicFormat is not null)
+            return magicFormat;
+
+        if (prefixLength < 12 || !IsFtypBoxType(prefix.Slice(4, 4)))
+            return null;
+
+        uint size32 = ReadUInt32BigEndian(prefix[..4]);
+        long declaredSize;
+        if (size32 == 1)
+        {
+            if (prefixLength < 16)
+                return null;
+
+            ulong largeSize = ReadUInt64BigEndian(prefix.Slice(8, 8));
+            if (largeSize < 16 || largeSize > long.MaxValue)
+                return null;
+
+            declaredSize = (long)largeSize;
+        }
+        else if (size32 == 0)
+        {
+            // A zero size runs to EOF; the cap keeps the read bounded.
+            declaredSize = long.MaxValue;
+        }
+        else
+        {
+            declaredSize = size32;
+            if (declaredSize < 12)
+                return null;
+        }
+
+        int boxReadLimit =
+            declaredSize == long.MaxValue
+                ? MaxFtypBoxBytes
+                : (int)Math.Min(declaredSize, MaxFtypBoxBytes);
+        int bufferSize = Math.Max(prefixLength, boxReadLimit);
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(bufferSize);
+        try
+        {
+            prefix[..prefixLength].CopyTo(buffer);
+            int totalRead = prefixLength;
+            while (totalRead < boxReadLimit)
+            {
+                int read = stream.Read(buffer, totalRead, boxReadLimit - totalRead);
+                if (read <= 0)
+                    break;
+                totalRead += read;
+            }
+
+            return DetectAvifFormatInFtypSpan(buffer.AsSpan(0, totalRead));
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
+
+    private static ImageFormat? DetectImageFormatFromMagicBytes(ReadOnlySpan<byte> fileBytes)
     {
         if (fileBytes.Length < 2)
             return null;
@@ -217,60 +318,98 @@ public static class ImageConstants
                 return ImageFormat.Tiff;
         }
 
-        // AVIF: starts with ftyp box
-        if (fileBytes.Length >= 12)
+        return null;
+    }
+
+    private static ImageFormat? DetectAvifFormatInFtypSpan(ReadOnlySpan<byte> bytes)
+    {
+        if (bytes.Length < 12 || !IsFtypBoxType(bytes.Slice(4, 4)))
+            return null;
+
+        uint size32 = ReadUInt32BigEndian(bytes[..4]);
+        long declaredBoxSize;
+        int headerSize;
+        if (size32 == 1)
         {
-            // Check for ftyp box (bytes 4-7 should be "ftyp")
-            if (
-                fileBytes[4] == 0x66
-                && // f
-                fileBytes[5] == 0x74
-                && // t
-                fileBytes[6] == 0x79
-                && // y
-                fileBytes[7] == 0x70
-            ) // p
+            if (bytes.Length < 16)
+                return null;
+
+            ulong largeSize = ReadUInt64BigEndian(bytes.Slice(8, 8));
+            if (largeSize < 16 || largeSize > long.MaxValue)
+                return null;
+
+            declaredBoxSize = (long)largeSize;
+            headerSize = 16;
+        }
+        else if (size32 == 0)
+        {
+            declaredBoxSize = long.MaxValue;
+            headerSize = 8;
+        }
+        else
+        {
+            declaredBoxSize = size32;
+            headerSize = 8;
+            if (declaredBoxSize < headerSize + 4)
+                return null;
+        }
+
+        // ISO-BMFF ftyp layout: header (8 bytes, or 16 with a 64-bit largesize), major brand
+        // (4 bytes), minor version (4 bytes), then 4-byte compatible brands.
+        int majorBrandOffset = headerSize;
+        if (majorBrandOffset + 4 <= bytes.Length)
+        {
+            if (declaredBoxSize == long.MaxValue || declaredBoxSize >= majorBrandOffset + 4L)
             {
-                // Major brand (bytes 8-11)
-                if (IsAvifBrand(fileBytes.Slice(8, 4)))
+                if (IsAvifBrand(bytes.Slice(majorBrandOffset, 4)))
                     return ImageFormat.Avif;
-
-                // ISO-BMFF ftyp layout: size (0-3), 'ftyp' (4-7), major brand (8-11),
-                // minor version (12-15), then 4-byte compatible brands from offset 16.
-                // The declared box size bounds the compatible-brand scan; 0 means to EOF
-                // and a size below the 16-byte header carries no compatible brands.
-                uint boxSize =
-                    ((uint)fileBytes[0] << 24)
-                    | ((uint)fileBytes[1] << 16)
-                    | ((uint)fileBytes[2] << 8)
-                    | fileBytes[3];
-                int scanEnd;
-                if (boxSize == 0)
-                {
-                    scanEnd = fileBytes.Length;
-                }
-                else if (boxSize < 16)
-                {
-                    scanEnd = 0;
-                }
-                else
-                {
-                    scanEnd = (int)Math.Min(boxSize, (uint)fileBytes.Length);
-                }
-
-                for (int offset = 16; offset + 4 <= scanEnd; offset += 4)
-                {
-                    if (IsAvifBrand(fileBytes.Slice(offset, 4)))
-                        return ImageFormat.Avif;
-                }
             }
+        }
+
+        long brandsStart = headerSize + 8L;
+        long scanEnd =
+            declaredBoxSize == long.MaxValue
+                ? bytes.Length
+                : Math.Min(declaredBoxSize, bytes.Length);
+        for (long offset = brandsStart; offset + 4 <= scanEnd; offset += 4)
+        {
+            if (IsAvifBrand(bytes.Slice((int)offset, 4)))
+                return ImageFormat.Avif;
         }
 
         return null;
     }
 
-    private static bool IsAvifBrand(ReadOnlySpan<byte> brand) =>
-        (
+    private static bool IsFtypBoxType(ReadOnlySpan<byte> boxType) =>
+        boxType.Length == 4
+        && boxType[0] == 0x66 // f
+        && boxType[1] == 0x74 // t
+        && boxType[2] == 0x79 // y
+        && boxType[3] == 0x70; // p
+
+    private static uint ReadUInt32BigEndian(ReadOnlySpan<byte> bytes) =>
+        ((uint)bytes[0] << 24) | ((uint)bytes[1] << 16) | ((uint)bytes[2] << 8) | bytes[3];
+
+    private static ulong ReadUInt64BigEndian(ReadOnlySpan<byte> bytes) =>
+        ((ulong)ReadUInt32BigEndian(bytes) << 32) | ReadUInt32BigEndian(bytes[4..]);
+
+    private static int ReadUpTo(Stream stream, Span<byte> buffer)
+    {
+        int totalRead = 0;
+        while (totalRead < buffer.Length)
+        {
+            int read = stream.Read(buffer[totalRead..]);
+            if (read <= 0)
+                break;
+            totalRead += read;
+        }
+
+        return totalRead;
+    }
+
+    internal static bool IsAvifBrand(ReadOnlySpan<byte> brand) =>
+        brand.Length >= 4
+        && (
             brand[0] == 0x61
             && brand[1] == 0x76
             && brand[2] == 0x69
@@ -290,21 +429,7 @@ public static class ImageConstants
         try
         {
             using var fileStream = File.OpenRead(filePath);
-            // 64 bytes covers the ftyp header plus compatible brands an AVIF file places at >= offset 16.
-            Span<byte> header = stackalloc byte[64];
-            int bytesRead = 0;
-            while (bytesRead < header.Length)
-            {
-                int chunk = fileStream.Read(header[bytesRead..]);
-                if (chunk <= 0)
-                {
-                    break;
-                }
-
-                bytesRead += chunk;
-            }
-
-            return DetectImageFormatFromHeader(header[..bytesRead]);
+            return DetectImageFormatFromStream(fileStream);
         }
         catch
         {

@@ -28,6 +28,7 @@ using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.ImageProcessing;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
+using MangaIngestWithUpscaling.Testing;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Builder;
@@ -2786,25 +2787,7 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
     }
 
     private static byte[] ValidWebpPage(byte variant) =>
-        [
-            0x52,
-            0x49,
-            0x46,
-            0x46, // RIFF
-            0x1A,
-            0x00,
-            0x00,
-            0x00, // placeholder riff size
-            0x57,
-            0x45,
-            0x42,
-            0x50, // WEBP
-            0x56,
-            0x50,
-            0x38,
-            0x20, // VP8
-            variant,
-        ];
+        StructuralImageFixtures.Valid(".webp", variant);
 
     private static void WriteEntry(ZipArchive zip, string name, byte[] data)
     {

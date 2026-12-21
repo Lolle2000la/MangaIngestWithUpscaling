@@ -3254,7 +3254,6 @@ public partial class IngestProcessor(
             }
 
             using ZipArchive archive = ZipFile.OpenRead(cbzPath);
-            Span<byte> header = stackalloc byte[64];
             foreach (ZipArchiveEntry entry in archive.Entries)
             {
                 if (string.IsNullOrEmpty(entry.Name))
@@ -3268,22 +3267,11 @@ public partial class IngestProcessor(
                     continue;
                 }
 
+                // Read the bounded full ftyp box for AVIF so a compatible brand beyond the old
+                // 64-byte sniffing window is detected consistently.
                 using Stream stream = entry.Open();
-                int read = 0;
-                while (read < header.Length)
-                {
-                    int chunk = stream.Read(header[read..]);
-                    if (chunk == 0)
-                    {
-                        break;
-                    }
-
-                    read += chunk;
-                }
-
                 if (
-                    ImageConstants.DetectImageFormatFromHeader(header[..read])
-                    is ImageFormat detectedFormat
+                    ImageConstants.DetectImageFormatFromStream(stream) is ImageFormat detectedFormat
                 )
                 {
                     string detectedExtension = ImageConstants.ToExtension(detectedFormat);
