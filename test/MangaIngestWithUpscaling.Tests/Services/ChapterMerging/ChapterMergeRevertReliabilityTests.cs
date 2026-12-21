@@ -1366,6 +1366,178 @@ public class ChapterMergeRevertReliabilityTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
+    public async Task UpscaledRevert_PostCommitMissingPartFailure_LeavesProducerJournalFinalHashAndForwardRecoveryRollsForward()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Library library;
+        Manga manga;
+        UpscalerProfile profile;
+        await using (ApplicationDbContext setup = await _database.CreateContextAsync(ct))
+        {
+            profile = new UpscalerProfile
+            {
+                Name = "Profile",
+                ScalingFactor = ScaleFactor.TwoX,
+                CompressionFormat = CompressionFormat.Png,
+                Quality = 80,
+            };
+            library = new Library
+            {
+                Name = "Library",
+                NotUpscaledLibraryPath = _notUpscaledRoot,
+                UpscaledLibraryPath = _upscaledRoot,
+                UpscalerProfile = profile,
+                UpscaleOnIngest = true,
+                MergeChapterParts = true,
+            };
+            manga = new Manga
+            {
+                PrimaryTitle = "Test Manga",
+                Library = library,
+                MergeChapterParts = true,
+                ShouldUpscale = true,
+            };
+            setup.Libraries.Add(library);
+            setup.MangaSeries.Add(manga);
+            Chapter mergedRow = NewChapter("Chapter 20.cbz", manga, isUpscaled: true, profile);
+            setup.Chapters.Add(mergedRow);
+            await setup.SaveChangesAsync(ct);
+            setup.MergedChapterInfos.Add(
+                new MergedChapterInfo
+                {
+                    ChapterId = mergedRow.Id,
+                    MergedChapterNumber = "20",
+                    OriginalParts =
+                    [
+                        new OriginalChapterPart
+                        {
+                            FileName = "Chapter 20.1.cbz",
+                            ChapterNumber = "20.1",
+                            Metadata = new ExtractedMetadata("Test Manga", "Chapter 20.1", "20.1"),
+                            PageNames = ["0000.png"],
+                            StartPageIndex = 0,
+                            EndPageIndex = 0,
+                            OriginalComicInfoXml = "<ComicInfo><Number>20.1</Number></ComicInfo>",
+                        },
+                        new OriginalChapterPart
+                        {
+                            FileName = "Chapter 20.2.cbz",
+                            ChapterNumber = "20.2",
+                            Metadata = new ExtractedMetadata("Test Manga", "Chapter 20.2", "20.2"),
+                            PageNames = ["0001.png"],
+                            StartPageIndex = 1,
+                            EndPageIndex = 1,
+                            OriginalComicInfoXml = "<ComicInfo><Number>20.2</Number></ComicInfo>",
+                        },
+                    ],
+                }
+            );
+            await setup.SaveChangesAsync(ct);
+        }
+
+        string seriesDir = Path.Combine(_notUpscaledRoot, "Test Manga");
+        string upscaledSeriesDir = Path.Combine(_upscaledRoot, "Test Manga");
+        Directory.CreateDirectory(upscaledSeriesDir);
+        string mergedPath = Path.Combine(seriesDir, "Chapter 20.cbz");
+        string upscaledMergedPath = Path.Combine(upscaledSeriesDir, "Chapter 20.cbz");
+        string restoredUpscaledPath = Path.Combine(upscaledSeriesDir, "Chapter 20.1.cbz");
+        CreateCbz(
+            mergedPath,
+            [("0000.png", "n1"u8.ToArray()), ("0001.png", "n2"u8.ToArray())],
+            "<ComicInfo><Number>20</Number></ComicInfo>"
+        );
+        // Only the first part is available in the upscaled merged archive; the second part must be
+        // scheduled for individual upscaling after commit.
+        CreateCbz(
+            upscaledMergedPath,
+            [("0000.png", "u1"u8.ToArray())],
+            "<ComicInfo><Number>20</Number></ComicInfo>"
+        );
+
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        Chapter loaded = await db
+            .Chapters.Include(c => c.Manga)
+                .ThenInclude(m => m.Library)
+            .Include(c => c.UpscalerProfile)
+            .SingleAsync(c => c.FileName == "Chapter 20.cbz", ct);
+        var taskQueue = Substitute.For<ITaskQueue>();
+        taskQueue
+            .When(q => q.EnqueueAsync(Arg.Any<UpscaleTask>()))
+            .Do(_ => throw new InvalidOperationException("queue failure"));
+        ChapterMergeRevertService revertService = CreateRevertService(
+            db,
+            new MetadataHandlingService(
+                NullLogger<MetadataHandlingService>.Instance,
+                new GenericFileSystem()
+            ),
+            taskQueue,
+            new UpscalerJsonHandlingService(
+                NullLogger<UpscalerJsonHandlingService>.Instance,
+                new GenericFileSystem()
+            )
+        );
+
+        InvalidOperationException failure = await Assert.ThrowsAsync<InvalidOperationException>(
+            () =>
+                revertService.RevertMergedChapterAsync(loaded, ct)
+        );
+        Assert.Equal("queue failure", failure.Message);
+
+        string journalPath = Assert.Single(
+            ChapterMergeJournal.EnumerateJournalFiles(_notUpscaledRoot)
+        );
+        ChapterMergeJournalReadResult read = await ChapterMergeJournal.ReadAsync(journalPath, ct);
+        Assert.Equal(ChapterMergeJournalReadStatus.Valid, read.Status);
+        ChapterMergeJournalRecord record = read.Record!;
+        Assert.Equal(ChapterMergeJournalKind.Revert, record.Kind);
+        ChapterMergeJournalConsumedFile restoredUpscaled = Assert.Single(
+            record.Revert!.RestoredUpscaledParts
+        );
+        Assert.Equal(upscaledSeriesDir, Path.GetDirectoryName(restoredUpscaled.FullPath));
+        string finalUpscaledHash = await ContentHash.ComputeSha256HexAsync(
+            restoredUpscaledPath,
+            ct
+        );
+        Assert.Equal(finalUpscaledHash, restoredUpscaled.ContentHash);
+        Assert.Equal(["Chapter 20.2.cbz"], record.PostCommit!.MissingUpscalePartFileNames);
+        AssertCbzHasUpscalerJson(restoredUpscaledPath);
+
+        var recoveredMissingParts = new List<string>();
+        await using ApplicationDbContext recoveryDb = await _database.CreateContextAsync(ct);
+        ChapterMergePendingRecoverySummary summary =
+            await ChapterMergePendingRecovery.RecoverLibraryAsync(
+                recoveryDb,
+                library,
+                NullLogger.Instance,
+                ct,
+                postCommitHandler: (request, _) =>
+                {
+                    recoveredMissingParts.AddRange(
+                        request.Record.PostCommit?.MissingUpscalePartFileNames ?? []
+                    );
+                    return Task.CompletedTask;
+                }
+            );
+
+        Assert.False(summary.NeedsAttention, summary.ConflictReason);
+        Assert.True(summary.Changed);
+        ChapterMergeRecoveryResult recovery = Assert.Single(summary.Results);
+        Assert.Equal(ChapterMergeRecoveryOutcome.RolledForward, recovery.Outcome);
+        Assert.True(recovery.DbCommitted);
+        Assert.Equal(["Chapter 20.2.cbz"], recoveredMissingParts);
+        Assert.False(File.Exists(journalPath));
+        Assert.False(File.Exists(mergedPath));
+        Assert.True(File.Exists(upscaledMergedPath));
+        Assert.True(File.Exists(restoredUpscaledPath));
+        Assert.Equal(
+            finalUpscaledHash,
+            await ContentHash.ComputeSha256HexAsync(restoredUpscaledPath, ct)
+        );
+        AssertCbzHasUpscalerJson(restoredUpscaledPath);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
     public async Task Revert_WhenLibraryRootIsVolumeRoot_RefusesBeforeAnyWrite()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;

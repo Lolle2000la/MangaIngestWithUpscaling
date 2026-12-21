@@ -4015,7 +4015,8 @@ public class ChapterMergeCoordinator(
         string FullPath,
         string? RelativePath,
         bool IsTarget,
-        string? FullPathAlias
+        string? FullPathAlias,
+        bool IsUpscaled
     );
 
     private static bool TryGetBaseNumber(string? chapterNumber, out decimal baseNumber)
@@ -4516,7 +4517,8 @@ public class ChapterMergeCoordinator(
             string fullPath,
             string? relativePath,
             bool isTarget,
-            string? fullPathAlias = null
+            string? fullPathAlias = null,
+            bool isUpscaled = false
         )
         {
             if (string.IsNullOrWhiteSpace(fullPath))
@@ -4537,6 +4539,7 @@ public class ChapterMergeCoordinator(
                     RelativePath = existing.RelativePath ?? relativePath,
                     IsTarget = existing.IsTarget || isTarget,
                     FullPathAlias = existing.FullPathAlias ?? fullPathAlias,
+                    IsUpscaled = existing.IsUpscaled && isUpscaled,
                 };
                 return;
             }
@@ -4545,7 +4548,8 @@ public class ChapterMergeCoordinator(
                 fullPath,
                 relativePath,
                 isTarget,
-                fullPathAlias
+                fullPathAlias,
+                isUpscaled
             );
         }
 
@@ -4661,6 +4665,62 @@ public class ChapterMergeCoordinator(
                     isTarget: false
                 );
             }
+
+            if (
+                !string.IsNullOrWhiteSpace(library.UpscaledLibraryPath)
+                && plan.UpscalePlan.Action != ChapterMergeUpscaledAction.None
+            )
+            {
+                string upscaledRoot = library.UpscaledLibraryPath;
+                if (
+                    !string.IsNullOrWhiteSpace(plan.TargetRelativePath)
+                    && ChapterArchivePath.TryResolveForMutation(
+                        upscaledRoot,
+                        plan.TargetRelativePath,
+                        out string upscaledTargetFullPath,
+                        out _
+                    )
+                    && IsEntryPresent(upscaledTargetFullPath)
+                )
+                {
+                    AddRequest(
+                        upscaledTargetFullPath,
+                        relativePath: null,
+                        isTarget: true,
+                        fullPathAlias: null,
+                        isUpscaled: true
+                    );
+                }
+
+                foreach (ChapterMergePlannedMember member in plan.Members.Concat(plan.NewMembers))
+                {
+                    if (
+                        member.IsExistingMergedMember
+                        || string.IsNullOrWhiteSpace(member.RelativePath)
+                    )
+                    {
+                        continue;
+                    }
+
+                    if (
+                        ChapterArchivePath.TryResolveForMutation(
+                            upscaledRoot,
+                            member.RelativePath,
+                            out string upscaledSourceFullPath,
+                            out _
+                        ) && IsEntryPresent(upscaledSourceFullPath)
+                    )
+                    {
+                        AddRequest(
+                            upscaledSourceFullPath,
+                            relativePath: null,
+                            isTarget: false,
+                            fullPathAlias: null,
+                            isUpscaled: true
+                        );
+                    }
+                }
+            }
         }
 
         bool probedAny = false;
@@ -4676,6 +4736,7 @@ public class ChapterMergeCoordinator(
             {
                 if (
                     request.IsTarget
+                    && !request.IsUpscaled
                     && TryGetFact(
                         facts,
                         request.RelativePath,
@@ -4713,7 +4774,7 @@ public class ChapterMergeCoordinator(
                 request.RelativePath,
                 cancellationToken
             );
-            if (request.IsTarget)
+            if (request.IsTarget && !request.IsUpscaled)
             {
                 probed = await AttachJournalFactsAsync(
                     probed,
@@ -5392,6 +5453,109 @@ public class ChapterMergeCoordinator(
                     );
                 }
             }
+
+            if (
+                !string.IsNullOrWhiteSpace(library.UpscaledLibraryPath)
+                && plan.UpscalePlan.Action != ChapterMergeUpscaledAction.None
+            )
+            {
+                string upscaledRoot = library.UpscaledLibraryPath;
+                if (
+                    !string.IsNullOrWhiteSpace(plan.TargetRelativePath)
+                    && ChapterArchivePath.TryResolveForMutation(
+                        upscaledRoot,
+                        plan.TargetRelativePath,
+                        out string upscaledTargetFullPath,
+                        out _
+                    )
+                    && IsEntryPresent(upscaledTargetFullPath)
+                )
+                {
+                    if (
+                        !TryGetFact(
+                            facts,
+                            null,
+                            upscaledTargetFullPath,
+                            out ChapterMergeFileFacts? upscaledTargetFacts
+                        ) || upscaledTargetFacts is null
+                    )
+                    {
+                        throw new InvalidOperationException(
+                            $"Refusing to merge base {plan.BaseChapterNumber}: no validated file facts are available for the upscaled target archive."
+                        );
+                    }
+
+                    if (
+                        upscaledTargetFacts.IsValidArchive != true
+                        || !string.IsNullOrWhiteSpace(upscaledTargetFacts.Problem)
+                    )
+                    {
+                        string reason = string.IsNullOrWhiteSpace(upscaledTargetFacts.Problem)
+                            ? "it did not pass strict archive validation"
+                            : upscaledTargetFacts.Problem;
+                        throw new InvalidOperationException(
+                            $"Refusing to merge base {plan.BaseChapterNumber}: the upscaled target archive is not valid ({reason})."
+                        );
+                    }
+                }
+
+                if (
+                    plan.UpscalePlan.Action
+                    is ChapterMergeUpscaledAction.MergeUpscaledParts
+                        or ChapterMergeUpscaledAction.RebuildUpscaledParts
+                )
+                {
+                    foreach (ChapterMergePlannedMember member in plan.Members)
+                    {
+                        if (
+                            member.IsExistingMergedMember
+                            || string.IsNullOrWhiteSpace(member.RelativePath)
+                        )
+                        {
+                            continue;
+                        }
+
+                        if (
+                            !ChapterArchivePath.TryResolveForMutation(
+                                upscaledRoot,
+                                member.RelativePath,
+                                out string upscaledSourceFullPath,
+                                out _
+                            ) || !IsEntryPresent(upscaledSourceFullPath)
+                        )
+                        {
+                            continue;
+                        }
+
+                        if (
+                            !TryGetFact(
+                                facts,
+                                null,
+                                upscaledSourceFullPath,
+                                out ChapterMergeFileFacts? upscaledSourceFacts
+                            ) || upscaledSourceFacts is null
+                        )
+                        {
+                            throw new InvalidOperationException(
+                                $"Refusing to merge '{member.FileName}': no validated file facts are available for the upscaled source archive."
+                            );
+                        }
+
+                        if (
+                            upscaledSourceFacts.IsValidArchive != true
+                            || !string.IsNullOrWhiteSpace(upscaledSourceFacts.Problem)
+                        )
+                        {
+                            string reason = string.IsNullOrWhiteSpace(upscaledSourceFacts.Problem)
+                                ? "it did not pass strict archive validation"
+                                : upscaledSourceFacts.Problem;
+                            throw new InvalidOperationException(
+                                $"Refusing to merge '{member.FileName}': the upscaled source archive is not valid ({reason})."
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -5550,6 +5714,45 @@ public class ChapterMergeCoordinator(
                     ? expectedUpscaledTargetFacts.PageNames
                     : null;
 
+                var expectedUpscaledSourceFacts = new List<ChapterMergeFileFacts>();
+                if (
+                    !string.IsNullOrWhiteSpace(library.UpscaledLibraryPath)
+                    && orderedPlan.UpscalePlan.Action
+                        is ChapterMergeUpscaledAction.MergeUpscaledParts
+                            or ChapterMergeUpscaledAction.RebuildUpscaledParts
+                )
+                {
+                    foreach (ChapterMergePlannedMember member in orderedPlan.Members)
+                    {
+                        if (
+                            member.IsExistingMergedMember
+                            || string.IsNullOrWhiteSpace(member.RelativePath)
+                        )
+                        {
+                            continue;
+                        }
+
+                        if (
+                            ChapterArchivePath.TryResolveForMutation(
+                                library.UpscaledLibraryPath,
+                                member.RelativePath,
+                                out string upscaledSourceFullPath,
+                                out _
+                            )
+                            && TryGetFact(
+                                facts,
+                                null,
+                                upscaledSourceFullPath,
+                                out ChapterMergeFileFacts? upscaledSourceFacts
+                            )
+                            && upscaledSourceFacts is not null
+                        )
+                        {
+                            expectedUpscaledSourceFacts.Add(upscaledSourceFacts);
+                        }
+                    }
+                }
+
                 var request = new ChapterMergeWriteRequest
                 {
                     Plan = orderedPlan,
@@ -5584,6 +5787,7 @@ public class ChapterMergeCoordinator(
                     ExpectedUpscaledTargetPreHash = expectedUpscaledTargetPreHash,
                     ExpectedUpscaledTargetPageCount = expectedUpscaledTargetPageCount,
                     ExpectedUpscaledTargetPageNames = expectedUpscaledTargetPageNames,
+                    ExpectedUpscaledSourceFacts = expectedUpscaledSourceFacts,
                     AdditionalConsumedFiles = additionalNormal,
                     AdditionalConsumedUpscaledFiles = additionalUpscaled,
                 };
@@ -6178,73 +6382,85 @@ public class ChapterMergeCoordinator(
                 return null;
             }
 
-            // The caller holds the library mutation gate. When a pre-gate probe found pending
-            // journals (or a retry discovered new roots), re-walk fresh under the gate so a journal
-            // replaced or written while the session was waiting is recovered instead of acting on
-            // a stale list. With no pre-gate indication (the cached empty fast path), default
-            // enumeration still re-walks if any app-driven journal write/delete advanced the
-            // generation while the gate was awaited.
-            IReadOnlyList<string> journalPaths = ChapterMergePendingRecovery.EnumerateJournalPaths(
-                journalScanRoots,
-                forceRefresh: forceFreshEnumeration
-            );
-            if (journalPaths.Count == 0)
+            bool transferOwnership = false;
+            try
             {
-                return session;
-            }
+                // The caller holds the library mutation gate. When a pre-gate probe found pending
+                // journals (or a retry discovered new roots), re-walk fresh under the gate so a journal
+                // replaced or written while the session was waiting is recovered instead of acting on
+                // a stale list. With no pre-gate indication (the cached empty fast path), default
+                // enumeration still re-walks if any app-driven journal write/delete advanced the
+                // generation while the gate was awaited.
+                IReadOnlyList<string> journalPaths =
+                    ChapterMergePendingRecovery.EnumerateJournalPaths(
+                        journalScanRoots,
+                        forceRefresh: forceFreshEnumeration
+                    );
+                if (journalPaths.Count == 0)
+                {
+                    transferOwnership = true;
+                    return session;
+                }
 
-            IReadOnlyList<string> additionalRoots =
-                await ChapterMergePendingRecovery.ReadAdditionalRootsFromJournalPathsAsync(
+                IReadOnlyList<string> additionalRoots =
+                    await ChapterMergePendingRecovery.ReadAdditionalRootsFromJournalPathsAsync(
+                        journalPaths,
+                        allowedAdditionalRoots,
+                        cancellationToken
+                    );
+                string?[] requiredRoots = ChapterMergePendingRecovery.CombineRoots(
+                    journalScanRoots,
+                    additionalRoots
+                );
+                if (!session.Batch.CoversAll(requiredRoots))
+                {
+                    string?[] combinedRoots = ChapterMergePendingRecovery.CombineRoots(
+                        sessionRoots,
+                        requiredRoots
+                    );
+                    if (attempt + 1 >= maxSessionAcquisitionAttempts)
+                    {
+                        logger.LogError(
+                            "Refusing to {Operation} for library {LibraryId}: pending merge journals discovered under the held library mutation gate require roots not covered by the acquired session batch after {Attempts} attempts; journals and files were left untouched.",
+                            operation,
+                            library.Id,
+                            maxSessionAcquisitionAttempts
+                        );
+                        return null;
+                    }
+
+                    sessionRoots = combinedRoots;
+                    forceFreshEnumeration = true;
+                    continue;
+                }
+
+                string? recoveryConflict = await RecoverPendingMergeJournalPathsAsync(
+                    library,
+                    session,
                     journalPaths,
-                    allowedAdditionalRoots,
                     cancellationToken
                 );
-            string?[] requiredRoots = ChapterMergePendingRecovery.CombineRoots(
-                journalScanRoots,
-                additionalRoots
-            );
-            if (!session.Batch.CoversAll(requiredRoots))
-            {
-                string?[] combinedRoots = ChapterMergePendingRecovery.CombineRoots(
-                    sessionRoots,
-                    requiredRoots
-                );
-                await session.DisposeAsync();
-                if (attempt + 1 >= maxSessionAcquisitionAttempts)
+                if (recoveryConflict is not null)
                 {
                     logger.LogError(
-                        "Refusing to {Operation} for library {LibraryId}: pending merge journals discovered under the held library mutation gate require roots not covered by the acquired session batch after {Attempts} attempts; journals and files were left untouched.",
+                        "Refusing to {Operation} for library {LibraryId}: pending merge/revert journal recovery needs attention ({Reason}). No files or database rows were changed.",
                         operation,
                         library.Id,
-                        maxSessionAcquisitionAttempts
+                        recoveryConflict
                     );
                     return null;
                 }
 
-                sessionRoots = combinedRoots;
-                forceFreshEnumeration = true;
-                continue;
+                transferOwnership = true;
+                return session;
             }
-
-            string? recoveryConflict = await RecoverPendingMergeJournalPathsAsync(
-                library,
-                session,
-                journalPaths,
-                cancellationToken
-            );
-            if (recoveryConflict is not null)
+            finally
             {
-                logger.LogError(
-                    "Refusing to {Operation} for library {LibraryId}: pending merge/revert journal recovery needs attention ({Reason}). No files or database rows were changed.",
-                    operation,
-                    library.Id,
-                    recoveryConflict
-                );
-                await session.DisposeAsync();
-                return null;
+                if (!transferOwnership)
+                {
+                    await session.DisposeAsync();
+                }
             }
-
-            return session;
         }
 
         logger.LogError(

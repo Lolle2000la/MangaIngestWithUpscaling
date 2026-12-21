@@ -259,9 +259,10 @@ public static class ChapterMergeJournal
 
     /// <summary>
     ///     Per-directory journal mutation generation, keyed by normalized directory path. A journal
-    ///     write/delete advances the generation of every ancestor directory of the journal path, so
-    ///     cached root enumerations re-walk only when a journal under that root changed, while
-    ///     unrelated roots keep their cached answer.
+    ///     write/delete advances only the immediate parent directory generation, so cached
+    ///     directory-scoped enumerations re-walk only when a journal in that exact directory changed.
+    ///     Registered containing recursive roots are tracked separately in
+    ///     <see cref="JournalRootGenerations" /> and patched incrementally in place.
     /// </summary>
     private static readonly Dictionary<string, long> DirectoryGenerations = new(
         JournalPathComparer
@@ -533,7 +534,7 @@ public static class ChapterMergeJournal
         bool added
     )
     {
-        var paths = new SortedSet<string>(existingPaths, StringComparer.Ordinal);
+        var paths = new SortedSet<string>(existingPaths, JournalPathComparer);
         if (added)
         {
             paths.Add(normalizedPath);
@@ -545,6 +546,12 @@ public static class ChapterMergeJournal
 
         return paths.ToList();
     }
+
+    internal static IReadOnlyList<string> PatchJournalPathsForTest(
+        IReadOnlyList<string> existingPaths,
+        string normalizedPath,
+        bool added
+    ) => PatchJournalPaths(existingPaths, normalizedPath, added);
 
     private static void ApplyIncrementalJournalCacheUpdateLocked(
         string normalizedPath,
@@ -938,10 +945,12 @@ public static class ChapterMergeJournal
 
     /// <summary>
     ///     Enumerates merge journals under <paramref name="root" /> using a process-wide cache
-    ///     keyed by the normalized root and the journal filesystem generation. Any journal write
-    ///     or delete invalidates the cache; enumeration retries if the generation changes while a
-    ///     walk is in flight. Pass <paramref name="forceRefresh" /> for startup or recovery probes
-    ///     that must rediscover raw external crash files.
+    ///     keyed by the normalized root and the journal filesystem generation. A journal write or
+    ///     delete advances the immediate parent directory generation plus every registered
+    ///     containing root generation and incrementally patches the cached root/directory entries
+    ///     in place instead of invalidating the whole cache; enumeration retries if the generation
+    ///     changes while a walk is in flight. Pass <paramref name="forceRefresh" /> for startup or
+    ///     recovery probes that must rediscover raw external crash files.
     /// </summary>
     internal static IReadOnlyList<string> EnumerateJournalFilesCached(
         string root,

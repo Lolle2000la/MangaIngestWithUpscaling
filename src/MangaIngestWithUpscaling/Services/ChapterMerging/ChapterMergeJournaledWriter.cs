@@ -62,6 +62,13 @@ public sealed class ChapterMergeWriteRequest
     public string? ExpectedUpscaledTargetPreHash { get; init; }
     public int? ExpectedUpscaledTargetPageCount { get; init; }
     public IReadOnlyList<string>? ExpectedUpscaledTargetPageNames { get; init; }
+
+    /// <summary>
+    ///     Strict execution-probe facts for upscaled member source archives when the plan builds
+    ///     upscaled content. The writer compares each actual upscaled source archive's bytes and
+    ///     pages against these facts before copying, so a swapped upscaled source fails closed.
+    /// </summary>
+    public IReadOnlyList<ChapterMergeFileFacts>? ExpectedUpscaledSourceFacts { get; init; }
     public IReadOnlyList<ChapterMergeConsumedFileCandidate> AdditionalConsumedFiles { get; init; } =
     [];
     public IReadOnlyList<ChapterMergeConsumedFileCandidate> AdditionalConsumedUpscaledFiles { get; init; } =
@@ -260,9 +267,11 @@ public static class ChapterMergeJournaledWriter
 
         bool buildUpscaled = false;
         bool clearUpscaled = request.ClearUpscaled;
+        bool upscaledPreflightRan = false;
+        string? upscaledPreflightTargetHash = null;
         if (!clearUpscaled && request.RequestUpscaled && upscaledTargetFullPath is not null)
         {
-            buildUpscaled = await TryPreflightUpscaledAsync(
+            UpscaledPreflightResult outcome = await TryPreflightUpscaledAsync(
                 request,
                 plan,
                 descriptors,
@@ -271,6 +280,9 @@ public static class ChapterMergeJournaledWriter
                 logger,
                 cancellationToken
             );
+            upscaledPreflightRan = true;
+            buildUpscaled = outcome.BuildUpscaled;
+            upscaledPreflightTargetHash = outcome.TargetPreHash;
             if (!buildUpscaled)
             {
                 clearUpscaled = true;
@@ -305,39 +317,31 @@ public static class ChapterMergeJournaledWriter
             );
         }
 
-        string? upscaledPreHash =
+        string? upscaledPreHash = upscaledPreflightTargetHash;
+        if (
+            !upscaledPreflightRan
+            && upscaledTargetFullPath is not null
+            && HasExpectedUpscaledTarget(request)
+        )
+        {
+            UpscaledTargetValidation validation = await ValidateUpscaledTargetAsync(
+                request,
+                upscaledTargetFullPath,
+                cancellationToken
+            );
+            upscaledPreHash ??= validation.PreHash;
+        }
+        else if (
             buildUpscaled
+            && upscaledPreHash is null
             && upscaledTargetFullPath is not null
             && PathEntryExists(upscaledTargetFullPath)
-                ? await ContentHash.ComputeSha256HexAsync(upscaledTargetFullPath, cancellationToken)
-                : null;
-        if (!string.IsNullOrWhiteSpace(request.ExpectedUpscaledTargetPreHash))
+        )
         {
-            string? actualUpscaledPreHash = upscaledPreHash;
-            if (
-                actualUpscaledPreHash is null
-                && upscaledTargetFullPath is not null
-                && PathEntryExists(upscaledTargetFullPath)
-            )
-            {
-                actualUpscaledPreHash = await ContentHash.ComputeSha256HexAsync(
-                    upscaledTargetFullPath,
-                    cancellationToken
-                );
-            }
-
-            if (
-                actualUpscaledPreHash is null
-                || !ContentHash.Matches(
-                    request.ExpectedUpscaledTargetPreHash,
-                    actualUpscaledPreHash
-                )
-            )
-            {
-                throw new InvalidOperationException(
-                    $"Refusing to merge '{upscaledTargetFullPath ?? request.TargetFullPath}': the upscaled target archive changed after planning (expected pre-hash {request.ExpectedUpscaledTargetPreHash}, actual {actualUpscaledPreHash ?? "<missing>"}). No files were changed."
-                );
-            }
+            upscaledPreHash = await ContentHash.ComputeSha256HexAsync(
+                upscaledTargetFullPath,
+                cancellationToken
+            );
         }
         bool upscaledTargetPreExisted =
             buildUpscaled
@@ -1437,7 +1441,129 @@ public static class ChapterMergeJournaledWriter
         }
     }
 
-    private static async Task<bool> TryPreflightUpscaledAsync(
+    private sealed record UpscaledPreflightResult(bool BuildUpscaled, string? TargetPreHash);
+
+    private sealed record UpscaledTargetValidation(string? PreHash, List<string>? Pages);
+
+    private static bool HasExpectedUpscaledTarget(ChapterMergeWriteRequest request) =>
+        !string.IsNullOrWhiteSpace(request.ExpectedUpscaledTargetPreHash)
+        || request.ExpectedUpscaledTargetPageCount is int
+        || request.ExpectedUpscaledTargetPageNames is { Count: > 0 };
+
+    private static async Task<UpscaledTargetValidation> ValidateUpscaledTargetAsync(
+        ChapterMergeWriteRequest request,
+        string upscaledTargetFullPath,
+        CancellationToken cancellationToken
+    )
+    {
+        bool hasExpected = HasExpectedUpscaledTarget(request);
+        if (!PathEntryExists(upscaledTargetFullPath) || PathEntryIsSymlink(upscaledTargetFullPath))
+        {
+            if (hasExpected)
+            {
+                throw new InvalidOperationException(
+                    $"Refusing to merge '{upscaledTargetFullPath}': the upscaled target archive validated during planning is missing. No files were changed."
+                );
+            }
+
+            return new UpscaledTargetValidation(null, null);
+        }
+
+        List<string> pages = ReadImagePageNames(upscaledTargetFullPath);
+        if (hasExpected)
+        {
+            ValidatePageExpectations(
+                pages,
+                request.ExpectedUpscaledTargetPageCount,
+                request.ExpectedUpscaledTargetPageNames,
+                upscaledTargetFullPath,
+                "upscaled target archive"
+            );
+        }
+
+        string hash = await ContentHash.ComputeSha256HexAsync(
+            upscaledTargetFullPath,
+            cancellationToken
+        );
+        if (
+            hasExpected
+            && !string.IsNullOrWhiteSpace(request.ExpectedUpscaledTargetPreHash)
+            && !ContentHash.Matches(request.ExpectedUpscaledTargetPreHash, hash)
+        )
+        {
+            throw new InvalidOperationException(
+                $"Refusing to merge '{upscaledTargetFullPath}': the upscaled target archive changed after planning (expected pre-hash {request.ExpectedUpscaledTargetPreHash}, actual {hash}). No files were changed."
+            );
+        }
+
+        return new UpscaledTargetValidation(hash, pages);
+    }
+
+    private static ChapterMergeFileFacts? FindExpectedUpscaledSourceFact(
+        ChapterMergeWriteRequest request,
+        ChapterMergePlannedMember member,
+        string upscaledSourceFullPath
+    )
+    {
+        if (request.ExpectedUpscaledSourceFacts is not { Count: > 0 } expectedFacts)
+        {
+            return null;
+        }
+
+        string sourceKey = NormalizeWriterPath(upscaledSourceFullPath);
+        string memberRelative = NormalizeWriterRelative(member.RelativePath);
+        foreach (ChapterMergeFileFacts fact in expectedFacts)
+        {
+            if (
+                !string.IsNullOrWhiteSpace(fact.FullPath)
+                && string.Equals(NormalizeWriterPath(fact.FullPath), sourceKey, PathComparison)
+            )
+            {
+                return fact;
+            }
+
+            if (
+                memberRelative.Length > 0
+                && !string.IsNullOrWhiteSpace(fact.RelativePath)
+                && string.Equals(
+                    NormalizeWriterRelative(fact.RelativePath),
+                    memberRelative,
+                    StringComparison.OrdinalIgnoreCase
+                )
+            )
+            {
+                return fact;
+            }
+        }
+
+        return null;
+    }
+
+    private static string NormalizeWriterPath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return string.Empty;
+        }
+
+        try
+        {
+            return PhysicalPathResolver.TryNormalizeFullPath(path, out string normalized)
+                ? normalized
+                : Path.GetFullPath(path);
+        }
+        catch
+        {
+            return path.Trim();
+        }
+    }
+
+    private static string NormalizeWriterRelative(string? relativePath) =>
+        string.IsNullOrWhiteSpace(relativePath)
+            ? string.Empty
+            : relativePath.Replace('\\', '/').Trim('/');
+
+    private static async Task<UpscaledPreflightResult> TryPreflightUpscaledAsync(
         ChapterMergeWriteRequest request,
         ChapterMergePlan plan,
         List<SourceDescriptor> descriptors,
@@ -1448,72 +1574,83 @@ public static class ChapterMergeJournaledWriter
     )
     {
         string upscaledRoot = request.UpscaledLibraryRoot!;
-        bool hasExpectedUpscaledTarget =
-            !string.IsNullOrWhiteSpace(request.ExpectedUpscaledTargetPreHash)
-            || request.ExpectedUpscaledTargetPageCount is int
-            || request.ExpectedUpscaledTargetPageNames is { Count: > 0 };
-        if (
-            hasExpectedUpscaledTarget
-            && (
-                !PathEntryExists(upscaledTargetFullPath)
-                || PathEntryIsSymlink(upscaledTargetFullPath)
-            )
-        )
+        bool hasExpectedUpscaledTarget = HasExpectedUpscaledTarget(request);
+        bool targetPresent = PathEntryExists(upscaledTargetFullPath);
+        bool targetSymlink = PathEntryIsSymlink(upscaledTargetFullPath);
+        if (hasExpectedUpscaledTarget && (!targetPresent || targetSymlink))
         {
             throw new InvalidOperationException(
                 $"Refusing to merge '{upscaledTargetFullPath}': the upscaled target archive validated during planning is missing. No files were changed."
             );
         }
 
+        string? targetPreHash = null;
         List<string>? existingUpscaledPages = null;
-        if (existingMergedTarget)
+        if (existingMergedTarget && (!targetPresent || targetSymlink))
         {
-            if (
-                !PathEntryExists(upscaledTargetFullPath)
-                || PathEntryIsSymlink(upscaledTargetFullPath)
-            )
+            logger.LogInformation(
+                "Downgrading upscaled merge for base {BaseNumber}: existing upscaled merged archive is missing.",
+                plan.BaseChapterNumber
+            );
+            return new UpscaledPreflightResult(BuildUpscaled: false, TargetPreHash: null);
+        }
+
+        if (targetPresent && !targetSymlink)
+        {
+            if (existingMergedTarget && !hasExpectedUpscaledTarget)
             {
-                logger.LogInformation(
-                    "Downgrading upscaled merge for base {BaseNumber}: existing upscaled merged archive is missing.",
-                    plan.BaseChapterNumber
+                // Accepting an unvalidated pre-existing upscaled target would let an archive
+                // swapped after the execution probe be copied into the published merge.
+                throw new InvalidOperationException(
+                    $"Refusing to merge '{upscaledTargetFullPath}': no validated planning facts are available for the pre-existing upscaled target archive. No files were changed."
                 );
-                return false;
             }
 
-            existingUpscaledPages = ReadImagePageNames(upscaledTargetFullPath);
-            int expectedExistingPages = descriptors
-                .Where(d => d.IsExistingMergedMember)
-                .Sum(d => d.OldEnd - d.OldStart + 1);
-            // the existing upscaled archive must cover every existing original part range exactly:
-            // extending appends new pages after the existing archive, so extra or missing pages
-            // would make the staged result fail validation instead of downgrading to a requeue.
-            int requiredExistingPages = descriptors
-                .Where(d => d.IsExistingMergedMember)
-                .Select(d => d.OldEnd + 1)
-                .DefaultIfEmpty(0)
-                .Max();
-            if (
-                existingUpscaledPages.Count != expectedExistingPages
-                || requiredExistingPages != expectedExistingPages
-            )
+            UpscaledTargetValidation validation = await ValidateUpscaledTargetAsync(
+                request,
+                upscaledTargetFullPath,
+                cancellationToken
+            );
+            targetPreHash = validation.PreHash;
+            existingUpscaledPages = validation.Pages;
+
+            if (existingMergedTarget)
             {
-                logger.LogInformation(
-                    "Downgrading upscaled merge for base {BaseNumber}: existing upscaled merged archive page count {Actual} does not match recorded existing ranges ({Expected}).",
-                    plan.BaseChapterNumber,
-                    existingUpscaledPages.Count,
-                    expectedExistingPages
-                );
-                return false;
+                int expectedExistingPages = descriptors
+                    .Where(d => d.IsExistingMergedMember)
+                    .Sum(d => d.OldEnd - d.OldStart + 1);
+                // the existing upscaled archive must cover every existing original part range exactly:
+                // extending appends new pages after the existing archive, so extra or missing pages
+                // would make the staged result fail validation instead of downgrading to a requeue.
+                int requiredExistingPages = descriptors
+                    .Where(d => d.IsExistingMergedMember)
+                    .Select(d => d.OldEnd + 1)
+                    .DefaultIfEmpty(0)
+                    .Max();
+                if (
+                    existingUpscaledPages is null
+                    || existingUpscaledPages.Count != expectedExistingPages
+                    || requiredExistingPages != expectedExistingPages
+                )
+                {
+                    logger.LogInformation(
+                        "Downgrading upscaled merge for base {BaseNumber}: existing upscaled merged archive page count {Actual} does not match recorded existing ranges ({Expected}).",
+                        plan.BaseChapterNumber,
+                        existingUpscaledPages?.Count ?? 0,
+                        expectedExistingPages
+                    );
+                    return new UpscaledPreflightResult(
+                        BuildUpscaled: false,
+                        TargetPreHash: targetPreHash
+                    );
+                }
             }
-        }
-        else if (PathEntryExists(upscaledTargetFullPath))
-        {
-            // A leftover upscaled target without an existing merged row is treated as outdated
-            // content; do not overwrite it as a new upscaled merge. The one safe exception is a
-            // first base-in-place merge whose pre-existing upscaled target is the base member's own
-            // upscaled source: the writer backs it up like the normal target and replaces it, so
-            // rollback can restore it.
-            if (
+            else if (
+                // A leftover upscaled target without an existing merged row is treated as outdated
+                // content; do not overwrite it as a new upscaled merge. The one safe exception is a
+                // first base-in-place merge whose pre-existing upscaled target is the base member's own
+                // upscaled source: the writer backs it up like the normal target and replaces it, so
+                // rollback can restore it.
                 !IsUpscaledInPlaceMemberSource(
                     request,
                     plan,
@@ -1523,20 +1660,11 @@ public static class ChapterMergeJournaledWriter
                 )
             )
             {
-                return false;
+                return new UpscaledPreflightResult(
+                    BuildUpscaled: false,
+                    TargetPreHash: targetPreHash
+                );
             }
-        }
-
-        if (hasExpectedUpscaledTarget && PathEntryExists(upscaledTargetFullPath))
-        {
-            existingUpscaledPages ??= ReadImagePageNames(upscaledTargetFullPath);
-            ValidatePageExpectations(
-                existingUpscaledPages,
-                request.ExpectedUpscaledTargetPageCount,
-                request.ExpectedUpscaledTargetPageNames,
-                upscaledTargetFullPath,
-                "upscaled target archive"
-            );
         }
 
         for (int i = 0; i < descriptors.Count; i++)
@@ -1550,7 +1678,10 @@ public static class ChapterMergeJournaledWriter
             ChapterMergePlannedMember member = descriptor.Member;
             if (string.IsNullOrWhiteSpace(member.RelativePath))
             {
-                return false;
+                return new UpscaledPreflightResult(
+                    BuildUpscaled: false,
+                    TargetPreHash: targetPreHash
+                );
             }
 
             if (
@@ -1560,8 +1691,6 @@ public static class ChapterMergeJournaledWriter
                     out string upscaledSource,
                     out _
                 )
-                || !PathEntryExists(upscaledSource)
-                || PathEntryIsSymlink(upscaledSource)
             )
             {
                 logger.LogInformation(
@@ -1569,7 +1698,49 @@ public static class ChapterMergeJournaledWriter
                     plan.BaseChapterNumber,
                     member.RelativePath
                 );
-                return false;
+                return new UpscaledPreflightResult(
+                    BuildUpscaled: false,
+                    TargetPreHash: targetPreHash
+                );
+            }
+
+            ChapterMergeFileFacts? expectedSourceFact = FindExpectedUpscaledSourceFact(
+                request,
+                member,
+                upscaledSource
+            );
+            if (!PathEntryExists(upscaledSource) || PathEntryIsSymlink(upscaledSource))
+            {
+                if (expectedSourceFact is { Exists: true })
+                {
+                    throw new InvalidOperationException(
+                        $"Refusing to merge '{upscaledSource}': the upscaled source archive validated during planning is missing or is a symbolic link. No files were changed."
+                    );
+                }
+
+                if (PathEntryIsSymlink(upscaledSource))
+                {
+                    throw new InvalidOperationException(
+                        $"Refusing to merge '{upscaledSource}': the upscaled source archive is a symbolic link. No files were changed."
+                    );
+                }
+
+                logger.LogInformation(
+                    "Downgrading upscaled merge for base {BaseNumber}: upscaled part '{RelativePath}' is missing.",
+                    plan.BaseChapterNumber,
+                    member.RelativePath
+                );
+                return new UpscaledPreflightResult(
+                    BuildUpscaled: false,
+                    TargetPreHash: targetPreHash
+                );
+            }
+
+            if (expectedSourceFact is { Exists: false })
+            {
+                throw new InvalidOperationException(
+                    $"Refusing to merge '{upscaledSource}': the upscaled source archive appeared after planning. No files were changed."
+                );
             }
 
             List<string> upscaledPages = ReadImagePageNames(upscaledSource);
@@ -1577,6 +1748,13 @@ public static class ChapterMergeJournaledWriter
                 descriptor.PlannedPart.EndPageIndex - descriptor.PlannedPart.StartPageIndex + 1;
             if (upscaledPages.Count != expectedCount)
             {
+                if (expectedSourceFact is not null)
+                {
+                    throw new InvalidOperationException(
+                        $"Refusing to merge '{upscaledSource}': the upscaled source archive has {upscaledPages.Count} pages but the plan expects {expectedCount}. No files were changed."
+                    );
+                }
+
                 logger.LogInformation(
                     "Downgrading upscaled merge for base {BaseNumber}: upscaled part '{RelativePath}' has {Actual} pages, expected {Expected}.",
                     plan.BaseChapterNumber,
@@ -1584,19 +1762,45 @@ public static class ChapterMergeJournaledWriter
                     upscaledPages.Count,
                     expectedCount
                 );
-                return false;
+                return new UpscaledPreflightResult(
+                    BuildUpscaled: false,
+                    TargetPreHash: targetPreHash
+                );
             }
 
             string hash = await ContentHash.ComputeSha256HexAsync(
                 upscaledSource,
                 cancellationToken
             );
+            if (expectedSourceFact is not null)
+            {
+                if (
+                    !string.IsNullOrWhiteSpace(expectedSourceFact.ContentHash)
+                    && !ContentHash.Matches(expectedSourceFact.ContentHash, hash)
+                )
+                {
+                    throw new InvalidOperationException(
+                        $"Refusing to merge '{upscaledSource}': the upscaled source archive changed after planning (expected hash {expectedSourceFact.ContentHash}, actual {hash}). No files were changed."
+                    );
+                }
+
+                ValidatePageExpectations(
+                    upscaledPages,
+                    expectedSourceFact.PageCount,
+                    expectedSourceFact.PageNames is { Count: > 0 }
+                        ? expectedSourceFact.PageNames
+                        : null,
+                    upscaledSource,
+                    "upscaled source archive"
+                );
+            }
+
             descriptor.UpscaledSourceFullPath = upscaledSource;
             descriptor.UpscaledContentHash = hash;
             descriptor.UpscaledImageCount = upscaledPages.Count;
         }
 
-        return true;
+        return new UpscaledPreflightResult(BuildUpscaled: true, TargetPreHash: targetPreHash);
     }
 
     private static bool IsUpscaledInPlaceMemberSource(

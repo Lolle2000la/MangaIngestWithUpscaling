@@ -1239,6 +1239,54 @@ public class ChapterMergeJournalTests : IDisposable
 
     [Fact]
     [Trait("Category", "Unit")]
+    public void JournalPathPatch_UsesPlatformPathComparerForCaseVariantPaths()
+    {
+        string existing = Path.Combine(_seriesDir, "Chapter 1.cbz");
+        string variant = ToggleAsciiCase(existing);
+        Assert.NotEqual(existing, variant);
+
+        IReadOnlyList<string> removed = ChapterMergeJournal.PatchJournalPathsForTest(
+            [existing],
+            variant,
+            added: false
+        );
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Empty(removed);
+        }
+        else
+        {
+            Assert.Equal([existing], removed);
+        }
+
+        IReadOnlyList<string> added = ChapterMergeJournal.PatchJournalPathsForTest(
+            [existing],
+            variant,
+            added: true
+        );
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Single(added);
+        }
+        else
+        {
+            Assert.Equal(2, added.Count);
+            Assert.Contains(existing, added);
+            Assert.Contains(variant, added);
+        }
+    }
+
+    private static string ToggleAsciiCase(string value) =>
+        string.Concat(
+            value.Select(c =>
+                char.IsLetter(c)
+                    ? (char.IsUpper(c) ? char.ToLowerInvariant(c) : char.ToUpperInvariant(c))
+                    : c
+            )
+        );
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public async Task JournalMutation_AdvancesGenerationBeforeFilesystemChange_InvalidatesRacingCacheHit()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
