@@ -260,12 +260,21 @@ public partial class LibraryIntegrityChecker(
             return false;
         }
 
-        (bool mergeRecoveryChanged, _) = await RecoverPendingMergeJournalsForLibraryAsync(
-            library,
-            "library scan",
-            ct,
-            scanCache
-        );
+        (bool mergeRecoveryChanged, bool mergeRecoveryNeedsAttention) =
+            await RecoverPendingMergeJournalsForLibraryAsync(
+                library,
+                "library scan",
+                ct,
+                scanCache
+            );
+        if (mergeRecoveryNeedsAttention)
+        {
+            // Pending journal recovery needs attention: fail closed before any legacy cleanup,
+            // chapter repair, missing-row commit or orphan adoption can mutate this scope.
+            EmitPreservedLegacyPartialWarnings(library, scanCache);
+            return mergeRecoveryChanged;
+        }
+
         bool legacyPartialsChanged = await CleanupBrokenLegacyPartialsAsync(library, scanCache, ct);
 
         // Parallelize per-chapter within the library using fresh DbContexts per task
@@ -417,16 +426,25 @@ public partial class LibraryIntegrityChecker(
             return false;
         }
 
-        bool mergeRecoveryChanged = library is null
-            ? false
-            : (
+        bool mergeRecoveryChanged = false;
+        bool mergeRecoveryNeedsAttention = false;
+        if (library is not null)
+        {
+            (mergeRecoveryChanged, mergeRecoveryNeedsAttention) =
                 await RecoverPendingMergeJournalsForLibraryAsync(
                     library,
                     $"manga scan of '{manga.PrimaryTitle}'",
                     ct,
                     scanCache
-                )
-            ).Changed;
+                );
+        }
+
+        if (mergeRecoveryNeedsAttention)
+        {
+            // Fail closed before chapter checks, missing-row commits or orphan adoption can mutate
+            // anything in this manga's scope.
+            return mergeRecoveryChanged;
+        }
 
         int totalChapters = await dbContext
             .Chapters.Where(c => c.MangaId == manga.Id)
@@ -547,15 +565,26 @@ public partial class LibraryIntegrityChecker(
                 return true; // Root refusal/unavailability needs attention and must not mutate anything
             }
 
-            bool mergeRecoveryChanged =
-                library is not null
-                && await RecoverPendingMergeJournalsForChapterAsync(
-                    chapter,
-                    library,
-                    $"chapter scan of '{chapter.FileName}'",
-                    cancellationToken ?? CancellationToken.None,
-                    scanCache
-                );
+            bool mergeRecoveryChanged = false;
+            bool mergeRecoveryNeedsAttention = false;
+            if (library is not null)
+            {
+                (mergeRecoveryChanged, mergeRecoveryNeedsAttention) =
+                    await RecoverPendingMergeJournalsForChapterAsync(
+                        chapter,
+                        library,
+                        $"chapter scan of '{chapter.FileName}'",
+                        cancellationToken ?? CancellationToken.None,
+                        scanCache
+                    );
+            }
+
+            if (mergeRecoveryNeedsAttention)
+            {
+                // Fail closed before original/upscaled repair, missing-row commits or orphan
+                // reconciliation can mutate this chapter's scope.
+                return mergeRecoveryChanged;
+            }
 
             var origIntegrity = await CheckOriginalIntegrity(chapter, cancellationToken, scanCache);
             bool missingCommitChanged = false;
@@ -736,7 +765,10 @@ public partial class LibraryIntegrityChecker(
     ///     present no recursive walk of the library root happens; when one is present the normal
     ///     library-scoped recovery runs under the library mutation gate.
     /// </summary>
-    private async Task<bool> RecoverPendingMergeJournalsForChapterAsync(
+    private async Task<(
+        bool Changed,
+        bool NeedsAttention
+    )> RecoverPendingMergeJournalsForChapterAsync(
         Chapter chapter,
         Library library,
         string scanScope,
@@ -777,16 +809,15 @@ public partial class LibraryIntegrityChecker(
         );
         if (!anyJournal)
         {
-            return false;
+            return (false, false);
         }
 
-        (bool changed, _) = await RecoverPendingMergeJournalsForLibraryAsync(
+        return await RecoverPendingMergeJournalsForLibraryAsync(
             library,
             scanScope,
             cancellationToken,
             scanCache
         );
-        return changed;
     }
 
     /// <summary>

@@ -154,6 +154,130 @@ public class ChapterMergeRevertReliabilityTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
+    public async Task Revert_LegacyOutOfOrderPartsWithEmptyPageNames_RestoresPagesInPageRangeOrder()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Manga manga;
+        Chapter mergedRow;
+        await using (ApplicationDbContext setup = await _database.CreateContextAsync(ct))
+        {
+            var library = new Library
+            {
+                Name = "Library",
+                NotUpscaledLibraryPath = _notUpscaledRoot,
+                MergeChapterParts = true,
+            };
+            manga = new Manga
+            {
+                PrimaryTitle = "Test Manga",
+                Library = library,
+                MergeChapterParts = true,
+            };
+            setup.Libraries.Add(library);
+            setup.MangaSeries.Add(manga);
+            mergedRow = new Chapter
+            {
+                FileName = "Chapter 20.cbz",
+                RelativePath = Path.Combine("Test Manga", "Chapter 20.cbz"),
+                Manga = manga,
+            };
+            setup.Chapters.Add(mergedRow);
+            await setup.SaveChangesAsync(ct);
+            setup.MergedChapterInfos.Add(
+                new MergedChapterInfo
+                {
+                    ChapterId = mergedRow.Id,
+                    MergedChapterNumber = "20",
+                    OriginalParts =
+                    [
+                        new OriginalChapterPart
+                        {
+                            FileName = "Chapter 20.cbz",
+                            ChapterNumber = "20",
+                            PageNames = [],
+                            StartPageIndex = 0,
+                            EndPageIndex = 0,
+                            OriginalRelativePath = Path.Combine("Test Manga", "Chapter 20.cbz"),
+                        },
+                        new OriginalChapterPart
+                        {
+                            FileName = "Chapter 20.2.cbz",
+                            ChapterNumber = "20.2",
+                            PageNames = [],
+                            StartPageIndex = 1,
+                            EndPageIndex = 1,
+                            OriginalRelativePath = Path.Combine("Test Manga", "Chapter 20.2.cbz"),
+                        },
+                        new OriginalChapterPart
+                        {
+                            FileName = "Chapter 20.1.cbz",
+                            ChapterNumber = "20.1",
+                            PageNames = [],
+                            StartPageIndex = 2,
+                            EndPageIndex = 2,
+                            OriginalRelativePath = Path.Combine("Test Manga", "Chapter 20.1.cbz"),
+                        },
+                    ],
+                }
+            );
+            await setup.SaveChangesAsync(ct);
+        }
+
+        string seriesDir = Path.Combine(_notUpscaledRoot, "Test Manga");
+        byte[] pageA = Encoding.UTF8.GetBytes("page-for-base");
+        byte[] pageB = Encoding.UTF8.GetBytes("page-for-20-2");
+        byte[] pageC = Encoding.UTF8.GetBytes("page-for-20-1");
+        string mergedPath = Path.Combine(seriesDir, "Chapter 20.cbz");
+        CreateCbz(
+            mergedPath,
+            [("0000.png", pageA), ("0001.png", pageB), ("0002.png", pageC)],
+            "<ComicInfo><Series>Test Manga</Series><Number>20</Number></ComicInfo>"
+        );
+
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        Chapter loaded = await db
+            .Chapters.Include(c => c.Manga)
+                .ThenInclude(m => m.Library)
+            .SingleAsync(c => c.Id == mergedRow.Id, ct);
+        ChapterMergeRevertService revertService = CreateRevertService(
+            db,
+            new MetadataHandlingService(
+                NullLogger<MetadataHandlingService>.Instance,
+                new GenericFileSystem()
+            ),
+            Substitute.For<ITaskQueue>()
+        );
+
+        List<Chapter> restored = await revertService.RevertMergedChapterAsync(loaded, ct);
+
+        Assert.Equal(
+            ["Chapter 20.cbz", "Chapter 20.2.cbz", "Chapter 20.1.cbz"],
+            restored.Select(chapter => chapter.FileName)
+        );
+        AssertCbz(Path.Combine(seriesDir, "Chapter 20.2.cbz"), [("0000.png", pageB)], null);
+        AssertCbz(Path.Combine(seriesDir, "Chapter 20.1.cbz"), [("0000.png", pageC)], null);
+        AssertCbz(Path.Combine(seriesDir, "Chapter 20.cbz"), [("0000.png", pageA)], null);
+
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        List<Chapter> rows = await verify
+            .Chapters.Where(c => c.MangaId == manga.Id)
+            .OrderBy(c => c.FileName)
+            .ToListAsync(ct);
+        Assert.Equal(
+            ["Chapter 20.1.cbz", "Chapter 20.2.cbz", "Chapter 20.cbz"],
+            rows.Select(row => row.FileName)
+        );
+        Assert.All(rows, row =>
+        {
+            Assert.Equal(Path.Combine("Test Manga", row.FileName), row.RelativePath);
+        });
+        Assert.False(
+            await verify.MergedChapterInfos.AnyAsync(m => m.Chapter.MangaId == manga.Id, ct)
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
     public async Task MergeThenRevert_BaseInPlaceMerge_RestoresBaseAndPartAtMergedPath()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;

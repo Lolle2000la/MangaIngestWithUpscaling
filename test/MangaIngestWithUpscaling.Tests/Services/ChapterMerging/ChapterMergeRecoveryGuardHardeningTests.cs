@@ -3760,8 +3760,18 @@ public class ChapterMergeRecoveryGuardHardeningTests : IAsyncDisposable
         string restoredUpscaledHash,
         string restoredPartHash,
         ChapterMergeJournalPhase phase
-    ) =>
-        new()
+    )
+    {
+        string upscaledRestoredPartPath = Path.Combine(
+            Path.GetDirectoryName(upscaledTargetPath)!,
+            "Chapter 20.2.cbz"
+        );
+        Directory.CreateDirectory(Path.GetDirectoryName(upscaledRestoredPartPath)!);
+        File.WriteAllText(upscaledRestoredPartPath, "restored-upscaled-part");
+        string upscaledRestoredPartHash = ContentHash.ComputeSha256Hex(
+            Encoding.UTF8.GetBytes("restored-upscaled-part")
+        );
+        return new ChapterMergeJournalRecord
         {
             OperationId = operationId,
             Kind = ChapterMergeJournalKind.Revert,
@@ -3812,6 +3822,17 @@ public class ChapterMergeRecoveryGuardHardeningTests : IAsyncDisposable
                         Role = "RestoredPart",
                     },
                 ],
+                RestoredUpscaledParts =
+                [
+                    new ChapterMergeJournalConsumedFile
+                    {
+                        FullPath = upscaledRestoredPartPath,
+                        RelativePath = Path.Combine("Test Manga", "Chapter 20.2.cbz"),
+                        ContentHash = upscaledRestoredPartHash,
+                        Role = "RestoredUpscaledPart",
+                        IsUpscaled = true,
+                    },
+                ],
                 StagingTempPaths = [],
                 UpscaledMergedArchivePath = upscaledTargetPath,
                 UpscaledMergedArchiveHash = mergedUpscaledHash,
@@ -3821,6 +3842,7 @@ public class ChapterMergeRecoveryGuardHardeningTests : IAsyncDisposable
             },
             Phase = phase,
         };
+    }
 
     private bool TryCreateContainedSeriesSymlink(out string realSeriesDir, out string seriesDir)
     {

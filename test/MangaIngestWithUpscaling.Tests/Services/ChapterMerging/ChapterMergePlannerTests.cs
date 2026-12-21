@@ -1408,4 +1408,104 @@ public class ChapterMergePlannerTests
         Assert.NotEqual(legacy, withHash);
         Assert.NotEqual(legacy.GetHashCode(), withHash.GetHashCode());
     }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void CreatePlan_LegacyEmptyPageNames_ExtendsAndPopulatesPreservedArchiveNames()
+    {
+        const string mergedRelative = "Series/Chapter 20.cbz";
+        const string part13Relative = "Series/Chapter 20.3.cbz";
+        var existing = new ChapterMergeExistingMerged
+        {
+            MergedChapterInfoId = 1,
+            ChapterId = 10,
+            FileName = "Chapter 20.cbz",
+            RelativePath = mergedRelative,
+            MergedChapterNumber = "20",
+            OriginalParts =
+            [
+                Part("Chapter 20.1.cbz", "20.1", 0, 1, [], "Series/Chapter 20.1.cbz", 1),
+                Part("Chapter 20.2.cbz", "20.2", 2, 2, [], "Series/Chapter 20.2.cbz", 2),
+            ],
+        };
+        var snapshot = new ChapterMergeSnapshot
+        {
+            PrimaryTitle = "Series",
+            LibraryRoot = LibraryRoot,
+            Chapters = [Row(3, "Chapter 20.3.cbz", part13Relative)],
+            ExistingMerged = [existing],
+            FileFacts = new Dictionary<string, ChapterMergeFileFacts>
+            {
+                [part13Relative] = Facts(part13Relative, "n1.png"),
+                [mergedRelative] = new()
+                {
+                    RelativePath = mergedRelative,
+                    Exists = true,
+                    IsValidArchive = true,
+                    PageNames = ["p1.jpg", "p2.jpg", "p3.jpg"],
+                    PageCount = 3,
+                },
+            },
+        };
+
+        ChapterMergePlan plan = Assert.Single(Plan(snapshot, operationId: "op-legacy").Plans);
+
+        Assert.Equal(ChapterMergePlanAction.ExtendExistingMerged, plan.Action);
+        Assert.Equal(["p1.jpg", "p2.jpg"], plan.ResultingOriginalParts[0].PageNames);
+        Assert.Equal(["p3.jpg"], plan.ResultingOriginalParts[1].PageNames);
+        Assert.Equal(["n1.png"], plan.ResultingOriginalParts[2].PageNames);
+        Assert.Equal(["p1.jpg", "p2.jpg", "p3.jpg", "0001.png"], plan.ExpectedMergedPageNames);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void CreatePlan_LegacyEmptyPageNames_RebuildsWithCanonicalNames()
+    {
+        const string mergedRelative = "Series/Chapter 20.cbz";
+        const string part11Relative = "Series/Chapter 20.1.cbz";
+        var existing = new ChapterMergeExistingMerged
+        {
+            MergedChapterInfoId = 1,
+            ChapterId = 10,
+            FileName = "Chapter 20.cbz",
+            RelativePath = mergedRelative,
+            MergedChapterNumber = "20",
+            OriginalParts =
+            [
+                Part("Chapter 20.2.cbz", "20.2", 0, 0, [], "Series/Chapter 20.2.cbz", 2),
+                Part("Chapter 20.3.cbz", "20.3", 1, 1, [], "Series/Chapter 20.3.cbz", 3),
+            ],
+        };
+        var snapshot = new ChapterMergeSnapshot
+        {
+            PrimaryTitle = "Series",
+            LibraryRoot = LibraryRoot,
+            Chapters = [Row(1, "Chapter 20.1.cbz", part11Relative)],
+            ExistingMerged = [existing],
+            FileFacts = new Dictionary<string, ChapterMergeFileFacts>
+            {
+                [part11Relative] = Facts(part11Relative, "x.jpg"),
+                [mergedRelative] = new()
+                {
+                    RelativePath = mergedRelative,
+                    Exists = true,
+                    IsValidArchive = true,
+                    PageNames = ["p2.png", "p3.png"],
+                    PageCount = 2,
+                },
+            },
+        };
+
+        ChapterMergePlan plan = Assert.Single(Plan(snapshot).Plans);
+
+        Assert.Equal(ChapterMergePlanAction.RebuildExistingMerged, plan.Action);
+        Assert.Equal(
+            ["Chapter 20.1.cbz", "Chapter 20.2.cbz", "Chapter 20.3.cbz"],
+            plan.ResultingOriginalParts.Select(part => part.FileName)
+        );
+        Assert.Equal(["x.jpg"], plan.ResultingOriginalParts[0].PageNames);
+        Assert.Equal(["0001.png"], plan.ResultingOriginalParts[1].PageNames);
+        Assert.Equal(["0002.png"], plan.ResultingOriginalParts[2].PageNames);
+        Assert.Equal(["0000.jpg", "0001.png", "0002.png"], plan.ExpectedMergedPageNames);
+    }
 }

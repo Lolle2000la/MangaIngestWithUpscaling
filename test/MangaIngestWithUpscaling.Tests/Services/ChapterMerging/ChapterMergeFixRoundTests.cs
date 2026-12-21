@@ -123,6 +123,18 @@ public class ChapterMergeFixRoundTests : IAsyncDisposable
                 TargetPreExisted = true,
                 TargetPreHash = mergedHash,
                 TargetPostHash = mergedHash,
+                ResultingOriginalParts =
+                [
+                    new OriginalChapterPart
+                    {
+                        FileName = "Chapter 20.1.cbz",
+                        ChapterNumber = "20.1",
+                        PageNames = ["0000.png"],
+                        StartPageIndex = 0,
+                        EndPageIndex = 0,
+                        OriginalRelativePath = Path.Combine("Test Manga", "Chapter 20.1.cbz"),
+                    },
+                ],
                 Revert = new ChapterMergeJournalRevertFiles
                 {
                     RestoredParts =
@@ -130,6 +142,9 @@ public class ChapterMergeFixRoundTests : IAsyncDisposable
                         new ChapterMergeJournalConsumedFile
                         {
                             FullPath = restoredPath,
+                            ContentHash = ContentHash.ComputeSha256Hex(
+                                Encoding.UTF8.GetBytes("restored-part")
+                            ),
                             Role = "RestoredPart",
                         },
                     ],
@@ -145,6 +160,16 @@ public class ChapterMergeFixRoundTests : IAsyncDisposable
             .MangaSeries.Include(m => m.Library)
             .Include(m => m.Chapters)
             .SingleAsync(m => m.Id == manga.Id, ct);
+
+        await using (ApplicationDbContext timestampDb = await _database.CreateContextAsync(ct))
+        {
+            Chapter restoredRow = await timestampDb.Chapters.SingleAsync(
+                c => c.FileName == "Chapter 20.1.cbz" && c.MangaId == manga.Id,
+                ct
+            );
+            restoredRow.CreatedAt = DateTime.UtcNow;
+            await timestampDb.SaveChangesAsync(ct);
+        }
 
         await coordinator.ProcessExistingChapterPartsForMergingAsync(loaded, ct);
 
@@ -402,10 +427,25 @@ public class ChapterMergeFixRoundTests : IAsyncDisposable
         Directory.CreateDirectory(upscaledSeriesDir);
         string merged = Path.Combine(seriesDir, "Chapter 20.cbz");
         string upscaledMerged = Path.Combine(upscaledSeriesDir, "Chapter 20.cbz");
+        string restoredNormal1 = Path.Combine(seriesDir, "Chapter 20.1.cbz");
+        string restoredNormal2 = Path.Combine(seriesDir, "Chapter 20.2.cbz");
         string restoredUpscaled = Path.Combine(upscaledSeriesDir, "Chapter 20.1.cbz");
         string mergedHash = await WriteTextAndHashAsync(merged, "merged", ct);
         string upscaledHash = await WriteTextAndHashAsync(upscaledMerged, "upscaled-merged", ct);
+        string restoredNormal1Hash = await WriteTextAndHashAsync(
+            restoredNormal1,
+            "restored-normal-1",
+            ct
+        );
+        string restoredNormal2Hash = await WriteTextAndHashAsync(
+            restoredNormal2,
+            "restored-normal-2",
+            ct
+        );
         await File.WriteAllTextAsync(restoredUpscaled, "upscaled-part", ct);
+        string restoredUpscaledHash = ContentHash.ComputeSha256Hex(
+            Encoding.UTF8.GetBytes("upscaled-part")
+        );
         string journalPath = ChapterMergeJournal.GetJournalPath(merged, "revertpreserve");
         await ChapterMergeJournal.WriteAsync(
             journalPath,
@@ -420,8 +460,57 @@ public class ChapterMergeFixRoundTests : IAsyncDisposable
                 TargetPreExisted = true,
                 TargetPreHash = mergedHash,
                 TargetPostHash = mergedHash,
+                ResultingOriginalParts =
+                [
+                    new OriginalChapterPart
+                    {
+                        FileName = "Chapter 20.1.cbz",
+                        ChapterNumber = "20.1",
+                        PageNames = ["0000.png"],
+                        StartPageIndex = 0,
+                        EndPageIndex = 0,
+                        OriginalRelativePath = Path.Combine("Test Manga", "Chapter 20.1.cbz"),
+                    },
+                    new OriginalChapterPart
+                    {
+                        FileName = "Chapter 20.2.cbz",
+                        ChapterNumber = "20.2",
+                        PageNames = ["0001.png"],
+                        StartPageIndex = 1,
+                        EndPageIndex = 1,
+                        OriginalRelativePath = Path.Combine("Test Manga", "Chapter 20.2.cbz"),
+                    },
+                ],
                 Revert = new ChapterMergeJournalRevertFiles
                 {
+                    RestoredParts =
+                    [
+                        new ChapterMergeJournalConsumedFile
+                        {
+                            FullPath = restoredNormal1,
+                            RelativePath = Path.Combine("Test Manga", "Chapter 20.1.cbz"),
+                            ContentHash = restoredNormal1Hash,
+                            Role = "RestoredPart",
+                        },
+                        new ChapterMergeJournalConsumedFile
+                        {
+                            FullPath = restoredNormal2,
+                            RelativePath = Path.Combine("Test Manga", "Chapter 20.2.cbz"),
+                            ContentHash = restoredNormal2Hash,
+                            Role = "RestoredPart",
+                        },
+                    ],
+                    RestoredUpscaledParts =
+                    [
+                        new ChapterMergeJournalConsumedFile
+                        {
+                            FullPath = restoredUpscaled,
+                            RelativePath = Path.Combine("Test Manga", "Chapter 20.1.cbz"),
+                            ContentHash = restoredUpscaledHash,
+                            Role = "RestoredUpscaledPart",
+                            IsUpscaled = true,
+                        },
+                    ],
                     UpscaledMergedArchivePath = upscaledMerged,
                     UpscaledMergedArchiveHash = upscaledHash,
                 },
@@ -2837,11 +2926,27 @@ public class ChapterMergeFixRoundTests : IAsyncDisposable
         Directory.CreateDirectory(seriesDir);
         Directory.CreateDirectory(upscaledSeriesDir);
         string targetPath = Path.Combine(seriesDir, "Chapter 20.cbz");
+        string restoredNormalPath1 = Path.Combine(seriesDir, "Chapter 20.1.cbz");
+        string restoredNormalPath2 = Path.Combine(seriesDir, "Chapter 20.2.cbz");
         string restoredUpscaledPath = Path.Combine(upscaledSeriesDir, "Chapter 20.1.cbz");
+        string restoredNormalHash1 = await WriteTextAndHashAsync(
+            restoredNormalPath1,
+            "normal-part-1",
+            ct
+        );
+        string restoredNormalHash2 = await WriteTextAndHashAsync(
+            restoredNormalPath2,
+            "normal-part-2",
+            ct
+        );
         CreateCbz(
             restoredUpscaledPath,
             [("0001.png", Encoding.UTF8.GetBytes("upscaled-page"))],
             "<ComicInfo><Number>20.1</Number></ComicInfo>"
+        );
+        string restoredUpscaledHash = await ContentHash.ComputeSha256HexAsync(
+            restoredUpscaledPath,
+            ct
         );
         string journalPath = ChapterMergeJournal.GetJournalPath(targetPath, "revertdispatch");
         await ChapterMergeJournal.WriteAsync(
@@ -2858,6 +2963,58 @@ public class ChapterMergeFixRoundTests : IAsyncDisposable
                 TargetPreExisted = true,
                 TargetPreHash = "missing-before-revert",
                 TargetPostHash = "missing-before-revert",
+                ResultingOriginalParts =
+                [
+                    new OriginalChapterPart
+                    {
+                        FileName = "Chapter 20.1.cbz",
+                        ChapterNumber = "20.1",
+                        PageNames = ["0000.png"],
+                        StartPageIndex = 0,
+                        EndPageIndex = 0,
+                        OriginalRelativePath = Path.Combine("Test Manga", "Chapter 20.1.cbz"),
+                    },
+                    new OriginalChapterPart
+                    {
+                        FileName = "Chapter 20.2.cbz",
+                        ChapterNumber = "20.2",
+                        PageNames = ["0001.png"],
+                        StartPageIndex = 1,
+                        EndPageIndex = 1,
+                        OriginalRelativePath = Path.Combine("Test Manga", "Chapter 20.2.cbz"),
+                    },
+                ],
+                Revert = new ChapterMergeJournalRevertFiles
+                {
+                    RestoredParts =
+                    [
+                        new ChapterMergeJournalConsumedFile
+                        {
+                            FullPath = restoredNormalPath1,
+                            RelativePath = Path.Combine("Test Manga", "Chapter 20.1.cbz"),
+                            ContentHash = restoredNormalHash1,
+                            Role = "RestoredPart",
+                        },
+                        new ChapterMergeJournalConsumedFile
+                        {
+                            FullPath = restoredNormalPath2,
+                            RelativePath = Path.Combine("Test Manga", "Chapter 20.2.cbz"),
+                            ContentHash = restoredNormalHash2,
+                            Role = "RestoredPart",
+                        },
+                    ],
+                    RestoredUpscaledParts =
+                    [
+                        new ChapterMergeJournalConsumedFile
+                        {
+                            FullPath = restoredUpscaledPath,
+                            RelativePath = Path.Combine("Test Manga", "Chapter 20.1.cbz"),
+                            ContentHash = restoredUpscaledHash,
+                            Role = "RestoredUpscaledPart",
+                            IsUpscaled = true,
+                        },
+                    ],
+                },
                 PostCommit = new ChapterMergeJournalPostCommitActions
                 {
                     UpscalerProfileId = profile.Id,
@@ -3902,7 +4059,9 @@ public class ChapterMergeFixRoundTests : IAsyncDisposable
         string seriesDir = Path.Combine(_notUpscaledRoot, "Test Manga");
         Directory.CreateDirectory(seriesDir);
         string mergedPath = Path.Combine(seriesDir, "Chapter 20.cbz");
+        string restoredPath = Path.Combine(seriesDir, "Chapter 20.1.cbz");
         string mergedHash = await WriteTextAndHashAsync(mergedPath, "aliased-merged", ct);
+        string restoredHash = await WriteTextAndHashAsync(restoredPath, "restored-part", ct);
         string journalPath = ChapterMergeJournal.GetJournalPath(mergedPath, "missingpreserve");
         await ChapterMergeJournal.WriteAsync(
             journalPath,
@@ -3914,13 +4073,53 @@ public class ChapterMergeFixRoundTests : IAsyncDisposable
                 TargetChapterId = 999999,
                 LibraryRoot = _notUpscaledRoot,
                 TargetFullPath = mergedPath,
+                TargetRelativePath = Path.Combine("Test Manga", "Chapter 20.cbz"),
                 TargetPreExisted = true,
                 TargetPreHash = mergedHash,
                 TargetPostHash = mergedHash,
+                ResultingOriginalParts =
+                [
+                    new OriginalChapterPart
+                    {
+                        FileName = "Chapter 20.1.cbz",
+                        ChapterNumber = "20.1",
+                        PageNames = ["0000.png"],
+                        StartPageIndex = 0,
+                        EndPageIndex = 0,
+                        OriginalRelativePath = Path.Combine("Test Manga", "Chapter 20.1.cbz"),
+                    },
+                ],
+                Revert = new ChapterMergeJournalRevertFiles
+                {
+                    RestoredParts =
+                    [
+                        new ChapterMergeJournalConsumedFile
+                        {
+                            FullPath = restoredPath,
+                            RelativePath = Path.Combine("Test Manga", "Chapter 20.1.cbz"),
+                            ContentHash = restoredHash,
+                            Role = "RestoredPart",
+                        },
+                    ],
+                },
                 Phase = ChapterMergeJournalPhase.DbCommitted,
             },
             ct
         );
+
+        await using (ApplicationDbContext restored = await _database.CreateContextAsync(ct))
+        {
+            Manga restoredManga = await restored.MangaSeries.SingleAsync(m => m.Id == manga.Id, ct);
+            restored.Chapters.Add(
+                new Chapter
+                {
+                    FileName = "Chapter 20.1.cbz",
+                    RelativePath = Path.Combine("Test Manga", "Chapter 20.1.cbz"),
+                    Manga = restoredManga,
+                }
+            );
+            await restored.SaveChangesAsync(ct);
+        }
 
         await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
         ChapterMergePendingRecoverySummary summary =
@@ -4448,6 +4647,12 @@ public class ChapterMergeFixRoundTests : IAsyncDisposable
         string seriesDir = Path.Combine(_notUpscaledRoot, "Test Manga");
         Directory.CreateDirectory(seriesDir);
         string targetPath = Path.Combine(seriesDir, "Chapter 20.cbz");
+        string restoredPartPath = Path.Combine(seriesDir, "Chapter 20.1.cbz");
+        string restoredPartHash = await WriteTextAndHashAsync(
+            restoredPartPath,
+            "restored-missing-part",
+            ct
+        );
         string journalPath = ChapterMergeJournal.GetJournalPath(targetPath, "replayrevert");
         await ChapterMergeJournal.WriteAsync(
             journalPath,
@@ -4463,6 +4668,31 @@ public class ChapterMergeFixRoundTests : IAsyncDisposable
                 TargetPreExisted = true,
                 TargetPreHash = "missing-before",
                 TargetPostHash = "missing-before",
+                ResultingOriginalParts =
+                [
+                    new OriginalChapterPart
+                    {
+                        FileName = "Chapter 20.1.cbz",
+                        ChapterNumber = "20.1",
+                        PageNames = ["0000.png"],
+                        StartPageIndex = 0,
+                        EndPageIndex = 0,
+                        OriginalRelativePath = Path.Combine("Test Manga", "Chapter 20.1.cbz"),
+                    },
+                ],
+                Revert = new ChapterMergeJournalRevertFiles
+                {
+                    RestoredParts =
+                    [
+                        new ChapterMergeJournalConsumedFile
+                        {
+                            FullPath = restoredPartPath,
+                            RelativePath = Path.Combine("Test Manga", "Chapter 20.1.cbz"),
+                            ContentHash = restoredPartHash,
+                            Role = "RestoredPart",
+                        },
+                    ],
+                },
                 PostCommit = new ChapterMergeJournalPostCommitActions
                 {
                     UpscalerProfileId = profile.Id,
@@ -4472,6 +4702,12 @@ public class ChapterMergeFixRoundTests : IAsyncDisposable
             },
             ct
         );
+        await using (ApplicationDbContext timestampDb = await _database.CreateContextAsync(ct))
+        {
+            Chapter row = await timestampDb.Chapters.SingleAsync(c => c.Id == missingPart.Id, ct);
+            row.CreatedAt = DateTime.UtcNow;
+            await timestampDb.SaveChangesAsync(ct);
+        }
 
         var services = new ServiceCollection();
         services.AddSingleton(_database);

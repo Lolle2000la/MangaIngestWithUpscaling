@@ -763,6 +763,199 @@ public class ChapterMergeJournalIntegrityTests : IAsyncDisposable
         );
     }
 
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CheckIntegrity_Library_WithNeedsAttentionJournal_SkipsLegacyPartialCleanupAndReturnsEarly()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using ApplicationDbContext seed = await _database.CreateContextAsync(ct);
+        var library = new Library
+        {
+            Name = "Lib",
+            NotUpscaledLibraryPath = _notUpscaledRoot,
+            IngestPaths = [new LibraryIngestPath { Path = _notUpscaledRoot }],
+        };
+        var manga = new Manga { PrimaryTitle = "Test Series", Library = library };
+        seed.Libraries.Add(library);
+        seed.MangaSeries.Add(manga);
+        await seed.SaveChangesAsync(ct);
+
+        string seriesDir = Path.Combine(_notUpscaledRoot, "Test Series");
+        Directory.CreateDirectory(seriesDir);
+        string canonical = Path.Combine(seriesDir, "Ch1.cbz");
+        CreateCbz(canonical, [("0001.png", "page"u8.ToArray())]);
+        byte[] canonicalBytes = await File.ReadAllBytesAsync(canonical, ct);
+        string legacyPartial = Path.Combine(
+            seriesDir,
+            "Ch1.part-39118daa238c46e1a56fd368d89d1a76.cbz"
+        );
+        byte[] brokenBytes = [0x50, 0x4B, 0x03, 0x04, 0x00];
+        await File.WriteAllBytesAsync(legacyPartial, brokenBytes, ct);
+        string target = Path.Combine(seriesDir, "Chapter 30.cbz");
+        string journal = await WriteUnresolvedMergeJournalAsync(target, ct);
+
+        SetupFoundChapters(_notUpscaledRoot);
+        await using ApplicationDbContext ctx = await _database.CreateContextAsync(ct);
+        var logger = new RecordingLogger<LibraryIntegrityChecker>();
+        LibraryIntegrityChecker checker = CreateChecker(ctx, logger);
+        bool changed = await checker.CheckIntegrity(library, ct);
+
+        Assert.False(changed);
+        Assert.True(File.Exists(legacyPartial));
+        Assert.Equal(brokenBytes, await File.ReadAllBytesAsync(legacyPartial, ct));
+        Assert.Equal(canonicalBytes, await File.ReadAllBytesAsync(canonical, ct));
+        Assert.True(File.Exists(target));
+        Assert.True(File.Exists(journal));
+        Assert.Contains(logger.Entries, entry =>
+            entry.Level == LogLevel.Warning
+            && entry.Message.Contains("needs attention", StringComparison.OrdinalIgnoreCase)
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CheckIntegrity_Manga_WithNeedsAttentionJournal_PreservesMissingChapterRowAndJournal()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        int mangaId;
+        int chapterId;
+        await using (ApplicationDbContext seed = await _database.CreateContextAsync(ct))
+        {
+            var library = new Library
+            {
+                Name = "Lib",
+                NotUpscaledLibraryPath = _notUpscaledRoot,
+                IngestPaths = [new LibraryIngestPath { Path = _notUpscaledRoot }],
+            };
+            var manga = new Manga
+            {
+                PrimaryTitle = "Test Series",
+                Library = library,
+                MergeChapterParts = true,
+            };
+            var missingChapter = new Chapter
+            {
+                FileName = "Chapter 99.cbz",
+                RelativePath = Path.Combine("Test Series", "Chapter 99.cbz"),
+                Manga = manga,
+            };
+            seed.Libraries.Add(library);
+            seed.MangaSeries.Add(manga);
+            seed.Chapters.Add(missingChapter);
+            await seed.SaveChangesAsync(ct);
+            mangaId = manga.Id;
+            chapterId = missingChapter.Id;
+        }
+
+        string seriesDir = Path.Combine(_notUpscaledRoot, "Test Series");
+        Directory.CreateDirectory(seriesDir);
+        string target = Path.Combine(seriesDir, "Chapter 30.cbz");
+        byte[] targetBytes = "unresolved-target"u8.ToArray();
+        await File.WriteAllBytesAsync(target, targetBytes, ct);
+        string journal = await WriteUnresolvedMergeJournalAsync(target, ct);
+
+        await using ApplicationDbContext ctx = await _database.CreateContextAsync(ct);
+        Manga loaded = await ctx
+            .MangaSeries.Include(m => m.Library)
+            .Include(m => m.Chapters)
+            .SingleAsync(m => m.Id == mangaId, ct);
+        var logger = new RecordingLogger<LibraryIntegrityChecker>();
+        LibraryIntegrityChecker checker = CreateChecker(ctx, logger);
+
+        bool changed = await checker.CheckIntegrity(loaded, ct);
+
+        Assert.False(changed);
+        Assert.True(await ctx.Chapters.AnyAsync(c => c.Id == chapterId, ct));
+        Assert.True(File.Exists(journal));
+        Assert.True(File.Exists(target));
+        Assert.Equal(targetBytes, await File.ReadAllBytesAsync(target, ct));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CheckIntegrity_Chapter_WithNeedsAttentionJournal_PreservesMissingChapterRowAndFileState()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        int chapterId;
+        await using (ApplicationDbContext seed = await _database.CreateContextAsync(ct))
+        {
+            var library = new Library
+            {
+                Name = "Lib",
+                NotUpscaledLibraryPath = _notUpscaledRoot,
+                IngestPaths = [new LibraryIngestPath { Path = _notUpscaledRoot }],
+            };
+            var manga = new Manga
+            {
+                PrimaryTitle = "Test Series",
+                Library = library,
+                MergeChapterParts = true,
+            };
+            var missingChapter = new Chapter
+            {
+                FileName = "Chapter 99.cbz",
+                RelativePath = Path.Combine("Test Series", "Chapter 99.cbz"),
+                Manga = manga,
+            };
+            seed.Libraries.Add(library);
+            seed.MangaSeries.Add(manga);
+            seed.Chapters.Add(missingChapter);
+            await seed.SaveChangesAsync(ct);
+            chapterId = missingChapter.Id;
+        }
+
+        string seriesDir = Path.Combine(_notUpscaledRoot, "Test Series");
+        Directory.CreateDirectory(seriesDir);
+        string target = Path.Combine(seriesDir, "Chapter 30.cbz");
+        byte[] targetBytes = "unresolved-target"u8.ToArray();
+        await File.WriteAllBytesAsync(target, targetBytes, ct);
+        string journal = await WriteUnresolvedMergeJournalAsync(target, ct);
+
+        await using ApplicationDbContext ctx = await _database.CreateContextAsync(ct);
+        Chapter loaded = await ctx
+            .Chapters.Include(c => c.Manga)
+                .ThenInclude(m => m.Library)
+            .SingleAsync(c => c.Id == chapterId, ct);
+        var logger = new RecordingLogger<LibraryIntegrityChecker>();
+        LibraryIntegrityChecker checker = CreateChecker(ctx, logger);
+
+        bool changed = await checker.CheckIntegrity(loaded, ct);
+
+        Assert.False(changed);
+        Assert.True(await ctx.Chapters.AnyAsync(c => c.Id == chapterId, ct));
+        Assert.True(File.Exists(journal));
+        Assert.True(File.Exists(target));
+        Assert.Equal(targetBytes, await File.ReadAllBytesAsync(target, ct));
+    }
+
+    private async Task<string> WriteUnresolvedMergeJournalAsync(
+        string targetPath,
+        CancellationToken ct
+    )
+    {
+        byte[] targetBytes = "unresolved-target"u8.ToArray();
+        await File.WriteAllBytesAsync(targetPath, targetBytes, ct);
+        string journalPath = ChapterMergeJournal.GetJournalPath(targetPath, "unresolvedscan");
+        await ChapterMergeJournal.WriteAsync(
+            journalPath,
+            new ChapterMergeJournalRecord
+            {
+                OperationId = "unresolvedscan",
+                Kind = ChapterMergeJournalKind.Merge,
+                LibraryRoot = _notUpscaledRoot,
+                TargetFullPath = targetPath,
+                TargetRelativePath = Path.GetRelativePath(_notUpscaledRoot, targetPath),
+                TargetPreExisted = false,
+                TargetPostHash = ContentHash.ComputeSha256Hex(
+                    Encoding.UTF8.GetBytes("different-published-content")
+                ),
+                Phase = ChapterMergeJournalPhase.Published,
+            },
+            ct
+        );
+        return journalPath;
+    }
+
     private static FoundChapter Found(string fileName, string relativePath, string number) =>
         new(
             fileName,

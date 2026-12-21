@@ -863,11 +863,10 @@ public static class ChapterMergePlanner
 
         bool extendExisting =
             action == ChapterMergePlanAction.ExtendExistingMerged && existingRow is not null;
-        List<string> existingMergedPageNames = [];
+        List<string> existingMergedPageNames = targetFacts?.PageNames?.ToList() ?? [];
         int appendedPageNumber = 1;
         if (extendExisting)
         {
-            existingMergedPageNames = targetFacts?.PageNames?.ToList() ?? [];
             int maxExistingNumber = 0;
             foreach (string existingName in existingMergedPageNames)
             {
@@ -933,10 +932,24 @@ public static class ChapterMergePlanner
             {
                 for (int i = 0; i < pageCount; i++)
                 {
-                    string extension =
-                        i < sourcePageNames.Count
-                            ? Path.GetExtension(sourcePageNames[i])
-                            : string.Empty;
+                    string extension;
+                    if (i < sourcePageNames.Count)
+                    {
+                        extension = Path.GetExtension(sourcePageNames[i]);
+                    }
+                    else if (node.IsExistingMergedMember && node.ExistingPart is not null)
+                    {
+                        int oldPageIndex = node.ExistingPart.StartPageIndex + i;
+                        extension =
+                            oldPageIndex >= 0 && oldPageIndex < existingMergedPageNames.Count
+                                ? Path.GetExtension(existingMergedPageNames[oldPageIndex])
+                                : string.Empty;
+                    }
+                    else
+                    {
+                        extension = string.Empty;
+                    }
+
                     string mergedName =
                         extendExisting && !node.IsExistingMergedMember
                             ? $"{appendedPageNumber++:D4}{extension}"
@@ -948,6 +961,12 @@ public static class ChapterMergePlanner
 
             pageCounter += pageCount;
 
+            // A legacy resulting part with no stored page names can be filled with the page entry
+            // names the rewritten archive actually carries: preserved names for an extension or the
+            // canonical names generated for a rebuild. Parts with stored source page names keep them.
+            List<string> resultingPartPageNames =
+                sourcePageNames.Count > 0 ? sourcePageNames : memberResultingPageNames.ToList();
+
             var resultingPart = new OriginalChapterPart
             {
                 FileName = node.FileName,
@@ -956,7 +975,7 @@ public static class ChapterMergePlanner
                 OriginalComicInfoXml = node.OriginalComicInfoXml
                     ?? node.Facts?.OriginalComicInfoXml
                     ?? node.ExistingPart?.OriginalComicInfoXml,
-                PageNames = sourcePageNames,
+                PageNames = resultingPartPageNames,
                 StartPageIndex = startIndex,
                 EndPageIndex = endIndex,
                 OriginalRelativePath = node.RelativePath ?? node.ExistingPart?.OriginalRelativePath,
@@ -1375,8 +1394,11 @@ public static class ChapterMergePlanner
             }
 
             int count = part.EndPageIndex - part.StartPageIndex + 1;
+            // Legacy pre-release incremental-add rows persisted no page names. Treat null/empty
+            // as compatible so those merged rows can still be extended or rebuilt; a populated
+            // list must still match the recorded page range exactly.
             int pageNameCount = part.PageNames?.Count ?? 0;
-            if (pageNameCount != count)
+            if (pageNameCount != 0 && pageNameCount != count)
             {
                 return $"part '{part.FileName}' has {pageNameCount} page names for a page range of {count} pages";
             }

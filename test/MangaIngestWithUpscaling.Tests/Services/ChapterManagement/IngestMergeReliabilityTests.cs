@@ -143,6 +143,135 @@ public class IngestMergeReliabilityTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
+    public async Task MergeIngestedChapterParts_WhenConfiguredIngestPathIsVolumeRoot_RefusesEvenWithValidRequestRoots()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (Library library, Manga manga) = await SeedLibraryAsync("Test Manga", ct);
+        string volumeRoot = Path.GetPathRoot(_root)!;
+        await using (ApplicationDbContext setup = await _database.CreateContextAsync(ct))
+        {
+            setup.LibraryIngestPaths.Add(
+                new LibraryIngestPath
+                {
+                    LibraryId = library.Id,
+                    Path = volumeRoot,
+                    SortOrder = 1,
+                }
+            );
+            await setup.SaveChangesAsync(ct);
+        }
+
+        string ingestSeriesDir = Path.Combine(_ingestRoot, "Test Manga");
+        string part1Path = Path.Combine(ingestSeriesDir, "Chapter 1.1.cbz");
+        string part2Path = Path.Combine(ingestSeriesDir, "Chapter 1.2.cbz");
+        WriteCbz(part1Path, "01.png");
+        WriteCbz(part2Path, "02.png");
+        byte[] part1Before = await File.ReadAllBytesAsync(part1Path, ct);
+        byte[] part2Before = await File.ReadAllBytesAsync(part2Path, ct);
+        long versionBefore = MutationGateTestSupport.Version([_notUpscaledRoot]);
+
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        IngestHarness harness = await CreateHarnessAsync(db, library.Id, manga.Id, [], ct);
+        Library loadedLibrary = await db
+            .Libraries.Include(l => l.IngestPaths)
+            .SingleAsync(l => l.Id == library.Id, ct);
+        Manga loadedManga = await db.MangaSeries.SingleAsync(m => m.Id == manga.Id, ct);
+
+        ChapterMergeIngestMergeResult result =
+            await harness.Coordinator.MergeIngestedChapterPartsAsync(
+                loadedLibrary,
+                loadedManga,
+                [
+                    new ChapterMergeIngestCandidate(
+                        "Chapter 1.1.cbz",
+                        Path.Combine("Test Manga", "Chapter 1.1.cbz"),
+                        part1Path,
+                        "1.1",
+                        new ExtractedMetadata("Test Manga", "Chapter 1.1", "1.1")
+                    ),
+                    new ChapterMergeIngestCandidate(
+                        "Chapter 1.2.cbz",
+                        Path.Combine("Test Manga", "Chapter 1.2.cbz"),
+                        part2Path,
+                        "1.2",
+                        new ExtractedMetadata("Test Manga", "Chapter 1.2", "1.2")
+                    ),
+                ],
+                [_ingestRoot],
+                ct
+            );
+
+        Assert.Empty(result.Merges);
+        Assert.False(result.ExecutionAttempted);
+        Assert.Equal(part1Before, await File.ReadAllBytesAsync(part1Path, ct));
+        Assert.Equal(part2Before, await File.ReadAllBytesAsync(part2Path, ct));
+        Assert.False(File.Exists(Path.Combine(_notUpscaledRoot, "Test Manga", "Chapter 1.cbz")));
+        Assert.Empty(ChapterMergeJournal.EnumerateJournalFiles(_notUpscaledRoot));
+        Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(_notUpscaledRoot));
+        Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(volumeRoot));
+        Assert.Equal(versionBefore, MutationGateTestSupport.Version([_notUpscaledRoot]));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ProcessAsync_WhenConfiguredIngestPathsIncludeVolumeRoot_RefusesBeforeScanningValidRoot()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (Library library, Manga manga) = await SeedLibraryAsync("Test Manga", ct);
+        string volumeRoot = Path.GetPathRoot(_root)!;
+        await using (ApplicationDbContext setup = await _database.CreateContextAsync(ct))
+        {
+            setup.LibraryIngestPaths.Add(
+                new LibraryIngestPath
+                {
+                    LibraryId = library.Id,
+                    Path = volumeRoot,
+                    SortOrder = 1,
+                }
+            );
+            await setup.SaveChangesAsync(ct);
+        }
+
+        string ingestSeriesDir = Path.Combine(_ingestRoot, "Test Manga");
+        string part1Path = Path.Combine(ingestSeriesDir, "Chapter 1.1.cbz");
+        string part2Path = Path.Combine(ingestSeriesDir, "Chapter 1.2.cbz");
+        WriteCbz(part1Path, "01.png");
+        WriteCbz(part2Path, "02.png");
+        byte[] part1Before = await File.ReadAllBytesAsync(part1Path, ct);
+        byte[] part2Before = await File.ReadAllBytesAsync(part2Path, ct);
+        long versionBefore = MutationGateTestSupport.Version([_notUpscaledRoot]);
+
+        var logger = new CapturingLogger<IngestProcessor>();
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        IngestHarness harness = await CreateHarnessAsync(
+            db,
+            library.Id,
+            manga.Id,
+            [],
+            ct,
+            processorLogger: logger
+        );
+
+        await harness.Processor.ProcessAsync(harness.Library, ct);
+
+        Assert.Equal(part1Before, await File.ReadAllBytesAsync(part1Path, ct));
+        Assert.Equal(part2Before, await File.ReadAllBytesAsync(part2Path, ct));
+        Assert.False(File.Exists(Path.Combine(_notUpscaledRoot, "Test Manga", "Chapter 1.cbz")));
+        Assert.Empty(ChapterMergeJournal.EnumerateJournalFiles(_notUpscaledRoot));
+        Assert.Contains(logger.Entries, entry =>
+            entry.Level == LogLevel.Error
+            && entry.Message.Contains("Refusing to ingest library", StringComparison.Ordinal)
+            && entry.Message.Contains("filesystem/volume root", StringComparison.Ordinal)
+        );
+        Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(_notUpscaledRoot));
+        Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(volumeRoot));
+        Assert.Equal(versionBefore, MutationGateTestSupport.Version([_notUpscaledRoot]));
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Assert.Equal(0, await verify.Chapters.CountAsync(c => c.MangaId == manga.Id, ct));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
     public async Task ProcessAsync_WhenIngestRootEqualsLibraryRootWithFilenameChangingRenameRule_RefusesBeforeMergeJournalAndPreservesInputs()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;

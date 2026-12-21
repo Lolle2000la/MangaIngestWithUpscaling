@@ -3571,13 +3571,21 @@ public class ChapterMergeCoordinator(
                 return ChapterMergeIngestMergeResult.Empty;
             }
 
-            IEnumerable<string?> candidateIngestRoots = ingestRoots;
-            if (library.IngestPaths.Count > 0)
+            List<string?> configuredIngestRoots = library
+                .IngestPaths.Select(path => (string?)path.Path)
+                .ToList();
+            if (configuredIngestRoots.Any(root => string.IsNullOrWhiteSpace(root)))
             {
-                candidateIngestRoots = candidateIngestRoots.Concat(
-                    library.IngestPaths.Select(path => path.Path)
+                logger.LogError(
+                    "Refusing to merge ingested chapter parts for series {SeriesTitle}: the library has a blank configured ingest path. All input parts were preserved.",
+                    manga.PrimaryTitle
                 );
+                return ChapterMergeIngestMergeResult.Empty;
             }
+
+            IEnumerable<string?> candidateIngestRoots = ingestRoots
+                .Cast<string?>()
+                .Concat(configuredIngestRoots);
 
             if (
                 !ChapterMergeRootRules.TryValidateIngestRootsAgainstLibraryRoots(

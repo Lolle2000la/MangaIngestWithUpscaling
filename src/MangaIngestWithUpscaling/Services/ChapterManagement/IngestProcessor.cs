@@ -111,13 +111,22 @@ public partial class IngestProcessor(
         List<string> ingestPaths = library
             .IngestPaths.OrderBy(p => p.SortOrder)
             .Select(p => p.Path)
-            .Where(p => !string.IsNullOrWhiteSpace(p))
             .ToList();
 
         if (ingestPaths.Count == 0)
         {
             logger.LogWarning(
                 "Library {libraryName} has no ingest paths configured. Skipping ingest.",
+                library.Name
+            );
+            return;
+        }
+
+        if (ingestPaths.Any(string.IsNullOrWhiteSpace))
+        {
+            logger.LogError(
+                "Refusing to ingest library {LibraryId} ({libraryName}): a configured ingest path is blank. No files were moved or deleted.",
+                library.Id,
                 library.Name
             );
             return;
@@ -1694,6 +1703,15 @@ public partial class IngestProcessor(
         {
             logger.LogError(
                 "Refusing to merge ingested chapter parts: the library is unavailable. All input parts were preserved."
+            );
+            return false;
+        }
+
+        if (library.IngestPaths.Any(path => string.IsNullOrWhiteSpace(path.Path)))
+        {
+            logger.LogError(
+                "Refusing to merge ingested chapter parts for library {LibraryId}: a configured ingest path is blank. All input parts were preserved.",
+                library.Id
             );
             return false;
         }

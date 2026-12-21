@@ -79,9 +79,10 @@ public static class ChapterMergeRootRules
     }
 
     /// <summary>
-    ///     True when any non-blank root in <paramref name="roots" /> normalises to a filesystem/volume
-    ///     root. Callers refuse the whole operation instead of dropping the root silently, so a
-    ///     misconfigured ingest root never reaches a session or journal.
+    ///     True when any non-blank root in <paramref name="roots" /> is invalid, cannot be
+    ///     normalised, or is a filesystem/volume root. Callers refuse the whole operation instead
+    ///     of dropping the root silently, so a misconfigured ingest root never reaches a session
+    ///     or journal.
     /// </summary>
     public static bool ContainsVolumeRoot(IEnumerable<string?>? roots)
     {
@@ -97,10 +98,7 @@ public static class ChapterMergeRootRules
                 continue;
             }
 
-            if (
-                PhysicalPathResolver.TryNormalizeFullPath(root, out string normalized)
-                && IsVolumeRoot(normalized)
-            )
+            if (!TryNormalizeRoot(root, out string normalized) || IsVolumeRoot(normalized))
             {
                 return true;
             }
@@ -130,29 +128,42 @@ public static class ChapterMergeRootRules
         }
 
         var libraryRoots = new List<(string Label, string Root)>(2);
-        if (TryNormalizeRoot(notUpscaledRoot, out string normalizedNotUpscaled))
+        if (!string.IsNullOrWhiteSpace(notUpscaledRoot))
         {
+            if (!TryNormalizeRoot(notUpscaledRoot, out string normalizedNotUpscaled))
+            {
+                error =
+                    $"the not-upscaled library root '{notUpscaledRoot}' is invalid or is a filesystem/volume root";
+                return false;
+            }
+
             libraryRoots.Add(("not-upscaled library root", normalizedNotUpscaled));
         }
 
-        if (TryNormalizeRoot(upscaledRoot, out string normalizedUpscaled))
+        if (!string.IsNullOrWhiteSpace(upscaledRoot))
         {
-            libraryRoots.Add(("upscaled library root", normalizedUpscaled));
-        }
+            if (!TryNormalizeRoot(upscaledRoot, out string normalizedUpscaled))
+            {
+                error =
+                    $"the upscaled library root '{upscaledRoot}' is invalid or is a filesystem/volume root";
+                return false;
+            }
 
-        if (libraryRoots.Count == 0)
-        {
-            return true;
+            libraryRoots.Add(("upscaled library root", normalizedUpscaled));
         }
 
         foreach (string? ingestRoot in ingestRoots)
         {
-            if (
-                string.IsNullOrWhiteSpace(ingestRoot)
-                || !TryNormalizeRoot(ingestRoot, out string normalizedIngestRoot)
-            )
+            if (string.IsNullOrWhiteSpace(ingestRoot))
             {
                 continue;
+            }
+
+            if (!TryNormalizeRoot(ingestRoot, out string normalizedIngestRoot))
+            {
+                error =
+                    $"ingest root '{ingestRoot}' is invalid or is a filesystem/volume root, which is never accepted as a merge source root";
+                return false;
             }
 
             foreach ((string label, string libraryRoot) in libraryRoots)

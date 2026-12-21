@@ -107,7 +107,59 @@ public class ChapterMergeRootRulesTests : IDisposable
         string volumeRoot = Path.GetPathRoot(_root)!;
 
         Assert.True(ChapterMergeRootRules.ContainsVolumeRoot([directory, volumeRoot]));
+        Assert.True(ChapterMergeRootRules.ContainsVolumeRoot([directory, "bad\0root"]));
         Assert.False(ChapterMergeRootRules.ContainsVolumeRoot([directory, "", "  "]));
         Assert.False(ChapterMergeRootRules.ContainsVolumeRoot(null));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void TryValidateIngestRootsAgainstLibraryRoots_RejectsInvalidAndVolumeRootsWithError()
+    {
+        string libraryRoot = Path.Combine(_root, "library");
+        Directory.CreateDirectory(libraryRoot);
+        string volumeRoot = Path.GetPathRoot(_root)!;
+
+        Assert.False(
+            ChapterMergeRootRules.TryValidateIngestRootsAgainstLibraryRoots(
+                ["bad\0root"],
+                libraryRoot,
+                null,
+                out string invalidError
+            )
+        );
+        Assert.Contains("bad\0root", invalidError, StringComparison.Ordinal);
+
+        Assert.False(
+            ChapterMergeRootRules.TryValidateIngestRootsAgainstLibraryRoots(
+                [volumeRoot],
+                libraryRoot,
+                null,
+                out string volumeError
+            )
+        );
+        Assert.Contains("filesystem/volume root", volumeError, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void TryValidateIngestRootsAgainstLibraryRoots_AcceptsDistinctAndNestedRoots()
+    {
+        string libraryRoot = Path.Combine(_root, "library");
+        string distinctRoot = Path.Combine(_root, "ingest-distinct");
+        string nestedRoot = Path.Combine(libraryRoot, "ingest-nested");
+        Directory.CreateDirectory(libraryRoot);
+        Directory.CreateDirectory(distinctRoot);
+        Directory.CreateDirectory(nestedRoot);
+
+        Assert.True(
+            ChapterMergeRootRules.TryValidateIngestRootsAgainstLibraryRoots(
+                [distinctRoot, nestedRoot],
+                libraryRoot,
+                null,
+                out string error
+            )
+        );
+        Assert.Equal(string.Empty, error);
     }
 }

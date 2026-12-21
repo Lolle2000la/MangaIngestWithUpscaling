@@ -1583,7 +1583,15 @@ public sealed class ChapterMergeRecoveryMutationGuard : IChapterMergeRecoveryMut
 
             if (part.OriginalChapterId is int memberChapterId && memberChapterId > 0)
             {
-                if (!TryResolveMemberPath(normalizedRoot, part, out string memberPath, out failure))
+                if (
+                    !TryResolveMemberPathForRecovery(
+                        fresh,
+                        normalizedRoot,
+                        part,
+                        out string memberPath,
+                        out failure
+                    )
+                )
                 {
                     return false;
                 }
@@ -1808,8 +1816,10 @@ public sealed class ChapterMergeRecoveryMutationGuard : IChapterMergeRecoveryMut
             || string.IsNullOrWhiteSpace(part.ContentHash)
             || part.StartPageIndex < 0
             || part.EndPageIndex < part.StartPageIndex
-            || part.PageNames is null
-            || part.PageNames.Count != part.EndPageIndex - part.StartPageIndex + 1
+            || (
+                part.PageNames is { Count: > 0 }
+                && part.PageNames.Count != part.EndPageIndex - part.StartPageIndex + 1
+            )
         )
         {
             failure =
@@ -2206,7 +2216,8 @@ public sealed class ChapterMergeRecoveryMutationGuard : IChapterMergeRecoveryMut
             }
 
             if (
-                !TryResolveMemberPath(
+                !TryResolveMemberPathForRecovery(
+                    fresh,
                     normalizedRoot,
                     part,
                     out string memberPath,
@@ -2275,7 +2286,15 @@ public sealed class ChapterMergeRecoveryMutationGuard : IChapterMergeRecoveryMut
 
             if (part.OriginalChapterId is int memberChapterId && memberChapterId > 0)
             {
-                if (!TryResolveMemberPath(normalizedRoot, part, out string memberPath, out failure))
+                if (
+                    !TryResolveMemberPathForRecovery(
+                        fresh,
+                        normalizedRoot,
+                        part,
+                        out string memberPath,
+                        out failure
+                    )
+                )
                 {
                     return (false, failure);
                 }
@@ -2558,6 +2577,54 @@ public sealed class ChapterMergeRecoveryMutationGuard : IChapterMergeRecoveryMut
             failure = $"the journal member part path '{part.OriginalRelativePath}' is invalid";
             return false;
         }
+    }
+
+    /// <summary>
+    ///     Resolves a journal member's current path, allowing the recorded original relative path to
+    ///     be stale after a rename/move only when no current row owns that old path and a persisted
+    ///     row with the same chapter id and file name is present under the root.
+    /// </summary>
+    private static bool TryResolveMemberPathForRecovery(
+        OriginalArchiveIndex fresh,
+        string normalizedRoot,
+        OriginalChapterPart part,
+        out string memberPath,
+        out string failure
+    )
+    {
+        if (!TryResolveMemberPath(normalizedRoot, part, out memberPath, out failure))
+        {
+            return false;
+        }
+
+        string resolvedOldPath = memberPath;
+        bool oldPathOwned = fresh.Entries.Any(entry =>
+            ArchiveFileSafety.RootsAreSame(entry.Path, resolvedOldPath)
+        );
+        if (oldPathOwned)
+        {
+            return true;
+        }
+
+        if (part.OriginalChapterId is not int memberChapterId || memberChapterId <= 0)
+        {
+            return true;
+        }
+
+        var movedEntries = fresh
+            .Entries.Where(entry =>
+                entry.ChapterId == memberChapterId
+                && string.Equals(Path.GetFileName(entry.Path), part.FileName, PathComparison)
+                && ArchiveFileSafety.IsStrictlyUnderDirectoryBothWays(entry.Path, normalizedRoot)
+            )
+            .ToList();
+        if (movedEntries.Count == 1)
+        {
+            memberPath = movedEntries[0].Path;
+            failure = string.Empty;
+        }
+
+        return true;
     }
 
     private static bool PersistedPartChapterNumberMatches(OriginalChapterPart part)
@@ -2863,6 +2930,7 @@ public sealed class ChapterMergeRecoveryMutationGuard : IChapterMergeRecoveryMut
             if (
                 !TryFindRestoredInPlaceMember(
                     record,
+                    fresh,
                     normalizedRoot,
                     normalizedNormalTarget,
                     out _,
@@ -2924,6 +2992,7 @@ public sealed class ChapterMergeRecoveryMutationGuard : IChapterMergeRecoveryMut
         if (
             !TryFindRestoredInPlaceMember(
                 record,
+                fresh,
                 normalizedRoot,
                 normalizedNormalTarget,
                 out _,
@@ -3138,6 +3207,7 @@ public sealed class ChapterMergeRecoveryMutationGuard : IChapterMergeRecoveryMut
 
     private static bool TryFindRestoredInPlaceMember(
         ChapterMergeJournalRecord record,
+        OriginalArchiveIndex fresh,
         string normalizedRoot,
         string normalizedNormalTarget,
         out OriginalChapterPart member,
@@ -3166,14 +3236,13 @@ public sealed class ChapterMergeRecoveryMutationGuard : IChapterMergeRecoveryMut
                 continue;
             }
 
-            string memberPath;
             if (!string.IsNullOrWhiteSpace(part.OriginalRelativePath))
             {
                 if (
                     !TryResolveMemberPath(
                         normalizedRoot,
                         part,
-                        out memberPath,
+                        out string memberPath,
                         out string resolveFailure
                     )
                 )
@@ -3181,34 +3250,61 @@ public sealed class ChapterMergeRecoveryMutationGuard : IChapterMergeRecoveryMut
                     failure = resolveFailure;
                     return false;
                 }
+
+                if (!string.Equals(Path.GetFileName(memberPath), part.FileName, PathComparison))
+                {
+                    failure =
+                        $"the revert journal restored part '{part.FileName}' original path basename does not match its file name";
+                    return false;
+                }
+
+                if (!ArchiveFileSafety.RootsAreSame(memberPath, normalizedNormalTarget))
+                {
+                    // A manga/library rename after the merge moves the files and rows but leaves
+                    // the recorded source path stale. Accept the stale path only when nothing
+                    // currently owns it and no file remains there; otherwise it may alias another
+                    // current chapter, which must stay refused.
+                    if (
+                        fresh.Entries.Any(entry =>
+                            ArchiveFileSafety.RootsAreSame(entry.Path, memberPath)
+                        )
+                    )
+                    {
+                        failure =
+                            $"the revert journal restored part '{part.FileName}' original path '{part.OriginalRelativePath}' is owned by another current chapter";
+                        return false;
+                    }
+
+                    if (PathEntryExists(memberPath) || PathEntryIsSymlink(memberPath))
+                    {
+                        failure =
+                            $"the revert journal restored part '{part.FileName}' original path '{part.OriginalRelativePath}' still exists on disk and cannot be treated as stale";
+                        return false;
+                    }
+                }
             }
             else
             {
                 try
                 {
-                    memberPath = Path.GetFullPath(
+                    string candidatePath = Path.GetFullPath(
                         Path.Combine(
                             Path.GetDirectoryName(normalizedNormalTarget) ?? normalizedRoot,
                             part.FileName
                         )
                     );
+                    if (!PhysicalPathResolver.TryNormalizeFullPath(candidatePath, out string _))
+                    {
+                        failure =
+                            $"the revert journal restored part '{part.FileName}' path is invalid";
+                        return false;
+                    }
                 }
                 catch
                 {
                     failure = $"the revert journal restored part '{part.FileName}' path is invalid";
                     return false;
                 }
-
-                if (!PhysicalPathResolver.TryNormalizeFullPath(memberPath, out _))
-                {
-                    failure = $"the revert journal restored part '{part.FileName}' path is invalid";
-                    return false;
-                }
-            }
-
-            if (!ArchiveFileSafety.RootsAreSame(memberPath, normalizedNormalTarget))
-            {
-                continue;
             }
 
             if (!IsCompleteRestoredInPlaceMember(part, out failure))
@@ -3237,6 +3333,31 @@ public sealed class ChapterMergeRecoveryMutationGuard : IChapterMergeRecoveryMut
         return true;
     }
 
+    private static bool PathEntryExists(string path)
+    {
+        try
+        {
+            return File.Exists(path) || Directory.Exists(path);
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
+    private static bool PathEntryIsSymlink(string path)
+    {
+        try
+        {
+            return new FileInfo(path).LinkTarget is not null
+                || new DirectoryInfo(path).LinkTarget is not null;
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
     private static bool IsCompleteRestoredInPlaceMember(
         OriginalChapterPart part,
         out string failure
@@ -3253,8 +3374,10 @@ public sealed class ChapterMergeRecoveryMutationGuard : IChapterMergeRecoveryMut
             || !hasIdentity
             || part.StartPageIndex < 0
             || part.EndPageIndex < part.StartPageIndex
-            || part.PageNames is null
-            || part.PageNames.Count != part.EndPageIndex - part.StartPageIndex + 1
+            || (
+                part.PageNames is { Count: > 0 }
+                && part.PageNames.Count != part.EndPageIndex - part.StartPageIndex + 1
+            )
         )
         {
             failure =

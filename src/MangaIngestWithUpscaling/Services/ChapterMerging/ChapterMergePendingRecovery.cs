@@ -646,23 +646,7 @@ public static class ChapterMergePendingRecovery
             {
                 if (record.Kind == ChapterMergeJournalKind.Revert)
                 {
-                    if (record.TargetChapterId is not int mergedChapterId)
-                    {
-                        return
-                            record.Phase
-                                is ChapterMergeJournalPhase.DbCommitted
-                                    or ChapterMergeJournalPhase.Cleanup
-                                    or ChapterMergeJournalPhase.Completed
-                            ? ChapterMergeDbCommitState.Committed
-                            : ChapterMergeDbCommitState.Unknown;
-                    }
-
-                    bool rowExists = await fresh
-                        .Chapters.AsNoTracking()
-                        .AnyAsync(chapter => chapter.Id == mergedChapterId, cancellationToken);
-                    return rowExists
-                        ? ChapterMergeDbCommitState.NotCommitted
-                        : ChapterMergeDbCommitState.Committed;
+                    return await GetRevertDbCommitStateAsync(fresh, record, cancellationToken);
                 }
 
                 IQueryable<MergedChapterInfo> query = fresh
@@ -702,6 +686,183 @@ public static class ChapterMergePendingRecovery
             }
         }
     }
+
+    private static async Task<ChapterMergeDbCommitState> GetRevertDbCommitStateAsync(
+        ApplicationDbContext fresh,
+        ChapterMergeJournalRecord record,
+        CancellationToken cancellationToken
+    )
+    {
+        IReadOnlyList<OriginalChapterPart>? parts = record.ResultingOriginalParts;
+        if (parts is null || parts.Count == 0 || record.CreatedAtUtc == default)
+        {
+            // A revert commit cannot be witnessed independently without the restored part set and
+            // the journal creation time the restored rows must postdate.
+            return ChapterMergeDbCommitState.Unknown;
+        }
+
+        if (
+            !ChapterMergeJournal.TryResolveTargetLayout(
+                record,
+                out _,
+                out _,
+                out string targetRelative,
+                out _,
+                out _
+            )
+        )
+        {
+            return ChapterMergeDbCommitState.Unknown;
+        }
+
+        if (record.TargetChapterId is int mergedChapterId)
+        {
+            bool mergedRowExists = await fresh
+                .Chapters.AsNoTracking()
+                .AnyAsync(chapter => chapter.Id == mergedChapterId, cancellationToken);
+            if (mergedRowExists)
+            {
+                return ChapterMergeDbCommitState.NotCommitted;
+            }
+        }
+        else if (
+            record.Phase
+            is not (
+                ChapterMergeJournalPhase.DbCommitted
+                or ChapterMergeJournalPhase.Cleanup
+                or ChapterMergeJournalPhase.Completed
+            )
+        )
+        {
+            // Without the target chapter id the absence of the merged row cannot be observed, so
+            // only a committed phase plus complete restored-row evidence can prove the commit.
+            return ChapterMergeDbCommitState.Unknown;
+        }
+
+        string targetDirectory = Path.GetDirectoryName(targetRelative) ?? string.Empty;
+        var expected = new List<(string FileName, string RelativePath)>(parts.Count);
+        var expectedFileNames = new HashSet<string>(
+            OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal
+        );
+        StringComparison pathComparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+        foreach (OriginalChapterPart part in parts)
+        {
+            if (
+                string.IsNullOrWhiteSpace(part.FileName)
+                || !string.Equals(Path.GetFileName(part.FileName), part.FileName, pathComparison)
+                || part.FileName.IndexOfAny(['/', '\\']) >= 0
+                || !expectedFileNames.Add(part.FileName)
+            )
+            {
+                return ChapterMergeDbCommitState.Unknown;
+            }
+
+            string relative = string.IsNullOrEmpty(targetDirectory)
+                ? part.FileName
+                : Path.Combine(targetDirectory, part.FileName);
+            expected.Add((part.FileName, NormalizeRecoveryRelativePath(relative)));
+        }
+
+        int? mangaId =
+            record.MangaId is int recordMangaId && recordMangaId > 0 ? recordMangaId : null;
+        int? libraryId =
+            record.LibraryId is int recordLibraryId && recordLibraryId > 0 ? recordLibraryId : null;
+        if (mangaId is null && libraryId is null)
+        {
+            return ChapterMergeDbCommitState.Unknown;
+        }
+
+        IQueryable<Chapter> query = fresh.Chapters.AsNoTracking();
+        if (mangaId is int requiredMangaId)
+        {
+            query = query.Where(chapter => chapter.MangaId == requiredMangaId);
+        }
+
+        if (libraryId is int requiredLibraryId)
+        {
+            query = query.Where(chapter => chapter.Manga.LibraryId == requiredLibraryId);
+        }
+
+        string[] names = expectedFileNames.ToArray();
+        List<RestoredRowCandidate> rows = await query
+            .Where(chapter => names.Contains(chapter.FileName))
+            .Select(chapter => new RestoredRowCandidate(
+                chapter.Id,
+                chapter.MangaId,
+                chapter.Manga.LibraryId,
+                chapter.FileName,
+                chapter.RelativePath,
+                chapter.CreatedAt
+            ))
+            .ToListAsync(cancellationToken);
+        if (rows.Count != expected.Count)
+        {
+            return ChapterMergeDbCommitState.Unknown;
+        }
+
+        HashSet<int> rowIds = rows.Select(row => row.ChapterId).ToHashSet();
+        bool hasMergedEvidenceRow = await fresh
+            .MergedChapterInfos.AsNoTracking()
+            .AnyAsync(info => rowIds.Contains(info.ChapterId), cancellationToken);
+        if (hasMergedEvidenceRow)
+        {
+            return ChapterMergeDbCommitState.Unknown;
+        }
+
+        DateTime minimumCreatedAt = record.CreatedAtUtc - RestoredRowCreationSkewTolerance;
+        var matchedRowIds = new HashSet<int>();
+        foreach ((string fileName, string relativePath) in expected)
+        {
+            List<RestoredRowCandidate> matches = rows.Where(row =>
+                    string.Equals(row.FileName, fileName, pathComparison)
+                    && string.Equals(
+                        NormalizeRecoveryRelativePath(row.RelativePath),
+                        relativePath,
+                        pathComparison
+                    )
+                )
+                .ToList();
+            if (matches.Count != 1)
+            {
+                return ChapterMergeDbCommitState.Unknown;
+            }
+
+            RestoredRowCandidate match = matches[0];
+            if (
+                match.CreatedAt is not DateTime createdAt
+                || createdAt < minimumCreatedAt
+                || (mangaId is int expectedMangaId && match.MangaId != expectedMangaId)
+                || (libraryId is int expectedLibraryId && match.LibraryId != expectedLibraryId)
+                || !matchedRowIds.Add(match.ChapterId)
+            )
+            {
+                return ChapterMergeDbCommitState.Unknown;
+            }
+        }
+
+        if (matchedRowIds.Count != rows.Count)
+        {
+            return ChapterMergeDbCommitState.Unknown;
+        }
+
+        return ChapterMergeDbCommitState.Committed;
+    }
+
+    private static string NormalizeRecoveryRelativePath(string path) =>
+        path.Replace('\\', '/').TrimStart('/');
+
+    private static readonly TimeSpan RestoredRowCreationSkewTolerance = TimeSpan.FromSeconds(1);
+
+    private sealed record RestoredRowCandidate(
+        int ChapterId,
+        int MangaId,
+        int LibraryId,
+        string FileName,
+        string RelativePath,
+        DateTime? CreatedAt
+    );
 
     public static ApplicationDbContext? TryCreateFreshDbContext(ApplicationDbContext dbContext) =>
         TryCreateFreshContext(dbContext);

@@ -6,6 +6,7 @@ using MangaIngestWithUpscaling.Services.ChapterMerging;
 using MangaIngestWithUpscaling.Services.LibraryIntegrity;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace MangaIngestWithUpscaling.Tests.Services.LibraryIntegrity;
@@ -87,6 +88,10 @@ public class LibraryScanCacheJournalTests : IDisposable
         string target = Path.Combine(_root, "Series", "Chapter 20.cbz");
         Directory.CreateDirectory(Path.GetDirectoryName(target)!);
         await File.WriteAllTextAsync(target, "missing-target", ct);
+        string restoredPath = Path.Combine(_root, "Series", "Chapter 20.1.cbz");
+        const string restoredContent = "restored-part";
+        await File.WriteAllTextAsync(restoredPath, restoredContent, ct);
+        string restoredHash = ContentHash.ComputeSha256Hex(Encoding.UTF8.GetBytes(restoredContent));
         string journalPath = ChapterMergeJournal.GetJournalPath(target, "cachejournal");
         await ChapterMergeJournal.WriteAsync(
             journalPath,
@@ -94,16 +99,61 @@ public class LibraryScanCacheJournalTests : IDisposable
             {
                 OperationId = "cachejournal",
                 Kind = ChapterMergeJournalKind.Revert,
+                LibraryId = library.Id,
                 TargetChapterId = 999999,
                 LibraryRoot = _root,
                 TargetFullPath = target,
+                TargetRelativePath = Path.Combine("Series", "Chapter 20.cbz"),
                 TargetPreExisted = true,
                 TargetPreHash = "missing",
                 TargetPostHash = "missing",
+                ResultingOriginalParts =
+                [
+                    new OriginalChapterPart
+                    {
+                        FileName = "Chapter 20.1.cbz",
+                        ChapterNumber = "20.1",
+                        PageNames = ["0000.png"],
+                        StartPageIndex = 0,
+                        EndPageIndex = 0,
+                        OriginalRelativePath = Path.Combine("Series", "Chapter 20.1.cbz"),
+                    },
+                ],
+                Revert = new ChapterMergeJournalRevertFiles
+                {
+                    RestoredParts =
+                    [
+                        new ChapterMergeJournalConsumedFile
+                        {
+                            FullPath = restoredPath,
+                            RelativePath = Path.Combine("Series", "Chapter 20.1.cbz"),
+                            ContentHash = restoredHash,
+                            Role = "RestoredPart",
+                        },
+                    ],
+                },
                 Phase = ChapterMergeJournalPhase.DbCommitted,
             },
             ct
         );
+        await using (ApplicationDbContext restoredRows = await database.CreateContextAsync(ct))
+        {
+            Library trackedLibrary = await restoredRows.Libraries.SingleAsync(
+                l => l.Id == library.Id,
+                ct
+            );
+            Manga restoredManga = new() { PrimaryTitle = "Series", Library = trackedLibrary };
+            restoredRows.MangaSeries.Add(restoredManga);
+            restoredRows.Chapters.Add(
+                new Chapter
+                {
+                    FileName = "Chapter 20.1.cbz",
+                    RelativePath = Path.Combine("Series", "Chapter 20.1.cbz"),
+                    Manga = restoredManga,
+                }
+            );
+            await restoredRows.SaveChangesAsync(ct);
+        }
         // No file actions are planned (the recorded archive path does not exist), so recovery only
         // removes the journal; that cleanup alone must still advance the mutation version.
         File.Delete(target);

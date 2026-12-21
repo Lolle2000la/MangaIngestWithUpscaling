@@ -1,3 +1,4 @@
+using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using Microsoft.Extensions.Logging;
@@ -484,6 +485,18 @@ public static class ChapterMergeJournalRecovery
     {
         var actions = new List<ChapterMergeRecoveryAction>();
         var conflicts = new List<string>();
+        VerifyRevertForwardRestoredState(record, observe, conflicts);
+        if (conflicts.Count > 0)
+        {
+            return new ChapterMergeRecoveryDecision(
+                ChapterMergeRecoveryOutcome.NeedsAttention,
+                DbCommitted: true,
+                Actions: [],
+                Reason: string.Join("; ", conflicts),
+                RemoveJournal: false
+            );
+        }
+
         ChapterMergeJournalPostCommitActions? postCommit = record.PostCommit;
         ChapterMergeJournalRevertFiles? revert = record.Revert;
 
@@ -600,6 +613,214 @@ public static class ChapterMergeJournalRecovery
             RemoveJournal: true,
             RequiresPostCommitHandler: requiresPostCommitHandler
         );
+    }
+
+    private static void VerifyRevertForwardRestoredState(
+        ChapterMergeJournalRecord record,
+        ChapterMergeFileObserver observe,
+        List<string> conflicts
+    )
+    {
+        ChapterMergeJournalRevertFiles? revert = record.Revert;
+        if (revert is null)
+        {
+            conflicts.Add(
+                "revert journal has no recorded restored-part state; leaving the merged archive and journal untouched"
+            );
+            return;
+        }
+
+        IReadOnlyList<OriginalChapterPart>? resulting = record.ResultingOriginalParts;
+        if (resulting is null || resulting.Count == 0)
+        {
+            conflicts.Add(
+                "revert journal has no recorded resulting original parts to verify restored files against; leaving the merged archive and journal untouched"
+            );
+            return;
+        }
+
+        StringComparison pathComparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+        string targetFileName = Path.GetFileName(record.TargetFullPath);
+        bool normalRestoredInPlace = !string.IsNullOrWhiteSpace(revert.RestoredInPlacePartHash);
+        bool upscaledRestoredInPlace = !string.IsNullOrWhiteSpace(
+            revert.UpscaledRestoredInPlacePartHash
+        );
+
+        VerifyRestoredEntryFiles(revert.RestoredParts, "restored part", observe, conflicts);
+        VerifyRestoredEntryFiles(
+            revert.RestoredUpscaledParts,
+            "restored upscaled part",
+            observe,
+            conflicts
+        );
+        VerifyRestoredEntryCoverage(
+            resulting,
+            revert.RestoredParts,
+            normalRestoredInPlace,
+            targetFileName,
+            "restored part",
+            pathComparison,
+            conflicts
+        );
+
+        bool preserveUpscaled = record.PostCommit?.PreserveUpscaledMergedArchive == true;
+        bool upscaledRestoreRequired =
+            !preserveUpscaled
+            && (
+                upscaledRestoredInPlace
+                || !string.IsNullOrWhiteSpace(revert.UpscaledMergedArchivePath)
+            );
+        if (upscaledRestoreRequired)
+        {
+            VerifyRestoredEntryCoverage(
+                resulting,
+                revert.RestoredUpscaledParts,
+                upscaledRestoredInPlace,
+                targetFileName,
+                "restored upscaled part",
+                pathComparison,
+                conflicts
+            );
+        }
+    }
+
+    private static void VerifyRestoredEntryFiles(
+        IReadOnlyList<ChapterMergeJournalConsumedFile>? entries,
+        string label,
+        ChapterMergeFileObserver observe,
+        List<string> conflicts
+    )
+    {
+        if (entries is null)
+        {
+            return;
+        }
+
+        foreach (ChapterMergeJournalConsumedFile entry in entries)
+        {
+            if (string.IsNullOrWhiteSpace(entry.FullPath))
+            {
+                conflicts.Add(
+                    $"{label} entry path is missing; leaving the merged archive and journal untouched"
+                );
+                continue;
+            }
+
+            if (string.IsNullOrWhiteSpace(entry.ContentHash))
+            {
+                conflicts.Add(
+                    $"{label} '{entry.FullPath}' has no recorded content hash; leaving the merged archive and journal untouched"
+                );
+                continue;
+            }
+
+            ChapterMergeObservedFile file = observe(entry.FullPath);
+            if (file.IsSymlink)
+            {
+                conflicts.Add(
+                    $"{label} '{entry.FullPath}' is a symbolic link after the database commit; left in place"
+                );
+                continue;
+            }
+
+            if (!file.Exists)
+            {
+                conflicts.Add(
+                    $"{label} '{entry.FullPath}' is missing after the database commit; leaving the merged archive and journal untouched"
+                );
+                continue;
+            }
+
+            if (!ContentHash.Matches(entry.ContentHash, file.Hash))
+            {
+                conflicts.Add(
+                    $"{label} '{entry.FullPath}' does not match the recorded restored-part hash after the database commit; left in place"
+                );
+            }
+        }
+    }
+
+    private static void VerifyRestoredEntryCoverage(
+        IReadOnlyList<OriginalChapterPart> resulting,
+        IReadOnlyList<ChapterMergeJournalConsumedFile>? entries,
+        bool restoredInPlace,
+        string targetFileName,
+        string label,
+        StringComparison pathComparison,
+        List<string> conflicts
+    )
+    {
+        var expectedFileNames = new List<string>();
+        bool sawInPlacePart = false;
+        foreach (OriginalChapterPart part in resulting)
+        {
+            if (string.IsNullOrWhiteSpace(part.FileName))
+            {
+                conflicts.Add(
+                    $"revert journal has a resulting original part without a file name; cannot verify {label}s; leaving the merged archive and journal untouched"
+                );
+                return;
+            }
+
+            if (restoredInPlace && string.Equals(part.FileName, targetFileName, pathComparison))
+            {
+                sawInPlacePart = true;
+                continue;
+            }
+
+            expectedFileNames.Add(part.FileName);
+        }
+
+        if (restoredInPlace && !sawInPlacePart)
+        {
+            conflicts.Add(
+                $"revert journal records an in-place {label} hash but no resulting original part matches target file name '{targetFileName}'; leaving the merged archive and journal untouched"
+            );
+            return;
+        }
+
+        var recordedFileNames = new HashSet<string>(
+            OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal
+        );
+        foreach (ChapterMergeJournalConsumedFile entry in entries ?? [])
+        {
+            if (string.IsNullOrWhiteSpace(entry.FullPath))
+            {
+                continue;
+            }
+
+            string fileName = Path.GetFileName(entry.FullPath);
+            if (
+                !expectedFileNames.Any(expected =>
+                    string.Equals(expected, fileName, pathComparison)
+                )
+            )
+            {
+                conflicts.Add(
+                    $"{label} '{entry.FullPath}' does not correspond to a resulting original part; leaving the merged archive and journal untouched"
+                );
+                continue;
+            }
+
+            if (!recordedFileNames.Add(fileName))
+            {
+                conflicts.Add(
+                    $"revert journal records more than one {label} entry for '{fileName}'; leaving the merged archive and journal untouched"
+                );
+            }
+        }
+
+        foreach (string expectedFileName in expectedFileNames)
+        {
+            if (!recordedFileNames.Contains(expectedFileName))
+            {
+                conflicts.Add(
+                    $"revert journal has no recorded {label} entry with a content hash for '{expectedFileName}'; leaving the merged archive and journal untouched"
+                );
+            }
+        }
     }
 
     private static void VerifyRestoredInPlacePart(

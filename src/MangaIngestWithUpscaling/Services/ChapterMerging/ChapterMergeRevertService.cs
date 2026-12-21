@@ -719,7 +719,7 @@ public class ChapterMergeRevertService(
             );
         }
 
-        var validated = new List<(OriginalChapterPart Part, decimal? Number, int Index)>();
+        var validated = new List<(OriginalChapterPart Part, int Index)>();
         var seenFileNames = new HashSet<string>(
             OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal
         );
@@ -760,29 +760,14 @@ public class ChapterMergeRevertService(
                 );
             }
 
-            decimal? number = null;
-            if (
-                !string.IsNullOrWhiteSpace(part.ChapterNumber)
-                && ChapterNumberHelper.TryParseChapterNumber(part.ChapterNumber, out decimal parsed)
-            )
-            {
-                number = parsed;
-            }
-            else if (
-                ChapterNumberHelper.ExtractChapterNumber(part.FileName) is { } extracted
-                && ChapterNumberHelper.TryParseChapterNumber(extracted, out decimal parsedFromFile)
-            )
-            {
-                number = parsedFromFile;
-            }
-
-            validated.Add((part, number, i));
+            // Legacy incremental-add rows may have stored parts out of chapter-number order while
+            // their page ranges are contiguous in stored page order. Order by page range, not by
+            // parsed chapter number, so restore follows the merged archive layout.
+            validated.Add((part, i));
         }
 
         var ordered = validated
-            .OrderBy(item => item.Number.HasValue ? 0 : 1)
-            .ThenBy(item => item.Number)
-            .ThenBy(item => item.Part.StartPageIndex)
+            .OrderBy(item => item.Part.StartPageIndex)
             .ThenBy(item => item.Index)
             .Select(item => item.Part)
             .ToList();
