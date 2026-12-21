@@ -533,11 +533,14 @@ public static class ChapterMergePendingRecovery
     )
     {
         string?[] libraryRoots = ChapterMergeLibraryMutation.Roots(library);
-        IReadOnlyList<string> journalPaths = EnumerateJournalPaths(
+        // Cheap no-journal fast path: the pre-gate enumeration only chooses the session roots and
+        // avoids touching the library gate when nothing is pending. Recovery decisions are always
+        // taken from a fresh enumeration under the held gate below.
+        IReadOnlyList<string> initialJournalPaths = EnumerateJournalPaths(
             libraryRoots,
             forceRefresh: true
         );
-        if (journalPaths.Count == 0)
+        if (initialJournalPaths.Count == 0)
         {
             return ChapterMergePendingRecoverySummary.Empty;
         }
@@ -547,50 +550,100 @@ public static class ChapterMergePendingRecovery
             library,
             cancellationToken
         );
-        IReadOnlyList<string> additionalRoots = await ReadAdditionalRootsFromJournalPathsAsync(
-            journalPaths,
-            BuildAllowedRoots(configuredIngestRoots),
-            cancellationToken
-        );
-        string?[] sessionRoots = CombineRoots(libraryRoots, additionalRoots);
-
-        LibraryMutationSession? session = await LibraryMutationSession.TryAcquireAsync(
-            sessionRoots,
-            snapshot: null,
-            freshOriginalsLoader: ct =>
-                LoadFreshRecoveryIndexAsync(dbContext, library, sessionRoots, ct),
-            logger,
-            cancellationToken
-        );
-        if (session is null)
-        {
-            return new ChapterMergePendingRecoverySummary(
-                false,
-                true,
-                [],
-                "no complete fresh original archive index is available under the library mutation gate to recover pending merge journals"
+        IReadOnlyList<string> allowedAdditionalRoots = BuildAllowedRoots(configuredIngestRoots);
+        IReadOnlyList<string> initialAdditionalRoots =
+            await ReadAdditionalRootsFromJournalPathsAsync(
+                initialJournalPaths,
+                allowedAdditionalRoots,
+                cancellationToken
             );
-        }
+        string?[] sessionRoots = CombineRoots(libraryRoots, initialAdditionalRoots);
 
-        await using (session)
+        const int maxSessionAcquisitionAttempts = 4;
+        for (int attempt = 0; attempt < maxSessionAcquisitionAttempts; attempt++)
         {
-            ChapterMergeRecoveryMutationGuard mutationGuard =
-                ChapterMergeRecoveryMutationGuard.CreateForLibrary(
-                    dbContext,
-                    library,
-                    session.Batch,
-                    logger
-                );
-            return await RecoverJournalPathsAsync(
-                journalPaths,
-                (record, ct) => GetDbCommitStateAsync(dbContext, record, ct),
-                session.Batch,
+            string?[] attemptRoots = sessionRoots;
+            LibraryMutationSession? session = await LibraryMutationSession.TryAcquireAsync(
+                attemptRoots,
+                snapshot: null,
+                freshOriginalsLoader: ct =>
+                    LoadFreshRecoveryIndexAsync(dbContext, library, attemptRoots, ct),
                 logger,
-                cancellationToken,
-                postCommitHandler,
-                mutationGuard
+                cancellationToken
             );
+            if (session is null)
+            {
+                return new ChapterMergePendingRecoverySummary(
+                    false,
+                    true,
+                    [],
+                    "no complete fresh original archive index is available under the library mutation gate to recover pending merge journals"
+                );
+            }
+
+            await using (session)
+            {
+                // The gate wait above may have outlived the journal files the pre-gate scan saw: the
+                // previous holder can finish its journal and leave another one behind. Re-enumerate
+                // under the held gate so recovery never acts on a stale list.
+                IReadOnlyList<string> journalPaths = EnumerateJournalPaths(
+                    libraryRoots,
+                    forceRefresh: true
+                );
+                if (journalPaths.Count == 0)
+                {
+                    return ChapterMergePendingRecoverySummary.Empty;
+                }
+
+                IReadOnlyList<string> additionalRoots =
+                    await ReadAdditionalRootsFromJournalPathsAsync(
+                        journalPaths,
+                        allowedAdditionalRoots,
+                        cancellationToken
+                    );
+                string?[] requiredRoots = CombineRoots(libraryRoots, additionalRoots);
+                if (!session.Batch.CoversAll(requiredRoots))
+                {
+                    string?[] combinedRoots = CombineRoots(sessionRoots, requiredRoots);
+                    if (attempt + 1 >= maxSessionAcquisitionAttempts)
+                    {
+                        return new ChapterMergePendingRecoverySummary(
+                            false,
+                            true,
+                            [],
+                            $"pending merge journals discovered under the held library mutation gate require roots not covered by the acquired session batch after {maxSessionAcquisitionAttempts} attempts; journals and files were left untouched"
+                        );
+                    }
+
+                    sessionRoots = combinedRoots;
+                    continue;
+                }
+
+                ChapterMergeRecoveryMutationGuard mutationGuard =
+                    ChapterMergeRecoveryMutationGuard.CreateForLibrary(
+                        dbContext,
+                        library,
+                        session.Batch,
+                        logger
+                    );
+                return await RecoverJournalPathsAsync(
+                    journalPaths,
+                    (record, ct) => GetDbCommitStateAsync(dbContext, record, ct),
+                    session.Batch,
+                    logger,
+                    cancellationToken,
+                    postCommitHandler,
+                    mutationGuard
+                );
+            }
         }
+
+        return new ChapterMergePendingRecoverySummary(
+            false,
+            true,
+            [],
+            "pending merge journal recovery could not acquire a session covering every discovered journal root"
+        );
     }
 
     public static async Task<ChapterMergePendingRecoverySummary> RecoverAllLibrariesAsync(

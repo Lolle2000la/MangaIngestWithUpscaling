@@ -114,6 +114,25 @@ public class ChapterMergeRevertRecoveryTests : IAsyncDisposable
 
         Assert.True(summary.NeedsAttention);
         Assert.False(summary.Changed);
+        ChapterMergeRecoveryResult recovery = Assert.Single(summary.Results);
+        Assert.Equal(ChapterMergeRecoveryOutcome.NeedsAttention, recovery.Outcome);
+        // Prove recovery reached the committed forward verification branch instead of stopping at
+        // the unknown-witness conflict (which is also NeedsAttention/Changed false).
+        Assert.True(recovery.DbCommitted);
+        string expectedReason = defect switch
+        {
+            "missing" => "is missing after the database commit",
+            "tampered" =>
+                "does not match the recorded restored-part hash after the database commit",
+            "noHash" => "has no recorded content hash",
+            _ => throw new InvalidOperationException($"unexpected defect '{defect}'"),
+        };
+        Assert.Contains(expectedReason, recovery.Reason, StringComparison.Ordinal);
+        Assert.DoesNotContain(
+            "database commit witness is unavailable",
+            recovery.Reason,
+            StringComparison.Ordinal
+        );
         Assert.True(File.Exists(journalPath));
         Assert.True(File.Exists(mergedPath));
         Assert.Equal("merged-archive", await File.ReadAllTextAsync(mergedPath, ct));
@@ -129,6 +148,93 @@ public class ChapterMergeRevertRecoveryTests : IAsyncDisposable
         {
             Assert.Equal("restored-part", await File.ReadAllTextAsync(restoredPath, ct));
         }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task RecoverLibraryAsync_CommittedRevertMissingRestoredEntryCoverage_PreservesMergedArchiveAndJournal()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Library library;
+        Manga manga;
+        await using (ApplicationDbContext setup = await _database.CreateContextAsync(ct))
+        {
+            (library, manga) = await SeedLibraryAsync(setup, ct);
+        }
+
+        string seriesDir = Path.Combine(_notUpscaledRoot, "Test Manga");
+        Directory.CreateDirectory(seriesDir);
+        string mergedPath = Path.Combine(seriesDir, "Chapter 20.cbz");
+        string restored1Path = Path.Combine(seriesDir, "Chapter 20.1.cbz");
+        string restored2Path = Path.Combine(seriesDir, "Chapter 20.2.cbz");
+        string mergedHash = await WriteAndHashAsync(mergedPath, "merged-archive", ct);
+        string restored1Hash = await WriteAndHashAsync(restored1Path, "restored-part-1", ct);
+        await WriteAndHashAsync(restored2Path, "restored-part-2", ct);
+        string journalPath = ChapterMergeJournal.GetJournalPath(mergedPath, "revertmissingentry");
+        await WriteRevertJournalAsync(
+            "revertmissingentry",
+            journalPath,
+            library,
+            manga,
+            targetChapterId: 999999,
+            targetPath: mergedPath,
+            targetRelativePath: Path.Combine("Test Manga", "Chapter 20.cbz"),
+            mergedHash: mergedHash,
+            resultingParts:
+            [
+                ResultingPart(
+                    "Chapter 20.1.cbz",
+                    "20.1",
+                    0,
+                    0,
+                    Path.Combine("Test Manga", "Chapter 20.1.cbz")
+                ),
+                ResultingPart(
+                    "Chapter 20.2.cbz",
+                    "20.2",
+                    1,
+                    1,
+                    Path.Combine("Test Manga", "Chapter 20.2.cbz")
+                ),
+            ],
+            restoredParts:
+            [
+                new ChapterMergeJournalConsumedFile
+                {
+                    FullPath = restored1Path,
+                    RelativePath = Path.Combine("Test Manga", "Chapter 20.1.cbz"),
+                    ContentHash = restored1Hash,
+                    Role = "RestoredPart",
+                },
+            ],
+            ct
+        );
+        await AddRestoredRowAsync(manga.Id, "Chapter 20.1.cbz", seriesDir, ct);
+        await AddRestoredRowAsync(manga.Id, "Chapter 20.2.cbz", seriesDir, ct);
+
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        ChapterMergePendingRecoverySummary summary =
+            await ChapterMergePendingRecovery.RecoverLibraryAsync(
+                db,
+                library,
+                NullLogger.Instance,
+                ct
+            );
+
+        Assert.True(summary.NeedsAttention);
+        Assert.False(summary.Changed);
+        ChapterMergeRecoveryResult recovery = Assert.Single(summary.Results);
+        Assert.Equal(ChapterMergeRecoveryOutcome.NeedsAttention, recovery.Outcome);
+        Assert.True(recovery.DbCommitted);
+        Assert.Contains(
+            "no recorded restored part entry with a content hash for 'Chapter 20.2.cbz'",
+            recovery.Reason,
+            StringComparison.Ordinal
+        );
+        Assert.True(File.Exists(journalPath));
+        Assert.Equal("merged-archive", await File.ReadAllTextAsync(mergedPath, ct));
+        Assert.Equal("restored-part-1", await File.ReadAllTextAsync(restored1Path, ct));
+        Assert.Equal("restored-part-2", await File.ReadAllTextAsync(restored2Path, ct));
     }
 
     [Fact]

@@ -3769,6 +3769,7 @@ public class ChapterMergeCoordinator(
                 string? recoveryConflict = await RecoverPendingMergeJournalsAsync(
                     effectiveLibrary,
                     session,
+                    journalsPending,
                     cancellationToken
                 );
                 if (recoveryConflict is not null)
@@ -5973,7 +5974,8 @@ public class ChapterMergeCoordinator(
     {
         string?[] libraryRoots = ChapterMergeLibraryMutation.Roots(library);
         string?[] roots = libraryRoots;
-        if (ChapterMergePendingRecovery.HasPendingJournals(libraryRoots))
+        bool journalsPending = ChapterMergePendingRecovery.HasPendingJournals(libraryRoots);
+        if (journalsPending)
         {
             IReadOnlyList<string> additionalRoots =
                 await ChapterMergePendingRecovery.ReadPendingJournalAdditionalRootsAsync(
@@ -6011,6 +6013,7 @@ public class ChapterMergeCoordinator(
         string? recoveryConflict = await RecoverPendingMergeJournalsAsync(
             library,
             session,
+            journalsPending,
             cancellationToken
         );
         if (recoveryConflict is not null)
@@ -6036,11 +6039,18 @@ public class ChapterMergeCoordinator(
     private async Task<string?> RecoverPendingMergeJournalsAsync(
         Library library,
         LibraryMutationSession session,
+        bool forceFreshEnumeration,
         CancellationToken cancellationToken
     )
     {
+        // The caller holds the library mutation gate. When a pre-gate probe found pending journals,
+        // re-walk fresh under the gate so a journal replaced or written while the session was
+        // waiting is recovered instead of acting on a stale list. With no pre-gate indication (the
+        // cached empty fast path), default enumeration still re-walks if any app-driven journal
+        // write/delete advanced the generation while the gate was awaited.
         IReadOnlyList<string> journalPaths = ChapterMergePendingRecovery.EnumerateJournalPaths(
-            ChapterMergeLibraryMutation.Roots(library)
+            ChapterMergeLibraryMutation.Roots(library),
+            forceRefresh: forceFreshEnumeration
         );
         var conflicts = new List<string>();
         ChapterMergeRecoveryMutationGuard mutationGuard =

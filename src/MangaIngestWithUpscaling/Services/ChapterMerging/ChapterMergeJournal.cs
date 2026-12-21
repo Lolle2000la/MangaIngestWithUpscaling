@@ -269,7 +269,11 @@ public static class ChapterMergeJournal
     private static readonly ConcurrentDictionary<string, long> DirectoryGenerations = new(
         JournalPathComparer
     );
+    private const int MaxTrackedDirectoryGenerations = 4096;
+    private static readonly object DirectoryGenerationPruneSync = new();
     private static long _journalCacheInvalidationEpoch;
+
+    internal static int TrackedDirectoryGenerationCount => DirectoryGenerations.Count;
 
     private static readonly AsyncLocal<ChapterMergeJournalWalkMetrics?> ActiveWalkMetrics = new();
 
@@ -293,7 +297,15 @@ public static class ChapterMergeJournal
             ? Interlocked.Read(ref generation)
             : 0L;
 
-    private static void AdvanceJournalFilesGeneration(string journalPath)
+    private static void AdvanceJournalFilesGeneration(string journalPath) =>
+        AdvanceJournalFilesGeneration(journalPath, MaxTrackedDirectoryGenerations);
+
+    internal static void AdvanceJournalFilesGenerationForTest(
+        string journalPath,
+        int maxTrackedGenerations
+    ) => AdvanceJournalFilesGeneration(journalPath, maxTrackedGenerations);
+
+    private static void AdvanceJournalFilesGeneration(string journalPath, int maxTrackedGenerations)
     {
         string normalizedPath;
         try
@@ -308,6 +320,11 @@ public static class ChapterMergeJournal
             return;
         }
 
+        if (maxTrackedGenerations > 0 && DirectoryGenerations.Count >= maxTrackedGenerations)
+        {
+            PruneDirectoryGenerations(maxTrackedGenerations);
+        }
+
         string? directory = Path.GetDirectoryName(normalizedPath);
         while (!string.IsNullOrEmpty(directory))
         {
@@ -319,6 +336,26 @@ public static class ChapterMergeJournal
             }
 
             directory = parent;
+        }
+    }
+
+    /// <summary>
+    ///     Bounds the per-directory generation map by clearing it when it reaches the cap. The
+    ///     global invalidation epoch advances first so every cached enumeration entry (including
+    ///     entries that observed generation zero for a directory) is invalidated together with the
+    ///     clear and cannot later validate against re-used generation values.
+    /// </summary>
+    private static void PruneDirectoryGenerations(int maxTrackedGenerations)
+    {
+        lock (DirectoryGenerationPruneSync)
+        {
+            if (maxTrackedGenerations <= 0 || DirectoryGenerations.Count < maxTrackedGenerations)
+            {
+                return;
+            }
+
+            Interlocked.Increment(ref _journalCacheInvalidationEpoch);
+            DirectoryGenerations.Clear();
         }
     }
 

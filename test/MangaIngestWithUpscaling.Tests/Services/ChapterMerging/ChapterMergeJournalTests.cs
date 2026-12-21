@@ -9,6 +9,12 @@ using Microsoft.Extensions.Logging.Abstractions;
 
 namespace MangaIngestWithUpscaling.Tests.Services.ChapterMerging;
 
+internal static class JournalCacheTestCollection
+{
+    public const string Name = "Chapter merge journal cache";
+}
+
+[Collection(JournalCacheTestCollection.Name)]
 public class ChapterMergeJournalTests : IDisposable
 {
     private readonly string _root;
@@ -1039,5 +1045,106 @@ public class ChapterMergeJournalTests : IDisposable
             ct
         );
         Assert.Equal(ChapterMergeJournalReadStatus.Valid, revertRead.Status);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task DirectoryScopedJournalProbe_CachesEmptyScan_AndInvalidatesOnWriteUpdateAndDelete()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (string? Root, string? Directory)[] scopes = [(_root, _seriesDir)];
+        var metrics = new ChapterMergeJournalWalkMetrics();
+        using (ChapterMergeJournal.BeginWalkMetricsScope(metrics))
+        {
+            Assert.False(ChapterMergePendingRecovery.HasPendingJournalInDirectoryScopes(scopes));
+            Assert.Equal(1, metrics.ShallowScanCount);
+            Assert.False(ChapterMergePendingRecovery.HasPendingJournalInDirectoryScopes(scopes));
+            Assert.Equal(1, metrics.ShallowScanCount);
+
+            string target = TargetPath;
+            string journalPath = ChapterMergeJournal.GetJournalPath(target, "dirscope");
+            await ChapterMergeJournal.WriteAsync(
+                journalPath,
+                Record(
+                    "dirscope",
+                    target,
+                    targetPreExisted: false,
+                    preHash: null,
+                    postHash: Hash("new")
+                ),
+                ct
+            );
+
+            Assert.True(ChapterMergePendingRecovery.HasPendingJournalInDirectoryScopes(scopes));
+            Assert.Equal(2, metrics.ShallowScanCount);
+            Assert.True(ChapterMergePendingRecovery.HasPendingJournalInDirectoryScopes(scopes));
+            Assert.Equal(2, metrics.ShallowScanCount);
+
+            await ChapterMergeJournal.UpdatePhaseAsync(
+                journalPath,
+                ChapterMergeJournalPhase.DbCommitted,
+                cancellationToken: ct
+            );
+
+            Assert.True(ChapterMergePendingRecovery.HasPendingJournalInDirectoryScopes(scopes));
+            Assert.Equal(3, metrics.ShallowScanCount);
+
+            ChapterMergeJournal.Delete(journalPath);
+
+            Assert.False(ChapterMergePendingRecovery.HasPendingJournalInDirectoryScopes(scopes));
+            Assert.Equal(4, metrics.ShallowScanCount);
+            Assert.False(ChapterMergePendingRecovery.HasPendingJournalInDirectoryScopes(scopes));
+            Assert.Equal(4, metrics.ShallowScanCount);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task JournalCache_DirectoryGenerationPrune_InvalidatesCachedEmptyProbeAndStaysBounded()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string seedDir = Path.Combine(_seriesDir, "seed");
+        Directory.CreateDirectory(seedDir);
+        string seedTarget = Path.Combine(seedDir, "Chapter 1.cbz");
+        string seedJournal = ChapterMergeJournal.GetJournalPath(seedTarget, "pruneseed");
+        await ChapterMergeJournal.WriteAsync(
+            seedJournal,
+            new ChapterMergeJournalRecord
+            {
+                OperationId = "pruneseed",
+                LibraryRoot = _root,
+                TargetFullPath = seedTarget,
+                TargetRelativePath = Path.Combine("Series", "seed", "Chapter 1.cbz"),
+            },
+            ct
+        );
+        ChapterMergeJournal.Delete(seedJournal);
+
+        Assert.False(ChapterMergePendingRecovery.HasPendingJournals([_root]));
+        string rawJournal = ChapterMergeJournal.GetJournalPath(TargetPath, "rawpruned");
+        await File.WriteAllTextAsync(rawJournal, "{}", ct);
+
+        // The raw journal bypassed ChapterMergeJournal.WriteAsync, so the cached empty probe is
+        // still served until a global cache invalidation happens.
+        Assert.False(ChapterMergePendingRecovery.HasPendingJournals([_root]));
+
+        int trackedBefore = ChapterMergeJournal.TrackedDirectoryGenerationCount;
+        Assert.True(trackedBefore > 0);
+        ChapterMergeJournal.AdvanceJournalFilesGenerationForTest(
+            Path.Combine(_root, "prune-trigger", "journal.json"),
+            trackedBefore
+        );
+
+        Assert.True(ChapterMergePendingRecovery.HasPendingJournals([_root]));
+
+        for (int i = 0; i < 40; i++)
+        {
+            ChapterMergeJournal.AdvanceJournalFilesGenerationForTest(
+                Path.Combine(_root, $"prune-series-{i}", "journal.json"),
+                maxTrackedGenerations: 8
+            );
+        }
+
+        Assert.InRange(ChapterMergeJournal.TrackedDirectoryGenerationCount, 1, 32);
     }
 }

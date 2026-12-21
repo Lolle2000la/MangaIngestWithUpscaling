@@ -23,6 +23,7 @@ using NSubstitute;
 
 namespace MangaIngestWithUpscaling.Tests.Services.ChapterMerging;
 
+[Collection(JournalCacheTestCollection.Name)]
 public class ChapterMergeReliabilityTests : IAsyncDisposable
 {
     private readonly TestDatabase _database;

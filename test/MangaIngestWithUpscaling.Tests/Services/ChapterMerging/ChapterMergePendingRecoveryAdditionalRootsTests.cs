@@ -566,6 +566,217 @@ public class ChapterMergePendingRecoveryAdditionalRootsTests : IAsyncDisposable
         Assert.Equal("ingest-input", await File.ReadAllTextAsync(consumedPath, ct));
     }
 
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task RecoverLibraryAsync_JournalReplacedWhileWaitingOnGate_RecoversNewJournalInsteadOfStaleList()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string staleOperationId = "gatefresh1";
+        string newOperationId = "gatefresh2";
+        Library library;
+        Manga manga;
+        int targetChapterId;
+        await using (ApplicationDbContext setup = await _database.CreateContextAsync(ct))
+        {
+            (library, manga, targetChapterId) = await SeedCommittedMergeAsync(
+                setup,
+                newOperationId,
+                ct
+            );
+        }
+
+        string seriesDir = Path.Combine(_notUpscaledRoot, "Test Manga");
+        Directory.CreateDirectory(seriesDir);
+        string staleTarget = Path.Combine(seriesDir, "Chapter 19.cbz");
+        string staleJournal = ChapterMergeJournal.GetJournalPath(staleTarget, staleOperationId);
+        await WriteStalePublishedJournalAsync(
+            staleJournal,
+            staleOperationId,
+            library,
+            manga,
+            staleTarget,
+            Path.Combine("Test Manga", "Chapter 19.cbz"),
+            [_ingestRoot],
+            ct
+        );
+
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        Task<ChapterMergePendingRecoverySummary> recoveryTask;
+        string targetPath;
+        string consumedPath;
+        string journalPath;
+        await using (
+            LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
+                [_notUpscaledRoot, _upscaledRoot],
+                ct
+            )
+        )
+        {
+            recoveryTask = ChapterMergePendingRecovery.RecoverLibraryAsync(
+                db,
+                library,
+                NullLogger.Instance,
+                ct
+            );
+            await LibraryArchiveMutationGate.WaitForReferencesAtLeastAsync(
+                _notUpscaledRoot,
+                expected: 2,
+                ct
+            );
+
+            ChapterMergeJournal.Delete(staleJournal);
+            (targetPath, consumedPath, journalPath) =
+                await WriteCommittedIngestJournalUnderRootAsync(
+                    library,
+                    manga,
+                    targetChapterId,
+                    newOperationId,
+                    _ingestRoot,
+                    ct
+                );
+            Assert.False(File.Exists(staleJournal));
+            Assert.True(File.Exists(journalPath));
+            Assert.True(File.Exists(consumedPath));
+        }
+
+        ChapterMergePendingRecoverySummary summary = await recoveryTask.WaitAsync(
+            TimeSpan.FromSeconds(15),
+            ct
+        );
+
+        Assert.True(summary.Changed);
+        Assert.False(summary.NeedsAttention, summary.ConflictReason);
+        ChapterMergeRecoveryResult result = Assert.Single(summary.Results);
+        Assert.Equal(ChapterMergeRecoveryOutcome.RolledForward, result.Outcome);
+        Assert.True(result.DbCommitted);
+        Assert.False(File.Exists(journalPath));
+        Assert.False(File.Exists(consumedPath));
+        Assert.True(File.Exists(targetPath));
+        Assert.Equal("merged-target", await File.ReadAllTextAsync(targetPath, ct));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task RecoverLibraryAsync_JournalDiscoveredUnderGateWithNewAdditionalRoot_RetriesWithCombinedRoots()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string secondIngestRoot = Path.Combine(_root, "ingest2");
+        Directory.CreateDirectory(secondIngestRoot);
+        string staleOperationId = "gateunion1";
+        string newOperationId = "gateunion2";
+        Library library;
+        Manga manga;
+        int targetChapterId;
+        await using (ApplicationDbContext setup = await _database.CreateContextAsync(ct))
+        {
+            (library, manga, targetChapterId) = await SeedCommittedMergeAsync(
+                setup,
+                newOperationId,
+                ct,
+                ingestRootPaths: [_ingestRoot, secondIngestRoot]
+            );
+        }
+
+        string seriesDir = Path.Combine(_notUpscaledRoot, "Test Manga");
+        Directory.CreateDirectory(seriesDir);
+        string staleTarget = Path.Combine(seriesDir, "Chapter 19.cbz");
+        string staleJournal = ChapterMergeJournal.GetJournalPath(staleTarget, staleOperationId);
+        await WriteStalePublishedJournalAsync(
+            staleJournal,
+            staleOperationId,
+            library,
+            manga,
+            staleTarget,
+            Path.Combine("Test Manga", "Chapter 19.cbz"),
+            [_ingestRoot],
+            ct
+        );
+
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        Task<ChapterMergePendingRecoverySummary> recoveryTask;
+        string targetPath;
+        string consumedPath;
+        string journalPath;
+        await using (
+            LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
+                [_notUpscaledRoot, _upscaledRoot],
+                ct
+            )
+        )
+        {
+            recoveryTask = ChapterMergePendingRecovery.RecoverLibraryAsync(
+                db,
+                library,
+                NullLogger.Instance,
+                ct
+            );
+            await LibraryArchiveMutationGate.WaitForReferencesAtLeastAsync(
+                _notUpscaledRoot,
+                expected: 2,
+                ct
+            );
+
+            ChapterMergeJournal.Delete(staleJournal);
+            (targetPath, consumedPath, journalPath) =
+                await WriteCommittedIngestJournalUnderRootAsync(
+                    library,
+                    manga,
+                    targetChapterId,
+                    newOperationId,
+                    secondIngestRoot,
+                    ct
+                );
+            Assert.False(File.Exists(staleJournal));
+            Assert.True(File.Exists(journalPath));
+            Assert.True(File.Exists(consumedPath));
+        }
+
+        ChapterMergePendingRecoverySummary summary = await recoveryTask.WaitAsync(
+            TimeSpan.FromSeconds(15),
+            ct
+        );
+
+        Assert.True(summary.Changed);
+        Assert.False(summary.NeedsAttention, summary.ConflictReason);
+        ChapterMergeRecoveryResult result = Assert.Single(summary.Results);
+        Assert.Equal(ChapterMergeRecoveryOutcome.RolledForward, result.Outcome);
+        Assert.True(result.DbCommitted);
+        Assert.False(File.Exists(journalPath));
+        Assert.False(File.Exists(consumedPath));
+        Assert.True(File.Exists(targetPath));
+        Assert.Equal("merged-target", await File.ReadAllTextAsync(targetPath, ct));
+    }
+
+    private async Task WriteStalePublishedJournalAsync(
+        string journalPath,
+        string operationId,
+        Library library,
+        Manga manga,
+        string targetPath,
+        string targetRelativePath,
+        IReadOnlyList<string> additionalRoots,
+        CancellationToken ct
+    ) =>
+        await ChapterMergeJournal.WriteAsync(
+            journalPath,
+            new ChapterMergeJournalRecord
+            {
+                OperationId = operationId,
+                Kind = ChapterMergeJournalKind.Merge,
+                LibraryId = library.Id,
+                MangaId = manga.Id,
+                LibraryRoot = _notUpscaledRoot,
+                UpscaledLibraryRoot = _upscaledRoot,
+                AdditionalRoots = additionalRoots.ToList(),
+                TargetFullPath = targetPath,
+                TargetRelativePath = targetRelativePath,
+                TargetPreExisted = false,
+                TargetPostHash = "stale-hash",
+                Phase = ChapterMergeJournalPhase.Published,
+            },
+            ct
+        );
+
     private async Task WriteCommittedJournalAsync(
         string journalPath,
         Library library,
@@ -619,19 +830,22 @@ public class ChapterMergePendingRecoveryAdditionalRootsTests : IAsyncDisposable
         string operationId,
         CancellationToken ct,
         bool addProtectedOriginalRow = false,
-        string? ingestRootPath = null
+        string? ingestRootPath = null,
+        IReadOnlyList<string>? ingestRootPaths = null
     )
     {
+        IReadOnlyList<string> configuredIngestRoots = ingestRootPaths is { Count: > 0 }
+            ? ingestRootPaths
+            : [ingestRootPath ?? _ingestRoot];
         var library = new Library
         {
             Name = "Library",
             NotUpscaledLibraryPath = _notUpscaledRoot,
             UpscaledLibraryPath = _upscaledRoot,
             MergeChapterParts = true,
-            IngestPaths =
-            [
-                new LibraryIngestPath { Path = ingestRootPath ?? _ingestRoot, SortOrder = 0 },
-            ],
+            IngestPaths = configuredIngestRoots
+                .Select((path, index) => new LibraryIngestPath { Path = path, SortOrder = index })
+                .ToList(),
         };
         var manga = new Manga
         {
@@ -686,7 +900,7 @@ public class ChapterMergePendingRecoveryAdditionalRootsTests : IAsyncDisposable
         return (library, manga, target.Id);
     }
 
-    private async Task<(
+    private Task<(
         string TargetPath,
         string ConsumedPath,
         string JournalPath
@@ -696,10 +910,31 @@ public class ChapterMergePendingRecoveryAdditionalRootsTests : IAsyncDisposable
         int targetChapterId,
         string operationId,
         CancellationToken ct
+    ) =>
+        WriteCommittedIngestJournalUnderRootAsync(
+            library,
+            manga,
+            targetChapterId,
+            operationId,
+            _ingestRoot,
+            ct
+        );
+
+    private async Task<(
+        string TargetPath,
+        string ConsumedPath,
+        string JournalPath
+    )> WriteCommittedIngestJournalUnderRootAsync(
+        Library library,
+        Manga manga,
+        int targetChapterId,
+        string operationId,
+        string additionalIngestRoot,
+        CancellationToken ct
     )
     {
         string seriesDir = Path.Combine(_notUpscaledRoot, "Test Manga");
-        string ingestSeriesDir = Path.Combine(_ingestRoot, "Test Manga");
+        string ingestSeriesDir = Path.Combine(additionalIngestRoot, "Test Manga");
         Directory.CreateDirectory(seriesDir);
         Directory.CreateDirectory(ingestSeriesDir);
         string targetPath = Path.Combine(seriesDir, "Chapter 20.cbz");
@@ -718,7 +953,7 @@ public class ChapterMergePendingRecoveryAdditionalRootsTests : IAsyncDisposable
                 TargetChapterId = targetChapterId,
                 LibraryRoot = _notUpscaledRoot,
                 UpscaledLibraryRoot = _upscaledRoot,
-                AdditionalRoots = [_ingestRoot],
+                AdditionalRoots = [additionalIngestRoot],
                 TargetFullPath = targetPath,
                 TargetRelativePath = Path.Combine("Test Manga", "Chapter 20.cbz"),
                 TargetPreExisted = false,
