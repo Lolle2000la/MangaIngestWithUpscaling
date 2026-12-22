@@ -563,6 +563,10 @@ public class IngestMutationGateTests : IAsyncDisposable
         {
             if (PathEquals(destination, targetPath))
             {
+                // The publish committed another writer's publication as well as the boundary's,
+                // so the settled workspace snapshot is no longer current; the cleanup's fresh
+                // reload then races a second publication (the interceptor) and must refuse.
+                LibraryArchiveMutationGate.MarkLibraryMutated(roots);
                 interceptor.Enabled = true;
             }
         };
@@ -581,9 +585,11 @@ public class IngestMutationGateTests : IAsyncDisposable
         Assert.True(interceptor.TriggerCount >= 1);
         Assert.True(File.Exists(upscaledSourcePath));
         Assert.True(File.Exists(targetPath));
-        // Staging (+1), the stale refusal (+1) and the committed IsUpscaled row save (+1).
-        Assert.Equal(beforeRegular + 3, MutationGateTestSupport.Version(notUpscaledRoot));
-        Assert.Equal(beforeUpscaled + 4, MutationGateTestSupport.Version(upscaledRoot));
+        // Staging (+1), the external publication after the publish move (+1), the cleanup's
+        // reload-race publication that made its fresh snapshot stale (+1) and the committed
+        // IsUpscaled row save (+1). The cleanup itself refused and published nothing.
+        Assert.Equal(beforeRegular + 4, MutationGateTestSupport.Version(notUpscaledRoot));
+        Assert.Equal(beforeUpscaled + 5, MutationGateTestSupport.Version(upscaledRoot));
         Assert.False(LibraryArchiveMutationGate.IsTracked(upscaledRoot));
         Chapter stored = await db
             .Chapters.AsNoTracking()
@@ -1599,6 +1605,213 @@ public class IngestMutationGateTests : IAsyncDisposable
         Assert.False(LibraryArchiveMutationGate.IsTracked(upscaledRoot));
     }
 
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task NestedIngestRoot_MultipleChapters_LoadsLibraryIndexOncePerOperation()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        const string name = "nested-load-count";
+        string regularRoot = Path.Combine(_tempRoot, name, "regular");
+        string ingestRoot = Path.Combine(regularRoot, "ingest");
+        Directory.CreateDirectory(regularRoot);
+        Directory.CreateDirectory(ingestRoot);
+        await using TestDatabase database = TestDatabaseFactory.Create();
+        var library = new Library
+        {
+            Name = name,
+            IngestPaths = [new LibraryIngestPath { Path = ingestRoot, SortOrder = 0 }],
+            NotUpscaledLibraryPath = regularRoot,
+            UpscaleOnIngest = false,
+            StripDetectionMode = StripDetectionMode.None,
+        };
+        var manga = new Manga { PrimaryTitle = "Series", Library = library };
+        await using (ApplicationDbContext seed = await database.CreateContextAsync(ct))
+        {
+            seed.Libraries.Add(library);
+            seed.MangaSeries.Add(manga);
+            await seed.SaveChangesAsync(ct);
+        }
+
+        const int chapterCount = 3;
+        var foundChapters = new List<FoundChapter>();
+        for (int i = 1; i <= chapterCount; i++)
+        {
+            string relative = Path.Combine("Series", $"Chapter {i}.cbz");
+            await CreateArchiveWithEntriesAsync(
+                Path.Combine(ingestRoot, relative),
+                [("001.jpg", CreateValidImageBytes(i))],
+                ct
+            );
+            foundChapters.Add(
+                new(
+                    $"Chapter {i}.cbz",
+                    relative,
+                    ChapterStorageType.Cbz,
+                    new ExtractedMetadata("Series", $"Chapter {i}", $"{i}")
+                )
+            );
+        }
+
+        var indexLoads = new IndexQueryCountingInterceptor();
+        await using ApplicationDbContext db = MutationGateTestSupport.CreateContextWithInterceptor(
+            database,
+            indexLoads
+        );
+        Library trackedLibrary = await db
+            .Libraries.Include(l => l.IngestPaths)
+            .FirstAsync(l => l.Id == library.Id, ct);
+        Manga trackedManga = await db
+            .MangaSeries.Include(m => m.Library)
+            .Include(m => m.Chapters)
+            .FirstAsync(m => m.Id == manga.Id, ct);
+        IngestSetup setup = BuildIngestProcessor(
+            db,
+            trackedLibrary,
+            trackedManga,
+            ingestRoot,
+            upscaledRoot: null,
+            isUpscaled: false,
+            new HookedFileSystem(),
+            foundChapters: foundChapters
+        );
+        long versionBefore = MutationGateTestSupport.Version(regularRoot);
+
+        await setup
+            .Processor.ProcessAsync(trackedLibrary, ct)
+            .WaitAsync(TimeSpan.FromSeconds(30), ct);
+
+        for (int i = 1; i <= chapterCount; i++)
+        {
+            string relative = Path.Combine("Series", $"Chapter {i}.cbz");
+            Assert.True(File.Exists(Path.Combine(regularRoot, relative)));
+            Assert.False(File.Exists(Path.Combine(ingestRoot, relative)));
+        }
+
+        Assert.Equal(
+            chapterCount,
+            await db.Chapters.CountAsync(c => c.MangaId == trackedManga.Id, ct)
+        );
+        // One metadata rewrite, one placement and one empty-directory cleanup publication per
+        // chapter/step plus the committed chapter-graph save: step/batch version semantics unchanged.
+        Assert.Equal(
+            versionBefore + chapterCount * 2 + 2,
+            MutationGateTestSupport.Version(regularRoot)
+        );
+        // The workspace serves every chapter's source preparation and placement sessions from one
+        // validated snapshot: 1 load for the sweep, plus the deliberate fail-closed reload after
+        // the committed chapter-graph save drops the pre-save snapshot for empty-directory cleanup.
+        // Without the workspace each chapter paid one full load per source-prep/placement step.
+        Assert.Equal(2, indexLoads.Count);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task NestedIngestRoot_UnexpectedVersionAdvance_DropsSnapshotAndReloadsFailClosed()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        const string name = "nested-unexpected-advance";
+        string regularRoot = Path.Combine(_tempRoot, name, "regular");
+        string ingestRoot = Path.Combine(regularRoot, "ingest");
+        Directory.CreateDirectory(regularRoot);
+        Directory.CreateDirectory(ingestRoot);
+        await using TestDatabase database = TestDatabaseFactory.Create();
+        var library = new Library
+        {
+            Name = name,
+            IngestPaths = [new LibraryIngestPath { Path = ingestRoot, SortOrder = 0 }],
+            NotUpscaledLibraryPath = regularRoot,
+            UpscaleOnIngest = false,
+            StripDetectionMode = StripDetectionMode.None,
+        };
+        var manga = new Manga { PrimaryTitle = "Series", Library = library };
+        await using (ApplicationDbContext seed = await database.CreateContextAsync(ct))
+        {
+            seed.Libraries.Add(library);
+            seed.MangaSeries.Add(manga);
+            await seed.SaveChangesAsync(ct);
+        }
+
+        const int chapterCount = 2;
+        var foundChapters = new List<FoundChapter>();
+        for (int i = 1; i <= chapterCount; i++)
+        {
+            string relative = Path.Combine("Series", $"Chapter {i}.cbz");
+            await CreateArchiveWithEntriesAsync(
+                Path.Combine(ingestRoot, relative),
+                [("001.jpg", CreateValidImageBytes(i))],
+                ct
+            );
+            foundChapters.Add(
+                new(
+                    $"Chapter {i}.cbz",
+                    relative,
+                    ChapterStorageType.Cbz,
+                    new ExtractedMetadata("Series", $"Chapter {i}", $"{i}")
+                )
+            );
+        }
+
+        var indexLoads = new IndexQueryCountingInterceptor();
+        await using ApplicationDbContext db = MutationGateTestSupport.CreateContextWithInterceptor(
+            database,
+            indexLoads
+        );
+        Library trackedLibrary = await db
+            .Libraries.Include(l => l.IngestPaths)
+            .FirstAsync(l => l.Id == library.Id, ct);
+        Manga trackedManga = await db
+            .MangaSeries.Include(m => m.Library)
+            .Include(m => m.Chapters)
+            .FirstAsync(m => m.Id == manga.Id, ct);
+
+        string firstTargetPath = Path.Combine(regularRoot, "Series", "Chapter 1.cbz");
+        int externalBumps = 0;
+        var fileSystem = new HookedFileSystem();
+        fileSystem.BeforeMove = (_, destination, _) =>
+        {
+            if (PathEquals(destination, firstTargetPath))
+            {
+                // Simulate another writer publishing between the snapshot capture and this
+                // placement's own publication: settlement must drop the snapshot.
+                LibraryArchiveMutationGate.MarkLibraryMutated([regularRoot]);
+                externalBumps++;
+            }
+        };
+        IngestSetup setup = BuildIngestProcessor(
+            db,
+            trackedLibrary,
+            trackedManga,
+            ingestRoot,
+            upscaledRoot: null,
+            isUpscaled: false,
+            fileSystem,
+            foundChapters: foundChapters
+        );
+        long versionBefore = MutationGateTestSupport.Version(regularRoot);
+
+        await setup
+            .Processor.ProcessAsync(trackedLibrary, ct)
+            .WaitAsync(TimeSpan.FromSeconds(30), ct);
+
+        Assert.Equal(1, externalBumps);
+        for (int i = 1; i <= chapterCount; i++)
+        {
+            Assert.True(File.Exists(Path.Combine(regularRoot, "Series", $"Chapter {i}.cbz")));
+            Assert.False(File.Exists(Path.Combine(ingestRoot, "Series", $"Chapter {i}.cbz")));
+        }
+
+        // 1 initial load, 1 fail-closed reload after the unexpected advance dropped the slot,
+        // and the deliberate reload for post-save empty-directory cleanup.
+        Assert.Equal(3, indexLoads.Count);
+        Assert.Contains(setup.Logger.Entries, entry =>
+            entry.Message.Contains("could not be settled", StringComparison.Ordinal)
+        );
+        Assert.Equal(
+            versionBefore + chapterCount * 2 + 3,
+            MutationGateTestSupport.Version(regularRoot)
+        );
+    }
+
     private static CbzConverter CreateRealCbzConverter(IFileSystem fileSystem) =>
         new(
             Substitute.For<IStringLocalizer<CbzConverter>>(),
@@ -1700,7 +1913,8 @@ public class IngestMutationGateTests : IAsyncDisposable
         IMetadataHandlingService? metadataHandling = null,
         FoundChapter? foundChapter = null,
         IImageFilterService? imageFilterService = null,
-        ICbzConverter? cbzConverter = null
+        ICbzConverter? cbzConverter = null,
+        IReadOnlyList<FoundChapter>? foundChapters = null
     )
     {
         var chapterRecognition = Substitute.For<IChapterInIngestRecognitionService>();
@@ -1784,9 +1998,11 @@ public class IngestMutationGateTests : IAsyncDisposable
                 ChapterStorageType.Cbz,
                 new ExtractedMetadata("Series", "Chapter 1", "1")
             );
+        IReadOnlyList<FoundChapter> recognizedChapters = foundChapters
+            ?? (IReadOnlyList<FoundChapter>)new List<FoundChapter> { found };
         chapterRecognition
             .FindAllChaptersAt(ingestRoot, library.FilterRules, Arg.Any<CancellationToken>())
-            .Returns(new List<FoundChapter> { found }.ToAsyncEnumerable());
+            .Returns(recognizedChapters.ToAsyncEnumerable());
         if (upscaledRoot is not null && !PathEquals(upscaledRoot, ingestRoot))
         {
             chapterRecognition
@@ -2025,5 +2241,53 @@ public class IngestMutationGateTests : IAsyncDisposable
             string? originalFile,
             string? upscaledFile
         ) => _inner.AnalyzePageDifferencesAsync(originalFile, upscaledFile);
+    }
+
+    /// <summary>
+    ///     Counts full library original-archive index loads by counting the loader's dedicated
+    ///     manga-alternative-title SELECT (the title-graph query only the full loader runs).
+    /// </summary>
+    private sealed class IndexQueryCountingInterceptor
+        : Microsoft.EntityFrameworkCore.Diagnostics.DbCommandInterceptor
+    {
+        private int _count;
+
+        public int Count => Volatile.Read(ref _count);
+
+        public override ValueTask<System.Data.Common.DbDataReader> ReaderExecutedAsync(
+            System.Data.Common.DbCommand command,
+            Microsoft.EntityFrameworkCore.Diagnostics.CommandExecutedEventData eventData,
+            System.Data.Common.DbDataReader result,
+            CancellationToken cancellationToken = default
+        )
+        {
+            CountIndexLoad(command);
+            return ValueTask.FromResult(result);
+        }
+
+        public override System.Data.Common.DbDataReader ReaderExecuted(
+            System.Data.Common.DbCommand command,
+            Microsoft.EntityFrameworkCore.Diagnostics.CommandExecutedEventData eventData,
+            System.Data.Common.DbDataReader result
+        )
+        {
+            CountIndexLoad(command);
+            return result;
+        }
+
+        private void CountIndexLoad(System.Data.Common.DbCommand command)
+        {
+            string text = command.CommandText;
+            if (
+                text.AsSpan().TrimStart().StartsWith("SELECT", StringComparison.OrdinalIgnoreCase)
+                && text.Contains(
+                    "FROM \"MangaAlternativeTitles\"",
+                    StringComparison.OrdinalIgnoreCase
+                )
+            )
+            {
+                Interlocked.Increment(ref _count);
+            }
+        }
     }
 }
