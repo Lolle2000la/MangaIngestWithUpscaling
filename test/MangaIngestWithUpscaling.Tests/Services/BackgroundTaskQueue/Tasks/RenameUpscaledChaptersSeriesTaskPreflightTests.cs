@@ -74,7 +74,10 @@ public class RenameUpscaledChaptersSeriesTaskPreflightTests : IAsyncDisposable
             .ApplyMangaTitleToUpscaledAsync(
                 Arg.Is<Chapter>(c => c.Id == chapterId),
                 "New Title",
-                upscaledPath
+                upscaledPath,
+                // The task must hand Apply the pre-flight-validated snapshot it just loaded under the
+                // gate so the relocation reuses one load per library instead of reloading.
+                Arg.Is<OriginalArchiveIndex>(i => !ReferenceEquals(i, null))
             );
         Assert.False(
             LibraryArchiveMutationGate.IsTracked(_notUpscaledRoot),
@@ -109,7 +112,8 @@ public class RenameUpscaledChaptersSeriesTaskPreflightTests : IAsyncDisposable
             .ApplyMangaTitleToUpscaledAsync(
                 Arg.Any<Chapter>(),
                 Arg.Any<string>(),
-                Arg.Any<string>()
+                Arg.Any<string>(),
+                Arg.Any<OriginalArchiveIndex>()
             );
         Assert.False(LibraryArchiveMutationGate.IsTracked(_notUpscaledRoot));
     }
