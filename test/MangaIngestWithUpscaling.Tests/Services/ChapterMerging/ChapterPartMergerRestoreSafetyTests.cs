@@ -189,8 +189,11 @@ public class ChapterPartMergerRestoreSafetyTests : IDisposable
         await LibraryArchiveMutationGate.WaitForReferencesAtLeastAsync(_tempDir, expected: 2, ct);
 
         Assert.False(restoreTask.IsCompleted);
-        Assert.Empty(Directory.GetFiles(outputDir));
-        Assert.Empty(Directory.GetFiles(outputDir, "*.tmp"));
+        Assert.False(File.Exists(Path.Combine(outputDir, parts[0].FileName)));
+        Assert.False(File.Exists(Path.Combine(outputDir, parts[1].FileName)));
+        string[] stagedTemps = Directory.GetFiles(outputDir, "*.tmp");
+        Assert.Equal(2, stagedTemps.Length);
+        Assert.Equal(versionBefore, MutationGateTestSupport.Version(roots));
 
         held.Dispose();
         List<FoundChapter> restored = await restoreTask.WaitAsync(TimeSpan.FromSeconds(30), ct);
@@ -201,6 +204,7 @@ public class ChapterPartMergerRestoreSafetyTests : IDisposable
             MutationGateTestSupport.Version(roots)
         );
         Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(_tempDir));
+        Assert.Empty(Directory.GetFiles(outputDir, "*.tmp"));
         foreach (OriginalChapterPart part in parts)
         {
             Assert.True(File.Exists(Path.Combine(outputDir, part.FileName)));
@@ -209,7 +213,7 @@ public class ChapterPartMergerRestoreSafetyTests : IDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
-    public async Task RestoreChapterPartsAsync_WithPreEpochGuard_RefusesWithoutWritingOrBumping()
+    public async Task RestoreChapterPartsAsync_WithPreEpochGuard_RefusesAfterStagingReclaimingTemp()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         string mergedPath = CreateMergedChapter("Chapter 5.cbz", 4);
@@ -233,11 +237,26 @@ public class ChapterPartMergerRestoreSafetyTests : IDisposable
             LibraryRoots: roots
         );
         long versionAfterEpoch = MutationGateTestSupport.Version(roots);
+        bool hookInvoked = false;
+        bool stagedTempsPresentInHook = false;
+        using (
+            ChapterPartMerger.BeginAfterRestoreStagingHookForTest(context =>
+            {
+                hookInvoked = true;
+                stagedTempsPresentInHook =
+                    context.Parts.Count == 2
+                    && context.Parts.All(part => File.Exists(part.TempPath))
+                    && context.Parts.All(part => !File.Exists(part.FinalPath));
+            })
+        )
+        {
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                merger.RestoreChapterPartsAsync(mergedPath, parts, outputDir, ct, guard)
+            );
+        }
 
-        await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            merger.RestoreChapterPartsAsync(mergedPath, parts, outputDir, ct, guard)
-        );
-
+        Assert.True(hookInvoked);
+        Assert.True(stagedTempsPresentInHook);
         Assert.Equal(versionAfterEpoch, MutationGateTestSupport.Version(roots));
         Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(_tempDir));
         Assert.Empty(Directory.GetFiles(outputDir));
@@ -246,7 +265,7 @@ public class ChapterPartMergerRestoreSafetyTests : IDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
-    public async Task RestoreChapterPartsAsync_WithRestoreGuardAndPartialWriteFailure_AdvancesVersion()
+    public async Task RestoreChapterPartsAsync_WithRestoreGuardAndStagingMetadataFailure_DoesNotAdvanceVersion()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         string mergedPath = CreateMergedChapter("Chapter 5.cbz", 4);
@@ -276,6 +295,50 @@ public class ChapterPartMergerRestoreSafetyTests : IDisposable
             )
         );
 
+        Assert.Equal(versionBefore, MutationGateTestSupport.Version([_tempDir]));
+        Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(_tempDir));
+        Assert.Empty(Directory.GetFiles(outputDir));
+        Assert.Empty(Directory.GetFiles(outputDir, "*.tmp"));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task RestoreChapterPartsAsync_WithRestoreGuardAndPublishPhaseFailure_RollsBackAndAdvancesVersion()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string mergedPath = CreateMergedChapter("Chapter 5.cbz", 4);
+        string outputDir = Path.Combine(_tempDir, "Series");
+        Directory.CreateDirectory(outputDir);
+        OriginalArchiveIndex index = ChapterMergeMutationTestSupport.VersionedIndex([], [_tempDir]);
+        var guard = new MergePublishGuard(
+            _tempDir,
+            index,
+            OwnerChapterId: 0,
+            OperationTargetsOwnOriginal: false,
+            ReloadProtectedOriginals: null,
+            LibraryRoots: [_tempDir]
+        );
+        ChapterPartMerger merger = CreateMerger(NoOpMetadataService());
+        long versionBefore = MutationGateTestSupport.Version([_tempDir]);
+        bool callbackSawFirstPublished = false;
+
+        IOException exception = await Assert.ThrowsAsync<IOException>(() =>
+            merger.RestoreChapterPartsAsync(
+                mergedPath,
+                CreateParts(includeOriginalComicInfo: true),
+                outputDir,
+                ct,
+                guard,
+                onPartPublishedAsync: (publication, _) =>
+                {
+                    callbackSawFirstPublished = File.Exists(publication.FullPath);
+                    return Task.FromException(new IOException("injected publish failure"));
+                }
+            )
+        );
+
+        Assert.Equal("injected publish failure", exception.Message);
+        Assert.True(callbackSawFirstPublished);
         Assert.Equal(
             versionBefore + ChapterMergeMutationTestSupport.VersionIncrement([_tempDir]),
             MutationGateTestSupport.Version([_tempDir])
