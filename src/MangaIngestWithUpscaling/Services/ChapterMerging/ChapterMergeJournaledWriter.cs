@@ -323,7 +323,7 @@ public static class ChapterMergeJournaledWriter
 
         internal required ChapterMergePlan Plan { get; init; }
         internal required ILogger Logger { get; init; }
-        internal required IReadOnlyList<string> CreatedDirectories { get; init; }
+        internal required IReadOnlyList<string> CreatedDirectories { get; set; }
         internal required bool ExistingMergedTarget { get; init; }
         internal required string TargetFullPath { get; init; }
         internal required string? UpscaledTargetFullPath { get; init; }
@@ -356,6 +356,25 @@ public static class ChapterMergeJournaledWriter
         ///     Best-effort: a cleanup failure must not mask the original failure, which
         ///     <see cref="AtomicFileReplacement" /> already guarantees.
         /// </summary>
+        /// <summary>
+        ///     Adds directories that sibling plans in the same staging batch created, so each
+        ///     sibling journal and staged cleanup can remove a shared newly created destination
+        ///     directory once the last target, journal and staging temp in it are gone.
+        /// </summary>
+        internal void MergeCreatedDirectories(IEnumerable<string> sharedDirectories)
+        {
+            List<string> merged = ChapterMergeStagingDirectories.MergeTrackedDirectories(
+                CreatedDirectories.Concat(sharedDirectories)
+            );
+            if (merged.Count == 0)
+            {
+                return;
+            }
+
+            CreatedDirectories = merged;
+            JournalRecord.CreatedDirectories = merged;
+        }
+
         public void Dispose()
         {
             if (_disposed)
@@ -713,16 +732,22 @@ public static class ChapterMergeJournaledWriter
         // directory created here is tracked so an under-gate refusal, cancellation or failure
         // removes it again instead of leaving an unversioned empty directory behind.
         var createdDirectories = new List<string>();
+        string?[] allowedCreatedDirectoryRoots = [request.LibraryRoot, request.UpscaledLibraryRoot];
         AtomicFileReplacement? normalReplacement = null;
         AtomicFileReplacement? upscaledReplacement = null;
         try
         {
-            ChapterMergeStagingDirectories.CreateDirectoryTracked(directory, createdDirectories);
+            ChapterMergeStagingDirectories.CreateDirectoryTracked(
+                directory,
+                createdDirectories,
+                allowedCreatedDirectoryRoots
+            );
             if (!string.IsNullOrWhiteSpace(upscaledTargetFullPath))
             {
                 ChapterMergeStagingDirectories.CreateDirectoryTracked(
                     Path.GetDirectoryName(upscaledTargetFullPath)!,
-                    createdDirectories
+                    createdDirectories,
+                    allowedCreatedDirectoryRoots
                 );
             }
 
@@ -1241,6 +1266,12 @@ public static class ChapterMergeJournaledWriter
                         try
                         {
                             ChapterMergeJournal.Delete(journalPath);
+                            // The journal lived inside the staging-created target directory; once
+                            // it is gone that directory (and any created ancestor) may be empty.
+                            ChapterMergeJournalRecovery.CleanupRecordedCreatedEmptyDirectories(
+                                staged.JournalRecord,
+                                logger
+                            );
                         }
                         catch (Exception deleteEx)
                         {
