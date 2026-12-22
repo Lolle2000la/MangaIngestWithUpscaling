@@ -770,7 +770,8 @@ public class UpscaleTask : BaseTask, IChapterTask
                 protectedOriginals,
                 token => OriginalArchiveIndex.LoadForLibraryAsync(dbContext, currentLibrary, token),
                 logger,
-                cancellationToken
+                cancellationToken,
+                reuseValidatedSnapshot: true
             );
             if (session is null)
             {

@@ -48,6 +48,7 @@ internal sealed class CachedOriginalArchiveIndex
         CancellationToken cancellationToken
     )
     {
+        bool forceSourceRefresh = false;
         for (int attempt = 0; ; attempt++)
         {
             long observedGeneration;
@@ -79,7 +80,8 @@ internal sealed class CachedOriginalArchiveIndex
                     // change: its cached library graph and title/ownership snapshots may be from
                     // before the mutation, so the reload must refresh them instead of deriving
                     // the new-version index from them.
-                    refreshMutationChangedSources = current is not null && mutationVersionChanged;
+                    refreshMutationChangedSources =
+                        forceSourceRefresh || (current is not null && mutationVersionChanged);
                     observedGeneration = _generation;
                 }
 
@@ -101,22 +103,40 @@ internal sealed class CachedOriginalArchiveIndex
                     );
                 }
 
+                // A load whose paired mutation stamp advanced while it ran was derived from a
+                // graph/title view that predates the publication: it must never be published as
+                // fresh. Retry with a source refresh (bounded), and on the final attempt return
+                // the invalidated index so callers fail closed instead of trusting old titles.
+                bool loadedMutationAdvanced = false;
+                if (loaded.MutationStamp.IsVersioned)
+                {
+                    loaded.MutationStamp.GetCurrentRefusal(out loadedMutationAdvanced);
+                }
+
+                loaded.GetMutationStaleReason(out bool loadedIndexVersionAdvanced);
+                loadedMutationAdvanced |= loadedIndexVersionAdvanced;
+
                 lock (_sync)
                 {
-                    if (_generation == observedGeneration)
+                    if (_generation == observedGeneration && !loadedMutationAdvanced)
                     {
                         _index = loaded;
                         return loaded;
                     }
                 }
 
-                // An invalidation happened while this load was in flight: the loaded graph may
-                // predate a newly moved/created original, so never publish or return it fresh.
+                // An invalidation happened while this load was in flight, or its mutation
+                // stamp advanced: never publish or return it fresh without a retry.
                 loaded.Invalidate();
+                if (loadedMutationAdvanced)
+                {
+                    forceSourceRefresh = true;
+                }
+
                 if (attempt + 1 >= MaxReloadAttempts)
                 {
-                    // Constant invalidation: return a stale-marked index so every evaluation
-                    // fails closed instead of publishing a stale index as fresh.
+                    // Constant invalidation/mutation change: return a stale-marked index so every
+                    // evaluation fails closed instead of publishing a stale index as fresh.
                     return loaded;
                 }
             }

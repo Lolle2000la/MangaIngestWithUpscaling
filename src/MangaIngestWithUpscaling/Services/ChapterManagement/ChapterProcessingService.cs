@@ -286,9 +286,10 @@ public partial class ChapterProcessingService(
             {
                 LibraryMutationSession session = LibraryMutationSession.Acquire(
                     roots,
-                    snapshot: null,
+                    snapshot: protectedOriginals,
                     freshOriginalsLoader: () => LoadOriginalIndex(library, cancellationToken),
-                    logger
+                    logger,
+                    reuseValidatedSnapshot: true
                 );
                 using (session)
                 {
