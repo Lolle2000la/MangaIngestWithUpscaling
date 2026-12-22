@@ -90,7 +90,6 @@ public sealed class OriginalArchiveIndex
     private readonly object _staleSync = new();
 
     private IReadOnlyList<OriginalArchiveEntry>? _materializedEntries;
-    private static long _baselineRefreshOperationCount;
 
     // Placeholder storage for composite indexes: a composite serves its children's entries and
     // never reads this state, but the field stays non-nullable for the sharing-copy paths.
@@ -328,7 +327,6 @@ public sealed class OriginalArchiveIndex
             }
 
             OriginalArchiveIndex refreshed = CreateCopyWithStampLocked(stamp);
-            Interlocked.Increment(ref _baselineRefreshOperationCount);
             return refreshed;
         }
     }
@@ -431,10 +429,6 @@ public sealed class OriginalArchiveIndex
         ArgumentNullException.ThrowIfNull(other);
         return ReferenceEquals(_storageToken, other._storageToken);
     }
-
-    /// <summary>Test-only counter of successful baseline refreshes across all indexes.</summary>
-    internal static long BaselineRefreshOperationCount =>
-        Interlocked.Read(ref _baselineRefreshOperationCount);
 
     /// <summary>
     /// Compatibility projection: summed captured version, or -1 for an unversioned snapshot.

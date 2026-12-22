@@ -69,15 +69,6 @@ public static class LibraryMutationCoordinator
         StringComparer.OrdinalIgnoreCase
     );
 
-    private static long _publishOperationCount;
-    private static long _stampCaptureCount;
-
-    /// <summary>Number of non-empty publish operations completed by <see cref="Publish" />.</summary>
-    internal static long PublishOperationCount => Interlocked.Read(ref _publishOperationCount);
-
-    /// <summary>Number of stamps captured by <see cref="CaptureStamp" />.</summary>
-    internal static long StampCaptureCount => Interlocked.Read(ref _stampCaptureCount);
-
     /// <summary>
     ///     Resolves <paramref name="libraryRoots" /> into a root set, resolving each distinct valid
     ///     root's gate keys exactly once.
@@ -115,7 +106,6 @@ public static class LibraryMutationCoordinator
             }
         }
 
-        Interlocked.Increment(ref _stampCaptureCount);
         return LibraryMutationStamp.Create(rootSet, generations);
     }
 
@@ -154,8 +144,6 @@ public static class LibraryMutationCoordinator
                 Generations[key] = unchecked(generation + 1);
             }
         }
-
-        Interlocked.Increment(ref _publishOperationCount);
     }
 
     /// <summary>

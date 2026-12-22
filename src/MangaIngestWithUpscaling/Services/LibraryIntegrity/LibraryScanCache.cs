@@ -30,6 +30,9 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
     private readonly ConcurrentDictionary<LibraryRootKey, ResolvedLibraryRoots> _resolvedRoots =
         new();
 
+    // The single shared per-root directory index: one enumeration per root backs both the
+    // scan-side filename search and the mutation commit epoch, so the two views can never
+    // diverge on moves/deletes and the root is never enumerated twice.
     private readonly ConcurrentDictionary<string, LibraryDirectoryIndex> _rootFilenameIndexes = new(
         StringComparer.Ordinal
     );

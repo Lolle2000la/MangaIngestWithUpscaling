@@ -15,27 +15,18 @@ public static class PhysicalPathResolver
 {
     private const int MaxLinkResolutionSteps = 64;
 
-    // Diagnostics counter: how many times gate-key resolution (symlink probing) has actually run.
-    private static long _gateKeyResolutionCount;
-
     // The current probe scope: an AsyncLocal reference, so the scope flows through awaits and
     // child tasks (every resolution inside it lands on the same counter box) without polluting —
-    // or being polluted by — other concurrent flows measuring the process-global counter.
+    // or being polluted by — other concurrent flows measuring their own probe counts.
     private static readonly AsyncLocal<GateKeyResolutionProbeScope?> GateKeyResolutionProbe = new();
-
-    /// <summary>
-    ///     The number of <see cref="GetGateKeys" /> invocations that reached symlink resolution.
-    ///     Tests and diagnostics use it to prove callers resolve each distinct root at most once.
-    /// </summary>
-    internal static long GateKeyResolutionCount => Interlocked.Read(ref _gateKeyResolutionCount);
 
     /// <summary>
     ///     Starts a nesting-safe counting scope over <see cref="GetGateKeys" /> resolutions: the
     ///     scope's <see cref="GateKeyResolutionProbeScope.Count" /> receives every resolution
     ///     performed while the scope is current, including resolutions inside awaited
     ///     continuations and child tasks. Disposing the scope restores the previous one. Tests use
-    ///     it to pin exact probe counts per operation without racing other tests through the
-    ///     process-global counter.
+    ///     it to pin exact probe counts per operation without racing other tests through shared
+    ///     process-wide state.
     /// </summary>
     internal static GateKeyResolutionProbeScope BeginGateKeyResolutionProbe() => new();
 
@@ -222,9 +213,8 @@ public static class PhysicalPathResolver
 
     /// <summary>
     ///     Context-scoped overload of <see cref="GetGateKeys(string)" />: memoizes resolved directory
-    ///     prefixes in <paramref name="context" /> (null resolves statelessly). The gate-key
-    ///     resolution counter and the current probe scope still record exactly once per invocation,
-    ///     never once per component probe.
+    ///     prefixes in <paramref name="context" /> (null resolves statelessly). The current probe
+    ///     scope still records exactly once per invocation, never once per component probe.
     /// </summary>
     public static IReadOnlyList<string> GetGateKeys(string path, PathResolutionContext? context)
     {
@@ -236,7 +226,6 @@ public static class PhysicalPathResolver
             );
         }
 
-        Interlocked.Increment(ref _gateKeyResolutionCount);
         GateKeyResolutionProbe.Value?.Record();
 
         if (
