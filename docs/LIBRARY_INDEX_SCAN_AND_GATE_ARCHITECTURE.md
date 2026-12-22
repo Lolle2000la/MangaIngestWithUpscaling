@@ -120,11 +120,15 @@ operation):
   second index per library scan — one database build per library backs both views
   (`LibraryScanCacheEpochViewTests` pins one index build per scan). The epoch reuses the cached
   baseline when it validates under the held gate, loads it through the scan-cached library graph
-  when it must rebuild, and re-resolves the baseline's entry paths against the current filesystem
-  under the held epoch load (the one intentional `WithEntries` call — no DB re-query) so a
-  filesystem change that did not advance the mutation version cannot leave guards on stale
-  physical identities. The cached baseline is invalidated only on a real load failure or
-  version/coverage mismatch, never when the epoch loads the same data.
+  when it is first built, and re-resolves the baseline's entry paths against the current
+  filesystem under the held epoch load (the one intentional `WithEntries` call — no DB re-query)
+  so a filesystem change that did not advance the mutation version cannot leave guards on stale
+  physical identities. When the cached baseline is rejected because the mutation version
+  advanced, the reload drops the cached library graph, per-series titles and candidate-ownership
+  title snapshots and rebuilds the index from a fresh graph/title query so pre-mutation canonical
+  titles can never be stamped current; same-data reuse keeps the cached graph. The cached
+  baseline is invalidated only on a real load failure or version/coverage mismatch, never when
+  the epoch loads the same data.
 - **Probe-free journal cache**: `LibraryScanCache` resolves each root's gate keys once per scan and
   reuses the cached journal enumeration only while the root's published mutation version is
   unchanged. No journal lookup re-probes gate keys (`GetMutationVersions` is absent from the scan

@@ -2870,7 +2870,7 @@ public partial class IngestProcessor(
     /// directory entries, and byte-identical. Any other state (including a non-identical or
     /// symlinked source) returns null and is never treated as disposable.
     /// </summary>
-    private static SourceDuplicateSnapshot? CaptureSourceDuplicateSnapshot(
+    internal static SourceDuplicateSnapshot? CaptureSourceDuplicateSnapshot(
         string sourcePath,
         string stagedPath
     )
@@ -2911,7 +2911,7 @@ public partial class IngestProcessor(
     /// original archive index and the owning library root, and the boundary marks/versions the
     /// verified quarantine-delete protocol.
     /// </summary>
-    private async Task RemoveVerifiedDuplicateIngestSourceAsync(
+    internal async Task RemoveVerifiedDuplicateIngestSourceAsync(
         Library library,
         string sourcePath,
         string targetPath,
@@ -3586,7 +3586,7 @@ public partial class IngestProcessor(
         }
     }
 
-    private sealed record SourceDuplicateSnapshot(
+    internal sealed record SourceDuplicateSnapshot(
         long Length,
         DateTime LastWriteTimeUtc,
         DateTime CreationTimeUtc

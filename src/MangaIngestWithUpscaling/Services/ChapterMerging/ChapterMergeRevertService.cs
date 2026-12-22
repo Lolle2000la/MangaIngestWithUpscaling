@@ -1127,35 +1127,9 @@ public class ChapterMergeRevertService(
             string stagedFilePath = Path.Combine(stagingDirectory, restored.FileName);
             if (!File.Exists(stagedFilePath))
             {
-                if (chapterPartMerger is ChapterPartMerger)
-                {
-                    throw new IOException(
-                        $"The staged restored chapter part '{stagedFilePath}' was not created."
-                    );
-                }
-
-                // Test doubles can return the row-level restore result without materializing
-                // the archive; keep the existing row contract without a staged file.
-                stagedParts.Add(
-                    new StagedRestoredPart
-                    {
-                        OriginalPart = plan.Part,
-                        FileName = restored.FileName,
-                        FinalPath = plan.FinalPath,
-                        StagedTempPath = string.Empty,
-                        ContentHash = string.Empty,
-                        InPlace = false,
-                        OutputPreExisted = plan.Snapshot.Exists,
-                        HasStagedFile = false,
-                        Chapter = new FoundChapter(
-                            restored.FileName,
-                            Path.GetRelativePath(outputDirectory, plan.FinalPath),
-                            restored.StorageType,
-                            restored.Metadata
-                        ),
-                    }
+                throw new IOException(
+                    $"The staged restored chapter part '{stagedFilePath}' was not created."
                 );
-                continue;
             }
 
             string stagedTempPath = TempSiblingPath.For(plan.FinalPath, "restore");

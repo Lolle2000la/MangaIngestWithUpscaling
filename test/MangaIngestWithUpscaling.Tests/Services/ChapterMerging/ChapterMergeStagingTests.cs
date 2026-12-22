@@ -210,6 +210,97 @@ public class ChapterMergeStagingTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
+    public async Task StagedTempTamperedAfterStaging_RefusesBeforeAnyTargetJournalOrBackupWrite()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Manga manga;
+        await using (ApplicationDbContext setup = await _database.CreateContextAsync(ct))
+        {
+            (_, manga, _) = await SeedAsync(
+                setup,
+                "Test Manga",
+                ["Chapter 20.1.cbz", "Chapter 20.2.cbz", "Chapter 21.cbz"],
+                ct
+            );
+        }
+
+        string seriesDir = Path.Combine(_notUpscaledRoot, "Test Manga");
+        string sourcePath = Path.Combine(seriesDir, "Chapter 20.1.cbz");
+        string otherPath = Path.Combine(seriesDir, "Chapter 20.2.cbz");
+        string laterPath = Path.Combine(seriesDir, "Chapter 21.cbz");
+        string targetPath = Path.Combine(seriesDir, "Chapter 20.cbz");
+        CreateCbz(sourcePath, "01.png");
+        CreateCbz(otherPath, "02.png");
+        CreateCbz(laterPath, "21.png");
+        byte[] sourceBefore = await File.ReadAllBytesAsync(sourcePath, ct);
+        byte[] otherBefore = await File.ReadAllBytesAsync(otherPath, ct);
+        byte[] laterBefore = await File.ReadAllBytesAsync(laterPath, ct);
+        IReadOnlyDictionary<string, long> versionsBefore =
+            LibraryArchiveMutationGate.GetMutationVersions([_notUpscaledRoot]);
+
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        var logger = new RecordingLogger<ChapterMergeCoordinator>();
+        (ChapterMergeCoordinator coordinator, _) = await CreateCoordinatorAsync(db, logger: logger);
+        Manga loaded = await db
+            .MangaSeries.Include(m => m.Library)
+            .Include(m => m.Chapters)
+            .SingleAsync(m => m.Id == manga.Id, ct);
+
+        bool hookInvoked = false;
+        string? stagedTempPath = null;
+        using (
+            ChapterMergeJournaledWriter.BeginAfterStagingHookForTest(_ =>
+            {
+                if (hookInvoked)
+                {
+                    return;
+                }
+
+                hookInvoked = true;
+                stagedTempPath = Directory
+                    .GetFiles(seriesDir)
+                    .Single(path =>
+                        Path.GetFileName(path).Contains(".merge.", StringComparison.Ordinal)
+                        && path.EndsWith(".tmp", StringComparison.Ordinal)
+                    );
+                // Valid archive with the expected page names/count but different bytes: the
+                // staged hash must refuse it before any journal, backup or target write.
+                CreateCbzWithPayloads(
+                    stagedTempPath,
+                    ("01.png", "tampered page 1"),
+                    ("02.png", "tampered page 2")
+                );
+            })
+        )
+        {
+            await coordinator.ProcessExistingChapterPartsForMergingAsync(loaded, ct);
+        }
+
+        Assert.True(hookInvoked);
+        Assert.NotNull(stagedTempPath);
+        Assert.Contains(logger.Messages, message =>
+            message.Contains("staged temp changed after staging", StringComparison.Ordinal)
+        );
+        Assert.False(File.Exists(targetPath));
+        Assert.Equal(sourceBefore, await File.ReadAllBytesAsync(sourcePath, ct));
+        Assert.Equal(otherBefore, await File.ReadAllBytesAsync(otherPath, ct));
+        Assert.Equal(laterBefore, await File.ReadAllBytesAsync(laterPath, ct));
+        Assert.Empty(ChapterMergeJournal.EnumerateJournalFiles(_notUpscaledRoot));
+        AssertNoTempOrBackupSiblings(seriesDir);
+        Assert.False(File.Exists(stagedTempPath));
+        await using (ApplicationDbContext verify = await _database.CreateContextAsync(ct))
+        {
+            Assert.Equal(3, await verify.Chapters.CountAsync(c => c.MangaId == manga.Id, ct));
+            Assert.False(
+                await verify.MergedChapterInfos.AnyAsync(m => m.Chapter.MangaId == manga.Id, ct)
+            );
+        }
+
+        AssertVersionsUnchanged(versionsBefore, [_notUpscaledRoot]);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
     public async Task TargetSwappedDuringStaging_RefusesWithZeroJournalBackupDbAndVersionChange()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;

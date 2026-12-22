@@ -16,14 +16,35 @@ internal sealed class CachedOriginalArchiveIndex
     private OriginalArchiveIndex? _index;
     private long _generation;
 
-    private static bool IsFreshCachedIndex(OriginalArchiveIndex? index) =>
-        index is not null
-        && index.IsComplete
-        && !index.IsStale
-        && index.GetMutationStaleReason() is null;
+    private static bool IsFreshCachedIndex(
+        OriginalArchiveIndex? index,
+        out bool mutationVersionChanged
+    )
+    {
+        mutationVersionChanged = false;
+        if (index is null)
+        {
+            return false;
+        }
 
-    public async Task<OriginalArchiveIndex> GetAsync(
+        bool stampVersionChanged = false;
+        if (index.MutationStamp.IsVersioned)
+        {
+            index.MutationStamp.GetCurrentRefusal(out stampVersionChanged);
+        }
+
+        string? reason = index.GetMutationStaleReason(out bool staleVersionChanged);
+        mutationVersionChanged = stampVersionChanged || staleVersionChanged;
+        return reason is null;
+    }
+
+    public Task<OriginalArchiveIndex> GetAsync(
         Func<CancellationToken, Task<OriginalArchiveIndex>> load,
+        CancellationToken cancellationToken
+    ) => GetAsync((token, _) => load(token), cancellationToken);
+
+    internal async Task<OriginalArchiveIndex> GetAsync(
+        Func<CancellationToken, bool, Task<OriginalArchiveIndex>> load,
         CancellationToken cancellationToken
     )
     {
@@ -34,7 +55,7 @@ internal sealed class CachedOriginalArchiveIndex
             lock (_sync)
             {
                 current = _index;
-                if (IsFreshCachedIndex(current))
+                if (IsFreshCachedIndex(current, out _))
                 {
                     return current!;
                 }
@@ -45,21 +66,27 @@ internal sealed class CachedOriginalArchiveIndex
             await _reloadGate.WaitAsync(cancellationToken);
             try
             {
+                bool refreshMutationChangedSources;
                 lock (_sync)
                 {
                     current = _index;
-                    if (IsFreshCachedIndex(current))
+                    if (IsFreshCachedIndex(current, out bool mutationVersionChanged))
                     {
                         return current!;
                     }
 
+                    // A stale baseline rejected because the mutation version moved predates the
+                    // change: its cached library graph and title/ownership snapshots may be from
+                    // before the mutation, so the reload must refresh them instead of deriving
+                    // the new-version index from them.
+                    refreshMutationChangedSources = current is not null && mutationVersionChanged;
                     observedGeneration = _generation;
                 }
 
                 OriginalArchiveIndex loaded;
                 try
                 {
-                    loaded = await load(cancellationToken);
+                    loaded = await load(cancellationToken, refreshMutationChangedSources);
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {

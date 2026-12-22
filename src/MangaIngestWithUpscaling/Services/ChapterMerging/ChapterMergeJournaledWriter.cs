@@ -911,6 +911,13 @@ public static class ChapterMergeJournaledWriter
             buildUpscaled,
             cancellationToken
         );
+        await VerifyStagedWriteArchivesAsync(
+            plan,
+            staged,
+            targetPostHash,
+            upscaledPostHash,
+            cancellationToken
+        );
 
         session.MarkMutationStarting();
         await ChapterMergeJournal.WriteAsync(journalPath, staged.JournalRecord, cancellationToken);
@@ -932,6 +939,13 @@ public static class ChapterMergeJournaledWriter
             await VerifyBuildSourcesUnchangedAsync(
                 staged.Descriptors,
                 buildUpscaled,
+                cancellationToken
+            );
+            await VerifyStagedWriteArchivesAsync(
+                plan,
+                staged,
+                targetPostHash,
+                upscaledPostHash,
                 cancellationToken
             );
 
@@ -3579,6 +3593,100 @@ public static class ChapterMergeJournaledWriter
                 $"The {label} '{path}' could not be read: {ex.Message}",
                 ex
             );
+        }
+    }
+
+    /// <summary>
+    /// Verifies each staged temp still carries the bytes and pages staging recorded for it before
+    /// the publish phase overwrites any target: the staged temp is a sibling that may be tampered
+    /// with between staging and publishing, and committing it without this check would replace the
+    /// target with unverified bytes. The pre-journal call fails closed before marking the mutation
+    /// or writing the journal; the post-hook call repeats the check under the written journal
+    /// before any backup or target write.
+    /// </summary>
+    private static async Task VerifyStagedWriteArchivesAsync(
+        ChapterMergePlan plan,
+        StagedWrite staged,
+        string targetPostHash,
+        string? upscaledPostHash,
+        CancellationToken cancellationToken
+    )
+    {
+        await VerifyStagedArchiveAsync(
+            staged.StagingTempPath,
+            targetPostHash,
+            plan.ExpectedMergedPageNames,
+            plan.ExpectedPageCount,
+            "target",
+            cancellationToken
+        );
+
+        if (
+            staged.BuildUpscaled
+            && staged.UpscaledTargetFullPath is not null
+            && staged.UpscaledStagingTempPath is not null
+        )
+        {
+            await VerifyStagedArchiveAsync(
+                staged.UpscaledStagingTempPath,
+                upscaledPostHash,
+                expectedPageNames: null,
+                plan.ExpectedPageCount,
+                "upscaled target",
+                cancellationToken
+            );
+        }
+    }
+
+    private static async Task VerifyStagedArchiveAsync(
+        string stagingTempPath,
+        string? expectedHash,
+        IReadOnlyList<string>? expectedPageNames,
+        int expectedPageCount,
+        string label,
+        CancellationToken cancellationToken
+    )
+    {
+        if (!File.Exists(stagingTempPath) || new FileInfo(stagingTempPath).LinkTarget is not null)
+        {
+            throw new InvalidOperationException(
+                $"Refusing to publish the staged {label} archive '{stagingTempPath}': the staging temp is missing or a symbolic link. No target, backup or journal was changed."
+            );
+        }
+
+        string actualHash = await ContentHash.ComputeSha256HexAsync(
+            stagingTempPath,
+            cancellationToken
+        );
+        if (!ContentHash.Matches(expectedHash, actualHash))
+        {
+            throw new InvalidOperationException(
+                $"Refusing to publish the staged {label} archive '{stagingTempPath}': the staged temp changed after staging (expected hash {expectedHash ?? "<missing>"}, actual {actualHash}). No target, backup or journal was changed."
+            );
+        }
+
+        List<string> actualPages = ValidateReadableArchive(stagingTempPath, $"staged {label}");
+        if (expectedPageCount > 0 && actualPages.Count != expectedPageCount)
+        {
+            throw new InvalidOperationException(
+                $"Refusing to publish the staged {label} archive '{stagingTempPath}': it has {actualPages.Count} pages but {expectedPageCount} were expected. No target, backup or journal was changed."
+            );
+        }
+
+        if (expectedPageNames is not null && expectedPageNames.Count > 0)
+        {
+            string[] actualSorted = actualPages
+                .OrderBy(name => name, new NaturalStringComparer())
+                .ToArray();
+            string[] expectedSorted = expectedPageNames
+                .OrderBy(name => name, new NaturalStringComparer())
+                .ToArray();
+            if (!actualSorted.SequenceEqual(expectedSorted, StringComparer.Ordinal))
+            {
+                throw new InvalidOperationException(
+                    $"Refusing to publish the staged {label} archive '{stagingTempPath}': its page set does not match the staged page set. No target, backup or journal was changed."
+                );
+            }
         }
     }
 

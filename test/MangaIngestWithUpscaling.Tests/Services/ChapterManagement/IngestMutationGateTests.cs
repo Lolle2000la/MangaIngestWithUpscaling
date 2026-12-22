@@ -500,7 +500,7 @@ public class IngestMutationGateTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
-    public async Task DuplicateCleanup_WhenFreshSnapshotIsStale_RefusesWithoutExtraVersionBump()
+    public async Task DuplicateCleanup_WhenExternalAdvanceDropsWorkspaceSnapshot_ReloadRaceRefuses()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         const string name = "stale-cleanup";
@@ -595,6 +595,111 @@ public class IngestMutationGateTests : IAsyncDisposable
             .Chapters.AsNoTracking()
             .SingleAsync(c => c.MangaId == manga.Id, ct);
         Assert.True(stored.IsUpscaled);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task DuplicateCleanup_WhenFreshSnapshotIsStale_RefusesWithoutExtraVersionBump()
+    {
+        // Direct cleanup acquisition with an empty workspace: the fresh library index load
+        // captures the current version before querying MangaSeries, and the interceptor's
+        // concurrent publication makes that freshly loaded snapshot stale. The cleanup must
+        // refuse without publishing any version of its own or touching source/target.
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        const string name = "stale-cleanup-direct";
+        string notUpscaledRoot = Path.Combine(_tempRoot, name, "regular");
+        string upscaledRoot = Path.Combine(_tempRoot, name, "upscaled");
+        string upscaledIngestRoot = Path.Combine(_tempRoot, name, "upscaled-ingest");
+        Directory.CreateDirectory(notUpscaledRoot);
+        Directory.CreateDirectory(upscaledRoot);
+        Directory.CreateDirectory(upscaledIngestRoot);
+        string?[] roots = [notUpscaledRoot, upscaledRoot];
+
+        var interceptor = new MutationGateTestSupport.LibraryVersionBumpInterceptor(
+            () => LibraryArchiveMutationGate.MarkLibraryMutated(roots),
+            command =>
+                command.CommandText.Contains("MangaSeries", StringComparison.OrdinalIgnoreCase)
+        );
+        await using ApplicationDbContext db = MutationGateTestSupport.CreateContextWithInterceptor(
+            _database,
+            interceptor
+        );
+        await db.Database.EnsureCreatedAsync(ct);
+
+        var library = new Library
+        {
+            Name = name,
+            IngestPaths = [new LibraryIngestPath { Path = upscaledIngestRoot, SortOrder = 0 }],
+            NotUpscaledLibraryPath = notUpscaledRoot,
+            UpscaledLibraryPath = upscaledRoot,
+            UpscaleOnIngest = false,
+            StripDetectionMode = StripDetectionMode.None,
+        };
+        var manga = new Manga { PrimaryTitle = "Series", Library = library };
+        db.Libraries.Add(library);
+        db.MangaSeries.Add(manga);
+        await db.SaveChangesAsync(ct);
+
+        string relative = Path.Combine("Series", "Chapter 1.cbz");
+        string sourcePath = Path.Combine(upscaledIngestRoot, relative);
+        string targetPath = Path.Combine(upscaledRoot, relative);
+        string stagedPath = Path.Combine(upscaledRoot, "staged-copy.cbz");
+        Directory.CreateDirectory(Path.GetDirectoryName(targetPath)!);
+        await CreateArchiveAsync(sourcePath, 2, ct);
+        File.Copy(sourcePath, targetPath);
+        File.Copy(sourcePath, stagedPath);
+        IngestProcessor.SourceDuplicateSnapshot? snapshot =
+            IngestProcessor.CaptureSourceDuplicateSnapshot(sourcePath, stagedPath);
+        Assert.NotNull(snapshot);
+        byte[] sourceBefore = await File.ReadAllBytesAsync(sourcePath, ct);
+        byte[] targetBefore = await File.ReadAllBytesAsync(targetPath, ct);
+        long beforeRegular = MutationGateTestSupport.Version(notUpscaledRoot);
+        long beforeUpscaled = MutationGateTestSupport.Version(upscaledRoot);
+        long beforeIngest = MutationGateTestSupport.Version(upscaledIngestRoot);
+
+        IngestSetup setup = BuildIngestProcessor(
+            db,
+            library,
+            manga,
+            ingestRoot: upscaledIngestRoot,
+            upscaledRoot: upscaledIngestRoot,
+            isUpscaled: true,
+            new HookedFileSystem()
+        );
+        var workspace = new LibraryIndexWorkspace();
+        interceptor.Enabled = true;
+
+        await setup.Processor.RemoveVerifiedDuplicateIngestSourceAsync(
+            library,
+            sourcePath,
+            targetPath,
+            stagedPath,
+            snapshot,
+            "Chapter 1.cbz",
+            upscaledIngestRoot,
+            workspace,
+            ct
+        );
+
+        Assert.True(interceptor.TriggerCount >= 1);
+        Assert.Contains(setup.Logger.Entries, entry =>
+            entry.Message.Contains(
+                "could not acquire a validated library mutation session",
+                StringComparison.Ordinal
+            )
+        );
+        Assert.True(File.Exists(sourcePath));
+        Assert.True(File.Exists(targetPath));
+        Assert.Equal(sourceBefore, await File.ReadAllBytesAsync(sourcePath, ct));
+        Assert.Equal(targetBefore, await File.ReadAllBytesAsync(targetPath, ct));
+        // Only the interceptor's concurrent publication advanced the library roots; the refused
+        // cleanup published nothing and left the ingest root version untouched.
+        Assert.Equal(beforeRegular + 1, MutationGateTestSupport.Version(notUpscaledRoot));
+        Assert.Equal(beforeUpscaled + 1, MutationGateTestSupport.Version(upscaledRoot));
+        Assert.Equal(beforeIngest, MutationGateTestSupport.Version(upscaledIngestRoot));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(upscaledRoot));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(upscaledIngestRoot));
+        File.Delete(stagedPath);
     }
 
     [Fact]

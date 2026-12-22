@@ -955,20 +955,46 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
             static _ => new CachedOriginalArchiveIndex()
         );
         return await cached.GetAsync(
-            async token =>
-            {
-                List<Manga> libraryMangas = await scanCache.GetLibraryGraphAsync(
+            (token, refreshMutationChangedSources) =>
+                scanCache.LoadOriginalArchiveIndexAsync(
                     context,
                     library,
+                    refreshMutationChangedSources,
                     token
-                );
-                return await OriginalArchiveIndex.LoadForLibraryAsync(
-                    context,
-                    library,
-                    libraryMangas,
-                    token
-                );
-            },
+                ),
+            cancellationToken
+        );
+    }
+
+    /// <summary>
+    /// Builds the library's original archive index for a cache-backed load. A version-stale
+    /// reload refreshes the cached library graph and title/ownership sources and queries the
+    /// graph directly so the rebuilt index derives its titles from the rows the new mutation
+    /// version covers; reusing the pre-mutation cached graph would let a new stamp validate over
+    /// stale canonical titles. Same-data loads keep sharing the cached graph.
+    /// </summary>
+    private async Task<OriginalArchiveIndex> LoadOriginalArchiveIndexAsync(
+        ApplicationDbContext context,
+        Library library,
+        bool refreshMutationChangedSources,
+        CancellationToken cancellationToken
+    )
+    {
+        if (refreshMutationChangedSources)
+        {
+            InvalidateLibrarySourceCachesForMutationVersionChange();
+            return await OriginalArchiveIndex.LoadForLibraryAsync(
+                context,
+                library,
+                cancellationToken
+            );
+        }
+
+        List<Manga> libraryMangas = await GetLibraryGraphAsync(context, library, cancellationToken);
+        return await OriginalArchiveIndex.LoadForLibraryAsync(
+            context,
+            library,
+            libraryMangas,
             cancellationToken
         );
     }
@@ -1039,6 +1065,19 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
         }
 
         InvalidateJournalFilesCache();
+        InvalidateLibrarySourceCachesForMutationVersionChange();
+    }
+
+    /// <summary>
+    /// Drops the scan cache's library graph, per-series title and candidate-ownership title
+    /// snapshots so they are reloaded from the database. Called when a cached original archive
+    /// baseline is reloaded after a mutation version change and on real epoch invalidation; never
+    /// for a same-data reuse of a current baseline.
+    /// </summary>
+    private void InvalidateLibrarySourceCachesForMutationVersionChange()
+    {
+        _libraryGraphs.Clear();
+        _ownedSeriesTitles.Clear();
         _candidateOwnershipSnapshots.Clear();
     }
 
@@ -1449,21 +1488,15 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
                         library.Id,
                         static _ => new CachedOriginalArchiveIndex()
                     );
+                    LibraryScanCache refreshCache = cache!;
                     loaded = await cached.GetAsync(
-                        async token =>
-                        {
-                            List<Manga> libraryMangas = await cache!.GetLibraryGraphAsync(
+                        (token, refreshMutationChangedSources) =>
+                            refreshCache.LoadOriginalArchiveIndexAsync(
                                 context,
                                 library,
+                                refreshMutationChangedSources,
                                 token
-                            );
-                            return await OriginalArchiveIndex.LoadForLibraryAsync(
-                                context,
-                                library,
-                                libraryMangas,
-                                token
-                            );
-                        },
+                            ),
                         cancellationToken
                     );
                 }

@@ -211,8 +211,14 @@ public sealed class OriginalArchiveIndex
     /// stale, and every captured library mutation version still matches the gate. A version
     /// mismatch invalidates this snapshot and returns the canonical stale-mutation reason.
     /// </summary>
-    public string? GetMutationStaleReason()
+    public string? GetMutationStaleReason() => ResolveMutationStaleReason(out _);
+
+    internal string? GetMutationStaleReason(out bool versionChanged) =>
+        ResolveMutationStaleReason(out versionChanged);
+
+    private string? ResolveMutationStaleReason(out bool versionChanged)
     {
+        versionChanged = false;
         if (IsStale)
         {
             return StaleIndexReason;
@@ -223,7 +229,7 @@ public sealed class OriginalArchiveIndex
             return $"the original archive index is incomplete ({FailureReason ?? "unknown load failure"})";
         }
 
-        string? reason = _stamp.GetCurrentRefusal(out bool versionChanged);
+        string? reason = _stamp.GetCurrentRefusal(out versionChanged);
         if (reason is not null && versionChanged)
         {
             Invalidate();
