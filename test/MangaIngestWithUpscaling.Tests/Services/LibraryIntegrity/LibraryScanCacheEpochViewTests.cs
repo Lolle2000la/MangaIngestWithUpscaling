@@ -396,6 +396,160 @@ public class LibraryScanCacheEpochViewTests : IDisposable
         }
     }
 
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task FirstCachedIndexLoad_AfterSourceCachesWarmedAndVersionAdvance_RefreshesGraphTitlesAndOwnership()
+    {
+        // Catches the residual fail-open where the mutation-version refresh only ran when a
+        // cached original index baseline already existed: ownership/graph caches populated
+        // before the first baseline would survive a version advance, and the first cached index
+        // load would capture the new stamp over the stale pre-mutation graph.
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using TestDatabase database = TestDatabaseFactory.Create();
+        await using ApplicationDbContext ctx = database.CreateContext();
+        string notRoot = Path.Combine(_temp, "orig-first-load");
+        string upscaledRoot = Path.Combine(_temp, "up-first-load");
+        Directory.CreateDirectory(notRoot);
+        Directory.CreateDirectory(upscaledRoot);
+        var library = new Library
+        {
+            Name = "Lib",
+            NotUpscaledLibraryPath = notRoot,
+            UpscaledLibraryPath = upscaledRoot,
+        };
+        var manga = new Manga { PrimaryTitle = "Old Title", Library = library };
+        var chapter = new Chapter
+        {
+            FileName = "Ch1.cbz",
+            RelativePath = Path.Combine("Misc", "Ch1.cbz"),
+            Manga = manga,
+            IsUpscaled = false,
+        };
+        manga.Chapters.Add(chapter);
+        library.MangaSeries.Add(manga);
+        ctx.Libraries.Add(library);
+        await ctx.SaveChangesAsync(ct);
+        string?[] roots = [notRoot, upscaledRoot];
+
+        var counters = new IntegrityCounters();
+        await using var scanCache = new LibraryScanCache(counters);
+
+        // Warm the graph and candidate-ownership source caches while no cached original index
+        // baseline exists for the library.
+        LibraryIntegrityChecker.CandidateOwnershipTitleSnapshot staleOwnership =
+            await scanCache.GetCandidateOwnershipTitleSnapshotAsync(ctx, library, counters, ct);
+        Assert.Contains("Old Title", staleOwnership.SeriesTitleMangaCounts.Keys);
+        Assert.False(scanCache.OriginalIndexes.ContainsKey(library.Id));
+
+        // A concurrent writer renames the manga and creates a new series, publishing a mutation
+        // version bump before the first cache-backed original index load.
+        int newMangaId;
+        int newChapterId;
+        await using (ApplicationDbContext mutation = await database.CreateContextAsync(ct))
+        {
+            Library trackedLibrary = await mutation.Libraries.SingleAsync(
+                l => l.Id == library.Id,
+                ct
+            );
+            Manga trackedManga = await mutation.MangaSeries.SingleAsync(m => m.Id == manga.Id, ct);
+            trackedManga.PrimaryTitle = "New Title";
+            var newManga = new Manga { PrimaryTitle = "New Series", Library = trackedLibrary };
+            var newChapter = new Chapter
+            {
+                FileName = "Ch2.cbz",
+                RelativePath = Path.Combine("Misc", "Ch2.cbz"),
+                Manga = newManga,
+                IsUpscaled = false,
+            };
+            newManga.Chapters.Add(newChapter);
+            mutation.MangaSeries.Add(newManga);
+            await LibraryGraphMutationVersioning.SaveGraphChangesAsync(
+                mutation,
+                roots,
+                token => mutation.SaveChangesAsync(token),
+                ct
+            );
+            newMangaId = newManga.Id;
+            newChapterId = newChapter.Id;
+        }
+
+        // The first cache-backed original index load must rebuild from a fresh direct graph and
+        // stamp the new mutation version, never from the pre-mutation cached graph.
+        OriginalArchiveIndex firstIndex = await LibraryScanCache.GetOriginalArchiveIndexAsync(
+            ctx,
+            library,
+            ct,
+            scanCache
+        );
+        Assert.True(firstIndex.IsComplete);
+        Assert.False(firstIndex.IsStale);
+        Assert.Null(firstIndex.GetMutationStaleReason());
+        Assert.True(
+            LibraryMutationValidation.TryValidateVersionedSnapshot(
+                firstIndex,
+                roots,
+                out string? validationReason
+            ),
+            validationReason
+        );
+
+        IReadOnlyList<string> renamedTitles = firstIndex.GetTitlesForManga(manga.Id)!;
+        Assert.Contains("New Title", renamedTitles);
+        Assert.DoesNotContain("Old Title", renamedTitles);
+        Assert.Contains("New Series", firstIndex.GetTitlesForManga(newMangaId)!);
+        OriginalAliasResult oldCanonical = firstIndex.FindSameOrAliasPath(
+            Path.Combine(notRoot, "Old Title", "Ch1.cbz"),
+            excludedChapterId: null
+        );
+        Assert.Equal(OriginalAliasStatus.NoMatch, oldCanonical.Status);
+        OriginalAliasResult renamedCanonical = firstIndex.FindSameOrAliasPath(
+            Path.Combine(notRoot, "New Title", "Ch1.cbz"),
+            excludedChapterId: null
+        );
+        Assert.Equal(OriginalAliasStatus.Match, renamedCanonical.Status);
+        Assert.Equal(chapter.Id, renamedCanonical.MatchedEntry!.ChapterId);
+        OriginalAliasResult newCanonical = firstIndex.FindSameOrAliasPath(
+            Path.Combine(notRoot, "New Series", "Ch2.cbz"),
+            excludedChapterId: null
+        );
+        Assert.Equal(OriginalAliasStatus.Match, newCanonical.Status);
+        Assert.Equal(newChapterId, newCanonical.MatchedEntry!.ChapterId);
+
+        // The stale candidate-ownership snapshot was dropped and is rebuilt from the new graph.
+        LibraryIntegrityChecker.CandidateOwnershipTitleSnapshot refreshedOwnership =
+            await scanCache.GetCandidateOwnershipTitleSnapshotAsync(ctx, library, counters, ct);
+        Assert.NotSame(staleOwnership, refreshedOwnership);
+        Assert.Contains("New Title", refreshedOwnership.SeriesTitleMangaCounts.Keys);
+        Assert.Contains("New Series", refreshedOwnership.SeriesTitleMangaCounts.Keys);
+        Assert.DoesNotContain("Old Title", refreshedOwnership.SeriesTitleMangaCounts.Keys);
+        Assert.True(refreshedOwnership.MangaOwnedTitles.ContainsKey(newMangaId));
+        Assert.DoesNotContain("New Title", staleOwnership.SeriesTitleMangaCounts.Keys);
+
+        // A later version advance is detected by the ownership snapshot's own captured stamp
+        // even when no original index load runs first.
+        await using (ApplicationDbContext secondMutation = await database.CreateContextAsync(ct))
+        {
+            Manga trackedManga = await secondMutation.MangaSeries.SingleAsync(
+                m => m.Id == manga.Id,
+                ct
+            );
+            trackedManga.PrimaryTitle = "Latest Title";
+            await LibraryGraphMutationVersioning.SaveGraphChangesAsync(
+                secondMutation,
+                roots,
+                token => secondMutation.SaveChangesAsync(token),
+                ct
+            );
+        }
+
+        LibraryIntegrityChecker.CandidateOwnershipTitleSnapshot latestOwnership =
+            await scanCache.GetCandidateOwnershipTitleSnapshotAsync(ctx, library, counters, ct);
+        Assert.NotSame(refreshedOwnership, latestOwnership);
+        Assert.Contains("Latest Title", latestOwnership.SeriesTitleMangaCounts.Keys);
+        Assert.DoesNotContain("New Title", latestOwnership.SeriesTitleMangaCounts.Keys);
+        Assert.Contains("Latest Title", latestOwnership.MangaOwnedTitles[manga.Id].SeriesTitles);
+    }
+
     /// <summary>
     /// Counts the SELECT queries that rebuild a full library original-archive index: the index
     /// loader is the only query that selects the chapter projection (including <c>FileName</c>)

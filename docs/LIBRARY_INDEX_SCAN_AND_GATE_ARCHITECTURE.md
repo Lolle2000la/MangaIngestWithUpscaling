@@ -123,12 +123,15 @@ operation):
   when it is first built, and re-resolves the baseline's entry paths against the current
   filesystem under the held epoch load (the one intentional `WithEntries` call — no DB re-query)
   so a filesystem change that did not advance the mutation version cannot leave guards on stale
-  physical identities. When the cached baseline is rejected because the mutation version
-  advanced, the reload drops the cached library graph, per-series titles and candidate-ownership
-  title snapshots and rebuilds the index from a fresh graph/title query so pre-mutation canonical
-  titles can never be stamped current; same-data reuse keeps the cached graph. The cached
-  baseline is invalidated only on a real load failure or version/coverage mismatch, never when
-  the epoch loads the same data.
+  physical identities. The cached library graph, per-series titles and candidate-ownership title
+  snapshots are stamped with the mutation versions they were built under; whenever a cached
+  baseline is rejected because the mutation version advanced — or a populated source cache's
+  captured versions no longer match, including before the first baseline exists — the load drops
+  those three source caches and rebuilds the index from a fresh direct graph/title query (no
+  preloaded graph, stamp captured before the graph query) so pre-mutation canonical titles can
+  never be stamped current; same-data reuse keeps the cached graph. The cached baseline is
+  invalidated only on a real load failure or version/coverage mismatch, never when the epoch
+  loads the same data.
 - **Probe-free journal cache**: `LibraryScanCache` resolves each root's gate keys once per scan and
   reuses the cached journal enumeration only while the root's published mutation version is
   unchanged. No journal lookup re-probes gate keys (`GetMutationVersions` is absent from the scan

@@ -3267,7 +3267,8 @@ public partial class LibraryIntegrityChecker(
                         chapter.Manga,
                         logger,
                         cancellationToken,
-                        scanCache
+                        scanCache,
+                        library: library
                     )
                     : Array.Empty<string>();
 
@@ -3755,7 +3756,8 @@ public partial class LibraryIntegrityChecker(
             chapter.Manga,
             logger,
             ct,
-            scanCache
+            scanCache,
+            library: library
         );
 
         var (originalOutcome, originalChanged) = await ReconcileChapterOriginalFileAsync(
@@ -5292,7 +5294,14 @@ public partial class LibraryIntegrityChecker(
             : library.UpscaledLibraryPath;
         IReadOnlyCollection<string> mangaTitles =
             library != null
-                ? await GetOwnedSeriesTitlesAsync(context, chapter.Manga!, logger, ct, scanCache)
+                ? await GetOwnedSeriesTitlesAsync(
+                    context,
+                    chapter.Manga!,
+                    logger,
+                    ct,
+                    scanCache,
+                    library: library
+                )
                 : [chapter.Manga?.PrimaryTitle ?? string.Empty];
         string canonicalRelative =
             library != null
@@ -7152,7 +7161,8 @@ public partial class LibraryIntegrityChecker(
         ILogger logger,
         CancellationToken cancellationToken,
         LibraryScanCache? scanCache,
-        string? expectedTitle = null
+        string? expectedTitle = null,
+        Library? library = null
     )
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -7164,7 +7174,8 @@ public partial class LibraryIntegrityChecker(
                 context,
                 manga,
                 logger,
-                cancellationToken
+                cancellationToken,
+                library
             );
             if (!string.IsNullOrWhiteSpace(expectedTitle))
             {

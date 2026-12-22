@@ -1593,7 +1593,8 @@ public partial class LibraryIntegrityChecker
             manga,
             logger,
             cancellationToken,
-            scanCache
+            scanCache,
+            library: library
         );
         string? groupFileName = group.OriginalChapter?.FileName ?? group.UpscaledChapter?.FileName;
         string? orphanUpscaledSource = GetOrphanUpscaledSourcePath(library, group);
