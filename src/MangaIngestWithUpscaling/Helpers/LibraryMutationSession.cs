@@ -62,11 +62,13 @@ public sealed class LibraryMutationSession : IDisposable, IAsyncDisposable
     ///     equals the required root set for <paramref name="libraryRoots" /> is reused without
     ///     invoking <paramref name="freshOriginalsLoader" />. A snapshot captured for a wider or
     ///     different root set reloads through the loader (so configuration changes such as a
-    ///     cleared root keep fail-closed loader semantics), as does any invalid snapshot. Without
-    ///     that opt-in the supplied loader is always invoked, preserving reload semantics for
-    ///     callers whose loader also re-reads library configuration.
-    ///     Returns null (and releases the gate without bumping any version) when acquisition or
-    ///     validation fails closed.
+    ///     cleared root keep fail-closed loader semantics), and the loaded index must also
+    ///     validate for exactly the required root set when reuse was opted in; a wider
+    ///     supplied snapshot without a loader, or a loader that returns a snapshot for a
+    ///     different root set, fails closed. Without that opt-in the supplied loader is always
+    ///     invoked, preserving reload semantics for callers whose loader also re-reads library
+    ///     configuration. Returns null (and releases the gate without bumping any version) when
+    ///     acquisition or validation fails closed.
     /// </summary>
     public static async Task<LibraryMutationSession?> TryAcquireAsync(
         IEnumerable<string?> libraryRoots,
@@ -193,6 +195,30 @@ public sealed class LibraryMutationSession : IDisposable, IAsyncDisposable
             }
         }
 
+        if (reuseValidatedSnapshot)
+        {
+            if (
+                !LibraryMutationValidation.TryValidateVersionedSnapshotForExactRootReuse(
+                    index,
+                    roots,
+                    batch,
+                    out string? reuseFailureReason
+                )
+            )
+            {
+                batch.Dispose();
+                string refusalReason =
+                    $"the original archive index snapshot is not reusable for the required roots: {reuseFailureReason}";
+                effectiveLogger.LogWarning(
+                    "Refusing library mutation session: {Reason}.",
+                    refusalReason
+                );
+                throw new InvalidOperationException(refusalReason);
+            }
+
+            return new LibraryMutationSession(batch, index!, roots);
+        }
+
         if (!ValidateSnapshot(index, roots, batch, effectiveLogger, out string? failureReason))
         {
             batch.Dispose();
@@ -290,6 +316,9 @@ public sealed class LibraryMutationSession : IDisposable, IAsyncDisposable
         // snapshot captured for a wider/different root set is reloaded so library configuration
         // changes (such as a cleared root) keep fail-closed loader semantics; a stale, incomplete,
         // unversioned, uncovered or otherwise invalid snapshot also falls through to the loader.
+        // When reuse is opted in, the final index (supplied or reloaded) must satisfy that same
+        // exact-root reuse validation; a wider snapshot is never accepted through coverage-only
+        // validation.
         if (
             reuseValidatedSnapshot
             && snapshot is not null
@@ -351,6 +380,28 @@ public sealed class LibraryMutationSession : IDisposable, IAsyncDisposable
             }
         }
 
+        if (reuseValidatedSnapshot)
+        {
+            if (
+                !LibraryMutationValidation.TryValidateVersionedSnapshotForExactRootReuse(
+                    index,
+                    roots,
+                    batch,
+                    out string? reuseFailureReason
+                )
+            )
+            {
+                await batch.DisposeAsync().ConfigureAwait(false);
+                logger.LogWarning(
+                    "Refusing library mutation session: the original archive index snapshot is not reusable for the required roots: {Reason}.",
+                    reuseFailureReason
+                );
+                return null;
+            }
+
+            return new LibraryMutationSession(batch, index!, roots);
+        }
+
         if (!ValidateSnapshot(index, roots, batch, logger, out string? failureReason))
         {
             await batch.DisposeAsync().ConfigureAwait(false);
@@ -373,9 +424,11 @@ public sealed class LibraryMutationSession : IDisposable, IAsyncDisposable
         IReadOnlyCollection<string?> roots,
         LibraryMutationBatch batch
     ) =>
-        LibraryMutationValidation.TryValidateVersionedSnapshot(snapshot, roots, batch, out _)
-        && snapshot.MutationStamp.RootSet.Equals(
-            LibraryMutationValidation.ResolveRequiredRoots(roots, batch)
+        LibraryMutationValidation.TryValidateVersionedSnapshotForExactRootReuse(
+            snapshot,
+            roots,
+            batch,
+            out _
         );
 
     private static bool ValidateSnapshot(

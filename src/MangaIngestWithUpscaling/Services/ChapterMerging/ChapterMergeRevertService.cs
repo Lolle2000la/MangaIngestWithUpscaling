@@ -847,11 +847,9 @@ public class ChapterMergeRevertService(
             throw new InvalidOperationException(localizer["Error_InvalidMergeInfo"]);
         }
 
-        bool guardedMerger = chapterPartMerger is IChapterPartMergerGuarded;
         List<OriginalChapterPart> originalParts = await ValidateAndOrderOriginalPartsAsync(
             mergedChapterPath,
             rawOriginalParts,
-            guardedMerger,
             cancellationToken
         );
 
@@ -933,6 +931,13 @@ public class ChapterMergeRevertService(
         string journalPath = ChapterMergeJournal.GetJournalPath(mergedChapterPath, operationId);
         var createdTempPaths = new List<string>();
         var createdStagingDirectories = new List<string>();
+        // Confine staging-directory tracking and cleanup to the library's configured normal and
+        // upscaled roots so a staging failure can never record or remove a root/ancestor.
+        string?[] allowedStagingRoots =
+        [
+            library.NotUpscaledLibraryPath,
+            library.UpscaledLibraryPath,
+        ];
 
         try
         {
@@ -949,7 +954,8 @@ public class ChapterMergeRevertService(
 
             ChapterMergeStagingDirectories.CreateDirectoryTracked(
                 normalStagingDirectory,
-                createdStagingDirectories
+                createdStagingDirectories,
+                allowedStagingRoots
             );
             List<FoundChapter> stagedNormal = await chapterPartMerger.RestoreChapterPartsAsync(
                 mergedChapterPath,
@@ -986,7 +992,8 @@ public class ChapterMergeRevertService(
 
                 ChapterMergeStagingDirectories.CreateDirectoryTracked(
                     upscaledStagingDirectory,
-                    createdStagingDirectories
+                    createdStagingDirectories,
+                    allowedStagingRoots
                 );
                 List<FoundChapter> stagedUpscaled =
                     await chapterPartMerger.RestoreChapterPartsAsync(
@@ -1102,7 +1109,8 @@ public class ChapterMergeRevertService(
         {
             ChapterMergeStagingDirectories.TryRemoveCreatedEmptyDirectories(
                 createdStagingDirectories,
-                logger
+                logger,
+                allowedStagingRoots
             );
         }
     }
@@ -1731,7 +1739,6 @@ public class ChapterMergeRevertService(
     private async Task<List<OriginalChapterPart>> ValidateAndOrderOriginalPartsAsync(
         string mergedChapterPath,
         List<OriginalChapterPart> rawParts,
-        bool validateArchive,
         CancellationToken cancellationToken
     )
     {

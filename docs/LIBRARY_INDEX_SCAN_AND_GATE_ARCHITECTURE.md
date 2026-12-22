@@ -80,19 +80,26 @@ operation):
   a supplied protected snapshot that still validates under the held gate is reused (zero DB
   loads); stale/incomplete/uncovered snapshots fall through to the fresh loader (fail-closed).
   `ResolveMutationIndexAsync` also skips its fresh load when the supplied snapshot validates.
-- **Rename task and validated-snapshot opt-in**: `LibraryMutationSession.TryAcquireAsync(
+- **Rename task, repair and validated-snapshot opt-in**: `LibraryMutationSession.TryAcquireAsync(
   reuseValidatedSnapshot: true)` and the synchronous `Acquire(..., reuseValidatedSnapshot: true)`
   short-circuit to the supplied snapshot only when it still validates under the held gate
   (complete, non-stale, version-current and root-covering) *and* its captured
   `MutationStamp.RootSet` exactly equals the required root set; a snapshot captured for a wider or
   different root set reloads through the supplied loader (so configuration changes such as a
   cleared library root keep fail-closed loader semantics), as do stale, incomplete, unversioned or
-  uncovered snapshots. `RenameUpscaledChaptersSeriesTask`, the `UpscaleTask`
+  uncovered snapshots. Exact-root equality is enforced on both the supplied and the
+  loader-returned snapshot: a wider supplied snapshot with no loader, or a loader returning a
+  snapshot for a different root set, fails closed (async returns null and releases the gate;
+  `Acquire` throws `InvalidOperationException`). The non-blocking synchronous `TryAcquire` has no
+  reuse opt-in and is unchanged. `RenameUpscaledChaptersSeriesTask`, the `UpscaleTask`
   publish path, `UpscaledChapterFileHelper.ReconcileCommittedUpscaledOutputAsync` (no-held-batch
-  path), `ChapterProcessingService`'s no-held move path with a supplied snapshot, and
-  `ChapterMergeCoordinator` (`EnsureFreshProtectedOriginalsAsync` and
-  `TryAcquireMergeMutationSessionAsync`) opt in; other callers default to always invoking their
-  loader (see Residuals).
+  path), `ChapterProcessingService`'s no-held move path with a supplied snapshot,
+  `RepairService.MergeRepairResults` (direct `Acquire(..., reuseValidatedSnapshot: true)` with its
+  preflight protected-original snapshot and loader), and `ChapterMergeCoordinator`
+  (`EnsureFreshProtectedOriginalsAsync` and `TryAcquireMergeMutationSessionAsync`) opt in; other
+  callers default to always invoking their loader. `LoadFreshUnderHeldGateAsync` itself
+  exact-validates both its supplied and reloaded snapshot for every caller and fails closed
+  otherwise, whether or not that caller opted in (see Residuals).
 - **Workspace loader adapters**: `LibraryIndexWorkspace.CreateFreshLoaderAdapter` routes a session
   or boundary fresh loader through the validated slot (zero DB load when the stored snapshot
   still validates under the held gate, otherwise a fail-closed fresh reload), and callers settle
@@ -121,8 +128,15 @@ operation):
   settling a dedicated pending-deletion workspace slot keyed by that union root set so normal
   configured-root sessions keep their own slot and settle cleanly. An unexpected version advance
   or failed settlement drops the slot and the next acquisition reloads fail-closed.
-- **Repair**: repair flows reuse their pre-flight protected-original index for the merge session
-  instead of a second full load (re-validate under the gate; reload fresh when stale).
+- **Repair**: `RepairService.MergeRepairResults` acquires its library session with
+  `reuseValidatedSnapshot: true` directly (replacing its custom coverage-only loader): a valid
+  exact-root preflight snapshot costs zero loader calls and zero extra index loads in the merge,
+  while a stale, wider, incomplete, unversioned or uncovered snapshot reloads once under the held
+  gate if a loader is supplied, and the reloaded snapshot must also be exact-root; no loader or an
+  invalid loaded snapshot fails closed. `RepairUpscaleTask` and
+  `DistributedUpscaleTaskProcessor` repair completion/preparation merge reuse the preflight
+  snapshot through this path (tests pin exactly one index load across
+  `RepairUpscaleTask.ProcessAsync` and zero extra loader/SQL selects for an exact-root snapshot).
 - **Merge/revert**: revert drops/appends chapter entries through delta helpers only — the retired
   `WithEntries` fallbacks (replaced-chapter removal, pending-part visibility, reload-with-pending)
   throw before any destructive write. The recovery guard drops restored rows' chapters with
@@ -263,22 +277,31 @@ operation):
   settles exactly one version per changed preparation. Normal placement, upscaled
   publish/duplicate cleanup/recovery, pageless rejection, directory ensure/empty-dir cleanup and
   the inside-library upscaled image-filter staging remain under their existing held sessions.
-- **Created-directory cleanup (all rollback paths)**: the journaled writer, revert staging and
-  classic merge staging record destination directories they actually created (the journaled writer
-  filters them to its allowed library roots; the other callers rely on existing roots and the
-  helper's volume-root/symlink rejection); the coordinator propagates the union of
-  staging-created directories
-  to every sibling staged write/journal before publish. Cleanup runs after journal removal on every rollback
-  recovery, including pre-publish/cancel failures and a `NeedsAttention` pre-publish manual
-  journal delete when no publish started; a crash between target deletion and journal removal is
-  cleaned on retry, and the coordinator disposes unpublished staged temp writes before rollback
-  recovery so their temps cannot mask an empty directory. Batch/offline recovery retains the
-  rolled-back records and runs the shared cleanup after every sibling journal has recovered; the
-  revert and classic staging callers reuse the same helper (without allowed-root filtering, relying
-  on the existing recorded roots). Removal is empty-only, non-recursive, deepest-first and rejects
-  relative/invalid/volume roots, symlinks and pre-existing non-empty directories; journal cleanup
-  filters to the journal's recorded library roots, and old schema-2 journals without
-  `CreatedDirectories` are a safe no-op.
+- **Created-directory cleanup (all rollback paths)**: when allowed roots are supplied,
+  `CreateDirectoryTracked` confines recording to directories it actually creates that are strictly
+  under those supplied allowed roots (a pre-existing empty directory is never recorded); passing
+  `null` keeps the historical unfiltered recording, which only the unguarded classic
+  `ChapterPartMerger` merge path does because it has no library root in scope (documented in code;
+  production-dead/test compatibility). `StagedWrite.Dispose` and the `StageAsync`
+  catch pass the journal/library roots, guarded `ChapterPartMerger` merge staging passes its known
+  library roots, and `ChapterMergeRevertService.StageRevertAsync` passes
+  `[NotUpscaledLibraryPath, UpscaledLibraryPath]` to tracking and cleanup. The journaled writer records destination directories
+  it created and the coordinator propagates the union of staging-created directories to every
+  sibling staged write/journal before publish. Cleanup runs after journal removal on every
+  rollback recovery, including pre-publish/cancel failures and a `NeedsAttention` pre-publish
+  manual journal delete when no publish started; a crash between target deletion and journal
+  removal is cleaned on retry, and the coordinator disposes unpublished staged temp writes before
+  rollback recovery so their temps cannot mask an empty directory. Batch/offline recovery retains
+  the rolled-back records and runs the shared cleanup after every sibling journal has recovered,
+  reclaiming shared staging-created directories in the same batch once all siblings roll back.
+  Removal is empty-only, non-recursive, deepest-first and rejects relative/invalid/volume roots,
+  symlinks and pre-existing non-empty directories; journal cleanup filters to the journal's
+  recorded library roots, old schema-2 journals without `CreatedDirectories` are a safe no-op, and
+  revert journals do not populate `CreatedDirectories` (revert staging directories are cleaned by
+  the staging phase itself under its allowed roots). Cross-run residual: when the creator journal
+  is recovered/deleted in an earlier batch while a sibling journal remains, later sibling-only
+  recovery (for example an old journal without `CreatedDirectories`) cannot reclaim the shared
+  created directory; this is documented in the journal-recovery XML comment and pinned by a test.
 - **Revert restored-part staging**: `ChapterMergeRevertService` packs every restored part archive
   into private sibling temps under the chapter write gate only before acquiring the library
   session. Under-gate validation proves staged facts, protected originals and output snapshots
@@ -327,6 +350,20 @@ stage under the chapter gate only and revalidate under their own library session
 
 - Fail-closed stamp/root coverage everywhere: an unversioned, stale, incomplete or uncovered
   snapshot refuses mutation; workspace slots drop instead of serving unvalidated snapshots.
+- Exact-root fail-closed reuse: opt-in reuse accepts only complete/current/covering snapshots whose
+  `MutationStamp.RootSet` exactly equals the required roots; a wider/mismatched supplied snapshot
+  with no loader, or a loader returning a wider/mismatched snapshot, fails closed (async
+  null + releases the gate; `Acquire` throws); sync `TryAcquire` has no reuse opt-in and is
+  unchanged.
+- Repair reuse load bound: a valid exact-root preflight snapshot costs zero loader calls/extra
+  index loads in the merge; stale/wider/incomplete/unversioned/uncovered snapshots reload once
+  under the held gate when a loader is supplied and the reloaded snapshot must also be exact-root;
+  no loader or an invalid loaded snapshot fails closed.
+- Created-directory confinement: when allowed roots are supplied, only directories actually created
+  and strictly under the supplied allowed roots are recorded; cleanup is empty-only, non-recursive and
+  never removes pre-existing empty directories or the roots/ancestors themselves. (The
+  production-dead classic unguarded `ChapterPartMerger` path passes `null` and keeps unfiltered
+  historical recording.)
 - Lock order library gate → chapter path gate → permit, unchanged by staging and gate splits.
 - Version publication per batch/journal/merge/recovery unchanged: one publication per committed
   mutation, settlement verifies exactly that advance.
@@ -338,29 +375,74 @@ stage under the chapter gate only and revalidate under their own library session
 
 ## Residuals / deferred
 
-- **Ingest residual**: normal placement, upscaled publish/duplicate cleanup/recovery, pageless
-  rejection, directory ensure/empty-dir cleanup, and the inside-library upscaled image-filter
-  staging remain under their existing held library sessions; only source-preparation writes
-  (folder→CBZ, normal/upscaled metadata, extension fix) and pending ingest-part-file deletion
-  were migrated to staging/workspace reuse.
+- **Ingest residual**: no additional `IngestProcessor` staging was applied because the named
+  subflows are pinned and semantically unsafe to move without changing batch/version/publication
+  behavior. Precise residual per site:
+  - Original placement: duplicate path/DB checks run under the held session, and image-filter
+    rewrite + merge-info cleanup share the single held session/batch (tests pin one placement
+    version and a shared batch); splitting would change batch/version semantics.
+  - Upscaled publish: the staging move destination is inside the upscaled library root (a
+    cross-volume copy is a full-file move under the gate), so it cannot write inside the library
+    tree before the gate; staging batch/publish/duplicate cleanup are separate gated
+    batches/versions pinned by tests.
+  - Duplicate ingest-source cleanup and pending part deletion: expensive hash prechecks already
+    run outside; under-gate re-verify + quarantine/delete is safety-critical (pending deletion is
+    a production-dead legacy branch).
+  - Inside-library upscaled image filter: scan/rewrite runs under the held session in
+    `IngestProcessor`; `ImageFilterService` has no staged mode for in-root archives and tests pin
+    the rewrite under the held session.
+  - Empty ingest-subfolder cleanup: overlaps the library tree and runs recursive empty-dir pruning
+    under the held session; candidate precomputation is possible but saves little versus the
+    under-gate index load and was not done.
+  - Pageless rejection / recovery staged-source moves / legacy conflict cleanup / legacy merge
+    output-dir ensure: the gated operation is an atomic rename or a production-dead legacy branch.
+  Only source-preparation writes (`StageAndPublishIngestSourceAsync`: folder→CBZ, normal/upscaled
+  metadata, extension fix) and pending ingest-part-file deletion were migrated to
+  staging/workspace reuse. `StageAndPublishIngestSourceAsync`'s inline fallback runs only when
+  converter/metadata staging returns null (production implementations return a staged temp for
+  normal folder/metadata/extension cases; test/minimal implementations may hit the fallback);
+  `IngestMutationGateTests` already pin gate-unheld staging, swap refusal, cancellation/temp
+  cleanup, no-op and exact versions.
 - **Classic legacy branches**: the non-guarded `ChapterMergeCoordinator` classic entry
   points/conditional reloads and the legacy unguarded `IngestProcessor` ingest-merge branch remain
-  production-dead compatibility paths (DI always registers the guarded `ChapterPartMerger`); the
-  classic coordinator entry loads stay outside production. `EnsureFreshProtectedOriginalsAsync`
-  and the conditional reload helpers are hardened (validated under-gate snapshot reuse with
-  fail-closed fresh reloads).
+  production-dead compatibility paths (DI always registers the guarded `ChapterPartMerger`) and
+  are explicitly commented `COMPATIBILITY-ONLY (production-dead)` at the six classic coordinator
+  guarded entry points, the `IngestProcessor` legacy unguarded
+  work-unit/ingestMergeOriginals/merge blocks, and the classic unguarded `ChapterPartMerger` merge
+  wrappers. Unreferenced private helpers (`ComputeFileHash`, `IsReadableArchiveFile`,
+  `TryRestoreBackup`) were removed from `ChapterMergeCoordinator`, and the unused
+  `validateArchive` parameter/`guardedMerger` local were removed from
+  `ChapterMergeRevertService` (`ArchiveMutationBoundary`'s `TryRestoreBackup` is untouched).
+  `ChapterPartMerger`'s unguarded `RestoreChapterPartsAsync` staging overload is not dead — it is
+  production-live for revert staging. `EnsureFreshProtectedOriginalsAsync` and
+  `TryAcquireMergeMutationSessionAsync` use exact-root validated under-gate snapshot reuse;
+  `LoadFreshUnderHeldGateAsync` itself exact-validates both its supplied and its reloaded snapshot
+  for every caller (whether or not that caller opted into session reuse) and fails closed
+  otherwise.
 - **Initial/preflight `snapshot: null` sessions with no reusable snapshot**: `MangaMetadataChanger`,
   `SplitApplicationService` and `ChapterDeletion` still perform one fresh load per operation;
   forced-fresh recovery loaders (`PendingRecovery`, `RecoveryMutationGuard`, journal acquisition)
   remain fresh by design.
 - **Opt-in reuse root-set exactness**: reused snapshots from the opt-in paths must have been
   captured for exactly the caller's required root set; a wider/different-root snapshot (for
-  example after a library root was cleared) is treated as invalid and reloaded fail-closed.
-- **Other `TryAcquireAsync` callers opt out**: `UpscalingDistributionService.Pages`,
-  `DistributedUpscaleTaskProcessor` and `RepairUpscaleTask` have no `reuseValidatedSnapshot`
-  opt-out; `RepairUpscaleTask` reuses through the conditional `RepairService` loader, and the
-  `Pages` multi-step API stages and publishes multiple versions, so per-request workspace
-  settlement is deferred.
+  example after a library root was cleared) is reloaded fail-closed when a loader is supplied, and
+  a wider supplied snapshot without a loader, or a loader returning a wider/different-root
+  snapshot, fails closed (async returns null and releases the gate; `Acquire` throws
+  `InvalidOperationException`). The non-blocking sync `TryAcquire` has no reuse opt-in and is
+  unchanged.
+- **Other `TryAcquireAsync` callers and remaining reloads**: `RepairUpscaleTask` and
+  `DistributedUpscaleTaskProcessor` repair merge now reuse the preflight snapshot through
+  `RepairService.MergeRepairResults`'s exact-root `Acquire(..., reuseValidatedSnapshot: true)`
+  path (one index load across `RepairUpscaleTask.ProcessAsync`, pinned by tests).
+  `UpscalingDistributionService.Pages` has no `reuseValidatedSnapshot` opt-in: its
+  `ClassifyExistingTargetAsync` classifier (~1548) and publish `FreshOriginalsLoader` (~1665)
+  perform fresh loads because the staging batch publishes before the boundary publish and the
+  boundary invokes the loader; its Pages reconcile already uses validated-snapshot reuse, and a
+  single held-batch restructure for Pages is deferred. Still separate/unavoidable loads: the
+  post-merge `ApplyMangaTitleToUpscaledAsync` performs its own load because the merge published a
+  version and invalidated the snapshot (the pre-merge snapshot is unsafe);
+  `DistributedUpscaleTaskProcessor` `GetTask` handoff (~620) and preparation (~1803) preflight
+  loads are required; DTP/RepairUpscaleTask post-merge metadata reuse is unsafe.
 - **MangaMerger metadata-ensure observability**: settlement exists (a rewrite settles the source
   root — and the target slot for a same-library merge — under one batch; failed ensures expect no
   publication; deviation fails closed and logs a warning); no deeper publication-level
@@ -380,14 +462,20 @@ stage under the chapter gate only and revalidate under their own library session
   guarantee or adversarial tamper detection, and cross-process advances remain outside the
   mutation-version stamp model.
 - **Created-directory cleanup residuals**: old journals written before `CreatedDirectories` existed
-  carry no directory list and cannot clean staging-created directories. The creator's recorded list
-  is lost if its own journal was removed before a sibling rollback or an offline recovery pass
-  (sibling propagation covers the in-process batch; an old journal alone is a no-op). A crafted
-  legacy journal's pre-existing empty directories are not distinguishable from staging-created
-  ones. Cleanup is empty-only, non-recursive, deepest-first and (for journal cleanup) strictly
-  under the recorded library roots; the revert and classic `ChapterPartMerger` staging callers of
-  the shared helper do not pass allowed roots (root/ancestor protection relies on the existing
-  roots; the helper still rejects relative/invalid/volume roots and symlinks).
+  carry no directory list and cannot clean staging-created directories (a safe no-op). Revert
+  journals do not populate `CreatedDirectories` (revert staging cleans its own directories under
+  its allowed roots). Cross-run residual: if the creator journal is recovered/deleted in an earlier
+  batch while a sibling journal remains, later sibling-only recovery (for example an old journal
+  without `CreatedDirectories`) cannot reclaim the shared created directory (documented in the
+  journal-recovery XML comment and pinned by a test). A crafted legacy journal's listed
+  pre-existing empty directories are not distinguishable from staging-created ones, though
+  `CreateDirectoryTracked` itself only records directories it actually created; pre-existing
+  empty directories are preserved. When allowed roots are supplied, cleanup is empty-only,
+  non-recursive, deepest-first and strictly under the recorded or supplied allowed roots; guarded
+  `ChapterPartMerger` merge and `ChapterMergeRevertService` staging now pass their known library
+  roots, while the unguarded classic `ChapterPartMerger` merge path has no library root in scope and
+  passes `null` (production-dead/test compatibility), still rejecting relative/invalid/volume roots
+  and symlinks.
 - **Cross-process mutation-version advances**: advances from another process remain outside the
   in-memory coordinator generation model (existing design assumption); scan stamp coherence and
   retry cover same-process publishers.

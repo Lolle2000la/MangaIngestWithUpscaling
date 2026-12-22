@@ -356,6 +356,10 @@ public partial class IngestProcessor(
         }
         else
         {
+            // COMPATIBILITY-ONLY (production-dead): production DI always registers
+            // IChapterPartMergerGuarded (ServiceRegistration.cs); this unguarded work-unit grouping
+            // is kept only for unguarded-substitute tests/compatibility and must remain behind the
+            // guarded check above.
             workUnits = resolvedGroups
                 .Select(group => new IngestWorkUnit(group.Manga, group.Items, group.SeriesTitle))
                 .ToList();
@@ -418,6 +422,10 @@ public partial class IngestProcessor(
                 }
                 else
                 {
+                    // COMPATIBILITY-ONLY (production-dead): production always gets
+                    // IChapterPartMergerGuarded, which uses the planner path above and never sets
+                    // ingestMergeOriginals. This legacy unguarded setup is kept only for
+                    // unguarded-substitute tests/compatibility and must remain behind the guard.
                     if (await TryValidateIngestMergeRootsAsync(library, cancellationToken))
                     {
                         OriginalArchiveIndex candidate =
@@ -481,7 +489,10 @@ public partial class IngestProcessor(
                 }
             }
 
-            // Apply chapter part merging if enabled
+            // COMPATIBILITY-ONLY (production-dead): production always gets IChapterPartMergerGuarded,
+            // which plans the merge above and leaves ingestMergeOriginals null, so this legacy merge
+            // block is kept only for unguarded-substitute tests/compatibility and must remain behind
+            // the guarded check.
             if (
                 shouldMergeChapterParts
                 && chapterPartMerger != null

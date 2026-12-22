@@ -58,6 +58,9 @@ public class ChapterMergeCoordinator(
         CancellationToken cancellationToken = default
     )
     {
+        // COMPATIBILITY-ONLY (production-dead): production DI always registers
+        // IChapterPartMergerGuarded (ServiceRegistration.cs), so the code after this guard is only
+        // reachable by unguarded test substitutes. It must stay behind this guard.
         if (chapterPartMerger is IChapterPartMergerGuarded)
         {
             await ProcessExistingChapterPartsForMergingWithPlannerAsync(manga, cancellationToken);
@@ -380,6 +383,9 @@ public class ChapterMergeCoordinator(
         CancellationToken cancellationToken = default
     )
     {
+        // COMPATIBILITY-ONLY (production-dead): production DI always registers
+        // IChapterPartMergerGuarded (ServiceRegistration.cs), so the code after this guard is only
+        // reachable by unguarded test substitutes. It must stay behind this guard.
         if (chapterPartMerger is IChapterPartMergerGuarded)
         {
             await MergeExplicitChaptersWithPlannerAsync(chapters, library, cancellationToken);
@@ -574,6 +580,9 @@ public class ChapterMergeCoordinator(
             return new List<MergeInfo>();
         }
 
+        // COMPATIBILITY-ONLY (production-dead): production DI always registers
+        // IChapterPartMergerGuarded (ServiceRegistration.cs), so the code after this guard is only
+        // reachable by unguarded test substitutes. It must stay behind this guard.
         if (chapterPartMerger is IChapterPartMergerGuarded)
         {
             return await MergeSelectedChaptersWithPlannerAsync(
@@ -850,6 +859,9 @@ public class ChapterMergeCoordinator(
             return new Dictionary<string, List<Chapter>>();
         }
 
+        // COMPATIBILITY-ONLY (production-dead): production DI always registers
+        // IChapterPartMergerGuarded (ServiceRegistration.cs), so the code after this guard is only
+        // reachable by unguarded test substitutes. It must stay behind this guard.
         if (chapterPartMerger is IChapterPartMergerGuarded)
         {
             MergeActionInfo actions = await ComputePlannerMergeActionsAsync(
@@ -904,6 +916,9 @@ public class ChapterMergeCoordinator(
         CancellationToken cancellationToken = default
     )
     {
+        // COMPATIBILITY-ONLY (production-dead): production DI always registers
+        // IChapterPartMergerGuarded (ServiceRegistration.cs), so the code after this guard is only
+        // reachable by unguarded test substitutes. It must stay behind this guard.
         if (chapterPartMerger is IChapterPartMergerGuarded)
         {
             MergeActionInfo actions = await ComputePlannerMergeActionsAsync(
@@ -965,6 +980,9 @@ public class ChapterMergeCoordinator(
             return new MergeActionInfo();
         }
 
+        // COMPATIBILITY-ONLY (production-dead): production DI always registers
+        // IChapterPartMergerGuarded (ServiceRegistration.cs), so the code after this guard is only
+        // reachable by unguarded test substitutes. It must stay behind this guard.
         if (chapterPartMerger is IChapterPartMergerGuarded)
         {
             return await ComputePlannerMergeActionsAsync(
@@ -1625,9 +1643,9 @@ public class ChapterMergeCoordinator(
 
     /// <summary>
     ///     Returns <paramref name="index" /> when it is complete, current for the library mutation
-    ///     version, and covers the library roots; otherwise reloads a fresh index from the database
-    ///     while holding the library mutation gate. Never manufactures a fresh index out of a stale,
-    ///     pre-epoch or unversioned snapshot.
+    ///     version, covers the library roots and was captured for exactly those roots; otherwise
+    ///     reloads a fresh index from the database while holding the library mutation gate. Never
+    ///     manufactures a fresh index out of a stale, pre-epoch or unversioned snapshot.
     /// </summary>
     private async Task<OriginalArchiveIndex?> EnsureFreshProtectedOriginalsAsync(
         OriginalArchiveIndex index,
@@ -1637,7 +1655,7 @@ public class ChapterMergeCoordinator(
     )
     {
         string?[] roots = ChapterMergeLibraryMutation.Roots(library);
-        if (ChapterMergeLibraryMutation.IsVersionedAndCurrentCovering(index, roots))
+        if (ChapterMergeLibraryMutation.IsVersionedCurrentForExactRootSet(index, roots))
         {
             return index;
         }
@@ -2845,74 +2863,6 @@ public class ChapterMergeCoordinator(
         }
         catch
         {
-            return false;
-        }
-    }
-
-    private static byte[] ComputeFileHash(string path)
-    {
-        using FileStream stream = File.OpenRead(path);
-        return System.Security.Cryptography.SHA256.HashData(stream);
-    }
-
-    private static bool IsReadableArchiveFile(string path)
-    {
-        try
-        {
-            using FileStream probe = File.OpenRead(path);
-            _ = probe.Length;
-            return true;
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
-    private bool TryRestoreBackup(string backupPath, string destinationPath)
-    {
-        try
-        {
-            if (IsEntryPresent(destinationPath))
-            {
-                logger.LogWarning(
-                    "Could not restore previous merged archive from '{BackupPath}' to '{DestinationPath}' because the destination path already exists; leaving the backup in place.",
-                    backupPath,
-                    destinationPath
-                );
-                return false;
-            }
-
-            if (!IsEntryPresent(backupPath))
-            {
-                logger.LogWarning(
-                    "Could not restore previous merged archive because backup '{BackupPath}' is missing.",
-                    backupPath
-                );
-                return false;
-            }
-
-            fileSystem.Move(backupPath, destinationPath, overwrite: false);
-            bool restored = IsEntryPresent(destinationPath) && !IsEntryPresent(backupPath);
-            if (!restored)
-            {
-                logger.LogWarning(
-                    "Restoring previous merged archive from backup '{BackupPath}' to '{DestinationPath}' could not be verified; backup remains for recovery.",
-                    backupPath,
-                    destinationPath
-                );
-            }
-
-            return restored;
-        }
-        catch (Exception ex)
-        {
-            logger.LogWarning(
-                ex,
-                "Could not restore previous merged archive from backup '{BackupPath}' to '{DestinationPath}'; backup remains for recovery.",
-                backupPath,
-                destinationPath
-            );
             return false;
         }
     }
@@ -7490,10 +7440,33 @@ internal static class ChapterMergeLibraryMutation
     ) => LibraryMutationValidation.TryValidateVersionedSnapshot(index, roots, knownBatch, out _);
 
     /// <summary>
-    ///     Fresh-loader body that runs while the library mutation gate is held: returns
+    ///     True only when <paramref name="index" /> is complete, current for the library mutation
+    ///     version, covers <paramref name="roots" /> and was captured for exactly that root set,
+    ///     decided by the shared exact-root reuse predicate (reusing
+    ///     <paramref name="knownBatch" />'s resolved root set as a zero-probe subset proof when it
+    ///     covers every required root). A wider snapshot covering the required roots is not
+    ///     reusable: it may reflect library configuration the caller has since changed.
+    /// </summary>
+    public static bool IsVersionedCurrentForExactRootSet(
+        OriginalArchiveIndex? index,
+        IEnumerable<string?> roots,
+        LibraryMutationBatch? knownBatch = null
+    ) =>
+        LibraryMutationValidation.TryValidateVersionedSnapshotForExactRootReuse(
+            index,
+            roots,
+            knownBatch,
+            out _
+        );
+
+    /// <summary>
+    ///     Fresh-loader body that runs while the library mutation gate is held. Returns
     ///     <paramref name="snapshot" /> only when it is complete, current for the library mutation
-    ///     version and covers every required root; otherwise reloads through
-    ///     <paramref name="reload" /> and fails closed when no fresh index is available.
+    ///     version, covers every required root and was captured for exactly the required root set;
+    ///     otherwise reloads through <paramref name="reload" />. The reloaded snapshot must pass the
+    ///     same exact-root validation before it is returned, so every caller fails closed (logging
+    ///     and throwing) when no current, complete, root-covering snapshot for exactly the required
+    ///     root set is available.
     /// </summary>
     public static async Task<OriginalArchiveIndex> LoadFreshUnderHeldGateAsync(
         OriginalArchiveIndex? snapshot,
@@ -7505,7 +7478,7 @@ internal static class ChapterMergeLibraryMutation
     )
     {
         string?[] rootArray = roots.ToArray();
-        if (IsVersionedAndCurrentCovering(snapshot, rootArray))
+        if (IsVersionedCurrentForExactRootSet(snapshot, rootArray))
         {
             return snapshot!;
         }
@@ -7519,6 +7492,25 @@ internal static class ChapterMergeLibraryMutation
             );
             throw new InvalidOperationException(
                 $"Refusing to {operation}: no complete fresh original archive index is available under the held library mutation gate."
+            );
+        }
+
+        if (
+            !LibraryMutationValidation.TryValidateVersionedSnapshotForExactRootReuse(
+                reloaded,
+                rootArray,
+                knownBatch: null,
+                out string? reloadFailureReason
+            )
+        )
+        {
+            logger.LogError(
+                "Refusing to {Operation}: no complete fresh original archive index for the exact required library root set is available under the held library mutation gate ({Reason}). All files were preserved.",
+                operation,
+                reloadFailureReason
+            );
+            throw new InvalidOperationException(
+                $"Refusing to {operation}: no complete fresh original archive index is available under the held library mutation gate ({reloadFailureReason})."
             );
         }
 

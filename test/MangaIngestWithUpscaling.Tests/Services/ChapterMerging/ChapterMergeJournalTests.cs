@@ -402,6 +402,19 @@ public class ChapterMergeJournalTests : IDisposable
         File.WriteAllText(keptPath, "keep");
         string preExistingDir = Path.Combine(_root, "PreExistingEmpty");
         Directory.CreateDirectory(preExistingDir);
+        // Track a missing child under the pre-existing empty directory through the real helper:
+        // only the missing child is recorded, never its pre-existing parent.
+        string createdUnderPreExisting = Path.Combine(preExistingDir, "Created Child");
+        var trackedUnderPreExisting = new List<string>();
+        ChapterMergeStagingDirectories.CreateDirectoryTracked(
+            createdUnderPreExisting,
+            trackedUnderPreExisting,
+            [_root]
+        );
+        Assert.Equal(
+            [Path.GetFullPath(createdUnderPreExisting)],
+            trackedUnderPreExisting.Select(Path.GetFullPath).ToArray()
+        );
         string outsideDir = Directory.CreateTempSubdirectory("merge-journal-outside-").FullName;
         string outsideName = Path.GetFileName(outsideDir);
         string? symlinkPath = null;
@@ -430,6 +443,7 @@ public class ChapterMergeJournalTests : IDisposable
                 createdSeriesDir,
                 nestedDir,
                 nonEmptyDir,
+                createdUnderPreExisting,
                 outsideDir,
                 Path.Combine(_root, "..", outsideName),
                 string.Empty,
@@ -457,6 +471,9 @@ public class ChapterMergeJournalTests : IDisposable
             Assert.False(Directory.Exists(createdSeriesDir));
             Assert.True(Directory.Exists(nonEmptyDir));
             Assert.Equal("keep", await File.ReadAllTextAsync(keptPath, ct));
+            // The child was recorded and removed; its pre-existing parent was never recorded and
+            // therefore survives because the parent directory itself is preserved.
+            Assert.False(Directory.Exists(createdUnderPreExisting));
             Assert.True(Directory.Exists(preExistingDir));
             Assert.True(Directory.Exists(outsideDir));
             Assert.True(Directory.Exists(_root));
@@ -487,6 +504,9 @@ public class ChapterMergeJournalTests : IDisposable
         CancellationToken ct = TestContext.Current.CancellationToken;
         string legacyDir = Path.Combine(_root, "Legacy Series");
         Directory.CreateDirectory(legacyDir);
+        // An empty directory the old journal never recorded must not be removed by inference.
+        string unknownEmptyDir = Path.Combine(legacyDir, "Unknown Empty");
+        Directory.CreateDirectory(unknownEmptyDir);
         string targetPath = Path.Combine(legacyDir, "Chapter 1.cbz");
         string targetHash = WriteContent(targetPath, "published-legacy");
         string preExistingDir = Path.Combine(_root, "PreExisting");
@@ -531,8 +551,10 @@ public class ChapterMergeJournalTests : IDisposable
         Assert.False(File.Exists(targetPath));
         Assert.False(File.Exists(journalPath));
         // An old journal without CreatedDirectories must be a cleanup no-op: no heuristic removal
-        // of the now-empty directory that held the target/journal, and pre-existing dirs stay.
+        // of the now-empty directory that held the target/journal or of an unrelated empty
+        // sibling directory, and pre-existing dirs stay.
         Assert.True(Directory.Exists(legacyDir));
+        Assert.True(Directory.Exists(unknownEmptyDir));
         Assert.True(Directory.Exists(preExistingDir));
     }
 
@@ -635,6 +657,9 @@ public class ChapterMergeJournalTests : IDisposable
             preHash: null,
             postHash: siblingHash
         );
+        // The sibling is an old-schema style record without CreatedDirectories. Only the
+        // batch-wide second pass after every journal recovers can reclaim the shared directory,
+        // whichever journal is processed first (the two InlineData cases pin both orders).
         Assert.Null(siblingRecord.CreatedDirectories);
         await ChapterMergeJournal.WriteAsync(creatorJournal, creatorRecord, ct);
         await ChapterMergeJournal.WriteAsync(siblingJournal, siblingRecord, ct);
@@ -660,6 +685,79 @@ public class ChapterMergeJournalTests : IDisposable
         Assert.False(File.Exists(siblingJournal));
         Assert.False(Directory.Exists(createdDir));
         Assert.False(Directory.Exists(createdParent));
+        Assert.True(Directory.Exists(preExistingDir));
+        Assert.True(Directory.Exists(_root));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RecoverAsync_CrossRunCreatorThenOldSibling_LeavesSharedCreatedDirectoryRetained_DocumentedResidual()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string createdParent = Path.Combine(_root, "Cross Run Shared Series");
+        string createdDir = Path.Combine(createdParent, "Nested");
+        Directory.CreateDirectory(createdDir);
+        string preExistingDir = Path.Combine(_root, "PreExisting");
+        Directory.CreateDirectory(preExistingDir);
+        string creatorTarget = Path.Combine(createdDir, "Chapter 1.cbz");
+        string siblingTarget = Path.Combine(createdDir, "Chapter 2.cbz");
+        string creatorHash = WriteContent(creatorTarget, "creator-target");
+        string siblingHash = WriteContent(siblingTarget, "sibling-target");
+        string creatorJournal = ChapterMergeJournal.GetJournalPath(creatorTarget, "creator");
+        string siblingJournal = ChapterMergeJournal.GetJournalPath(siblingTarget, "sibling");
+
+        ChapterMergeJournalRecord creatorRecord = Record(
+            "creator",
+            creatorTarget,
+            targetPreExisted: false,
+            preHash: null,
+            postHash: creatorHash
+        );
+        creatorRecord.CreatedDirectories = [createdParent, createdDir];
+        ChapterMergeJournalRecord siblingRecord = Record(
+            "sibling",
+            siblingTarget,
+            targetPreExisted: false,
+            preHash: null,
+            postHash: siblingHash
+        );
+        Assert.Null(siblingRecord.CreatedDirectories);
+        await ChapterMergeJournal.WriteAsync(creatorJournal, creatorRecord, ct);
+        await ChapterMergeJournal.WriteAsync(siblingJournal, siblingRecord, ct);
+
+        // First run recovers only the creator journal while the sibling journal and target are
+        // still in the shared created directory, so the directory is non-empty and retained.
+        ChapterMergeRecoveryResult creatorResult = await ChapterMergeJournalRecovery.RecoverAsync(
+            creatorJournal,
+            (_, _) => Task.FromResult(ChapterMergeDbCommitState.NotCommitted),
+            cancellationToken: ct,
+            mutationGuard: CreateTestGuard()
+        );
+
+        Assert.Equal(ChapterMergeRecoveryOutcome.RolledBack, creatorResult.Outcome);
+        Assert.False(File.Exists(creatorJournal));
+        Assert.False(File.Exists(creatorTarget));
+        Assert.True(File.Exists(siblingJournal));
+        Assert.True(File.Exists(siblingTarget));
+        Assert.True(Directory.Exists(createdDir));
+        Assert.True(Directory.Exists(createdParent));
+
+        // A later run recovers the old sibling journal alone. It has no CreatedDirectories and the
+        // creator's recorded directories were deleted with its journal, so the now-empty shared
+        // directory is retained. This is the documented cross-run residual leak: fixing it would
+        // require retaining/replaying journal directory records across separate recovery runs.
+        ChapterMergeRecoveryResult siblingResult = await ChapterMergeJournalRecovery.RecoverAsync(
+            siblingJournal,
+            (_, _) => Task.FromResult(ChapterMergeDbCommitState.NotCommitted),
+            cancellationToken: ct,
+            mutationGuard: CreateTestGuard()
+        );
+
+        Assert.Equal(ChapterMergeRecoveryOutcome.RolledBack, siblingResult.Outcome);
+        Assert.False(File.Exists(siblingJournal));
+        Assert.False(File.Exists(siblingTarget));
+        Assert.True(Directory.Exists(createdDir));
+        Assert.True(Directory.Exists(createdParent));
         Assert.True(Directory.Exists(preExistingDir));
         Assert.True(Directory.Exists(_root));
     }
