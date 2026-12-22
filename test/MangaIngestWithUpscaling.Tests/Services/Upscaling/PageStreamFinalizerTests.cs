@@ -1,5 +1,6 @@
 using MangaIngestWithUpscaling.Services.Upscaling;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
+using MangaIngestWithUpscaling.Shared.Services.Upscaling.Spool;
 using Microsoft.Extensions.Logging.Abstractions;
 using NSubstitute;
 using Xunit;
@@ -268,12 +269,24 @@ public class PageStreamFinalizerTests
         return spool;
     }
 
-    private static PageStreamSession Session() =>
-        new(
-            taskId: 7,
-            identity: "content",
-            engineIdentity: "engine",
-            pageCount: 1,
-            directory: "/nonexistent/spool"
+    /// <summary>
+    /// Builds a session backed by a real (empty) attempt in a throwaway directory: the finalizer
+    /// only reads <see cref="PageStreamSession.TaskId"/> and <see cref="PageStreamSession.Identity"/>,
+    /// but the session constructor requires the attempt handle it wraps.
+    /// </summary>
+    private static PageStreamSession Session()
+    {
+        string directory = Directory.CreateTempSubdirectory("finalizer_session").FullName;
+        PageSpoolAttemptLock attemptLock = PageSpoolAttemptLock.Acquire(directory);
+        PageSpoolAttempt attempt = new(
+            "server-7",
+            "attempt-finalizer-test",
+            directory,
+            new PageSpoolManifest { TaskKey = "server-7", AttemptId = "attempt-finalizer-test" },
+            1024 * 1024,
+            attemptLock,
+            adopted: false
         );
+        return new PageStreamSession(7, "content", "engine", 1, attempt);
+    }
 }

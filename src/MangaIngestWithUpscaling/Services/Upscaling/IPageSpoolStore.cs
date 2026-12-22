@@ -1,3 +1,5 @@
+using MangaIngestWithUpscaling.Shared.Services.Upscaling.Spool;
+
 namespace MangaIngestWithUpscaling.Services.Upscaling;
 
 /// <summary>
@@ -14,27 +16,48 @@ namespace MangaIngestWithUpscaling.Services.Upscaling;
 /// pin every RPC for a chapter to one replica. This mirrors the single-replica constraint recorded
 /// in <c>docs/PAGE_STREAMING_KNOWN_LIMITATIONS.md</c>.
 /// <para>
-/// Resume is scoped to <b>one server process lifetime</b>. The completed-page set and the session
-/// directory live under a spool root that is unique per process (see
-/// <see cref="PageStreamSpool.SpoolRoot"/>), so a dropped worker or connection resumes where it
-/// left off, but a server restart starts from an empty session and re-streams (and re-upscales) the
-/// whole chapter. The page bytes may survive on disk until the retention sweep, but the new
-/// process cannot see them. On-disk spool persistence is a deliberate follow-up, not implemented
-/// here.
+/// Resume is <b>durable across server restarts</b>. The completed-page set is journalled on disk
+/// in the task's spool attempt (keyed by the stable task key <c>server-{taskId}</c>), so a dropped
+/// worker or connection resumes where it left off and a server restart adopts the attempt whose
+/// identity, engine, pipeline and page set still match instead of re-streaming the chapter. See
+/// <c>docs/PAGE_STREAMING_KNOWN_LIMITATIONS.md</c> for the durability guarantees (crash versus
+/// power loss) and the cleanup that reclaims superseded attempts.
 /// </para>
 /// </summary>
 public interface IPageSpoolStore
 {
     /// <summary>
-    /// Returns the session for a task, creating it or resetting it when the content identity or the
-    /// engine identity changed. A reset discards the spool so pages produced by different engines are
-    /// never mixed into one chapter.
+    /// Returns the session for a task, creating it or opening a fresh attempt when the content
+    /// identity or the engine identity changed. A changed identity abandons the old attempt (it is
+    /// never mixed with the new one) so pages produced by different engines never end up in one
+    /// chapter.
     /// </summary>
     PageStreamSession GetOrCreateSession(
         int taskId,
         string identity,
         string engineIdentity,
         int pageCount
+    );
+
+    /// <summary>
+    /// Returns the session for a task, opening or adopting the on-disk attempt for its pipeline.
+    /// An existing attempt whose identity, engine, pipeline fingerprint, source fingerprint,
+    /// destination and page set all match is adopted — its committed pages survive a server
+    /// restart — and anything else gets a fresh attempt beside the abandoned one.
+    /// <para>
+    /// Attempts locked by another owner raise <see cref="PageSpoolContentionException"/> and an
+    /// over-limit spool raises <see cref="PageSpoolCapacityException"/>; both are retryable and
+    /// must never be answered by deleting the competing attempt.
+    /// </para>
+    /// </summary>
+    Task<PageStreamSession> GetOrCreateSessionAsync(
+        int taskId,
+        string identity,
+        string engineIdentity,
+        IReadOnlyList<SpoolPageDescriptor> pages,
+        string sourcePath,
+        string? destinationIdentity,
+        CancellationToken cancellationToken = default
     );
 
     /// <summary>
@@ -57,9 +80,11 @@ public interface IPageSpoolStore
     /// <summary>
     /// Atomically moves a completed page into place and records it as done, but only while the
     /// session still holds <paramref name="expectedIdentity"/> and
-    /// <paramref name="expectedEngineIdentity"/>. A session reset by a concurrent manifest (content
-    /// or engine changed) is stale, so the page is dropped instead of being mixed into the new
-    /// chapter. The per-task byte budget is enforced here, under the session gate.
+    /// <paramref name="expectedEngineIdentity"/>. A session replaced by a concurrent manifest
+    /// (content or engine changed) is stale, so the page is dropped instead of being mixed into the
+    /// new chapter. The per-task byte budget is enforced against the temp file's real bytes;
+    /// <paramref name="size"/> is advisory. Re-uploading byte-identical content is idempotent and
+    /// reports <see cref="CommitPageResult.Committed"/>.
     /// </summary>
     CommitPageResult TryCommitPage(
         PageStreamSession session,
@@ -100,8 +125,9 @@ public interface IPageSpoolStore
     bool TryBeginAssembly(PageStreamSession session, string expectedIdentity);
 
     /// <summary>
-    /// True once the session has been finalized (removed or swept). A caller that held the session
-    /// across a concurrent finalize must restart rather than report the discarded chapter as done.
+    /// True once the session has been finalized (replaced, sealed or swept). A caller that held the
+    /// session across a concurrent finalize must restart rather than report the discarded chapter
+    /// as done.
     /// </summary>
     bool IsFinalized(PageStreamSession session);
 
@@ -151,6 +177,14 @@ public interface IPageSpoolStore
     /// or null when this instance is no longer the task's current session.
     /// </summary>
     string? Detach(PageStreamSession session);
+
+    /// <summary>
+    /// Seals one specific session (compare-and-remove): finalizes it, records
+    /// <paramref name="state"/> in the attempt's STATE file and releases its lock, but keeps the
+    /// attempt directory on disk for the sweep (or for adoption by a later process). Returns false
+    /// when this instance is no longer the task's current session.
+    /// </summary>
+    bool SealSession(PageStreamSession session, PageSpoolState state);
 
     /// <summary>Deletes a detached session's directory. Best-effort.</summary>
     void DeleteDirectory(string directory);

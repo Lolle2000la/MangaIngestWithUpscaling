@@ -16,8 +16,7 @@ namespace MangaIngestWithUpscaling.Tests.Services.Upscaling;
 /// chapter, one-shot assembly, no session lost to a concurrent finalize) are only meaningful when
 /// operations actually overlap.
 /// </summary>
-[Collection("PageStreamSpoolSharedRoot")]
-public class PageStreamSpoolConcurrencyTests
+public class PageStreamSpoolConcurrencyTests : IDisposable
 {
     private const string Identity = "identity";
     private const string Engine = "engine";
@@ -25,18 +24,47 @@ public class PageStreamSpoolConcurrencyTests
     private const string IdentityB = "identity-b";
 
     /// <summary>
-    /// Retention for the sweep tests. Deliberately long: <see cref="PageStreamSpool.SweepStale"/> also
-    /// reclaims spool roots belonging to other <see cref="PageStreamSpool"/> instances, so a short
-    /// window would delete the live roots of test classes running in parallel.
+    /// Retention for the sweep tests. Deliberately long: the sweep reclaims attempts older than the
+    /// window, and the sessions driven concurrently here must not expire mid-test.
     /// </summary>
     private static readonly TimeSpan SweepRetention = TimeSpan.FromHours(1);
 
     private static readonly int Workers = Math.Clamp(Environment.ProcessorCount * 2, 4, 16);
 
-    private readonly PageStreamSpool _spool = new(
-        Substitute.For<ILogger<PageStreamSpool>>(),
-        Options.Create(new UpscalerConfig())
-    );
+    /// <summary>
+    /// The spool's task key is deterministic (<c>server-{taskId}</c>), so every test gets its own
+    /// spool parent: a shared default parent would let one test adopt — or collide on the lock of —
+    /// another test's attempt for the same task id.
+    /// </summary>
+    private readonly string _spoolDirectory = Directory
+        .CreateTempSubdirectory("page_stream_spool_concurrency")
+        .FullName;
+
+    private readonly PageStreamSpool _spool;
+
+    public PageStreamSpoolConcurrencyTests()
+    {
+        _spool = new PageStreamSpool(
+            Substitute.For<ILogger<PageStreamSpool>>(),
+            Options.Create(new UpscalerConfig { SpoolDirectory = _spoolDirectory })
+        );
+    }
+
+    public void Dispose()
+    {
+        _spool.ShutdownGracefully();
+        try
+        {
+            if (Directory.Exists(_spoolDirectory))
+            {
+                Directory.Delete(_spoolDirectory, recursive: true);
+            }
+        }
+        catch (IOException)
+        {
+            // Best-effort cleanup of the per-test temp directory.
+        }
+    }
 
     [Fact]
     [Trait("Category", "Unit")]
@@ -99,10 +127,14 @@ public class PageStreamSpoolConcurrencyTests
         }
 
         Assert.Equal(payloads.Sum(p => (long)p.Length), _spool.GetTotalBytes(session));
-        // Every temp file was renamed into place: the spool directory holds pages and nothing else.
+        // Every temp file was renamed into place: the pages directory holds pages and nothing else.
         Assert.Equal(
             Enumerable.Range(0, pageCount).Select(i => PageFileName(i)).Order().ToArray(),
-            Directory.GetFiles(session.Directory).Select(Path.GetFileName).Order().ToArray()
+            Directory
+                .GetFiles(session.Attempt.PagesDirectory)
+                .Select(Path.GetFileName)
+                .Order()
+                .ToArray()
         );
     }
 
@@ -141,7 +173,7 @@ public class PageStreamSpoolConcurrencyTests
         Assert.Equal(committed.Length, _spool.GetTotalBytes(session));
         Assert.Equal(
             new[] { PageFileName(0) },
-            Directory.GetFiles(session.Directory).Select(Path.GetFileName).ToArray()
+            Directory.GetFiles(session.Attempt.PagesDirectory).Select(Path.GetFileName).ToArray()
         );
     }
 
@@ -151,28 +183,32 @@ public class PageStreamSpoolConcurrencyTests
     {
         const int taskId = 203;
         const int pages = 8;
-        // Declared sizes rather than real bytes: the 8 GiB budget cannot be filled with actual files.
-        long declaredSize = PageStreamSpool.MaxTaskBytes / 3;
-        int budgetSlots = (int)(PageStreamSpool.MaxTaskBytes / declaredSize);
-        PageStreamSession session = _spool.GetOrCreateSession(taskId, Identity, Engine, pages);
+        const int pageBytes = 24;
+        // The store measures the temp file's real bytes, so the budget is sized to hold a known
+        // number of small pages rather than the default 8 GiB.
+        const int budgetSlots = 2; // 2 * 24 <= 64 < 3 * 24
+        var spool = new PageStreamSpool(
+            Substitute.For<ILogger<PageStreamSpool>>(),
+            Options.Create(
+                new UpscalerConfig
+                {
+                    SpoolDirectory = _spoolDirectory,
+                    MaxSpoolBytesPerTask = "64B",
+                }
+            )
+        );
+        PageStreamSession session = spool.GetOrCreateSession(taskId, Identity, Engine, pages);
         var results = new ConcurrentQueue<CommitPageResult>();
 
         RunConcurrently(pages, worker =>
         {
-            FileStream output = _spool.BeginPageWrite(session, worker, out string temp);
+            FileStream output = spool.BeginPageWrite(session, worker, out string temp);
             using (output)
             {
-                output.WriteByte(1);
+                output.Write(new byte[pageBytes]);
             }
 
-            CommitPageResult result = _spool.TryCommitPage(
-                session,
-                Identity,
-                Engine,
-                worker,
-                temp,
-                declaredSize
-            );
+            CommitPageResult result = spool.TryCommitPage(session, Identity, Engine, worker, temp);
             if (result != CommitPageResult.Committed)
             {
                 TryDeleteTemp(temp);
@@ -188,17 +224,17 @@ public class PageStreamSpoolConcurrencyTests
             pages - budgetSlots,
             results.Count(result => result == CommitPageResult.OverBudget)
         );
-        Assert.Equal(declaredSize * budgetSlots, _spool.GetTotalBytes(session));
-        Assert.True(_spool.GetTotalBytes(session) <= PageStreamSpool.MaxTaskBytes);
+        Assert.Equal(pageBytes * budgetSlots, spool.GetTotalBytes(session));
+        Assert.True(spool.GetTotalBytes(session) <= 64);
         Assert.Equal(
             ReadUnderGate(session, s => s.PageSizes.Values.Sum()),
-            _spool.GetTotalBytes(session)
+            spool.GetTotalBytes(session)
         );
-        Assert.All(_spool.GetCompletedPages(session), index =>
+        Assert.All(spool.GetCompletedPages(session), index =>
             Assert.True(File.Exists(session.PagePath(index)))
         );
-        Assert.False(_spool.IsComplete(session));
-        Assert.Empty(Directory.GetFiles(session.Directory, "*.tmp"));
+        Assert.False(spool.IsComplete(session));
+        Assert.Empty(Directory.GetFiles(session.Attempt.PagesDirectory, "*.tmp"));
     }
 
     [Fact]
@@ -276,6 +312,7 @@ public class PageStreamSpoolConcurrencyTests
         const int churners = 8;
         string[] identities = { IdentityA, IdentityB };
         var violations = new ConcurrentBag<string>();
+        var observedSessions = new ConcurrentBag<PageStreamSession>();
         int activeChurners = churners;
         // The checker thread can be scheduled before the first churner has created the session, so only
         // a session that existed and then went away is a violation. The counter makes that ordering
@@ -329,13 +366,31 @@ public class PageStreamSpoolConcurrencyTests
 
                     // The real upload path commits under the identity it resolved from the manifest; a
                     // reset in between must drop the page, never mix it into the new identity.
-                    CommitPageResult result = WritePage(session, identity, Engine, index, payload);
-                    if (
-                        result
-                        is not (CommitPageResult.Committed or CommitPageResult.IdentityMismatch)
-                    )
+                    try
                     {
-                        violations.Add($"unexpected commit result {result}");
+                        CommitPageResult result = WritePage(
+                            session,
+                            identity,
+                            Engine,
+                            index,
+                            payload
+                        );
+                        if (
+                            result
+                            is not (CommitPageResult.Committed or CommitPageResult.IdentityMismatch)
+                        )
+                        {
+                            violations.Add($"unexpected commit result {result}");
+                        }
+                    }
+                    catch (PageStreamRestartException ex)
+                    {
+                        // The attempt was superseded between the manifest and the write: the worker
+                        // restarts the chapter against the new manifest instead of mixing pages.
+                        if (!ex.ResetSpool)
+                        {
+                            violations.Add("a superseded session reported a restart without reset");
+                        }
                     }
                 }
             }
@@ -361,6 +416,7 @@ public class PageStreamSpoolConcurrencyTests
                 }
 
                 sawSession = true;
+                observedSessions.Add(current);
 
                 lock (current.Gate)
                 {
@@ -393,8 +449,12 @@ public class PageStreamSpoolConcurrencyTests
         PageStreamSession final = _spool.GetOrCreateSession(taskId, IdentityA, Engine, pageCount);
         Assert.False(_spool.IsFinalized(final));
         Assert.Same(final, _spool.TryGetSession(taskId));
-        // The churn must actually have reset the session, or the mixed-identity check was vacuous.
-        Assert.True(ReadUnderGate(final, s => s.Generation > 1));
+        // The churn must actually have replaced the session instance, or the mixed-identity check
+        // was vacuous.
+        Assert.True(
+            observedSessions.Distinct(ReferenceEqualityComparer.Instance).Count() > 1,
+            "The identity churn never replaced the session instance."
+        );
 
         // The spool is still intact and usable under the final identity.
         RunConcurrently(pageCount, worker =>
@@ -594,10 +654,12 @@ public class PageStreamSpoolConcurrencyTests
         Assert.Same(recent, _spool.TryGetSession(recentTaskId));
         Assert.False(recent.Finalized);
 
-        // ...while one that has been idle past the retention window is reclaimed.
+        // ...while one that has been idle past the retention window is interrupted, not deleted:
+        // the attempt stays on disk marked Interrupted for the store's own TTL/LRU sweep.
         Assert.Null(_spool.TryGetSession(idleTaskId));
         Assert.True(idle.Finalized);
-        Assert.False(Directory.Exists(idle.Directory));
+        Assert.True(Directory.Exists(idle.Directory));
+        Assert.Equal("Interrupted", File.ReadAllText(idle.Attempt.StatePath).Trim());
     }
 
     /// <summary>
@@ -711,16 +773,8 @@ public class PageStreamSpoolConcurrencyTests
         }
     }
 
-    private static string PageFileName(int pageIndex) => $"page_{pageIndex:D5}.bin";
+    private static string PageFileName(int pageIndex) => $"page_{pageIndex:D8}.bin";
 
     /// <summary>Payload marker that identifies the engine that produced a page.</summary>
     private static byte MarkerFor(string identity) => identity == IdentityA ? (byte)1 : (byte)2;
 }
-
-/// <summary>
-/// The spool sweeps the shared process-global spool parent, so its test classes must not run in
-/// parallel: one class deliberately ages a live root while another calls SweepStale, and a parallel
-/// sweeper would reclaim the other's live root nondeterministically.
-/// </summary>
-[CollectionDefinition("PageStreamSpoolSharedRoot", DisableParallelization = true)]
-public class PageStreamSpoolSharedRootCollection;

@@ -28,6 +28,7 @@ using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.ImageProcessing;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
+using MangaIngestWithUpscaling.Shared.Services.Upscaling.Spool;
 using MangaIngestWithUpscaling.Testing;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.AspNetCore.Authentication;
@@ -165,6 +166,10 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
                     ImageFormatConversionRules = [],
                     MaxDimensionBeforeUpscaling = null,
                     EnableSmartDownscale = false,
+                    // Unique per built app: the spool task key is deterministic
+                    // (server-{taskId}), so two apps sharing a spool directory would see each
+                    // other's locked attempts as contention instead of starting clean.
+                    SpoolDirectory = Path.Combine(_root, $"spool-{Guid.NewGuid():N}"),
                     MaxSpoolBytesPerTask = maxSpoolBytesPerTask.ToString(
                         CultureInfo.InvariantCulture
                     ),
@@ -176,6 +181,7 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
         builder.Services.AddScoped<IQueueCleanup, QueueCleanup>();
         builder.Services.AddSingleton<ITaskPersistenceService, TaskPersistenceService>();
         builder.Services.AddSingleton<DistributedUpscaleTaskProcessor>();
+        builder.Services.AddSingleton<PageSpoolStore>();
         builder.Services.AddSingleton<PageStreamSpool>();
         builder.Services.AddSingleton<IPageSpoolStore>(sp => new HookedPageSpoolStore(
             sp.GetRequiredService<PageStreamSpool>()
@@ -2889,6 +2895,25 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
             int pageCount
         ) => inner.GetOrCreateSession(taskId, identity, engineIdentity, pageCount);
 
+        public Task<PageStreamSession> GetOrCreateSessionAsync(
+            int taskId,
+            string identity,
+            string engineIdentity,
+            IReadOnlyList<SpoolPageDescriptor> pages,
+            string sourcePath,
+            string? destinationIdentity,
+            CancellationToken cancellationToken = default
+        ) =>
+            inner.GetOrCreateSessionAsync(
+                taskId,
+                identity,
+                engineIdentity,
+                pages,
+                sourcePath,
+                destinationIdentity,
+                cancellationToken
+            );
+
         public PageStreamSession? TryGetSession(int taskId) => inner.TryGetSession(taskId);
 
         public IReadOnlyCollection<int> GetCompletedPages(PageStreamSession session) =>
@@ -2963,6 +2988,9 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
         ) => inner.AssemblePagesOnly(session, expectedIdentity, pages, destinationPath);
 
         public string? Detach(PageStreamSession session) => inner.Detach(session);
+
+        public bool SealSession(PageStreamSession session, PageSpoolState state) =>
+            inner.SealSession(session, state);
 
         public void DeleteDirectory(string directory) => inner.DeleteDirectory(directory);
     }

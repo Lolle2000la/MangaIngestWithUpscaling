@@ -54,6 +54,26 @@ public sealed class PageSpoolAttempt : IDisposable
 
     public long MaxTaskBytes { get; }
 
+    /// <summary>
+    ///     Recomputes <see cref="TotalBytes" /> from <see cref="PageSizes" />. A caller that
+    ///     reconciles the completed set (for example forgetting pages whose files vanished) uses this
+    ///     so the committed total always equals the sum of the pages it believes are durable, instead
+    ///     of carrying a stale count that would over-state the budget.
+    /// </summary>
+    public void RecalculateTotalBytes()
+    {
+        lock (CommitGate)
+        {
+            long total = 0;
+            foreach (long size in PageSizes.Values)
+            {
+                total += size;
+            }
+
+            TotalBytes = total;
+        }
+    }
+
     public DateTime LastTouchedUtc { get; set; } = DateTime.UtcNow;
 
     public PageSpoolState State { get; internal set; } = PageSpoolState.Active;

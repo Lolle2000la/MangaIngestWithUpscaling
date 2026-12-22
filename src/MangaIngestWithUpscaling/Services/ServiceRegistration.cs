@@ -6,6 +6,7 @@ using MangaIngestWithUpscaling.Services.LibraryFiltering;
 using MangaIngestWithUpscaling.Services.RepairServices;
 using MangaIngestWithUpscaling.Services.Upscaling;
 using MangaIngestWithUpscaling.Shared.Services;
+using MangaIngestWithUpscaling.Shared.Services.Upscaling.Spool;
 
 namespace MangaIngestWithUpscaling.Services;
 
@@ -35,6 +36,7 @@ public static class ServiceRegistration
         services.AddHostedService(sp => sp.GetRequiredService<UpscaleTaskProcessor>());
         services.AddSingleton<DistributedUpscaleTaskProcessor>();
         services.AddHostedService(sp => sp.GetRequiredService<DistributedUpscaleTaskProcessor>());
+        services.AddSingleton<PageSpoolStore>();
         services.AddSingleton<PageStreamSpool>();
         services.AddSingleton<IPageSpoolStore>(sp => sp.GetRequiredService<PageStreamSpool>());
         services.AddSingleton<PageContextCache>();

@@ -155,9 +155,18 @@ public sealed class PageSpoolStore
                             return heldByThisStore;
                         }
 
-                        throw new PageSpoolContentionException(
-                            $"Attempt '{name}' for task key '{safeKey}' is locked by another owner."
-                        );
+                        // The attempt may have been a held handle this store was closing for a
+                        // concurrent request: its lock is released while the handle leaves the held
+                        // set, so the re-check above can miss it just before the lock is free. Probe
+                        // once more before reporting contention — a genuine other owner still holds
+                        // the lock and still raises.
+                        probe = PageSpoolAttemptLock.TryAcquire(attemptDir);
+                        if (probe is null)
+                        {
+                            throw new PageSpoolContentionException(
+                                $"Attempt '{name}' for task key '{safeKey}' is locked by another owner."
+                            );
+                        }
                     }
 
                     probe.Dispose();
