@@ -1,3 +1,4 @@
+using System.Reflection;
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
@@ -100,6 +101,52 @@ public class ChapterMergePartDeletionGateTests : IAsyncDisposable
             MutationGateTestSupport.Version(roots)
         );
         Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(_notUpscaledRoot));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task TryAcquireMergeMutationSession_ReusesValidSuppliedSnapshotWithoutDatabaseLoad()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        ApplicationDbContext context = await _database.CreateContextAsync(ct);
+        var library = new Library
+        {
+            Name = "Test Library",
+            NotUpscaledLibraryPath = _notUpscaledRoot,
+            UpscaledLibraryPath = _upscaledRoot,
+        };
+        string?[] roots = ChapterMergeMutationTestSupport.Roots(library);
+        OriginalArchiveIndex valid = ChapterMergeMutationTestSupport.VersionedIndex([], roots);
+        ChapterMergeCoordinator coordinator = CreateCoordinator(context);
+
+        // Dispose the database context before acquiring: if the session invoked its loader the
+        // query would throw and refuse the session. A non-null session carrying the supplied
+        // snapshot therefore proves the held-gate reuse path performed no database load.
+        await context.DisposeAsync();
+
+        MethodInfo? method = typeof(ChapterMergeCoordinator).GetMethod(
+            "TryAcquireMergeMutationSessionAsync",
+            BindingFlags.NonPublic | BindingFlags.Instance
+        );
+        Assert.NotNull(method);
+        object? invokeResult = method!.Invoke(
+            coordinator,
+            new object?[] { valid, library, "test snapshot reuse", ct }
+        );
+        Assert.NotNull(invokeResult);
+        LibraryMutationSession? session = await (Task<LibraryMutationSession?>)invokeResult!;
+        Assert.NotNull(session);
+        try
+        {
+            Assert.Same(valid, session!.Index);
+        }
+        finally
+        {
+            await session!.DisposeAsync();
+        }
+
+        Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(_notUpscaledRoot));
+        Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(_upscaledRoot));
     }
 
     private static ChapterMergeCoordinator CreateCoordinator(ApplicationDbContext context) =>

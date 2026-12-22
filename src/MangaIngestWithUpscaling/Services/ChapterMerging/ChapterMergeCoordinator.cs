@@ -1657,11 +1657,19 @@ public class ChapterMergeCoordinator(
             await using LibraryMutationSession? session =
                 await LibraryMutationSession.TryAcquireAsync(
                     roots,
-                    snapshot: null,
+                    snapshot: index,
                     freshOriginalsLoader: ct =>
-                        OriginalArchiveIndex.LoadForLibraryAsync(dbContext, library, ct),
+                        ChapterMergeLibraryMutation.LoadFreshUnderHeldGateAsync(
+                            index,
+                            roots,
+                            reloadCt => ReloadProtectedOriginalsAsync(library, operation, reloadCt),
+                            operation,
+                            logger,
+                            ct
+                        ),
                     logger,
-                    cancellationToken
+                    cancellationToken,
+                    reuseValidatedSnapshot: true
                 );
             if (session is null)
             {
@@ -1716,7 +1724,8 @@ public class ChapterMergeCoordinator(
                     ct
                 ),
             logger,
-            cancellationToken
+            cancellationToken,
+            reuseValidatedSnapshot: true
         );
     }
 
