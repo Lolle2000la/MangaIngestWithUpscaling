@@ -1,3 +1,4 @@
+using System.Data.Common;
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
@@ -8,6 +9,7 @@ using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.Logging;
 using NSubstitute;
 
@@ -1161,6 +1163,96 @@ public class MangaLibraryMoverTests : IAsyncDisposable
         Assert.False(LibraryArchiveMutationGate.IsTracked(targetLibrary.NotUpscaledLibraryPath));
     }
 
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task MoveMangaAsync_WithMultipleChapters_LoadsEachLibraryIndexOncePerOperation()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using TestDatabase database = TestDatabaseFactory.Create();
+        Library sourceLibrary = CreateTestLibrary("Count Source");
+        Library targetLibrary = CreateTestLibrary("Count Target");
+        IndexLoadCountInterceptor interceptor = new();
+        await using ApplicationDbContext db = MutationGateTestSupport.CreateContextWithInterceptor(
+            database,
+            interceptor
+        );
+        await db.Database.EnsureCreatedAsync(ct);
+
+        Manga manga = CreateTestManga(sourceLibrary, "Test Manga");
+        Chapter[] chapters =
+        [
+            CreateTestChapter(manga, "chapter1.cbz"),
+            CreateTestChapter(manga, "chapter2.cbz"),
+            CreateTestChapter(manga, "chapter3.cbz"),
+        ];
+        manga.Chapters.AddRange(chapters);
+        db.Libraries.AddRange(sourceLibrary, targetLibrary);
+        db.MangaSeries.Add(manga);
+        await db.SaveChangesAsync(ct);
+
+        // Pre-create the target series directories so the directory-ensure step needs no fresh
+        // index load, and leave a stray file in the source series directory so the post-move
+        // empty-directory cleanup needs no fresh index load either: every counted load then
+        // comes from the two preflight loads and nothing else.
+        Directory.CreateDirectory(
+            Path.Combine(targetLibrary.NotUpscaledLibraryPath!, "Test Manga")
+        );
+        Directory.CreateDirectory(Path.Combine(targetLibrary.UpscaledLibraryPath!, "Test Manga"));
+        string sourceSeriesDirectory = Path.Combine(
+            sourceLibrary.NotUpscaledLibraryPath!,
+            "Test Manga"
+        );
+        Directory.CreateDirectory(sourceSeriesDirectory);
+        await File.WriteAllTextAsync(
+            Path.Combine(sourceSeriesDirectory, "unrelated.txt"),
+            "stray",
+            ct
+        );
+        foreach (Chapter chapter in chapters)
+        {
+            string sourcePath = Path.Combine(
+                sourceLibrary.NotUpscaledLibraryPath!,
+                chapter.RelativePath
+            );
+            Directory.CreateDirectory(Path.GetDirectoryName(sourcePath)!);
+            await File.WriteAllTextAsync(sourcePath, $"{chapter.FileName} content", ct);
+        }
+
+        MangaLibraryMover mover = new(
+            Substitute.For<ILogger<MangaLibraryMover>>(),
+            db,
+            Substitute.For<ITaskQueue>(),
+            new GenericFileSystem()
+        );
+
+        await mover.MoveMangaAsync(manga, targetLibrary, ct);
+
+        // One full index load per library for the whole operation — the two preflight loads —
+        // independent of the chapter count: the per-chapter boundary moves reuse the settled
+        // workspace snapshots instead of rebuilding either library index per chapter. The
+        // pre-workspace code loaded both indexes once per chapter (2 + 2*3 = 8 here).
+        Assert.Equal(2, interceptor.Count);
+
+        // The move itself completed: rows reparented, paths rewritten, files relocated.
+        Assert.Equal(targetLibrary.Id, manga.LibraryId);
+        foreach (Chapter chapter in chapters)
+        {
+            Assert.Equal(Path.Combine("Test Manga", chapter.FileName), chapter.RelativePath);
+            Assert.True(
+                File.Exists(
+                    Path.Combine(targetLibrary.NotUpscaledLibraryPath!, chapter.RelativePath)
+                ),
+                $"expected {chapter.FileName} at the target path"
+            );
+            Assert.False(
+                File.Exists(
+                    Path.Combine(sourceLibrary.NotUpscaledLibraryPath!, chapter.RelativePath)
+                ),
+                $"expected {chapter.FileName} to be gone from the source path"
+            );
+        }
+    }
+
     private static bool PathsEqual(string first, string second) =>
         string.Equals(
             Path.GetFullPath(first),
@@ -1244,5 +1336,51 @@ public class MangaLibraryMoverTests : IAsyncDisposable
         public void ApplyPermissions(string path) => inner.ApplyPermissions(path);
 
         public bool FileExists(string path) => inner.FileExists(path);
+    }
+
+    /// <summary>
+    ///     Counts the SELECT queries that rebuild a full library original-archive index: the
+    ///     index loader is the only query joining <c>Chapters</c> against <c>MangaSeries</c>
+    ///     (filtered by the manga's library), while the mover's own per-manga chapter queries
+    ///     filter <c>Chapters</c> by <c>MangaId</c> alone and never join.
+    /// </summary>
+    private sealed class IndexLoadCountInterceptor : DbCommandInterceptor
+    {
+        private int _count;
+
+        public int Count => Volatile.Read(ref _count);
+
+        public override ValueTask<DbDataReader> ReaderExecutedAsync(
+            DbCommand command,
+            CommandExecutedEventData eventData,
+            DbDataReader result,
+            CancellationToken cancellationToken = default
+        )
+        {
+            CountIndexLoad(command);
+            return ValueTask.FromResult(result);
+        }
+
+        public override DbDataReader ReaderExecuted(
+            DbCommand command,
+            CommandExecutedEventData eventData,
+            DbDataReader result
+        )
+        {
+            CountIndexLoad(command);
+            return result;
+        }
+
+        private void CountIndexLoad(DbCommand command)
+        {
+            string text = command.CommandText;
+            if (
+                text.Contains("Chapters", StringComparison.OrdinalIgnoreCase)
+                && text.Contains("MangaSeries", StringComparison.OrdinalIgnoreCase)
+            )
+            {
+                Interlocked.Increment(ref _count);
+            }
+        }
     }
 }

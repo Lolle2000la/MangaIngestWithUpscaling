@@ -228,6 +228,24 @@ public class MangaLibraryMover(
             return;
         }
 
+        // Seed the operation-scoped workspace with independent clones of the validated preflight
+        // snapshots. The boundary invalidates the protected-parameter instances it is handed after
+        // every move, so the stored snapshots must not share identity with them; the clones keep
+        // the same version baseline while surviving the boundary's invalidation.
+        const string sourceOriginalsSlot = "mover-source-originals";
+        const string targetOriginalsSlot = "mover-target-originals";
+        var indexWorkspace = new LibraryIndexWorkspace();
+        indexWorkspace.Seed(
+            sourceOriginalsSlot,
+            LibraryRootSet.Create(LibraryMutationValidation.ConfiguredRoots(oldLibrary)),
+            sourceOriginals.Clone()
+        );
+        indexWorkspace.Seed(
+            targetOriginalsSlot,
+            LibraryRootSet.Create(LibraryMutationValidation.ConfiguredRoots(targetLibrary)),
+            targetOriginals.Clone()
+        );
+
         // Let's get all the target paths we need and ensure they exist.
         // This is where we will move the chapters to.
         var targetNotUpscaledLibraryPath = ChapterArchivePath.SeriesDirectory(
@@ -407,30 +425,43 @@ public class MangaLibraryMover(
         // Perform every file move before touching the database. Each move runs through the guarded
         // cross-root original boundary (source proven this chapter's own original under the source
         // library root, target proven distinct from every original under the target library root,
-        // never overwriting, verified after the move). The boundary invalidates the indexes after
-        // a move, so reload the complete indexes from the still-unchanged database before the next
-        // move and fold in the targets already moved. On any failure attempt to move already-moved
-        // files back to their source paths and abort, preserving both sides.
+        // never overwriting, verified after the move). The boundary invalidates the indexes it
+        // evaluates with, so the workspace hands out clones and both slots are settled after every
+        // committed move: the source slot keeps its entries (the database rows are unchanged until
+        // the final save, exactly like a fresh reload would observe) and the target slot folds in
+        // the chapter's moved path as an O(changed chapter) delta. The underlying loaders only run
+        // when a slot was dropped, and then reload the complete index from the still-unchanged
+        // database and fold in the targets already moved. On any failure attempt to move
+        // already-moved files back to their source paths and abort, preserving both sides.
         var completedMoves = new List<ChapterMovePlan>();
         var movedTargetEntries = new List<OriginalArchiveEntry>();
         var sourceDirectoriesToClean = new List<string>();
-        FreshOriginalArchiveIndexLoader freshSourceOriginalsLoader = ct =>
-            OriginalArchiveIndex.LoadForLibraryAsync(dbContext, oldLibrary, ct);
-        FreshOriginalArchiveIndexLoader freshTargetOriginalsLoader = async ct =>
-        {
-            OriginalArchiveIndex reloaded = await OriginalArchiveIndex.LoadForLibraryAsync(
-                dbContext,
-                targetLibrary,
-                ct
+        FreshOriginalArchiveIndexLoader freshSourceOriginalsLoader =
+            indexWorkspace.CreateFreshLoaderAdapter(
+                sourceOriginalsSlot,
+                LibraryRootSet.Create(LibraryMutationValidation.ConfiguredRoots(oldLibrary)),
+                ct => OriginalArchiveIndex.LoadForLibraryAsync(dbContext, oldLibrary, ct)
             );
-            OriginalArchiveEntry[] movedSoFar = movedTargetEntries.ToArray();
-            if (!reloaded.IsComplete || reloaded.IsStale || movedSoFar.Length == 0)
-            {
-                return reloaded;
-            }
+        FreshOriginalArchiveIndexLoader freshTargetOriginalsLoader =
+            indexWorkspace.CreateFreshLoaderAdapter(
+                targetOriginalsSlot,
+                LibraryRootSet.Create(LibraryMutationValidation.ConfiguredRoots(targetLibrary)),
+                async ct =>
+                {
+                    OriginalArchiveIndex reloaded = await OriginalArchiveIndex.LoadForLibraryAsync(
+                        dbContext,
+                        targetLibrary,
+                        ct
+                    );
+                    OriginalArchiveEntry[] movedSoFar = movedTargetEntries.ToArray();
+                    if (!reloaded.IsComplete || reloaded.IsStale || movedSoFar.Length == 0)
+                    {
+                        return reloaded;
+                    }
 
-            return reloaded.WithEntries(reloaded.Entries.Concat(movedSoFar));
-        };
+                    return reloaded.WithEntries(reloaded.Entries.Concat(movedSoFar));
+                }
+            );
         try
         {
             foreach (ChapterMovePlan plan in movePlan)
@@ -460,6 +491,51 @@ public class MangaLibraryMover(
                 completedMoves.Add(plan);
                 movedTargetEntries.Add(new OriginalArchiveEntry(plan.Chapter.Id, plan.TargetPath));
                 sourceDirectoriesToClean.Add(Path.GetDirectoryName(plan.SourcePath)!);
+
+                // Settle both slots under ONE validation batch over the union of both libraries'
+                // configured roots, so no publication can land between the two verifications. The
+                // committed move published exactly one mutation over the two not-upscaled roots;
+                // every other captured gate key must be unchanged. Any deviation drops the slot
+                // and aborts through the rollback path below (fail closed).
+                string[] settleRoots = LibraryMutationValidation
+                    .ConfiguredRoots(oldLibrary)
+                    .Concat(LibraryMutationValidation.ConfiguredRoots(targetLibrary))
+                    .Where(root => !string.IsNullOrWhiteSpace(root))
+                    .Select(root => root!)
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToArray();
+                bool sourceSettled;
+                bool targetSettled;
+                await using (
+                    LibraryMutationBatch settleBatch =
+                        await LibraryArchiveMutationGate.AcquireBatchAsync(
+                            settleRoots,
+                            cancellationToken
+                        )
+                )
+                {
+                    sourceSettled = await indexWorkspace.SettleAsync(
+                        sourceOriginalsSlot,
+                        LibraryRootSet.Create([oldLibrary.NotUpscaledLibraryPath]),
+                        null,
+                        settleBatch,
+                        cancellationToken
+                    );
+                    targetSettled = await indexWorkspace.SettleAsync(
+                        targetOriginalsSlot,
+                        LibraryRootSet.Create([targetLibrary.NotUpscaledLibraryPath]),
+                        index => index.TryAddChapterPaths(plan.Chapter.Id, [plan.TargetPath]),
+                        settleBatch,
+                        cancellationToken
+                    );
+                }
+
+                if (!sourceSettled || !targetSettled)
+                {
+                    throw new InvalidOperationException(
+                        $"Could not settle the source/target original-archive snapshots after moving chapter '{plan.Chapter.FileName}': the library mutation versions changed in an unexpected way. No further moves will run."
+                    );
+                }
             }
         }
         catch (Exception ex)
