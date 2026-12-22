@@ -1,0 +1,227 @@
+using System.Collections.ObjectModel;
+
+namespace MangaIngestWithUpscaling.Shared.Helpers;
+
+/// <summary>
+///     An immutable snapshot of the per-gate-key mutation generations captured under
+///     <see cref="LibraryMutationCoordinator" />, together with the root set they were captured for.
+///     Consumers hold a stamp while they load or evaluate an index, then ask the stamp whether the
+///     world moved underneath it before mutating.
+/// </summary>
+public sealed class LibraryMutationStamp
+{
+    /// <summary>Reason reported when a captured version predates a completed library mutation.</summary>
+    public const string StaleLibraryMutationReason =
+        "the protected original archive index predates a completed library-wide mutation; reload the index before mutating";
+
+    /// <summary>Reason reported when a snapshot carries no mutation versions at all.</summary>
+    public const string UnversionedSnapshotReason =
+        "the original archive index is not versioned for the current library mutation state; load it under the library mutation gate with its library roots";
+
+    /// <summary>Reason reported when a snapshot lacks versions for required library roots.</summary>
+    public const string UncoveredSnapshotRootReason =
+        "the original archive index does not carry mutation versions for the required library root(s)";
+
+    /// <summary>Reason reported when a complete versioned snapshot is required but none was supplied.</summary>
+    public const string MissingVersionedSnapshotReason =
+        "a complete versioned original archive index is required";
+
+    /// <summary>Reason reported when two snapshots disagree on a shared gate key's version.</summary>
+    public const string ConflictReason =
+        "the combined original archive indexes carry conflicting mutation versions for a shared gate key";
+
+    /// <summary>The empty, unversioned stamp.</summary>
+    public static LibraryMutationStamp Empty { get; } =
+        new(
+            LibraryRootSet.Empty,
+            new ReadOnlyDictionary<string, long>(
+                new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase)
+            )
+        );
+
+    private LibraryMutationStamp(
+        LibraryRootSet rootSet,
+        IReadOnlyDictionary<string, long> generations
+    )
+    {
+        RootSet = rootSet;
+        Generations = generations;
+    }
+
+    /// <summary>The root set this stamp was captured for.</summary>
+    public LibraryRootSet RootSet { get; }
+
+    /// <summary>
+    ///     The captured mutation generation per gate key (ordinal-ignore-case keys). Never mutated
+    ///     after construction.
+    /// </summary>
+    public IReadOnlyDictionary<string, long> Generations { get; }
+
+    /// <summary>True when the stamp carries at least one captured generation.</summary>
+    public bool IsVersioned => Generations.Count > 0;
+
+    /// <summary>True when the stamp carries neither generations nor roots.</summary>
+    public bool IsEmpty => Generations.Count == 0 && RootSet.IsEmpty;
+
+    /// <summary>
+    ///     True when this versioned stamp still reflects the coordinator's current generations for
+    ///     every captured gate key.
+    /// </summary>
+    public bool IsCurrent =>
+        IsVersioned && LibraryMutationCoordinator.AreGenerationsCurrent(Generations, out _);
+
+    /// <summary>
+    ///     True when the stamp carries a captured generation for every gate key derived from
+    ///     <paramref name="requiredRoots" />. An unversioned or empty stamp never covers anything; a
+    ///     versioned stamp trivially covers an empty required root set.
+    /// </summary>
+    /// <exception cref="ArgumentNullException">
+    ///     <paramref name="requiredRoots" /> is null.
+    /// </exception>
+    public bool Covers(LibraryRootSet requiredRoots)
+    {
+        ArgumentNullException.ThrowIfNull(requiredRoots);
+
+        if (!IsVersioned || IsEmpty)
+        {
+            return false;
+        }
+
+        if (requiredRoots.IsEmpty)
+        {
+            return true;
+        }
+
+        return LibraryMutationCoordinator.CoversGenerations(Generations, requiredRoots);
+    }
+
+    /// <summary>
+    ///     The canonical refusal reason for mutating against this stamp, or null when the stamp is
+    ///     current. Canonical order: unversioned first, then stale. Never invalidates anything.
+    /// </summary>
+    /// <param name="versionChanged">
+    ///     True when a captured generation differs from the coordinator's current generation.
+    /// </param>
+    public string? GetCurrentRefusal(out bool versionChanged)
+    {
+        if (!IsVersioned)
+        {
+            versionChanged = false;
+            return UnversionedSnapshotReason;
+        }
+
+        // AreGenerationsCurrent reports the same flag through its out parameter and returns its
+        // negation, so negating the result is the per-key difference signal itself.
+        versionChanged = !LibraryMutationCoordinator.AreGenerationsCurrent(Generations, out _);
+        return versionChanged ? StaleLibraryMutationReason : null;
+    }
+
+    /// <summary>
+    ///     True when this stamp may be used to mutate against <paramref name="requiredRoots" />: it
+    ///     must be current, and it must cover every required root's gate keys.
+    /// </summary>
+    /// <param name="reason">The refusal reason, or null when validation succeeds.</param>
+    /// <exception cref="ArgumentNullException">
+    ///     <paramref name="requiredRoots" /> is null.
+    /// </exception>
+    public bool TryValidate(LibraryRootSet requiredRoots, out string? reason)
+    {
+        ArgumentNullException.ThrowIfNull(requiredRoots);
+
+        string? refusal = GetCurrentRefusal(out _);
+        if (refusal is not null)
+        {
+            reason = refusal;
+            return false;
+        }
+
+        if (!Covers(requiredRoots))
+        {
+            reason = UncoveredSnapshotRootReason;
+            return false;
+        }
+
+        reason = null;
+        return true;
+    }
+
+    /// <summary>
+    ///     The refusal reason for <see cref="TryValidate" />, or null when validation succeeds.
+    /// </summary>
+    /// <exception cref="ArgumentNullException">
+    ///     <paramref name="requiredRoots" /> is null.
+    /// </exception>
+    public string? Validate(LibraryRootSet requiredRoots) =>
+        TryValidate(requiredRoots, out string? reason) ? null : reason;
+
+    /// <summary>
+    ///     Creates an immutable stamp from <paramref name="generations" /> (copied) for
+    ///     <paramref name="rootSet" />. An empty generation map over an empty root set yields
+    ///     <see cref="Empty" />.
+    /// </summary>
+    /// <exception cref="ArgumentNullException">
+    ///     <paramref name="rootSet" /> or <paramref name="generations" /> is null.
+    /// </exception>
+    public static LibraryMutationStamp Create(
+        LibraryRootSet rootSet,
+        IReadOnlyDictionary<string, long> generations
+    )
+    {
+        ArgumentNullException.ThrowIfNull(rootSet);
+        ArgumentNullException.ThrowIfNull(generations);
+
+        if (generations.Count == 0 && rootSet.IsEmpty)
+        {
+            return Empty;
+        }
+
+        var copy = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        foreach (KeyValuePair<string, long> pair in generations)
+        {
+            copy[pair.Key] = pair.Value;
+        }
+
+        return new LibraryMutationStamp(rootSet, new ReadOnlyDictionary<string, long>(copy));
+    }
+
+    /// <summary>
+    ///     Merges two captured generation maps into one immutable dictionary. Fails with
+    ///     <see cref="ConflictReason" /> when a gate key shared by both maps carries differing
+    ///     versions; identical values for a shared key merge without conflict.
+    /// </summary>
+    /// <exception cref="ArgumentNullException">
+    ///     <paramref name="first" /> or <paramref name="second" /> is null.
+    /// </exception>
+    public static bool TryMergeGenerations(
+        IReadOnlyDictionary<string, long> first,
+        IReadOnlyDictionary<string, long> second,
+        out IReadOnlyDictionary<string, long>? merged,
+        out string? failureReason
+    )
+    {
+        ArgumentNullException.ThrowIfNull(first);
+        ArgumentNullException.ThrowIfNull(second);
+
+        var result = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        foreach (KeyValuePair<string, long> pair in first)
+        {
+            result[pair.Key] = pair.Value;
+        }
+
+        foreach (KeyValuePair<string, long> pair in second)
+        {
+            if (result.TryGetValue(pair.Key, out long existing) && existing != pair.Value)
+            {
+                merged = null;
+                failureReason = ConflictReason;
+                return false;
+            }
+
+            result[pair.Key] = pair.Value;
+        }
+
+        merged = new ReadOnlyDictionary<string, long>(result);
+        failureReason = null;
+        return true;
+    }
+}

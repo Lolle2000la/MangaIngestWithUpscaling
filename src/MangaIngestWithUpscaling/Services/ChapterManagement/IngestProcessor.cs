@@ -1880,7 +1880,7 @@ public partial class IngestProcessor(
             return loaded;
         }
 
-        if (OriginalArchiveIndex.TryValidateVersionedSnapshot(loaded, requiredRoots, out _))
+        if (LibraryMutationValidation.TryValidateVersionedSnapshot(loaded, requiredRoots, out _))
         {
             return loaded;
         }

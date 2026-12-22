@@ -1228,7 +1228,8 @@ public partial class ChapterPartMerger(
                 if (
                     !ChapterMergeLibraryMutation.IsVersionedAndCurrentCovering(
                         protectedOriginals,
-                        mutationLibraryRoots
+                        mutationLibraryRoots,
+                        librarySession!.Batch
                     )
                 )
                 {
@@ -1241,7 +1242,8 @@ public partial class ChapterPartMerger(
                     protectedOriginals is null
                     || !ChapterMergeLibraryMutation.IsVersionedAndCurrentCovering(
                         protectedOriginals,
-                        mutationLibraryRoots
+                        mutationLibraryRoots,
+                        librarySession!.Batch
                     )
                 )
                 {
@@ -1521,7 +1523,8 @@ public partial class ChapterPartMerger(
                         restoreOriginals is null
                         || !ChapterMergeLibraryMutation.IsVersionedAndCurrentCovering(
                             restoreOriginals,
-                            restoreLibraryRoots
+                            restoreLibraryRoots,
+                            activeLibraryBatch
                         )
                     )
                     {
@@ -1533,7 +1536,8 @@ public partial class ChapterPartMerger(
                 else if (
                     !ChapterMergeLibraryMutation.IsVersionedAndCurrentCovering(
                         restoreOriginals,
-                        restoreLibraryRoots
+                        restoreLibraryRoots,
+                        activeLibraryBatch
                     )
                 )
                 {
@@ -1544,7 +1548,8 @@ public partial class ChapterPartMerger(
                         reloaded is null
                         || !ChapterMergeLibraryMutation.IsVersionedAndCurrentCovering(
                             reloaded,
-                            restoreLibraryRoots
+                            restoreLibraryRoots,
+                            activeLibraryBatch
                         )
                     )
                     {
@@ -1740,7 +1745,8 @@ public partial class ChapterPartMerger(
                             restoreOriginals is null
                             || !ChapterMergeLibraryMutation.IsVersionedAndCurrentCovering(
                                 restoreOriginals,
-                                restoreLibraryRoots
+                                restoreLibraryRoots,
+                                activeLibraryBatch
                             )
                         )
                         {
@@ -1753,7 +1759,8 @@ public partial class ChapterPartMerger(
                             restoreOriginals is null
                             || !ChapterMergeLibraryMutation.IsVersionedAndCurrentCovering(
                                 restoreOriginals,
-                                restoreLibraryRoots
+                                restoreLibraryRoots,
+                                activeLibraryBatch
                             )
                         )
                         {

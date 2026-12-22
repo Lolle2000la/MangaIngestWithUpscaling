@@ -831,9 +831,10 @@ public static class UpscaledChapterFileHelper
 
                     if (
                         attempt > 0
-                        && !OriginalArchiveIndex.TryValidateVersionedSnapshot(
+                        && !LibraryMutationValidation.TryValidateVersionedSnapshot(
                             heldIndex,
                             libraryRoots,
+                            heldLibraryBatch,
                             out string? staleHeldIndexReason
                         )
                     )
@@ -858,9 +859,10 @@ public static class UpscaledChapterFileHelper
                             );
                         string? reloadFailure =
                             reloaded is null ? "the reloader returned no task or null"
-                            : OriginalArchiveIndex.TryValidateVersionedSnapshot(
+                            : LibraryMutationValidation.TryValidateVersionedSnapshot(
                                 reloaded,
                                 libraryRoots,
+                                heldLibraryBatch,
                                 out string? reloadedReason
                             )
                                 ? null
@@ -881,9 +883,10 @@ public static class UpscaledChapterFileHelper
                     }
 
                     if (
-                        !OriginalArchiveIndex.TryValidateVersionedSnapshot(
+                        !LibraryMutationValidation.TryValidateVersionedSnapshot(
                             heldIndex,
                             libraryRoots,
+                            heldLibraryBatch,
                             out string? heldIndexReason
                         )
                     )
@@ -2033,7 +2036,14 @@ public static class UpscaledChapterFileHelper
                 }
             }
 
-            if (!IsUsableVersionedIndex(index, libraryRoots, out string? heldFailure))
+            if (
+                !IsUsableVersionedIndex(
+                    index,
+                    libraryRoots,
+                    out string? heldFailure,
+                    heldLibraryBatch
+                )
+            )
             {
                 return (null, heldFailure);
             }
@@ -2091,8 +2101,15 @@ public static class UpscaledChapterFileHelper
     private static bool IsUsableVersionedIndex(
         OriginalArchiveIndex? index,
         IReadOnlyCollection<string> libraryRoots,
-        out string? reason
-    ) => OriginalArchiveIndex.TryValidateVersionedSnapshot(index, libraryRoots, out reason);
+        out string? reason,
+        LibraryMutationBatch? knownBatch = null
+    ) =>
+        LibraryMutationValidation.TryValidateVersionedSnapshot(
+            index,
+            libraryRoots,
+            knownBatch,
+            out reason
+        );
 
     private static void InvalidateMutationIndexes(
         OriginalArchiveIndex? evaluationIndex,

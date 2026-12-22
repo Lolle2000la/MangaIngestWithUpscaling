@@ -125,7 +125,7 @@ public sealed class LibraryMutationSession : IDisposable, IAsyncDisposable
             }
         }
 
-        if (!ValidateSnapshot(index, roots, effectiveLogger, out string? failureReason))
+        if (!ValidateSnapshot(index, roots, batch, effectiveLogger, out string? failureReason))
         {
             batch.Dispose();
             return null;
@@ -168,7 +168,7 @@ public sealed class LibraryMutationSession : IDisposable, IAsyncDisposable
             }
         }
 
-        if (!ValidateSnapshot(index, roots, effectiveLogger, out string? failureReason))
+        if (!ValidateSnapshot(index, roots, batch, effectiveLogger, out string? failureReason))
         {
             batch.Dispose();
             throw new InvalidOperationException(failureReason);
@@ -310,7 +310,7 @@ public sealed class LibraryMutationSession : IDisposable, IAsyncDisposable
             }
         }
 
-        if (!ValidateSnapshot(index, roots, logger, out string? failureReason))
+        if (!ValidateSnapshot(index, roots, batch, logger, out string? failureReason))
         {
             await batch.DisposeAsync().ConfigureAwait(false);
             logger.LogWarning("Refusing library mutation session: {Reason}.", failureReason);
@@ -323,14 +323,16 @@ public sealed class LibraryMutationSession : IDisposable, IAsyncDisposable
     private static bool ValidateSnapshot(
         OriginalArchiveIndex? index,
         IReadOnlyCollection<string?> requiredLibraryRoots,
+        LibraryMutationBatch batch,
         ILogger logger,
         out string? failureReason
     )
     {
         if (
-            OriginalArchiveIndex.TryValidateVersionedSnapshot(
+            LibraryMutationValidation.TryValidateVersionedSnapshot(
                 index,
                 requiredLibraryRoots,
+                batch,
                 out failureReason
             )
         )

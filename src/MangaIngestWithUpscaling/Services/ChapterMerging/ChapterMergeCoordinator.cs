@@ -1729,11 +1729,12 @@ public class ChapterMergeCoordinator(
         OriginalArchiveIndex index,
         Library library,
         string operation,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        LibraryMutationBatch? knownBatch = null
     )
     {
         string?[] roots = ChapterMergeLibraryMutation.Roots(library);
-        if (ChapterMergeLibraryMutation.IsVersionedAndCurrentCovering(index, roots))
+        if (ChapterMergeLibraryMutation.IsVersionedAndCurrentCovering(index, roots, knownBatch))
         {
             return index;
         }
@@ -1745,7 +1746,11 @@ public class ChapterMergeCoordinator(
         );
         return
             reloaded is not null
-            && ChapterMergeLibraryMutation.IsVersionedAndCurrentCovering(reloaded, roots)
+            && ChapterMergeLibraryMutation.IsVersionedAndCurrentCovering(
+                reloaded,
+                roots,
+                knownBatch
+            )
             ? reloaded
             : null;
     }
@@ -2042,12 +2047,14 @@ public class ChapterMergeCoordinator(
                     library,
                     roots,
                     "delete consumed original chapter parts",
-                    cancellationToken
+                    cancellationToken,
+                    session.Batch
                 ) ?? currentOriginals;
                 if (
                     !ChapterMergeLibraryMutation.IsVersionedAndCurrentCovering(
                         currentOriginals,
-                        roots
+                        roots,
+                        session.Batch
                     )
                 )
                 {
@@ -2149,9 +2156,16 @@ public class ChapterMergeCoordinator(
                 library,
                 roots,
                 "delete consumed upscaled chapter parts",
-                cancellationToken
+                cancellationToken,
+                session.Batch
             ) ?? currentOriginals;
-            if (!ChapterMergeLibraryMutation.IsVersionedAndCurrentCovering(currentOriginals, roots))
+            if (
+                !ChapterMergeLibraryMutation.IsVersionedAndCurrentCovering(
+                    currentOriginals,
+                    roots,
+                    session.Batch
+                )
+            )
             {
                 logger.LogError(
                     "Preserving upscaled chapter part file {FilePath}: no complete fresh original archive index is available under the held library mutation gate.",
@@ -2194,10 +2208,11 @@ public class ChapterMergeCoordinator(
         Library library,
         string?[] roots,
         string operation,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        LibraryMutationBatch? knownBatch = null
     )
     {
-        if (ChapterMergeLibraryMutation.IsVersionedAndCurrentCovering(index, roots))
+        if (ChapterMergeLibraryMutation.IsVersionedAndCurrentCovering(index, roots, knownBatch))
         {
             return index;
         }
@@ -2209,7 +2224,13 @@ public class ChapterMergeCoordinator(
                 library,
                 cancellationToken
             );
-            if (ChapterMergeLibraryMutation.IsVersionedAndCurrentCovering(reloaded, roots))
+            if (
+                ChapterMergeLibraryMutation.IsVersionedAndCurrentCovering(
+                    reloaded,
+                    roots,
+                    knownBatch
+                )
+            )
             {
                 return reloaded;
             }
@@ -2518,7 +2539,8 @@ public class ChapterMergeCoordinator(
             freshOriginals,
             library,
             operation,
-            cancellationToken
+            cancellationToken,
+            mergeLibrarySession.Batch
         );
         if (lockedOriginals is null)
         {
@@ -4005,7 +4027,7 @@ public class ChapterMergeCoordinator(
             return loaded;
         }
 
-        if (OriginalArchiveIndex.TryValidateVersionedSnapshot(loaded, requiredRoots, out _))
+        if (LibraryMutationValidation.TryValidateVersionedSnapshot(loaded, requiredRoots, out _))
         {
             return loaded;
         }
@@ -7137,8 +7159,9 @@ internal static class ChapterMergeLibraryMutation
 
     public static bool IsVersionedAndCurrentCovering(
         OriginalArchiveIndex? index,
-        IEnumerable<string?> roots
-    ) => OriginalArchiveIndex.TryValidateVersionedSnapshot(index, roots, out _);
+        IEnumerable<string?> roots,
+        LibraryMutationBatch? knownBatch = null
+    ) => LibraryMutationValidation.TryValidateVersionedSnapshot(index, roots, knownBatch, out _);
 
     /// <summary>
     ///     Fresh-loader body that runs while the library mutation gate is held: returns

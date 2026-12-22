@@ -276,7 +276,8 @@ internal sealed class LibraryMutationEpochCoordinator : IPendingMissingCommitCoo
                     context,
                     library,
                     _context.Counters,
-                    ct
+                    ct,
+                    libraryRoots: batch.RootSet
                 );
             }
             else
@@ -290,7 +291,8 @@ internal sealed class LibraryMutationEpochCoordinator : IPendingMissingCommitCoo
                     context,
                     library,
                     _context.Counters,
-                    ct
+                    ct,
+                    libraryRoots: batch.RootSet
                 );
                 epochResult = (transientIndex, transientEpoch);
             }

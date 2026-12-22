@@ -228,7 +228,14 @@ public sealed class ChapterMergeRecoveryMutationGuard : IChapterMergeRecoveryMut
                     return loaded;
                 }
 
-                if (OriginalArchiveIndex.TryValidateVersionedSnapshot(loaded, requiredRoots, out _))
+                if (
+                    LibraryMutationValidation.TryValidateVersionedSnapshot(
+                        loaded,
+                        requiredRoots,
+                        heldBatch,
+                        out _
+                    )
+                )
                 {
                     return loaded;
                 }
@@ -685,9 +692,10 @@ public sealed class ChapterMergeRecoveryMutationGuard : IChapterMergeRecoveryMut
         string primaryPath = targets[0].Normalized;
         string[] paths = targets.Select(target => target.Normalized).ToArray();
         if (
-            !OriginalArchiveIndex.TryValidateVersionedSnapshot(
+            !LibraryMutationValidation.TryValidateVersionedSnapshot(
                 fresh,
                 requiredRoots,
+                batch,
                 out string? snapshotFailure
             )
         )
@@ -3797,9 +3805,10 @@ public sealed class ChapterMergeRecoveryMutationGuard : IChapterMergeRecoveryMut
         }
 
         if (
-            !OriginalArchiveIndex.TryValidateVersionedSnapshot(
+            !LibraryMutationValidation.TryValidateVersionedSnapshot(
                 fresh,
                 requiredRoots,
+                batch,
                 out string? snapshotFailure
             )
         )
@@ -3865,9 +3874,10 @@ public sealed class ChapterMergeRecoveryMutationGuard : IChapterMergeRecoveryMut
 
         if (
             loaded is null
-            || !OriginalArchiveIndex.TryValidateVersionedSnapshot(
+            || !LibraryMutationValidation.TryValidateVersionedSnapshot(
                 loaded,
                 requiredRoots,
+                _heldBatch,
                 out string? reason
             )
         )
@@ -3875,7 +3885,9 @@ public sealed class ChapterMergeRecoveryMutationGuard : IChapterMergeRecoveryMut
             _logger.LogWarning(
                 "Refusing recovery mutation of {Path}: a complete fresh versioned original archive index is unavailable ({Reason}). The file was preserved.",
                 path,
-                loaded is null ? "the loader returned null" : SnapshotFailure(loaded, requiredRoots)
+                loaded is null
+                    ? "the loader returned null"
+                    : SnapshotFailure(loaded, requiredRoots, _heldBatch)
             );
             return null;
         }
@@ -3890,9 +3902,10 @@ public sealed class ChapterMergeRecoveryMutationGuard : IChapterMergeRecoveryMut
     {
         OriginalArchiveIndex loaded = await _freshIndexLoader(requiredRoots, cancellationToken);
         if (
-            !OriginalArchiveIndex.TryValidateVersionedSnapshot(
+            !LibraryMutationValidation.TryValidateVersionedSnapshot(
                 loaded,
                 requiredRoots,
+                _heldBatch,
                 out string? reason
             )
         )
@@ -3907,12 +3920,14 @@ public sealed class ChapterMergeRecoveryMutationGuard : IChapterMergeRecoveryMut
 
     private static string SnapshotFailure(
         OriginalArchiveIndex loaded,
-        IReadOnlyCollection<string?> requiredRoots
+        IReadOnlyCollection<string?> requiredRoots,
+        LibraryMutationBatch? knownBatch = null
     )
     {
-        OriginalArchiveIndex.TryValidateVersionedSnapshot(
+        LibraryMutationValidation.TryValidateVersionedSnapshot(
             loaded,
             requiredRoots,
+            knownBatch,
             out string? reason
         );
         return reason ?? "snapshot is stale or incomplete";

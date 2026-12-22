@@ -417,7 +417,8 @@ public class ChapterMergeRevertService(
                 protectedOriginals = await ReloadProtectedOriginalsAsync(
                     library,
                     chapter.FileName,
-                    cancellationToken
+                    cancellationToken,
+                    revertSession.Batch
                 )
                     ?? throw new InvalidOperationException(
                         $"Refusing to finish reverting {chapter.FileName}: no complete fresh original archive index is available under the held library mutation gate."
@@ -1269,7 +1270,8 @@ public class ChapterMergeRevertService(
                 protectedOriginals = await ReloadProtectedOriginalsAsync(
                     library,
                     chapter.FileName,
-                    cancellationToken
+                    cancellationToken,
+                    revertSession.Batch
                 )
                     ?? throw new InvalidOperationException(
                         $"Refusing to finish restoring upscaled chapter parts from '{upscaledMergedPath}': no complete fresh original archive index is available under the held library mutation gate."
@@ -1381,7 +1383,8 @@ public class ChapterMergeRevertService(
         OriginalArchiveIndex? reloadedOriginals = await ReloadProtectedOriginalsAsync(
             library,
             chapter.FileName,
-            cancellationToken
+            cancellationToken,
+            revertSession.Batch
         );
         if (reloadedOriginals is null)
         {
@@ -1475,7 +1478,8 @@ public class ChapterMergeRevertService(
         OriginalArchiveIndex? reloadedOriginals = await ReloadProtectedOriginalsAsync(
             library,
             chapter.FileName,
-            cancellationToken
+            cancellationToken,
+            revertSession.Batch
         );
         if (reloadedOriginals is null)
         {
@@ -1585,7 +1589,8 @@ public class ChapterMergeRevertService(
             reloadedOriginals = await ReloadProtectedOriginalsAsync(
                 library,
                 chapter.FileName,
-                cancellationToken
+                cancellationToken,
+                revertSession.Batch
             ) ?? reloadedOriginals;
             string upscaledRoot = upscaledPreparation.UpscaledRoot;
             // Add upscaler.json to every pre-existing individual upscaled part. Restored upscaled
@@ -2093,7 +2098,8 @@ public class ChapterMergeRevertService(
     private async Task<OriginalArchiveIndex?> ReloadProtectedOriginalsAsync(
         Library library,
         string chapterFile,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        LibraryMutationBatch? knownBatch = null
     )
     {
         OriginalArchiveIndex reloaded = await OriginalArchiveIndex.LoadForLibraryAsync(
@@ -2106,7 +2112,8 @@ public class ChapterMergeRevertService(
             || reloaded.IsStale
             || !ChapterMergeLibraryMutation.IsVersionedAndCurrentCovering(
                 reloaded,
-                ChapterMergeLibraryMutation.Roots(library)
+                ChapterMergeLibraryMutation.Roots(library),
+                knownBatch
             )
         )
         {

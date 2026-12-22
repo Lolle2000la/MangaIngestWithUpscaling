@@ -417,7 +417,12 @@ public static class ArchiveMutationBoundary
             if (freshOriginalsLoader is not null)
             {
                 (OriginalArchiveIndex? freshIndex, string? freshFailure) =
-                    await LoadFreshOriginalsAsync(freshOriginalsLoader, roots, cancellationToken);
+                    await LoadFreshOriginalsAsync(
+                        freshOriginalsLoader,
+                        roots,
+                        cancellationToken,
+                        effectiveBatch
+                    );
                 if (freshIndex is null)
                 {
                     effectiveLogger.LogWarning(
@@ -448,7 +453,8 @@ public static class ArchiveMutationBoundary
                     evaluationIndex,
                     effectiveLogger,
                     roots,
-                    out string? snapshotFailure
+                    out string? snapshotFailure,
+                    effectiveBatch
                 )
             )
             {
@@ -769,7 +775,8 @@ public static class ArchiveMutationBoundary
                         fresh,
                         effectiveLogger,
                         requiredRoots,
-                        out string? freshFailure
+                        out string? freshFailure,
+                        effectiveBatch
                     )
                 )
                 {
@@ -804,7 +811,8 @@ public static class ArchiveMutationBoundary
                         protectedOriginals,
                         effectiveLogger,
                         requiredRoots,
-                        out string? staleLibraryMutationReason
+                        out string? staleLibraryMutationReason,
+                        effectiveBatch
                     )
                 )
                 {
@@ -985,7 +993,8 @@ public static class ArchiveMutationBoundary
                     protectedOriginals,
                     effectiveLogger,
                     [libraryRoot],
-                    out string? staleLibraryMutationReason
+                    out string? staleLibraryMutationReason,
+                    libraryBatch
                 )
             )
             {
@@ -1001,7 +1010,8 @@ public static class ArchiveMutationBoundary
                 await LoadFreshOriginalsAsync(
                     freshOriginalsLoader,
                     [libraryRoot],
-                    cancellationToken
+                    cancellationToken,
+                    libraryBatch
                 );
             if (freshIndex is null)
             {
@@ -1017,7 +1027,8 @@ public static class ArchiveMutationBoundary
                     freshIndex,
                     effectiveLogger,
                     [libraryRoot],
-                    out string? staleFreshReason
+                    out string? staleFreshReason,
+                    libraryBatch
                 )
             )
             {
@@ -1128,7 +1139,8 @@ public static class ArchiveMutationBoundary
                 freshOriginals,
                 effectiveLogger,
                 [libraryRoot],
-                out string? staleLibraryMutationReason
+                out string? staleLibraryMutationReason,
+                libraryBatch
             )
         )
         {
@@ -1229,7 +1241,8 @@ public static class ArchiveMutationBoundary
                 protectedOriginals,
                 effectiveLogger,
                 [libraryRoot],
-                out string? staleLibraryMutationReason
+                out string? staleLibraryMutationReason,
+                libraryBatch
             )
         )
         {
@@ -1329,7 +1342,8 @@ public static class ArchiveMutationBoundary
                     protectedOriginals,
                     effectiveLogger,
                     [libraryRoot],
-                    out string? staleLibraryMutationReason
+                    out string? staleLibraryMutationReason,
+                    libraryBatch
                 )
             )
             {
@@ -1345,7 +1359,8 @@ public static class ArchiveMutationBoundary
                 await LoadFreshOriginalsAsync(
                     freshOriginalsLoader,
                     [libraryRoot],
-                    cancellationToken
+                    cancellationToken,
+                    libraryBatch
                 );
             if (freshIndex is null)
             {
@@ -1361,7 +1376,8 @@ public static class ArchiveMutationBoundary
                     freshIndex,
                     effectiveLogger,
                     [libraryRoot],
-                    out string? staleFreshReason
+                    out string? staleFreshReason,
+                    libraryBatch
                 )
             )
             {
@@ -1452,7 +1468,8 @@ public static class ArchiveMutationBoundary
                 freshOriginals,
                 effectiveLogger,
                 [libraryRoot],
-                out string? staleLibraryMutationReason
+                out string? staleLibraryMutationReason,
+                libraryBatch
             )
         )
         {
@@ -1539,7 +1556,8 @@ public static class ArchiveMutationBoundary
                 protectedOriginals,
                 effectiveLogger,
                 [libraryRoot],
-                out string? staleLibraryMutationReason
+                out string? staleLibraryMutationReason,
+                libraryBatch
             )
         )
         {
@@ -1656,7 +1674,8 @@ public static class ArchiveMutationBoundary
                     sourceOriginals,
                     effectiveLogger,
                     [sourceLibraryRoot],
-                    out string? staleSourceReason
+                    out string? staleSourceReason,
+                    libraryBatch
                 )
             )
             {
@@ -1671,7 +1690,8 @@ public static class ArchiveMutationBoundary
                     targetOriginals,
                     effectiveLogger,
                     [targetLibraryRoot],
-                    out string? staleTargetReason
+                    out string? staleTargetReason,
+                    libraryBatch
                 )
             )
             {
@@ -1689,7 +1709,8 @@ public static class ArchiveMutationBoundary
                 await LoadFreshOriginalsAsync(
                     freshSourceOriginalsLoader,
                     [sourceLibraryRoot],
-                    cancellationToken
+                    cancellationToken,
+                    libraryBatch
                 );
             if (freshSource is null)
             {
@@ -1707,7 +1728,8 @@ public static class ArchiveMutationBoundary
                     freshSource,
                     effectiveLogger,
                     [sourceLibraryRoot],
-                    out string? staleFreshSourceReason
+                    out string? staleFreshSourceReason,
+                    libraryBatch
                 )
             )
             {
@@ -1724,7 +1746,8 @@ public static class ArchiveMutationBoundary
                 await LoadFreshOriginalsAsync(
                     freshTargetOriginalsLoader,
                     [targetLibraryRoot],
-                    cancellationToken
+                    cancellationToken,
+                    libraryBatch
                 );
             if (freshTarget is null)
             {
@@ -1742,7 +1765,8 @@ public static class ArchiveMutationBoundary
                     freshTarget,
                     effectiveLogger,
                     [targetLibraryRoot],
-                    out string? staleFreshTargetReason
+                    out string? staleFreshTargetReason,
+                    libraryBatch
                 )
             )
             {
@@ -1857,7 +1881,8 @@ public static class ArchiveMutationBoundary
                     originalOwnerOriginals,
                     effectiveLogger,
                     [originalLibraryRoot],
-                    out string? staleOriginalOwnerReason
+                    out string? staleOriginalOwnerReason,
+                    libraryBatch
                 )
             )
             {
@@ -1875,7 +1900,8 @@ public static class ArchiveMutationBoundary
                     movedOriginals,
                     effectiveLogger,
                     [movedLibraryRoot],
-                    out string? staleMovedReason
+                    out string? staleMovedReason,
+                    libraryBatch
                 )
             )
             {
@@ -1893,7 +1919,8 @@ public static class ArchiveMutationBoundary
                 await LoadFreshOriginalsAsync(
                     freshOriginalOwnerOriginalsLoader,
                     [originalLibraryRoot],
-                    cancellationToken
+                    cancellationToken,
+                    libraryBatch
                 );
             if (freshOriginalOwner is null)
             {
@@ -1911,7 +1938,8 @@ public static class ArchiveMutationBoundary
                     freshOriginalOwner,
                     effectiveLogger,
                     [originalLibraryRoot],
-                    out string? staleFreshOriginalOwnerReason
+                    out string? staleFreshOriginalOwnerReason,
+                    libraryBatch
                 )
             )
             {
@@ -1931,7 +1959,8 @@ public static class ArchiveMutationBoundary
                 await LoadFreshOriginalsAsync(
                     freshMovedOriginalsLoader,
                     [movedLibraryRoot],
-                    cancellationToken
+                    cancellationToken,
+                    libraryBatch
                 );
             if (freshMoved is null)
             {
@@ -1949,7 +1978,8 @@ public static class ArchiveMutationBoundary
                     freshMoved,
                     effectiveLogger,
                     [movedLibraryRoot],
-                    out string? staleFreshMovedReason
+                    out string? staleFreshMovedReason,
+                    libraryBatch
                 )
             )
             {
@@ -2148,7 +2178,8 @@ public static class ArchiveMutationBoundary
                     request.ProtectedOriginals,
                     effectiveLogger,
                     [request.LibraryRoot],
-                    out string? staleLibraryMutationReason
+                    out string? staleLibraryMutationReason,
+                    libraryBatch
                 )
             )
             {
@@ -2161,7 +2192,8 @@ public static class ArchiveMutationBoundary
                 await LoadFreshOriginalsAsync(
                     request.FreshOriginalsLoader,
                     [request.LibraryRoot],
-                    cancellationToken
+                    cancellationToken,
+                    libraryBatch
                 );
             if (freshOriginals is null)
             {
@@ -2177,7 +2209,8 @@ public static class ArchiveMutationBoundary
                     freshOriginals,
                     effectiveLogger,
                     [request.LibraryRoot],
-                    out string? staleFreshReason
+                    out string? staleFreshReason,
+                    libraryBatch
                 )
             )
             {
@@ -2863,7 +2896,8 @@ public static class ArchiveMutationBoundary
     )> LoadFreshOriginalsAsync(
         FreshOriginalArchiveIndexLoader loader,
         IReadOnlyCollection<string?> requiredLibraryRoots,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        LibraryMutationBatch? knownBatch = null
     )
     {
         Task<OriginalArchiveIndex>? loadTask;
@@ -2905,9 +2939,10 @@ public static class ArchiveMutationBoundary
         }
 
         if (
-            !OriginalArchiveIndex.TryValidateVersionedSnapshot(
+            !LibraryMutationValidation.TryValidateVersionedSnapshot(
                 fresh,
                 requiredLibraryRoots,
+                knownBatch,
                 out string? snapshotFailure
             )
         )
@@ -3312,13 +3347,9 @@ public static class ArchiveMutationBoundary
             return [];
         }
 
-        return heldLibraryMutationBatch
-            .LibraryRoots.Where(root =>
-                !string.IsNullOrWhiteSpace(root)
-                && PhysicalPathResolver.TryNormalizeFullPath(root, out _)
-            )
-            .Select(root => root!)
-            .ToArray();
+        // The held batch's root set was resolved once at acquisition: its roots are already
+        // normalized and valid, so reuse them instead of re-probing every supplied root.
+        return heldLibraryMutationBatch.RootSet.Roots.ToArray();
     }
 
     private static bool BatchCoversRoots(
@@ -3336,6 +3367,11 @@ public static class ArchiveMutationBoundary
             return false;
         }
 
+        // Per-root check in input order: a root known to the batch fast-paths from its resolved
+        // root set with zero probes, and a blank or invalid root is refused exactly as the
+        // per-root check always did. A root-set proof cannot replace this: it skips roots whose
+        // normalization fails, so an invalid non-blank root would pass the proof and reach the
+        // mutation instead of being refused.
         foreach (string? root in libraryRoots)
         {
             if (!batch.Covers(root))
@@ -3360,13 +3396,15 @@ public static class ArchiveMutationBoundary
         OriginalArchiveIndex index,
         ILogger logger,
         IReadOnlyCollection<string?> requiredLibraryRoots,
-        out string? failureReason
+        out string? failureReason,
+        LibraryMutationBatch? knownBatch = null
     )
     {
         if (
-            OriginalArchiveIndex.TryValidateVersionedSnapshot(
+            LibraryMutationValidation.TryValidateVersionedSnapshot(
                 index,
                 requiredLibraryRoots,
+                knownBatch,
                 out failureReason
             )
         )

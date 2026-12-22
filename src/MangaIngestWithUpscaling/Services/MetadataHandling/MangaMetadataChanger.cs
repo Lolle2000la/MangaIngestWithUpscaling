@@ -3404,8 +3404,10 @@ public class MangaMetadataChanger(
             }
 
             if (
-                !protectedOriginals.ValidateVersionedForMutation(
+                !LibraryMutationValidation.TryValidateVersionedSnapshot(
+                    protectedOriginals,
                     libraryRoots,
+                    mutationSession.Batch,
                     out string? staleReason
                 )
             )

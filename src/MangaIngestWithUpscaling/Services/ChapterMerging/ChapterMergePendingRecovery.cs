@@ -510,7 +510,7 @@ public static class ChapterMergePendingRecovery
             return loaded;
         }
 
-        if (OriginalArchiveIndex.TryValidateVersionedSnapshot(loaded, requiredRoots, out _))
+        if (LibraryMutationValidation.TryValidateVersionedSnapshot(loaded, requiredRoots, out _))
         {
             return loaded;
         }
