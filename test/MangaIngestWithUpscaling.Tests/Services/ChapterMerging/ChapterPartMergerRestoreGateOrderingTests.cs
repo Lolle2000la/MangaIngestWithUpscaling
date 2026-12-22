@@ -79,13 +79,14 @@ public class ChapterPartMergerRestoreGateOrderingTests : IDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
-    public async Task RestoreChapterPartsAsync_StaleTempSweep_RunsUnderChapterGateAfterBatchMarked()
+    public async Task RestoreChapterPartsAsync_StaleTempSweep_RunsAtPublishUnderChapterGateAfterBatchMarked()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         string mergedPath = CreateMergedChapter("Chapter 5.cbz", 4);
         string outputDir = Path.Combine(_tempDir, "Series");
         Directory.CreateDirectory(outputDir);
         string firstPartPath = Path.Combine(outputDir, "Chapter 5.1.cbz");
+        string secondPartPath = Path.Combine(outputDir, "Chapter 5.2.cbz");
         string staleTemp = CreateStaleTemp(outputDir, "Chapter 5.1.cbz");
         string?[] roots = [_tempDir];
         OriginalArchiveIndex index = ChapterMergeMutationTestSupport.VersionedIndex([], roots);
@@ -98,46 +99,73 @@ public class ChapterPartMergerRestoreGateOrderingTests : IDisposable
             LibraryRoots: roots
         );
         long versionBefore = MutationGateTestSupport.Version(roots);
-        bool staleTempGoneDuringWrite = false;
-        bool batchMarkedDuringWrite = false;
-        bool chapterGateHeldDuringWrite = false;
-        bool versionNotPublishedDuringWrite = false;
+        bool staleTempPresentDuringStaging = false;
+        bool batchUnmarkedDuringStaging = false;
+        bool versionUntouchedDuringStaging = false;
+        bool stagingTempsPresentDuringStaging = false;
+        bool staleTempGoneDuringPublish = false;
+        bool batchMarkedDuringPublish = false;
+        bool chapterGateHeldDuringPublish = false;
+        bool versionNotPublishedDuringPublish = false;
+        int publishCallbacks = 0;
 
         await using LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
             roots,
             ct
         );
-        var metadata = new ObservingFailingMetadataService(() =>
+        using (
+            ChapterPartMerger.BeginAfterRestoreStagingHookForTest(context =>
+            {
+                staleTempPresentDuringStaging = File.Exists(staleTemp);
+                batchUnmarkedDuringStaging = !held.MutationStarted;
+                versionUntouchedDuringStaging =
+                    !held.MutationVersionPublished
+                    && MutationGateTestSupport.Version(roots) == versionBefore;
+                stagingTempsPresentDuringStaging =
+                    context.Parts.Count == 2
+                    && context.Parts.All(part => File.Exists(part.TempPath))
+                    && !File.Exists(firstPartPath)
+                    && !File.Exists(secondPartPath);
+            })
+        )
         {
-            staleTempGoneDuringWrite = !File.Exists(staleTemp);
-            batchMarkedDuringWrite = held.MutationStarted;
-            chapterGateHeldDuringWrite = ChapterArchiveWriteGate.IsTracked(firstPartPath);
-            versionNotPublishedDuringWrite =
-                !held.MutationVersionPublished
-                && MutationGateTestSupport.Version(roots) == versionBefore;
-        });
-        ChapterPartMerger merger = CreateMerger(metadata);
-
-        await Assert.ThrowsAsync<IOException>(() =>
-            merger.RestoreChapterPartsAsync(
+            ChapterPartMerger merger = CreateMerger(new NoOpMetadataService());
+            await merger.RestoreChapterPartsAsync(
                 mergedPath,
                 CreateParts(includeOriginalComicInfo: false),
                 outputDir,
                 ct,
                 guard,
-                heldLibraryBatch: held
-            )
-        );
+                heldLibraryBatch: held,
+                onPartPublishedAsync: (_, _) =>
+                {
+                    publishCallbacks++;
+                    staleTempGoneDuringPublish = !File.Exists(staleTemp);
+                    batchMarkedDuringPublish = held.MutationStarted;
+                    chapterGateHeldDuringPublish = ChapterArchiveWriteGate.IsTracked(firstPartPath);
+                    versionNotPublishedDuringPublish =
+                        !held.MutationVersionPublished
+                        && MutationGateTestSupport.Version(roots) == versionBefore;
+                    return Task.CompletedTask;
+                }
+            );
+        }
 
-        Assert.True(staleTempGoneDuringWrite);
-        Assert.True(batchMarkedDuringWrite);
-        Assert.True(chapterGateHeldDuringWrite);
-        Assert.True(versionNotPublishedDuringWrite);
+        Assert.True(staleTempPresentDuringStaging);
+        Assert.True(batchUnmarkedDuringStaging);
+        Assert.True(versionUntouchedDuringStaging);
+        Assert.True(stagingTempsPresentDuringStaging);
+        Assert.True(staleTempGoneDuringPublish);
+        Assert.True(batchMarkedDuringPublish);
+        Assert.True(chapterGateHeldDuringPublish);
+        Assert.True(versionNotPublishedDuringPublish);
+        Assert.Equal(2, publishCallbacks);
+        Assert.False(File.Exists(staleTemp));
+        Assert.True(File.Exists(firstPartPath));
+        Assert.True(File.Exists(secondPartPath));
+        Assert.Empty(Directory.GetFiles(outputDir, "*.tmp"));
         Assert.True(held.Covers(_tempDir));
         Assert.True(held.MutationStarted);
-        Assert.False(File.Exists(staleTemp));
-        Assert.False(File.Exists(firstPartPath));
-        Assert.Empty(Directory.GetFiles(outputDir));
         Assert.Equal(versionBefore, MutationGateTestSupport.Version(roots));
 
         await held.DisposeAsync();
@@ -148,6 +176,7 @@ public class ChapterPartMergerRestoreGateOrderingTests : IDisposable
         );
         Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(_tempDir));
         Assert.False(ChapterArchiveWriteGate.IsTracked(firstPartPath));
+        Assert.False(ChapterArchiveWriteGate.IsTracked(secondPartPath));
     }
 
     private static string CreateStaleTemp(string directory, string destinationFileName)
@@ -226,32 +255,6 @@ public class ChapterPartMergerRestoreGateOrderingTests : IDisposable
 
         public Task WriteComicInfoAsync(ZipArchive archive, ExtractedMetadata metadata) =>
             Task.CompletedTask;
-
-        public Task<bool> PagesEqualAsync(string? file1, string? file2) =>
-            throw new NotSupportedException();
-
-        public Task<PageDifferenceResult> AnalyzePageDifferencesAsync(
-            string? originalFile,
-            string? upscaledFile
-        ) => throw new NotSupportedException();
-    }
-
-    private sealed class ObservingFailingMetadataService(Action observe) : IMetadataHandlingService
-    {
-        public Task<ExtractedMetadata> GetSeriesAndTitleFromComicInfoAsync(string file) =>
-            throw new NotSupportedException();
-
-        public Task<ComicInfoReadResult> ReadComicInfoAsync(string file) =>
-            throw new NotSupportedException();
-
-        public Task WriteComicInfoAsync(string file, ExtractedMetadata metadata) =>
-            throw new NotSupportedException();
-
-        public Task WriteComicInfoAsync(ZipArchive archive, ExtractedMetadata metadata)
-        {
-            observe();
-            return Task.FromException(new IOException("injected restore write failure"));
-        }
 
         public Task<bool> PagesEqualAsync(string? file1, string? file2) =>
             throw new NotSupportedException();
