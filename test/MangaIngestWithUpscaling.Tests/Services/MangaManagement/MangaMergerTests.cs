@@ -1270,9 +1270,14 @@ public class MangaMergerTests : IAsyncDisposable
 
     /// <summary>
     ///     Counts the SELECT queries that rebuild a full library original-archive index: the
-    ///     index loader is the only query joining <c>Chapters</c> against <c>MangaSeries</c>,
-    ///     while the merger's own per-manga collection loads filter <c>Chapters</c> by
-    ///     <c>MangaId</c> alone and never join.
+    ///     index loader is the only query that selects the chapter projection by joining
+    ///     <c>Chapters</c> against <c>MangaSeries</c> filtered on the library, while the
+    ///     merger's own per-manga collection loads filter <c>Chapters</c> by <c>MangaId</c>
+    ///     alone and never join. Requiring a SELECT statement matters per provider:
+    ///     PostgreSQL composes several INSERT/UPDATE/DELETE statements into one CommandText
+    ///     (e.g. the chapter reparent batch together with the series delete, or the seeding
+    ///     inserts across tables) and those write commands still pass through reader
+    ///     interception, so their text can mention both tables without being an index load.
     /// </summary>
     private sealed class IndexLoadCountInterceptor : DbCommandInterceptor
     {
@@ -1305,8 +1310,10 @@ public class MangaMergerTests : IAsyncDisposable
         {
             string text = command.CommandText;
             if (
-                text.Contains("Chapters", StringComparison.OrdinalIgnoreCase)
-                && text.Contains("MangaSeries", StringComparison.OrdinalIgnoreCase)
+                text.AsSpan().TrimStart().StartsWith("SELECT", StringComparison.OrdinalIgnoreCase)
+                && text.Contains("FROM \"Chapters\"", StringComparison.OrdinalIgnoreCase)
+                && text.Contains("JOIN \"MangaSeries\"", StringComparison.OrdinalIgnoreCase)
+                && text.Contains("\"LibraryId\"", StringComparison.OrdinalIgnoreCase)
             )
             {
                 Interlocked.Increment(ref _count);

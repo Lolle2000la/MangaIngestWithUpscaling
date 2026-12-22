@@ -77,7 +77,9 @@ public sealed class ArchiveInspection
 /// <see cref="MetadataHandlingService" /> and the <c>ArchiveRequiresImageExtensionFix</c>
 /// preflight exactly; anything the inspection cannot answer (archive missing, not a zip) is
 /// reported through <see cref="ArchiveInspection.Opened" /> so callers keep their previous
-/// fallback reads instead of changing behaviour for unreadable files.
+/// fallback reads instead of changing behaviour for unreadable files. A corrupt image entry
+/// stream during extension sniffing answers the old preflight's catch-all "requires fix"
+/// result instead of escaping the inspection.
 /// </summary>
 public sealed class LibraryArchiveInspector
 {
@@ -87,10 +89,27 @@ public sealed class LibraryArchiveInspector
         string.Empty
     );
 
-    private int _archiveOpenCount;
-    private readonly ConcurrentDictionary<string, int> _archiveOpensByPath = new(
+    private static readonly ConcurrentDictionary<string, int> NoTrackedOpens = new(
         StringComparer.Ordinal
     );
+
+    private int _archiveOpenCount;
+    private readonly ConcurrentDictionary<string, int>? _archiveOpensByPath;
+
+    public LibraryArchiveInspector() { }
+
+    /// <summary>
+    ///     Test seam: opts into per-path open tracking. Production scans use the parameterless
+    ///     constructor so a healthy scan pays no per-archive path dictionary entry and no
+    ///     full-path normalization beyond the open counter itself.
+    /// </summary>
+    internal LibraryArchiveInspector(bool trackArchiveOpensByPath)
+    {
+        if (trackArchiveOpensByPath)
+        {
+            _archiveOpensByPath = new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
+        }
+    }
 
     /// <summary>
     /// Number of archive opens attempted through this inspector. Tests use it to pin that a
@@ -100,9 +119,10 @@ public sealed class LibraryArchiveInspector
 
     /// <summary>
     /// Archive open attempts keyed by full path, for tests that pin the per-archive open budget
-    /// of a healthy scan.
+    /// of a healthy scan. Empty unless the inspector was constructed with open tracking.
     /// </summary>
-    internal IReadOnlyDictionary<string, int> ArchiveOpensByPath => _archiveOpensByPath;
+    internal IReadOnlyDictionary<string, int> ArchiveOpensByPath =>
+        _archiveOpensByPath ?? NoTrackedOpens;
 
     /// <summary>
     /// Inspects one archive path. <paramref name="sniffImageFormats" /> enables the per-entry
@@ -131,7 +151,10 @@ public sealed class LibraryArchiveInspector
         try
         {
             Interlocked.Increment(ref _archiveOpenCount);
-            _archiveOpensByPath.AddOrUpdate(Path.GetFullPath(path), 1, (_, count) => count + 1);
+            if (_archiveOpensByPath is not null)
+            {
+                _archiveOpensByPath.AddOrUpdate(Path.GetFullPath(path), 1, (_, count) => count + 1);
+            }
             archive = await ZipFile.OpenReadAsync(path);
         }
         catch (Exception)
@@ -164,21 +187,37 @@ public sealed class LibraryArchiveInspector
                 }
 
                 sniffed = true;
-                // Read the bounded full ftyp box for AVIF so a compatible brand beyond the old
-                // 64-byte sniffing window is detected consistently.
-                using Stream entryStream = entry.Open();
-                if (ImageConstants.DetectImageFormatFromStream(entryStream) is ImageFormat detected)
+                try
                 {
-                    string detectedExtension = ImageConstants.ToExtension(detected);
+                    // Read the bounded full ftyp box for AVIF so a compatible brand beyond the old
+                    // 64-byte sniffing window is detected consistently.
+                    using Stream entryStream = entry.Open();
                     if (
-                        !currentExtension.Equals(
-                            detectedExtension,
-                            StringComparison.OrdinalIgnoreCase
-                        )
+                        ImageConstants.DetectImageFormatFromStream(entryStream)
+                        is ImageFormat detected
                     )
                     {
-                        requiresExtensionFix = true;
+                        string detectedExtension = ImageConstants.ToExtension(detected);
+                        if (
+                            !currentExtension.Equals(
+                                detectedExtension,
+                                StringComparison.OrdinalIgnoreCase
+                            )
+                        )
+                        {
+                            requiresExtensionFix = true;
+                        }
                     }
+                }
+                catch (Exception)
+                {
+                    // A corrupt or unreadable entry stream cannot be sniffed. Mirror the old
+                    // ArchiveRequiresImageExtensionFix preflight, which caught every exception and
+                    // answered "requires fix", so the guarded fix path keeps its previous failure
+                    // handling instead of the exception escaping InspectAsync; keep scanning the
+                    // remaining entries so page names and ComicInfo are still answered from this
+                    // open.
+                    requiresExtensionFix = true;
                 }
             }
 

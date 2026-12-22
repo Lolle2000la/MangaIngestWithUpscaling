@@ -10985,7 +10985,7 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             ctx.Libraries.Add(library);
             await ctx.SaveChangesAsync(ct);
 
-            LibraryArchiveInspector inspector = new();
+            LibraryArchiveInspector inspector = new(trackArchiveOpensByPath: true);
             LibraryIntegrityChecker checker = CreateChecker(
                 ctx,
                 new GenericFileSystem(),
@@ -11002,6 +11002,108 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             Assert.Equal(2, inspector.ArchiveOpenCount);
             Assert.Equal(1, inspector.ArchiveOpensByPath[Path.GetFullPath(originalPath)]);
             Assert.Equal(1, inspector.ArchiveOpensByPath[Path.GetFullPath(upscaledPath)]);
+            // The single opens must also answer the metadata questions: no IMetadataHandlingService
+            // read may stand in for them, so reverting the metadata/page comparison to service
+            // reads fails here even while the open budget above still looks correct. The original
+            // archive is still counted exactly once because the upscaled-phase page comparison
+            // reuses the shared inspection instead of reopening it.
+            await _metadata.DidNotReceive().GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>());
+            await _metadata.DidNotReceive().ReadComicInfoAsync(Arg.Any<string>());
+            await _metadata.DidNotReceive().PagesEqualAsync(Arg.Any<string?>(), Arg.Any<string?>());
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CheckIntegrity_CorruptImageEntry_WithFixEnabled_DoesNotEscapeInspectionAndPreservesArchive()
+    {
+        // Regression guard: a corrupt compressed image entry used to throw out of
+        // LibraryArchiveInspector.InspectAsync (the extension-sniff loop had no guard), breaking
+        // the fallback semantics of CheckOriginalIntegrity. The old
+        // ArchiveRequiresImageExtensionFix preflight caught every exception and answered
+        // "requires fix", so the check must survive the corrupt entry exactly like the
+        // pre-inspector flow did: attempt the guarded fix once, absorb its failure, preserve the
+        // archive and keep the healthy verdict.
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using ApplicationDbContext ctx = _db.CreateContext();
+
+        string temp = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string notRoot = Path.Combine(temp, "orig");
+            string upscaledRoot = Path.Combine(temp, "up");
+            Directory.CreateDirectory(notRoot);
+            Directory.CreateDirectory(upscaledRoot);
+            var library = new Library
+            {
+                Name = "Lib",
+                NotUpscaledLibraryPath = notRoot,
+                UpscaledLibraryPath = upscaledRoot,
+            };
+            var manga = new Manga { PrimaryTitle = "Series", Library = library };
+            string relative = Path.Combine("Series", "Ch1.cbz");
+            string originalPath = Path.Combine(notRoot, relative);
+            Directory.CreateDirectory(Path.GetDirectoryName(originalPath)!);
+            byte[] page = new byte[120];
+            page[0] = 0x89;
+            page[1] = 0x50;
+            page[2] = 0x4E;
+            page[3] = 0x47;
+            CreateCbz(
+                originalPath,
+                ("001.png", page),
+                ("ComicInfo.xml", Encoding.UTF8.GetBytes(ValidComicInfoXml))
+            );
+            CorruptFirstCompressedByte(originalPath, "001.png");
+            byte[] originalBefore = await File.ReadAllBytesAsync(originalPath, ct);
+
+            var chapter = new Chapter
+            {
+                FileName = "Ch1.cbz",
+                RelativePath = relative,
+                Manga = manga,
+                IsUpscaled = false,
+            };
+            manga.Chapters.Add(chapter);
+            library.MangaSeries.Add(manga);
+            ctx.Libraries.Add(library);
+            await ctx.SaveChangesAsync(ct);
+
+            // The real converter extracts the archive and throws on the corrupt entry; pin that
+            // failure so the check must absorb it exactly like the guarded path's catch did.
+            _cbzConverter
+                .FixImageExtensionsInCbz(originalPath)
+                .Returns(_ => throw new InvalidDataException("simulated fix failure"));
+            var options = Options.Create(
+                new IntegrityCheckerConfig { MaxParallelism = 1, FixImageExtensions = true }
+            );
+            var logger = new CapturingLogger<LibraryIntegrityChecker>();
+            LibraryIntegrityChecker checker = CreateChecker(
+                ctx,
+                new GenericFileSystem(),
+                logger,
+                options: options
+            );
+
+            bool changed = await checker.CheckIntegrity(chapter, ct);
+
+            Assert.False(changed);
+            Assert.Equal(originalBefore, await File.ReadAllBytesAsync(originalPath, ct));
+            // The corrupt entry still answers the preflight's catch-all "requires fix", so the
+            // guarded fix is attempted once and its failure is absorbed with a warning.
+            _cbzConverter.Received(1).FixImageExtensionsInCbz(originalPath);
+            Assert.Contains(logger.Entries, entry =>
+                entry.Level == LogLevel.Warning
+                && entry.Message.Contains(
+                    "Failed to fix image extensions",
+                    StringComparison.Ordinal
+                )
+            );
+            Assert.DoesNotContain(logger.Entries, entry => entry.Level == LogLevel.Error);
         }
         finally
         {
@@ -18838,6 +18940,58 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             using Stream entryStream = entry.Open();
             entryStream.Write(content);
         }
+    }
+
+    /// <summary>
+    /// Corrupts the first compressed byte of one deflate-compressed entry so opening/reading the
+    /// entry throws InvalidDataException ("unsupported compression method"), reproducing the
+    /// corrupt-entry case the inspector's extension-sniff guard and the guarded fix path must
+    /// absorb instead of letting the exception escape.
+    /// </summary>
+    private static void CorruptFirstCompressedByte(string archivePath, string entryName)
+    {
+        byte[] bytes = File.ReadAllBytes(archivePath);
+        for (int i = 0; i + 30 <= bytes.Length; i++)
+        {
+            if (
+                bytes[i] != 0x50
+                || bytes[i + 1] != 0x4B
+                || bytes[i + 2] != 0x03
+                || bytes[i + 3] != 0x04
+            )
+            {
+                continue;
+            }
+
+            int nameLength = bytes[i + 26] | (bytes[i + 27] << 8);
+            int extraLength = bytes[i + 28] | (bytes[i + 29] << 8);
+            if (nameLength > bytes.Length - i - 30)
+            {
+                continue;
+            }
+
+            string name = Encoding.UTF8.GetString(bytes, i + 30, nameLength);
+            if (!string.Equals(name, entryName, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            int dataOffset = i + 30 + nameLength + extraLength;
+            if (dataOffset >= bytes.Length)
+            {
+                throw new InvalidOperationException(
+                    $"Entry '{entryName}' in '{archivePath}' has no compressed data to corrupt."
+                );
+            }
+
+            bytes[dataOffset] = 0xE0; // invalid deflate block header
+            File.WriteAllBytes(archivePath, bytes);
+            return;
+        }
+
+        throw new InvalidOperationException(
+            $"Entry '{entryName}' was not found in '{archivePath}'."
+        );
     }
 
     private static void PatchCentralDirectoryCrc(string archivePath, string entryName)
