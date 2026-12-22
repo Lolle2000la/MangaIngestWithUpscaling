@@ -284,18 +284,42 @@ public static class ChapterMergeJournaledWriter
         public void Dispose() => AfterStagingHookForTest.Value = previous;
     }
 
+    private static readonly AsyncLocal<Action<ChapterMergeWriteRequest>?> AfterTargetCommitHookForTest =
+        new();
+
+    /// <summary>
+    ///     Test-only error injection point that runs after the normal target archive has been
+    ///     committed exclusively and before its post-publish verification and phase advance, so
+    ///     tests can reproduce a failure between publish and the <c>Published</c> phase update.
+    /// </summary>
+    internal static IDisposable BeginAfterTargetCommitHookForTest(
+        Action<ChapterMergeWriteRequest> hook
+    )
+    {
+        ArgumentNullException.ThrowIfNull(hook);
+        Action<ChapterMergeWriteRequest>? previous = AfterTargetCommitHookForTest.Value;
+        AfterTargetCommitHookForTest.Value = hook;
+        return new AfterTargetCommitHookScope(previous);
+    }
+
+    private sealed class AfterTargetCommitHookScope(Action<ChapterMergeWriteRequest>? previous)
+        : IDisposable
+    {
+        public void Dispose() => AfterTargetCommitHookForTest.Value = previous;
+    }
+
     /// <summary>
     ///     Result of the staging phase: the merged archives are built at private sibling temp paths
     ///     and every fact the publish phase needs (snapshot facts, post hashes, the prepared journal
     ///     record) is captured while no journal, backup or target has been written. The owner must
-    ///     either publish it via <see cref="PublishAsync" /> or dispose it; disposing an unpublished
-    ///     staged write removes the staged temps and any empty directories staging created so a
-    ///     failed or cancelled run leaves no orphan temp or unversioned destination directory behind.
+    ///     either publish it via <see cref="PublishAsync" /> or dispose it; disposing removes the
+    ///     staged temps and any empty directories staging created, so a failed or cancelled run
+    ///     leaves no orphan temp or unversioned destination directory behind while a successfully
+    ///     published target keeps its (non-empty) directory.
     /// </summary>
     internal sealed class StagedWrite : IDisposable
     {
         private bool _disposed;
-        private bool _published;
 
         internal required ChapterMergePlan Plan { get; init; }
         internal required ILogger Logger { get; init; }
@@ -325,9 +349,12 @@ public static class ChapterMergeJournaledWriter
         internal AtomicFileReplacement? UpscaledReplacement { get; set; }
 
         /// <summary>
-        ///     Removes the staged temps when they were never published. Best-effort: a cleanup
-        ///     failure must not mask the original failure, which <see cref="AtomicFileReplacement" />
-        ///     already guarantees.
+        ///     Removes the staged temps and any empty directories staging created when the write is
+        ///     disposed. The created-directory cleanup only removes empty directories, so a
+        ///     successfully published target keeps its directory while a post-publish rollback
+        ///     (where journal recovery removed the target) removes the now-empty destination.
+        ///     Best-effort: a cleanup failure must not mask the original failure, which
+        ///     <see cref="AtomicFileReplacement" /> already guarantees.
         /// </summary>
         public void Dispose()
         {
@@ -339,16 +366,11 @@ public static class ChapterMergeJournaledWriter
             _disposed = true;
             NormalReplacement?.Dispose();
             UpscaledReplacement?.Dispose();
-            if (!_published)
-            {
-                ChapterMergeStagingDirectories.TryRemoveCreatedEmptyDirectories(
-                    CreatedDirectories,
-                    Logger
-                );
-            }
+            ChapterMergeStagingDirectories.TryRemoveCreatedEmptyDirectories(
+                CreatedDirectories,
+                Logger
+            );
         }
-
-        internal void MarkPublished() => _published = true;
     }
 
     /// <summary>
@@ -826,6 +848,8 @@ public static class ChapterMergeJournaledWriter
                 ResultingOriginalParts = resultingParts.ToList(),
                 ConsumedFiles = consumedFiles.ToList(),
                 Upscaled = upscaledJournal,
+                CreatedDirectories =
+                    createdDirectories.Count > 0 ? createdDirectories.ToList() : null,
                 Phase = ChapterMergeJournalPhase.Prepared,
                 CreatedAtUtc = DateTime.UtcNow,
                 UpdatedAtUtc = DateTime.UtcNow,
@@ -1017,6 +1041,7 @@ public static class ChapterMergeJournaledWriter
 
             CommitExclusive(staged.NormalReplacement, request.FileSystem);
             staged.NormalReplacement = null;
+            AfterTargetCommitHookForTest.Value?.Invoke(request);
             VerifyPublishedArchive(
                 targetFullPath,
                 targetPostHash,
@@ -1049,7 +1074,6 @@ public static class ChapterMergeJournaledWriter
                 ChapterMergeJournalPhase.Published,
                 cancellationToken: cancellationToken
             );
-            staged.MarkPublished();
 
             List<OriginalChapterPart> resultingParts = staged.ResultingParts;
             List<ChapterMergeJournalConsumedFile> consumedFiles = staged.ConsumedFiles;

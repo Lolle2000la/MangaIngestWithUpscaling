@@ -705,7 +705,7 @@ public class ChapterMergeRevertStagingTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
-    public async Task StagingRestoreFailure_RemovesCreatedStagingDirectoryAndPreservesSeriesDirectory()
+    public async Task StagingRestoreFailure_RemovesEmptyCreatedStagingDirectoryAndPreservesSeriesDirectory()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         (_, _, Chapter chapter) = await SeedMergedAsync(ct);
@@ -731,12 +731,8 @@ public class ChapterMergeRevertStagingTests : IAsyncDisposable
             )
             .Returns<Task<List<FoundChapter>>>(call =>
             {
-                string outputDirectory = call.ArgAt<string>(2);
-                observedStagingDirectory = outputDirectory;
-                File.WriteAllText(
-                    Path.Combine(outputDirectory, "partial-restore.cbz"),
-                    "partial restored content"
-                );
+                observedStagingDirectory = call.ArgAt<string>(2);
+                Assert.True(Directory.Exists(observedStagingDirectory));
                 return Task.FromException<List<FoundChapter>>(
                     new InvalidOperationException("injected restore staging failure")
                 );
@@ -756,6 +752,67 @@ public class ChapterMergeRevertStagingTests : IAsyncDisposable
         Assert.Empty(ChapterMergeJournal.EnumerateJournalFiles(_notUpscaledRoot));
         await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
         Assert.True(await verify.MergedChapterInfos.AnyAsync(m => m.ChapterId == chapter.Id, ct));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task StagingRestoreFailure_NonEmptyCreatedStagingDirectoryAndPartialFileArePreserved()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (_, _, Chapter chapter) = await SeedMergedAsync(ct);
+        string seriesDir = Path.Combine(_notUpscaledRoot, "Test Manga");
+        string mergedPath = Path.Combine(seriesDir, "Chapter 20.cbz");
+        CreateCbz(
+            mergedPath,
+            ("0000.png", Encoding.UTF8.GetBytes("page-0")),
+            ("0001.png", Encoding.UTF8.GetBytes("page-1"))
+        );
+        byte[] mergedBefore = await File.ReadAllBytesAsync(mergedPath, ct);
+        IReadOnlyDictionary<string, long> versionsBefore =
+            LibraryArchiveMutationGate.GetMutationVersions([_notUpscaledRoot]);
+
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        Chapter loaded = await LoadChapterAsync(db, chapter.Id, ct);
+        string? observedStagingDirectory = null;
+        string? partialFilePath = null;
+        IChapterPartMerger fakeMerger = Substitute.For<IChapterPartMerger>();
+        fakeMerger
+            .RestoreChapterPartsAsync(
+                Arg.Any<string>(),
+                Arg.Any<List<OriginalChapterPart>>(),
+                Arg.Any<string>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns<Task<List<FoundChapter>>>(call =>
+            {
+                string outputDirectory = call.ArgAt<string>(2);
+                observedStagingDirectory = outputDirectory;
+                partialFilePath = Path.Combine(outputDirectory, "partial-restore.cbz");
+                // Simulate a concurrent/partial writer having populated the directory: the
+                // cleanup must never recursively remove a non-empty created directory.
+                File.WriteAllText(partialFilePath, "partial restored content");
+                return Task.FromException<List<FoundChapter>>(
+                    new InvalidOperationException("injected restore staging failure")
+                );
+            });
+        ChapterMergeRevertService service = CreateService(db, fakeMerger);
+
+        InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            service.RevertMergedChapterAsync(loaded, ct)
+        );
+        Assert.Equal("injected restore staging failure", error.Message);
+        Assert.NotNull(observedStagingDirectory);
+        Assert.NotNull(partialFilePath);
+        Assert.True(Directory.Exists(seriesDir));
+        Assert.True(Directory.Exists(observedStagingDirectory));
+        Assert.Equal("partial restored content", await File.ReadAllTextAsync(partialFilePath, ct));
+        Assert.Equal(mergedBefore, await File.ReadAllBytesAsync(mergedPath, ct));
+        Assert.Empty(ChapterMergeJournal.EnumerateJournalFiles(_notUpscaledRoot));
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Assert.True(await verify.MergedChapterInfos.AnyAsync(m => m.ChapterId == chapter.Id, ct));
+        IReadOnlyDictionary<string, long> versionsAfter =
+            LibraryArchiveMutationGate.GetMutationVersions([_notUpscaledRoot]);
+        Assert.Equal(versionsBefore, versionsAfter);
     }
 
     private async Task<(Library Library, Manga Manga, Chapter Chapter)> SeedMergedAsync(

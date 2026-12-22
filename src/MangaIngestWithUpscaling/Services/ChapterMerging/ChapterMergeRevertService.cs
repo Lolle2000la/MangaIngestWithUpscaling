@@ -1100,10 +1100,10 @@ public class ChapterMergeRevertService(
         }
         finally
         {
-            for (int i = createdStagingDirectories.Count - 1; i >= 0; i--)
-            {
-                TryDeleteStagingDirectory(createdStagingDirectories[i]);
-            }
+            ChapterMergeStagingDirectories.TryRemoveCreatedEmptyDirectories(
+                createdStagingDirectories,
+                logger
+            );
         }
     }
 
@@ -1708,30 +1708,6 @@ public class ChapterMergeRevertService(
         }
 
         return paths.ToList();
-    }
-
-    private void TryDeleteStagingDirectory(string? directory)
-    {
-        if (string.IsNullOrWhiteSpace(directory))
-        {
-            return;
-        }
-
-        try
-        {
-            if (Directory.Exists(directory))
-            {
-                Directory.Delete(directory, recursive: true);
-            }
-        }
-        catch (Exception ex)
-        {
-            logger.LogWarning(
-                ex,
-                "Could not remove revert staging directory {Directory}.",
-                directory
-            );
-        }
     }
 
     private static void TryDeleteStagingTempFile(string path)

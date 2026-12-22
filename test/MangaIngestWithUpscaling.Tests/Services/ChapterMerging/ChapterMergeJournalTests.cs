@@ -388,6 +388,70 @@ public class ChapterMergeJournalTests : IDisposable
 
     [Fact]
     [Trait("Category", "Unit")]
+    public async Task RecoverAsync_BeforeCommit_CleansRecordedCreatedEmptyDirectoriesAfterDeletingTarget()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string createdSeriesDir = Path.Combine(_root, "New Series");
+        string nestedDir = Path.Combine(createdSeriesDir, "Nested");
+        Directory.CreateDirectory(nestedDir);
+        string targetPath = Path.Combine(nestedDir, "Chapter 1.cbz");
+        WriteContent(targetPath, "new-merged");
+        string nonEmptyDir = Path.Combine(_root, "NonEmpty");
+        Directory.CreateDirectory(nonEmptyDir);
+        string keptPath = Path.Combine(nonEmptyDir, "keep.txt");
+        File.WriteAllText(keptPath, "keep");
+        string outsideDir = Directory.CreateTempSubdirectory("merge-journal-outside-").FullName;
+        string outsideName = Path.GetFileName(outsideDir);
+        try
+        {
+            string journalPath = ChapterMergeJournal.GetJournalPath(targetPath, "opcreateddirs");
+            ChapterMergeJournalRecord record = Record(
+                "opcreateddirs",
+                targetPath,
+                targetPreExisted: false,
+                preHash: null,
+                postHash: Hash("new-merged")
+            );
+            record.CreatedDirectories =
+            [
+                _root,
+                createdSeriesDir,
+                nestedDir,
+                nonEmptyDir,
+                outsideDir,
+                Path.Combine(_root, "..", outsideName),
+            ];
+            await ChapterMergeJournal.WriteAsync(journalPath, record, ct);
+
+            ChapterMergeRecoveryResult result = await ChapterMergeJournalRecovery.RecoverAsync(
+                journalPath,
+                (_, _) => Task.FromResult(ChapterMergeDbCommitState.NotCommitted),
+                cancellationToken: ct,
+                mutationGuard: CreateTestGuard()
+            );
+
+            Assert.Equal(ChapterMergeRecoveryOutcome.RolledBack, result.Outcome);
+            Assert.False(File.Exists(targetPath));
+            Assert.False(Directory.Exists(nestedDir));
+            Assert.False(Directory.Exists(createdSeriesDir));
+            Assert.True(Directory.Exists(nonEmptyDir));
+            Assert.Equal("keep", await File.ReadAllTextAsync(keptPath, ct));
+            Assert.True(Directory.Exists(outsideDir));
+            Assert.True(Directory.Exists(_root));
+            Assert.True(Directory.Exists(_seriesDir));
+            Assert.False(File.Exists(journalPath));
+        }
+        finally
+        {
+            if (Directory.Exists(outsideDir))
+            {
+                Directory.Delete(outsideDir, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public async Task RecoverAsync_BeforeCommit_WhenTargetChanged_ReportsNeedsAttentionAndTouchesNothing()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;

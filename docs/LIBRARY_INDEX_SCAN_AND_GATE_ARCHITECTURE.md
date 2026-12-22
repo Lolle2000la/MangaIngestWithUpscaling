@@ -148,9 +148,11 @@ operation):
   preload the chapter graph as immutable `AsNoTracking` snapshots in bounded 128-id batches
   instead of a tracked load per chapter. Each parallel worker keeps its own fresh context, used
   only for its own queries and validated writes; before persisting a row mutation the worker
-  re-loads the row and checks it against the pristine snapshot (`ChapterRowGuard`) so a row
-  changed after preload is preserved and the refusal fails closed through the existing
-  epoch-poison/error path.
+  re-loads the row fresh (detaching any previously tracked copy) and checks it against the guard
+  (`ChapterRowGuard`). The guard validates against the last committed state — it starts at the
+  preload snapshot and advances to the values this worker committed via `Commit(chapter)` — so a
+  row changed after preload or between persists is preserved and the refusal fails closed through
+  the existing epoch-poison/error path.
 - **Bounded recognition parallelism**: `ChapterInIngestRecognitionService` defaults to
   `min(CPU count, 8)`; the degree is constructor-configurable.
 
@@ -193,7 +195,11 @@ operation):
   incomplete, uncovered or journal-pending libraries fall back to full under-gate acquisition with
   pending-journal recovery. Under the gates it revalidates snapshot, targets and sources, then
   marks, writes the journal, backs up and publishes; failures roll the journal back and dispose
-  unpublished staged temps (publish failure preserves the journal for recovery).
+  unpublished staged temps (publish failure preserves the journal for recovery). The prepared
+  journal record also records staging-created destination directories; after recovery deletes a
+  rolled-back published target it removes those directories only when still empty (deepest-first,
+  non-recursive, strictly under the journal's library roots), so a rollback does not leave an
+  unversioned empty series/destination directory behind while a successful publish keeps it.
 - **Classic `ChapterPartMerger.MergeChapterPartsAsync` staging**: with a `MergePublishGuard` the
   merged archive is packed into a private sibling temp under the chapter path gate only, then
   validated and published under its own library session (no library gate without a guard).
@@ -206,7 +212,9 @@ operation):
   session. Under-gate validation proves staged facts, protected originals and output snapshots
   unchanged, then publishes through the existing journal phases (`Prepared` → `TargetBackedUp` →
   `Published` → `DbCommitted`), rollback and recovery; a refusal leaves no journal, backup,
-  target, DB row or version change, and cancellation/faults reclaim the staged temps.
+  target, DB row or version change, and cancellation/faults reclaim the staged temps. Created
+  staging directories are tracked and removed only when still empty (non-recursive), so a
+  partial/concurrent file in a created directory is preserved.
 - **Hardening tests**: shared `MetadataHandlingService` page/ComicInfo parsing used by
   `LibraryArchiveInspector` with parity tests; exact +1 version assertions; Phase C stale-reload
   (publication hooked between staging and publish → fresh loader reload under gate, fail closed);
@@ -268,6 +276,20 @@ outside this tradeoff.
 - **`UpscaledChapterFileHelper` Recover/Reconcile path**: `ReconcileCommittedUpscaledOutputAsync`
   and its recovery callers still load/reload originals through the supplied loader rather than an
   operation workspace snapshot; unchanged.
+- **Row-guard reload → UPDATE race**: the guarded integrity persist re-loads the row fresh and
+  validates it before saving, but there is no database concurrency token between that fresh reload
+  and the `UPDATE`. A concurrent writer that changes the row inside that single persist step
+  remains outside the guard and can be overwritten; a concurrency token or conditional update is
+  deferred.
+- **Created-directory rollback cleanup scope**: journal-recorded created-directory cleanup after a
+  rollback is best-effort and only removes empty directories strictly under the journal's library
+  roots; non-empty directories (for example a concurrent writer's file) and pre-existing
+  directories are preserved. Journals written before `CreatedDirectories` existed contain no
+  directory list, so offline rollback from an older journal cannot clean empty staging-created
+  directories. Revert staging cleanup is likewise non-recursive and empty-only. Within one
+  coordinator batch, only the operation whose staging actually created a shared series directory
+  records it; if that journal rolls back before a sibling journal's target in the same directory
+  is deleted, the now-empty directory can remain until the last target is gone.
 - **PG/CI notes**: guard tests are provider-independent (pure source reads); CI runs the
   dual-provider passes (SQLite + PostgreSQL via Testcontainers), so a change passing locally on
   SQLite can still fail the PostgreSQL passes. Any local PostgreSQL run is a separate validation

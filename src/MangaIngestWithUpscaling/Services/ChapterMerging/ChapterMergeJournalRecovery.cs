@@ -1288,6 +1288,97 @@ public static class ChapterMergeJournalRecovery
         );
 
     /// <summary>
+    ///     Removes staging-created destination directories recorded in the journal after a rollback
+    ///     deleted the published target. Only directories proven strictly under the journal's
+    ///     allowed library roots (<see cref="ChapterMergeJournalRecord.LibraryRoot" /> or
+    ///     <see cref="ChapterMergeJournalRecord.UpscaledLibraryRoot" />) are considered; invalid,
+    ///     out-of-root and root paths are ignored. Removal is deepest-first, non-recursive and
+    ///     only when still empty, so pre-existing, non-empty or concurrently populated directories
+    ///     are preserved. Best-effort with a warning; never fails recovery.
+    /// </summary>
+    private static void CleanupRecordedCreatedEmptyDirectories(
+        ChapterMergeJournalRecord record,
+        ILogger? logger
+    )
+    {
+        if (record.CreatedDirectories is null || record.CreatedDirectories.Count == 0)
+        {
+            return;
+        }
+
+        var allowedRoots = new List<string>();
+        foreach (string? root in new[] { record.LibraryRoot, record.UpscaledLibraryRoot })
+        {
+            if (ChapterMergeRootRules.TryNormalizeRoot(root, out string normalizedRoot))
+            {
+                allowedRoots.Add(normalizedRoot);
+            }
+        }
+
+        if (allowedRoots.Count == 0)
+        {
+            return;
+        }
+
+        var candidates = new List<string>();
+        var seen = new HashSet<string>(
+            OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal
+        );
+        foreach (string? directory in record.CreatedDirectories)
+        {
+            if (
+                string.IsNullOrWhiteSpace(directory)
+                || !PhysicalPathResolver.TryNormalizeFullPath(directory, out string normalized)
+                || !allowedRoots.Any(root =>
+                    ArchiveFileSafety.IsStrictlyUnderDirectoryBothWays(normalized, root)
+                )
+            )
+            {
+                continue;
+            }
+
+            if (seen.Add(normalized))
+            {
+                candidates.Add(normalized);
+            }
+        }
+
+        // A child path is always longer than its parent, so longest-first is deepest-first and a
+        // parent created together with its child can be removed once its child is gone.
+        candidates.Sort((left, right) => right.Length.CompareTo(left.Length));
+        foreach (string directory in candidates)
+        {
+            try
+            {
+                if (!Directory.Exists(directory))
+                {
+                    continue;
+                }
+
+                if (new DirectoryInfo(directory).LinkTarget is not null)
+                {
+                    continue;
+                }
+
+                if (Directory.EnumerateFileSystemEntries(directory).Any())
+                {
+                    continue;
+                }
+
+                Directory.Delete(directory, recursive: false);
+            }
+            catch (Exception ex)
+            {
+                logger?.LogWarning(
+                    ex,
+                    "Could not remove journal-recorded created directory {Directory}.",
+                    directory
+                );
+            }
+        }
+    }
+
+    /// <summary>
     ///     Reads, decides and applies recovery for one journal file. Malformed or foreign journals are
     ///     reported and left untouched. Pass <paramref name="heldBatch" /> when the caller already owns
     ///     the library mutation gate; the recovery marks the first destructive write on it but never
@@ -1365,6 +1456,7 @@ public static class ChapterMergeJournalRecovery
             heldBatch?.MarkMutationStarting();
         }
 
+        bool publishedTargetDeleted = false;
         foreach (ChapterMergeRecoveryAction action in decision.Actions)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -1419,6 +1511,7 @@ public static class ChapterMergeJournalRecovery
                     case ChapterMergeRecoveryActionKind.DeleteUpscaledPublishedTarget:
                         if (!File.Exists(action.SourcePath))
                         {
+                            publishedTargetDeleted = true;
                             break;
                         }
 
@@ -1442,6 +1535,10 @@ public static class ChapterMergeJournalRecovery
                                 errors.Add(
                                     $"{action.Kind} '{action.SourcePath}' refused: {targetDeleteDecision.Reason}"
                                 );
+                            }
+                            else
+                            {
+                                publishedTargetDeleted = true;
                             }
                         }
 
@@ -1571,6 +1668,13 @@ public static class ChapterMergeJournalRecovery
                 errors.Add($"could not remove journal '{journalPath}': {ex.Message}");
                 removeJournal = false;
             }
+        }
+
+        if (publishedTargetDeleted)
+        {
+            // Runs after the journal was removed so a journal that lived inside a created target
+            // directory no longer makes that directory look non-empty.
+            CleanupRecordedCreatedEmptyDirectories(read.Record, logger);
         }
 
         ChapterMergeRecoveryOutcome outcome = decision.Outcome;
