@@ -112,8 +112,11 @@ Status codes (`avifgpu_status`): `OK=0`, `ERR_INVALID=-1`, `ERR_UNSUPPORTED=-2`,
 `ERR_OUT_OF_MEMORY=-3`, `ERR_CUDA=-4` (sticky), `ERR_ENCODE=-5`, `ERR_NONFINITE=-6`. The
 error contract is documented in the header: `ERR_UNSUPPORTED` is safe to fall back on before
 any work; `ERR_CUDA` is sticky (disable the GPU path); `ERR_NONFINITE` maps to
-`NonFiniteModelOutputException`; any error in `add_tile`/`finish_encode` marks the accumulator
-failed (later calls return `ERR_INVALID` until destroy).
+`NonFiniteModelOutputException`. Any error in `add_tile` marks the accumulator failed: later
+calls return `ERR_INVALID` until destroy. In `finish_encode` the argument-validation refusals
+(null pointers, bad quality/mono/yuv444/palette, an incomplete page) leave the accumulator
+usable — correct the arguments and call again — while its execution and encode errors mark it
+failed the same way.
 
 `page_width`/`page_height` in `avifgpu_acc_desc` are the **final output pixels** (input side ×
 `scale`). `tensor_width`/`tensor_height` are the uniform padded *input* tensor dims; every
