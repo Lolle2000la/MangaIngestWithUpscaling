@@ -551,16 +551,13 @@ public class MangaMerger(
                         );
                     }
 
-                    // Rebuild complete protection indexes from the pre-transaction entries plus any
-                    // targets already moved by an earlier chapter; the fresh loaders below supply the
-                    // authoritative under-gate snapshot and replace these passed snapshots.
-                    operation.SourceOriginals = operation.SourceOriginals.WithEntries(
-                        operation.SourceEntries
-                    );
-                    operation.TargetOriginals = operation.TargetOriginals.WithEntries(
-                        operation.TargetEntries
-                    );
-
+                    // The fresh loaders below supply the authoritative under-gate snapshots and
+                    // replace these passed protected instances for every evaluation: with a loader
+                    // supplied, the boundary only null-checks the protected indexes (cross-root
+                    // shape validation), skips the pre-gate evaluation and snapshot validation, and
+                    // invalidates them after the move (idempotent across iterations). They
+                    // therefore need no per-chapter entry-list rebuilds — the preflight instances
+                    // pass through untouched, removing an O(entries) rebuild per chapter per side.
                     FreshOriginalArchiveIndexLoader metadataLoader = CreateFreshSnapshotLoader(
                         sourceLibrary,
                         () => sourceEntriesSnapshot,
