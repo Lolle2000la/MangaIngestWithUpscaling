@@ -1558,6 +1558,67 @@ public class MangaMergerTests : IAsyncDisposable
         );
     }
 
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task MergeAsync_CrossLibrary_EmptySourceDirectoryCleanupReusesWorkspaceSnapshot()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using TestDatabase database = TestDatabaseFactory.Create();
+        Library sourceLibrary = CreateNamedLibrary("Cleanup Count Source");
+        Library targetLibrary = CreateNamedLibrary("Cleanup Count Target");
+        IndexLoadCountInterceptor interceptor = new();
+        await using ApplicationDbContext db = MutationGateTestSupport.CreateContextWithInterceptor(
+            database,
+            interceptor
+        );
+        await db.Database.EnsureCreatedAsync(ct);
+
+        Manga primaryManga = CreateTestManga(targetLibrary, "Primary Manga");
+        Manga mergedManga = CreateTestManga(sourceLibrary, "Merged Manga");
+        Chapter chapter = CreateTestChapter(mergedManga, "chapter1.cbz");
+        mergedManga.Chapters.Add(chapter);
+        db.Libraries.AddRange(sourceLibrary, targetLibrary);
+        db.MangaSeries.AddRange(primaryManga, mergedManga);
+        await db.SaveChangesAsync(ct);
+
+        string sourceSeriesDirectory = Path.Combine(
+            sourceLibrary.NotUpscaledLibraryPath!,
+            "Merged Manga"
+        );
+        string sourcePath = Path.Combine(
+            sourceLibrary.NotUpscaledLibraryPath!,
+            chapter.RelativePath
+        );
+        Directory.CreateDirectory(Path.GetDirectoryName(sourcePath)!);
+        await File.WriteAllTextAsync(sourcePath, "chapter content", ct);
+        _mockMetadataHandling
+            .GetSeriesAndTitleFromComicInfoAsync(sourcePath)
+            .Returns(
+                Task.FromResult(
+                    new ExtractedMetadata("Merged Manga", $"Chapter {chapter.FileName}", "1")
+                )
+            );
+
+        MangaMerger merger = new(
+            db,
+            _mockMetadataHandling,
+            _mockMetadataChanger,
+            _mockLogger,
+            _mockFileSystem,
+            _mockChapterChangedNotifier
+        );
+
+        await merger.MergeAsync(primaryManga, [mergedManga], ct);
+
+        Assert.True(
+            File.Exists(
+                Path.Combine(targetLibrary.NotUpscaledLibraryPath!, "Primary Manga", "chapter1.cbz")
+            )
+        );
+        Assert.False(Directory.Exists(sourceSeriesDirectory));
+        Assert.Equal(2, interceptor.Count);
+    }
+
     /// <summary>
     ///     Counts the SELECT queries that rebuild a full library original-archive index: the
     ///     index loader is the only query that selects the chapter projection by joining

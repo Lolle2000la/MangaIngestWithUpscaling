@@ -153,13 +153,23 @@ public sealed class LibraryMutationSession : IDisposable, IAsyncDisposable
         IEnumerable<string?> libraryRoots,
         OriginalArchiveIndex? snapshot,
         Func<OriginalArchiveIndex?>? freshOriginalsLoader = null,
-        ILogger? logger = null
+        ILogger? logger = null,
+        bool reuseValidatedSnapshot = false
     )
     {
         ArgumentNullException.ThrowIfNull(libraryRoots);
         ILogger effectiveLogger = logger ?? NullLogger.Instance;
         string?[] roots = libraryRoots.ToArray();
         LibraryMutationBatch batch = LibraryArchiveMutationGate.AcquireBatch(roots);
+        if (
+            reuseValidatedSnapshot
+            && snapshot is not null
+            && LibraryMutationValidation.TryValidateVersionedSnapshot(snapshot, roots, batch, out _)
+        )
+        {
+            return new LibraryMutationSession(batch, snapshot, roots);
+        }
+
         OriginalArchiveIndex? index = snapshot;
         if (freshOriginalsLoader is not null)
         {

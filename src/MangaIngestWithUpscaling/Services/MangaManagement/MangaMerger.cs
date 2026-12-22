@@ -859,6 +859,8 @@ public class MangaMerger(
                     operation.SourceManga.PrimaryTitle
                 );
                 bool notUpscaledDeleted = await DeleteEmptyDirectoryUnderGateAsync(
+                    indexWorkspace,
+                    sourceOriginalsSlot,
                     operation.SourceManga.Library,
                     notUpscaledMangaDir,
                     cancellationToken
@@ -879,6 +881,8 @@ public class MangaMerger(
                         operation.SourceManga.PrimaryTitle
                     );
                     await DeleteEmptyDirectoryUnderGateAsync(
+                        indexWorkspace,
+                        sourceOriginalsSlot,
                         operation.SourceManga.Library,
                         upscaledMangaDir,
                         cancellationToken
@@ -896,7 +900,16 @@ public class MangaMerger(
                 .Distinct()
         )
         {
-            await DeleteEmptySubfoldersUnderGateAsync(uniqueLibrary!, cancellationToken);
+            string cleanupSlot =
+                primary.Library is not null && AreSameLibrary(uniqueLibrary, primary.Library)
+                    ? targetOriginalsSlot
+                    : sourceOriginalsSlot;
+            await DeleteEmptySubfoldersUnderGateAsync(
+                indexWorkspace,
+                cleanupSlot,
+                uniqueLibrary!,
+                cancellationToken
+            );
         }
     }
 
@@ -1261,8 +1274,11 @@ public class MangaMerger(
                 LibraryRootSet.Create([sourceRoot]),
                 sameLibrary
                     ? index =>
-                        index.TryAddChapterPaths(chapterMove.Chapter.Id, [chapterMove.TargetPath])
-                    : null,
+                        index.TryReplaceChapterEntries(
+                            chapterMove.Chapter.Id,
+                            [chapterMove.TargetPath]
+                        )
+                    : index => index.TryReplaceChapterEntries(chapterMove.Chapter.Id, []),
                 settleBatch,
                 cancellationToken
             );
@@ -1501,6 +1517,8 @@ public class MangaMerger(
     }
 
     private async Task<bool> DeleteEmptyDirectoryUnderGateAsync(
+        LibraryIndexWorkspace indexWorkspace,
+        string slotKey,
         Library library,
         string directory,
         CancellationToken cancellationToken
@@ -1513,6 +1531,8 @@ public class MangaMerger(
         }
 
         LibraryMutationSession? session = await AcquireLibrarySessionAsync(
+            indexWorkspace,
+            slotKey,
             library,
             cancellationToken
         );
@@ -1521,6 +1541,7 @@ public class MangaMerger(
             return false;
         }
 
+        bool deleted;
         await using (session)
         {
             ArchiveDecision decision = session.Index.Evaluate(
@@ -1539,16 +1560,38 @@ public class MangaMerger(
                 return false;
             }
 
-            return EmptyDirectoryCleanup.DeleteIfEmpty(
+            deleted = EmptyDirectoryCleanup.DeleteIfEmpty(
                 directory,
                 logger,
                 roots,
                 session.MarkMutationStarting
             );
         }
+
+        if (session.Batch.MutationVersionPublished)
+        {
+            bool settled = await indexWorkspace.SettleAsync(
+                slotKey,
+                LibraryRootSet.Create(roots),
+                null,
+                null,
+                cancellationToken
+            );
+            if (!settled)
+            {
+                logger.LogWarning(
+                    "Could not settle the merge workspace slot after cleaning empty source directory {DirectoryPath}; the next acquisition will reload a fresh index.",
+                    directory
+                );
+            }
+        }
+
+        return deleted;
     }
 
     private async Task DeleteEmptySubfoldersUnderGateAsync(
+        LibraryIndexWorkspace indexWorkspace,
+        string slotKey,
         Library library,
         CancellationToken cancellationToken
     )
@@ -1567,6 +1610,8 @@ public class MangaMerger(
         }
 
         LibraryMutationSession? session = await AcquireLibrarySessionAsync(
+            indexWorkspace,
+            slotKey,
             library,
             cancellationToken
         );
@@ -1603,9 +1648,29 @@ public class MangaMerger(
                 );
             }
         }
+
+        if (session.Batch.MutationVersionPublished)
+        {
+            bool settled = await indexWorkspace.SettleAsync(
+                slotKey,
+                LibraryRootSet.Create(roots),
+                null,
+                null,
+                cancellationToken
+            );
+            if (!settled)
+            {
+                logger.LogWarning(
+                    "Could not settle the merge workspace slot after cleaning empty subdirectories for library {LibraryId}; the next acquisition will reload a fresh index.",
+                    library.Id
+                );
+            }
+        }
     }
 
     private async Task<LibraryMutationSession?> AcquireLibrarySessionAsync(
+        LibraryIndexWorkspace indexWorkspace,
+        string slotKey,
         Library library,
         CancellationToken cancellationToken
     )
@@ -1614,8 +1679,11 @@ public class MangaMerger(
         return await LibraryMutationSession.TryAcquireAsync(
             roots,
             snapshot: null,
-            freshOriginalsLoader: ct =>
-                OriginalArchiveIndex.LoadForLibraryAsync(dbContext, library, ct),
+            freshOriginalsLoader: indexWorkspace.CreateFreshLoaderAdapter(
+                slotKey,
+                LibraryRootSet.Create(roots),
+                ct => OriginalArchiveIndex.LoadForLibraryAsync(dbContext, library, ct)
+            ),
             logger,
             cancellationToken
         );

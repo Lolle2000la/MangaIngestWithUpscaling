@@ -375,6 +375,8 @@ public class MangaLibraryMover(
                 targetLibrary,
                 targetNotUpscaledLibraryPath,
                 targetUpscaledLibraryPath,
+                indexWorkspace,
+                targetOriginalsSlot,
                 cancellationToken
             )
         )
@@ -602,6 +604,8 @@ public class MangaLibraryMover(
         await DeleteEmptySourceDirectoriesUnderGateAsync(
             oldLibrary,
             sourceDirectoriesToClean,
+            indexWorkspace,
+            sourceOriginalsSlot,
             cancellationToken
         );
 
@@ -796,6 +800,8 @@ public class MangaLibraryMover(
         Library targetLibrary,
         string targetNotUpscaledDirectory,
         string? targetUpscaledDirectory,
+        LibraryIndexWorkspace indexWorkspace,
+        string targetOriginalsSlot,
         CancellationToken cancellationToken
     )
     {
@@ -829,11 +835,15 @@ public class MangaLibraryMover(
             return true;
         }
 
+        LibraryRootSet targetRoots = LibraryRootSet.Create(roots);
         LibraryMutationSession? session = await LibraryMutationSession.TryAcquireAsync(
             roots,
             snapshot: null,
-            freshOriginalsLoader: ct =>
-                OriginalArchiveIndex.LoadForLibraryAsync(dbContext, targetLibrary, ct),
+            freshOriginalsLoader: indexWorkspace.CreateFreshLoaderAdapter(
+                targetOriginalsSlot,
+                targetRoots,
+                ct => OriginalArchiveIndex.LoadForLibraryAsync(dbContext, targetLibrary, ct)
+            ),
             logger,
             cancellationToken
         );
@@ -867,6 +877,7 @@ public class MangaLibraryMover(
                 )
             )
             {
+                indexWorkspace.Drop(targetOriginalsSlot);
                 return false;
             }
 
@@ -899,9 +910,26 @@ public class MangaLibraryMover(
             {
                 fileSystem.CreateDirectory(targetUpscaledDirectory!);
             }
-
-            return true;
         }
+
+        if (session.Batch.MutationVersionPublished)
+        {
+            bool settled = await indexWorkspace.SettleAsync(
+                targetOriginalsSlot,
+                targetRoots,
+                null,
+                null,
+                cancellationToken
+            );
+            if (!settled)
+            {
+                logger.LogWarning(
+                    "Could not settle the target original-archive workspace slot after creating the target series directories; the next operation will reload a fresh index."
+                );
+            }
+        }
+
+        return true;
     }
 
     private bool EvaluateTargetDirectory(string directoryPath, OriginalArchiveIndex index)
@@ -933,6 +961,8 @@ public class MangaLibraryMover(
     private async Task DeleteEmptySourceDirectoriesUnderGateAsync(
         Library oldLibrary,
         IReadOnlyList<string> sourceDirectories,
+        LibraryIndexWorkspace indexWorkspace,
+        string sourceOriginalsSlot,
         CancellationToken cancellationToken
     )
     {
@@ -956,11 +986,15 @@ public class MangaLibraryMover(
             return;
         }
 
+        LibraryRootSet sourceRoots = LibraryRootSet.Create(roots);
         LibraryMutationSession? session = await LibraryMutationSession.TryAcquireAsync(
             roots,
             snapshot: null,
-            freshOriginalsLoader: ct =>
-                OriginalArchiveIndex.LoadForLibraryAsync(dbContext, oldLibrary, ct),
+            freshOriginalsLoader: indexWorkspace.CreateFreshLoaderAdapter(
+                sourceOriginalsSlot,
+                sourceRoots,
+                ct => OriginalArchiveIndex.LoadForLibraryAsync(dbContext, oldLibrary, ct)
+            ),
             logger,
             cancellationToken
         );
@@ -988,6 +1022,24 @@ public class MangaLibraryMover(
                     logger,
                     roots,
                     session.MarkMutationStarting
+                );
+            }
+        }
+
+        if (session.Batch.MutationVersionPublished)
+        {
+            bool settled = await indexWorkspace.SettleAsync(
+                sourceOriginalsSlot,
+                sourceRoots,
+                null,
+                null,
+                cancellationToken
+            );
+            if (!settled)
+            {
+                logger.LogWarning(
+                    "Could not settle the source original-archive workspace slot after cleaning empty source directories for manga moved from library {LibraryId}; later operations will reload a fresh index.",
+                    oldLibrary.Id
                 );
             }
         }

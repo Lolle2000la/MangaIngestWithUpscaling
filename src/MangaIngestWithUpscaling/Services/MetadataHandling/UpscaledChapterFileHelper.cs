@@ -927,7 +927,8 @@ public static class UpscaledChapterFileHelper
                         protectedOriginals,
                         freshLoader,
                         logger,
-                        cancellationToken
+                        cancellationToken,
+                        reuseValidatedSnapshot: true
                     );
                     if (ownedSession is null)
                     {
