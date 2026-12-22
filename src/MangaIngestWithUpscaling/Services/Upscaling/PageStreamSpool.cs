@@ -817,12 +817,16 @@ public sealed class PageStreamSpool : IPageSpoolStore
     }
 
     /// <summary>
-    /// Finalizes one specific session under its gate and compare-and-removes it only while it is
-    /// still the task's current session. The held attempt is detached from the store before the
-    /// gate is released so a concurrent manifest can never grab the held handle and wrap an
-    /// attempt this finalization is about to close; the attempt lock itself is released by the
-    /// caller off the gate. Returns false when another owner already replaced or removed the
-    /// session (nothing is closed in that case).
+    /// Finalizes one specific session under its gate. The session is marked finalized and its held
+    /// attempt is detached from the store before the session is compare-and-removed from the map, so
+    /// a concurrent manifest either still observes the session (and, once it takes the gate, sees
+    /// <see cref="PageStreamSession.Finalized"/>) or observes none and opens through the store,
+    /// where the attempt is already detached and therefore seen as locked or terminal rather than
+    /// handed back as the held handle this finalization is about to close. The attempt lock itself
+    /// is released by the caller off the gate. Returns false when another owner already finalized
+    /// the session; when this call wins, the caller owns closing the detached attempt (the map may
+    /// have disappeared under it, e.g. a concurrent graceful shutdown, but the detached attempt
+    /// must still be closed by someone).
     /// </summary>
     private bool TryFinalizeSession(PageStreamSession session)
     {
@@ -833,17 +837,14 @@ public sealed class PageStreamSpool : IPageSpoolStore
                 return false;
             }
 
-            if (
-                !_sessions.TryRemove(
-                    new KeyValuePair<int, PageStreamSession>(session.TaskId, session)
-                )
-            )
-            {
-                return false;
-            }
-
             session.Finalized = true;
             _store.DetachAttempt(session.Attempt);
+            // The attempt is detached before the session leaves the map, so a manifest that sees no
+            // session can no longer obtain the held handle. The compare-and-remove still guards
+            // against a concurrent replacement; if it no longer matches, the session is already
+            // unobservable and the caller still closes the detached attempt.
+            _sessions.TryRemove(new KeyValuePair<int, PageStreamSession>(session.TaskId, session));
+            AfterSessionRemovedForTests?.Invoke();
             return true;
         }
     }
@@ -902,35 +903,38 @@ public sealed class PageStreamSpool : IPageSpoolStore
         DateTime cutoff = DateTime.UtcNow - retention;
         foreach ((int taskId, PageStreamSession session) in _sessions)
         {
-            PageSpoolAttempt attempt;
+            bool interrupted;
             lock (session.Gate)
             {
-                // Check and remove atomically under the gate: a manifest/upload that refreshed
-                // LastTouchedUtc, or a finalize/reset that replaced the session, must not be swept.
-                // The compare-and-remove overload removes only this exact instance, so a newer live
-                // session is left alone.
-                if (
-                    session.LastTouchedUtc >= cutoff
-                    || session.Assembling
-                    || session.Finalized
-                    || !_sessions.TryRemove(
-                        new KeyValuePair<int, PageStreamSession>(taskId, session)
-                    )
-                )
+                // Check, close and remove atomically under the gate: a manifest/upload that
+                // refreshed LastTouchedUtc, or a finalize/reset that replaced the session, must not
+                // be swept. The compare-and-remove overload removes only this exact instance, so a
+                // newer live session is left alone.
+                if (session.LastTouchedUtc >= cutoff || session.Assembling || session.Finalized)
                 {
                     continue;
                 }
 
+                // Close the attempt before the session becomes unobservable: a caller that sees
+                // the session gone must also observe the Interrupted STATE on disk, not a still
+                // Active attempt whose close is still pending off the gate. Detaching first keeps
+                // a racing manifest from grabbing the held handle; closing here releases the
+                // attempt lock so the manifest sees it as adoptable (Interrupted) or absent rather
+                // than wrapping an attempt about to close. SweepStale already checked !Assembling
+                // under the gate, and setting Finalized stops new writes/assembly.
                 session.Finalized = true;
                 _store.DetachAttempt(session.Attempt);
-                attempt = session.Attempt;
+                _store.CloseAttempt(session.Attempt, PageSpoolState.Interrupted);
+                interrupted = _sessions.TryRemove(
+                    new KeyValuePair<int, PageStreamSession>(taskId, session)
+                );
+                AfterSessionRemovedForTests?.Invoke();
             }
 
-            _logger.LogInformation("Interrupting idle page spool for task {TaskId}.", taskId);
-
-            // Off the gate: the STATE write is small, but an assembly finishing up may still hold
-            // the gate. The directory stays on disk for the store's sweep.
-            _store.CloseAttempt(attempt, PageSpoolState.Interrupted);
+            if (interrupted)
+            {
+                _logger.LogInformation("Interrupting idle page spool for task {TaskId}.", taskId);
+            }
         }
 
         try
@@ -1025,6 +1029,13 @@ public sealed class PageStreamSpool : IPageSpoolStore
             return string.Empty;
         }
     }
+
+    /// <summary>
+    /// Test hook invoked inside the session gate immediately after a finalized/swept session is
+    /// compare-and-removed from the map. Lets a test pause at the point where a concurrent caller
+    /// can first observe the session as absent and assert the attempt was detached/closed first.
+    /// </summary>
+    internal Action? AfterSessionRemovedForTests { get; set; }
 
     private readonly record struct SourceFingerprintCacheEntry(
         string SourcePath,

@@ -74,13 +74,16 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
         const int taskId = 200;
         var observed = new ConcurrentBag<PageStreamSession>();
 
-        RunConcurrently(Workers, _ =>
-        {
-            for (int i = 0; i < 50; i++)
+        RunConcurrently(
+            Workers,
+            _ =>
             {
-                observed.Add(_spool.GetOrCreateSession(taskId, Identity, Engine, 4));
+                for (int i = 0; i < 50; i++)
+                {
+                    observed.Add(_spool.GetOrCreateSession(taskId, Identity, Engine, 4));
+                }
             }
-        });
+        );
 
         // An unchanged identity must reuse the session rather than spawn competing spools for one task.
         PageStreamSession session = observed.First();
@@ -108,13 +111,16 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
             .ToArray();
         var results = new ConcurrentQueue<CommitPageResult>();
 
-        RunConcurrently(Workers, worker =>
-        {
-            for (int index = worker; index < pageCount; index += Workers)
+        RunConcurrently(
+            Workers,
+            worker =>
             {
-                results.Enqueue(WritePage(session, Identity, Engine, index, payloads[index]));
+                for (int index = worker; index < pageCount; index += Workers)
+                {
+                    results.Enqueue(WritePage(session, Identity, Engine, index, payloads[index]));
+                }
             }
-        });
+        );
 
         Assert.All(results, result => Assert.Equal(CommitPageResult.Committed, result));
         Assert.True(_spool.IsComplete(session));
@@ -156,13 +162,16 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
         PageStreamSession session = _spool.GetOrCreateSession(taskId, Identity, Engine, 1);
         var results = new ConcurrentQueue<CommitPageResult>();
 
-        RunConcurrently(writers, worker =>
-        {
-            for (int i = 0; i < 25; i++)
+        RunConcurrently(
+            writers,
+            worker =>
             {
-                results.Enqueue(WritePage(session, Identity, Engine, 0, payloads[worker]));
+                for (int i = 0; i < 25; i++)
+                {
+                    results.Enqueue(WritePage(session, Identity, Engine, 0, payloads[worker]));
+                }
             }
-        });
+        );
 
         Assert.All(results, result => Assert.Equal(CommitPageResult.Committed, result));
         Assert.Equal(new[] { 0 }, _spool.GetCompletedPages(session).ToArray());
@@ -201,22 +210,31 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
         PageStreamSession session = spool.GetOrCreateSession(taskId, Identity, Engine, pages);
         var results = new ConcurrentQueue<CommitPageResult>();
 
-        RunConcurrently(pages, worker =>
-        {
-            FileStream output = spool.BeginPageWrite(session, worker, out string temp);
-            using (output)
+        RunConcurrently(
+            pages,
+            worker =>
             {
-                output.Write(new byte[pageBytes]);
-            }
+                FileStream output = spool.BeginPageWrite(session, worker, out string temp);
+                using (output)
+                {
+                    output.Write(new byte[pageBytes]);
+                }
 
-            CommitPageResult result = spool.TryCommitPage(session, Identity, Engine, worker, temp);
-            if (result != CommitPageResult.Committed)
-            {
-                TryDeleteTemp(temp);
-            }
+                CommitPageResult result = spool.TryCommitPage(
+                    session,
+                    Identity,
+                    Engine,
+                    worker,
+                    temp
+                );
+                if (result != CommitPageResult.Committed)
+                {
+                    TryDeleteTemp(temp);
+                }
 
-            results.Enqueue(result);
-        });
+                results.Enqueue(result);
+            }
+        );
 
         // The budget is enforced under the gate, so the concurrent uploads cannot jointly exceed it:
         // exactly as many pages as fit are accepted and the rest are refused, in any completion order.
@@ -231,8 +249,9 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
             ReadUnderGate(session, s => s.PageSizes.Values.Sum()),
             spool.GetTotalBytes(session)
         );
-        Assert.All(spool.GetCompletedPages(session), index =>
-            Assert.True(File.Exists(session.PagePath(index)))
+        Assert.All(
+            spool.GetCompletedPages(session),
+            index => Assert.True(File.Exists(session.PagePath(index)))
         );
         Assert.False(spool.IsComplete(session));
         Assert.Empty(Directory.GetFiles(session.Attempt.PagesDirectory, "*.tmp"));
@@ -246,22 +265,30 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
         const int pages = 16;
         PageStreamSession session = _spool.GetOrCreateSession(taskId, Identity, Engine, pages);
 
-        RunConcurrently(Workers, worker =>
-        {
-            for (int index = worker; index < pages; index += Workers)
+        RunConcurrently(
+            Workers,
+            worker =>
             {
-                byte[] payload = Enumerable.Repeat((byte)(index + 1), index + 1).ToArray();
-                Assert.Equal(
-                    ReserveInFlightResult.Reserved,
-                    _spool.TryReserveInFlight(session, index, payload.Length, out long generation)
-                );
-                Assert.Equal(
-                    CommitPageResult.Committed,
-                    WritePage(session, Identity, Engine, index, payload)
-                );
-                _spool.ReleaseInFlight(session, generation, payload.Length);
+                for (int index = worker; index < pages; index += Workers)
+                {
+                    byte[] payload = Enumerable.Repeat((byte)(index + 1), index + 1).ToArray();
+                    Assert.Equal(
+                        ReserveInFlightResult.Reserved,
+                        _spool.TryReserveInFlight(
+                            session,
+                            index,
+                            payload.Length,
+                            out long generation
+                        )
+                    );
+                    Assert.Equal(
+                        CommitPageResult.Committed,
+                        WritePage(session, Identity, Engine, index, payload)
+                    );
+                    _spool.ReleaseInFlight(session, generation, payload.Length);
+                }
             }
-        });
+        );
 
         Assert.True(_spool.IsComplete(session));
         // Every reservation was released: a leak here would refuse legitimate uploads later on.
@@ -282,16 +309,19 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
         );
         var granted = new ConcurrentQueue<long>();
 
-        RunConcurrently(4, _ =>
-        {
-            if (
-                _spool.TryReserveInFlight(contended, 0, half, out long generation)
-                == ReserveInFlightResult.Reserved
-            )
+        RunConcurrently(
+            4,
+            _ =>
             {
-                granted.Enqueue(generation);
+                if (
+                    _spool.TryReserveInFlight(contended, 0, half, out long generation)
+                    == ReserveInFlightResult.Reserved
+                )
+                {
+                    granted.Enqueue(generation);
+                }
             }
-        });
+        );
 
         Assert.Equal(2, granted.Count);
         Assert.Equal(2 * half, ReadUnderGate(contended, s => s.InFlightBytes));
@@ -323,127 +353,135 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
 
         // One extra thread inspects the session throughout the churn: every page it sees recorded as
         // completed must carry bytes produced under the identity the session currently holds.
-        RunConcurrently(churners + 1, worker =>
-        {
-            if (worker == churners)
+        RunConcurrently(
+            churners + 1,
+            worker =>
             {
-                // Take the first look before any churner creates the session — the ordering CI hit —
-                // so "not created yet" is exercised on every run.
-                Inspect();
-                Interlocked.Increment(ref checkerLaps);
-
-                while (Volatile.Read(ref activeChurners) > 0)
+                if (worker == churners)
                 {
+                    // Take the first look before any churner creates the session — the ordering CI hit —
+                    // so "not created yet" is exercised on every run.
                     Inspect();
-                    Thread.Yield();
-                }
+                    Interlocked.Increment(ref checkerLaps);
 
-                Inspect();
-                return;
-            }
-
-            // Wait for that first look so the ordering above is guaranteed rather than likely.
-            while (Volatile.Read(ref checkerLaps) == 0)
-            {
-                Thread.Yield();
-            }
-
-            try
-            {
-                for (int iteration = 0; iteration < 100; iteration++)
-                {
-                    // Alternating per iteration, so the identity keeps changing under the writers.
-                    string identity = identities[(worker + iteration) % identities.Length];
-                    PageStreamSession session = _spool.GetOrCreateSession(
-                        taskId,
-                        identity,
-                        Engine,
-                        pageCount
-                    );
-                    int index = (worker * 7 + iteration) % pageCount;
-                    byte[] payload = new byte[16];
-                    payload[0] = MarkerFor(identity);
-                    payload[1] = (byte)(worker + 1);
-
-                    // The real upload path commits under the identity it resolved from the manifest; a
-                    // reset in between must drop the page, never mix it into the new identity.
-                    try
+                    while (Volatile.Read(ref activeChurners) > 0)
                     {
-                        CommitPageResult result = WritePage(
-                            session,
-                            identity,
-                            Engine,
-                            index,
-                            payload
-                        );
-                        if (
-                            result
-                            is not (CommitPageResult.Committed or CommitPageResult.IdentityMismatch)
-                        )
-                        {
-                            violations.Add($"unexpected commit result {result}");
-                        }
-                    }
-                    catch (PageStreamRestartException ex)
-                    {
-                        // The attempt was superseded between the manifest and the write: the worker
-                        // restarts the chapter against the new manifest instead of mixing pages.
-                        if (!ex.ResetSpool)
-                        {
-                            violations.Add("a superseded session reported a restart without reset");
-                        }
-                    }
-                }
-            }
-            finally
-            {
-                Interlocked.Decrement(ref activeChurners);
-            }
-
-            void Inspect()
-            {
-                PageStreamSession? current = _spool.TryGetSession(taskId);
-                if (current is null)
-                {
-                    // Not created yet (the checker can win the race to start), or the spool was
-                    // replaced between the read and here. Only a session that existed and then
-                    // vanished is a violation, and its absence is asserted after the churn.
-                    if (sawSession)
-                    {
-                        violations.Add("the session disappeared during identity churn");
+                        Inspect();
+                        Thread.Yield();
                     }
 
+                    Inspect();
                     return;
                 }
 
-                sawSession = true;
-                observedSessions.Add(current);
-
-                lock (current.Gate)
+                // Wait for that first look so the ordering above is guaranteed rather than likely.
+                while (Volatile.Read(ref checkerLaps) == 0)
                 {
-                    byte expected = MarkerFor(current.Identity);
-                    foreach (int index in current.Completed)
+                    Thread.Yield();
+                }
+
+                try
+                {
+                    for (int iteration = 0; iteration < 100; iteration++)
                     {
-                        string path = current.PagePath(index);
-                        if (!File.Exists(path))
+                        // Alternating per iteration, so the identity keeps changing under the writers.
+                        string identity = identities[(worker + iteration) % identities.Length];
+                        PageStreamSession session = _spool.GetOrCreateSession(
+                            taskId,
+                            identity,
+                            Engine,
+                            pageCount
+                        );
+                        int index = (worker * 7 + iteration) % pageCount;
+                        byte[] payload = new byte[16];
+                        payload[0] = MarkerFor(identity);
+                        payload[1] = (byte)(worker + 1);
+
+                        // The real upload path commits under the identity it resolved from the manifest; a
+                        // reset in between must drop the page, never mix it into the new identity.
+                        try
                         {
-                            violations.Add(
-                                $"page {index} is recorded as completed but has no file (identity {current.Identity})"
+                            CommitPageResult result = WritePage(
+                                session,
+                                identity,
+                                Engine,
+                                index,
+                                payload
                             );
-                            continue;
+                            if (
+                                result
+                                is not (
+                                    CommitPageResult.Committed
+                                    or CommitPageResult.IdentityMismatch
+                                )
+                            )
+                            {
+                                violations.Add($"unexpected commit result {result}");
+                            }
+                        }
+                        catch (PageStreamRestartException ex)
+                        {
+                            // The attempt was superseded between the manifest and the write: the worker
+                            // restarts the chapter against the new manifest instead of mixing pages.
+                            if (!ex.ResetSpool)
+                            {
+                                violations.Add(
+                                    "a superseded session reported a restart without reset"
+                                );
+                            }
+                        }
+                    }
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref activeChurners);
+                }
+
+                void Inspect()
+                {
+                    PageStreamSession? current = _spool.TryGetSession(taskId);
+                    if (current is null)
+                    {
+                        // Not created yet (the checker can win the race to start), or the spool was
+                        // replaced between the read and here. Only a session that existed and then
+                        // vanished is a violation, and its absence is asserted after the churn.
+                        if (sawSession)
+                        {
+                            violations.Add("the session disappeared during identity churn");
                         }
 
-                        byte[] bytes = File.ReadAllBytes(path);
-                        if (bytes.Length == 0 || bytes[0] != expected)
+                        return;
+                    }
+
+                    sawSession = true;
+                    observedSessions.Add(current);
+
+                    lock (current.Gate)
+                    {
+                        byte expected = MarkerFor(current.Identity);
+                        foreach (int index in current.Completed)
                         {
-                            violations.Add(
-                                $"page {index} holds identity {bytes.ElementAtOrDefault(0)} bytes while the session is {current.Identity}"
-                            );
+                            string path = current.PagePath(index);
+                            if (!File.Exists(path))
+                            {
+                                violations.Add(
+                                    $"page {index} is recorded as completed but has no file (identity {current.Identity})"
+                                );
+                                continue;
+                            }
+
+                            byte[] bytes = File.ReadAllBytes(path);
+                            if (bytes.Length == 0 || bytes[0] != expected)
+                            {
+                                violations.Add(
+                                    $"page {index} holds identity {bytes.ElementAtOrDefault(0)} bytes while the session is {current.Identity}"
+                                );
+                            }
                         }
                     }
                 }
             }
-        });
+        );
 
         Assert.True(violations.IsEmpty, string.Join(Environment.NewLine, violations.Take(20)));
 
@@ -458,13 +496,16 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
         );
 
         // The spool is still intact and usable under the final identity.
-        RunConcurrently(pageCount, worker =>
-        {
-            Assert.Equal(
-                CommitPageResult.Committed,
-                WritePage(final, IdentityA, Engine, worker, new byte[] { MarkerFor(IdentityA) })
-            );
-        });
+        RunConcurrently(
+            pageCount,
+            worker =>
+            {
+                Assert.Equal(
+                    CommitPageResult.Committed,
+                    WritePage(final, IdentityA, Engine, worker, new byte[] { MarkerFor(IdentityA) })
+                );
+            }
+        );
 
         Assert.True(_spool.IsComplete(final));
         for (int index = 0; index < pageCount; index++)
@@ -483,74 +524,80 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
         const int removers = 3;
         var violations = new ConcurrentBag<string>();
 
-        RunConcurrently(uploaders + removers, worker =>
-        {
-            if (worker >= uploaders)
+        RunConcurrently(
+            uploaders + removers,
+            worker =>
             {
-                for (int i = 0; i < 50; i++)
+                if (worker >= uploaders)
                 {
-                    _spool.Remove(taskId);
-                }
-
-                return;
-            }
-
-            for (int iteration = 0; iteration < 50; iteration++)
-            {
-                PageStreamSession session = _spool.GetOrCreateSession(
-                    taskId,
-                    Identity,
-                    Engine,
-                    pageCount
-                );
-                int index = iteration % pageCount;
-                byte[] payload = new byte[] { (byte)(iteration + 1) };
-
-                FileStream output;
-                string temp;
-                try
-                {
-                    output = _spool.BeginPageWrite(session, index, out temp);
-                }
-                catch (PageStreamRestartException ex)
-                {
-                    // The session was finalized between the manifest and the write. That has to be the
-                    // restart signal — never a raw DirectoryNotFound/FileNotFound from a deleted spool.
-                    if (!ex.ResetSpool)
+                    for (int i = 0; i < 50; i++)
                     {
-                        violations.Add(
-                            "a finalized session reported a restart without a spool reset"
-                        );
+                        _spool.Remove(taskId);
                     }
 
-                    continue;
+                    return;
                 }
 
-                using (output)
+                for (int iteration = 0; iteration < 50; iteration++)
                 {
-                    output.Write(payload);
-                }
+                    PageStreamSession session = _spool.GetOrCreateSession(
+                        taskId,
+                        Identity,
+                        Engine,
+                        pageCount
+                    );
+                    int index = iteration % pageCount;
+                    byte[] payload = new byte[] { (byte)(iteration + 1) };
 
-                CommitPageResult result = _spool.TryCommitPage(
-                    session,
-                    Identity,
-                    Engine,
-                    index,
-                    temp,
-                    payload.Length
-                );
-                if (result != CommitPageResult.Committed)
-                {
-                    TryDeleteTemp(temp);
-                }
+                    FileStream output;
+                    string temp;
+                    try
+                    {
+                        output = _spool.BeginPageWrite(session, index, out temp);
+                    }
+                    catch (PageStreamRestartException ex)
+                    {
+                        // The session was finalized between the manifest and the write. That has to be the
+                        // restart signal — never a raw DirectoryNotFound/FileNotFound from a deleted spool.
+                        if (!ex.ResetSpool)
+                        {
+                            violations.Add(
+                                "a finalized session reported a restart without a spool reset"
+                            );
+                        }
 
-                // A page racing a concurrent remove is dropped, not accounted and not fatal.
-                if (result is not (CommitPageResult.Committed or CommitPageResult.IdentityMismatch))
-                {
-                    violations.Add($"unexpected commit result {result} during removal churn");
+                        continue;
+                    }
+
+                    using (output)
+                    {
+                        output.Write(payload);
+                    }
+
+                    CommitPageResult result = _spool.TryCommitPage(
+                        session,
+                        Identity,
+                        Engine,
+                        index,
+                        temp,
+                        payload.Length
+                    );
+                    if (result != CommitPageResult.Committed)
+                    {
+                        TryDeleteTemp(temp);
+                    }
+
+                    // A page racing a concurrent remove is dropped, not accounted and not fatal.
+                    if (
+                        result
+                        is not (CommitPageResult.Committed or CommitPageResult.IdentityMismatch)
+                    )
+                    {
+                        violations.Add($"unexpected commit result {result} during removal churn");
+                    }
                 }
             }
-        });
+        );
 
         Assert.True(violations.IsEmpty, string.Join(Environment.NewLine, violations.Take(20)));
 
@@ -686,6 +733,166 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
 
     [Fact]
     [Trait("Category", "Unit")]
+    public void SealSession_RacingManifest_NeverWrapsTheAttemptBeingClosed()
+    {
+        const int taskId = 214;
+        PageStreamSession session = _spool.GetOrCreateSession(taskId, Identity, Engine, 1);
+
+        using var removed = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+        _spool.AfterSessionRemovedForTests = () =>
+        {
+            removed.Set();
+            release.Wait();
+        };
+
+        bool? sealResult = null;
+        Exception? sealError = null;
+        var sealer = new Thread(() =>
+        {
+            try
+            {
+                sealResult = _spool.SealSession(session, PageSpoolState.Published);
+            }
+            catch (Exception ex)
+            {
+                sealError = ex;
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "spool-seal-removed-hook",
+        };
+
+        PageStreamSession? manifested = null;
+        Exception? manifestError = null;
+        var manifester = new Thread(() =>
+        {
+            try
+            {
+                manifested = _spool.GetOrCreateSession(taskId, Identity, Engine, 1);
+            }
+            catch (Exception ex)
+            {
+                manifestError = ex;
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "spool-manifest-removed-hook",
+        };
+
+        bool sealerStarted = false;
+        bool manifesterStarted = false;
+        try
+        {
+            sealer.Start();
+            sealerStarted = true;
+            Assert.True(
+                removed.Wait(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken),
+                "SealSession did not reach the post-removal window."
+            );
+
+            // The session is already unobservable, but its attempt is not closed yet. A manifest
+            // starting in this window must not obtain the held handle being closed: the attempt was
+            // detached before the removal, so the store reports contention instead.
+            Assert.Null(_spool.TryGetSession(taskId));
+            manifester.Start();
+            manifesterStarted = true;
+            Assert.True(
+                manifester.Join(TimeSpan.FromSeconds(10)),
+                "A manifest blocked behind the finalize although the session was already absent."
+            );
+        }
+        finally
+        {
+            _spool.AfterSessionRemovedForTests = null;
+            release.Set();
+            if (sealerStarted && sealer.IsAlive)
+            {
+                Assert.True(sealer.Join(TimeSpan.FromSeconds(10)));
+            }
+
+            if (manifesterStarted && manifester.IsAlive)
+            {
+                Assert.True(manifester.Join(TimeSpan.FromSeconds(10)));
+            }
+        }
+
+        Assert.Null(sealError);
+        Assert.True(sealResult);
+        Assert.Null(manifested);
+        Assert.IsType<PageSpoolContentionException>(manifestError);
+        Assert.True(session.Finalized);
+        Assert.Equal("Published", File.ReadAllText(session.Attempt.StatePath).Trim());
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void SweepStale_ClosesAttemptBeforeTheSessionBecomesUnobservable()
+    {
+        const int taskId = 215;
+        PageStreamSession session = _spool.GetOrCreateSession(taskId, Identity, Engine, 1);
+        session.LastTouchedUtc = DateTime.UtcNow - TimeSpan.FromHours(48);
+
+        using var removed = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+        _spool.AfterSessionRemovedForTests = () =>
+        {
+            removed.Set();
+            release.Wait();
+        };
+
+        Exception? sweepError = null;
+        var sweeper = new Thread(() =>
+        {
+            try
+            {
+                _spool.SweepStale(SweepRetention);
+            }
+            catch (Exception ex)
+            {
+                sweepError = ex;
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "spool-sweep-removed-hook",
+        };
+
+        bool sweeperStarted = false;
+        try
+        {
+            sweeper.Start();
+            sweeperStarted = true;
+            Assert.True(
+                removed.Wait(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken),
+                "SweepStale did not reach the post-removal window."
+            );
+
+            // Once the session is absent from the map, the attempt must already be closed and marked
+            // Interrupted, not still Active with its close pending off the gate.
+            Assert.Null(_spool.TryGetSession(taskId));
+            Assert.True(session.Finalized);
+            Assert.Equal("Interrupted", File.ReadAllText(session.Attempt.StatePath).Trim());
+        }
+        finally
+        {
+            _spool.AfterSessionRemovedForTests = null;
+            release.Set();
+            if (sweeperStarted && sweeper.IsAlive)
+            {
+                Assert.True(sweeper.Join(TimeSpan.FromSeconds(10)));
+            }
+        }
+
+        Assert.Null(sweepError);
+        Assert.True(session.Finalized);
+        Assert.True(Directory.Exists(session.Directory));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public void SealAndDetach_ForAReplacedSession_DoNotCloseTheNewOwnersAttempt()
     {
         const int taskId = 213;
@@ -713,13 +920,16 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
         PageStreamSession session = _spool.GetOrCreateSession(taskId, Identity, Engine, 1);
         int winners = 0;
 
-        RunConcurrently(16, _ =>
-        {
-            if (_spool.TryBeginAssembly(session, Identity))
+        RunConcurrently(
+            16,
+            _ =>
             {
-                Interlocked.Increment(ref winners);
+                if (_spool.TryBeginAssembly(session, Identity))
+                {
+                    Interlocked.Increment(ref winners);
+                }
             }
-        });
+        );
 
         Assert.Equal(1, winners);
         // The claim stays exclusive until the finalizer releases it.
@@ -758,34 +968,37 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
         );
         idle.LastTouchedUtc = DateTime.UtcNow - TimeSpan.FromHours(48);
 
-        RunConcurrently(4, worker =>
-        {
-            if (worker == 0)
+        RunConcurrently(
+            4,
+            worker =>
             {
-                for (int i = 0; i < 50; i++)
+                if (worker == 0)
                 {
-                    _spool.SweepStale(SweepRetention);
-                    Thread.Yield();
+                    for (int i = 0; i < 50; i++)
+                    {
+                        _spool.SweepStale(SweepRetention);
+                        Thread.Yield();
+                    }
+
+                    return;
                 }
 
-                return;
+                for (int i = 0; i < 200; i++)
+                {
+                    PageStreamSession session = _spool.GetOrCreateSession(
+                        liveTaskId,
+                        Identity,
+                        Engine,
+                        4
+                    );
+                    Assert.Equal(
+                        CommitPageResult.Committed,
+                        WritePage(session, Identity, Engine, 1, new byte[] { 4 })
+                    );
+                    Thread.Yield();
+                }
             }
-
-            for (int i = 0; i < 200; i++)
-            {
-                PageStreamSession session = _spool.GetOrCreateSession(
-                    liveTaskId,
-                    Identity,
-                    Engine,
-                    4
-                );
-                Assert.Equal(
-                    CommitPageResult.Committed,
-                    WritePage(session, Identity, Engine, 1, new byte[] { 4 })
-                );
-                Thread.Yield();
-            }
-        });
+        );
 
         // A session kept fresh by concurrent activity must survive the sweeps...
         Assert.Same(live, _spool.TryGetSession(liveTaskId));
