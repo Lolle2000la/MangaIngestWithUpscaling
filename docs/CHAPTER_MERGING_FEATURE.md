@@ -80,6 +80,11 @@ This feature allows automatic merging of chapter parts (e.g., Chapter 22.1, 22.2
 ### Library Mutation Gate Tradeoff
 - **Accepted tradeoff**: Merge/revert writers intentionally hold the library-wide `LibraryMutationSession` across validation, archive staging/packing/copying/rebuild, publish, database save and cleanup (including exclusive chapter write gates on the target and every merge source path) so the journal, versioned original-archive index, protected-original state and database/delete state stay atomic and recoverable for the whole operation. Unlike the PR #582 upscale pack work, which is decoupled from the library gate, merge/revert work serializes library mutations for the duration of an operation. This is an accepted tradeoff, not an oversight; any future optimization that packages outside the gate must revalidate and retry under the held gate before journal/publish/commit.
 
+### Sampled Fingerprint Threat Boundary
+- **Fingerprint definition**: The archive probe fingerprint used by staged-publish and under-gate revalidation (metadata staging, split apply, repair merge, journaled merge, revert, classic merge) is the file length + last-write/creation timestamps + the SHA-256 of a head+tail sample (first 4 KiB and last 4 KiB, ≤ 8 KiB total).
+- **Cooperative in-process contract**: Another cooperative writer, scan or mutation must change the length, a timestamp or bytes within the sampled head/tail to be detected. It is not a cryptographic integrity/authenticity guarantee, not adversarial tamper detection, and not cross-process detection beyond the mutation-version stamp model.
+- **Deliberate blind spot**: A same-length, same-timestamp change to bytes outside the sampled head/tail is intentionally outside the cooperative contract and can go undetected. No full-file hash is computed or claimed for this boundary.
+
 ### File Format Support
 - Currently supports CBZ (Comic Book ZIP) format
 - Maintains image quality and metadata during merge operations

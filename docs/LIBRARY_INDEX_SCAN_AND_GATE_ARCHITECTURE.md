@@ -228,9 +228,15 @@ library-gate hold for throughput (merge/revert copies and ZIP writes would other
 every mutator). Conflict safety comes from under-gate revalidation before any journal, backup or
 target write: fingerprints/hashes, page sets, source/target snapshots and protected originals are
 rechecked under the reacquired gate and a mismatch fails closed — nothing is written and no
-version is bumped. The fingerprint samples head+tail (≤ 8 KiB) plus length and timestamps, so a
-same-length, same-timestamp mid-file change could slip through; a full hash is not required for
-cooperative in-process flows. The planning session is released before packing, so another mutator
+version is bumped. The archive fingerprint is the file length, last-write/creation timestamps and
+the SHA-256 of a head+tail sample (first 4 KiB and last 4 KiB, ≤ 8 KiB total). The contract is
+cooperative in-process mutation detection: a cooperative writer, scan or mutation must change the
+length, a timestamp or bytes within the sampled head/tail. It is not a cryptographic
+integrity/authenticity guarantee, not adversarial tamper detection, and not cross-process detection
+beyond the mutation-version stamp model; a same-length, same-timestamp change confined to the middle
+of the file outside the sampled head/tail is intentionally outside the cooperative contract and can
+go undetected. No full-file hash is computed or claimed. The planning session is released before
+packing, so another mutator
 can interleave and its version advance is refused by the under-gate validation. The classic
 `ChapterPartMerger` restore path remains on its caller-held protocol (or own session) and is
 outside this tradeoff.
@@ -270,9 +276,13 @@ outside this tradeoff.
   publication; deviation fails closed and logs a warning); no deeper publication-level
   observability beyond that settle warning.
 - **Sampled fingerprint, not full-file**: staged-publish / under-gate revalidation (metadata
-  staging, split apply, repair merge, journaled merge, revert, classic merge) hashes head+tail
-  (≤ 8 KiB) plus length and timestamps; a same-length, same-timestamp mid-file change could slip
-  through. A full hash is deliberately not required.
+  staging, split apply, repair merge, journaled merge, revert, classic merge) compares file length,
+  last-write/creation timestamps and the SHA-256 of a head+tail sample (first 4 KiB and last 4 KiB,
+  ≤ 8 KiB total). This is cooperative in-process mutation detection only — not a cryptographic
+  integrity/authenticity guarantee, not adversarial tamper detection, and not cross-process
+  detection beyond the mutation-version stamp model. A same-length, same-timestamp mid-file change
+  outside the sampled head/tail can go undetected; no full-file hash protection is claimed or
+  implemented (a full hash is deliberately not required).
 - **`UpscaledChapterFileHelper` Recover/Reconcile path**: `ReconcileCommittedUpscaledOutputAsync`
   and its recovery callers still load/reload originals through the supplied loader rather than an
   operation workspace snapshot; unchanged.
