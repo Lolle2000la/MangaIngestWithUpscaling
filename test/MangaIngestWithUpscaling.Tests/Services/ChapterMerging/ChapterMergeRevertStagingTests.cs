@@ -9,6 +9,7 @@ using MangaIngestWithUpscaling.Services.ChapterMerging;
 using MangaIngestWithUpscaling.Services.Integrations;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Helpers;
+using MangaIngestWithUpscaling.Shared.Services.ChapterRecognition;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
@@ -702,6 +703,61 @@ public class ChapterMergeRevertStagingTests : IAsyncDisposable
         Assert.True(await verify.MergedChapterInfos.AnyAsync(m => m.ChapterId == chapter.Id, ct));
     }
 
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task StagingRestoreFailure_RemovesCreatedStagingDirectoryAndPreservesSeriesDirectory()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (_, _, Chapter chapter) = await SeedMergedAsync(ct);
+        string seriesDir = Path.Combine(_notUpscaledRoot, "Test Manga");
+        string mergedPath = Path.Combine(seriesDir, "Chapter 20.cbz");
+        CreateCbz(
+            mergedPath,
+            ("0000.png", Encoding.UTF8.GetBytes("page-0")),
+            ("0001.png", Encoding.UTF8.GetBytes("page-1"))
+        );
+        byte[] mergedBefore = await File.ReadAllBytesAsync(mergedPath, ct);
+
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        Chapter loaded = await LoadChapterAsync(db, chapter.Id, ct);
+        string? observedStagingDirectory = null;
+        IChapterPartMerger fakeMerger = Substitute.For<IChapterPartMerger>();
+        fakeMerger
+            .RestoreChapterPartsAsync(
+                Arg.Any<string>(),
+                Arg.Any<List<OriginalChapterPart>>(),
+                Arg.Any<string>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns<Task<List<FoundChapter>>>(call =>
+            {
+                string outputDirectory = call.ArgAt<string>(2);
+                observedStagingDirectory = outputDirectory;
+                File.WriteAllText(
+                    Path.Combine(outputDirectory, "partial-restore.cbz"),
+                    "partial restored content"
+                );
+                return Task.FromException<List<FoundChapter>>(
+                    new InvalidOperationException("injected restore staging failure")
+                );
+            });
+        ChapterMergeRevertService service = CreateService(db, fakeMerger);
+
+        InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            service.RevertMergedChapterAsync(loaded, ct)
+        );
+        Assert.Equal("injected restore staging failure", error.Message);
+        Assert.NotNull(observedStagingDirectory);
+        Assert.True(Directory.Exists(seriesDir));
+        Assert.True(Directory.Exists(_notUpscaledRoot));
+        Assert.False(Directory.Exists(observedStagingDirectory));
+        Assert.Equal(mergedBefore, await File.ReadAllBytesAsync(mergedPath, ct));
+        AssertNoTempOrStagingEntries(seriesDir);
+        Assert.Empty(ChapterMergeJournal.EnumerateJournalFiles(_notUpscaledRoot));
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Assert.True(await verify.MergedChapterInfos.AnyAsync(m => m.ChapterId == chapter.Id, ct));
+    }
+
     private async Task<(Library Library, Manga Manga, Chapter Chapter)> SeedMergedAsync(
         CancellationToken ct,
         bool upscaled = false,
@@ -812,6 +868,14 @@ public class ChapterMergeRevertStagingTests : IAsyncDisposable
             Substitute.For<IStringLocalizer<ChapterPartMerger>>(),
             NullLogger<ChapterPartMerger>.Instance
         );
+        return CreateService(db, merger);
+    }
+
+    private static ChapterMergeRevertService CreateService(
+        ApplicationDbContext db,
+        IChapterPartMerger merger
+    )
+    {
         var upscalerJson = new UpscalerJsonHandlingService(
             NullLogger<UpscalerJsonHandlingService>.Instance,
             new GenericFileSystem()

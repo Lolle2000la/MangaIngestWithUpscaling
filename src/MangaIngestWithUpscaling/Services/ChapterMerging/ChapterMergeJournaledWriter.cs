@@ -289,14 +289,17 @@ public static class ChapterMergeJournaledWriter
     ///     and every fact the publish phase needs (snapshot facts, post hashes, the prepared journal
     ///     record) is captured while no journal, backup or target has been written. The owner must
     ///     either publish it via <see cref="PublishAsync" /> or dispose it; disposing an unpublished
-    ///     staged write removes the staged temps so a failed or cancelled run leaves no orphan temp
-    ///     behind.
+    ///     staged write removes the staged temps and any empty directories staging created so a
+    ///     failed or cancelled run leaves no orphan temp or unversioned destination directory behind.
     /// </summary>
     internal sealed class StagedWrite : IDisposable
     {
         private bool _disposed;
+        private bool _published;
 
         internal required ChapterMergePlan Plan { get; init; }
+        internal required ILogger Logger { get; init; }
+        internal required IReadOnlyList<string> CreatedDirectories { get; init; }
         internal required bool ExistingMergedTarget { get; init; }
         internal required string TargetFullPath { get; init; }
         internal required string? UpscaledTargetFullPath { get; init; }
@@ -336,7 +339,16 @@ public static class ChapterMergeJournaledWriter
             _disposed = true;
             NormalReplacement?.Dispose();
             UpscaledReplacement?.Dispose();
+            if (!_published)
+            {
+                ChapterMergeStagingDirectories.TryRemoveCreatedEmptyDirectories(
+                    CreatedDirectories,
+                    Logger
+                );
+            }
         }
+
+        internal void MarkPublished() => _published = true;
     }
 
     /// <summary>
@@ -675,17 +687,23 @@ public static class ChapterMergeJournaledWriter
 
         // The staging temps are private siblings of the target archives so publishing is a
         // same-directory rename. Creating the target's directory (a series directory) is not a
-        // target, backup or journal write; no journal, backup or target is touched here.
-        Directory.CreateDirectory(directory);
-        if (!string.IsNullOrWhiteSpace(upscaledTargetFullPath))
-        {
-            Directory.CreateDirectory(Path.GetDirectoryName(upscaledTargetFullPath)!);
-        }
-
+        // target, backup or journal write; no journal, backup or target is touched here. Any
+        // directory created here is tracked so an under-gate refusal, cancellation or failure
+        // removes it again instead of leaving an unversioned empty directory behind.
+        var createdDirectories = new List<string>();
         AtomicFileReplacement? normalReplacement = null;
         AtomicFileReplacement? upscaledReplacement = null;
         try
         {
+            ChapterMergeStagingDirectories.CreateDirectoryTracked(directory, createdDirectories);
+            if (!string.IsNullOrWhiteSpace(upscaledTargetFullPath))
+            {
+                ChapterMergeStagingDirectories.CreateDirectoryTracked(
+                    Path.GetDirectoryName(upscaledTargetFullPath)!,
+                    createdDirectories
+                );
+            }
+
             normalReplacement = AtomicFileReplacement.BeginWithTempPath(
                 targetFullPath,
                 stagingTempPath,
@@ -816,6 +834,8 @@ public static class ChapterMergeJournaledWriter
             return new StagedWrite
             {
                 Plan = plan,
+                Logger = logger,
+                CreatedDirectories = createdDirectories,
                 ExistingMergedTarget = existingMergedTarget,
                 TargetFullPath = targetFullPath,
                 UpscaledTargetFullPath = upscaledTargetFullPath,
@@ -845,6 +865,10 @@ public static class ChapterMergeJournaledWriter
         {
             normalReplacement?.Dispose();
             upscaledReplacement?.Dispose();
+            ChapterMergeStagingDirectories.TryRemoveCreatedEmptyDirectories(
+                createdDirectories,
+                logger
+            );
             throw;
         }
     }
@@ -1025,6 +1049,7 @@ public static class ChapterMergeJournaledWriter
                 ChapterMergeJournalPhase.Published,
                 cancellationToken: cancellationToken
             );
+            staged.MarkPublished();
 
             List<OriginalChapterPart> resultingParts = staged.ResultingParts;
             List<ChapterMergeJournalConsumedFile> consumedFiles = staged.ConsumedFiles;

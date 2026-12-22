@@ -25,6 +25,7 @@ using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using MangaIngestWithUpscaling.Testing;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.ChangeTracking;
 using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Options;
 
@@ -6776,11 +6777,12 @@ public partial class LibraryIntegrityChecker(
     /// <summary>
     /// Persists the chapter-row mutations a snapshot-mode worker accumulated on its detached
     /// graph. The fresh per-worker context is used only here and for the checks' required
-    /// queries: the row is re-loaded, validated against the pristine scan snapshot and only then
-    /// written, so a concurrent change is never overwritten. A null guard means the chapter is
+    /// queries: the row is re-loaded fresh for every persist, validated against the guard
+    /// advanced by this worker's last committed write and only then written, so a concurrent
+    /// change between persists is never overwritten. A null guard means the chapter is
     /// tracked by the caller's context (single-chapter scan paths), which keeps the plain save.
     /// </summary>
-    private async Task PersistChapterMutationsAsync(
+    internal async Task PersistChapterMutationsAsync(
         ApplicationDbContext context,
         Chapter chapter,
         ChapterRowGuard? rowGuard,
@@ -6791,6 +6793,19 @@ public partial class LibraryIntegrityChecker(
         {
             await context.SaveChangesAsync(cancellationToken);
             return;
+        }
+
+        // Drop any previously tracked copy of this row first: EF identity resolution would
+        // otherwise return that stale instance on a later persist and the guard would compare
+        // against this worker's own last save instead of the live database row.
+        foreach (
+            EntityEntry<Chapter> tracked in context
+                .ChangeTracker.Entries<Chapter>()
+                .Where(entry => entry.Entity.Id == chapter.Id)
+                .ToList()
+        )
+        {
+            tracked.State = EntityState.Detached;
         }
 
         Chapter? row = await context.Chapters.FirstOrDefaultAsync(

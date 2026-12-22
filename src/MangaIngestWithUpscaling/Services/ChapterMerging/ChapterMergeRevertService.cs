@@ -932,12 +932,11 @@ public class ChapterMergeRevertService(
         string operationId = Guid.NewGuid().ToString("N");
         string journalPath = ChapterMergeJournal.GetJournalPath(mergedChapterPath, operationId);
         var createdTempPaths = new List<string>();
-        string? normalStagingDirectory = null;
-        string? upscaledStagingDirectory = null;
+        var createdStagingDirectories = new List<string>();
 
         try
         {
-            normalStagingDirectory = Path.Combine(
+            string normalStagingDirectory = Path.Combine(
                 seriesDirectory,
                 $".miwu-revert-stage-{operationId}"
             );
@@ -948,7 +947,10 @@ public class ChapterMergeRevertService(
                 );
             }
 
-            Directory.CreateDirectory(normalStagingDirectory);
+            ChapterMergeStagingDirectories.CreateDirectoryTracked(
+                normalStagingDirectory,
+                createdStagingDirectories
+            );
             List<FoundChapter> stagedNormal = await chapterPartMerger.RestoreChapterPartsAsync(
                 mergedChapterPath,
                 originalParts,
@@ -971,7 +973,7 @@ public class ChapterMergeRevertService(
                 && upscaledMergedPath is not null
             )
             {
-                upscaledStagingDirectory = Path.Combine(
+                string upscaledStagingDirectory = Path.Combine(
                     upscaledSeriesDirectory,
                     $".miwu-revert-stage-{operationId}-u"
                 );
@@ -982,7 +984,10 @@ public class ChapterMergeRevertService(
                     );
                 }
 
-                Directory.CreateDirectory(upscaledStagingDirectory);
+                ChapterMergeStagingDirectories.CreateDirectoryTracked(
+                    upscaledStagingDirectory,
+                    createdStagingDirectories
+                );
                 List<FoundChapter> stagedUpscaled =
                     await chapterPartMerger.RestoreChapterPartsAsync(
                         upscaledMergedPath,
@@ -1095,8 +1100,10 @@ public class ChapterMergeRevertService(
         }
         finally
         {
-            TryDeleteStagingDirectory(normalStagingDirectory);
-            TryDeleteStagingDirectory(upscaledStagingDirectory);
+            for (int i = createdStagingDirectories.Count - 1; i >= 0; i--)
+            {
+                TryDeleteStagingDirectory(createdStagingDirectories[i]);
+            }
         }
     }
 

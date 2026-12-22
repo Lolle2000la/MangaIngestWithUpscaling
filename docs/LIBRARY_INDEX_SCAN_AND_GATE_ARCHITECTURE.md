@@ -91,11 +91,13 @@ operation):
   sweep; every configured-root session routes through a wrapper whose acquisition reuses the
   settled snapshot under the held gate (fresh loader when empty or stale) and whose disposal
   publishes the marked version while the gate is still held, then settles against that exact +1
-  publication. Per-chapter full reloads are removed: one sweep load covers placement, source prep,
-  upscaled staging, duplicate cleanup, pageless rejection, directory ensure, recovery moves and
-  empty-directory cleanup; an unexpected version advance drops the slot and the next acquisition
-  reloads fail-closed. The slot also drops after each committed chapter-graph save so a changed
-  row is never served from a pre-save snapshot.
+  publication. The shared snapshot covers the steps within a work unit (placement, source prep,
+  upscaled staging, duplicate cleanup, pageless rejection, directory ensure, recovery moves), but
+  it is not one load for the whole sweep: the slot is dropped after each committed per-series
+  (work-unit) chapter-graph save (`IngestProcessor.cs:1635`), so subsequent series/work units and
+  the post-loop empty-directory cleanup (`IngestProcessor.cs:1703`) load through the fresh loader
+  instead of the pre-save snapshot. An unexpected version advance or failed settlement drops the
+  slot and the next acquisition reloads fail-closed.
 - **Repair**: repair flows reuse their pre-flight protected-original index for the merge session
   instead of a second full load (re-validate under the gate; reload fresh when stale).
 - **Merge/revert**: revert drops/appends chapter entries through delta helpers only — the retired

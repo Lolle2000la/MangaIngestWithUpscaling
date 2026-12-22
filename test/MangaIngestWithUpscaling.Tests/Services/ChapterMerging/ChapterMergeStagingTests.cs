@@ -702,6 +702,170 @@ public class ChapterMergeStagingTests : IAsyncDisposable
         );
     }
 
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task MissingDestinationDirectories_UnderGateRefusal_RemovesStagedCreatedDirectories()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string sourceDir = Path.Combine(_notUpscaledRoot, "Source Series");
+        string sourcePath = Path.Combine(sourceDir, "Chapter 20.1.cbz");
+        CreateCbz(sourcePath, "0001.png");
+        string targetParent = Path.Combine(_notUpscaledRoot, "New Series");
+        string targetDir = Path.Combine(targetParent, "Nested");
+        string targetPath = Path.Combine(targetDir, "Chapter 20.cbz");
+        string upscaledParent = Path.Combine(_upscaledRoot, "New Series");
+        string upscaledTargetDir = Path.Combine(upscaledParent, "Nested");
+        string targetRelative = Path.Combine("New Series", "Nested", "Chapter 20.cbz");
+        string upscaledTargetPath = Path.Combine(_upscaledRoot, targetRelative);
+
+        OriginalArchiveIndex index = OriginalArchiveIndex.FromEntries(
+            [],
+            libraryRoots: [_notUpscaledRoot, _upscaledRoot]
+        );
+        using LibraryMutationSession session = LibraryMutationSession.Acquire(
+            [_notUpscaledRoot, _upscaledRoot],
+            index
+        );
+        ChapterMergeWriteRequest request = CreateWriterRequest(
+            _notUpscaledRoot,
+            _upscaledRoot,
+            session,
+            sourcePath,
+            targetPath,
+            upscaledTargetPath,
+            targetRelative
+        );
+
+        bool hookInvoked = false;
+        using (
+            ChapterMergeJournaledWriter.BeginAfterStagingHookForTest(_ =>
+            {
+                if (hookInvoked)
+                {
+                    return;
+                }
+
+                hookInvoked = true;
+                CreateCbzWithPayloads(sourcePath, ("0001.png", "swapped source page"));
+            })
+        )
+        {
+            InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(
+                () =>
+                    ChapterMergeJournaledWriter.WriteAsync(
+                        request,
+                        new NoOpMetadataService(),
+                        NullLogger.Instance,
+                        ct
+                    )
+            );
+            Assert.Contains("changed after planning", error.Message, StringComparison.Ordinal);
+        }
+
+        Assert.True(hookInvoked);
+        Assert.False(Directory.Exists(targetDir));
+        Assert.False(Directory.Exists(targetParent));
+        Assert.False(Directory.Exists(upscaledTargetDir));
+        Assert.False(Directory.Exists(upscaledParent));
+        Assert.True(Directory.Exists(_notUpscaledRoot));
+        Assert.True(Directory.Exists(_upscaledRoot));
+        Assert.True(Directory.Exists(sourceDir));
+        Assert.True(File.Exists(sourcePath));
+        Assert.False(File.Exists(targetPath));
+        Assert.Empty(ChapterMergeJournal.EnumerateJournalFiles(_notUpscaledRoot));
+        Assert.Empty(ChapterMergeJournal.EnumerateJournalFiles(_upscaledRoot));
+    }
+
+    private static ChapterMergeWriteRequest CreateWriterRequest(
+        string libraryRoot,
+        string upscaledRoot,
+        LibraryMutationSession session,
+        string sourcePath,
+        string targetPath,
+        string upscaledTargetPath,
+        string targetRelative
+    )
+    {
+        string sourceRelative = Path.GetRelativePath(libraryRoot, sourcePath);
+        string[] sourcePages = ["0001.png"];
+        string[] expectedPages = ["0000.png"];
+        var member = new ChapterMergePlannedMember
+        {
+            Identity = sourceRelative,
+            FileName = Path.GetFileName(sourcePath),
+            RelativePath = sourceRelative,
+            ChapterNumber = "20.1",
+            ParsedChapterNumber = 20.1m,
+            StartPageIndex = 0,
+            EndPageIndex = 0,
+            PageNames = sourcePages,
+            ResultingPageNames = expectedPages,
+        };
+        var plannedPart = new OriginalChapterPart
+        {
+            FileName = Path.GetFileName(sourcePath),
+            ChapterNumber = "20.1",
+            StartPageIndex = 0,
+            EndPageIndex = 0,
+            PageNames = sourcePages.ToList(),
+        };
+        return new ChapterMergeWriteRequest
+        {
+            Plan = new ChapterMergePlan
+            {
+                BaseChapterNumber = "20",
+                BaseNumber = 20m,
+                Action = ChapterMergePlanAction.CreateNewMerge,
+                Members = [member],
+                NewMembers = [member],
+                ResultingOriginalParts = [plannedPart],
+                TargetFileName = Path.GetFileName(targetPath),
+                TargetRelativePath = targetRelative,
+                TargetFullPath = targetPath,
+                TargetPreExistsOnDisk = false,
+                ExpectedPageCount = 1,
+                ExpectedMergedPageNames = expectedPages,
+            },
+            OperationId = "stagingdirs1",
+            LibraryRoot = libraryRoot,
+            UpscaledLibraryRoot = upscaledRoot,
+            LibraryId = 1,
+            MangaId = 2,
+            TargetChapterId = 3,
+            TargetFullPath = targetPath,
+            TargetRelativePath = targetRelative,
+            TargetFileName = Path.GetFileName(targetPath),
+            TargetMetadata = new ExtractedMetadata("New Series", "Chapter 20", "20"),
+            Session = session,
+            WriteMetadata = false,
+            UpscaledTargetFullPath = upscaledTargetPath,
+            UpscaledTargetRelativePath = targetRelative,
+        };
+    }
+
+    private sealed class NoOpMetadataService : IMetadataHandlingService
+    {
+        public Task<ExtractedMetadata> GetSeriesAndTitleFromComicInfoAsync(string file) =>
+            throw new NotSupportedException();
+
+        public Task<ComicInfoReadResult> ReadComicInfoAsync(string file) =>
+            throw new NotSupportedException();
+
+        public Task WriteComicInfoAsync(string file, ExtractedMetadata metadata) =>
+            Task.CompletedTask;
+
+        public Task WriteComicInfoAsync(ZipArchive archive, ExtractedMetadata metadata) =>
+            Task.CompletedTask;
+
+        public Task<bool> PagesEqualAsync(string? file1, string? file2) =>
+            throw new NotSupportedException();
+
+        public Task<PageDifferenceResult> AnalyzePageDifferencesAsync(
+            string? originalFile,
+            string? upscaledFile
+        ) => throw new NotSupportedException();
+    }
+
     private async Task<(Library Library, Manga Manga, List<Chapter> Chapters)> SeedAsync(
         ApplicationDbContext context,
         string title,

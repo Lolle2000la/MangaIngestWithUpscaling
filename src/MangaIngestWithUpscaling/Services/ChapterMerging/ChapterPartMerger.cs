@@ -836,6 +836,7 @@ public partial class ChapterPartMerger(
         public required List<MergedSourceSnapshot> Sources { get; init; }
         public required string StagedContentHash { get; init; }
         public required IReadOnlyList<string> StagedPageNames { get; init; }
+        public required IReadOnlyList<string> CreatedDirectories { get; init; }
         public bool Published { get; set; }
     }
 
@@ -1040,6 +1041,10 @@ public partial class ChapterPartMerger(
             if (staging is { Published: false })
             {
                 TryDeleteStagingTemp(staging.TempMergedFilePath);
+                ChapterMergeStagingDirectories.TryRemoveCreatedEmptyDirectories(
+                    staging.CreatedDirectories,
+                    logger
+                );
             }
         }
     }
@@ -1112,6 +1117,7 @@ public partial class ChapterPartMerger(
         );
         using IDisposable chapterPermit = ArchiveMutationPermit.CreateScope(chapterWritePaths);
 
+        var createdDirectories = new List<string>();
         try
         {
             var sourceSnapshots = new List<MergedSourceSnapshot>(resolvedSources.Count);
@@ -1122,7 +1128,7 @@ public partial class ChapterPartMerger(
                 );
             }
 
-            Directory.CreateDirectory(outputPath);
+            ChapterMergeStagingDirectories.CreateDirectoryTracked(outputPath, createdDirectories);
 
             var originalParts = new List<OriginalChapterPart>();
 
@@ -1356,11 +1362,16 @@ public partial class ChapterPartMerger(
                 Sources = sourceSnapshots,
                 StagedContentHash = stagedContentHash,
                 StagedPageNames = stagedPageNames,
+                CreatedDirectories = createdDirectories,
             };
         }
         catch
         {
             TryDeleteStagingTemp(tempMergedFilePath);
+            ChapterMergeStagingDirectories.TryRemoveCreatedEmptyDirectories(
+                createdDirectories,
+                logger
+            );
             throw;
         }
     }

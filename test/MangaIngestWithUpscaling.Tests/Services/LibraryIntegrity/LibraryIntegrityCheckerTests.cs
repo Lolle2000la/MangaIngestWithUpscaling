@@ -20548,6 +20548,88 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
+    public async Task PersistChapterMutationsAsync_RepeatedPersists_RevalidateFreshRowAfterConcurrentChange()
+    {
+        // Repeated persists on one snapshot-mode worker reuse the worker's context. A later
+        // persist must compare the live row, not the instance EF tracked from this worker's
+        // previous save, or a concurrent change between persists is silently overwritten.
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using ApplicationDbContext workerContext = _db.CreateContext();
+        await using ApplicationDbContext concurrentContext = _db.CreateContext();
+
+        var library = new Library
+        {
+            Name = "Lib",
+            NotUpscaledLibraryPath = Path.Combine(Path.GetTempPath(), "integrity-row-guard"),
+        };
+        var manga = new Manga { PrimaryTitle = "Series", Library = library };
+        var chapter = new Chapter
+        {
+            FileName = "Ch1.cbz",
+            RelativePath = Path.Combine("Series", "Ch1.cbz"),
+            Manga = manga,
+            IsUpscaled = false,
+        };
+        manga.Chapters.Add(chapter);
+        library.MangaSeries.Add(manga);
+        workerContext.Libraries.Add(library);
+        await workerContext.SaveChangesAsync(ct);
+
+        Chapter snapshot = await workerContext
+            .Chapters.AsNoTracking()
+            .SingleAsync(c => c.Id == chapter.Id, ct);
+        LibraryIntegrityChecker.ChapterRowGuard guard =
+            LibraryIntegrityChecker.ChapterRowGuard.Capture(snapshot);
+        var logger = new CapturingLogger<LibraryIntegrityChecker>();
+        LibraryIntegrityChecker checker = CreateChecker(workerContext, logger: logger);
+
+        snapshot.RelativePath = Path.Combine("Series", "Ch1-2.cbz");
+        await checker.PersistChapterMutationsAsync(workerContext, snapshot, guard, ct);
+
+        snapshot.RelativePath = Path.Combine("Series", "Ch1-3.cbz");
+        await checker.PersistChapterMutationsAsync(workerContext, snapshot, guard, ct);
+
+        Chapter persisted = await concurrentContext
+            .Chapters.AsNoTracking()
+            .SingleAsync(c => c.Id == chapter.Id, ct);
+        Assert.Equal(Path.Combine("Series", "Ch1-3.cbz"), persisted.RelativePath);
+
+        await using (ApplicationDbContext rivalContext = _db.CreateContext())
+        {
+            Chapter live = await rivalContext.Chapters.SingleAsync(c => c.Id == chapter.Id, ct);
+            live.RelativePath = Path.Combine("Concurrent", "Ch1.cbz");
+            live.IsUpscaled = true;
+            await rivalContext.SaveChangesAsync(ct);
+        }
+
+        snapshot.RelativePath = Path.Combine("Series", "Ch1-4.cbz");
+        snapshot.IsUpscaled = false;
+        InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            checker.PersistChapterMutationsAsync(workerContext, snapshot, guard, ct)
+        );
+        Assert.Contains(
+            "Refusing to persist integrity changes",
+            error.Message,
+            StringComparison.Ordinal
+        );
+        Assert.Contains(logger.Entries, entry =>
+            entry.Level == LogLevel.Warning
+            && entry.Message.Contains(
+                "Refusing to persist integrity changes",
+                StringComparison.Ordinal
+            )
+        );
+
+        await using ApplicationDbContext verify = _db.CreateContext();
+        Chapter preserved = await verify
+            .Chapters.AsNoTracking()
+            .SingleAsync(c => c.Id == chapter.Id, ct);
+        Assert.Equal(Path.Combine("Concurrent", "Ch1.cbz"), preserved.RelativePath);
+        Assert.True(preserved.IsUpscaled);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
     public async Task CheckIntegrity_Library_MutationsBetweenBatches_ReleaseGateAndKeepEpochCurrent()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;

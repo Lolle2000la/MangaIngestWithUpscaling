@@ -442,6 +442,94 @@ public class ChapterPartMergerStagingTests : IDisposable
         Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(_root));
     }
 
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task MissingOutputDirectory_UnderGateRefusal_RemovesCreatedDestinationDirectories()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string firstSource = Path.Combine(_seriesDir, "Chapter 20.1.cbz");
+        string secondSource = Path.Combine(_seriesDir, "Chapter 20.2.cbz");
+        CreateCbz(firstSource, ("01.png", "first page"));
+        CreateCbz(secondSource, ("02.png", "second page"));
+        string newSeriesDir = Path.Combine(_root, "New Series");
+        string nestedOutputDir = Path.Combine(newSeriesDir, "Nested");
+        string?[] roots = [_root];
+        var guard = CreateGuard(roots);
+        long versionBefore = MutationGateTestSupport.Version(roots);
+
+        bool hookInvoked = false;
+        using (
+            ChapterPartMerger.BeginAfterStagingHookForTest(() =>
+            {
+                if (hookInvoked)
+                {
+                    return;
+                }
+
+                hookInvoked = true;
+                CreateCbz(firstSource, ("01.png", "swapped source during staging"));
+            })
+        )
+        {
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                _merger.MergeChapterPartsAsync(
+                    CreateParts(),
+                    _seriesDir,
+                    nestedOutputDir,
+                    "20",
+                    new ExtractedMetadata("Series", "Chapter 20", "20"),
+                    null,
+                    ct,
+                    guard
+                )
+            );
+        }
+
+        Assert.True(hookInvoked);
+        Assert.False(Directory.Exists(nestedOutputDir));
+        Assert.False(Directory.Exists(newSeriesDir));
+        Assert.True(Directory.Exists(_seriesDir));
+        Assert.True(Directory.Exists(_root));
+        Assert.Empty(ChapterMergeJournal.EnumerateJournalFiles(_root));
+        Assert.Equal(versionBefore, MutationGateTestSupport.Version(roots));
+        Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(_root));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task MissingOutputDirectory_SuccessfulPublish_KeepsCreatedDestinationDirectory()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string firstSource = Path.Combine(_seriesDir, "Chapter 20.1.cbz");
+        string secondSource = Path.Combine(_seriesDir, "Chapter 20.2.cbz");
+        CreateCbz(firstSource, ("01.png", "first page"));
+        CreateCbz(secondSource, ("02.png", "second page"));
+        string newSeriesDir = Path.Combine(_root, "New Series");
+        string targetPath = Path.Combine(newSeriesDir, "Chapter 20.cbz");
+        string?[] roots = [_root];
+        var guard = CreateGuard(roots);
+        long versionBefore = MutationGateTestSupport.Version(roots);
+
+        await _merger.MergeChapterPartsAsync(
+            CreateParts(),
+            _seriesDir,
+            newSeriesDir,
+            "20",
+            new ExtractedMetadata("Series", "Chapter 20", "20"),
+            null,
+            ct,
+            guard
+        );
+
+        Assert.True(Directory.Exists(newSeriesDir));
+        Assert.True(File.Exists(targetPath));
+        Assert.Equal(
+            versionBefore + ChapterMergeMutationTestSupport.VersionIncrement(roots),
+            MutationGateTestSupport.Version(roots)
+        );
+        Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(_root));
+    }
+
     private MergePublishGuard CreateGuard(string?[] roots) =>
         new(
             _root,
