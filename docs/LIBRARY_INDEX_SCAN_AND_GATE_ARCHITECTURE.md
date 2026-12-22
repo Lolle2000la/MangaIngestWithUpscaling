@@ -50,22 +50,30 @@ gate; otherwise it reloads fresh (fail-closed) and hands the slot out as an O(1)
 capture is the expected publication (exactly +1 per expected gate key, unchanged elsewhere),
 refreshes the baseline and folds in O(changed chapter) deltas; any deviation drops the slot.
 
-Migrated flows (one full index load per library per operation, pinned by load-count tests):
+Migrated hot flows (full index loads reduced to one per library per operation on the non-upscaled
+paths, pinned by load-count tests); exceptions below:
 
 - **MangaLibraryMover** chapter moves: slots seeded from validated preflight snapshots; after each
   committed move both slots settle under one validation batch over the union of both libraries'
   configured roots.
 - **MangaMerger** hot per-chapter flows: source/target slots seeded from pre-transaction
   entry lists; directory creation, metadata rewrite and committed moves settle the affected slots
-  against the merge commit's single publication.
+  against the merge commit's single publication — load-count tests pin one full load per library
+  across non-upscaled multi-chapter merges. After an upscaled-title application
+  (`ApplyMangaTitleToUpscaledAsync`) publishes new versions the workspace slots are stale and the
+  next chapter acquisition drops/reloads fail-closed; full loader reuse on upscaled-chapter
+  merges is deferred.
 - **UpscaledChapterFileHelper**: pre-boundary clone swap replaces the `WithEntries(Entries)`
   rebuild after a verified duplicate delete; `ResolveMutationIndexAsync` skips the fresh load when
   the supplied protected snapshot already validates under the held batch.
 - **Rename/Apply title**: the rename preflight hands its validated snapshot to
-  `ApplyMangaTitleToUpscaledAsync` (one load per library; cross-library `Combine` skipped when the
-  supplied index already covers the source roots).
+  `ApplyMangaTitleToUpscaledAsync`, which skips the cross-library source reload/`Combine` when the
+  supplied index already covers the source roots. The upscaled move session still receives and
+  invokes a fresh loader under its gate (`MangaMetadataChanger` → `UpscaledChapterFileHelper`), so
+  full loader reuse for that session is deferred.
 - **Repair**: repair flows reuse their pre-flight protected-original index for the merge session
-  instead of a second full load (re-validate under the gate; reload fresh on refusal).
+  instead of a second full load (re-validate under the gate; reload fresh if the supplied snapshot
+  no longer validates).
 - **Merge/revert**: revert drops/appends chapter entries through delta helpers; low-risk restamp
   sites try `RefreshMutationVersionBaseline` first and fall back to the unchanged `FromEntries`
   rebuild.
@@ -96,7 +104,9 @@ Migrated flows (one full index load per library per operation, pinned by load-co
 - **Image filter**: all matched images per archive are removed through batch helpers — one
   scratch copy, ZIP rewrite and atomic publish per archive instead of one per image. Scope
   validation before/after the chapter gate, per-name logs and `FilteredCount` counting are
-  preserved; nothing is marked/bumped when nothing was removed.
+  preserved. With no matched images (`imagesToRemove` empty) the flow returns before any
+  gate/batch; with matches the batch is marked before removal as before, so a concurrent-vanish
+  race still follows the existing publication semantics.
 - **Metadata staging (owned batch)**: when `EnsureSeriesMetadataAsync` owns the library batch, the
   read/diff and the sibling-copy/ZIP staging run under the chapter path gate only; the batch is
   then acquired for a short revalidate/publish/readback window. Staged publishes are guarded by a
@@ -113,9 +123,9 @@ Migrated flows (one full index load per library per operation, pinned by load-co
 - Version publication per batch/journal/merge/recovery unchanged: one publication per committed
   mutation, settlement verifies exactly that advance.
 - Bounds: O(distinct directories + entries) probes per build, O(1) clone/combine, O(changed
-  chapter) deltas, one full index load per library per operation, bounded recognition
-  parallelism. Guard tests pin the architecture invariants; load-count and open-count tests pin
-  the runtime budgets.
+  chapter) deltas, one full index load per library per operation on the migrated non-upscaled
+  paths, bounded recognition parallelism. Guard tests pin the architecture invariants; load-count
+  and open-count tests pin the runtime budgets.
 
 ## Residuals / deferred
 
