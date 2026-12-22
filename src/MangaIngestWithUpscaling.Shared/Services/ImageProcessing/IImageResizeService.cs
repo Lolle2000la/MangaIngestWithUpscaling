@@ -70,6 +70,18 @@ public interface IImageResizeService
     );
 
     /// <summary>
+    ///     Like <see cref="PreprocessImageInPlaceAsync"/>, but also returns the metadata learned while
+    ///     the image was already decoded (final path, dimensions, grayscale). The default
+    ///     implementation forwards to <see cref="PreprocessImageInPlaceAsync"/> and reports no
+    ///     metadata, so existing test doubles and alternative implementations stay valid.
+    /// </summary>
+    async Task<PreprocessedImageResult> PreprocessImageInPlaceWithMetadataAsync(
+        string imagePath,
+        ImagePreprocessingOptions options,
+        CancellationToken cancellationToken
+    ) => new(await PreprocessImageInPlaceAsync(imagePath, options, cancellationToken), null);
+
+    /// <summary>
     /// Exercises the native image backend (libvips) end-to-end with a tiny in-memory image, including a
     /// resize and a lossless (.png) and lossy (.jpg) encode/decode round-trip. Throws when the backend
     /// cannot run (missing or mis-versioned native library) or a loader/encoder is missing, so a worker

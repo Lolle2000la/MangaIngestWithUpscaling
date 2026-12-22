@@ -1,5 +1,6 @@
 ﻿using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Helpers;
+using MangaIngestWithUpscaling.Shared.Services.ImageProcessing;
 
 namespace MangaIngestWithUpscaling.Shared.Services.Upscaling;
 
@@ -90,6 +91,13 @@ public interface ISpoolContextUpscaler : IUpscaler { }
 public interface IPreprocessedInput : IDisposable
 {
     string InputPath { get; }
+
+    /// <summary>
+    ///     Metadata learned for each page while preprocessing built the private archive, keyed by the
+    ///     normalized relative entry name in <see cref="InputPath" />. Null when preprocessing did not
+    ///     run or did not collect metadata; the engine then falls back to a cheap header read per page.
+    /// </summary>
+    IReadOnlyDictionary<string, PreprocessedPageMetadata>? PageMetadata => null;
 }
 
 /// <summary>

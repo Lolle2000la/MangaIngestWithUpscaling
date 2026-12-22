@@ -10,11 +10,23 @@ public sealed class TempResizedCbz : IDisposable
 
     public string FilePath { get; }
 
-    internal TempResizedCbz(string filePath, IImageResizeService imageResizeService)
+    /// <summary>
+    ///     Metadata learned for each page while the preprocessed archive was built, keyed by the
+    ///     normalized relative entry name in <see cref="FilePath"/>. Null for the legacy resized-CBZ
+    ///     path and for callers that did not collect metadata.
+    /// </summary>
+    public IReadOnlyDictionary<string, PreprocessedPageMetadata>? PageMetadata { get; }
+
+    internal TempResizedCbz(
+        string filePath,
+        IImageResizeService imageResizeService,
+        IReadOnlyDictionary<string, PreprocessedPageMetadata>? pageMetadata = null
+    )
     {
         FilePath = filePath ?? throw new ArgumentNullException(nameof(filePath));
         _imageResizeService = imageResizeService
             ?? throw new ArgumentNullException(nameof(imageResizeService));
+        PageMetadata = pageMetadata;
     }
 
     public void Dispose()

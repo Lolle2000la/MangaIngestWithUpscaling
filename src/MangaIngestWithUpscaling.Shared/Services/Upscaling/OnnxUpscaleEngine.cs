@@ -251,6 +251,21 @@ public class OnnxUpscaleEngine(
         bool PreEncoded
     );
 
+    /// <summary>
+    ///     The upscale-namespace session a page actually ran on: the model full path and the variant
+    ///     key the factory caches it under (for the single-session path, the variant the same grid
+    ///     would use once multi-session caching is active). The whole-CBZ scheduler feeds this back
+    ///     into replanning, next-use hints and optional preloading.
+    /// </summary>
+    internal readonly record struct ObservedUpscaleSession(string ModelPath, string Variant);
+
+    private ObservedUpscaleSession? _lastObservedUpscaleSession;
+
+    /// <summary>
+    ///     The session the most recent page inference resolved to, exposed for the scheduler and tests.
+    /// </summary>
+    internal ObservedUpscaleSession? LastObservedUpscaleSession => _lastObservedUpscaleSession;
+
     public async Task UpscaleFileAsync(
         string inputPath,
         string outputPath,
@@ -278,6 +293,32 @@ public class OnnxUpscaleEngine(
         CompressionFormat format,
         int? quality,
         CancellationToken cancellationToken
+    ) =>
+        (
+            await UpscaleFileStagedWithSessionAsync(
+                inputPath,
+                outputPath,
+                scale,
+                format,
+                quality,
+                cancellationToken
+            )
+        ).Write;
+
+    /// <summary>
+    ///     Like <see cref="UpscaleFileStagedAsync"/>, but also reports the model/variant session the
+    ///     page's inference resolved to so the whole-CBZ scheduler can observe it.
+    /// </summary>
+    private async Task<(
+        Task Write,
+        ObservedUpscaleSession Session
+    )> UpscaleFileStagedWithSessionAsync(
+        string inputPath,
+        string outputPath,
+        int scale,
+        CompressionFormat format,
+        int? quality,
+        CancellationToken cancellationToken
     )
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -287,7 +328,7 @@ public class OnnxUpscaleEngine(
             throw new FileNotFoundException($"Input image not found: {inputPath}", inputPath);
         }
 
-        UpscaledPage upscaled = await Task.Run(
+        (UpscaledPage Upscaled, ObservedUpscaleSession Session) inferred = await Task.Run(
             async () =>
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -357,7 +398,7 @@ public class OnnxUpscaleEngine(
                 // page cost *us* and not what the whole card did.
                 long? processVramBefore = ReadProcessMemoryBytes(deviceId);
 
-                (string model, byte[] upscaledBytes, bool preEncoded) =
+                (string model, string variant, byte[] upscaledBytes, bool preEncoded) =
                     await UpscaleWithFirstWorkingModelAsync(
                         inputPath,
                         SelectCandidates,
@@ -381,6 +422,7 @@ public class OnnxUpscaleEngine(
                     isGrayscale,
                     preEncoded
                 );
+                ObservedUpscaleSession session = new(model, variant);
 
                 // Compared against the reading taken before the page, not an absolute threshold: the
                 // GTT baseline alone already sits near 1 GB on a desktop, so an absolute figure fires
@@ -432,14 +474,17 @@ public class OnnxUpscaleEngine(
 
                 cancellationToken.ThrowIfCancellationRequested();
 
-                return page;
+                return (page, session);
             },
             cancellationToken
         );
 
+        UpscaledPage upscaled = inferred.Upscaled;
+        _lastObservedUpscaleSession = inferred.Session;
+
         // Encoding is CPU-only (and takes seconds for a 4x page). Handing it back as a separate
         // task lets the caller start the next page's inference instead of leaving the GPU idle.
-        return Task.Run(
+        Task write = Task.Run(
             async () =>
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -481,6 +526,8 @@ public class OnnxUpscaleEngine(
             },
             cancellationToken
         );
+
+        return (write, inferred.Session);
     }
 
     /// <summary>
@@ -754,6 +801,184 @@ public class OnnxUpscaleEngine(
                     );
                 }
 
+                var metadataLookup = new PageMetadataLookup(spoolContext?.PageMetadata);
+                var plannedByIndex = plannedPages.ToDictionary(page => page.Descriptor.Index);
+                List<int> missingIndexes = plannedPages
+                    .Where(page => !attempt.Completed.Contains(page.Descriptor.Index))
+                    .Select(page => page.Descriptor.Index)
+                    .ToList();
+
+                // Provisional model hint per (grayscale, height): the first candidate the engine's
+                // own selection would pick for that page shape. It makes two pages with the same
+                // metadata group together before any page has run; the observed model replaces it
+                // as soon as a page resolves, and a difference triggers a replan for the rest.
+                IReadOnlyList<ModelArchitecture> architecturePreference =
+                    ModelArchitecturePreference.Resolve(cfg.PreferredModelArchitectures);
+                var modelHintCache = new Dictionary<(bool IsGrayscale, int Height), string?>();
+                string? ProvisionalModelHint(bool isGrayscale, int height)
+                {
+                    var cacheKey = (isGrayscale, height);
+                    if (modelHintCache.TryGetValue(cacheKey, out string? cached))
+                    {
+                        return cached;
+                    }
+
+                    string? hint = null;
+                    try
+                    {
+                        IReadOnlyList<string> candidates = SelectModelCandidates(
+                            ModelsDirectory,
+                            isGrayscale,
+                            height,
+                            scale,
+                            architecturePreference,
+                            useFp16
+                        );
+                        if (candidates.Count > 0)
+                        {
+                            hint = Path.GetFileName(candidates[0]);
+                        }
+                    }
+                    catch (Exception ex)
+                        when (ex
+                                is IOException
+                                    or UnauthorizedAccessException
+                                    or DirectoryNotFoundException
+                        )
+                    {
+                        logger.LogDebug(
+                            ex,
+                            "Could not derive a provisional model hint for {Width}x{Height} page grouping.",
+                            height,
+                            height
+                        );
+                    }
+
+                    modelHintCache[cacheKey] = hint;
+                    return hint;
+                }
+
+                var planEntries = new Dictionary<int, PagePlanEntry>(missingIndexes.Count);
+                foreach (int pageIndex in missingIndexes)
+                {
+                    PlannedPage page = plannedByIndex[pageIndex];
+                    PreprocessedPageMetadata? metadata = metadataLookup.TryGet(
+                        page.Descriptor.SourceName,
+                        out PreprocessedPageMetadata? found
+                    )
+                        ? found
+                        : TryReadHeaderMetadata(page.Entry, page.Descriptor.SourceName);
+
+                    bool confident =
+                        metadata is
+                        { HasConfidence: true, IsGrayscale: not null, Width: > 0, Height: > 0 };
+                    string? hint =
+                        confident && metadata is not null
+                            ? ProvisionalModelHint(metadata.IsGrayscale!.Value, metadata.Height)
+                            : null;
+                    var key = new PagePlanKey(
+                        hint,
+                        metadata?.Width ?? 0,
+                        metadata?.Height ?? 0,
+                        scale,
+                        metadata?.IsGrayscale,
+                        targetExt,
+                        useFp16,
+                        resolvedBackend.ToString()
+                    );
+                    planEntries[pageIndex] = new PagePlanEntry(
+                        pageIndex,
+                        key,
+                        LowConfidence: !confident
+                    );
+                }
+
+                var processedIndexes = new HashSet<int>();
+                var observedByPlanKey = new Dictionary<PagePlanKey, ObservedUpscaleSession>();
+                List<SessionUseHint>? lastHints = null;
+                long lastHintEpoch = -1;
+                ObservedUpscaleSession? currentObserved = null;
+                int deviceId = Math.Max(0, cfg.SelectedDeviceIndex - 1);
+
+                IReadOnlyList<int> order = PageGroupingPlanner.Plan(
+                    planEntries.Values.OrderBy(entry => entry.PageIndex).ToList(),
+                    cfg.PageGrouping
+                );
+
+                List<PagePlanEntry> CurrentEntries() =>
+                    planEntries.Values.OrderBy(entry => entry.PageIndex).ToList();
+
+                int? NextUpcomingIndex()
+                {
+                    foreach (int candidate in order)
+                    {
+                        if (
+                            !processedIndexes.Contains(candidate)
+                            && planEntries.ContainsKey(candidate)
+                        )
+                        {
+                            return candidate;
+                        }
+                    }
+
+                    return null;
+                }
+
+                // Next-use hints are advisory: only upcoming pages whose session has already been
+                // observed earlier in this chapter contribute; an unknown key is skipped rather than
+                // guessed. The list is only pushed when it actually changes (or the factory bumped
+                // its epoch, e.g. after an internal flush that dropped the previous hints).
+                void UpdateSessionHints()
+                {
+                    List<SessionUseHint> hints = [];
+                    var seen = new HashSet<(string ModelPath, string Variant)>();
+                    foreach (int pageIndex in order)
+                    {
+                        if (processedIndexes.Contains(pageIndex))
+                        {
+                            continue;
+                        }
+
+                        if (
+                            !planEntries.TryGetValue(pageIndex, out PagePlanEntry? entry)
+                            || !observedByPlanKey.TryGetValue(
+                                entry.Key,
+                                out ObservedUpscaleSession observed
+                            )
+                        )
+                        {
+                            continue;
+                        }
+
+                        if (seen.Add((observed.ModelPath, observed.Variant)))
+                        {
+                            hints.Add(
+                                new SessionUseHint(
+                                    observed.ModelPath,
+                                    observed.Variant,
+                                    hints.Count
+                                )
+                            );
+                        }
+                    }
+
+                    long epoch = sessionFactory.UpscaleSessionHintEpoch;
+                    if (
+                        lastHints is not null
+                        && epoch == lastHintEpoch
+                        && HintsEqual(lastHints, hints)
+                    )
+                    {
+                        return;
+                    }
+
+                    sessionFactory.SetUpscaleSessionHints(hints);
+                    lastHints = hints;
+                    lastHintEpoch = sessionFactory.UpscaleSessionHintEpoch;
+                }
+
+                UpdateSessionHints();
+
                 // Pipelined: while the next page runs its inference, the previous page's encode is
                 // awaited and committed to the spool. Only this loop drives the pending tuple.
                 (PlannedPage Page, string TempIn, string TempOut, Task Write)? pending = null;
@@ -828,14 +1053,20 @@ public class OnnxUpscaleEngine(
                     // assembler applies the archive ceiling to the output archive as a whole
                     // (pass-through entries plus the committed page bytes).
                     long sourceArchiveBytes = 0;
-                    foreach (PlannedPage page in plannedPages)
+                    while (true)
                     {
-                        if (attempt.Completed.Contains(page.Descriptor.Index))
+                        cancellationToken.ThrowIfCancellationRequested();
+                        int? nextIndex = NextUpcomingIndex();
+                        if (nextIndex is not { } pageIndex)
                         {
-                            continue;
+                            break;
                         }
 
-                        cancellationToken.ThrowIfCancellationRequested();
+                        PlannedPage page = plannedByIndex[pageIndex];
+                        PagePlanEntry plannedEntry = planEntries[pageIndex];
+                        PagePlanKey predictedKey = plannedEntry.Key;
+
+                        UpdateSessionHints();
 
                         progress?.Report(
                             new UpscaleProgress(
@@ -885,14 +1116,15 @@ public class OnnxUpscaleEngine(
                             );
                         }
 
-                        Task<Task> inference = UpscaleFileStagedAsync(
-                            tempInPage,
-                            tempOutPage,
-                            scale,
-                            format,
-                            quality,
-                            cancellationToken
-                        );
+                        Task<(Task Write, ObservedUpscaleSession Session)> inference =
+                            UpscaleFileStagedWithSessionAsync(
+                                tempInPage,
+                                tempOutPage,
+                                scale,
+                                format,
+                                quality,
+                                cancellationToken
+                            );
 
                         try
                         {
@@ -902,16 +1134,16 @@ public class OnnxUpscaleEngine(
                         {
                             // Never leave inference or an encode in flight while the temp dir is
                             // torn down.
-                            await ObserveStagedAsync(inference);
+                            await ObserveStagedWithSessionAsync(inference);
                             TryDeleteFile(tempInPage);
                             TryDeleteFile(tempOutPage);
                             throw;
                         }
 
-                        Task write;
+                        (Task Write, ObservedUpscaleSession Session) inferred;
                         try
                         {
-                            write = await inference;
+                            inferred = await inference;
                         }
                         catch
                         {
@@ -919,7 +1151,91 @@ public class OnnxUpscaleEngine(
                             TryDeleteFile(tempOutPage);
                             throw;
                         }
-                        pending = (page, tempInPage, tempOutPage, write);
+                        pending = (page, tempInPage, tempOutPage, inferred.Write);
+                        processedIndexes.Add(pageIndex);
+                        currentObserved = inferred.Session;
+
+                        // Observed session feedback: the page resolved to a concrete model/variant.
+                        // Record it for hints and, when it contradicts the predicted model, re-plan
+                        // only the pages that have not run yet; committed pages are untouched.
+                        ObservedUpscaleSession observed = inferred.Session;
+                        var observedKey = predictedKey with
+                        {
+                            ModelHint = Path.GetFileName(observed.ModelPath),
+                        };
+                        observedByPlanKey[predictedKey] = observed;
+                        observedByPlanKey[observedKey] = observed;
+                        planEntries[pageIndex] = plannedEntry with { Key = observedKey };
+
+                        bool meaningfulMismatch =
+                            predictedKey.ModelHint is not null
+                            && !string.Equals(
+                                predictedKey.ModelHint,
+                                observedKey.ModelHint,
+                                StringComparison.Ordinal
+                            );
+                        if (meaningfulMismatch)
+                        {
+                            foreach (int otherIndex in planEntries.Keys.ToList())
+                            {
+                                if (otherIndex == pageIndex)
+                                {
+                                    continue;
+                                }
+
+                                PagePlanEntry other = planEntries[otherIndex];
+                                if (other.Key == predictedKey)
+                                {
+                                    planEntries[otherIndex] = other with { Key = observedKey };
+                                }
+                            }
+
+                            if (cfg.PageGrouping)
+                            {
+                                List<int> remaining = missingIndexes
+                                    .Where(index =>
+                                        !processedIndexes.Contains(index) && index != pageIndex
+                                    )
+                                    .ToList();
+                                if (remaining.Count > 0)
+                                {
+                                    order = PageGroupingPlanner.Replan(
+                                        CurrentEntries(),
+                                        remaining,
+                                        pageIndex,
+                                        observedKey,
+                                        groupingEnabled: true
+                                    );
+                                }
+                            }
+                        }
+
+                        UpdateSessionHints();
+
+                        if (cfg.PreloadSessions)
+                        {
+                            int? upcoming = NextUpcomingIndex();
+                            if (
+                                upcoming is { } upcomingIndex
+                                && planEntries.TryGetValue(
+                                    upcomingIndex,
+                                    out PagePlanEntry? upcomingEntry
+                                )
+                                && observedByPlanKey.TryGetValue(
+                                    upcomingEntry.Key,
+                                    out ObservedUpscaleSession nextObserved
+                                )
+                            )
+                            {
+                                TryPreloadSessionForNextUse(
+                                    currentObserved,
+                                    nextObserved,
+                                    resolvedBackend,
+                                    deviceId,
+                                    cancellationToken
+                                );
+                            }
+                        }
                     }
 
                     await FinalizePendingAsync();
@@ -1033,6 +1349,9 @@ public class OnnxUpscaleEngine(
             // lock on this thread is safe.
             try
             {
+                // Hints and any in-flight preload belong to this chapter's plan; drop them before the
+                // synchronous session flush so a preload cannot race the teardown.
+                sessionFactory.ClearUpscaleSessionHints();
                 ReleaseFactorySessionsAndForgetPeaks();
                 GC.Collect();
             }
@@ -1188,6 +1507,270 @@ public class OnnxUpscaleEngine(
                     or NonFiniteModelOutputException
             || OnnxTiler.IsMemoryException(current)
         );
+
+    /// <summary>
+    ///     Looks up preprocessing metadata for a page by its normalized archive entry name, with a
+    ///     filename fallback when the caller's keys were produced for a different directory prefix.
+    /// </summary>
+    private sealed class PageMetadataLookup
+    {
+        private readonly Dictionary<string, PreprocessedPageMetadata> _byEntry = new(
+            StringComparer.Ordinal
+        );
+        private readonly Dictionary<string, List<PreprocessedPageMetadata>> _byFileName = new(
+            StringComparer.Ordinal
+        );
+
+        public PageMetadataLookup(IReadOnlyDictionary<string, PreprocessedPageMetadata>? metadata)
+        {
+            if (metadata is null)
+            {
+                return;
+            }
+
+            foreach (KeyValuePair<string, PreprocessedPageMetadata> pair in metadata)
+            {
+                PreprocessedPageMetadata value = pair.Value;
+                string normalizedValue = PreprocessedPageMetadata.NormalizeEntryName(
+                    string.IsNullOrEmpty(value.EntryName) ? pair.Key : value.EntryName
+                );
+                value = value with { EntryName = normalizedValue };
+                string key = PreprocessedPageMetadata.NormalizeEntryName(pair.Key);
+                _byEntry[key] = value;
+
+                string fileName = Path.GetFileName(normalizedValue);
+                if (string.IsNullOrEmpty(fileName))
+                {
+                    continue;
+                }
+
+                if (!_byFileName.TryGetValue(fileName, out List<PreprocessedPageMetadata>? list))
+                {
+                    list = [];
+                    _byFileName[fileName] = list;
+                }
+
+                list.Add(value);
+            }
+        }
+
+        public bool TryGet(string sourceName, out PreprocessedPageMetadata? metadata)
+        {
+            string normalized = PreprocessedPageMetadata.NormalizeEntryName(sourceName);
+            if (_byEntry.TryGetValue(normalized, out PreprocessedPageMetadata? exact))
+            {
+                metadata = exact;
+                return true;
+            }
+
+            string fileName = Path.GetFileName(normalized);
+            if (
+                !string.IsNullOrEmpty(fileName)
+                && _byFileName.TryGetValue(fileName, out List<PreprocessedPageMetadata>? matches)
+                && matches.Count > 0
+            )
+            {
+                PreprocessedPageMetadata first = matches[0];
+                // Only an unambiguous filename match is trusted; two different entries sharing a
+                // basename cannot be told apart without the full relative path.
+                if (
+                    matches.All(match =>
+                        string.Equals(match.EntryName, first.EntryName, StringComparison.Ordinal)
+                    )
+                )
+                {
+                    metadata = first;
+                    return true;
+                }
+            }
+
+            metadata = null;
+            return false;
+        }
+    }
+
+    /// <summary>
+    ///     Cheap header-only read for a page preprocessing did not report metadata for: dimensions are
+    ///     read from the loader header (no pixel decode) and grayscale is only definitive when the
+    ///     header itself says one band / Bw / Grey16. Anything else stays unknown and low confidence.
+    /// </summary>
+    private PreprocessedPageMetadata? TryReadHeaderMetadata(
+        ZipArchiveEntry entry,
+        string sourceName
+    )
+    {
+        try
+        {
+            using Stream stream = entry.Open();
+            using NetVips.Image image = NetVips.Image.NewFromStream(
+                stream,
+                access: NetVips.Enums.Access.Random
+            );
+            bool? isGrayscale =
+                image.Bands == 1
+                || image.Interpretation
+                    is NetVips.Enums.Interpretation.Bw
+                        or NetVips.Enums.Interpretation.Grey16
+                    ? true
+                    : null;
+            return new PreprocessedPageMetadata(
+                PreprocessedPageMetadata.NormalizeEntryName(sourceName),
+                image.Width,
+                image.Height,
+                isGrayscale,
+                HasConfidence: false
+            );
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger.LogDebug(
+                ex,
+                "Could not read header metadata for page {Entry}; it will run as a singleton.",
+                sourceName
+            );
+            return null;
+        }
+    }
+
+    private static bool HintsEqual(
+        IReadOnlyList<SessionUseHint> first,
+        IReadOnlyList<SessionUseHint> second
+    )
+    {
+        if (first.Count != second.Count)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < first.Count; i++)
+        {
+            if (
+                !string.Equals(first[i].ModelPath, second[i].ModelPath, StringComparison.Ordinal)
+                || !string.Equals(first[i].Variant, second[i].Variant, StringComparison.Ordinal)
+                || first[i].Distance != second[i].Distance
+            )
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    ///     Optionally preloads the next page's already-observed session between pages, when the
+    ///     operator enabled preloading, the effective backend is CUDA, the cache can hold more than one
+    ///     session, the session is known and not resident, and the measured VRAM budget has room for
+    ///     the estimated footprint. Best-effort: a failure never fails the page or chapter.
+    /// </summary>
+    private void TryPreloadSessionForNextUse(
+        ObservedUpscaleSession? current,
+        ObservedUpscaleSession next,
+        GpuBackend resolvedBackend,
+        int deviceId,
+        CancellationToken cancellationToken
+    )
+    {
+        if (resolvedBackend != GpuBackend.CUDA)
+        {
+            return;
+        }
+
+        if (sessionFactory.GetEffectiveSessionCapacity() <= 1)
+        {
+            return;
+        }
+
+        if (
+            current is { } currentSession
+            && string.Equals(currentSession.ModelPath, next.ModelPath, StringComparison.Ordinal)
+            && string.Equals(currentSession.Variant, next.Variant, StringComparison.Ordinal)
+        )
+        {
+            return;
+        }
+
+        string fullPath;
+        try
+        {
+            fullPath = Path.GetFullPath(next.ModelPath);
+        }
+        catch (Exception ex)
+            when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return;
+        }
+
+        IReadOnlyList<(string ModelPath, string Variant)> resident =
+            sessionFactory.GetResidentUpscaleSessionVariants();
+        if (resident.Contains((fullPath, next.Variant)))
+        {
+            return;
+        }
+
+        long estimate;
+        lock (_sessionShapeGate)
+        {
+            if (
+                _residentPeakBytes.TryGetValue((fullPath, next.Variant), out long knownPeak)
+                && knownPeak > 0
+            )
+            {
+                estimate = knownPeak;
+            }
+            else
+            {
+                estimate = _ownSessionPeakBytes;
+            }
+        }
+
+        // Unknown footprint: never speculate against a card we cannot size the session for.
+        if (estimate <= 0 || !HasVramSlackForPreload(estimate, deviceId))
+        {
+            return;
+        }
+
+        try
+        {
+            bool preloaded = sessionFactory.TryPreloadUpscaleSession(
+                next.ModelPath,
+                next.Variant,
+                cancellationToken
+            );
+            logger.LogDebug(
+                "Optional upscale session preload for {Model} (variant {Variant}, estimated {EstimateMb} MB) {Outcome}.",
+                Path.GetFileName(next.ModelPath),
+                next.Variant,
+                estimate / (1024 * 1024),
+                preloaded ? "built" : "skipped"
+            );
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "Optional upscale session preload for {Model} failed; continuing without it.",
+                Path.GetFileName(next.ModelPath)
+            );
+        }
+    }
+
+    /// <summary>
+    ///     Whether the measured VRAM budget has room for a preload of <paramref name="estimatedBytes" />.
+    ///     Uses the same automatic budget (free VRAM less utilization fraction and safety margin) the
+    ///     page planner uses; an unknown/zero estimate never qualifies. Isolated as a seam so the
+    ///     preload gate can be tested without a GPU.
+    /// </summary>
+    protected internal virtual bool HasVramSlackForPreload(long estimatedBytes, int deviceId)
+    {
+        if (estimatedBytes <= 0)
+        {
+            return false;
+        }
+
+        long budget = ReadAutoVramBudget(deviceId, ownSessionBytes: 0);
+        return budget >= estimatedBytes;
+    }
 
     private string ComputeEngineIdentity(UpscalerConfig cfg, GpuBackend resolvedBackend)
     {
@@ -1361,6 +1944,18 @@ public class OnnxUpscaleEngine(
         try
         {
             await await staged;
+        }
+        catch { }
+    }
+
+    private static async Task ObserveStagedWithSessionAsync(
+        Task<(Task Write, ObservedUpscaleSession Session)> staged
+    )
+    {
+        try
+        {
+            (Task write, _) = await staged;
+            await write;
         }
         catch { }
     }
@@ -1713,6 +2308,7 @@ public class OnnxUpscaleEngine(
     /// </summary>
     private async Task<(
         string Model,
+        string Variant,
         byte[] Bytes,
         bool PreEncoded
     )> UpscaleWithFirstWorkingModelAsync(
@@ -1760,7 +2356,7 @@ public class OnnxUpscaleEngine(
 
             try
             {
-                (byte[] upscaled, bool preEncoded) = await UpscaleWithModelAsync(
+                (byte[] upscaled, bool preEncoded, string variant) = await UpscaleWithModelAsync(
                     inputPath,
                     modelPath,
                     inputBytes,
@@ -1777,7 +2373,7 @@ public class OnnxUpscaleEngine(
                 // A success clears the recurrence counter, so two failures separated by an
                 // otherwise healthy page are not read as a model that cannot run.
                 ClearModelFailure(new ModelScaleKey(modelPath, scale));
-                return (modelPath, upscaled, preEncoded);
+                return (modelPath, variant, upscaled, preEncoded);
             }
             catch (Exception ex) when (ex is AvifGpuNativeException or AvifGpuUnavailableException)
             {
@@ -1946,7 +2542,7 @@ public class OnnxUpscaleEngine(
     /// memory. The tile plan follows the model, because a grid that is affordable for one is not
     /// necessarily affordable for another.
     /// </summary>
-    private async Task<(byte[] Bytes, bool PreEncoded)> UpscaleWithModelAsync(
+    private async Task<(byte[] Bytes, bool PreEncoded, string Variant)> UpscaleWithModelAsync(
         string inputPath,
         string modelPath,
         byte[] inputBytes,
@@ -2341,6 +2937,7 @@ public class OnnxUpscaleEngine(
                 // changes, and the next page's budget discounts it (see ReadAutoVramBudget). Stored
                 // after the loop so it is the attempt that actually ran — a descent that halved arrives
                 // here with the halved split.
+                string observedVariant;
                 lock (_sessionShapeGate)
                 {
                     long predictedPeak = OnnxTiler.PredictTilePeakBytes(
@@ -2362,6 +2959,24 @@ public class OnnxUpscaleEngine(
                         _residentPeakBytes[(Path.GetFullPath(modelPath), acquiredVariant)] =
                             predictedPeak;
                         PruneResidentPeakBytesLocked();
+                    }
+
+                    if (acquiredVariant is not null)
+                    {
+                        observedVariant = acquiredVariant;
+                    }
+                    else
+                    {
+                        (int paddedWidth, int paddedHeight) = OnnxTiler.UniformTileTensorShape(
+                            attempt
+                        );
+                        observedVariant = SessionKey.ForUpscale(
+                            sessionFactory.GetEffectiveBackend(),
+                            isFp16,
+                            paddedWidth,
+                            paddedHeight,
+                            scale
+                        );
                     }
                 }
 
@@ -2387,7 +3002,7 @@ public class OnnxUpscaleEngine(
                     );
                 }
 
-                return (upscaledBytes, preEncoded);
+                return (upscaledBytes, preEncoded, observedVariant);
             },
             cancellationToken
         );

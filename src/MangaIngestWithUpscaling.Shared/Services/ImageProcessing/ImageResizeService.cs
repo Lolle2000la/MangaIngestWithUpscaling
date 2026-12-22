@@ -1,9 +1,11 @@
 using System.Buffers;
+using System.Collections.Concurrent;
 using System.IO.Compression;
 using System.Numerics;
 using MangaIngestWithUpscaling.Shared.Constants;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
+using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using MathNet.Numerics.IntegralTransforms;
 using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging;
@@ -63,22 +65,34 @@ public class ImageResizeService(
         }
     );
 
-    public async Task<TempResizedCbz> CreateResizedTempCbzAsync(
+    public Task<TempResizedCbz> CreateResizedTempCbzAsync(
         string inputCbzPath,
         int maxDimension,
         CancellationToken cancellationToken
-    )
-    {
-        return await CreatePreprocessedTempCbzAsync(
+    ) =>
+        CreatePreprocessedTempCbzCoreAsync(
             inputCbzPath,
             new ImagePreprocessingOptions { MaxDimension = maxDimension },
+            collectMetadata: false,
             cancellationToken
         );
-    }
 
-    public async Task<TempResizedCbz> CreatePreprocessedTempCbzAsync(
+    public Task<TempResizedCbz> CreatePreprocessedTempCbzAsync(
         string inputCbzPath,
         ImagePreprocessingOptions options,
+        CancellationToken cancellationToken
+    ) =>
+        CreatePreprocessedTempCbzCoreAsync(
+            inputCbzPath,
+            options,
+            collectMetadata: true,
+            cancellationToken
+        );
+
+    private async Task<TempResizedCbz> CreatePreprocessedTempCbzCoreAsync(
+        string inputCbzPath,
+        ImagePreprocessingOptions options,
+        bool collectMetadata,
         CancellationToken cancellationToken
     )
     {
@@ -112,7 +126,8 @@ public class ImageResizeService(
 
             ZipFile.ExtractToDirectory(inputCbzPath, tempDir);
 
-            await ProcessImagesInDirectory(tempDir, options, cancellationToken);
+            IReadOnlyDictionary<string, PreprocessedPageMetadata> metadata =
+                await ProcessImagesInDirectory(tempDir, options, cancellationToken);
 
             ZipFile.CreateFromDirectory(tempDir, tempCbzPath);
             // The assembled archive also holds the chapter's private page bytes. There is no
@@ -121,7 +136,7 @@ public class ImageResizeService(
 
             logger.LogDebug("Created preprocessed temporary CBZ at {TempPath}", tempCbzPath);
 
-            return new TempResizedCbz(tempCbzPath, this);
+            return new TempResizedCbz(tempCbzPath, this, collectMetadata ? metadata : null);
         }
         finally
         {
@@ -133,6 +148,13 @@ public class ImageResizeService(
     }
 
     public async Task<string> PreprocessImageInPlaceAsync(
+        string imagePath,
+        ImagePreprocessingOptions options,
+        CancellationToken cancellationToken
+    ) =>
+        (await PreprocessImageInPlaceWithMetadataAsync(imagePath, options, cancellationToken)).Path;
+
+    public async Task<PreprocessedImageResult> PreprocessImageInPlaceWithMetadataAsync(
         string imagePath,
         ImagePreprocessingOptions options,
         CancellationToken cancellationToken
@@ -157,9 +179,10 @@ public class ImageResizeService(
             string workingPath = Path.Combine(tempDir, Path.GetFileName(imagePath));
             File.Copy(imagePath, workingPath, overwrite: true);
 
+            IReadOnlyDictionary<string, PreprocessedPageMetadata> metadata;
             try
             {
-                await ProcessImagesInDirectory(
+                metadata = await ProcessImagesInDirectory(
                     tempDir,
                     options,
                     cancellationToken,
@@ -181,13 +204,27 @@ public class ImageResizeService(
                     "Preprocessing {ImagePath} failed; keeping the original.",
                     imagePath
                 );
-                return imagePath;
+                return new PreprocessedImageResult(imagePath, null);
             }
 
             string[] results = Directory.GetFiles(tempDir, "*", SearchOption.AllDirectories);
             if (results.Length == 1)
             {
-                return InstallResult(results[0], imagePath);
+                string installedPath = InstallResult(results[0], imagePath);
+                PreprocessedPageMetadata? pageMetadata = metadata.Values.FirstOrDefault();
+                if (pageMetadata is not null)
+                {
+                    // The installed name is the one the caller will see (conversion may have changed
+                    // the extension or added a collision suffix), so key the metadata by that name.
+                    pageMetadata = pageMetadata with
+                    {
+                        EntryName = PreprocessedPageMetadata.NormalizeEntryName(
+                            Path.GetFileName(installedPath)
+                        ),
+                    };
+                }
+
+                return new PreprocessedImageResult(installedPath, pageMetadata);
             }
 
             if (results.Length == 0)
@@ -196,7 +233,7 @@ public class ImageResizeService(
                     "Preprocessing {ImagePath} produced no output; keeping the original.",
                     imagePath
                 );
-                return imagePath;
+                return new PreprocessedImageResult(imagePath, null);
             }
 
             throw new InvalidOperationException(
@@ -455,7 +492,9 @@ public class ImageResizeService(
         }
     }
 
-    private async Task ProcessImagesInDirectory(
+    private async Task<
+        IReadOnlyDictionary<string, PreprocessedPageMetadata>
+    > ProcessImagesInDirectory(
         string directory,
         ImagePreprocessingOptions options,
         CancellationToken cancellationToken,
@@ -469,6 +508,10 @@ public class ImageResizeService(
 
         logger.LogDebug("Found {Count} image files to process", imageFiles.Count);
 
+        var metadata = new ConcurrentDictionary<string, PreprocessedPageMetadata>(
+            StringComparer.Ordinal
+        );
+
         await Parallel.ForEachAsync(
             imageFiles,
             new ParallelOptions
@@ -480,7 +523,13 @@ public class ImageResizeService(
             {
                 try
                 {
-                    ProcessImage(imagePath, options, ct);
+                    PreprocessedPageMetadata pageMetadata = ProcessImage(
+                        directory,
+                        imagePath,
+                        options,
+                        ct
+                    );
+                    metadata[pageMetadata.EntryName] = pageMetadata;
                     return ValueTask.CompletedTask;
                 }
                 catch (Exception ex)
@@ -499,6 +548,8 @@ public class ImageResizeService(
                 }
             }
         );
+
+        return metadata;
     }
 
     public void VerifyReady()
@@ -550,7 +601,8 @@ public class ImageResizeService(
                     or TypeInitializationException
         );
 
-    private void ProcessImage(
+    private PreprocessedPageMetadata ProcessImage(
+        string directory,
         string imagePath,
         ImagePreprocessingOptions options,
         CancellationToken cancellationToken
@@ -626,7 +678,15 @@ public class ImageResizeService(
                 image.Width,
                 image.Height
             );
-            return;
+            return new PreprocessedPageMetadata(
+                PreprocessedPageMetadata.NormalizeEntryName(
+                    Path.GetRelativePath(directory, imagePath)
+                ),
+                image.Width,
+                image.Height,
+                OnnxUpscaleEngine.IsGrayscale(image),
+                HasConfidence: true
+            );
         }
 
         Image processedImage = image;
@@ -669,6 +729,7 @@ public class ImageResizeService(
 
         try
         {
+            string finalPath;
             if (needsFormatConversion)
             {
                 string targetExtension = conversionRule!.ToFormat.ToLowerInvariant();
@@ -677,10 +738,10 @@ public class ImageResizeService(
                     targetExtension = "." + targetExtension;
                 }
 
-                string directory = Path.GetDirectoryName(imagePath)!;
+                string outputDirectory = Path.GetDirectoryName(imagePath)!;
                 string fileNameWithoutExtension = Path.GetFileNameWithoutExtension(imagePath);
                 string baseNewImagePath = Path.Combine(
-                    directory,
+                    outputDirectory,
                     fileNameWithoutExtension + targetExtension
                 );
                 string newImagePath = baseNewImagePath;
@@ -688,7 +749,7 @@ public class ImageResizeService(
                 while (File.Exists(newImagePath))
                 {
                     newImagePath = Path.Combine(
-                        directory,
+                        outputDirectory,
                         $"{fileNameWithoutExtension}_{suffix}{targetExtension}"
                     );
                     suffix++;
@@ -709,6 +770,7 @@ public class ImageResizeService(
                 );
 
                 File.Delete(imagePath);
+                finalPath = newImagePath;
             }
             else
             {
@@ -719,7 +781,21 @@ public class ImageResizeService(
                 // the engine, which all pass an explicit quality. The extension is unchanged, so the
                 // format decisions (and the original file name) are preserved.
                 SaveImageWithFormat(processedImage, imagePath, currentExtension, quality: null);
+                finalPath = imagePath;
             }
+
+            // Metadata is taken from the already-decoded (and possibly resized) image, so the
+            // grouping scheduler never has to decode the page a second time. The final installed name
+            // is used so a format conversion's new extension is what the archive entry will carry.
+            return new PreprocessedPageMetadata(
+                PreprocessedPageMetadata.NormalizeEntryName(
+                    Path.GetRelativePath(directory, finalPath)
+                ),
+                processedImage.Width,
+                processedImage.Height,
+                OnnxUpscaleEngine.IsGrayscale(processedImage),
+                HasConfidence: true
+            );
         }
         finally
         {

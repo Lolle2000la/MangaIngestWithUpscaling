@@ -13,6 +13,7 @@ using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.Analysis;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
+using MangaIngestWithUpscaling.Shared.Services.ImageProcessing;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using Microsoft.EntityFrameworkCore;
@@ -2239,6 +2240,9 @@ public class UpscaleTask : BaseTask, IChapterTask
         public string InputPath => inner.InputPath;
 
         public SourceArchiveFingerprint? SourceFingerprint { get; } = fingerprint;
+
+        public IReadOnlyDictionary<string, PreprocessedPageMetadata>? PageMetadata =>
+            inner.PageMetadata;
 
         public void Dispose() => inner.Dispose();
     }

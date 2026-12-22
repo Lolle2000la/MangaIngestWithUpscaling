@@ -1,3 +1,5 @@
+using MangaIngestWithUpscaling.Shared.Services.ImageProcessing;
+
 namespace MangaIngestWithUpscaling.Shared.Services.Upscaling;
 
 /// <summary>
@@ -16,5 +18,6 @@ public sealed record PageUpscaleSpoolContext(
     string SourceFingerprint,
     string? DestinationIdentity = null,
     string? PipelineFingerprint = null,
-    string? SourcePath = null
+    string? SourcePath = null,
+    IReadOnlyDictionary<string, PreprocessedPageMetadata>? PageMetadata = null
 );
