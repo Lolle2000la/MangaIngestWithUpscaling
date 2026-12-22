@@ -27,7 +27,7 @@ native/av1gpu/
     0002-memory-pool.patch
     0003-entropy-walk-stack-per-device.patch
   test/
-    parity_test.cpp        the parity harness (118 checks) — see "Parity harness" below
+    parity_test.cpp        the parity harness (162 checks) — see "Parity harness" below
   LICENSE                  av1gpu's BSD-2-Clause license (copied verbatim from upstream)
   THIRD_PARTY_NOTICES.md   upstream notices (copied verbatim)
 ```
@@ -35,7 +35,9 @@ native/av1gpu/
 ## Building
 
 `build.sh` is the only supported build entry point. It is used both locally and by the
-`av1gpu-build` stage of `cuda.Dockerfile` / `src/MangaIngestWithUpscaling.RemoteWorker/cuda.Dockerfile`.
+`av1gpu-build` stage of `cuda.Dockerfile` / `src/MangaIngestWithUpscaling.RemoteWorker/cuda.Dockerfile`,
+which forward `ARG AV1GPU_CUDA_ARCHITECTURES` (default `89`) and `ARG AV1GPU_BUILD_JOBS`
+(default `3`) into that stage.
 
 ```
 build.sh <source-dir> <build-dir> <install-dir>
@@ -52,7 +54,9 @@ What it does, in order:
 2. Extracts (idempotent) and applies `patches/*.patch` with `patch -p1` (idempotent: a
    patch that is already applied is detected via `patch -R --dry-run` and skipped).
 3. Configures + builds the av1gpu static libraries with CMake/Ninja
-   (`-DAV1GPU_TESTS=OFF -DAV1GPU_RECON_JOBS=1`).
+   (`-DAV1GPU_TESTS=OFF -DAV1GPU_RECON_JOBS=1`).  `AV1GPU_CUDA_ARCHITECTURES` is
+   normalized first (spaces/commas/semicolons → the semicolon list CMake wants), and the
+   same parsed list drives the kernels' `-gencode` pairs.
 4. Compiles `wrapper/avifgpu_kernels.cu` with `nvcc` (one `-gencode` pair per requested
    architecture) and links `wrapper/avifgpu.cpp` + the kernels + the av1gpu static libs
    into `libavifgpu.so` (`-Wl,-soname,libavifgpu.so -Wl,-z,defs`).
@@ -62,7 +66,7 @@ What it does, in order:
 
 | Variable                    | Default             | Meaning                                                        |
 |-----------------------------|---------------------|----------------------------------------------------------------|
-| `AV1GPU_CUDA_ARCHITECTURES` | `89`                | CUDA arch list for **both** the av1gpu build and the kernels (space/semicolon separated, e.g. `"80 89"`). |
+| `AV1GPU_CUDA_ARCHITECTURES` | `89`                | CUDA arch list for **both** the av1gpu build and the kernels (separated by spaces, commas or semicolons, e.g. `"80 89"` or `"80,89"`; normalized to the semicolon list CMake wants). |
 | `AV1GPU_BUILD_JOBS`         | `3`                 | Parallel compile jobs. `k_recon`'s translation units peak at ~18 GB RSS each, so this is deliberately low. |
 | `AV1GPU_CACHE_DIR`          | `/tmp/av1gpu-cache` | Tarball cache.                                                  |
 | `CUDA_HOME`                 | `/usr/local/cuda`   | Toolkit root (nvcc, headers, libcudart).                        |
@@ -115,6 +119,16 @@ failed (later calls return `ERR_INVALID` until destroy).
 `scale`). `tensor_width`/`tensor_height` are the uniform padded *input* tensor dims; every
 `add_tile` must pass `tensor_out_w/h == tensor_side * scale`.
 
+`avifgpu_acc_create` splits its refusals by kind: **dimension/limit refusals** return
+`ERR_UNSUPPORTED` (safe to fall back on before any work was done) — a page side over
+`AVIFGPU_MAX_SIDE` (65536, the encoder's 16-bit sequence-header sides), a page over
+`AVIFGPU_MAX_PAGE_PIXELS`, or a tensor output (`tensor side * scale`) that does not fit an
+int (`add_tile`'s `tensor_out_w/h`) or the output buffer's `size_t` allocation.  **Bad
+arguments** return `ERR_INVALID` — null pointers, `scale < 1`, a side `< 1`, unknown
+`output_dtype`.  `AVIFGPU_MAX_SIDE` caps the *encoded page* sides only: the ORT output
+tensor is never coded, so tensor sides may exceed it (bounded only by the int/size_t checks
+above).
+
 ### Threading and stream ordering
 
 The CUDA primary context is thread-safe, but one accumulator must be used by one thread at a
@@ -160,23 +174,38 @@ Three small patches are applied to the pinned av1gpu tree (v0.14.0, commit
 
 ## Parity harness
 
-`test/parity_test.cpp` is the correctness gate. It embeds a CPU reference — `RefBlender`
+`test/parity_test.cpp` is the correctness gate. It embeds CPU references — `RefBlender`
 (a verbatim port of `TileBlender.AddTile`), `RefDecode` (the float16/float32 → byte LUT
-semantics), and the `OnnxTiler.AutoSplit` geometry planner — and drives the wrapper through
-**118 checks** comparing device output to the reference byte-for-byte:
+semantics), the `OnnxTiler.AutoSplit` geometry planner, and imageio.cpp's 8-bit RGB→YUV
+path — and drives the wrapper through **162 checks** comparing device output to the
+reference byte-for-byte:
 
 - accumulation parity across grids `1x1, 2x1, 1x2, 2x2, 3x2`, uneven pads, scales 1/2/3,
   fp16 and fp32;
-- the error contract (invalid create/add/finish args, non-finite in cropped padding and in
-  the kept region, incomplete page, inconsistent row, double finish, add-after-finish,
-  download-too-small);
-- encode smokes (64x64 in five modes incl. mono/4:4:4/palette, and a 1024x1024 main-preset
-  page with a stats check).
+- the error contract (invalid create/add/finish args, the create dimension/limit split —
+  `ERR_UNSUPPORTED` for over-cap dimensions, `ERR_INVALID` for bad arguments, tensor sides
+  above `AVIFGPU_MAX_SIDE` accepted, non-finite in cropped padding and in the kept region,
+  incomplete page, inconsistent row, double finish, add-after-finish, download-too-small);
+- the YUV kernels bit-exactly on an odd-dimensioned pattern with clamp-boundary patches
+  (coefficients, round-to-nearest-even, the 4:2:0 two-stage average of *rounded* samples,
+  edge replication, Cb/Cr roles — a swap or a wrong coefficient fails here, where an
+  end-to-end PSNR check would only see it as noise);
+- encode smokes (64x64 in five modes incl. mono/4:4:4/palette, a 1024x1024 main-preset
+  page with stats and size-sanity checks, the three chroma modes of a pattern page
+  producing three *different* AVIFs, size sanity bounds);
+- a decode round-trip when `avifdec` (libavif-tools) is on PATH: the AVIF decodes back to
+  YUV planes that PSNR-match the reference (Y ≥ 30 dB), the asymmetric U~Cb / V~Cr checks
+  pin the chroma roles, the mono encode's plane is the page luma, and the coded CICP is
+  av1core's default (BT.709 primaries / sRGB / BT.601 matrix — what the CLI's lossy PNG
+  path codes too).  Absent `avifdec`, the decode checks are skipped with a notice.
 
-The harness must be compiled with `-ffp-contract=off` (the reference uses plain float
-arithmetic; host FMA contraction would diverge from the wrapper's explicit `__f*_rn`
-intrinsics). `build.sh` does not build the harness — build it against the installed
-`libavifgpu.so`:
+This is a **GPU development harness, not a CI gate**: it needs a CUDA device the kernels
+have an image for (`avifgpu_probe` reports `ERR_UNSUPPORTED` otherwise — a build for other
+architectures is the normal way to see that), and the decode checks need `avifdec`
+(optional).  The harness must be compiled with `-ffp-contract=off` (the reference uses
+plain float arithmetic; host FMA contraction would diverge from the wrapper's explicit
+`__f*_rn` intrinsics). `build.sh` does not build the harness — build it against the
+installed `libavifgpu.so`:
 
 ```sh
 # after build.sh has produced <install-dir>/libavifgpu.so
@@ -187,8 +216,5 @@ g++ -O2 -std=c++17 -ffp-contract=off \
     -L "$CUDA_HOME/lib64" -lcudart -lpthread -ldl \
     -o parity_test
 
-./parity_test        # prints "118 checks, 0 failures" + "PARITY OK" on success
+./parity_test        # prints "162 checks, 0 failures" + "PARITY OK" on success
 ```
-
-A run is only meaningful on a device the kernels have an image for; `avifgpu_probe` reports
-`ERR_UNSUPPORTED` otherwise.

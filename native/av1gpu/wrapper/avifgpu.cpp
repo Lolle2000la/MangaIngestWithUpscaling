@@ -41,6 +41,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -453,19 +454,23 @@ int avifgpu_probe(int device_id, char *err, int err_len) {
         // for the device's architecture (a build for other architectures
         // fails here with cudaErrorNoKernelImageForDevice, which the caller
         // may fall back on).  Never poisons the error state.
-        av1g_probe_launch(0);
-        const cudaError_t lrc = cudaGetLastError();
+        //
+        // The launch error MUST be taken from av1g_probe_launch's return
+        // value: its post() helper consumes the CUDA error state, so a
+        // cudaGetLastError() here would always read cudaSuccess and the
+        // no-kernel-image branch below would be dead code.
+        const cudaError_t lrc = av1g_probe_launch(0);
         const cudaError_t src = cudaStreamSynchronize(0);
-        cudaGetLastError();
+        cudaGetLastError(); // never poison the error state
         if (lrc != cudaSuccess || src != cudaSuccess) {
-            if (lrc == cudaErrorNoKernelImageForDevice) {
+            const cudaError_t e = lrc != cudaSuccess ? lrc : src;
+            if (e == cudaErrorNoKernelImageForDevice) {
                 status = AVIFGPU_ERR_UNSUPPORTED;
                 msg = "libavifgpu has no CUDA kernel image for device " + std::to_string(device_id) +
                       " (built for the configured architectures)";
             } else {
                 status = AVIFGPU_ERR_CUDA;
-                msg = "probe kernel: " +
-                      std::string(cudaGetErrorString(lrc != cudaSuccess ? lrc : src));
+                msg = "probe kernel: " + std::string(cudaGetErrorString(e));
             }
         }
     }
@@ -482,11 +487,19 @@ int avifgpu_acc_create(const avifgpu_acc_desc *desc, void **out_acc, char *err, 
         if (!desc || !out_acc) return fail(err, err_len, "null descriptor or output pointer", AVIFGPU_ERR_INVALID);
         *out_acc = nullptr;
         const int W = desc->page_width, H = desc->page_height;
-        if (W < 1 || W > AVIFGPU_MAX_SIDE || H < 1 || H > AVIFGPU_MAX_SIDE) {
+        if (W < 1 || H < 1) {
             return fail(err, err_len,
-                        "page sides must be in [1, " + std::to_string(AVIFGPU_MAX_SIDE) + "], got " +
-                            std::to_string(W) + "x" + std::to_string(H),
+                        "page sides must be >= 1, got " + std::to_string(W) + "x" + std::to_string(H),
                         AVIFGPU_ERR_INVALID);
+        }
+        // Dimension/limit refusals are AVIFGPU_ERR_UNSUPPORTED (not INVALID):
+        // they mean "this page does not fit the GPU encoder", which the caller
+        // can safely fall back on before any work was done.
+        if (W > AVIFGPU_MAX_SIDE || H > AVIFGPU_MAX_SIDE) {
+            return fail(err, err_len,
+                        "page sides must be <= " + std::to_string(AVIFGPU_MAX_SIDE) + ", got " +
+                            std::to_string(W) + "x" + std::to_string(H),
+                        AVIFGPU_ERR_UNSUPPORTED);
         }
         if (desc->scale < 1) {
             return fail(err, err_len, "scale must be >= 1, got " + std::to_string(desc->scale),
@@ -497,13 +510,12 @@ int avifgpu_acc_create(const avifgpu_acc_desc *desc, void **out_acc, char *err, 
                         "page of " + std::to_string(W) + "x" + std::to_string(H) + " exceeds the " +
                             std::to_string(AVIFGPU_MAX_PAGE_PIXELS) + "-pixel limit (AV1 level 6.3, "
                             "the most the AVIF Advanced profile allows)",
-                        AVIFGPU_ERR_INVALID);
+                        AVIFGPU_ERR_UNSUPPORTED);
         }
-        if (desc->tensor_width < 1 || desc->tensor_width > AVIFGPU_MAX_SIDE ||
-            desc->tensor_height < 1 || desc->tensor_height > AVIFGPU_MAX_SIDE) {
+        if (desc->tensor_width < 1 || desc->tensor_height < 1) {
             return fail(err, err_len,
-                        "tensor sides must be in [1, " + std::to_string(AVIFGPU_MAX_SIDE) + "], got " +
-                            std::to_string(desc->tensor_width) + "x" + std::to_string(desc->tensor_height),
+                        "tensor sides must be >= 1, got " + std::to_string(desc->tensor_width) +
+                            "x" + std::to_string(desc->tensor_height),
                         AVIFGPU_ERR_INVALID);
         }
         if (desc->output_dtype != 0 && desc->output_dtype != 1) {
@@ -512,14 +524,34 @@ int avifgpu_acc_create(const avifgpu_acc_desc *desc, void **out_acc, char *err, 
                             std::to_string(desc->output_dtype),
                         AVIFGPU_ERR_INVALID);
         }
+        // The ORT output tensor is never coded by av1gpu — only the page is —
+        // so its sides are NOT capped by AVIFGPU_MAX_SIDE: a uniform padded
+        // tile input wider than the encoder's max side (e.g. 65600 against a
+        // 65536 page side) is legal.  They are bounded by what add_tile's int
+        // tensor_out_w/tensor_out_h can express and by what the output buffer
+        // allocation can hold.
         const long long tow = (long long)desc->tensor_width * desc->scale;
         const long long toh = (long long)desc->tensor_height * desc->scale;
-        if (tow > AVIFGPU_MAX_SIDE || toh > AVIFGPU_MAX_SIDE) {
+        if (tow > INT_MAX || toh > INT_MAX) {
             return fail(err, err_len,
-                        "tensor output sides (tensor side * scale) must be <= " +
-                            std::to_string(AVIFGPU_MAX_SIDE) + ", got " + std::to_string(tow) + "x" +
-                            std::to_string(toh),
-                        AVIFGPU_ERR_INVALID);
+                        "tensor output sides (tensor side * scale) must fit in an int (they are "
+                        "add_tile's tensor_out_w/tensor_out_h), got " +
+                            std::to_string(tow) + "x" + std::to_string(toh),
+                        AVIFGPU_ERR_UNSUPPORTED);
+        }
+        const size_t elem_chk = desc->output_dtype == 1 ? 2u : 4u;
+        // 3 planes of tow x toh x elem must fit size_t (the caller writes the
+        // whole tensor into avifgpu_acc_output_buffer's allocation).  tow/toh
+        // are <= INT_MAX here, so only the product can overflow.
+        const size_t k3 = 3ull * elem_chk;
+        const size_t limit = SIZE_MAX / k3;
+        const size_t stw = (size_t)tow, sth = (size_t)toh;
+        if (sth > limit / stw) {
+            return fail(err, err_len,
+                        "the ORT output tensor (3 planes of " + std::to_string(tow) + "x" +
+                            std::to_string(toh) + " at " + std::to_string(elem_chk) +
+                            " bytes per element) does not fit in one allocation",
+                        AVIFGPU_ERR_UNSUPPORTED);
         }
 
         const int pr = avifgpu_probe(desc->device_id, nullptr, 0);
@@ -535,8 +567,7 @@ int avifgpu_acc_create(const avifgpu_acc_desc *desc, void **out_acc, char *err, 
         if (!acc) return fail(err, err_len, "out of memory (host)", AVIFGPU_ERR_OUT_OF_MEMORY);
         acc->desc = *desc;
 
-        const size_t elem = desc->output_dtype == 1 ? 2u : 4u;
-        acc->tensor_bytes = 3ull * (size_t)tow * (size_t)toh * elem;
+        acc->tensor_bytes = 3ull * (size_t)tow * (size_t)toh * elem_chk;
         rc = cudaMalloc(&acc->tensor_buf, acc->tensor_bytes);
         if (rc != cudaSuccess) {
             delete acc;
@@ -694,11 +725,16 @@ GpConfig make_encoder_config(int quality, int palette, int yuv444) {
     cfg.an.prune41 = 10.f;
     cfg.P.uvShortlist = 3;
     cfg.P.txShortlist = 4;
-    // --small-preset base: apply_preset resets the speed knobs to the
-    // defaults, then adds base's switches; the CLI applies it to --small-mp
-    // (default 1 MP) of the page.
+    // --small-preset base: the CLI applies it to a COPY of the main config
+    // (av1gpu.cpp:636 `GpConfig cs = cfg`), and apply_preset's reset list
+    // covers only the speed knobs — so the small preset CARRIES OVER the
+    // --tune iq fields that live in P (qmRnd/qmDist), while its speed knobs
+    // reset to the defaults and base's switches are added.  The CLI applies
+    // it to --small-mp (default 1 MP) of the page.
     const GpConfig d;
     cfg.Psmall = d.P;
+    cfg.Psmall.qmRnd = 1; // carried over from --tune iq (apply_preset does not reset it)
+    cfg.Psmall.qmDist = 1; // ditto
     cfg.Psmall.uvShortlist = 3;
     cfg.Psmall.txShortlist = 4;
     cfg.anSmall = d.an;
@@ -722,8 +758,12 @@ extern "C" {
 int avifgpu_acc_add_tile(void *acc_, int tile_out_w, int tile_out_h, int tensor_out_w,
                          int tensor_out_h, int pad_left, int pad_right, int pad_top,
                          int pad_bottom, int is_last_in_row, char *err, int err_len) {
+    // `acc` is visible to the catch handlers below: an error that escapes as
+    // an exception must still mark the accumulator failed (the header's error
+    // contract), not just return a status.
+    Acc *acc = nullptr;
     try {
-        Acc *acc = (Acc *)acc_;
+        acc = (Acc *)acc_;
         if (!acc) return fail(err, err_len, "null accumulator", AVIFGPU_ERR_INVALID);
         int rc = AVIFGPU_OK;
         if (acc->failed) {
@@ -876,8 +916,10 @@ int avifgpu_acc_add_tile(void *acc_, int tile_out_w, int tile_out_h, int tensor_
         acc->tiles_added++;
         return AVIFGPU_OK;
     } catch (const std::bad_alloc &) {
+        if (acc) acc->failed = true;
         return fail(err, err_len, "out of memory (host)", AVIFGPU_ERR_OUT_OF_MEMORY);
     } catch (...) {
+        if (acc) acc->failed = true;
         return fail(err, err_len, "unexpected internal exception", AVIFGPU_ERR_INVALID);
     }
 }
@@ -885,8 +927,12 @@ int avifgpu_acc_add_tile(void *acc_, int tile_out_w, int tile_out_h, int tensor_
 int avifgpu_acc_finish_encode(void *acc_, int quality, int mono, int yuv444, int palette,
                               unsigned char **out_avif, size_t *out_size, avifgpu_stats *stats,
                               char *err, int err_len) {
+    // `acc` is visible to the catch handlers below: any error that escapes as
+    // an exception must still mark the accumulator failed (the header's error
+    // contract), not just return a status.
+    Acc *acc = nullptr;
     try {
-        Acc *acc = (Acc *)acc_;
+        acc = (Acc *)acc_;
         if (!acc || !out_avif || !out_size) {
             return fail(err, err_len, "null accumulator, output pointer or size pointer", AVIFGPU_ERR_INVALID);
         }
@@ -940,17 +986,27 @@ int avifgpu_acc_finish_encode(void *acc_, int quality, int mono, int yuv444, int
             return fail(err, err_len, std::string("cudaSetDevice: ") + cudaGetErrorString(cre),
                         AVIFGPU_ERR_CUDA);
         }
-        uint8_t *d_y = nullptr, *d_cb = nullptr, *d_cr = nullptr;
-        auto cleanup_planes = [&]() {
-            if (d_y) cudaFree(d_y);
-            if (d_cb) cudaFree(d_cb);
-            if (d_cr) cudaFree(d_cr);
-        };
-        cre = cudaMalloc(&d_y, ybytes);
-        if (cre == cudaSuccess && !m) cre = cudaMalloc(&d_cb, cbytes);
-        if (cre == cudaSuccess && !m) cre = cudaMalloc(&d_cr, cbytes);
+        // RAII for the YUV planes: EVERY exit from here frees them exactly
+        // once — the error paths below, a throwing bad_alloc / ... from the
+        // encoder or the vector allocations (the destructor runs during
+        // unwinding), and the success path.  release() keeps the CLI's
+        // timing on success (the CLI frees the input planes right after
+        // encode() returns); the destructor is the safety net for everything
+        // else.
+        struct PlaneGuard {
+            uint8_t *y = nullptr, *cb = nullptr, *cr = nullptr;
+            void release() {
+                if (y) cudaFree(y);
+                if (cb) cudaFree(cb);
+                if (cr) cudaFree(cr);
+                y = cb = cr = nullptr;
+            }
+            ~PlaneGuard() { release(); }
+        } planes;
+        cre = cudaMalloc(&planes.y, ybytes);
+        if (cre == cudaSuccess && !m) cre = cudaMalloc(&planes.cb, cbytes);
+        if (cre == cudaSuccess && !m) cre = cudaMalloc(&planes.cr, cbytes);
         if (cre != cudaSuccess) {
-            cleanup_planes();
             trim_default_mem_pool(acc->desc.device_id);
             acc->failed = true;
             return fail(err, err_len, std::string("plane alloc: ") + cudaGetErrorString(cre),
@@ -958,15 +1014,14 @@ int avifgpu_acc_finish_encode(void *acc_, int quality, int mono, int yuv444, int
         }
 
         // RGB8 -> edge-replicate-padded planes, the CLI's 8-bit PNG path.
-        cre = av1g_y_plane(acc->page_rgb, W, H, d_y, aw, ah, acc->stream);
+        cre = av1g_y_plane(acc->page_rgb, W, H, planes.y, aw, ah, acc->stream);
         if (cre == cudaSuccess && !m) {
-            cre = y444 ? av1g_chroma444(acc->page_rgb, W, H, d_cb, d_cr, aw, ah, acc->stream)
-                       : av1g_chroma420(acc->page_rgb, W, H, (W + 1) / 2, (H + 1) / 2, d_cb, d_cr,
-                                        caw, cah, acc->stream);
+            cre = y444 ? av1g_chroma444(acc->page_rgb, W, H, planes.cb, planes.cr, aw, ah, acc->stream)
+                       : av1g_chroma420(acc->page_rgb, W, H, (W + 1) / 2, (H + 1) / 2, planes.cb,
+                                        planes.cr, caw, cah, acc->stream);
         }
         if (cre == cudaSuccess) cre = cudaStreamSynchronize(acc->stream);
         if (cre != cudaSuccess) {
-            cleanup_planes();
             acc->failed = true;
             return fail(err, err_len, std::string("YUV kernels: ") + cudaGetErrorString(cre),
                         AVIFGPU_ERR_CUDA);
@@ -983,11 +1038,11 @@ int avifgpu_acc_finish_encode(void *acc_, int quality, int mono, int yuv444, int
         fin.yuv444 = y444 ? 1 : 0;
         fin.bitDepth = 8;
         fin.colorMatrix = -1; // av1core's default CICP (the CLI's lossy PNG path)
-        fin.dsrc[0] = d_y;
+        fin.dsrc[0] = planes.y;
         fin.spitch[0] = aw;
         if (!m) {
-            fin.dsrc[1] = d_cb;
-            fin.dsrc[2] = d_cr;
+            fin.dsrc[1] = planes.cb;
+            fin.dsrc[2] = planes.cr;
             fin.spitch[1] = fin.spitch[2] = caw;
         }
 
@@ -1000,14 +1055,12 @@ int avifgpu_acc_finish_encode(void *acc_, int quality, int mono, int yuv444, int
             cs.P = cfg.Psmall;
             cs.an = cfg.anSmall;
             if (encSmall.init(cs, eerr)) {
-                cleanup_planes();
                 trim_default_mem_pool(acc->desc.device_id);
                 acc->failed = true;
                 return fail(err, err_len, "encoder init (small preset): " + eerr, AVIFGPU_ERR_ENCODE);
             }
             E = &encSmall;
         } else if (encMain.init(cfg, eerr)) {
-            cleanup_planes();
             trim_default_mem_pool(acc->desc.device_id);
             acc->failed = true;
             return fail(err, err_len, "encoder init: " + eerr, AVIFGPU_ERR_ENCODE);
@@ -1018,14 +1071,14 @@ int avifgpu_acc_finish_encode(void *acc_, int quality, int mono, int yuv444, int
         GpTimes t;
         const int encRc = E->encode(in, outs, t, eerr);
         if (encRc || outs.empty()) {
-            cleanup_planes();
             trim_default_mem_pool(acc->desc.device_id);
             acc->failed = true;
             return fail(err, err_len, "encode: " + (eerr.empty() ? "no output frame" : eerr),
                         AVIFGPU_ERR_ENCODE);
         }
-        // The CLI frees the input planes right after encode() returns.
-        cleanup_planes();
+        // The CLI frees the input planes right after encode() returns (the
+        // guard's destructor is the safety net for every other exit).
+        planes.release();
 
         // GPU entropy + AVIF mux (orientation 1, no ICC profile — the CLI's
         // --gpu-entropy path for a PNG input).
@@ -1061,8 +1114,16 @@ int avifgpu_acc_finish_encode(void *acc_, int quality, int mono, int yuv444, int
         }
         return AVIFGPU_OK;
     } catch (const std::bad_alloc &) {
+        if (acc) {
+            acc->failed = true;
+            trim_default_mem_pool(acc->desc.device_id);
+        }
         return fail(err, err_len, "out of memory (host)", AVIFGPU_ERR_OUT_OF_MEMORY);
     } catch (...) {
+        if (acc) {
+            acc->failed = true;
+            trim_default_mem_pool(acc->desc.device_id);
+        }
         return fail(err, err_len, "unexpected internal exception", AVIFGPU_ERR_INVALID);
     }
 }

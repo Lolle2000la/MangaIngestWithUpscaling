@@ -12,8 +12,10 @@
 #
 # Environment:
 #   AV1GPU_CUDA_ARCHITECTURES  CUDA architectures for BOTH the av1gpu build
-#                              and the wrapper's kernels (default: 89; a
-#                              space/semicolon-separated list, e.g. "80 89")
+#                              and the wrapper's kernels (default: 89; a list
+#                              separated by spaces, commas or semicolons,
+#                              e.g. "80 89" or "80,89" — normalized to the
+#                              semicolon list CMake wants before it is used)
 #   AV1GPU_BUILD_JOBS          parallel compile jobs (default: 3 — k_recon's
 #                              files peak at ~18 GB RSS each)
 #   AV1GPU_CACHE_DIR           tarball cache (default: /tmp/av1gpu-cache)
@@ -31,12 +33,23 @@ BUILD_DIR="${2:?usage: build.sh <source-dir> <build-dir> <install-dir>}"
 INSTALL_DIR="${3:?usage: build.sh <source-dir> <build-dir> <install-dir>}"
 
 ARCH="${AV1GPU_CUDA_ARCHITECTURES:-89}"
+# Normalize the architecture list: spaces, commas and semicolons are all
+# accepted as separators; CMake wants a semicolon-separated list and the
+# wrapper's nvcc -gencode loop reuses the same parsed list.
+ARCH_LIST=""
+for a in $(printf '%s' "$ARCH" | tr ' ,;' '   ' | tr -s ' ' '\n' | sed '/^$/d'); do
+    ARCH_LIST="${ARCH_LIST:+$ARCH_LIST;}$a"
+done
+if [ -z "$ARCH_LIST" ]; then
+    echo "build.sh: FATAL: no architectures in AV1GPU_CUDA_ARCHITECTURES='$ARCH'" >&2
+    exit 1
+fi
 JOBS="${AV1GPU_BUILD_JOBS:-3}"
 CACHE_DIR="${AV1GPU_CACHE_DIR:-/tmp/av1gpu-cache}"
 CUDA_ROOT="${CUDA_HOME:-/usr/local/cuda}"
 
 START_S=$SECONDS
-echo "build.sh: av1gpu v0.14.0 (${AV1GPU_COMMIT:0:12}...), archs '$ARCH', jobs $JOBS"
+echo "build.sh: av1gpu v0.14.0 (${AV1GPU_COMMIT:0:12}...), archs '$ARCH_LIST', jobs $JOBS"
 
 # ---------------------------------------------------------------------------
 # 1. tarball: cached, SHA-256 verified (the pin is the commit above)
@@ -90,7 +103,7 @@ done
 echo "build.sh: cmake configure"
 cmake -S "$SRC" -B "$BUILD_DIR" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_CUDA_ARCHITECTURES="$ARCH" \
+    -DCMAKE_CUDA_ARCHITECTURES="$ARCH_LIST" \
     -DAV1GPU_TESTS=OFF \
     -DAV1GPU_RECON_JOBS=1
 echo "build.sh: building av1gpu (jobs $JOBS)"
@@ -113,16 +126,12 @@ AV1CORE_LIB=$(find_lib libav1core.a)
 # ---------------------------------------------------------------------------
 # 4. the wrapper: kernels with nvcc, host with g++, one shared library
 # ---------------------------------------------------------------------------
-# nvcc wants one -gencode pair per architecture; CMake and the wrapper take
-# the same list ("89" or "80 89" or "80;89").
+# nvcc wants one -gencode pair per architecture; the wrapper reuses the same
+# normalized (semicolon-separated) list CMake got.
 GENCODE=""
-for a in $(echo "$ARCH" | tr ';,' '  ' | tr -s ' ' '\n' | grep -v '^$'); do
+for a in $(printf '%s' "$ARCH_LIST" | tr ';' ' '); do
     GENCODE="$GENCODE -gencode arch=compute_${a},code=sm_${a}"
 done
-if [ -z "$GENCODE" ]; then
-    echo "build.sh: FATAL: no architectures in '$ARCH'" >&2
-    exit 1
-fi
 
 mkdir -p "$BUILD_DIR/wrapper"
 echo "build.sh: compiling wrapper kernels (nvcc)$GENCODE"

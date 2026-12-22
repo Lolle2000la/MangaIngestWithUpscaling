@@ -238,19 +238,23 @@ cudaError_t post() { return cudaGetLastError(); }
 
 extern "C" {
 
+// The grid is capped at 65535 blocks either way (the kernels grid-stride),
+// but the intermediate count is computed in size_t: a tensor large enough
+// for (n + 255) / 256 to leave the int range would make the cast
+// implementation-defined.  Identical block counts for every allocatable n.
 cudaError_t av1g_scan_nonfinite_f16(const void *tensor, size_t n, int *flag, cudaStream_t st) {
     if (n == 0)
         return cudaSuccess;
-    const int blocks = (int)((n + 255) / 256);
-    scan_f16_k<<<std::min(blocks, 65535), 256, 0, st>>>((const unsigned short *)tensor, n, flag);
+    const int blocks = (int)std::min((n + 255) / 256, (size_t)65535);
+    scan_f16_k<<<blocks, 256, 0, st>>>((const unsigned short *)tensor, n, flag);
     return post();
 }
 
 cudaError_t av1g_scan_nonfinite_f32(const void *tensor, size_t n, int *flag, cudaStream_t st) {
     if (n == 0)
         return cudaSuccess;
-    const int blocks = (int)((n + 255) / 256);
-    scan_f32_k<<<std::min(blocks, 65535), 256, 0, st>>>((const float *)tensor, n, flag);
+    const int blocks = (int)std::min((n + 255) / 256, (size_t)65535);
+    scan_f32_k<<<blocks, 256, 0, st>>>((const float *)tensor, n, flag);
     return post();
 }
 

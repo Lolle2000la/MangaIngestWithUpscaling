@@ -1,9 +1,11 @@
 ARG BASE_IMAGE=nvidia/cuda:13.5.0-cudnn-runtime-ubuntu24.04
 # The devel image builds libavifgpu.so (native/av1gpu); only the shared library
 # reaches the final image.  AV1GPU_CUDA_ARCHITECTURES is the CUDA architecture
-# list for that build (the NAS/RTX-5070-Ti-generation default: Ada = 89).
+# list for that build (the NAS/RTX-5070-Ti-generation default: Ada = 89);
+# AV1GPU_BUILD_JOBS caps its parallelism (k_recon's units peak at ~18 GB RSS).
 ARG CUDA_DEVEL_IMAGE=nvidia/cuda:13.5.1-devel-ubuntu24.04
 ARG AV1GPU_CUDA_ARCHITECTURES=89
+ARG AV1GPU_BUILD_JOBS=3
 
 FROM mcr.microsoft.com/dotnet/aspnet:10.0-noble AS dotnet-runtime
 
@@ -42,6 +44,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY native/av1gpu /opt/av1gpu
 ARG AV1GPU_CUDA_ARCHITECTURES
 ENV AV1GPU_CUDA_ARCHITECTURES=${AV1GPU_CUDA_ARCHITECTURES}
+ARG AV1GPU_BUILD_JOBS
+ENV AV1GPU_BUILD_JOBS=${AV1GPU_BUILD_JOBS}
 RUN bash /opt/av1gpu/build.sh /opt/av1gpu-src /opt/av1gpu-build /out
 
 FROM ${BASE_IMAGE} AS final

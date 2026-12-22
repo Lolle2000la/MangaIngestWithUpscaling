@@ -53,7 +53,9 @@ extern "C" {
 #define AVIFGPU_ABI_VERSION 1
 
 /* Largest side av1gpu can code (its sequence header carries 16-bit sides):
- * GpFrameIn side <= GP_MAX_SIDE. */
+ * GpFrameIn side <= GP_MAX_SIDE.  This caps the ENCODED PAGE sides only —
+ * the ORT output tensor is never coded, so tensor_width/tensor_height (and
+ * their scale-multiplied output) may exceed it. */
 #define AVIFGPU_MAX_SIDE 65536
 /* Largest page in pixels the wrapper encodes: AV1 level 6.3 max (the most the
  * AVIF Advanced profile allows; av1gpu itself would write seq_level_idx 31
@@ -120,12 +122,24 @@ typedef struct {
  * error state (a failed probe clears it). */
 int avifgpu_probe(int device_id, char *err, int err_len);
 
-/* Create the accumulator for one page.  Validates the descriptor (sides in
- * [1, AVIFGPU_MAX_SIDE], scale >= 1, page pixels <= AVIFGPU_MAX_PAGE_PIXELS,
- * output_dtype in {0,1}, device present) and allocates the ORT output tensor
- * buffer, the page RGB8 buffer (zeroed) and the non-finite flag on
- * `device_id`.  Row-strip / tile / weight buffers are allocated lazily by the
- * first add_tile.  *out_acc is only written on AVIFGPU_OK. */
+/* Create the accumulator for one page.  Validates the descriptor and
+ * allocates the ORT output tensor buffer, the page RGB8 buffer (zeroed) and
+ * the non-finite flag on `device_id`.  Row-strip / tile / weight buffers are
+ * allocated lazily by the first add_tile.  *out_acc is only written on
+ * AVIFGPU_OK.
+ *
+ * Validation: page_width/page_height in [1, AVIFGPU_MAX_SIDE], scale >= 1,
+ * page pixels <= AVIFGPU_MAX_PAGE_PIXELS, output_dtype in {0,1}, device
+ * present.  The TENSOR sides are not capped by AVIFGPU_MAX_SIDE (the tensor
+ * is never coded — only the page is); they must be >= 1, their scale-
+ * multiplied output must fit in an int (add_tile's tensor_out_w/h) and the
+ * output buffer (3 * tensor_out_w * tensor_out_h * elembytes) must fit in a
+ * size_t.
+ *
+ * Dimension/limit refusals (page side or pixel count over the caps, tensor
+ * output over the int/size_t bounds) return AVIFGPU_ERR_UNSUPPORTED — safe
+ * to fall back on before any work was done.  Bad arguments (null pointers,
+ * scale < 1, a side < 1, unknown output_dtype) return AVIFGPU_ERR_INVALID. */
 int avifgpu_acc_create(const avifgpu_acc_desc *desc, void **out_acc, char *err, int err_len);
 
 /* Device pointer the caller binds the ORT output tensor to.  Valid size:
