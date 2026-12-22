@@ -385,9 +385,12 @@ public static class ChapterMergeJournaledWriter
             _disposed = true;
             NormalReplacement?.Dispose();
             UpscaledReplacement?.Dispose();
+            // Confine cleanup to the journal's configured roots: a recorded entry outside them
+            // (or a root/ancestor itself) must never be removed by staged-write disposal.
             ChapterMergeStagingDirectories.TryRemoveCreatedEmptyDirectories(
                 CreatedDirectories,
-                Logger
+                Logger,
+                [JournalRecord.LibraryRoot, JournalRecord.UpscaledLibraryRoot]
             );
         }
     }
@@ -916,7 +919,8 @@ public static class ChapterMergeJournaledWriter
             upscaledReplacement?.Dispose();
             ChapterMergeStagingDirectories.TryRemoveCreatedEmptyDirectories(
                 createdDirectories,
-                logger
+                logger,
+                allowedCreatedDirectoryRoots
             );
             throw;
         }

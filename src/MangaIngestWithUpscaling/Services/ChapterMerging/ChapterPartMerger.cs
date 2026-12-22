@@ -374,6 +374,9 @@ public partial class ChapterPartMerger(
         return result;
     }
 
+    // COMPATIBILITY-ONLY (production-dead): classic/test compatibility surface; production wiring
+    // uses the IChapterPartMergerGuarded overloads/planner paths, and this unguarded overload is
+    // kept for existing tests and unguarded substitutes.
     public Task<ChapterMergeResult> ProcessChapterMergingAsync(
         List<FoundChapter> chapters,
         string basePath,
@@ -528,6 +531,9 @@ public partial class ChapterPartMerger(
         }
     }
 
+    // COMPATIBILITY-ONLY (production-dead): classic/test compatibility surface; production wiring
+    // uses the IChapterPartMergerGuarded overloads/planner paths, and this unguarded overload is
+    // kept for existing tests and unguarded substitutes.
     public Task<ChapterMergeResult> ProcessExistingChapterPartsAsync(
         List<Chapter> existingChapters,
         string libraryPath,
@@ -794,6 +800,9 @@ public partial class ChapterPartMerger(
         }
     }
 
+    // COMPATIBILITY-ONLY (production-dead): classic/test compatibility surface; production wiring
+    // uses the IChapterPartMergerGuarded overloads/planner paths, and this unguarded overload is
+    // kept for existing tests and unguarded substitutes.
     public Task<(
         FoundChapter mergedChapter,
         List<OriginalChapterPart> originalParts
@@ -995,6 +1004,11 @@ public partial class ChapterPartMerger(
             )
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToArray();
+        // Confine created-directory tracking and cleanup to the known library roots when the
+        // publish guard supplies them. The unguarded legacy path has no configured root in
+        // scope, so it keeps the historical unfiltered behavior rather than guessing one.
+        string?[]? allowedCreatedDirectoryRoots =
+            mutationLibraryRoots.Length > 0 ? mutationLibraryRoots : null;
 
         if (publishGuard is not null)
         {
@@ -1056,7 +1070,8 @@ public partial class ChapterPartMerger(
                 baseChapterNumber,
                 targetMetadata,
                 getActualFilePath,
-                cancellationToken
+                cancellationToken,
+                allowedCreatedDirectoryRoots
             );
 
             if (publishGuard is null)
@@ -1130,7 +1145,8 @@ public partial class ChapterPartMerger(
                 TryDeleteStagingTemp(staging.TempMergedFilePath);
                 ChapterMergeStagingDirectories.TryRemoveCreatedEmptyDirectories(
                     staging.CreatedDirectories,
-                    logger
+                    logger,
+                    allowedCreatedDirectoryRoots
                 );
             }
         }
@@ -1166,7 +1182,8 @@ public partial class ChapterPartMerger(
         string baseChapterNumber,
         ExtractedMetadata targetMetadata,
         Func<FoundChapter, string>? getActualFilePath,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        IEnumerable<string?>? allowedCreatedDirectoryRoots = null
     )
     {
         var resolvedSources = new List<(FoundChapter Part, string Path)>(sortedParts.Count);
@@ -1215,7 +1232,11 @@ public partial class ChapterPartMerger(
                 );
             }
 
-            ChapterMergeStagingDirectories.CreateDirectoryTracked(outputPath, createdDirectories);
+            ChapterMergeStagingDirectories.CreateDirectoryTracked(
+                outputPath,
+                createdDirectories,
+                allowedCreatedDirectoryRoots
+            );
 
             var originalParts = new List<OriginalChapterPart>();
 
@@ -1457,7 +1478,8 @@ public partial class ChapterPartMerger(
             TryDeleteStagingTemp(tempMergedFilePath);
             ChapterMergeStagingDirectories.TryRemoveCreatedEmptyDirectories(
                 createdDirectories,
-                logger
+                logger,
+                allowedCreatedDirectoryRoots
             );
             throw;
         }
@@ -1787,6 +1809,8 @@ public partial class ChapterPartMerger(
         }
     }
 
+    // NOT production-dead: this unguarded staging overload is production-live for
+    // ChapterMergeRevertService, which uses it to stage restored parts before its guarded publish.
     public Task<List<FoundChapter>> RestoreChapterPartsAsync(
         string mergedChapterPath,
         List<OriginalChapterPart> originalParts,

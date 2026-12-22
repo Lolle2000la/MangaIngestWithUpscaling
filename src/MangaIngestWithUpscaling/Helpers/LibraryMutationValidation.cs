@@ -121,6 +121,50 @@ internal static class LibraryMutationValidation
     }
 
     /// <summary>
+    /// The shared exact-root reuse validation: the snapshot must pass the fail-closed state and
+    /// root-coverage checks above and its captured <see cref="LibraryMutationStamp.RootSet" /> must
+    /// exactly equal the resolved required root set for <paramref name="requiredRoots" />. A wider
+    /// or different-root snapshot covers the required roots but may reflect library configuration
+    /// the caller has since changed, so it is not reusable. The snapshot's state is checked before
+    /// resolving the roots, so a missing or stale snapshot never enumerates
+    /// <paramref name="requiredRoots" /> or touches the file system. On failure
+    /// <paramref name="reason" /> carries the underlying state/coverage refusal (including the
+    /// stale "predates" reason) or <see cref="ExactRootSetMismatchReason" />.
+    /// </summary>
+    internal static bool TryValidateVersionedSnapshotForExactRootReuse(
+        OriginalArchiveIndex? snapshot,
+        IEnumerable<string?> requiredRoots,
+        LibraryMutationBatch? knownBatch,
+        out string? reason
+    )
+    {
+        ArgumentNullException.ThrowIfNull(requiredRoots);
+        reason = GetSnapshotStateRefusal(snapshot);
+        if (reason is not null)
+        {
+            return false;
+        }
+
+        LibraryRootSet resolvedRoots = ResolveRequiredRoots(requiredRoots, knownBatch);
+        if (!TryValidateRootCoverage(snapshot!, resolvedRoots, out reason))
+        {
+            return false;
+        }
+
+        if (!snapshot!.MutationStamp.RootSet.Equals(resolvedRoots))
+        {
+            reason = ExactRootSetMismatchReason;
+            return false;
+        }
+
+        reason = null;
+        return true;
+    }
+
+    internal const string ExactRootSetMismatchReason =
+        "the original archive index snapshot was captured for a different library root set than the required root set";
+
+    /// <summary>
     /// The coverage half of snapshot validation: the captured stamp must carry a mutation version
     /// for every gate key of <paramref name="requiredRoots" />.
     /// <paramref name="snapshot" /> must have passed <see cref="GetSnapshotStateRefusal" />

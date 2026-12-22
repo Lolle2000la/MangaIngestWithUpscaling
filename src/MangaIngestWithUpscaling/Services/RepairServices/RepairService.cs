@@ -236,33 +236,24 @@ public class RepairService(IFileSystem fileSystem) : IRepairService
 
             // Library-wide coordination comes before the chapter gate so every cooperating writer uses
             // the same lock order (library roots -> chapter paths -> permit) and cannot deadlock. The
-            // session validates a versioned, current, root-covering snapshot under the held library gate
-            // (reloading through the fresh loader when the supplied index is stale or pre-epoch) and
-            // publishes its mutation version while still holding that gate on completion or failure.
-            Func<OriginalArchiveIndex?> conditionalLoader = () =>
-            {
-                OriginalArchiveIndex? snapshot = protectedOriginals;
-                if (
-                    snapshot is not null
-                    && LibraryMutationValidation.TryValidateVersionedSnapshot(
-                        snapshot,
-                        roots,
-                        out _
-                    )
-                )
-                {
-                    return snapshot;
-                }
-
-                return freshOriginalsLoader?.Invoke() ?? snapshot;
-            };
+            // session's exact-root reuse opt-in accepts the supplied snapshot only when it validates
+            // under the held library gate (complete, current, versioned and root-covering) AND was
+            // captured for exactly the required root set; a snapshot captured for a wider root set
+            // may reflect configuration since changed, so it reloads through the fresh loader and
+            // the reloaded snapshot must also match the exact required root set. A stale,
+            // incomplete, unversioned or uncovered snapshot likewise falls through to the loader;
+            // with no loader or a loader result that still does not match, acquisition fails closed
+            // before any write. The session publishes its mutation version while still holding that
+            // gate on completion or failure.
             // Blocking acquisition uses the context-free library gate wait, consistent with the
-            // synchronous repair flow, and fails closed when the snapshot cannot be validated.
+            // synchronous repair flow, and throws InvalidOperationException when the snapshot
+            // cannot be validated.
             librarySession = LibraryMutationSession.Acquire(
                 roots,
                 protectedOriginals,
-                conditionalLoader,
-                logger
+                freshOriginalsLoader,
+                logger,
+                reuseValidatedSnapshot: true
             );
 
             // Phase B: re-acquire the chapter gate under the library session and keep the

@@ -1297,6 +1297,17 @@ public static class ChapterMergeJournalRecovery
     ///     populated directories are preserved. Best-effort with a warning; never fails recovery.
     ///     Exposed internally so batch recovery and the journaled writer share the exact safety
     ///     rules instead of duplicating them.
+    ///     <para>
+    ///         Sibling journals that create a shared directory rely on the batch-wide second cleanup
+    ///         pass after every journal in the batch has recovered: the creator's cleanup alone
+    ///         still sees the sibling target/journal and keeps the directory, and the batch pass
+    ///         removes it once all are gone. A cross-run split where the creator journal is
+    ///         recovered and deleted while a sibling journal remains, and the sibling (for example
+    ///         an old record without <see cref="ChapterMergeJournalRecord.CreatedDirectories" />)
+    ///         is recovered alone in a later run, leaves the shared created directory retained: the
+    ///         creator's recorded directories are gone with its journal and the sibling has none to
+    ///         replay. That residual leak is intentional over retaining deleted-journal state.
+    ///     </para>
     /// </summary>
     internal static void CleanupRecordedCreatedEmptyDirectories(
         ChapterMergeJournalRecord? record,

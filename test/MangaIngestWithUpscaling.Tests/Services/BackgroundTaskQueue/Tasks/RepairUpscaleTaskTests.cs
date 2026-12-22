@@ -1,5 +1,7 @@
+using System.Data.Common;
 using System.IO.Compression;
 using System.Text;
+using System.Text.RegularExpressions;
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
@@ -15,6 +17,7 @@ using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging;
@@ -34,6 +37,7 @@ public class RepairUpscaleTaskTests : IAsyncDisposable
     private readonly ServiceProvider _provider;
     private readonly IMangaMetadataChanger _metadataChanger;
     private readonly ITaskQueue _taskQueue;
+    private readonly IndexLoadCountingInterceptor _indexLoads = new();
 
     public RepairUpscaleTaskTests()
     {
@@ -42,7 +46,11 @@ public class RepairUpscaleTaskTests : IAsyncDisposable
 
         var services = new ServiceCollection();
         services.AddLogging();
-        services.AddDbContext<ApplicationDbContext>(options => _database.Configure(options));
+        services.AddDbContext<ApplicationDbContext>(options =>
+        {
+            _database.Configure(options);
+            options.AddInterceptors(_indexLoads);
+        });
         _metadataChanger = Substitute.For<IMangaMetadataChanger>();
         _taskQueue = Substitute.For<ITaskQueue>();
         services.AddSingleton(_metadataChanger);
@@ -182,7 +190,12 @@ public class RepairUpscaleTaskTests : IAsyncDisposable
                 UpscalerProfileId = profileId,
             };
 
+            _indexLoads.Reset();
             await task.ProcessAsync(_provider, ct);
+
+            // The merge reused the task's pre-flight protected-original snapshot, so the whole
+            // original-archive index was loaded exactly once during the repair.
+            Assert.Equal(1, _indexLoads.Count);
 
             // Only the pages the split renamed were upscaled.
             string[] upscaledPages = Assert.Single(upscaledPageSets);
@@ -823,6 +836,90 @@ public class RepairUpscaleTaskTests : IAsyncDisposable
             Directory.Delete(notUpscaledRoot, recursive: true);
             Directory.Delete(upscaledRoot, recursive: true);
         }
+    }
+
+    /// <summary>
+    ///     Counts the SQL query <see cref="OriginalArchiveIndex.LoadForLibraryAsync" /> issues for the
+    ///     chapter rows, so a repair test can prove the merge reused its pre-flight snapshot.
+    /// </summary>
+    private sealed class IndexLoadCountingInterceptor : DbCommandInterceptor
+    {
+        private int _count;
+
+        public int Count => Volatile.Read(ref _count);
+
+        public void Reset() => Interlocked.Exchange(ref _count, 0);
+
+        public override ValueTask<DbDataReader> ReaderExecutedAsync(
+            DbCommand command,
+            CommandExecutedEventData eventData,
+            DbDataReader result,
+            CancellationToken cancellationToken = default
+        )
+        {
+            CountIndexLoad(command);
+            return ValueTask.FromResult(result);
+        }
+
+        public override DbDataReader ReaderExecuted(
+            DbCommand command,
+            CommandExecutedEventData eventData,
+            DbDataReader result
+        )
+        {
+            CountIndexLoad(command);
+            return result;
+        }
+
+        private void CountIndexLoad(DbCommand command)
+        {
+            if (IsChapterIndexProjection(command.CommandText))
+            {
+                Interlocked.Increment(ref _count);
+            }
+        }
+
+        /// <summary>
+        ///     Matches the chapter-index projection query regardless of provider quoting or
+        ///     whitespace: SQLite quotes every identifier, PostgreSQL only quotes those that need it.
+        ///     The exact four-column projection distinguishes it from full chapter entity queries.
+        /// </summary>
+        private static bool IsChapterIndexProjection(string commandText)
+        {
+            var builder = new StringBuilder(commandText.Length);
+            bool pendingSpace = false;
+            foreach (char character in commandText)
+            {
+                if (char.IsWhiteSpace(character))
+                {
+                    pendingSpace = builder.Length > 0;
+                    continue;
+                }
+
+                if (character is '"' or '`' or '[' or ']')
+                {
+                    continue;
+                }
+
+                if (pendingSpace)
+                {
+                    builder.Append(' ');
+                    pendingSpace = false;
+                }
+
+                builder.Append(char.ToLowerInvariant(character));
+            }
+
+            string normalized = builder.ToString();
+            return ChapterIndexProjectionPattern.IsMatch(normalized)
+                && normalized.Contains("join mangaseries", StringComparison.Ordinal)
+                && normalized.Contains("libraryid", StringComparison.Ordinal);
+        }
+
+        private static readonly Regex ChapterIndexProjectionPattern = new(
+            @"^select (?:[a-z_][a-z0-9_]*\.)?id, (?:[a-z_][a-z0-9_]*\.)?mangaid, (?:[a-z_][a-z0-9_]*\.)?relativepath, (?:[a-z_][a-z0-9_]*\.)?filename from (?:[a-z_][a-z0-9_]*\.)?chapters ",
+            RegexOptions.CultureInvariant
+        );
     }
 
     private static void CreateCbz(string path, params (string Name, byte[] Content)[] entries)
