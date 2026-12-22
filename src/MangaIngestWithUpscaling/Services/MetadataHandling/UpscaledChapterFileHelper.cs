@@ -620,11 +620,23 @@ public static class UpscaledChapterFileHelper
 
             // TryDeleteDuplicateFile always invalidates the snapshot it is handed after a
             // verified deletion. When a caller asked to preserve the working snapshot on
-            // verified success, hand the delete an independent copy at the same version baseline
-            // so the working instance remains current for the following metadata ensure.
-            OriginalArchiveIndex deleteOriginals = preserveProtectedOriginalsOnVerifiedSuccess
-                ? originals.WithEntries(originals.Entries)
-                : originals;
+            // verified success, hand the delete an independent O(1) clone at the same version
+            // baseline so the working instance remains current for the following metadata ensure.
+            // Otherwise capture the post-delete replacement clone now, while the working snapshot
+            // is still current, so the refresh below swaps in a non-stale instance without a
+            // full entry rebuild (a clone taken after the boundary's invalidation would inherit
+            // the stale flag).
+            OriginalArchiveIndex deleteOriginals;
+            OriginalArchiveIndex? postDeleteReplacement = null;
+            if (preserveProtectedOriginalsOnVerifiedSuccess)
+            {
+                deleteOriginals = originals.Clone();
+            }
+            else
+            {
+                deleteOriginals = originals;
+                postDeleteReplacement = originals.Clone();
+            }
             string duplicateRoot = upscaledRoot ?? sourceRoot ?? libraryRoots[0];
             if (
                 !ArchiveMutationBoundary.TryDeleteDuplicateFile(
@@ -661,7 +673,7 @@ public static class UpscaledChapterFileHelper
             if (!preserveProtectedOriginalsOnVerifiedSuccess)
             {
                 InvalidateMutationIndexes(originals, previousOriginals);
-                originals = originals.WithEntries(originals.Entries);
+                originals = postDeleteReplacement!;
                 previousOriginals = null;
             }
 
@@ -2001,7 +2013,16 @@ public static class UpscaledChapterFileHelper
             }
 
             OriginalArchiveIndex? index = protectedOriginals;
-            if (freshOriginalsLoader is not null)
+            // A supplied snapshot that already validates under the held batch (complete,
+            // non-stale, version-current and root-covering) is exactly as trustworthy as a fresh
+            // load: the version baseline proves no completed mutation epoch landed underneath it.
+            // Skip the loader in that case so per-chapter flows reuse one validated snapshot
+            // instead of rebuilding the full library index per chapter; a stale, incomplete or
+            // uncovered supplied snapshot still falls through to the fresh load.
+            bool suppliedSnapshotUsable =
+                index is not null
+                && IsUsableVersionedIndex(index, libraryRoots, out _, heldLibraryBatch);
+            if (!suppliedSnapshotUsable && freshOriginalsLoader is not null)
             {
                 Task<OriginalArchiveIndex>? loadTask;
                 try
