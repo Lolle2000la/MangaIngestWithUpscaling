@@ -224,7 +224,11 @@ public class RenameUpscaledChaptersSeriesTask : BaseTask, IChapterTask
                     );
                 },
                 logger,
-                cancellationToken
+                cancellationToken,
+                // The pre-flight snapshot was just loaded from the same library object the loader
+                // closure would re-read, so reusing it under the held gate loses no detection; a
+                // stale or uncovered snapshot still reloads through the supplied loader.
+                reuseValidatedSnapshot: true
             );
         if (acquiredPreflightSession is null)
         {
