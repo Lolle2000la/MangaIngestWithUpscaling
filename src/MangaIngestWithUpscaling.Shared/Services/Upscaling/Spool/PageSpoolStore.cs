@@ -240,8 +240,9 @@ public sealed class PageSpoolStore
     /// <summary>
     ///     Moves a written temp file into place, journals it and updates the accounting, all under the
     ///     attempt commit gate. Re-committing identical bytes yields
-    ///     <see cref="PageSpoolCommitResult.Duplicate"/> (the temp carries no new bytes); changed
-    ///     bytes replace the page and the journal keeps the last record per index.
+    ///     <see cref="PageSpoolCommitResult.Duplicate"/> and removes the temp (the page already holds
+    ///     those bytes); changed bytes replace the page and the journal keeps the last record per
+    ///     index.
     /// </summary>
     public PageSpoolCommitResult CommitPage(
         PageSpoolAttempt attempt,
@@ -311,6 +312,9 @@ public sealed class PageSpoolStore
                     && new FileInfo(pagePath).Length == length
                 )
                 {
+                    // The temp holds bytes the page already has: neither the duplicate return nor
+                    // the unjournaled-page repair below consumes it, so drop it instead of leaking it.
+                    PageSpoolFileIo.TryDelete(tempPath);
                     if (attempt.Completed.Contains(pageIndex))
                     {
                         return PageSpoolCommitResult.Duplicate;
@@ -418,6 +422,10 @@ public sealed class PageSpoolStore
             PageSpoolCommitResult result = CommitPage(attempt, pageIndex, tempPath, maxBytes);
             if (result is PageSpoolCommitResult.Committed or PageSpoolCommitResult.Duplicate)
             {
+                // A moved commit consumes the temp, and CommitPage already drops it on a duplicate
+                // or journal-repair commit; delete defensively since this call owns the temp. The
+                // original source is only deleted when it was not moved into the temp.
+                PageSpoolFileIo.TryDelete(tempPath);
                 if (deleteSource && !movedSource)
                 {
                     PageSpoolFileIo.TryDelete(sourceFilePath);

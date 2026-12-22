@@ -340,6 +340,95 @@ public class PageSpoolStoreTests
     }
 
     [Fact]
+    public void CommitPage_DuplicateIdenticalBytes_DeletesTempAndKeepsOneJournalRecord()
+    {
+        using var env = new SpoolTestEnvironment();
+        PageSpoolAttempt attempt = env.Store.OpenOrAdopt(SpoolTestEnvironment.Request());
+        Assert.Equal(
+            PageSpoolCommitResult.Committed,
+            SpoolTestEnvironment.Commit(env.Store, attempt, 0, [1, 2, 3])
+        );
+
+        string tempPath = WriteTemp(env.Store, attempt, 0, [1, 2, 3]);
+        Assert.True(File.Exists(tempPath));
+
+        Assert.Equal(
+            PageSpoolCommitResult.Duplicate,
+            env.Store.CommitPage(attempt, 0, tempPath, maxBytes: 0)
+        );
+
+        Assert.False(File.Exists(tempPath));
+        Assert.Empty(Directory.EnumerateFiles(attempt.PagesDirectory, "*.tmp*"));
+        Assert.Single(File.ReadAllLines(attempt.JournalPath));
+        Assert.Equal([0], attempt.Completed.ToArray());
+        Assert.Equal(3, attempt.TotalBytes);
+    }
+
+    [Fact]
+    public void CommitPage_UnjournaledIdenticalPage_RepairsOnceAndDeletesTemp()
+    {
+        using var env = new SpoolTestEnvironment();
+        PageSpoolAttempt attempt = env.Store.OpenOrAdopt(SpoolTestEnvironment.Request());
+
+        // A crash between the move into place and the journal append leaves the page file on disk
+        // with no journal record naming it.
+        File.WriteAllBytes(attempt.PagePath(0), [5, 6, 7]);
+
+        string tempPath = WriteTemp(env.Store, attempt, 0, [5, 6, 7]);
+        Assert.Equal(
+            PageSpoolCommitResult.Committed,
+            env.Store.CommitPage(attempt, 0, tempPath, maxBytes: 0)
+        );
+
+        Assert.False(File.Exists(tempPath));
+        Assert.Empty(Directory.EnumerateFiles(attempt.PagesDirectory, "*.tmp*"));
+        Assert.Equal([0], attempt.Completed.ToArray());
+        Assert.Equal(3, attempt.TotalBytes);
+        Assert.Single(File.ReadAllLines(attempt.JournalPath));
+
+        // A later identical commit is a duplicate: no second journal record and no temp left.
+        string duplicateTemp = WriteTemp(env.Store, attempt, 0, [5, 6, 7]);
+        Assert.Equal(
+            PageSpoolCommitResult.Duplicate,
+            env.Store.CommitPage(attempt, 0, duplicateTemp, maxBytes: 0)
+        );
+        Assert.False(File.Exists(duplicateTemp));
+        Assert.Single(File.ReadAllLines(attempt.JournalPath));
+        Assert.Equal(3, attempt.TotalBytes);
+    }
+
+    [Fact]
+    public void Recovery_UnjournaledPageCommit_LeavesNoOrphanTempAndJournalsOnce()
+    {
+        using var env = new SpoolTestEnvironment();
+        PageSpoolAttempt attempt = env.Store.OpenOrAdopt(SpoolTestEnvironment.Request());
+        Assert.Equal(
+            PageSpoolCommitResult.Committed,
+            SpoolTestEnvironment.Commit(env.Store, attempt, 0, [1])
+        );
+        env.Store.CloseAttempt(attempt, PageSpoolState.Committed);
+
+        // The crashed writer had moved page 1 into place but died before journalling it.
+        File.WriteAllBytes(attempt.PagePath(1), [2, 3]);
+
+        PageSpoolStore later = env.NewStore();
+        PageSpoolAttempt adopted = later.OpenOrAdopt(SpoolTestEnvironment.Request());
+        Assert.Equal([0], adopted.Completed.ToArray());
+
+        string tempPath = WriteTemp(later, adopted, 1, [2, 3]);
+        Assert.Equal(
+            PageSpoolCommitResult.Committed,
+            later.CommitPage(adopted, 1, tempPath, maxBytes: 0)
+        );
+
+        Assert.False(File.Exists(tempPath));
+        Assert.Empty(Directory.EnumerateFiles(adopted.PagesDirectory, "*.tmp*"));
+        Assert.Equal([0, 1], adopted.Completed.OrderBy(i => i).ToArray());
+        Assert.Equal(2, File.ReadAllLines(adopted.JournalPath).Length);
+        Assert.Equal(new byte[] { 2, 3 }, File.ReadAllBytes(adopted.PagePath(1)));
+    }
+
+    [Fact]
     public void CommitPage_ConcurrentCommits_SerializeIntoOneJournal()
     {
         using var env = new SpoolTestEnvironment();
@@ -405,6 +494,102 @@ public class PageSpoolStoreTests
             0,
             source,
             deleteSource: true,
+            maxBytes: 0,
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.Equal(PageSpoolCommitResult.OverBudget, result);
+        Assert.True(File.Exists(source));
+        Assert.Equal(50, new FileInfo(source).Length);
+        Assert.Empty(Directory.EnumerateFiles(attempt.PagesDirectory, "*.tmp*"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ImportPageAsync_DuplicateIdenticalBytes_DeletesTempAndHonoursDeleteSource(
+        bool deleteSource
+    )
+    {
+        using var env = new SpoolTestEnvironment();
+        PageSpoolAttempt attempt = env.Store.OpenOrAdopt(SpoolTestEnvironment.Request());
+        string first = Path.Combine(env.Root, "first-page.bin");
+        await File.WriteAllBytesAsync(first, [7, 7], TestContext.Current.CancellationToken);
+        Assert.Equal(
+            PageSpoolCommitResult.Committed,
+            await env.Store.ImportPageAsync(
+                attempt,
+                0,
+                first,
+                deleteSource,
+                maxBytes: 0,
+                TestContext.Current.CancellationToken
+            )
+        );
+
+        string second = Path.Combine(env.Root, "second-page.bin");
+        await File.WriteAllBytesAsync(second, [7, 7], TestContext.Current.CancellationToken);
+        PageSpoolCommitResult result = await env.Store.ImportPageAsync(
+            attempt,
+            0,
+            second,
+            deleteSource,
+            maxBytes: 0,
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.Equal(PageSpoolCommitResult.Duplicate, result);
+        Assert.Equal(!deleteSource, File.Exists(second));
+        Assert.Empty(Directory.EnumerateFiles(attempt.PagesDirectory, "*.tmp*"));
+        Assert.Equal([0], attempt.Completed.ToArray());
+        Assert.Single(File.ReadAllLines(attempt.JournalPath));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ImportPageAsync_UnjournaledIdenticalPage_RepairsAndDeletesTemp(
+        bool deleteSource
+    )
+    {
+        using var env = new SpoolTestEnvironment();
+        PageSpoolAttempt attempt = env.Store.OpenOrAdopt(SpoolTestEnvironment.Request());
+        File.WriteAllBytes(attempt.PagePath(0), [4, 4]);
+
+        string source = Path.Combine(env.Root, "external-page.bin");
+        await File.WriteAllBytesAsync(source, [4, 4], TestContext.Current.CancellationToken);
+        PageSpoolCommitResult result = await env.Store.ImportPageAsync(
+            attempt,
+            0,
+            source,
+            deleteSource,
+            maxBytes: 0,
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.Equal(PageSpoolCommitResult.Committed, result);
+        Assert.Equal(!deleteSource, File.Exists(source));
+        Assert.Empty(Directory.EnumerateFiles(attempt.PagesDirectory, "*.tmp*"));
+        Assert.Equal([0], attempt.Completed.ToArray());
+        Assert.Single(File.ReadAllLines(attempt.JournalPath));
+        Assert.Equal(2, attempt.TotalBytes);
+    }
+
+    [Fact]
+    public async Task ImportPageAsync_OverBudgetWithDeleteSourceFalse_KeepsSourceAndDropsTemp()
+    {
+        using var env = new SpoolTestEnvironment();
+        PageSpoolAttempt attempt = env.Store.OpenOrAdopt(
+            SpoolTestEnvironment.Request(maxTaskBytes: 10)
+        );
+        string source = Path.Combine(env.Root, "external-page.bin");
+        await File.WriteAllBytesAsync(source, new byte[50], TestContext.Current.CancellationToken);
+
+        PageSpoolCommitResult result = await env.Store.ImportPageAsync(
+            attempt,
+            0,
+            source,
+            deleteSource: false,
             maxBytes: 0,
             TestContext.Current.CancellationToken
         );
@@ -488,6 +673,18 @@ public class PageSpoolStoreTests
                 .Select(attempt => attempt!.Directory)
                 .Distinct()
         );
+    }
+
+    private static string WriteTemp(
+        PageSpoolStore store,
+        PageSpoolAttempt attempt,
+        int pageIndex,
+        byte[] content
+    )
+    {
+        using FileStream stream = store.BeginPageWrite(attempt, pageIndex, out string tempPath);
+        stream.Write(content);
+        return tempPath;
     }
 
     private static void WriteManifest(string attemptDir, int schemaVersion)

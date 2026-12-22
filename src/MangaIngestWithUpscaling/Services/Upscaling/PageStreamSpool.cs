@@ -452,8 +452,9 @@ public sealed class PageStreamSpool : IPageSpoolStore
                     return CommitPageResult.Committed;
 
                 case PageSpoolCommitResult.Duplicate:
-                    // A byte-identical re-upload: the page is already durable and the temp carries
-                    // no new bytes, so it is ours to remove. The upload is idempotent.
+                    // A byte-identical re-upload: the page is already durable and the store already
+                    // removed the temp (it carried no new bytes); deleting here is harmless. The
+                    // upload is idempotent.
                     DeleteTempFile(tempPath);
                     session.LastTouchedUtc = DateTime.UtcNow;
                     return CommitPageResult.Committed;

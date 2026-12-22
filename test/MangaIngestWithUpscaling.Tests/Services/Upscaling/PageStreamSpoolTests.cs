@@ -475,7 +475,7 @@ public class PageStreamSpoolTests : IDisposable
             }
 
             // A byte-identical re-upload is reported as Committed (the store calls it Duplicate and
-            // leaves the temp for us to delete), so the worker's retry is a no-op, not an error.
+            // removes the temp), so the worker's retry is a no-op, not an error.
             Assert.Equal(
                 CommitPageResult.Committed,
                 _spool.TryCommitPage(session, "identity", "engine", 0, temp)
