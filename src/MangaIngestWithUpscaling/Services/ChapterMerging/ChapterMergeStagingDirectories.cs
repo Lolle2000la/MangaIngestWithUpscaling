@@ -1,3 +1,5 @@
+using MangaIngestWithUpscaling.Helpers;
+using MangaIngestWithUpscaling.Shared.Helpers;
 using Microsoft.Extensions.Logging;
 
 namespace MangaIngestWithUpscaling.Services.ChapterMerging;
@@ -10,14 +12,26 @@ internal static class ChapterMergeStagingDirectories
 {
     /// <summary>
     ///     Creates <paramref name="directory" /> (and any missing ancestors) and records each
-    ///     directory it actually created, in creation order (shallowest first).
+    ///     directory it actually created that is strictly below an allowed root, in creation order
+    ///     (shallowest first). Configured/library roots and their ancestors are never recorded, so
+    ///     they can never be removed by cleanup.
     /// </summary>
-    public static void CreateDirectoryTracked(string directory, List<string> createdDirectories)
+    public static void CreateDirectoryTracked(
+        string directory,
+        List<string> createdDirectories,
+        IEnumerable<string?>? allowedRoots = null
+    )
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(directory);
+        ArgumentNullException.ThrowIfNull(createdDirectories);
         string fullPath = Path.GetFullPath(directory);
+        string[] roots = NormalizeAllowedRoots(allowedRoots);
+        bool filterToRoots = allowedRoots is not null;
         var missing = new List<string>();
         string? current = fullPath;
-        while (!string.IsNullOrEmpty(current) && !EntryExists(current))
+        while (
+            !string.IsNullOrEmpty(current) && !ChapterMergeStagingDirectories.EntryExists(current)
+        )
         {
             missing.Add(current);
             string? parent = Path.GetDirectoryName(current);
@@ -37,18 +51,25 @@ internal static class ChapterMergeStagingDirectories
         for (int i = missing.Count - 1; i >= 0; i--)
         {
             Directory.CreateDirectory(missing[i]);
-            createdDirectories.Add(missing[i]);
+            if (IsRecordableDirectory(missing[i], roots, filterToRoots))
+            {
+                createdDirectories.Add(missing[i]);
+            }
         }
     }
 
     /// <summary>
     ///     Best-effort removal of directories created by a staging phase: deepest-first and only
-    ///     when empty, so a published or concurrently populated directory is preserved. A failure
-    ///     is logged and never masks the original refusal or failure.
+    ///     when empty and link-free, so a published or concurrently populated directory is
+    ///     preserved. Invalid, relative, volume-root, symlinked and (when
+    ///     <paramref name="allowedRoots" /> is supplied) out-of-root directories are ignored;
+    ///     configured/library roots themselves and their ancestors are never removed. A failure is
+    ///     logged and never masks the original refusal or failure.
     /// </summary>
     public static void TryRemoveCreatedEmptyDirectories(
         IEnumerable<string>? createdDirectories,
-        ILogger? logger = null
+        ILogger? logger = null,
+        IEnumerable<string?>? allowedRoots = null
     )
     {
         if (createdDirectories is null)
@@ -56,16 +77,67 @@ internal static class ChapterMergeStagingDirectories
             return;
         }
 
-        foreach (string directory in createdDirectories.Reverse())
+        string[] roots = NormalizeAllowedRoots(allowedRoots);
+        bool filterToRoots = allowedRoots is not null;
+        var candidates = new List<string>();
+        var seen = new HashSet<string>(
+            OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal
+        );
+        foreach (string? directory in createdDirectories)
         {
-            if (string.IsNullOrWhiteSpace(directory))
+            if (
+                string.IsNullOrWhiteSpace(directory)
+                || !Path.IsPathFullyQualified(directory)
+                || !PhysicalPathResolver.TryNormalizeFullPath(directory, out string normalized)
+                || ChapterMergeRootRules.IsVolumeRoot(normalized)
+            )
             {
                 continue;
             }
 
+            if (filterToRoots)
+            {
+                if (roots.Length == 0)
+                {
+                    continue;
+                }
+
+                if (
+                    !roots.Any(root =>
+                        ArchiveFileSafety.IsStrictlyUnderDirectoryBothWays(normalized, root)
+                    )
+                )
+                {
+                    continue;
+                }
+            }
+
+            if (seen.Add(normalized))
+            {
+                candidates.Add(normalized);
+            }
+        }
+
+        // A child path is always longer than its parent, so longest-first is deepest-first and a
+        // parent created together with its child can be removed once its child is gone.
+        candidates.Sort(
+            (left, right) =>
+            {
+                int byLength = right.Length.CompareTo(left.Length);
+                return byLength != 0 ? byLength : StringComparer.Ordinal.Compare(left, right);
+            }
+        );
+        foreach (string directory in candidates)
+        {
             try
             {
-                if (!Directory.Exists(directory))
+                var info = new DirectoryInfo(directory);
+                if (info.LinkTarget is not null)
+                {
+                    continue;
+                }
+
+                if (!info.Exists)
                 {
                     continue;
                 }
@@ -86,6 +158,99 @@ internal static class ChapterMergeStagingDirectories
                 );
             }
         }
+    }
+
+    /// <summary>
+    ///     Returns the normalized, deduplicated union of recorded created directories ordered
+    ///     shallowest first, so sibling journals can share the directories staging created once.
+    /// </summary>
+    internal static List<string> MergeTrackedDirectories(IEnumerable<string?>? directories)
+    {
+        var merged = new List<string>();
+        if (directories is null)
+        {
+            return merged;
+        }
+
+        var seen = new HashSet<string>(
+            OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal
+        );
+        foreach (string? directory in directories)
+        {
+            if (string.IsNullOrWhiteSpace(directory))
+            {
+                continue;
+            }
+
+            if (!Path.IsPathFullyQualified(directory))
+            {
+                continue;
+            }
+
+            string normalized = PhysicalPathResolver.TryNormalizeFullPath(
+                directory,
+                out string fullPath
+            )
+                ? fullPath
+                : directory;
+            if (seen.Add(normalized))
+            {
+                merged.Add(normalized);
+            }
+        }
+
+        merged.Sort(
+            (left, right) =>
+            {
+                int byLength = left.Length.CompareTo(right.Length);
+                return byLength != 0 ? byLength : StringComparer.Ordinal.Compare(left, right);
+            }
+        );
+        return merged;
+    }
+
+    private static string[] NormalizeAllowedRoots(IEnumerable<string?>? allowedRoots)
+    {
+        if (allowedRoots is null)
+        {
+            return [];
+        }
+
+        var roots = new List<string>();
+        foreach (string? root in allowedRoots)
+        {
+            if (
+                ChapterMergeRootRules.TryNormalizeRoot(root, out string normalized)
+                && !roots.Any(existing => ArchiveFileSafety.RootsAreSame(existing, normalized))
+            )
+            {
+                roots.Add(normalized);
+            }
+        }
+
+        return roots.ToArray();
+    }
+
+    private static bool IsRecordableDirectory(
+        string path,
+        string[] allowedRoots,
+        bool filterToRoots
+    )
+    {
+        if (ChapterMergeRootRules.IsVolumeRoot(path))
+        {
+            return false;
+        }
+
+        if (!filterToRoots)
+        {
+            return true;
+        }
+
+        return allowedRoots.Length > 0
+            && allowedRoots.Any(root =>
+                ArchiveFileSafety.IsStrictlyUnderDirectoryBothWays(path, root)
+            );
     }
 
     private static bool EntryExists(string path)

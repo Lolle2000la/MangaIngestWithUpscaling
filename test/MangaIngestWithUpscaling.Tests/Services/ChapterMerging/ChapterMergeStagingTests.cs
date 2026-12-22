@@ -601,6 +601,191 @@ public class ChapterMergeStagingTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
+    public async Task PrePublishFailureAfterJournalWrite_WithCreatedDirectories_RollsBackAndRemovesCreatedDirectories()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string sourceDir = Path.Combine(_notUpscaledRoot, "Source Series");
+        string sourcePath = Path.Combine(sourceDir, "Chapter 20.1.cbz");
+        CreateCbz(sourcePath, "0001.png");
+        byte[] sourceBefore = await File.ReadAllBytesAsync(sourcePath, ct);
+        string preExistingNormal = Path.Combine(_notUpscaledRoot, "Existing Series");
+        Directory.CreateDirectory(preExistingNormal);
+        string preExistingNormalFile = Path.Combine(preExistingNormal, "keep.txt");
+        await File.WriteAllTextAsync(preExistingNormalFile, "pre-existing-normal", ct);
+        string preExistingUpscaled = Path.Combine(_upscaledRoot, "Existing Series");
+        Directory.CreateDirectory(preExistingUpscaled);
+        string preExistingUpscaledFile = Path.Combine(preExistingUpscaled, "keep.txt");
+        await File.WriteAllTextAsync(preExistingUpscaledFile, "pre-existing-upscaled", ct);
+        string targetParent = Path.Combine(_notUpscaledRoot, "New Series");
+        string targetDir = Path.Combine(targetParent, "Nested");
+        string targetPath = Path.Combine(targetDir, "Chapter 20.cbz");
+        string upscaledParent = Path.Combine(_upscaledRoot, "New Series");
+        string upscaledTargetDir = Path.Combine(upscaledParent, "Nested");
+        string targetRelative = Path.Combine("New Series", "Nested", "Chapter 20.cbz");
+        string upscaledTargetPath = Path.Combine(_upscaledRoot, targetRelative);
+
+        OriginalArchiveIndex index = OriginalArchiveIndex.FromEntries(
+            [],
+            libraryRoots: [_notUpscaledRoot, _upscaledRoot]
+        );
+        using LibraryMutationSession session = LibraryMutationSession.Acquire(
+            [_notUpscaledRoot, _upscaledRoot],
+            index
+        );
+        ChapterMergeWriteRequest request = CreateWriterRequest(
+            _notUpscaledRoot,
+            _upscaledRoot,
+            session,
+            sourcePath,
+            targetPath,
+            upscaledTargetPath,
+            targetRelative
+        );
+
+        bool hookInvoked = false;
+        bool journalExistedAtHook = false;
+        using (
+            ChapterMergeJournaledWriter.BeginAfterJournaledSourcePreflightHookForTest(r =>
+            {
+                if (hookInvoked)
+                {
+                    return;
+                }
+
+                hookInvoked = true;
+                journalExistedAtHook = File.Exists(
+                    ChapterMergeJournal.GetJournalPath(r.TargetFullPath, r.OperationId)
+                );
+                throw new IOException("injected pre-publish failure after journal write");
+            })
+        )
+        {
+            InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(
+                () =>
+                    ChapterMergeJournaledWriter.WriteAsync(
+                        request,
+                        new NoOpMetadataService(),
+                        NullLogger.Instance,
+                        ct
+                    )
+            );
+            Assert.Contains(
+                "injected pre-publish failure after journal write",
+                error.Message,
+                StringComparison.Ordinal
+            );
+        }
+
+        Assert.True(hookInvoked);
+        Assert.True(journalExistedAtHook);
+        Assert.False(File.Exists(targetPath));
+        Assert.False(Directory.Exists(targetDir));
+        Assert.False(Directory.Exists(targetParent));
+        Assert.False(Directory.Exists(upscaledTargetDir));
+        Assert.False(Directory.Exists(upscaledParent));
+        Assert.True(Directory.Exists(preExistingNormal));
+        Assert.Equal("pre-existing-normal", await File.ReadAllTextAsync(preExistingNormalFile, ct));
+        Assert.True(Directory.Exists(preExistingUpscaled));
+        Assert.Equal(
+            "pre-existing-upscaled",
+            await File.ReadAllTextAsync(preExistingUpscaledFile, ct)
+        );
+        Assert.Equal(sourceBefore, await File.ReadAllBytesAsync(sourcePath, ct));
+        Assert.True(Directory.Exists(sourceDir));
+        Assert.True(Directory.Exists(_notUpscaledRoot));
+        Assert.True(Directory.Exists(_upscaledRoot));
+        Assert.Empty(ChapterMergeJournal.EnumerateJournalFiles(_notUpscaledRoot));
+        Assert.Empty(ChapterMergeJournal.EnumerateJournalFiles(_upscaledRoot));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task PrePublishCancellationAfterJournalWrite_WithCreatedDirectories_RollsBackAndRemovesCreatedDirectories()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string sourceDir = Path.Combine(_notUpscaledRoot, "Source Series");
+        string sourcePath = Path.Combine(sourceDir, "Chapter 20.1.cbz");
+        CreateCbz(sourcePath, "0001.png");
+        byte[] sourceBefore = await File.ReadAllBytesAsync(sourcePath, ct);
+        string preExistingNormal = Path.Combine(_notUpscaledRoot, "Existing Series");
+        Directory.CreateDirectory(preExistingNormal);
+        string preExistingNormalFile = Path.Combine(preExistingNormal, "keep.txt");
+        await File.WriteAllTextAsync(preExistingNormalFile, "pre-existing-normal", ct);
+        string targetParent = Path.Combine(_notUpscaledRoot, "New Series");
+        string targetDir = Path.Combine(targetParent, "Nested");
+        string targetPath = Path.Combine(targetDir, "Chapter 20.cbz");
+        string upscaledParent = Path.Combine(_upscaledRoot, "New Series");
+        string upscaledTargetDir = Path.Combine(upscaledParent, "Nested");
+        string targetRelative = Path.Combine("New Series", "Nested", "Chapter 20.cbz");
+        string upscaledTargetPath = Path.Combine(_upscaledRoot, targetRelative);
+
+        OriginalArchiveIndex index = OriginalArchiveIndex.FromEntries(
+            [],
+            libraryRoots: [_notUpscaledRoot, _upscaledRoot]
+        );
+        using LibraryMutationSession session = LibraryMutationSession.Acquire(
+            [_notUpscaledRoot, _upscaledRoot],
+            index
+        );
+        ChapterMergeWriteRequest request = CreateWriterRequest(
+            _notUpscaledRoot,
+            _upscaledRoot,
+            session,
+            sourcePath,
+            targetPath,
+            upscaledTargetPath,
+            targetRelative
+        );
+
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        bool hookInvoked = false;
+        bool journalExistedAtHook = false;
+        using (
+            ChapterMergeJournaledWriter.BeginAfterJournaledSourcePreflightHookForTest(r =>
+            {
+                if (hookInvoked)
+                {
+                    return;
+                }
+
+                hookInvoked = true;
+                journalExistedAtHook = File.Exists(
+                    ChapterMergeJournal.GetJournalPath(r.TargetFullPath, r.OperationId)
+                );
+                cancellation.Cancel();
+                cancellation.Token.ThrowIfCancellationRequested();
+            })
+        )
+        {
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                ChapterMergeJournaledWriter.WriteAsync(
+                    request,
+                    new NoOpMetadataService(),
+                    NullLogger.Instance,
+                    cancellation.Token
+                )
+            );
+        }
+
+        Assert.True(hookInvoked);
+        Assert.True(journalExistedAtHook);
+        Assert.False(File.Exists(targetPath));
+        Assert.False(Directory.Exists(targetDir));
+        Assert.False(Directory.Exists(targetParent));
+        Assert.False(Directory.Exists(upscaledTargetDir));
+        Assert.False(Directory.Exists(upscaledParent));
+        Assert.True(Directory.Exists(preExistingNormal));
+        Assert.Equal("pre-existing-normal", await File.ReadAllTextAsync(preExistingNormalFile, ct));
+        Assert.Equal(sourceBefore, await File.ReadAllBytesAsync(sourcePath, ct));
+        Assert.True(Directory.Exists(sourceDir));
+        Assert.True(Directory.Exists(_notUpscaledRoot));
+        Assert.True(Directory.Exists(_upscaledRoot));
+        Assert.Empty(ChapterMergeJournal.EnumerateJournalFiles(_notUpscaledRoot));
+        Assert.Empty(ChapterMergeJournal.EnumerateJournalFiles(_upscaledRoot));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
     public async Task FaultAfterJournalWrite_RollsBackJournalAndStagedTemp_ThenRerunMerges()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
