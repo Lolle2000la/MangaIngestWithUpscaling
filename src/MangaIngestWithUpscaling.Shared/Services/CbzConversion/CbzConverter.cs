@@ -15,6 +15,7 @@ public class CbzConverter(
     ILogger<CbzConverter> logger
 ) : ICbzConverter
 {
+    /// <inheritdoc/>
     public FoundChapter ConvertToCbz(FoundChapter chapter, string foundIn)
     {
         if (chapter.StorageType == ChapterStorageType.Cbz)
@@ -53,21 +54,65 @@ public class CbzConverter(
     }
 
     /// <inheritdoc/>
+    public StagedCbzRewrite? TryStageConvertToCbz(
+        FoundChapter chapter,
+        string foundIn,
+        CancellationToken cancellationToken = default
+    )
+    {
+        if (chapter.StorageType != ChapterStorageType.Folder)
+        {
+            return null;
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        var targetPath = Path.Combine(foundIn, chapter.RelativePath);
+        var cbzPath = Path.Combine(foundIn, $"{chapter.RelativePath}.cbz");
+        AtomicFileReplacement replacement = AtomicFileReplacement.Begin(cbzPath, "to-cbz", logger);
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            CreateCbzWithCorrectedExtensions(targetPath, replacement.TempPath);
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+        catch
+        {
+            replacement.Dispose();
+            throw;
+        }
+
+        return new StagedCbzRewrite(replacement, fileSystem, changed: true);
+    }
+
+    /// <inheritdoc/>
     public bool FixImageExtensionsInCbz(string cbzPath)
     {
         if (!File.Exists(cbzPath))
             throw new FileNotFoundException(localizer["Error_CbzFileNotFound", cbzPath]);
 
-        var tempExtractDir = Path.Combine(Path.GetTempPath(), $"cbz_fix_{Guid.NewGuid()}");
-
-        // Built beside the chapter so publishing is a rename; AtomicFileReplacement also sweeps stale
-        // temps here and publishes through IFileSystem, which applies the configured owner.
         using var chapterLock = ChapterArchiveWriteGate.Acquire(cbzPath);
-        using AtomicFileReplacement replacement = AtomicFileReplacement.Begin(
-            cbzPath,
-            "extfix",
-            logger
-        );
+        using StagedCbzRewrite? staged = TryStageImageExtensionFix(cbzPath);
+        if (staged is null || !staged.Changed)
+        {
+            return false;
+        }
+
+        staged.Publish();
+        return true;
+    }
+
+    /// <inheritdoc/>
+    public StagedCbzRewrite? TryStageImageExtensionFix(
+        string cbzPath,
+        CancellationToken cancellationToken = default
+    )
+    {
+        if (!File.Exists(cbzPath))
+            throw new FileNotFoundException(localizer["Error_CbzFileNotFound", cbzPath]);
+
+        cancellationToken.ThrowIfCancellationRequested();
+        var tempExtractDir = Path.Combine(Path.GetTempPath(), $"cbz_fix_{Guid.NewGuid()}");
+        AtomicFileReplacement? replacement = null;
 
         try
         {
@@ -75,6 +120,7 @@ public class CbzConverter(
             // letting Directory.CreateDirectory honour the process umask.
             DirectoryPermissions.CreateDirectoryRestricted(tempExtractDir);
             ZipFile.ExtractToDirectory(cbzPath, tempExtractDir);
+            cancellationToken.ThrowIfCancellationRequested();
 
             // Check if any extensions need fixing
             bool anyCorrections = false;
@@ -86,6 +132,7 @@ public class CbzConverter(
                 )
             )
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 var currentExtension = Path.GetExtension(filePath);
 
                 // Skip non-image files
@@ -121,18 +168,32 @@ public class CbzConverter(
                 }
             }
 
-            // If corrections were made, repackage the CBZ
-            if (anyCorrections)
-            {
-                // Create new CBZ from corrected files
-                ZipFile.CreateFromDirectory(tempExtractDir, replacement.TempPath);
+            cancellationToken.ThrowIfCancellationRequested();
 
-                // Rename rather than delete-and-replace, so a reader holding the chapter open keeps a
-                // complete archive; Dispose removes the temp if the publish throws.
-                replacement.Commit(fileSystem);
+            // If corrections were made, repackage the CBZ beside the chapter so publishing is a
+            // rename; AtomicFileReplacement also sweeps stale temps here and publishes through
+            // IFileSystem, which applies the configured owner.
+            if (!anyCorrections)
+            {
+                return new StagedCbzRewrite(null, fileSystem, changed: false);
             }
 
-            return anyCorrections;
+            replacement = AtomicFileReplacement.Begin(cbzPath, "extfix", logger);
+            try
+            {
+                ZipFile.CreateFromDirectory(tempExtractDir, replacement.TempPath);
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+            catch
+            {
+                replacement.Dispose();
+                replacement = null;
+                throw;
+            }
+
+            var staged = new StagedCbzRewrite(replacement, fileSystem, changed: true);
+            replacement = null;
+            return staged;
         }
         finally
         {
