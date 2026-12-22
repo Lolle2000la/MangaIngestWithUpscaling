@@ -236,6 +236,12 @@ public class RenameUpscaledChaptersSeriesTask : BaseTask, IChapterTask
 
         ArchiveDecision sourceProtection;
         ArchiveDecision targetProtection;
+        // The validated pre-flight snapshot outlives the session: disposing a LibraryMutationSession
+        // only releases its gate batch and never invalidates Index. Handing it to Apply lets the
+        // relocation reuse one load per library instead of reloading; Apply re-validates it under the
+        // gate it holds, so a snapshot that went stale in the meantime still fails closed to a fresh
+        // load.
+        OriginalArchiveIndex preflightOriginals;
         await using (LibraryMutationSession preflightSession = acquiredPreflightSession)
         {
             await using ApplicationDbContext? freshReadContext =
@@ -263,6 +269,7 @@ public class RenameUpscaledChaptersSeriesTask : BaseTask, IChapterTask
             }
 
             string? chapterUpscaledPath = chapter.UpscaledFullPath;
+            preflightOriginals = preflightSession.Index;
             sourceProtection = preflightSession.Index.Evaluate(
                 origChapterPath,
                 chapter.Id,
@@ -298,6 +305,11 @@ public class RenameUpscaledChaptersSeriesTask : BaseTask, IChapterTask
 
         var metadataChange = services.GetRequiredService<IMangaMetadataChanger>();
 
-        await metadataChange.ApplyMangaTitleToUpscaledAsync(chapter, NewTitle, origChapterPath);
+        await metadataChange.ApplyMangaTitleToUpscaledAsync(
+            chapter,
+            NewTitle,
+            origChapterPath,
+            preflightOriginals
+        );
     }
 }

@@ -174,29 +174,18 @@ public class SplitApplicationMutationGateTests : IAsyncDisposable
             upscaled: true
         );
         string root = fixture.Library.NotUpscaledLibraryPath;
-        string?[] roots = [root, fixture.Library.UpscaledLibraryPath];
         long before = MutationGateTestSupport.Version(root);
         byte[] upscaledBefore = File.ReadAllBytes(fixture.UpscaledPath!);
 
-        Task<long>? waiter = null;
+        long versionDuringEnqueue = -1;
+        int referencesDuringEnqueue = -1;
         var taskQueue = Substitute.For<ITaskQueue>();
         taskQueue
             .EnqueueAsync(Arg.Any<RepairUpscaleTask>())
             .Returns(_ =>
             {
-                waiter = Task.Run(async () =>
-                {
-                    using LibraryMutationBatch observed =
-                        await LibraryArchiveMutationGate.AcquireBatchAsync(
-                            roots,
-                            CancellationToken.None
-                        );
-                    return MutationGateTestSupport.Version(root);
-                });
-                MutationGateTestSupport
-                    .WaitForGateWaiterAsync(root, expectedReferences: 2, CancellationToken.None)
-                    .GetAwaiter()
-                    .GetResult();
+                versionDuringEnqueue = MutationGateTestSupport.Version(root);
+                referencesDuringEnqueue = LibraryArchiveMutationGate.ReferencesFor(root);
                 return Task.FromException(new InvalidOperationException("queue unavailable"));
             });
         ISplitProcessingCoordinator coordinator = Substitute.For<ISplitProcessingCoordinator>();
@@ -212,12 +201,10 @@ public class SplitApplicationMutationGateTests : IAsyncDisposable
             service.ApplySplitsAsync(fixture.Chapter.Id, 1, ct)
         );
 
-        Assert.NotNull(waiter);
-        long observedByWaiter = await waiter!.WaitAsync(TimeSpan.FromSeconds(10), ct);
-        Assert.True(
-            observedByWaiter > before,
-            "a partial failure after the mutation started must publish the version before releasing the gate"
-        );
+        // The version was published and the library gate released before the enqueue ran, so the
+        // failure still leaves the committed rewrite and exactly one version bump.
+        Assert.Equal(before + 1, versionDuringEnqueue);
+        Assert.Equal(0, referencesDuringEnqueue);
         Assert.Equal(
             ["page1_part1.png", "page1_part2.png", "page2.png"],
             ReadEntryNames(fixture.OriginalPath)
@@ -227,6 +214,92 @@ public class SplitApplicationMutationGateTests : IAsyncDisposable
         Assert.False(LibraryArchiveMutationGate.IsTracked(root));
         AssertNoTempSiblings(fixture.Library.NotUpscaledLibraryPath);
         await coordinator.DidNotReceiveWithAnyArgs().OnSplitsAppliedAsync(default, default, ct);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ApplySplitsAsync_AfterCommit_PublishesVersionAndReleasesGatesBeforeCallbacks()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        ChapterFixture fixture = await SeedScenarioAsync(
+            _dbContext,
+            "release-order",
+            upscaled: true
+        );
+        string root = fixture.Library.NotUpscaledLibraryPath;
+        long before = MutationGateTestSupport.Version(root);
+
+        int referencesDuringCommit = -1;
+        long versionDuringCommit = -1;
+        int referencesDuringEnqueue = -1;
+        long versionDuringEnqueue = -1;
+        int referencesDuringApplied = -1;
+        long versionDuringApplied = -1;
+        var fileSystem = new HookedFileSystem
+        {
+            BeforeMove = (_, destination, _) =>
+            {
+                if (!PathsAreEqual(destination, fixture.OriginalPath))
+                {
+                    return;
+                }
+
+                // Staging and the commit move run under the held library gate, before any
+                // publication or release.
+                referencesDuringCommit = LibraryArchiveMutationGate.ReferencesFor(root);
+                versionDuringCommit = MutationGateTestSupport.Version(root);
+            },
+        };
+        var taskQueue = Substitute.For<ITaskQueue>();
+        taskQueue
+            .EnqueueAsync(Arg.Any<RepairUpscaleTask>())
+            .Returns(_ =>
+            {
+                referencesDuringEnqueue = LibraryArchiveMutationGate.ReferencesFor(root);
+                versionDuringEnqueue = MutationGateTestSupport.Version(root);
+                return Task.CompletedTask;
+            });
+        ISplitProcessingCoordinator coordinator = Substitute.For<ISplitProcessingCoordinator>();
+        coordinator
+            .OnSplitsAppliedAsync(Arg.Any<int>(), Arg.Any<int>(), Arg.Any<CancellationToken>())
+            .Returns(_ =>
+            {
+                // The real coordinator notifies chapterChangedNotifier inside this callback, so
+                // the gate state recorded here covers the notifier as well.
+                referencesDuringApplied = LibraryArchiveMutationGate.ReferencesFor(root);
+                versionDuringApplied = MutationGateTestSupport.Version(root);
+                return Task.CompletedTask;
+            });
+        SplitApplicationService service = CreateService(
+            _dbContext,
+            fileSystem,
+            coordinator,
+            CreateSplitApplier(),
+            taskQueue
+        );
+
+        await service.ApplySplitsAsync(fixture.Chapter.Id, 1, ct);
+
+        // The commit ran under the held gate before the version was published...
+        Assert.True(referencesDuringCommit >= 1);
+        Assert.Equal(before, versionDuringCommit);
+        // ...and the version was published while the gate was held, before every gate was released
+        // and the post-commit callbacks ran.
+        Assert.Equal(before + 1, versionDuringEnqueue);
+        Assert.Equal(0, referencesDuringEnqueue);
+        Assert.Equal(before + 1, versionDuringApplied);
+        Assert.Equal(0, referencesDuringApplied);
+        Assert.Equal(
+            ["page1_part1.png", "page1_part2.png", "page2.png"],
+            ReadEntryNames(fixture.OriginalPath)
+        );
+        Assert.Equal(before + 1, MutationGateTestSupport.Version(root));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(root));
+        AssertNoTempSiblings(fixture.Library.NotUpscaledLibraryPath);
+        await taskQueue.Received(1).EnqueueAsync(Arg.Any<RepairUpscaleTask>());
+        await coordinator
+            .Received(1)
+            .OnSplitsAppliedAsync(fixture.Chapter.Id, 1, Arg.Any<CancellationToken>());
     }
 
     [Fact]

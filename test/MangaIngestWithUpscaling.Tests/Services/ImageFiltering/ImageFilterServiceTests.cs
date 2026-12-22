@@ -2,6 +2,7 @@ using System.IO.Compression;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Services.ImageFiltering;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
+using MangaIngestWithUpscaling.Shared.Testing;
 using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging;
 using NetVips;
@@ -141,6 +142,138 @@ public class ImageFilterServiceTests : IDisposable
         Assert.Empty(result.ErrorMessages);
         Assert.Equal(0, result.FilteredCount);
         Assert.Empty(result.FilteredImageNames);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ApplyFiltersToChapterAsync_WithMultipleMatchingImages_RewritesEachArchiveOnce()
+    {
+        // Arrange
+        byte[] blockedBytes = [0xAA, 0xBB, 0xCC, 0xDD];
+        byte[] keepBytes = CreateTestImageBytes(differentContent: true);
+        string libraryRoot = Path.Combine(_tempDir, "library-root");
+        string scratchDir = Path.Combine(_tempDir, "ingest-scratch");
+        Directory.CreateDirectory(libraryRoot);
+        Directory.CreateDirectory(scratchDir);
+        string originalCbzPath = Path.Combine(scratchDir, "chapter1.cbz");
+        string upscaledCbzPath = Path.Combine(scratchDir, "chapter1-upscaled.cbz");
+        CreateCbzWithEntries(
+            originalCbzPath,
+            ("blocked1.jpg", blockedBytes),
+            ("blocked2.jpg", blockedBytes),
+            ("blocked3.jpg", blockedBytes),
+            ("keep.jpg", keepBytes)
+        );
+        CreateCbzWithEntries(
+            upscaledCbzPath,
+            ("blocked1.jpg", blockedBytes),
+            ("blocked2.jpg", blockedBytes),
+            ("blocked3.jpg", blockedBytes),
+            ("keep.jpg", keepBytes)
+        );
+
+        var filters = new List<FilteredImage>
+        {
+            new()
+            {
+                OriginalFileName = "blocked1.jpg",
+                ContentHash = _service.CalculateContentHash(blockedBytes),
+                Library = CreateTestLibrary(),
+            },
+        };
+
+        var recordingFileSystem = new RecordingMoveFileSystem();
+        ImageFilterService service = new(
+            _mockLogger,
+            Substitute.For<IStringLocalizer<ImageFilterService>>(),
+            recordingFileSystem
+        );
+        var createdScratches = new List<string>();
+        Action<string>? previousObserver = SharedTestSeams.ScratchDirectoryObserver;
+        SharedTestSeams.ScratchDirectoryObserver = path =>
+        {
+            lock (createdScratches)
+            {
+                createdScratches.Add(path);
+            }
+        };
+
+        try
+        {
+            // Act
+            var result = await service.ApplyFiltersToChapterAsync(
+                originalCbzPath,
+                upscaledCbzPath,
+                filters,
+                new ImageFilterLibraryMutationScope
+                {
+                    Mode = ImageFilterMutationScopeMode.ScratchOutsideLibraryRoots,
+                    LibraryRoots = [libraryRoot],
+                },
+                TestContext.Current.CancellationToken
+            );
+
+            // Assert
+            Assert.Equal(3, result.FilteredCount);
+            Assert.Equal(
+                ["blocked1.jpg", "blocked2.jpg", "blocked3.jpg"],
+                result.FilteredImageNames
+            );
+            Assert.Empty(result.ErrorMessages);
+
+            // One scratch copy and one publish per archive, not one per matched image: three
+            // blocked images across two archives must produce two scratches and two moves, not six.
+            string[] scratches;
+            lock (createdScratches)
+            {
+                scratches = createdScratches.ToArray();
+            }
+
+            Assert.Equal(2, scratches.Length);
+            foreach (string scratch in scratches)
+            {
+                Assert.StartsWith(
+                    "miwu-cbz-cleanup-",
+                    Path.GetFileName(scratch),
+                    StringComparison.Ordinal
+                );
+                Assert.False(Directory.Exists(scratch));
+            }
+
+            Assert.Equal(2, recordingFileSystem.Moves.Count);
+            Assert.Contains(recordingFileSystem.Moves, move =>
+                move.Destination == originalCbzPath && move.Overwrite
+            );
+            Assert.Contains(recordingFileSystem.Moves, move =>
+                move.Destination == upscaledCbzPath && move.Overwrite
+            );
+
+            using (ZipArchive archive = ZipFile.OpenRead(originalCbzPath))
+            {
+                Assert.Equal(
+                    ["keep.jpg"],
+                    archive.Entries.Select(e => e.FullName).OrderBy(n => n, StringComparer.Ordinal)
+                );
+                // The surviving page keeps its exact bytes: the batched rewrite must not
+                // re-encode or drop pages.
+                Assert.Equal(keepBytes, ReadAllEntryBytes(archive.Entries.Single()));
+            }
+
+            using (ZipArchive upscaledArchive = ZipFile.OpenRead(upscaledCbzPath))
+            {
+                Assert.Equal(
+                    ["keep.jpg"],
+                    upscaledArchive
+                        .Entries.Select(e => e.FullName)
+                        .OrderBy(n => n, StringComparer.Ordinal)
+                );
+                Assert.Equal(keepBytes, ReadAllEntryBytes(upscaledArchive.Entries.Single()));
+            }
+        }
+        finally
+        {
+            SharedTestSeams.ScratchDirectoryObserver = previousObserver;
+        }
     }
 
     [Fact]
@@ -475,6 +608,56 @@ public class ImageFilterServiceTests : IDisposable
             OriginalLibraryRoots = [_tempDir],
             OwnerChapterId = 1,
         };
+
+    private static void CreateCbzWithEntries(
+        string path,
+        params (string Name, byte[] Data)[] entries
+    )
+    {
+        if (File.Exists(path))
+        {
+            File.Delete(path);
+        }
+
+        using ZipArchive archive = ZipFile.Open(path, ZipArchiveMode.Create);
+        foreach ((string name, byte[] data) in entries)
+        {
+            using Stream stream = archive.CreateEntry(name).Open();
+            stream.Write(data);
+        }
+    }
+
+    private static byte[] ReadAllEntryBytes(ZipArchiveEntry entry)
+    {
+        using Stream stream = entry.Open();
+        using var buffer = new MemoryStream();
+        stream.CopyTo(buffer);
+        return buffer.ToArray();
+    }
+
+    private sealed class RecordingMoveFileSystem : IFileSystem
+    {
+        private readonly GenericFileSystem _inner = new();
+
+        public List<MoveCall> Moves { get; } = [];
+
+        public void Move(string sourceFileName, string destFileName) =>
+            Move(sourceFileName, destFileName, overwrite: false);
+
+        public void Move(string sourceFileName, string destFileName, bool overwrite)
+        {
+            Moves.Add(new MoveCall(sourceFileName, destFileName, overwrite));
+            _inner.Move(sourceFileName, destFileName, overwrite);
+        }
+
+        public void CreateDirectory(string path) => _inner.CreateDirectory(path);
+
+        public void ApplyPermissions(string path) => _inner.ApplyPermissions(path);
+
+        public bool FileExists(string path) => _inner.FileExists(path);
+
+        internal readonly record struct MoveCall(string Source, string Destination, bool Overwrite);
+    }
 
     private void CreateTestFiles()
     {

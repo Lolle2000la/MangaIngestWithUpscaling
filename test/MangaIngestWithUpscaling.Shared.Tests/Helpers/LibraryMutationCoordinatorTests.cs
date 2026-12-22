@@ -732,9 +732,8 @@ public class LibraryMutationCoordinatorTests : IDisposable
     /// <summary>
     ///     Runs <paramref name="operation" /> inside a scoped gate-key-resolution probe and pins
     ///     the exact number of resolutions it performed. The scope is async-flow-local, so it is
-    ///     isolated from concurrently running tests — unlike the process-global
-    ///     <see cref="PhysicalPathResolver.GateKeyResolutionCount" />, which a delta would have to
-    ///     retry through pollution windows and which would re-run state-changing operations.
+    ///     isolated from concurrently running tests; counting resolutions process-globally would
+    ///     force a delta to retry through pollution windows and re-run state-changing operations.
     /// </summary>
     private static void AssertProbeCount(Action operation, long expectedCount)
     {

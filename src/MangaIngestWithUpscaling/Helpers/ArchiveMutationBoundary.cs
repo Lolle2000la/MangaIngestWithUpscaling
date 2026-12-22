@@ -195,7 +195,9 @@ public enum ArchiveMutationProtectionMode
 }
 
 /// <summary>
-///     Loads a fresh original archive index while the boundary holds its library and path gates.
+///     Loads a fresh original archive index while the boundary holds its gates: under the chapter
+///     path gate during the owned-batch staging phase, and under both gates when the owned-batch
+///     flow reloads after re-acquiring the library gate, or in the held-batch inline flow.
 /// </summary>
 public delegate Task<OriginalArchiveIndex> FreshOriginalArchiveIndexLoader(
     CancellationToken cancellationToken
@@ -289,7 +291,13 @@ public static class ArchiveMutationBoundary
     ///     only when a metadata write actually began. A caller that already holds a matching
     ///     <see cref="LibraryMutationBatch" /> passes it as
     ///     <paramref name="heldLibraryMutationBatch" /> so nested metadata writes share the batch
-    ///     without re-acquiring the non-reentrant library gate. External writers can still race the
+    ///     without re-acquiring the non-reentrant library gate. When no batch is held this boundary
+    ///     owns one and stages the rewrite outside the library gate: the read/diff and the sibling
+    ///     copy/ZIP update run under the chapter path gate only, the chapter gate is then released,
+    ///     the library gate is acquired, and the chapter gate is reacquired for a short
+    ///     revalidate/publish/readback window — the library gate is never acquired while a chapter
+    ///     gate or permit is held, so the lock order stays library gate -> chapter path gate ->
+    ///     permit. External writers can still race the
     ///     filesystem; in-process writers must cooperate by using this boundary and library gate.
     /// </remarks>
     public static async Task<MetadataEnsureResult> EnsureSeriesMetadataAsync(
@@ -365,6 +373,26 @@ public static class ArchiveMutationBoundary
                 );
                 return MetadataEnsureResult.Failed(initial.Reason);
             }
+        }
+
+        if (heldLibraryMutationBatch is null)
+        {
+            // The boundary owns the library batch, so it can shorten the library-gate hold: the
+            // read/diff and the sibling-copy/ZIP staging run under the chapter path gate only,
+            // then the library gate is acquired for the short revalidate/publish/readback window.
+            return await EnsureSeriesMetadataWithOwnedBatchAsync(
+                metadataHandling,
+                effectiveLogger,
+                normalizedPath,
+                expectedSeries,
+                cancellationToken,
+                roots,
+                protectedOriginals,
+                owner,
+                operationTargetsOwnOriginal,
+                freshOriginalsLoader,
+                existingMetadata
+            );
         }
 
         LibraryMutationBatch? effectiveBatch = heldLibraryMutationBatch;
@@ -2953,6 +2981,11 @@ public static class ArchiveMutationBoundary
         return (fresh, null);
     }
 
+    /// <summary>
+    ///     The inline metadata write used when the library batch is already held by the caller (or
+    ///     when the metadata service cannot stage): read/diff under the gates, then mark, write,
+    ///     probe and read back while the library gate is still held.
+    /// </summary>
     private static async Task<MetadataEnsureResult> EnsureSeriesMetadataCoreAsync(
         IMetadataHandlingService metadataHandling,
         ILogger logger,
@@ -2966,98 +2999,19 @@ public static class ArchiveMutationBoundary
         cancellationToken.ThrowIfCancellationRequested();
         try
         {
-            if (!MetadataHandlingService.IsSupportedMetadataPath(filePath))
+            MetadataReadPhase readPhase = await ReadCorrectedMetadataAsync(
+                metadataHandling,
+                logger,
+                filePath,
+                expectedSeries,
+                existingMetadata
+            );
+            if (readPhase.TerminalResult is not null)
             {
-                logger.LogWarning(
-                    "Could not ensure metadata for archive {FilePath} while ensuring series {ExpectedSeries}: the path is not a supported CBZ archive or ComicInfo.xml path; refusing to report success for a write the metadata service would ignore.",
-                    filePath,
-                    expectedSeries
-                );
-                return MetadataEnsureResult.Failed(
-                    $"the archive path '{filePath}' is not a supported CBZ archive or ComicInfo.xml path"
-                );
+                return readPhase.TerminalResult.Value;
             }
 
-            ExtractedMetadata? original = existingMetadata;
-            if (original is null)
-            {
-                Task<ExtractedMetadata>? readTask =
-                    metadataHandling.GetSeriesAndTitleFromComicInfoAsync(filePath);
-                if (readTask is null)
-                {
-                    logger.LogWarning(
-                        "Could not read metadata for archive {FilePath} while ensuring series {ExpectedSeries}: the metadata read returned no task; leaving the archive unchanged.",
-                        filePath,
-                        expectedSeries
-                    );
-                    return MetadataEnsureResult.Failed(
-                        $"the metadata read for '{filePath}' returned no task"
-                    );
-                }
-
-                original = await readTask;
-                if (original is null)
-                {
-                    logger.LogWarning(
-                        "Could not read metadata for archive {FilePath} while ensuring series {ExpectedSeries}: the metadata read returned null; leaving the archive unchanged.",
-                        filePath,
-                        expectedSeries
-                    );
-                    return MetadataEnsureResult.Failed(
-                        $"the metadata read for '{filePath}' returned null"
-                    );
-                }
-            }
-
-            ExtractedMetadata corrected = original.CheckAndCorrect();
-            if (!string.Equals(corrected.Series, expectedSeries, StringComparison.Ordinal))
-            {
-                corrected = corrected with { Series = expectedSeries };
-            }
-
-            if (corrected == original)
-            {
-                // Never report success for a missing, directory or otherwise unreadable path.
-                // The probe is unconditional for every IMetadataHandlingService implementation,
-                // cached or uncached: a decorator or alternate service that simulates a file
-                // system must not be able to skip the fail-closed guard. The probe inspects the
-                // file system only — no metadata service call, write or readback happens here.
-                if (!TryProbeReadableArchive(filePath, out _, out string unchangedReason))
-                {
-                    logger.LogWarning(
-                        "Could not ensure metadata for archive {FilePath} while ensuring series {ExpectedSeries}: {Reason}; leaving the archive unchanged.",
-                        filePath,
-                        expectedSeries,
-                        unchangedReason
-                    );
-                    return MetadataEnsureResult.Failed(
-                        $"the archive '{filePath}' is missing or unreadable: {unchangedReason}"
-                    );
-                }
-
-                return MetadataEnsureResult.AlreadyCorrect(
-                    $"metadata for '{filePath}' already matches series '{expectedSeries}' with a corrected chapter number"
-                );
-            }
-
-            // The real metadata service silently returns for a missing file, so every metadata
-            // write is probed for an existing, readable target regardless of the service type —
-            // a decorator or alternate implementation must not be able to skip the fail-closed
-            // guard. The probe is deferred until a write is actually needed so an unchanged read
-            // costs no metadata readback.
-            if (!TryProbeReadableArchive(filePath, out _, out string beforeReason))
-            {
-                logger.LogWarning(
-                    "Could not read metadata for archive {FilePath} while ensuring series {ExpectedSeries}: {Reason}; leaving the archive unchanged.",
-                    filePath,
-                    expectedSeries,
-                    beforeReason
-                );
-                return MetadataEnsureResult.Failed(
-                    $"the archive '{filePath}' is missing or unreadable: {beforeReason}"
-                );
-            }
-
+            ExtractedMetadata corrected = readPhase.Corrected;
             libraryBatch?.MarkMutationStarting();
             Task? writeTask = metadataHandling.WriteComicInfoAsync(filePath, corrected);
             if (writeTask is null)
@@ -3074,54 +3028,13 @@ public static class ArchiveMutationBoundary
 
             await writeTask;
 
-            if (!TryProbeReadableArchive(filePath, out _, out string afterReason))
-            {
-                logger.LogWarning(
-                    "Could not verify metadata for archive {FilePath} while ensuring series {ExpectedSeries}: {Reason}; the archive is missing or unreadable after the write.",
-                    filePath,
-                    expectedSeries,
-                    afterReason
-                );
-                return MetadataEnsureResult.Failed(
-                    $"the archive '{filePath}' is missing or unreadable after writing metadata: {afterReason}"
-                );
-            }
-
-            MetadataReadbackResult readback = await VerifyMetadataReadbackAsync(
+            return await VerifyPublishedMetadataWriteAsync(
                 metadataHandling,
                 logger,
                 filePath,
+                expectedSeries,
                 corrected,
                 cancellationToken
-            );
-            if (readback.Status == MetadataReadbackStatus.Mismatch)
-            {
-                logger.LogWarning(
-                    "Metadata write for archive {FilePath} while ensuring series {ExpectedSeries} did not take effect: {Reason}.",
-                    filePath,
-                    expectedSeries,
-                    readback.Reason
-                );
-                return MetadataEnsureResult.Failed(
-                    $"metadata for '{filePath}' did not match the corrected values after writing: {readback.Reason}"
-                );
-            }
-
-            if (readback.Status != MetadataReadbackStatus.Matches)
-            {
-                logger.LogWarning(
-                    "Metadata write for archive {FilePath} while ensuring series {ExpectedSeries} could not be confirmed by reading it back ({ReadbackStatus}); refusing to report success.",
-                    filePath,
-                    expectedSeries,
-                    readback.Status
-                );
-                return MetadataEnsureResult.Failed(
-                    $"the metadata write for '{filePath}' could not be confirmed by reading it back ({readback.Status})"
-                );
-            }
-
-            return MetadataEnsureResult.Updated(
-                $"updated metadata for '{filePath}' to series '{expectedSeries}' with a corrected chapter number"
             );
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -3140,6 +3053,552 @@ public static class ArchiveMutationBoundary
                 $"could not ensure metadata for '{filePath}': {ex.Message}"
             );
         }
+    }
+
+    /// <summary>
+    ///     Owned-batch metadata flow: this boundary acquires the library batch itself, so the
+    ///     expensive part of the rewrite (read/diff and the sibling-copy/ZIP staging) runs under
+    ///     the chapter path gate only. The chapter gate and permit are then released, the library
+    ///     gate is acquired, and the chapter gate is reacquired for the short
+    ///     revalidate/publish/readback window, which is where the mutation version is published.
+    ///     Lock order stays library gate -> chapter path gate -> permit: the library gate is only
+    ///     ever acquired while no chapter gate or permit is held, and the protection index is
+    ///     re-evaluated under the final gates before anything is published.
+    /// </summary>
+    private static async Task<MetadataEnsureResult> EnsureSeriesMetadataWithOwnedBatchAsync(
+        IMetadataHandlingService metadataHandling,
+        ILogger logger,
+        string filePath,
+        string expectedSeries,
+        CancellationToken cancellationToken,
+        IReadOnlyCollection<string> roots,
+        OriginalArchiveIndex? protectedOriginals,
+        int ownerChapterId,
+        bool operationTargetsOwnOriginal,
+        FreshOriginalArchiveIndexLoader? freshOriginalsLoader,
+        ExtractedMetadata? existingMetadata
+    )
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        StagedComicInfoWrite? staged = null;
+        try
+        {
+            // Phase A: chapter gate only — evaluate protection, read/diff the metadata and build
+            // the staged sibling rewrite without holding the library gate.
+            OriginalArchiveIndex? evaluationIndex = protectedOriginals;
+            ExtractedMetadata corrected;
+            FileProbeState stagedBaseState;
+
+            // Permit-aware: a caller that already holds the real gate for this path (a larger
+            // mutation boundary such as move/reconcile) establishes a permit, so this nested
+            // metadata step must not wait on the same gate again. The permit scope is created in
+            // THIS method's frame: an AsyncLocal change made inside a separate helper method does
+            // not flow back here, and a nested writer that cannot see the permit would wait on
+            // the very gate this frame holds.
+            IDisposable stagingGate = await ChapterArchiveWriteGate.AcquireAsync(
+                [filePath],
+                cancellationToken
+            );
+            IDisposable stagingPermit;
+            try
+            {
+                stagingPermit = ArchiveMutationPermit.CreateScope([filePath]);
+            }
+            catch
+            {
+                stagingGate.Dispose();
+                throw;
+            }
+
+            using (new ArchiveMutationLease(stagingGate, stagingPermit))
+            {
+                if (freshOriginalsLoader is not null)
+                {
+                    (evaluationIndex, string? freshFailure) = await LoadFreshOriginalsAsync(
+                        freshOriginalsLoader,
+                        roots,
+                        cancellationToken,
+                        null
+                    );
+                    if (evaluationIndex is null)
+                    {
+                        logger.LogWarning(
+                            "Refusing to ensure metadata for {FilePath}: {Reason}",
+                            filePath,
+                            freshFailure
+                        );
+                        return MetadataEnsureResult.Failed(freshFailure!);
+                    }
+                }
+
+                if (evaluationIndex is null)
+                {
+                    const string missingIndexReason =
+                        "the protected original archive index is required when a library root is supplied for metadata writes";
+                    logger.LogWarning(
+                        "Refusing to ensure metadata for {FilePath}: {Reason}",
+                        filePath,
+                        missingIndexReason
+                    );
+                    return MetadataEnsureResult.Failed(missingIndexReason);
+                }
+
+                if (
+                    !ValidateBoundarySnapshot(
+                        evaluationIndex,
+                        logger,
+                        roots,
+                        out string? snapshotFailure,
+                        null
+                    )
+                )
+                {
+                    logger.LogWarning(
+                        "Refusing to ensure metadata for {FilePath}: {Reason}",
+                        filePath,
+                        snapshotFailure
+                    );
+                    return MetadataEnsureResult.Failed(snapshotFailure!);
+                }
+
+                ArchiveDecision underLock = evaluationIndex.Evaluate(
+                    filePath,
+                    ownerChapterId,
+                    operationTargetsOwnOriginal,
+                    logger
+                );
+                if (underLock.Action != ArchiveMutationDecision.Proceed)
+                {
+                    logger.LogWarning(
+                        "Refusing to ensure metadata for {FilePath} after acquiring its gate: {Reason}",
+                        filePath,
+                        underLock.Reason
+                    );
+                    return MetadataEnsureResult.Failed(underLock.Reason);
+                }
+
+                MetadataReadPhase readPhase = await ReadCorrectedMetadataAsync(
+                    metadataHandling,
+                    logger,
+                    filePath,
+                    expectedSeries,
+                    existingMetadata
+                );
+                if (readPhase.TerminalResult is not null)
+                {
+                    return readPhase.TerminalResult.Value;
+                }
+
+                corrected = readPhase.Corrected;
+                stagedBaseState = readPhase.PreWriteState;
+
+                Task<StagedComicInfoWrite?>? stageTask =
+                    metadataHandling.TryStageComicInfoWriteAsync(
+                        filePath,
+                        corrected,
+                        cancellationToken
+                    );
+                if (stageTask is not null)
+                {
+                    staged = await stageTask;
+                }
+            }
+
+            // A cancellation that landed during staging must not slip past: the staged temp is
+            // reclaimed by the finally below and nothing was marked or published.
+            cancellationToken.ThrowIfCancellationRequested();
+
+            // Phase B: the chapter gate/permit are released (the using scope above ended), so the
+            // library gate is acquired with no chapter gate held — the inversion this staging
+            // order exists to avoid.
+            LibraryMutationBatch acquiredBatch = await LibraryArchiveMutationGate.AcquireBatchAsync(
+                roots,
+                cancellationToken
+            );
+            try
+            {
+                if (
+                    !BatchCoversRoots(
+                        acquiredBatch,
+                        logger,
+                        out string? batchFailure,
+                        roots.ToArray()
+                    )
+                )
+                {
+                    return MetadataEnsureResult.Failed(batchFailure!);
+                }
+
+                // Phase C: reacquire the chapter gate under the library gate and keep the
+                // library-gate hold short: revalidate, publish, probe and read back.
+                // Same permit-visibility rule as phase A: the permit scope must be established
+                // in this frame so the inline write below (and any nested writer it calls) sees
+                // it instead of waiting on the gate this frame holds.
+                IDisposable publishGate = await ChapterArchiveWriteGate.AcquireAsync(
+                    [filePath],
+                    cancellationToken
+                );
+                IDisposable publishPermit;
+                try
+                {
+                    publishPermit = ArchiveMutationPermit.CreateScope([filePath]);
+                }
+                catch
+                {
+                    publishGate.Dispose();
+                    throw;
+                }
+
+                using (new ArchiveMutationLease(publishGate, publishPermit))
+                {
+                    if (
+                        freshOriginalsLoader is not null
+                        && evaluationIndex.GetMutationStaleReason() is not null
+                    )
+                    {
+                        // Another batch published between staging and this revalidate; reload so
+                        // the under-lock evaluation judges against the current library state.
+                        (OriginalArchiveIndex? reloaded, string? reloadFailure) =
+                            await LoadFreshOriginalsAsync(
+                                freshOriginalsLoader,
+                                roots,
+                                cancellationToken,
+                                acquiredBatch
+                            );
+                        if (reloaded is null)
+                        {
+                            logger.LogWarning(
+                                "Refusing to ensure metadata for {FilePath}: {Reason}",
+                                filePath,
+                                reloadFailure
+                            );
+                            return MetadataEnsureResult.Failed(reloadFailure!);
+                        }
+
+                        evaluationIndex = reloaded;
+                    }
+
+                    ArchiveDecision underLock = evaluationIndex.Evaluate(
+                        filePath,
+                        ownerChapterId,
+                        operationTargetsOwnOriginal,
+                        logger
+                    );
+                    if (underLock.Action != ArchiveMutationDecision.Proceed)
+                    {
+                        logger.LogWarning(
+                            "Refusing to ensure metadata for {FilePath} after acquiring its gate: {Reason}",
+                            filePath,
+                            underLock.Reason
+                        );
+                        return MetadataEnsureResult.Failed(underLock.Reason);
+                    }
+
+                    if (staged is not null)
+                    {
+                        // The target must be byte-identical (size/timestamps/head+tail sample) to
+                        // what staging saw; anything else fails closed rather than clobbering a
+                        // concurrent rewrite with a stale staged copy.
+                        if (
+                            !TryProbeReadableArchive(
+                                filePath,
+                                out FileProbeState publishState,
+                                out string publishReason
+                            )
+                        )
+                        {
+                            logger.LogWarning(
+                                "Could not verify metadata for archive {FilePath} while ensuring series {ExpectedSeries}: {Reason}; the archive is missing or unreadable before publishing the staged rewrite.",
+                                filePath,
+                                expectedSeries,
+                                publishReason
+                            );
+                            return MetadataEnsureResult.Failed(
+                                $"the archive '{filePath}' is missing or unreadable before publishing the staged metadata: {publishReason}"
+                            );
+                        }
+
+                        if (publishState != stagedBaseState)
+                        {
+                            logger.LogWarning(
+                                "Refusing to publish staged metadata for archive {FilePath} while ensuring series {ExpectedSeries}: the archive changed between staging and publishing.",
+                                filePath,
+                                expectedSeries
+                            );
+                            return MetadataEnsureResult.Failed(
+                                $"the archive '{filePath}' changed between staging and publishing its metadata; refusing to overwrite it"
+                            );
+                        }
+                    }
+
+                    acquiredBatch.MarkMutationStarting();
+                    if (staged is not null)
+                    {
+                        staged.Publish();
+                    }
+                    else
+                    {
+                        Task? writeTask = metadataHandling.WriteComicInfoAsync(filePath, corrected);
+                        if (writeTask is null)
+                        {
+                            logger.LogWarning(
+                                "Could not write metadata for archive {FilePath} while ensuring series {ExpectedSeries}: the metadata write returned no task; the archive metadata was not confirmed updated.",
+                                filePath,
+                                expectedSeries
+                            );
+                            return MetadataEnsureResult.Failed(
+                                $"the metadata write for '{filePath}' returned no task"
+                            );
+                        }
+
+                        await writeTask;
+                    }
+
+                    return await VerifyPublishedMetadataWriteAsync(
+                        metadataHandling,
+                        logger,
+                        filePath,
+                        expectedSeries,
+                        corrected,
+                        cancellationToken
+                    );
+                }
+            }
+            finally
+            {
+                await acquiredBatch.DisposeAsync();
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(
+                ex,
+                "Could not update metadata for archive {FilePath} while ensuring series {ExpectedSeries}; leaving the archive metadata unchanged.",
+                filePath,
+                expectedSeries
+            );
+            return MetadataEnsureResult.Failed(
+                $"could not ensure metadata for '{filePath}': {ex.Message}"
+            );
+        }
+        finally
+        {
+            // Unpublished or partially published staged rewrites leave no orphan temp sibling.
+            staged?.Dispose();
+        }
+    }
+
+    /// <summary>
+    ///     The read/diff half shared by the inline and staged flows: the supported-path refusal,
+    ///     the metadata read, the correction/series override, the unchanged fast path (with its
+    ///     unconditional readable probe) and the changed-path pre-write probe. Returns the
+    ///     terminal result when the operation must not write, or null when the caller should
+    ///     write <paramref name="corrected" />; on that path <paramref name="preWriteState" />
+    ///     carries the target's probed state captured immediately before the write so a later
+    ///     publish can prove the target did not change underneath the staging step.
+    /// </summary>
+    private static async Task<MetadataReadPhase> ReadCorrectedMetadataAsync(
+        IMetadataHandlingService metadataHandling,
+        ILogger logger,
+        string filePath,
+        string expectedSeries,
+        ExtractedMetadata? existingMetadata
+    )
+    {
+        ExtractedMetadata corrected = new(string.Empty, string.Empty, string.Empty);
+        FileProbeState preWriteState = default;
+
+        if (!MetadataHandlingService.IsSupportedMetadataPath(filePath))
+        {
+            logger.LogWarning(
+                "Could not ensure metadata for archive {FilePath} while ensuring series {ExpectedSeries}: the path is not a supported CBZ archive or ComicInfo.xml path; refusing to report success for a write the metadata service would ignore.",
+                filePath,
+                expectedSeries
+            );
+            return new MetadataReadPhase(
+                MetadataEnsureResult.Failed(
+                    $"the archive path '{filePath}' is not a supported CBZ archive or ComicInfo.xml path"
+                ),
+                corrected,
+                preWriteState
+            );
+        }
+
+        ExtractedMetadata? original = existingMetadata;
+        if (original is null)
+        {
+            Task<ExtractedMetadata>? readTask =
+                metadataHandling.GetSeriesAndTitleFromComicInfoAsync(filePath);
+            if (readTask is null)
+            {
+                logger.LogWarning(
+                    "Could not read metadata for archive {FilePath} while ensuring series {ExpectedSeries}: the metadata read returned no task; leaving the archive unchanged.",
+                    filePath,
+                    expectedSeries
+                );
+                return new MetadataReadPhase(
+                    MetadataEnsureResult.Failed(
+                        $"the metadata read for '{filePath}' returned no task"
+                    ),
+                    corrected,
+                    preWriteState
+                );
+            }
+
+            original = await readTask;
+            if (original is null)
+            {
+                logger.LogWarning(
+                    "Could not read metadata for archive {FilePath} while ensuring series {ExpectedSeries}: the metadata read returned null; leaving the archive unchanged.",
+                    filePath,
+                    expectedSeries
+                );
+                return new MetadataReadPhase(
+                    MetadataEnsureResult.Failed(
+                        $"the metadata read for '{filePath}' returned null"
+                    ),
+                    corrected,
+                    preWriteState
+                );
+            }
+        }
+
+        corrected = original.CheckAndCorrect();
+        if (!string.Equals(corrected.Series, expectedSeries, StringComparison.Ordinal))
+        {
+            corrected = corrected with { Series = expectedSeries };
+        }
+
+        if (corrected == original)
+        {
+            // Never report success for a missing, directory or otherwise unreadable path.
+            // The probe is unconditional for every IMetadataHandlingService implementation,
+            // cached or uncached: a decorator or alternate service that simulates a file
+            // system must not be able to skip the fail-closed guard. The probe inspects the
+            // file system only — no metadata service call, write or readback happens here.
+            if (!TryProbeReadableArchive(filePath, out _, out string unchangedReason))
+            {
+                logger.LogWarning(
+                    "Could not ensure metadata for archive {FilePath} while ensuring series {ExpectedSeries}: {Reason}; leaving the archive unchanged.",
+                    filePath,
+                    expectedSeries,
+                    unchangedReason
+                );
+                return new MetadataReadPhase(
+                    MetadataEnsureResult.Failed(
+                        $"the archive '{filePath}' is missing or unreadable: {unchangedReason}"
+                    ),
+                    corrected,
+                    preWriteState
+                );
+            }
+
+            return new MetadataReadPhase(
+                MetadataEnsureResult.AlreadyCorrect(
+                    $"metadata for '{filePath}' already matches series '{expectedSeries}' with a corrected chapter number"
+                ),
+                corrected,
+                preWriteState
+            );
+        }
+
+        // The real metadata service silently returns for a missing file, so every metadata
+        // write is probed for an existing, readable target regardless of the service type —
+        // a decorator or alternate implementation must not be able to skip the fail-closed
+        // guard. The probe is deferred until a write is actually needed so an unchanged read
+        // costs no metadata readback.
+        if (!TryProbeReadableArchive(filePath, out preWriteState, out string beforeReason))
+        {
+            logger.LogWarning(
+                "Could not read metadata for archive {FilePath} while ensuring series {ExpectedSeries}: {Reason}; leaving the archive unchanged.",
+                filePath,
+                expectedSeries,
+                beforeReason
+            );
+            return new MetadataReadPhase(
+                MetadataEnsureResult.Failed(
+                    $"the archive '{filePath}' is missing or unreadable: {beforeReason}"
+                ),
+                corrected,
+                preWriteState
+            );
+        }
+
+        return new MetadataReadPhase(null, corrected, preWriteState);
+    }
+
+    private readonly record struct MetadataReadPhase(
+        MetadataEnsureResult? TerminalResult,
+        ExtractedMetadata Corrected,
+        FileProbeState PreWriteState
+    );
+
+    /// <summary>
+    ///     The post-write half shared by the inline and staged flows: the readable probe of the
+    ///     published target, the readback verification and the final result.
+    /// </summary>
+    private static async Task<MetadataEnsureResult> VerifyPublishedMetadataWriteAsync(
+        IMetadataHandlingService metadataHandling,
+        ILogger logger,
+        string filePath,
+        string expectedSeries,
+        ExtractedMetadata corrected,
+        CancellationToken cancellationToken
+    )
+    {
+        if (!TryProbeReadableArchive(filePath, out _, out string afterReason))
+        {
+            logger.LogWarning(
+                "Could not verify metadata for archive {FilePath} while ensuring series {ExpectedSeries}: {Reason}; the archive is missing or unreadable after the write.",
+                filePath,
+                expectedSeries,
+                afterReason
+            );
+            return MetadataEnsureResult.Failed(
+                $"the archive '{filePath}' is missing or unreadable after writing metadata: {afterReason}"
+            );
+        }
+
+        MetadataReadbackResult readback = await VerifyMetadataReadbackAsync(
+            metadataHandling,
+            logger,
+            filePath,
+            corrected,
+            cancellationToken
+        );
+        if (readback.Status == MetadataReadbackStatus.Mismatch)
+        {
+            logger.LogWarning(
+                "Metadata write for archive {FilePath} while ensuring series {ExpectedSeries} did not take effect: {Reason}.",
+                filePath,
+                expectedSeries,
+                readback.Reason
+            );
+            return MetadataEnsureResult.Failed(
+                $"metadata for '{filePath}' did not match the corrected values after writing: {readback.Reason}"
+            );
+        }
+
+        if (readback.Status != MetadataReadbackStatus.Matches)
+        {
+            logger.LogWarning(
+                "Metadata write for archive {FilePath} while ensuring series {ExpectedSeries} could not be confirmed by reading it back ({ReadbackStatus}); refusing to report success.",
+                filePath,
+                expectedSeries,
+                readback.Status
+            );
+            return MetadataEnsureResult.Failed(
+                $"the metadata write for '{filePath}' could not be confirmed by reading it back ({readback.Status})"
+            );
+        }
+
+        return MetadataEnsureResult.Updated(
+            $"updated metadata for '{filePath}' to series '{expectedSeries}' with a corrected chapter number"
+        );
     }
 
     private enum MetadataReadbackStatus

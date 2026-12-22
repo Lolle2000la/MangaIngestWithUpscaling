@@ -59,6 +59,23 @@ public sealed class OriginalArchiveIndex
     private readonly IReadOnlyDictionary<int, IReadOnlyList<string>>? _titlesByMangaId;
     private readonly IndexedState _state;
     private readonly LibraryMutationStamp _stamp;
+
+    /// <summary>
+    ///     Non-null only on a composite index produced by <see cref="Combine" />: the validated
+    ///     children (first, then second) whose entries and candidate lookups the composite serves
+    ///     lazily instead of rebuilding into its own <see cref="IndexedState" />. A composite carries
+    ///     no library metadata, so the delta helpers refuse exactly like the rebuilt index did.
+    /// </summary>
+    private readonly OriginalArchiveIndex[]? _compositeChildren;
+
+    /// <summary>
+    ///     Identity of the storage this snapshot shares: the <see cref="IndexedState" /> for a
+    ///     regular index, the children array for a composite. <see cref="SharesIndexStorageWith" />
+    ///     compares tokens, so a clone (which shares both) matches while a composite never matches
+    ///     its children.
+    /// </summary>
+    private readonly object _storageToken;
+
     private long _classifyPathIdentityCalls;
     private long _evaluationEntriesExamined;
     private long _resolvedEntryPathCalls;
@@ -73,7 +90,24 @@ public sealed class OriginalArchiveIndex
     private readonly object _staleSync = new();
 
     private IReadOnlyList<OriginalArchiveEntry>? _materializedEntries;
-    private static long _baselineRefreshOperationCount;
+
+    // Placeholder storage for composite indexes: a composite serves its children's entries and
+    // never reads this state, but the field stays non-nullable for the sharing-copy paths.
+    private static readonly IndexedState CompositePlaceholderState = new(
+        ImmutableDictionary<string, EntryBucket>.Empty,
+        ImmutableDictionary<string, EntryBucket>.Empty,
+        ImmutableDictionary<string, EntryBucket>.Empty,
+        ImmutableDictionary<int, EntryBucket>.Empty,
+        ImmutableSortedSet<IndexedEntry>.Empty,
+        EntryCount: 0,
+        MaxOrderBucket: -1,
+        NotRoot: null,
+        TitlesByMangaId: null,
+        IsComplete: true,
+        FailureReason: null,
+        ResolvedEntryPathCallCount: 0,
+        EntryOperationsCount: 0
+    );
 
     private OriginalArchiveIndex(
         IReadOnlyList<OriginalArchiveEntry> entries,
@@ -91,6 +125,7 @@ public sealed class OriginalArchiveIndex
     private OriginalArchiveIndex(IndexedState state, LibraryMutationStamp stamp)
     {
         _state = state;
+        _storageToken = state;
         _stamp = stamp;
         _entriesByNormalizedPath = state.EntriesByNormalizedPath;
         _entriesByResolvedPath = state.EntriesByResolvedPath;
@@ -105,6 +140,38 @@ public sealed class OriginalArchiveIndex
         FailureReason = state.FailureReason;
         _resolvedEntryPathCalls = state.ResolvedEntryPathCallCount;
         _entryOperations = state.EntryOperationsCount;
+    }
+
+    /// <summary>
+    ///     Builds the composite index returned by <see cref="Combine" />: a complete snapshot over
+    ///     the validated <paramref name="compositeChildren" /> (first, then second) carrying the
+    ///     combined stamp. The composite performs no entry resolution or index building of its own;
+    ///     <see cref="Entries" /> materializes lazily as the deduplicated union and every lookup
+    ///     walks the children's entries in order. It carries no library metadata, so the delta
+    ///     helpers refuse exactly like the rebuilt combined index did.
+    /// </summary>
+    private OriginalArchiveIndex(
+        OriginalArchiveIndex[] compositeChildren,
+        LibraryMutationStamp stamp
+    )
+    {
+        _state = CompositePlaceholderState;
+        _compositeChildren = compositeChildren;
+        _storageToken = compositeChildren;
+        _stamp = stamp;
+        _entriesByNormalizedPath = ImmutableDictionary<string, EntryBucket>.Empty;
+        _entriesByResolvedPath = ImmutableDictionary<string, EntryBucket>.Empty;
+        _entriesByResolvedPathIgnoreCase = ImmutableDictionary<string, EntryBucket>.Empty;
+        _entriesByChapter = ImmutableDictionary<int, EntryBucket>.Empty;
+        _fallbackEntries = ImmutableSortedSet<IndexedEntry>.Empty;
+        _entryCount = 0;
+        _maxOrderBucket = -1;
+        _notRoot = null;
+        _titlesByMangaId = null;
+        IsComplete = true;
+        FailureReason = null;
+        _resolvedEntryPathCalls = 0;
+        _entryOperations = 0;
     }
 
     /// <summary>
@@ -260,7 +327,6 @@ public sealed class OriginalArchiveIndex
             }
 
             OriginalArchiveIndex refreshed = CreateCopyWithStampLocked(stamp);
-            Interlocked.Increment(ref _baselineRefreshOperationCount);
             return refreshed;
         }
     }
@@ -308,28 +374,61 @@ public sealed class OriginalArchiveIndex
     /// but carries <paramref name="stamp" /> instead of this index's stamp, and always starts
     /// non-stale.
     /// </summary>
-    private OriginalArchiveIndex CreateCopyWithStampLocked(LibraryMutationStamp stamp) =>
-        new(_state, stamp)
-        {
-            _classifyPathIdentityCalls = Interlocked.Read(ref _classifyPathIdentityCalls),
-            _evaluationEntriesExamined = Interlocked.Read(ref _evaluationEntriesExamined),
-            _resolvedEntryPathCalls = Volatile.Read(ref _resolvedEntryPathCalls),
-            _entryOperations = Volatile.Read(ref _entryOperations),
-            // Share the materialized entry list when one exists so a structural-sharing baseline
-            // refresh never re-materializes (and never returns a different Entries reference).
-            _materializedEntries = Volatile.Read(ref _materializedEntries),
-        };
+    private OriginalArchiveIndex CreateCopyWithStampLocked(LibraryMutationStamp stamp)
+    {
+        // A composite copy keeps its composite nature: it shares the same children array (and
+        // therefore the same entries and staleness propagation) with the new stamp.
+        OriginalArchiveIndex copy = _compositeChildren is OriginalArchiveIndex[] children
+            ? new OriginalArchiveIndex(children, stamp)
+            : new OriginalArchiveIndex(_state, stamp);
+        copy._classifyPathIdentityCalls = Interlocked.Read(ref _classifyPathIdentityCalls);
+        copy._evaluationEntriesExamined = Interlocked.Read(ref _evaluationEntriesExamined);
+        copy._resolvedEntryPathCalls = Volatile.Read(ref _resolvedEntryPathCalls);
+        copy._entryOperations = Volatile.Read(ref _entryOperations);
+        // Share the materialized entry list when one exists so a structural-sharing baseline
+        // refresh never re-materializes (and never returns a different Entries reference).
+        copy._materializedEntries = Volatile.Read(ref _materializedEntries);
+        return copy;
+    }
 
-    /// <summary>True when this index shares its entry storage with <paramref name="other" />.</summary>
+    /// <summary>
+    /// Returns an O(1) sharing copy of this snapshot: the entry storage (or, for a composite, the
+    /// children array), stamp, library metadata, counters and any materialized entries are shared,
+    /// and the staleness flag is copied so a stale snapshot is never resurrected. Invalidating
+    /// either instance leaves the other instance's own flag untouched; a composite clone shares the
+    /// same children and keeps its composite nature.
+    /// </summary>
+    internal OriginalArchiveIndex Clone()
+    {
+        lock (_staleSync)
+        {
+            OriginalArchiveIndex clone = _compositeChildren is OriginalArchiveIndex[] children
+                ? new OriginalArchiveIndex(children, _stamp)
+                : new OriginalArchiveIndex(_state, _stamp);
+            clone._classifyPathIdentityCalls = Interlocked.Read(ref _classifyPathIdentityCalls);
+            clone._evaluationEntriesExamined = Interlocked.Read(ref _evaluationEntriesExamined);
+            clone._resolvedEntryPathCalls = Volatile.Read(ref _resolvedEntryPathCalls);
+            clone._entryOperations = Volatile.Read(ref _entryOperations);
+            clone._materializedEntries = Volatile.Read(ref _materializedEntries);
+            if (IsStale)
+            {
+                clone.Invalidate();
+            }
+
+            return clone;
+        }
+    }
+
+    /// <summary>
+    /// True when this index shares its entry storage with <paramref name="other" />: the same
+    /// <see cref="IndexedState" /> for regular indexes, or the same children array for composites
+    /// (which a <see cref="Clone" /> shares but which never matches their own children).
+    /// </summary>
     internal bool SharesIndexStorageWith(OriginalArchiveIndex other)
     {
         ArgumentNullException.ThrowIfNull(other);
-        return ReferenceEquals(_state, other._state);
+        return ReferenceEquals(_storageToken, other._storageToken);
     }
-
-    /// <summary>Test-only counter of successful baseline refreshes across all indexes.</summary>
-    internal static long BaselineRefreshOperationCount =>
-        Interlocked.Read(ref _baselineRefreshOperationCount);
 
     /// <summary>
     /// Compatibility projection: summed captured version, or -1 for an unversioned snapshot.
@@ -372,11 +471,17 @@ public sealed class OriginalArchiveIndex
         ImmutableSortedSet<IndexedEntry> fallbackEntries = ImmutableSortedSet<IndexedEntry>.Empty;
         long resolvedEntryPathCalls = 0;
 
+        // One resolution context per build: every entry under the same directories shares the
+        // memoized directory prefixes, so the build probes O(distinct directories + entries)
+        // filesystem links instead of O(entries × depth). The context is build-scoped and never
+        // stored on the index.
+        var resolutionContext = new PathResolutionContext();
+
         for (int index = 0; index < entries.Count; index++)
         {
             resolvedEntryPathCalls++;
             var order = new OrderKey(index, 0);
-            IndexedEntry indexed = ResolveEntry(entries[index], order);
+            IndexedEntry indexed = ResolveEntry(entries[index], order, resolutionContext);
             AddBucketEntry(byChapter, indexed.Entry.ChapterId, indexed);
             if (indexed.ResolvedPath is string resolvedPath)
             {
@@ -407,7 +512,11 @@ public sealed class OriginalArchiveIndex
         );
     }
 
-    private static IndexedEntry ResolveEntry(OriginalArchiveEntry entry, OrderKey order)
+    private static IndexedEntry ResolveEntry(
+        OriginalArchiveEntry entry,
+        OrderKey order,
+        PathResolutionContext? resolutionContext = null
+    )
     {
         string? entryPath = entry.Path;
         if (
@@ -418,7 +527,13 @@ public sealed class OriginalArchiveIndex
             return new IndexedEntry(order, entry, NormalizedPath: null, ResolvedPath: null);
         }
 
-        if (!PhysicalPathResolver.TryResolvePhysicalPath(entryPath, out string resolved))
+        if (
+            !PhysicalPathResolver.TryResolvePhysicalPath(
+                entryPath,
+                resolutionContext,
+                out string resolved
+            )
+        )
         {
             return new IndexedEntry(order, entry, NormalizedPath: normalized, ResolvedPath: null);
         }
@@ -468,7 +583,12 @@ public sealed class OriginalArchiveIndex
         return updated.IsEmpty ? buckets.Remove(key) : buckets.SetItem(key, updated);
     }
 
-    /// <summary>All recorded original archive paths, including conflicting entries.</summary>
+    /// <summary>
+    /// All recorded original archive paths, including conflicting entries. A composite materializes
+    /// lazily on first access as the deduplicated union of its children's entries (first child's
+    /// entries first, skipping duplicate <c>(ChapterId, Path)</c> pairs), preserving the order the
+    /// rebuilt combined index would have produced; the result is cached and shared with clones.
+    /// </summary>
     public IReadOnlyList<OriginalArchiveEntry> Entries
     {
         get
@@ -477,6 +597,19 @@ public sealed class OriginalArchiveIndex
             if (cached is not null)
             {
                 return cached;
+            }
+
+            if (_compositeChildren is OriginalArchiveIndex[] children)
+            {
+                IReadOnlyList<OriginalArchiveEntry> compositeEntries = BuildCompositeEntries(
+                    children
+                );
+                IReadOnlyList<OriginalArchiveEntry>? prior = Interlocked.CompareExchange(
+                    ref _materializedEntries,
+                    compositeEntries,
+                    comparand: null
+                );
+                return prior ?? compositeEntries;
             }
 
             var orderedIndexedEntries = new List<IndexedEntry>(_entryCount);
@@ -504,14 +637,101 @@ public sealed class OriginalArchiveIndex
         }
     }
 
+    // Deduplicated union of the flattened children's entries in child order: the first child's
+    // entries are kept in full (matching Combine's old first-then-second list), every later child
+    // contributes only entries whose (ChapterId, Path) pair was not seen before.
+    private static IReadOnlyList<OriginalArchiveEntry> BuildCompositeEntries(
+        OriginalArchiveIndex[] children
+    )
+    {
+        var entries = new List<OriginalArchiveEntry>();
+        var seen = new HashSet<(int ChapterId, string Path)>();
+        bool firstChild = true;
+        foreach (OriginalArchiveIndex child in FlattenCompositeChildren(children))
+        {
+            foreach (OriginalArchiveEntry entry in child.Entries)
+            {
+                if (firstChild)
+                {
+                    seen.Add((entry.ChapterId, entry.Path));
+                    entries.Add(entry);
+                }
+                else if (seen.Add((entry.ChapterId, entry.Path)))
+                {
+                    entries.Add(entry);
+                }
+            }
+
+            firstChild = false;
+        }
+
+        return entries;
+    }
+
+    // Expands composite children recursively so entry materialization and candidate lookup walk
+    // the same leaf order the rebuilt combined index would have used (first child's leaves, then
+    // second child's leaves).
+    private static IEnumerable<OriginalArchiveIndex> FlattenCompositeChildren(
+        OriginalArchiveIndex[] children
+    )
+    {
+        foreach (OriginalArchiveIndex child in children)
+        {
+            if (child._compositeChildren is OriginalArchiveIndex[] nested)
+            {
+                foreach (OriginalArchiveIndex flattened in FlattenCompositeChildren(nested))
+                {
+                    yield return flattened;
+                }
+            }
+            else
+            {
+                yield return child;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Entry count reported in Proceed reasons: this snapshot's entry count, or — for a composite —
+    /// the deduplicated union of its children's entries (materialized once, then cached), which is
+    /// exactly the count the rebuilt combined index reported.
+    /// </summary>
+    private int ReportedEntryCount => _compositeChildren is null ? _entryCount : Entries.Count;
+
     /// <summary>False when the library graph could not be loaded completely; evaluation refuses.</summary>
     public bool IsComplete { get; }
 
     /// <summary>Why the index is incomplete, for logs and refusal reasons.</summary>
     public string? FailureReason { get; }
 
-    /// <summary>True after <see cref="Invalidate" />; evaluation refuses a stale index.</summary>
-    public bool IsStale => Volatile.Read(ref _stale) != 0;
+    /// <summary>
+    /// True after <see cref="Invalidate" />; evaluation refuses a stale index. A composite is stale
+    /// when its own flag is set or any child is stale, so invalidating a child fails the composite
+    /// closed while <see cref="Invalidate" /> on either instance only ever marks that instance.
+    /// </summary>
+    public bool IsStale
+    {
+        get
+        {
+            if (Volatile.Read(ref _stale) != 0)
+            {
+                return true;
+            }
+
+            if (_compositeChildren is OriginalArchiveIndex[] children)
+            {
+                foreach (OriginalArchiveIndex child in children)
+                {
+                    if (child.IsStale)
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+    }
 
     /// <summary>
     /// Marks the index stale after an operation changed files/a chapter graph the index was built
@@ -990,7 +1210,10 @@ public sealed class OriginalArchiveIndex
     /// unversioned, cannot be validated for its captured roots, or carries a different mutation
     /// version for a shared gate key. The combined snapshot carries the union of both inputs' roots
     /// (plus <paramref name="requiredLibraryRoots" /> when supplied) and is refused when its
-    /// captured versions do not cover all of them.
+    /// captured versions do not cover all of them. On success the result is a composite over the
+    /// validated children rather than a rebuilt index: it performs no path resolutions or
+    /// entry-index building, materializes <see cref="Entries" /> lazily as the deduplicated
+    /// first-then-second union, and evaluates/looks up across the children's entries in order.
     /// </summary>
     public static OriginalArchiveIndex Combine(
         OriginalArchiveIndex? first,
@@ -1095,24 +1318,13 @@ public sealed class OriginalArchiveIndex
             return Incomplete(UncoveredSnapshotRootReason);
         }
 
-        var entries = new List<OriginalArchiveEntry>(first.Entries);
-        var seen = new HashSet<(int ChapterId, string Path)>(
-            entries.Select(entry => (entry.ChapterId, entry.Path))
-        );
-        foreach (OriginalArchiveEntry entry in second.Entries)
-        {
-            if (seen.Add((entry.ChapterId, entry.Path)))
-            {
-                entries.Add(entry);
-            }
-        }
-
-        return new OriginalArchiveIndex(
-            entries,
-            isComplete: true,
-            failureReason: null,
-            mutationStamp: combinedStamp
-        );
+        // The composite serves the validated children directly instead of rebuilding and
+        // re-resolving every entry: zero path resolutions and zero entry-index building here,
+        // Entries materialize lazily as the deduplicated first-then-second union, and every
+        // evaluation/lookup walks the children's candidate entries in order. The composite carries
+        // the combined stamp and the union of both inputs' roots, and no library metadata, so the
+        // delta helpers refuse exactly like the rebuilt combined index did.
+        return new OriginalArchiveIndex([first, second], combinedStamp);
     }
 
     /// <summary>
@@ -1305,7 +1517,7 @@ public sealed class OriginalArchiveIndex
 
         return new ArchiveDecision(
             ArchiveMutationDecision.Proceed,
-            $"candidate '{candidatePath}' is proven distinct from all {_entryCount} recorded original archive paths"
+            $"candidate '{candidatePath}' is proven distinct from all {ReportedEntryCount} recorded original archive paths"
         );
     }
 
@@ -1454,7 +1666,7 @@ public sealed class OriginalArchiveIndex
 
         return new ArchiveDecision(
             ArchiveMutationDecision.Proceed,
-            $"the move target '{candidatePath}' is proven distinct from all {_entryCount} recorded original archive paths and from the move source"
+            $"the move target '{candidatePath}' is proven distinct from all {ReportedEntryCount} recorded original archive paths and from the move source"
         );
     }
 
@@ -1661,6 +1873,10 @@ public sealed class OriginalArchiveIndex
         );
         var newEntries = new List<IndexedEntry>(newPaths.Count);
         long resolvedEntryPathCalls = 0;
+        // Fresh resolution context per delta call: the newly changed paths share memoized directory
+        // prefixes with each other, while unchanged entries keep reusing resolved data and never
+        // reach the filesystem.
+        var resolutionContext = new PathResolutionContext();
         for (int newIndex = 0; newIndex < newPaths.Count; newIndex++)
         {
             var order = new OrderKey(newOrderBucket, newIndex);
@@ -1685,7 +1901,7 @@ public sealed class OriginalArchiveIndex
             else
             {
                 resolvedEntryPathCalls++;
-                indexed = ResolveEntry(newEntry, order);
+                indexed = ResolveEntry(newEntry, order, resolutionContext);
             }
 
             if (!indexed.IsHealthy)
@@ -2162,6 +2378,28 @@ public sealed class OriginalArchiveIndex
         string resolvedCandidate
     )
     {
+        if (_compositeChildren is OriginalArchiveIndex[] children)
+        {
+            // Walk the children's candidate entries in order as if one index: each child merges its
+            // own healthy candidates with its own fallback entries, and the first child's entries
+            // come first — the same sequence the rebuilt combined index produced, without ever
+            // building a merged index.
+            foreach (OriginalArchiveIndex child in FlattenCompositeChildren(children))
+            {
+                foreach (
+                    IndexedEntry indexed in child.EnumerateOrderedCandidateEntries(
+                        normalizedCandidate,
+                        resolvedCandidate
+                    )
+                )
+                {
+                    yield return indexed;
+                }
+            }
+
+            yield break;
+        }
+
         List<IndexedEntry> healthyCandidates = CollectHealthyCandidateEntries(
             normalizedCandidate,
             resolvedCandidate

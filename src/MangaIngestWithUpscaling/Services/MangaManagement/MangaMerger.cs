@@ -501,7 +501,39 @@ public class MangaMerger(
             mergeBatch?.Dispose();
         }
 
-        // Step 3: If database transaction succeeded, perform file operations and metadata updates
+        // Step 3: If database transaction succeeded, perform file operations and metadata updates.
+        //
+        // The operation-scoped workspace holds one validated, version-current snapshot per library
+        // side so every chapter boundary reuses an O(1) clone instead of rebuilding the full index
+        // per chapter. Both slots are seeded from the validated preflight snapshots — whose entries
+        // are exactly the pre-transaction filesystem-truth entries the boundaries need — and
+        // settled once against the merge commit's own single publication over every affected
+        // library's roots, so the first chapter already starts from current baselines. Any later
+        // unexpected version change fails a settlement closed: the slot drops and the next
+        // acquisition reloads a fresh index through the raw loader.
+        var indexWorkspace = new LibraryIndexWorkspace();
+        const string sourceOriginalsSlot = "merger-source-originals";
+        const string targetOriginalsSlot = "merger-target-originals";
+        Library seedTargetLibrary = primary.Library!;
+        LibraryRootSet seedTargetRoots = LibraryRootSet.Create(
+            LibraryMutationValidation.ConfiguredRoots(seedTargetLibrary)
+        );
+        indexWorkspace.Seed(targetOriginalsSlot, seedTargetRoots, primaryOriginals.Clone());
+        if (
+            !await indexWorkspace.SettleAsync(
+                targetOriginalsSlot,
+                seedTargetRoots,
+                null,
+                null,
+                cancellationToken
+            )
+        )
+        {
+            logger.LogWarning(
+                "Could not settle the merge workspace target snapshot after the database commit: the library mutation versions changed in an unexpected way; chapter boundaries will reload a fresh index instead."
+            );
+        }
+
         foreach (var operation in mergeOperations)
         {
             Library? sourceLibrary = operation.SourceManga.Library;
@@ -509,35 +541,88 @@ public class MangaMerger(
             string sourceRoot = operation.SourceNotUpscaledRoot ?? string.Empty;
             string targetRoot = targetLibrary.NotUpscaledLibraryPath;
             bool sameLibrary = AreSameLibrary(sourceLibrary, targetLibrary);
+
+            // Seed this operation's source slot. Cross-library it keeps the preflight source
+            // entries verbatim; same-library both sides protect the union of the source's
+            // pre-transaction entries and the shared, growing target entries, so the source side
+            // is rebuilt from the current lists once per operation. The settlement verifies the
+            // merge commit's single publication is still the only version change (true for the
+            // first operation; a later operation's settlement fails closed and its first chapter
+            // acquisition simply reloads).
+            if (
+                operation.ChapterMoves.Count > 0
+                && sourceLibrary is not null
+                && !string.IsNullOrWhiteSpace(sourceRoot)
+                && !string.IsNullOrWhiteSpace(targetRoot)
+            )
+            {
+                LibraryRootSet sourceSeedRoots = LibraryRootSet.Create(
+                    LibraryMutationValidation.ConfiguredRoots(sourceLibrary)
+                );
+                OriginalArchiveIndex sourceSeed = sameLibrary
+                    ? operation.SourceOriginals.WithEntries(
+                        CombineEntries(operation.SourceEntries, operation.TargetEntries)
+                    )
+                    : operation.SourceOriginals.Clone();
+                indexWorkspace.Seed(sourceOriginalsSlot, sourceSeedRoots, sourceSeed);
+                if (
+                    !await indexWorkspace.SettleAsync(
+                        sourceOriginalsSlot,
+                        sourceSeedRoots,
+                        null,
+                        null,
+                        cancellationToken
+                    )
+                )
+                {
+                    logger.LogWarning(
+                        "Could not settle the merge workspace source snapshot for manga {MangaId}: the library mutation versions changed in an unexpected way; its chapter boundaries will reload a fresh index instead.",
+                        operation.SourceManga.Id
+                    );
+                }
+            }
+
             foreach (var chapterMove in operation.ChapterMoves)
             {
                 try
                 {
-                    // Snapshot the complete pre-transaction entries plus any targets already moved
-                    // by an earlier chapter. The committed rows already point at the new primary
-                    // paths, so fresh loaders below validate the live database and then capture
-                    // these filesystem-truth entries with the current gate versions.
-                    IReadOnlyList<OriginalArchiveEntry> sourceEntriesSnapshot = sameLibrary
-                        ? CombineEntries(operation.SourceEntries, operation.TargetEntries)
-                        : CombineEntries(operation.SourceEntries);
-                    IReadOnlyList<OriginalArchiveEntry> targetEntriesSnapshot = sameLibrary
-                        ? CombineEntries(operation.TargetEntries, operation.SourceEntries)
-                        : CombineEntries(operation.TargetEntries);
-
                     var targetDir = Path.GetDirectoryName(chapterMove.TargetPath);
-                    if (
-                        targetDir != null
-                        && !await EnsureMergeTargetDirectoryUnderGateAsync(
-                            targetLibrary,
-                            targetDir,
-                            targetEntriesSnapshot,
-                            cancellationToken
-                        )
-                    )
+                    if (targetDir != null)
                     {
-                        throw new InvalidOperationException(
-                            $"Could not create or validate the target directory '{targetDir}' under the library mutation gate."
-                        );
+                        MergeTargetDirectoryOutcome dirOutcome =
+                            await EnsureMergeTargetDirectoryUnderGateAsync(
+                                targetLibrary,
+                                targetDir,
+                                () =>
+                                    sameLibrary
+                                        ? CombineEntries(
+                                            operation.TargetEntries,
+                                            operation.SourceEntries
+                                        )
+                                        : CombineEntries(operation.TargetEntries),
+                                indexWorkspace,
+                                targetOriginalsSlot,
+                                cancellationToken
+                            );
+                        if (dirOutcome == MergeTargetDirectoryOutcome.Refused)
+                        {
+                            throw new InvalidOperationException(
+                                $"Could not create or validate the target directory '{targetDir}' under the library mutation gate."
+                            );
+                        }
+
+                        if (dirOutcome == MergeTargetDirectoryOutcome.Created)
+                        {
+                            await SettleAfterTargetDirectoryCreationAsync(
+                                indexWorkspace,
+                                sourceOriginalsSlot,
+                                targetOriginalsSlot,
+                                sourceLibrary,
+                                targetLibrary,
+                                sameLibrary,
+                                cancellationToken
+                            );
+                        }
                     }
 
                     if (
@@ -551,21 +636,31 @@ public class MangaMerger(
                         );
                     }
 
-                    // Rebuild complete protection indexes from the pre-transaction entries plus any
-                    // targets already moved by an earlier chapter; the fresh loaders below supply the
-                    // authoritative under-gate snapshot and replace these passed snapshots.
-                    operation.SourceOriginals = operation.SourceOriginals.WithEntries(
-                        operation.SourceEntries
-                    );
-                    operation.TargetOriginals = operation.TargetOriginals.WithEntries(
-                        operation.TargetEntries
-                    );
-
-                    FreshOriginalArchiveIndexLoader metadataLoader = CreateFreshSnapshotLoader(
+                    // The workspace adapters below supply the authoritative under-gate snapshots
+                    // and replace these passed protected instances for every evaluation: with a
+                    // loader supplied, the boundary only null-checks the protected indexes
+                    // (cross-root shape validation), skips the pre-gate evaluation and snapshot
+                    // validation, and invalidates them after the move (idempotent across
+                    // iterations). The raw loaders behind the adapters rebuild a snapshot only
+                    // when a slot was dropped, folding in the current filesystem-truth entries
+                    // (the committed rows already point at the post-move paths) with the loaded
+                    // library's current gate versions and metadata.
+                    FreshOriginalArchiveIndexLoader rawSourceLoader = CreateFreshSnapshotLoader(
                         sourceLibrary,
-                        () => sourceEntriesSnapshot,
-                        [sourceRoot]
+                        () =>
+                            sameLibrary
+                                ? CombineEntries(operation.SourceEntries, operation.TargetEntries)
+                                : CombineEntries(operation.SourceEntries)
                     );
+                    FreshOriginalArchiveIndexLoader rawTargetLoader = CreateFreshSnapshotLoader(
+                        targetLibrary,
+                        () =>
+                            sameLibrary
+                                ? CombineEntries(operation.TargetEntries, operation.SourceEntries)
+                                : CombineEntries(operation.TargetEntries)
+                    );
+                    LibraryRootSet sourceBoundaryRoots = LibraryRootSet.Create([sourceRoot]);
+                    LibraryRootSet targetBoundaryRoots = LibraryRootSet.Create([targetRoot]);
 
                     // Update metadata in the source file before moving. This rewrites the chapter's
                     // own original, so the boundary proves the source path matches that chapter's
@@ -581,9 +676,51 @@ public class MangaMerger(
                             protectedOriginals: operation.SourceOriginals,
                             ownerChapterId: chapterMove.Chapter.Id,
                             operationTargetsOwnOriginal: true,
-                            freshOriginalsLoader: metadataLoader,
+                            freshOriginalsLoader: indexWorkspace.CreateFreshLoaderAdapter(
+                                sourceOriginalsSlot,
+                                sourceBoundaryRoots,
+                                rawSourceLoader
+                            ),
                             libraryRoots: [sourceRoot]
                         );
+                    if (metadataResult.Status == MetadataEnsureStatus.Updated)
+                    {
+                        // The metadata rewrite published exactly one mutation over the source
+                        // root: settle the source slot against it so the next chapter reuses the
+                        // refreshed baseline. A same-library merge publishes over the shared root,
+                        // so the target slot's captured generation for it is stale too: settle
+                        // both slots against the same publication under one validation batch.
+                        await SettleWorkspaceAfterMetadataEnsureAsync(
+                            indexWorkspace,
+                            sourceOriginalsSlot,
+                            targetOriginalsSlot,
+                            sourceLibrary,
+                            targetLibrary,
+                            sameLibrary,
+                            LibraryRootSet.Create([sourceRoot]),
+                            sameLibrary ? LibraryRootSet.Create([targetRoot]) : null,
+                            cancellationToken
+                        );
+                    }
+                    else if (metadataResult.Status == MetadataEnsureStatus.Failed)
+                    {
+                        // A failed ensure may still have published (the batch is marked before the
+                        // write): settle with no expected publication so an actual publication
+                        // drops the affected slots fail-closed while an unchanged baseline keeps
+                        // them.
+                        await SettleWorkspaceAfterMetadataEnsureAsync(
+                            indexWorkspace,
+                            sourceOriginalsSlot,
+                            targetOriginalsSlot,
+                            sourceLibrary,
+                            targetLibrary,
+                            sameLibrary,
+                            null,
+                            null,
+                            cancellationToken
+                        );
+                    }
+
                     if (!metadataResult.IsSatisfied)
                     {
                         throw new InvalidOperationException(
@@ -595,7 +732,7 @@ public class MangaMerger(
                     // re-validates the source as this chapter's own original and the target as
                     // distinct from every original of both libraries inside the alias-aware gate,
                     // never overwrites an existing target and verifies the resulting state. Both
-                    // fresh loaders run under the boundary's library gate and replace the
+                    // workspace loaders run under the boundary's library gate and replace the
                     // pre-transaction snapshots, failing closed if stale/incomplete/unversioned.
                     ArchiveDecision moveDecision =
                         await ArchiveMutationBoundary.MoveOwnedOriginalFileAsync(
@@ -609,17 +746,26 @@ public class MangaMerger(
                             operation.TargetOriginals,
                             chapterMove.Chapter.Id,
                             cancellationToken,
-                            freshSourceOriginalsLoader: CreateFreshSnapshotLoader(
-                                sourceLibrary,
-                                () => sourceEntriesSnapshot,
-                                [sourceRoot]
+                            freshSourceOriginalsLoader: indexWorkspace.CreateFreshLoaderAdapter(
+                                sourceOriginalsSlot,
+                                sourceBoundaryRoots,
+                                rawSourceLoader
                             ),
-                            freshTargetOriginalsLoader: CreateFreshSnapshotLoader(
-                                targetLibrary,
-                                () => targetEntriesSnapshot,
-                                [targetRoot]
+                            freshTargetOriginalsLoader: indexWorkspace.CreateFreshLoaderAdapter(
+                                targetOriginalsSlot,
+                                targetBoundaryRoots,
+                                rawTargetLoader
                             )
                         );
+                    if (moveDecision.Action == ArchiveMutationDecision.Preserve)
+                    {
+                        // The move published over both roots but the resulting file state is
+                        // ambiguous: drop both slots so the next chapter reloads fresh from the
+                        // database instead of settling deltas against an unknown filesystem.
+                        indexWorkspace.Drop(sourceOriginalsSlot);
+                        indexWorkspace.Drop(targetOriginalsSlot);
+                    }
+
                     if (moveDecision.Action != ArchiveMutationDecision.Proceed)
                     {
                         throw new InvalidOperationException(
@@ -629,6 +775,23 @@ public class MangaMerger(
 
                     operation.TargetEntries.Add(
                         new OriginalArchiveEntry(chapterMove.Chapter.Id, chapterMove.TargetPath)
+                    );
+
+                    // The committed move published exactly one mutation over the source and target
+                    // roots: settle both slots under one validation batch over their union of
+                    // captured roots, folding the moved target into the protected entry sets (the
+                    // source side only for a same-library merge, mirroring its union snapshot).
+                    await SettleAfterChapterMoveAsync(
+                        indexWorkspace,
+                        sourceOriginalsSlot,
+                        targetOriginalsSlot,
+                        sourceLibrary,
+                        targetLibrary,
+                        sameLibrary,
+                        sourceRoot,
+                        targetRoot,
+                        chapterMove,
+                        cancellationToken
                     );
 
                     _ = chapterChangedNotifier.Notify(chapterMove.Chapter, false);
@@ -774,13 +937,14 @@ public class MangaMerger(
     ///     Builds a fresh-load callback for the boundary: under the held library mutation gate it
     ///     validates that a live complete index can still be loaded for <paramref name="library" />,
     ///     then returns a complete snapshot carrying the caller's filesystem-truth entries (the
-    ///     committed rows already point at the post-move paths) with the current gate versions for
-    ///     <paramref name="roots" />. A stale/incomplete live load or missing versions fail closed.
+    ///     committed rows already point at the post-move paths) with the live load's current gate
+    ///     versions and library metadata. Keeping the loaded metadata is what lets a later
+    ///     workspace settlement apply O(changed-chapter) deltas instead of rebuilding the entry
+    ///     set. A stale/incomplete live load or missing versions fail closed.
     /// </summary>
     private FreshOriginalArchiveIndexLoader CreateFreshSnapshotLoader(
         Library library,
-        Func<IReadOnlyList<OriginalArchiveEntry>> entriesProvider,
-        IReadOnlyList<string?> roots
+        Func<IReadOnlyList<OriginalArchiveEntry>> entriesProvider
     )
     {
         return async ct =>
@@ -801,25 +965,41 @@ public class MangaMerger(
                 return live;
             }
 
-            return OriginalArchiveIndex.FromEntries(
-                entriesProvider(),
-                isComplete: true,
-                failureReason: null,
-                libraryRoots: roots
-            );
+            return live.WithEntries(entriesProvider());
         };
     }
 
-    private async Task<bool> EnsureMergeTargetDirectoryUnderGateAsync(
+    /// <summary>
+    ///     Outcome of the merge target-directory step, distinguishing whether the step published a
+    ///     library mutation so workspace slots can be settled against exactly that publication.
+    /// </summary>
+    private enum MergeTargetDirectoryOutcome
+    {
+        /// <summary>The directory already existed; no mutation was published.</summary>
+        AlreadyExists,
+
+        /// <summary>
+        ///     The directory was created under the session gate; the session published exactly one
+        ///     mutation over the target library's configured roots.
+        /// </summary>
+        Created,
+
+        /// <summary>The directory could not be created or validated; nothing was published.</summary>
+        Refused,
+    }
+
+    private async Task<MergeTargetDirectoryOutcome> EnsureMergeTargetDirectoryUnderGateAsync(
         Library targetLibrary,
         string targetDirectory,
-        IReadOnlyList<OriginalArchiveEntry> entries,
+        Func<IReadOnlyList<OriginalArchiveEntry>> entriesProvider,
+        LibraryIndexWorkspace indexWorkspace,
+        string targetOriginalsSlot,
         CancellationToken cancellationToken
     )
     {
         if (Directory.Exists(targetDirectory))
         {
-            return true;
+            return MergeTargetDirectoryOutcome.AlreadyExists;
         }
 
         if (
@@ -834,20 +1014,24 @@ public class MangaMerger(
                 "Refusing to create target directory {DirectoryPath}: it is not strictly inside the primary library root.",
                 targetDirectory
             );
-            return false;
+            return MergeTargetDirectoryOutcome.Refused;
         }
 
         string?[] roots = LibraryMutationValidation.ConfiguredRoots(targetLibrary);
         LibraryMutationSession? session = await LibraryMutationSession.TryAcquireAsync(
             roots,
             snapshot: null,
-            freshOriginalsLoader: CreateFreshSnapshotLoader(targetLibrary, () => entries, roots),
+            freshOriginalsLoader: indexWorkspace.CreateFreshLoaderAdapter(
+                targetOriginalsSlot,
+                LibraryRootSet.Create(roots),
+                CreateFreshSnapshotLoader(targetLibrary, entriesProvider)
+            ),
             logger,
             cancellationToken
         );
         if (session is null)
         {
-            return false;
+            return MergeTargetDirectoryOutcome.Refused;
         }
 
         await using (session)
@@ -865,17 +1049,213 @@ public class MangaMerger(
                     targetDirectory,
                     decision.Reason
                 );
-                return false;
+                return MergeTargetDirectoryOutcome.Refused;
             }
 
             if (Directory.Exists(targetDirectory))
             {
-                return true;
+                return MergeTargetDirectoryOutcome.AlreadyExists;
             }
 
             session.MarkMutationStarting();
             Directory.CreateDirectory(targetDirectory);
-            return true;
+            return MergeTargetDirectoryOutcome.Created;
+        }
+    }
+
+    /// <summary>
+    ///     Settles the workspace slots after the target-directory step created a directory: the
+    ///     session published exactly one mutation over the target library's configured roots, so
+    ///     the target slot expects every captured gate key to have advanced by one and the source
+    ///     slot too when the source library is the same library (its captured roots include the
+    ///     published root). Both settlements share one validation batch so no publication can land
+    ///     between them; a failed settlement drops the slot and the next acquisition reloads.
+    /// </summary>
+    private async Task SettleAfterTargetDirectoryCreationAsync(
+        LibraryIndexWorkspace indexWorkspace,
+        string sourceOriginalsSlot,
+        string targetOriginalsSlot,
+        Library? sourceLibrary,
+        Library targetLibrary,
+        bool sameLibrary,
+        CancellationToken cancellationToken
+    )
+    {
+        string[] settleRoots = LibraryMutationValidation
+            .ConfiguredRoots(targetLibrary)
+            .Concat(
+                sameLibrary && sourceLibrary is not null
+                    ? LibraryMutationValidation.ConfiguredRoots(sourceLibrary)
+                    : []
+            )
+            .Where(root => !string.IsNullOrWhiteSpace(root))
+            .Select(root => root!)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        await using (
+            LibraryMutationBatch settleBatch = await LibraryArchiveMutationGate.AcquireBatchAsync(
+                settleRoots,
+                cancellationToken
+            )
+        )
+        {
+            bool targetSettled = await indexWorkspace.SettleAsync(
+                targetOriginalsSlot,
+                LibraryRootSet.Create(LibraryMutationValidation.ConfiguredRoots(targetLibrary)),
+                null,
+                settleBatch,
+                cancellationToken
+            );
+            bool sourceSettled = true;
+            if (
+                sameLibrary
+                && sourceLibrary is not null
+                && indexWorkspace.HasSlot(sourceOriginalsSlot)
+            )
+            {
+                sourceSettled = await indexWorkspace.SettleAsync(
+                    sourceOriginalsSlot,
+                    LibraryRootSet.Create(LibraryMutationValidation.ConfiguredRoots(sourceLibrary)),
+                    null,
+                    settleBatch,
+                    cancellationToken
+                );
+            }
+
+            if (!targetSettled || !sourceSettled)
+            {
+                logger.LogWarning(
+                    "Could not settle the merge workspace snapshots after creating the target directory: the library mutation versions changed in an unexpected way; the affected slots will reload a fresh index on the next chapter."
+                );
+            }
+        }
+    }
+
+    /// <summary>
+    ///     Settles the workspace slots after a metadata ensure step under one validation batch over
+    ///     the affected libraries' captured roots. An <c>Updated</c> ensure published exactly one
+    ///     mutation over the source root, so the source slot expects that publication and — for a
+    ///     same-library merge, whose target slot captured the same physical root — the target slot
+    ///     expects it too; the metadata rewrite changes no entry paths, so neither delta applies.
+    ///     A <c>Failed</c> ensure may still have published (the batch is marked before the write),
+    ///     so both slots settle with no expected publication: an actual publication drops them
+    ///     fail-closed while an unchanged baseline keeps them. Any settlement deviation drops the
+    ///     slot and the next acquisition reloads fresh.
+    /// </summary>
+    private async Task SettleWorkspaceAfterMetadataEnsureAsync(
+        LibraryIndexWorkspace indexWorkspace,
+        string sourceOriginalsSlot,
+        string targetOriginalsSlot,
+        Library sourceLibrary,
+        Library targetLibrary,
+        bool sameLibrary,
+        LibraryRootSet? sourcePublishedRoots,
+        LibraryRootSet? targetPublishedRoots,
+        CancellationToken cancellationToken
+    )
+    {
+        string[] settleRoots = LibraryMutationValidation
+            .ConfiguredRoots(sourceLibrary)
+            .Concat(sameLibrary ? LibraryMutationValidation.ConfiguredRoots(targetLibrary) : [])
+            .Where(root => !string.IsNullOrWhiteSpace(root))
+            .Select(root => root!)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        await using (
+            LibraryMutationBatch settleBatch = await LibraryArchiveMutationGate.AcquireBatchAsync(
+                settleRoots,
+                cancellationToken
+            )
+        )
+        {
+            bool sourceSettled = await indexWorkspace.SettleAsync(
+                sourceOriginalsSlot,
+                sourcePublishedRoots,
+                null,
+                settleBatch,
+                cancellationToken
+            );
+            bool targetSettled = true;
+            if (sameLibrary && indexWorkspace.HasSlot(targetOriginalsSlot))
+            {
+                targetSettled = await indexWorkspace.SettleAsync(
+                    targetOriginalsSlot,
+                    targetPublishedRoots,
+                    null,
+                    settleBatch,
+                    cancellationToken
+                );
+            }
+
+            if (!sourceSettled || !targetSettled)
+            {
+                logger.LogWarning(
+                    "Could not settle the merge workspace snapshots after the metadata ensure step: the library mutation versions changed in an unexpected way; the affected slots will reload a fresh index on the next chapter."
+                );
+            }
+        }
+    }
+
+    /// <summary>
+    ///     Settles both workspace slots after a committed chapter move under one validation batch
+    ///     over the union of both libraries' captured roots, so no publication can land between the
+    ///     two verifications. The move published exactly one mutation over the source and target
+    ///     roots; every other captured gate key must be unchanged. The moved target path folds
+    ///     into the target slot and — for a same-library merge, whose source slot protects the
+    ///     union of both sides — into the source slot, each as an O(changed-chapter) delta. Any
+    ///     deviation drops the slot and the next chapter's acquisition reloads fresh.
+    /// </summary>
+    private async Task SettleAfterChapterMoveAsync(
+        LibraryIndexWorkspace indexWorkspace,
+        string sourceOriginalsSlot,
+        string targetOriginalsSlot,
+        Library sourceLibrary,
+        Library targetLibrary,
+        bool sameLibrary,
+        string sourceRoot,
+        string targetRoot,
+        ChapterMoveOperation chapterMove,
+        CancellationToken cancellationToken
+    )
+    {
+        string[] settleRoots = LibraryMutationValidation
+            .ConfiguredRoots(sourceLibrary)
+            .Concat(LibraryMutationValidation.ConfiguredRoots(targetLibrary))
+            .Where(root => !string.IsNullOrWhiteSpace(root))
+            .Select(root => root!)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        await using (
+            LibraryMutationBatch settleBatch = await LibraryArchiveMutationGate.AcquireBatchAsync(
+                settleRoots,
+                cancellationToken
+            )
+        )
+        {
+            bool sourceSettled = await indexWorkspace.SettleAsync(
+                sourceOriginalsSlot,
+                LibraryRootSet.Create([sourceRoot]),
+                sameLibrary
+                    ? index =>
+                        index.TryAddChapterPaths(chapterMove.Chapter.Id, [chapterMove.TargetPath])
+                    : null,
+                settleBatch,
+                cancellationToken
+            );
+            bool targetSettled = await indexWorkspace.SettleAsync(
+                targetOriginalsSlot,
+                LibraryRootSet.Create([targetRoot]),
+                index => index.TryAddChapterPaths(chapterMove.Chapter.Id, [chapterMove.TargetPath]),
+                settleBatch,
+                cancellationToken
+            );
+            if (!sourceSettled || !targetSettled)
+            {
+                logger.LogWarning(
+                    "Could not settle the merge workspace snapshots after moving chapter {FileName}: the library mutation versions changed in an unexpected way; the affected slots will reload a fresh index on the next chapter.",
+                    chapterMove.Chapter.FileName
+                );
+            }
         }
     }
 

@@ -1,4 +1,5 @@
 ﻿using MangaIngestWithUpscaling.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Helpers;
 
 namespace MangaIngestWithUpscaling.Services.MetadataHandling;
 
@@ -37,11 +38,21 @@ public interface IMangaMetadataChanger
     /// <param name="chapter"></param>
     /// <param name="newTitle"></param>
     /// <param name="origChapterPath"></param>
+    /// <param name="protectedOriginals">
+    /// Optional caller-validated original-archive index to reuse instead of reloading the library's
+    /// index. It is re-validated under the library mutation gate held for the move, so a stale or
+    /// incomplete snapshot fails closed to a fresh load; reuse never weakens the safety checks.
+    /// </param>
     /// <remarks>
     /// This is mainly used outside of <see cref="MangaMetadataChanger"/> to ensure that the Metadata changes are applied to the currently upscaled chapters as well.
     /// If the upscaling takes too long, then the metadata might be stale and not reflect the current state of the manga series.
     /// </remarks>
-    Task ApplyMangaTitleToUpscaledAsync(Chapter chapter, string newTitle, string origChapterPath);
+    Task ApplyMangaTitleToUpscaledAsync(
+        Chapter chapter,
+        string newTitle,
+        string origChapterPath,
+        OriginalArchiveIndex? protectedOriginals = null
+    );
 
     /// <summary>
     /// Changes the title of a chapter in the ComicInfo.xml metadata file.

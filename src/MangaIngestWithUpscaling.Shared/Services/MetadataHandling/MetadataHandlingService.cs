@@ -333,6 +333,52 @@ public class MetadataHandlingService(
     }
 
     /// <summary>
+    ///     Builds the corrected rewrite as a sibling staged archive without committing it, using
+    ///     the same temp naming, stale-temp sweep and atomic publish machinery as the inline
+    ///     sibling-copy write. The caller must hold the target's chapter write gate (or a permit
+    ///     covering it); publishing is the caller's decision via <see cref="StagedComicInfoWrite.Publish" />.
+    /// </summary>
+    /// <inheritdoc/>
+    public async Task<StagedComicInfoWrite?> TryStageComicInfoWriteAsync(
+        string file,
+        ExtractedMetadata metadata,
+        CancellationToken cancellationToken = default
+    )
+    {
+        if (!File.Exists(file) || !IsArchivePath(file))
+        {
+            // A missing file is a silent no-op for the inline write and a loose ComicInfo.xml is
+            // rewritten in place; neither benefits from staging, so the caller writes inline.
+            return null;
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        metadata = metadata.CheckAndCorrect();
+        AtomicFileReplacement replacement = AtomicFileReplacement.Begin(file, "comicinfo", logger);
+        try
+        {
+            File.Copy(file, replacement.TempPath);
+            await using (
+                ZipArchive archive = await ZipFile.OpenAsync(
+                    replacement.TempPath,
+                    ZipArchiveMode.Update
+                )
+            )
+            {
+                await WriteComicInfoAsync(archive, metadata);
+            }
+        }
+        catch
+        {
+            // Dispose removes the partial copy so a failed staging attempt leaks no temp.
+            replacement.Dispose();
+            throw;
+        }
+
+        return new StagedComicInfoWrite(replacement, fileSystem);
+    }
+
+    /// <summary>
     ///     Writes ComicInfo.xml metadata directly to an existing ZipArchive
     /// </summary>
     /// <param name="archive">The ZIP archive to write to</param>

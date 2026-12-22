@@ -219,11 +219,10 @@ public class RepairUpscaleTask : BaseTask, IChapterTask
 
         var upscaler = services.GetRequiredService<IUpscaler>();
         var repairService = services.GetRequiredService<IRepairService>();
-        OriginalArchiveIndex freshOriginals = await OriginalArchiveIndex.LoadForLibraryAsync(
-            dbContext,
-            chapter.Manga!.Library,
-            cancellationToken
-        );
+        // Hand the pre-flight protectedOriginals index to the merge instead of reloading here:
+        // everything between the pre-flight load and the merge is read-only analysis, and the
+        // merge session re-validates the snapshot under the held library gate, reloading fresh
+        // through freshOriginalsLoader when it went stale, incomplete or unversioned meanwhile.
         try
         {
             Library library = chapter.Manga!.Library;
@@ -242,7 +241,7 @@ public class RepairUpscaleTask : BaseTask, IChapterTask
                 differences,
                 logger,
                 cancellationToken,
-                freshOriginals,
+                protectedOriginals,
                 chapter.Id,
                 libraryRoots,
                 freshOriginalsLoader

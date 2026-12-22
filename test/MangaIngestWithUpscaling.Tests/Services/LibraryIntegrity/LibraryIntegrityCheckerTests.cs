@@ -2562,7 +2562,8 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
         IMetadataHandlingService? metadata = null,
         IDbContextFactory<ApplicationDbContext>? factory = null,
         IChapterInIngestRecognitionService? chapterRecognition = null,
-        IOptions<IntegrityCheckerConfig>? options = null
+        IOptions<IntegrityCheckerConfig>? options = null,
+        LibraryArchiveInspector? archiveInspector = null
     )
     {
         IFileSystem effectiveFileSystem = fileSystem ?? _fileSystem;
@@ -2587,7 +2588,9 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             options ?? _options,
             _splitCoordinator,
             new SplitProcessingStateManager(ctx, NullLogger<SplitProcessingStateManager>.Instance),
-            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()
+            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>(),
+            postCommitRecoveryService: null,
+            archiveInspector: archiveInspector
         );
     }
 
@@ -10908,7 +10911,10 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 .FirstAsync(c => c.Id == chapter.Id, ct);
             Assert.Equal(relative, reloaded.RelativePath);
             Assert.True(reloaded.IsUpscaled);
-            await _metadata.Received().PagesEqualAsync(originalPath, upscaledPath);
+            // The healthy comparison no longer goes through IMetadataHandlingService: both real
+            // archives open once and their page sets are compared from those single opens. The
+            // observable outcomes below (no correction, no writes, no repair, files unchanged)
+            // fail if the comparison were skipped or answered differently.
             await _metadata
                 .DidNotReceive()
                 .WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>());
@@ -10916,6 +10922,186 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             _fileSystem.DidNotReceiveWithAnyArgs().Move(Arg.Any<string>(), Arg.Any<string>());
             Assert.DoesNotContain(logger.Entries, entry =>
                 entry.Message.Contains("Refusing", StringComparison.Ordinal)
+            );
+            Assert.DoesNotContain(logger.Entries, entry => entry.Level == LogLevel.Error);
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CheckIntegrity_HealthyChapter_OpensEachArchiveAtMostOncePerPhase()
+    {
+        // Single-open regression guard: a healthy chapter check used to open the original twice
+        // and the upscaled archive up to three times (extension preflight, page comparison,
+        // metadata read). With the shared inspection each archive may be opened only once for
+        // the whole chapter health check.
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using ApplicationDbContext ctx = _db.CreateContext();
+
+        string temp = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string notRoot = Path.Combine(temp, "orig");
+            string upscaledRoot = Path.Combine(temp, "up");
+            Directory.CreateDirectory(notRoot);
+            Directory.CreateDirectory(upscaledRoot);
+            var library = new Library
+            {
+                Name = "Lib",
+                NotUpscaledLibraryPath = notRoot,
+                UpscaledLibraryPath = upscaledRoot,
+            };
+            var manga = new Manga { PrimaryTitle = "Series", Library = library };
+            string relative = Path.Combine("Series", "Ch1.cbz");
+            string originalPath = Path.Combine(notRoot, relative);
+            string upscaledPath = Path.Combine(upscaledRoot, relative);
+            Directory.CreateDirectory(Path.GetDirectoryName(originalPath)!);
+            Directory.CreateDirectory(Path.GetDirectoryName(upscaledPath)!);
+            byte[] page = Encoding.UTF8.GetBytes("page bytes");
+            CreateCbz(
+                originalPath,
+                ("001.png", page),
+                ("ComicInfo.xml", Encoding.UTF8.GetBytes(ValidComicInfoXml))
+            );
+            CreateCbz(
+                upscaledPath,
+                ("001.png", page),
+                ("ComicInfo.xml", Encoding.UTF8.GetBytes(ValidComicInfoXml))
+            );
+
+            var chapter = new Chapter
+            {
+                FileName = "Ch1.cbz",
+                RelativePath = relative,
+                Manga = manga,
+                IsUpscaled = true,
+            };
+            manga.Chapters.Add(chapter);
+            library.MangaSeries.Add(manga);
+            ctx.Libraries.Add(library);
+            await ctx.SaveChangesAsync(ct);
+
+            LibraryArchiveInspector inspector = new(trackArchiveOpensByPath: true);
+            LibraryIntegrityChecker checker = CreateChecker(
+                ctx,
+                new GenericFileSystem(),
+                archiveInspector: inspector
+            );
+
+            bool changed = await checker.CheckIntegrity(chapter, ct);
+
+            Assert.False(changed);
+            Chapter reloaded = await ctx
+                .Chapters.AsNoTracking()
+                .FirstAsync(c => c.Id == chapter.Id, ct);
+            Assert.True(reloaded.IsUpscaled);
+            Assert.Equal(2, inspector.ArchiveOpenCount);
+            Assert.Equal(1, inspector.ArchiveOpensByPath[Path.GetFullPath(originalPath)]);
+            Assert.Equal(1, inspector.ArchiveOpensByPath[Path.GetFullPath(upscaledPath)]);
+            // The single opens must also answer the metadata questions: no IMetadataHandlingService
+            // read may stand in for them, so reverting the metadata/page comparison to service
+            // reads fails here even while the open budget above still looks correct. The original
+            // archive is still counted exactly once because the upscaled-phase page comparison
+            // reuses the shared inspection instead of reopening it.
+            await _metadata.DidNotReceive().GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>());
+            await _metadata.DidNotReceive().ReadComicInfoAsync(Arg.Any<string>());
+            await _metadata.DidNotReceive().PagesEqualAsync(Arg.Any<string?>(), Arg.Any<string?>());
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CheckIntegrity_CorruptImageEntry_WithFixEnabled_DoesNotEscapeInspectionAndPreservesArchive()
+    {
+        // Regression guard: a corrupt compressed image entry used to throw out of
+        // LibraryArchiveInspector.InspectAsync (the extension-sniff loop had no guard), breaking
+        // the fallback semantics of CheckOriginalIntegrity. The old
+        // ArchiveRequiresImageExtensionFix preflight caught every exception and answered
+        // "requires fix", so the check must survive the corrupt entry exactly like the
+        // pre-inspector flow did: attempt the guarded fix once, absorb its failure, preserve the
+        // archive and keep the healthy verdict.
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using ApplicationDbContext ctx = _db.CreateContext();
+
+        string temp = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string notRoot = Path.Combine(temp, "orig");
+            string upscaledRoot = Path.Combine(temp, "up");
+            Directory.CreateDirectory(notRoot);
+            Directory.CreateDirectory(upscaledRoot);
+            var library = new Library
+            {
+                Name = "Lib",
+                NotUpscaledLibraryPath = notRoot,
+                UpscaledLibraryPath = upscaledRoot,
+            };
+            var manga = new Manga { PrimaryTitle = "Series", Library = library };
+            string relative = Path.Combine("Series", "Ch1.cbz");
+            string originalPath = Path.Combine(notRoot, relative);
+            Directory.CreateDirectory(Path.GetDirectoryName(originalPath)!);
+            byte[] page = new byte[120];
+            page[0] = 0x89;
+            page[1] = 0x50;
+            page[2] = 0x4E;
+            page[3] = 0x47;
+            CreateCbz(
+                originalPath,
+                ("001.png", page),
+                ("ComicInfo.xml", Encoding.UTF8.GetBytes(ValidComicInfoXml))
+            );
+            CorruptFirstCompressedByte(originalPath, "001.png");
+            byte[] originalBefore = await File.ReadAllBytesAsync(originalPath, ct);
+
+            var chapter = new Chapter
+            {
+                FileName = "Ch1.cbz",
+                RelativePath = relative,
+                Manga = manga,
+                IsUpscaled = false,
+            };
+            manga.Chapters.Add(chapter);
+            library.MangaSeries.Add(manga);
+            ctx.Libraries.Add(library);
+            await ctx.SaveChangesAsync(ct);
+
+            // The real converter extracts the archive and throws on the corrupt entry; pin that
+            // failure so the check must absorb it exactly like the guarded path's catch did.
+            _cbzConverter
+                .FixImageExtensionsInCbz(originalPath)
+                .Returns(_ => throw new InvalidDataException("simulated fix failure"));
+            var options = Options.Create(
+                new IntegrityCheckerConfig { MaxParallelism = 1, FixImageExtensions = true }
+            );
+            var logger = new CapturingLogger<LibraryIntegrityChecker>();
+            LibraryIntegrityChecker checker = CreateChecker(
+                ctx,
+                new GenericFileSystem(),
+                logger,
+                options: options
+            );
+
+            bool changed = await checker.CheckIntegrity(chapter, ct);
+
+            Assert.False(changed);
+            Assert.Equal(originalBefore, await File.ReadAllBytesAsync(originalPath, ct));
+            // The corrupt entry still answers the preflight's catch-all "requires fix", so the
+            // guarded fix is attempted once and its failure is absorbed with a warning.
+            _cbzConverter.Received(1).FixImageExtensionsInCbz(originalPath);
+            Assert.Contains(logger.Entries, entry =>
+                entry.Level == LogLevel.Warning
+                && entry.Message.Contains(
+                    "Failed to fix image extensions",
+                    StringComparison.Ordinal
+                )
             );
             Assert.DoesNotContain(logger.Entries, entry => entry.Level == LogLevel.Error);
         }
@@ -15346,7 +15532,7 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 CreateCbz(
                     fullPath,
                     ("001.png", Encoding.UTF8.GetBytes($"page {i}")),
-                    ("ComicInfo.xml", Encoding.UTF8.GetBytes(ValidComicInfoXml))
+                    ("ComicInfo.xml", Encoding.UTF8.GetBytes(StaleSeriesComicInfoXml))
                 );
                 manga.Chapters.Add(
                     new Chapter
@@ -15544,6 +15730,11 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 string.Join("\n", logger.Entries.Select(entry => $"{entry.Level}: {entry.Message}"))
             );
             Assert.False(File.Exists(strandedPath));
+            // notRoot is walked twice: once by the scan-phase search and once by the commit-time
+            // validation's fresh re-enumeration (an external write between the two must stay
+            // visible to the commit protocol). The unified per-root index shares one map and its
+            // deltas between both views; the empty upscaled root completes via the provably-empty
+            // shortcut with no walk in either phase.
             Assert.Equal(2, checker.GetFilenameMapBuildCount(notRoot));
             Assert.Equal(0, checker.GetFilenameMapBuildCount(upscaledRoot));
             Assert.Equal(
@@ -15639,6 +15830,283 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 Assert.Equal([strandedPath], snapshot.Paths);
             });
             Assert.Equal(1, counters.GetFilenameMapBuildCount(notRoot));
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task SharedDirectoryIndex_BuildsOncePerRootAcrossScanAndEpochViews()
+    {
+        // One shared LibraryDirectoryIndex per root: the scan-phase search and the epoch's
+        // commit-time access build it exactly once, and move/create/delete deltas applied
+        // through either view are visible through the other without a second enumeration.
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using ApplicationDbContext ctx = _db.CreateContext();
+        string temp = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string notRoot = Path.Combine(temp, "orig");
+            string upscaledRoot = Path.Combine(temp, "up");
+            Directory.CreateDirectory(Path.Combine(notRoot, "Series"));
+            Directory.CreateDirectory(upscaledRoot);
+            string originalPath = Path.Combine(notRoot, "Series", "Ch1.cbz");
+            await File.WriteAllTextAsync(originalPath, "original bytes", ct);
+            var library = new Library
+            {
+                Name = "Lib",
+                NotUpscaledLibraryPath = notRoot,
+                UpscaledLibraryPath = upscaledRoot,
+            };
+            var manga = new Manga { PrimaryTitle = "Series", Library = library };
+            var chapter = new Chapter
+            {
+                FileName = "Ch1.cbz",
+                RelativePath = Path.Combine("Series", "Ch1.cbz"),
+                Manga = manga,
+                IsUpscaled = false,
+            };
+            manga.Chapters.Add(chapter);
+            library.MangaSeries.Add(manga);
+            ctx.Libraries.Add(library);
+            await ctx.SaveChangesAsync(ct);
+
+            var counters = new IntegrityCounters();
+            await using var scanCache = new LibraryScanCache(counters);
+
+            // The scan-phase search builds the shared notRoot index exactly once.
+            RootFilenameCandidateSnapshot initial = scanCache.SearchRootByFileName(
+                notRoot,
+                "Ch1.cbz"
+            );
+            Assert.True(initial.Complete);
+            Assert.Equal([originalPath], initial.Paths);
+            Assert.Equal(1, counters.GetFilenameMapBuildCount(notRoot));
+            // Scan-triggered builds count per root only; the epoch counter tracks builds the
+            // epoch itself needed.
+            Assert.Equal(0L, counters.ReadEpochFilenameMapBuild());
+
+            LibraryMutationBatch batch = await LibraryArchiveMutationGate.AcquireBatchAsync(
+                [notRoot, upscaledRoot],
+                ct
+            );
+            try
+            {
+                (OriginalArchiveIndex? index, LibraryScanCache.LibraryMutationCommitEpoch? epoch) =
+                    await scanCache.AcquireEpochUnderHeldBatchAsync(ctx, library, counters, ct);
+                Assert.NotNull(index);
+                Assert.NotNull(epoch);
+
+                // The epoch reads the same root through the shared index: no second build.
+                RootFilenameCandidateSnapshot epochSnapshot = epoch!.SearchRootFileName(
+                    notRoot,
+                    "Ch1.cbz"
+                );
+                Assert.True(epochSnapshot.Complete);
+                Assert.Equal([originalPath], epochSnapshot.Paths);
+                Assert.Equal(1, counters.GetFilenameMapBuildCount(notRoot));
+                // The epoch needed no build of its own: the scan-built shared index already
+                // backs its view, so the epoch counter stays at zero for this root.
+                Assert.Equal(0L, counters.ReadEpochFilenameMapBuild());
+
+                // A create delta applied through the epoch view is visible through the scan view.
+                string createdPath = Path.Combine(notRoot, "Series", "Ch2.cbz");
+                await File.WriteAllTextAsync(createdPath, "created bytes", ct);
+                epoch.ApplyFileCreate(createdPath);
+                Assert.Contains(
+                    createdPath,
+                    scanCache.SearchRootByFileName(notRoot, "Ch2.cbz").Paths
+                );
+                Assert.Contains(createdPath, epoch.SearchRootFileName(notRoot, "Ch2.cbz").Paths);
+                Assert.Equal(1, counters.GetFilenameMapBuildCount(notRoot));
+
+                // A move delta applied through the scan view is visible through the epoch view.
+                string movedPath = Path.Combine(notRoot, "Series", "Ch1-renamed.cbz");
+                File.Move(originalPath, movedPath);
+                scanCache.ApplySuccessfulFileMove(originalPath, movedPath);
+                Assert.Empty(epoch.SearchRootFileName(notRoot, "Ch1.cbz").Paths);
+                Assert.Equal(
+                    [movedPath],
+                    epoch.SearchRootFileName(notRoot, "Ch1-renamed.cbz").Paths
+                );
+                Assert.Equal(1, counters.GetFilenameMapBuildCount(notRoot));
+
+                // A delete delta applied through the epoch view is visible through the scan view.
+                epoch.ApplyFileDelete(createdPath);
+                Assert.Empty(scanCache.SearchRootByFileName(notRoot, "Ch2.cbz").Paths);
+                Assert.Equal(1, counters.GetFilenameMapBuildCount(notRoot));
+            }
+            finally
+            {
+                await batch.DisposeAsync();
+            }
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task SharedDirectoryIndex_ScanSideInvalidationFailsClosedEpochPublishAndReloadRebuildsFresh()
+    {
+        // A scan-side path invalidation marks the SHARED index dirty; the epoch's publish
+        // validation must refuse to advance (poison) rather than publish over a map that no
+        // longer reflects current state, and the next batch's reload rebuilds it fresh.
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using ApplicationDbContext ctx = _db.CreateContext();
+        string temp = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string notRoot = Path.Combine(temp, "orig");
+            string upscaledRoot = Path.Combine(temp, "up");
+            Directory.CreateDirectory(notRoot);
+            Directory.CreateDirectory(upscaledRoot);
+            string filePath = Path.Combine(notRoot, "Ch1.cbz");
+            await File.WriteAllTextAsync(filePath, "bytes", ct);
+            var library = new Library
+            {
+                Name = "Lib",
+                NotUpscaledLibraryPath = notRoot,
+                UpscaledLibraryPath = upscaledRoot,
+            };
+            var manga = new Manga { PrimaryTitle = "Series", Library = library };
+            var chapter = new Chapter
+            {
+                FileName = "Ch1.cbz",
+                RelativePath = Path.Combine("Series", "Ch1.cbz"),
+                Manga = manga,
+                IsUpscaled = false,
+            };
+            manga.Chapters.Add(chapter);
+            library.MangaSeries.Add(manga);
+            ctx.Libraries.Add(library);
+            await ctx.SaveChangesAsync(ct);
+
+            var counters = new IntegrityCounters();
+            await using var scanCache = new LibraryScanCache(counters);
+
+            // The scan-phase search builds the shared index; the epoch tracks the same instance.
+            Assert.True(scanCache.SearchRootByFileName(notRoot, "Ch1.cbz").Complete);
+            Assert.Equal(1, counters.GetFilenameMapBuildCount(notRoot));
+
+            LibraryMutationBatch firstBatch = await LibraryArchiveMutationGate.AcquireBatchAsync(
+                [notRoot, upscaledRoot],
+                ct
+            );
+            LibraryScanCache.LibraryMutationCommitEpoch? epoch;
+            try
+            {
+                (OriginalArchiveIndex? index, epoch) =
+                    await scanCache.AcquireEpochUnderHeldBatchAsync(ctx, library, counters, ct);
+                Assert.NotNull(index);
+                Assert.NotNull(epoch);
+                Assert.True(epoch!.SearchRootFileName(notRoot, "Ch1.cbz").Complete);
+                Assert.Equal(1, counters.GetFilenameMapBuildCount(notRoot));
+
+                // An unguarded write invalidates through the SCAN-side path; the shared index
+                // goes dirty while the epoch still tracks it.
+                scanCache.InvalidateFilenameIndexesForPaths(filePath);
+
+                firstBatch.MarkMutationStarting();
+                Assert.False(epoch.PublishBatchMutationVersionAndRefreshBaseline(firstBatch));
+                Assert.True(epoch.IsPoisoned);
+                Assert.False(firstBatch.MutationVersionPublished);
+            }
+            finally
+            {
+                await firstBatch.DisposeAsync();
+            }
+
+            // The next batch reloads the poisoned epoch and rebuilds the shared index fresh.
+            long epochBuildsBefore = counters.ReadEpochFilenameMapBuild();
+            LibraryMutationBatch secondBatch = await LibraryArchiveMutationGate.AcquireBatchAsync(
+                [notRoot, upscaledRoot],
+                ct
+            );
+            try
+            {
+                (
+                    OriginalArchiveIndex? secondIndex,
+                    LibraryScanCache.LibraryMutationCommitEpoch? secondEpoch
+                ) = await scanCache.AcquireEpochUnderHeldBatchAsync(ctx, library, counters, ct);
+                Assert.NotNull(secondIndex);
+                Assert.NotNull(secondEpoch);
+                Assert.False(secondEpoch!.IsPoisoned);
+                Assert.True(secondEpoch.SearchRootFileName(notRoot, "Ch1.cbz").Complete);
+                Assert.Equal(2, counters.GetFilenameMapBuildCount(notRoot));
+                Assert.True(counters.ReadEpochFilenameMapBuild() > epochBuildsBefore);
+            }
+            finally
+            {
+                await secondBatch.DisposeAsync();
+            }
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ProcessChapterByIdWithoutScanCache_PreservesChapterUsingDisposedLocalCaches()
+    {
+        // The reconciliation and owned-titles paths that run without a scan cache must use
+        // locally created caches that are disposed with the call (no leak) while preserving
+        // the chapter's behavior: an existing original at the expected path changes nothing.
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using ApplicationDbContext ctx = _db.CreateContext();
+        string temp = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string notRoot = Path.Combine(temp, "orig");
+            string upscaledRoot = Path.Combine(temp, "up");
+            Directory.CreateDirectory(notRoot);
+            Directory.CreateDirectory(upscaledRoot);
+            string originalPath = Path.Combine(notRoot, "Series", "Ch1.cbz");
+            Directory.CreateDirectory(Path.GetDirectoryName(originalPath)!);
+            CreateCbz(
+                originalPath,
+                ("001.png", Encoding.UTF8.GetBytes("page")),
+                ("ComicInfo.xml", Encoding.UTF8.GetBytes(ValidComicInfoXml))
+            );
+            var library = new Library
+            {
+                Name = "Lib",
+                NotUpscaledLibraryPath = notRoot,
+                UpscaledLibraryPath = upscaledRoot,
+            };
+            var manga = new Manga { PrimaryTitle = "Series", Library = library };
+            var chapter = new Chapter
+            {
+                FileName = "Ch1.cbz",
+                RelativePath = Path.Combine("Series", "Ch1.cbz"),
+                Manga = manga,
+                IsUpscaled = false,
+            };
+            manga.Chapters.Add(chapter);
+            library.MangaSeries.Add(manga);
+            ctx.Libraries.Add(library);
+            await ctx.SaveChangesAsync(ct);
+
+            StubStatefulMetadata(_ => new ExtractedMetadata("Series", "Ch1", "1"));
+            var logger = new CapturingLogger<LibraryIntegrityChecker>();
+            LibraryIntegrityChecker checker = CreateChecker(ctx, new GenericFileSystem(), logger);
+
+            bool changed = await checker.ProcessChapterByIdAsync(chapter.Id, ct);
+
+            Assert.False(changed);
+            Chapter reloaded = await ctx
+                .Chapters.AsNoTracking()
+                .SingleAsync(c => c.Id == chapter.Id, ct);
+            Assert.Equal(Path.Combine("Series", "Ch1.cbz"), reloaded.RelativePath);
+            Assert.True(File.Exists(originalPath));
+            Assert.DoesNotContain(logger.Entries, entry => entry.Level == LogLevel.Error);
         }
         finally
         {
@@ -15889,7 +16357,7 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             CreateCbz(
                 originalPath,
                 ("001.png", Encoding.UTF8.GetBytes("orig page")),
-                ("ComicInfo.xml", Encoding.UTF8.GetBytes(ValidComicInfoXml))
+                ("ComicInfo.xml", Encoding.UTF8.GetBytes(StaleSeriesComicInfoXml))
             );
             manga.Chapters.Add(
                 new Chapter
@@ -18449,6 +18917,14 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
     private const string ValidComicInfoXml =
         "<ComicInfo><Series>Series</Series><Title>Chapter 1</Title><Number>1</Number></ComicInfo>";
 
+    /// <summary>
+    /// A ComicInfo whose series disagrees with the owning manga, used by tests that drive the
+    /// correction flow through real archives: the healthy integrity paths now read metadata from
+    /// the archive itself (single open), so a stub alone can no longer supply the stale value.
+    /// </summary>
+    private const string StaleSeriesComicInfoXml =
+        "<ComicInfo><Series>Old Title</Series><Title>Chapter 1</Title><Number>1</Number></ComicInfo>";
+
     private static void CreateCbz(string path, params (string Name, byte[] Content)[] entries)
     {
         if (File.Exists(path))
@@ -18464,6 +18940,58 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             using Stream entryStream = entry.Open();
             entryStream.Write(content);
         }
+    }
+
+    /// <summary>
+    /// Corrupts the first compressed byte of one deflate-compressed entry so opening/reading the
+    /// entry throws InvalidDataException ("unsupported compression method"), reproducing the
+    /// corrupt-entry case the inspector's extension-sniff guard and the guarded fix path must
+    /// absorb instead of letting the exception escape.
+    /// </summary>
+    private static void CorruptFirstCompressedByte(string archivePath, string entryName)
+    {
+        byte[] bytes = File.ReadAllBytes(archivePath);
+        for (int i = 0; i + 30 <= bytes.Length; i++)
+        {
+            if (
+                bytes[i] != 0x50
+                || bytes[i + 1] != 0x4B
+                || bytes[i + 2] != 0x03
+                || bytes[i + 3] != 0x04
+            )
+            {
+                continue;
+            }
+
+            int nameLength = bytes[i + 26] | (bytes[i + 27] << 8);
+            int extraLength = bytes[i + 28] | (bytes[i + 29] << 8);
+            if (nameLength > bytes.Length - i - 30)
+            {
+                continue;
+            }
+
+            string name = Encoding.UTF8.GetString(bytes, i + 30, nameLength);
+            if (!string.Equals(name, entryName, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            int dataOffset = i + 30 + nameLength + extraLength;
+            if (dataOffset >= bytes.Length)
+            {
+                throw new InvalidOperationException(
+                    $"Entry '{entryName}' in '{archivePath}' has no compressed data to corrupt."
+                );
+            }
+
+            bytes[dataOffset] = 0xE0; // invalid deflate block header
+            File.WriteAllBytes(archivePath, bytes);
+            return;
+        }
+
+        throw new InvalidOperationException(
+            $"Entry '{entryName}' was not found in '{archivePath}'."
+        );
     }
 
     private static void PatchCentralDirectoryCrc(string archivePath, string entryName)

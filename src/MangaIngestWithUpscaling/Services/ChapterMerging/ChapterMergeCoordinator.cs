@@ -4033,7 +4033,15 @@ public class ChapterMergeCoordinator(
         }
 
         // Capture the current gate versions for the extra ingest roots while the caller holds
-        // the library/ingest gate lease, retaining the complete entries loaded from the database.
+        // the library/ingest gate lease, sharing the complete entries loaded from the database
+        // instead of rebuilding every entry. A null refresh (concurrent invalidation or empty
+        // roots) keeps the full rebuild below, exactly as before.
+        OriginalArchiveIndex? restamped = loaded.RefreshMutationVersionBaseline(requiredRoots);
+        if (restamped is not null)
+        {
+            return restamped;
+        }
+
         return OriginalArchiveIndex.FromEntries(
             loaded.Entries,
             isComplete: true,

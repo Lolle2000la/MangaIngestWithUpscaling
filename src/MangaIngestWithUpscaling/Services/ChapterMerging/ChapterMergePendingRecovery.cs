@@ -515,6 +515,16 @@ public static class ChapterMergePendingRecovery
             return loaded;
         }
 
+        // The load is complete and current here, so re-stamp it with the required roots'
+        // mutation versions while sharing its entry storage instead of rebuilding every entry.
+        // A null refresh (concurrent invalidation or empty roots) keeps the full rebuild below,
+        // exactly as before.
+        OriginalArchiveIndex? restamped = loaded.RefreshMutationVersionBaseline(requiredRoots);
+        if (restamped is not null)
+        {
+            return restamped;
+        }
+
         return OriginalArchiveIndex.FromEntries(
             loaded.Entries,
             isComplete: loaded.IsComplete,
