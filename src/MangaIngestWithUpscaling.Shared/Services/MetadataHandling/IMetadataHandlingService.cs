@@ -16,6 +16,21 @@ public interface IMetadataHandlingService
     Task WriteComicInfoAsync(ZipArchive archive, ExtractedMetadata metadata);
 
     /// <summary>
+    ///     Attempts to build the metadata rewrite for <paramref name="file" /> as a sibling
+    ///     staged archive without committing it onto the target. Returns a completed task with
+    ///     <see langword="null" /> when this implementation cannot stage (the default), and the
+    ///     caller must then write inline through <see cref="WriteComicInfoAsync(string, ExtractedMetadata)" />.
+    ///     The caller must hold the target's chapter write gate (or a permit covering it) for the
+    ///     staged file's lifetime and owns the returned staged write: it must publish it or
+    ///     dispose it, and disposing an unpublished staged write removes the temp sibling.
+    /// </summary>
+    Task<StagedComicInfoWrite?> TryStageComicInfoWriteAsync(
+        string file,
+        ExtractedMetadata metadata,
+        CancellationToken cancellationToken = default
+    ) => Task.FromResult<StagedComicInfoWrite?>(null);
+
+    /// <summary>
     /// Compares two pages to see if they are equal.
     /// Only cbz files are supported.
     /// </summary>

@@ -4,6 +4,7 @@ using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
+using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.Extensions.Logging.Abstractions;
 using NSubstitute;
 
@@ -854,6 +855,128 @@ public class ArchiveMutationBoundaryMetadataTests : IDisposable
             .WriteComicInfoAsync(default(string)!, default(ExtractedMetadata)!);
     }
 
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task EnsureSeriesMetadataAsync_WithOwnedBatch_StagesRewriteOutsideLibraryGateAndPublishesUnderIt()
+    {
+        // Hook-order proof for the Phase 4a staging flow: the full sibling copy + ZIP update must
+        // run under the chapter path gate while the library gate is NOT held, and the publish
+        // readback must run under the short library-gate window — with exactly one version bump.
+        string path = CreateCbz(
+            "StagingOrder/Chapter 5.cbz",
+            new ExtractedMetadata("Old Series", "Chapter 5", "5")
+        );
+        long versionBefore = MutationGateTestSupport.Version([_tempDir]);
+        var observer = new GateObservingMetadataService(_metadata, _tempDir, path);
+
+        MetadataEnsureResult result = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
+            observer,
+            NullLogger.Instance,
+            path,
+            "New Series",
+            TestContext.Current.CancellationToken,
+            protectedOriginals: CreateVersionedIndex(),
+            libraryRoots: [_tempDir]
+        );
+
+        Assert.Equal(MetadataEnsureStatus.Updated, result.Status);
+        Assert.Equal(1, observer.StageCalls);
+        Assert.False(
+            observer.LibraryGateHeldDuringStage,
+            "the staged copy/ZIP update must not hold the library mutation gate"
+        );
+        Assert.True(
+            observer.ChapterGateHeldDuringStage,
+            "staging must run under the target's chapter write gate"
+        );
+        Assert.True(
+            observer.LibraryGateHeldDuringReadback,
+            "the published target's readback must run under the library gate"
+        );
+        Assert.Equal(0, observer.InlineWrites);
+        Assert.True(MutationGateTestSupport.Version([_tempDir]) > versionBefore);
+        ComicInfoReadResult read = await _metadata.ReadComicInfoAsync(path);
+        Assert.True(read.HasComicInfo);
+        Assert.Equal("New Series", read.Metadata.Series);
+        Assert.Empty(Directory.GetFiles(Path.GetDirectoryName(path)!, "*.tmp"));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task EnsureSeriesMetadataAsync_WithOwnedBatch_TargetChangedBetweenStagingAndPublish_FailsClosedWithoutClobber()
+    {
+        // A concurrent rewrite of the target between staging and publish must be detected under
+        // the final gates: the stale staged copy may not clobber it, nothing is marked, and the
+        // staged temp is reclaimed.
+        string path = CreateCbz(
+            "StaleTarget/Chapter 5.cbz",
+            new ExtractedMetadata("Old Series", "Chapter 5", "5")
+        );
+        long versionBefore = MutationGateTestSupport.Version([_tempDir]);
+        var service = new TargetChangingStagingService(_metadata, path);
+
+        MetadataEnsureResult result = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
+            service,
+            NullLogger.Instance,
+            path,
+            "New Series",
+            TestContext.Current.CancellationToken,
+            protectedOriginals: CreateVersionedIndex(),
+            libraryRoots: [_tempDir]
+        );
+
+        Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
+        Assert.False(result.IsSatisfied);
+        Assert.Contains(
+            "changed between staging and publishing",
+            result.Reason,
+            StringComparison.Ordinal
+        );
+        Assert.Contains(
+            "external-writer",
+            await File.ReadAllTextAsync(path, TestContext.Current.CancellationToken)
+        );
+        Assert.Equal(versionBefore, MutationGateTestSupport.Version([_tempDir]));
+        Assert.Empty(Directory.GetFiles(Path.GetDirectoryName(path)!, "*.tmp"));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task EnsureSeriesMetadataAsync_WithOwnedBatch_CancelledDuringStaging_LeavesTargetAndVersionUnchanged()
+    {
+        // Cancellation landing right after staging must leave the target bytes and mtime
+        // untouched, publish no version, and leak no staged temp.
+        string path = CreateCbz(
+            "CancelStaging/Chapter 5.cbz",
+            new ExtractedMetadata("Old Series", "Chapter 5", "5")
+        );
+        byte[] before = await File.ReadAllBytesAsync(path, TestContext.Current.CancellationToken);
+        DateTime lastWriteBefore = File.GetLastWriteTimeUtc(path);
+        long versionBefore = MutationGateTestSupport.Version([_tempDir]);
+        using CancellationTokenSource cancellation = new();
+        var service = new CancelDuringStagingService(_metadata, cancellation);
+
+        await Assert.ThrowsAsync<OperationCanceledException>(() =>
+            ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
+                service,
+                NullLogger.Instance,
+                path,
+                "New Series",
+                cancellation.Token,
+                protectedOriginals: CreateVersionedIndex(),
+                libraryRoots: [_tempDir]
+            )
+        );
+
+        Assert.Equal(
+            before,
+            await File.ReadAllBytesAsync(path, TestContext.Current.CancellationToken)
+        );
+        Assert.Equal(lastWriteBefore, File.GetLastWriteTimeUtc(path));
+        Assert.Equal(versionBefore, MutationGateTestSupport.Version([_tempDir]));
+        Assert.Empty(Directory.GetFiles(Path.GetDirectoryName(path)!, "*.tmp"));
+    }
+
     private OriginalArchiveIndex CreateVersionedIndex() =>
         OriginalArchiveIndex.FromEntries([], libraryRoots: [_tempDir]);
 
@@ -977,5 +1100,179 @@ public class ArchiveMutationBoundaryMetadataTests : IDisposable
             string? originalFile,
             string? upscaledFile
         ) => throw new NotSupportedException();
+    }
+
+    /// <summary>
+    ///     Staging-capable observer: records whether the library/chapter gates are held at staging
+    ///     and readback time while delegating the real work to <see cref="MetadataHandlingService" />.
+    /// </summary>
+    private sealed class GateObservingMetadataService(
+        MetadataHandlingService inner,
+        string libraryRoot,
+        string targetPath
+    ) : IMetadataHandlingService
+    {
+        public int StageCalls { get; private set; }
+
+        public int InlineWrites { get; private set; }
+
+        public bool LibraryGateHeldDuringStage { get; private set; }
+
+        public bool ChapterGateHeldDuringStage { get; private set; }
+
+        public bool LibraryGateHeldDuringReadback { get; private set; }
+
+        public Task<ExtractedMetadata> GetSeriesAndTitleFromComicInfoAsync(string file) =>
+            inner.GetSeriesAndTitleFromComicInfoAsync(file);
+
+        public Task<ComicInfoReadResult> ReadComicInfoAsync(string file)
+        {
+            if (IsTarget(file))
+            {
+                LibraryGateHeldDuringReadback |=
+                    LibraryArchiveMutationGate.ReferencesFor(libraryRoot) >= 1;
+            }
+
+            return inner.ReadComicInfoAsync(file);
+        }
+
+        public Task WriteComicInfoAsync(string file, ExtractedMetadata metadata)
+        {
+            if (IsTarget(file))
+            {
+                InlineWrites++;
+            }
+
+            return inner.WriteComicInfoAsync(file, metadata);
+        }
+
+        public Task WriteComicInfoAsync(ZipArchive archive, ExtractedMetadata metadata) =>
+            inner.WriteComicInfoAsync(archive, metadata);
+
+        public Task<StagedComicInfoWrite?> TryStageComicInfoWriteAsync(
+            string file,
+            ExtractedMetadata metadata,
+            CancellationToken cancellationToken = default
+        )
+        {
+            if (IsTarget(file))
+            {
+                StageCalls++;
+                LibraryGateHeldDuringStage |=
+                    LibraryArchiveMutationGate.ReferencesFor(libraryRoot) >= 1;
+                ChapterGateHeldDuringStage = ChapterArchiveWriteGate.ReferencesFor(targetPath) >= 1;
+            }
+
+            return inner.TryStageComicInfoWriteAsync(file, metadata, cancellationToken);
+        }
+
+        public Task<bool> PagesEqualAsync(string? file1, string? file2) =>
+            inner.PagesEqualAsync(file1, file2);
+
+        public Task<PageDifferenceResult> AnalyzePageDifferencesAsync(
+            string? originalFile,
+            string? upscaledFile
+        ) => inner.AnalyzePageDifferencesAsync(originalFile, upscaledFile);
+
+        private bool IsTarget(string file) =>
+            string.Equals(
+                Path.GetFullPath(file),
+                Path.GetFullPath(targetPath),
+                StringComparison.Ordinal
+            );
+    }
+
+    /// <summary>
+    ///     Stages through the real service and then simulates an external rewrite of the target,
+    ///     so the boundary's staging-vs-publish staleness check must fail closed.
+    /// </summary>
+    private sealed class TargetChangingStagingService(
+        MetadataHandlingService inner,
+        string targetPath
+    ) : IMetadataHandlingService
+    {
+        public Task<ExtractedMetadata> GetSeriesAndTitleFromComicInfoAsync(string file) =>
+            inner.GetSeriesAndTitleFromComicInfoAsync(file);
+
+        public Task<ComicInfoReadResult> ReadComicInfoAsync(string file) =>
+            inner.ReadComicInfoAsync(file);
+
+        public Task WriteComicInfoAsync(string file, ExtractedMetadata metadata) =>
+            inner.WriteComicInfoAsync(file, metadata);
+
+        public Task WriteComicInfoAsync(ZipArchive archive, ExtractedMetadata metadata) =>
+            inner.WriteComicInfoAsync(archive, metadata);
+
+        public async Task<StagedComicInfoWrite?> TryStageComicInfoWriteAsync(
+            string file,
+            ExtractedMetadata metadata,
+            CancellationToken cancellationToken = default
+        )
+        {
+            StagedComicInfoWrite? staged = await inner.TryStageComicInfoWriteAsync(
+                file,
+                metadata,
+                cancellationToken
+            );
+            await File.AppendAllTextAsync(
+                targetPath,
+                "external-writer",
+                TestContext.Current.CancellationToken
+            );
+            return staged;
+        }
+
+        public Task<bool> PagesEqualAsync(string? file1, string? file2) =>
+            inner.PagesEqualAsync(file1, file2);
+
+        public Task<PageDifferenceResult> AnalyzePageDifferencesAsync(
+            string? originalFile,
+            string? upscaledFile
+        ) => inner.AnalyzePageDifferencesAsync(originalFile, upscaledFile);
+    }
+
+    /// <summary>
+    ///     Stages through the real service and then cancels, so the boundary must abandon the
+    ///     staged rewrite without touching the target, publishing a version or leaking the temp.
+    /// </summary>
+    private sealed class CancelDuringStagingService(
+        MetadataHandlingService inner,
+        CancellationTokenSource cancellation
+    ) : IMetadataHandlingService
+    {
+        public Task<ExtractedMetadata> GetSeriesAndTitleFromComicInfoAsync(string file) =>
+            inner.GetSeriesAndTitleFromComicInfoAsync(file);
+
+        public Task<ComicInfoReadResult> ReadComicInfoAsync(string file) =>
+            inner.ReadComicInfoAsync(file);
+
+        public Task WriteComicInfoAsync(string file, ExtractedMetadata metadata) =>
+            inner.WriteComicInfoAsync(file, metadata);
+
+        public Task WriteComicInfoAsync(ZipArchive archive, ExtractedMetadata metadata) =>
+            inner.WriteComicInfoAsync(archive, metadata);
+
+        public async Task<StagedComicInfoWrite?> TryStageComicInfoWriteAsync(
+            string file,
+            ExtractedMetadata metadata,
+            CancellationToken cancellationToken = default
+        )
+        {
+            StagedComicInfoWrite? staged = await inner.TryStageComicInfoWriteAsync(
+                file,
+                metadata,
+                cancellationToken
+            );
+            await cancellation.CancelAsync();
+            return staged;
+        }
+
+        public Task<bool> PagesEqualAsync(string? file1, string? file2) =>
+            inner.PagesEqualAsync(file1, file2);
+
+        public Task<PageDifferenceResult> AnalyzePageDifferencesAsync(
+            string? originalFile,
+            string? upscaledFile
+        ) => inner.AnalyzePageDifferencesAsync(originalFile, upscaledFile);
     }
 }
