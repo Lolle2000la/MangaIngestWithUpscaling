@@ -437,6 +437,152 @@ public class CbzCleanupHelpersTests : IDisposable
         Assert.False(ChapterArchiveWriteGate.IsTracked(_cbzPath));
     }
 
+    [Fact]
+    public async Task RemoveImagesByNameAsync_MultipleMatches_RewritesAndPublishesOnce()
+    {
+        CreateChapter(
+            ("page001.jpg", FirstPageBytes),
+            ("page002.jpg", SecondPageBytes),
+            ("page003.jpg", FirstPageBytes)
+        );
+        ScratchObservation scratchBefore = StartCleanupScratchObservation();
+
+        CbzCleanupRemovalOutcome outcome = await CbzCleanupHelpers.RemoveImagesByNameAsync(
+            _cbzPath,
+            ["page001.jpg", "page999.jpg", "page003.jpg"],
+            _fileSystem,
+            _scratchScope,
+            NullLogger.Instance
+        );
+
+        Assert.Equal(["page001.jpg", "page003.jpg"], outcome.Removed);
+        Assert.Equal(["page999.jpg"], outcome.Missing);
+        using var archive = ZipFile.OpenRead(_cbzPath);
+        Assert.Equal(["page002.jpg"], archive.Entries.Select(e => e.FullName).OrderBy(n => n));
+        // The surviving page keeps its exact bytes: the batched rewrite must not re-encode or
+        // drop pages.
+        Assert.Equal(SecondPageBytes, ReadEntry(archive.Entries.Single()));
+        // One scratch copy and one publish for the whole batch, not one per matched image.
+        AssertNoNewCleanupScratchDirectories(scratchBefore);
+        AssertNoTempSibling();
+        RecordingFileSystem.MoveCall move = Assert.Single(_fileSystem.Moves);
+        Assert.Equal(_cbzPath, move.Destination);
+        Assert.Equal(_chapterDir, Path.GetDirectoryName(move.Source));
+        Assert.StartsWith(".Chapter 1.cleanup.", Path.GetFileName(move.Source));
+        Assert.True(move.Overwrite);
+    }
+
+    [Fact]
+    public async Task RemoveImagesByBaseNameAsync_MultipleMatches_RewritesAndPublishesOnce()
+    {
+        CreateChapter(
+            ("page003.jpg", FirstPageBytes),
+            ("page004.jpg", SecondPageBytes),
+            ("page005.jpg", FirstPageBytes)
+        );
+        ScratchObservation scratchBefore = StartCleanupScratchObservation();
+
+        CbzCleanupRemovalOutcome outcome = await CbzCleanupHelpers.RemoveImagesByBaseNameAsync(
+            _cbzPath,
+            // page004.png has no entry with that extension; the base-name match must still
+            // find page004.jpg, exactly as the single-image helper does.
+            ["page003.jpg", "page004.png", "page999.jpg"],
+            _fileSystem,
+            _scratchScope,
+            NullLogger.Instance
+        );
+
+        Assert.Equal(["page003.jpg", "page004.png"], outcome.Removed);
+        Assert.Equal(["page999.jpg"], outcome.Missing);
+        using var archive = ZipFile.OpenRead(_cbzPath);
+        Assert.Equal(["page005.jpg"], archive.Entries.Select(e => e.FullName).OrderBy(n => n));
+        Assert.Equal(FirstPageBytes, ReadEntry(archive.Entries.Single()));
+        AssertNoNewCleanupScratchDirectories(scratchBefore);
+        AssertNoTempSibling();
+        Assert.Single(_fileSystem.Moves);
+    }
+
+    [Fact]
+    public async Task RemoveImagesByNameAsync_WithHeldBatch_MarksOnceAndPublishesOnDispose()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        CreateChapter(
+            ("page001.jpg", FirstPageBytes),
+            ("page002.jpg", SecondPageBytes),
+            ("page003.jpg", FirstPageBytes)
+        );
+        string?[] roots = [_chapterDir];
+        long before = Version(roots);
+        LibraryMutationBatch batch = await LibraryArchiveMutationGate.AcquireBatchAsync(roots, ct);
+        try
+        {
+            CbzCleanupRemovalOutcome outcome = await CbzCleanupHelpers.RemoveImagesByNameAsync(
+                _cbzPath,
+                ["page001.jpg", "page003.jpg"],
+                _fileSystem,
+                CbzCleanupMutationScope.ForLibraryMutation(roots, batch),
+                NullLogger.Instance
+            );
+
+            Assert.Equal(["page001.jpg", "page003.jpg"], outcome.Removed);
+            Assert.Empty(outcome.Missing);
+            // The whole batch marks the held batch once and publishes nothing while the gate is
+            // still held.
+            Assert.True(batch.MutationStarted);
+            Assert.False(batch.MutationVersionPublished);
+            Assert.Equal(before, Version(roots));
+            using var archive = ZipFile.OpenRead(_cbzPath);
+            Assert.Equal(["page002.jpg"], archive.Entries.Select(e => e.FullName).OrderBy(n => n));
+            AssertNoTempSibling();
+        }
+        finally
+        {
+            batch.Dispose();
+        }
+
+        Assert.True(batch.MutationVersionPublished);
+        Assert.Equal(before + 1, Version(roots));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(_chapterDir));
+    }
+
+    [Fact]
+    public async Task RemoveImagesByNameAsync_WithHeldBatchAndNoMatches_DoesNotMarkOrBump()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        CreateChapter(("page001.jpg", FirstPageBytes), ("page002.jpg", SecondPageBytes));
+        byte[] beforeBytes = File.ReadAllBytes(_cbzPath);
+        string?[] roots = [_chapterDir];
+        long beforeVersion = Version(roots);
+        LibraryMutationBatch batch = await LibraryArchiveMutationGate.AcquireBatchAsync(roots, ct);
+        try
+        {
+            CbzCleanupRemovalOutcome outcome = await CbzCleanupHelpers.RemoveImagesByNameAsync(
+                _cbzPath,
+                ["page998.jpg", "page999.jpg"],
+                _fileSystem,
+                CbzCleanupMutationScope.ForLibraryMutation(roots, batch),
+                NullLogger.Instance
+            );
+
+            // Scratch copy/mutation happened outside the library; no library mutation was marked.
+            Assert.Empty(outcome.Removed);
+            Assert.Equal(["page998.jpg", "page999.jpg"], outcome.Missing);
+            Assert.False(batch.MutationStarted);
+            Assert.False(batch.MutationVersionPublished);
+            Assert.Equal(beforeVersion, Version(roots));
+            Assert.Equal(beforeBytes, File.ReadAllBytes(_cbzPath));
+            AssertNoTempSibling();
+        }
+        finally
+        {
+            batch.Dispose();
+        }
+
+        Assert.False(batch.MutationVersionPublished);
+        Assert.Equal(beforeVersion, Version(roots));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(_chapterDir));
+    }
+
     private static long Version(IEnumerable<string?> roots) =>
         LibraryArchiveMutationGate.GetMutationVersions(roots).Values.Sum();
 

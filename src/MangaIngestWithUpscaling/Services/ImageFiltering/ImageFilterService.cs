@@ -431,51 +431,53 @@ public class ImageFilterService : IImageFilterService
         ImageFilterResult result
     )
     {
-        foreach (var imageToRemove in imagesToRemove)
+        // Remove from original CBZ: one batched rewrite publishes every matched image at once
+        // instead of one scratch copy/rewrite/publish per image.
+        try
         {
-            // Remove from original CBZ
-            try
-            {
-                if (
-                    await CbzCleanupHelpers.TryRemoveImageByNameAsync(
-                        originalCbzPath,
-                        imageToRemove,
-                        _fileSystem,
-                        originalCleanupScope,
-                        _logger
-                    )
-                )
-                {
-                    result.FilteredCount++;
-                }
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(
-                    ex,
-                    "Error removing filtered image {ImageName} from original {CbzPath}",
-                    imageToRemove,
-                    originalCbzPath
+            CbzCleanupRemovalOutcome originalOutcome =
+                await CbzCleanupHelpers.RemoveImagesByNameAsync(
+                    originalCbzPath,
+                    imagesToRemove,
+                    _fileSystem,
+                    originalCleanupScope,
+                    _logger
                 );
+            result.FilteredCount += originalOutcome.Removed.Count;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(
+                ex,
+                "Error removing filtered images from original {CbzPath}",
+                originalCbzPath
+            );
+            foreach (var imageToRemove in imagesToRemove)
+            {
                 result.ErrorMessages.Add(
                     $"Error removing {imageToRemove} from original: {ex.Message}"
                 );
             }
+        }
 
-            // Remove from upscaled CBZ if provided (using base name to handle format changes)
-            if (!string.IsNullOrEmpty(upscaledCbzPath))
+        // Remove from upscaled CBZ if provided (using base name to handle format changes), with
+        // the same single batched rewrite.
+        if (!string.IsNullOrEmpty(upscaledCbzPath))
+        {
+            try
             {
-                try
+                CbzCleanupRemovalOutcome upscaledOutcome =
+                    await CbzCleanupHelpers.RemoveImagesByBaseNameAsync(
+                        upscaledCbzPath,
+                        imagesToRemove,
+                        _fileSystem,
+                        upscaledCleanupScope!,
+                        _logger
+                    );
+                HashSet<string> removedNames = new(upscaledOutcome.Removed, StringComparer.Ordinal);
+                foreach (var imageToRemove in imagesToRemove)
                 {
-                    if (
-                        await CbzCleanupHelpers.TryRemoveImageByBaseNameAsync(
-                            upscaledCbzPath,
-                            imageToRemove,
-                            _fileSystem,
-                            upscaledCleanupScope!,
-                            _logger
-                        )
-                    )
+                    if (removedNames.Contains(imageToRemove))
                     {
                         _logger.LogInformation(
                             "Removed corresponding upscaled image for {ImageName} from {UpscaledCbzPath}",
@@ -492,14 +494,16 @@ public class ImageFilterService : IImageFilterService
                         );
                     }
                 }
-                catch (Exception ex)
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(
+                    ex,
+                    "Error removing filtered images from upscaled {CbzPath}",
+                    upscaledCbzPath
+                );
+                foreach (var imageToRemove in imagesToRemove)
                 {
-                    _logger.LogError(
-                        ex,
-                        "Error removing filtered image {ImageName} from upscaled {CbzPath}",
-                        imageToRemove,
-                        upscaledCbzPath
-                    );
                     result.ErrorMessages.Add(
                         $"Error removing {imageToRemove} from upscaled: {ex.Message}"
                     );

@@ -220,6 +220,21 @@ public class SplitApplicationService(
             cancellationToken.ThrowIfCancellationRequested();
             originalReplacement.Commit(fileSystem);
 
+            // Every file modification is complete. Publish the mutation version while the library
+            // gate is still held, then release the replacement (a committed replacement has nothing
+            // left to clean up), the chapter gate/permit and the library session before the
+            // post-commit work below (repair enqueue and OnSplitsAppliedAsync), so a slow or
+            // failing queue or coordinator cannot hold the library gate. Session disposal remains
+            // the publication fallback for failures before this point.
+            librarySession.PublishMutationVersion();
+            originalReplacement = null;
+            originalPermit?.Dispose();
+            originalPermit = null;
+            originalGate?.Dispose();
+            originalGate = null;
+            librarySession.Dispose();
+            librarySession = null;
+
             // 2. An already-upscaled chapter is repaired by a RepairUpscaleTask, never upscaled here.
             // This apply runs on the standard task processor, concurrently with the ML loop
             // (UpscaleTaskProcessor) that owns the engine; upscaling the split pages inline would be a
