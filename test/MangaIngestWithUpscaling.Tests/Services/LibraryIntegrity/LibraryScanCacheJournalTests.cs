@@ -176,4 +176,82 @@ public class LibraryScanCacheJournalTests : IDisposable
         Assert.Empty(cache.GetJournalFilesForRoot(_root));
         Assert.False(cache.HasJournalFilesUnderAnyRoot([_root]));
     }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task GetJournalFilesForRoot_ResolvesGateKeysOnceAndLaterLookupsNeverProbe()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using var cache = new LibraryScanCache();
+
+        // The first lookup resolves the root's gate keys once; that is the only probe allowed.
+        Assert.Empty(cache.GetJournalFilesForRoot(_root));
+
+        using (
+            PhysicalPathResolver.GateKeyResolutionProbeScope probe =
+                PhysicalPathResolver.BeginGateKeyResolutionProbe()
+        )
+        {
+            // Cached negative entry: repeated lookups compare generations without probing.
+            for (int i = 0; i < 5; i++)
+            {
+                Assert.Empty(cache.GetJournalFilesForRoot(_root));
+            }
+
+            Assert.Equal(0, probe.Count);
+        }
+
+        string journalPath = Path.Combine(_root, TempSiblingPath.MergeJournalFileName("probe"));
+        await File.WriteAllTextAsync(journalPath, "{}", ct);
+        using (
+            LibraryMutationBatch batch = await LibraryArchiveMutationGate.AcquireBatchAsync(
+                [_root],
+                ct
+            )
+        )
+        {
+            batch.MarkMutationStarting();
+            batch.PublishMutationVersion();
+        }
+
+        using (
+            PhysicalPathResolver.GateKeyResolutionProbeScope probe =
+                PhysicalPathResolver.BeginGateKeyResolutionProbe()
+        )
+        {
+            // The published version advance invalidates the negative entry; re-enumeration
+            // finds the journal without resolving gate keys again.
+            IReadOnlyList<string> files = cache.GetJournalFilesForRoot(_root);
+            Assert.Contains(Path.GetFullPath(journalPath), files);
+            Assert.Equal(0, probe.Count);
+
+            // A further lookup on the positive entry stays probe-free.
+            Assert.Contains(Path.GetFullPath(journalPath), cache.GetJournalFilesForRoot(_root));
+            Assert.Equal(0, probe.Count);
+        }
+
+        File.Delete(journalPath);
+        using (
+            LibraryMutationBatch batch = await LibraryArchiveMutationGate.AcquireBatchAsync(
+                [_root],
+                ct
+            )
+        )
+        {
+            batch.MarkMutationStarting();
+            batch.PublishMutationVersion();
+        }
+
+        using (
+            PhysicalPathResolver.GateKeyResolutionProbeScope probe =
+                PhysicalPathResolver.BeginGateKeyResolutionProbe()
+        )
+        {
+            // The next published version invalidates the positive entry back to negative,
+            // still without a single gate-key resolution probe.
+            Assert.Empty(cache.GetJournalFilesForRoot(_root));
+            Assert.False(cache.HasJournalFilesUnderAnyRoot([_root]));
+            Assert.Equal(0, probe.Count);
+        }
+    }
 }

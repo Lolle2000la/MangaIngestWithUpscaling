@@ -4245,10 +4245,10 @@ public partial class LibraryIntegrityChecker(
                 }
                 else
                 {
-                    searchSnapshot = new LibraryScanCache().SearchRootByFileName(
-                        notRoot,
-                        chapter.FileName
-                    );
+                    // No scan cache was passed; use a local cache that is disposed with this
+                    // reconciliation instead of leaking an undisposed one.
+                    await using LibraryScanCache localScanCache = new();
+                    searchSnapshot = localScanCache.SearchRootByFileName(notRoot, chapter.FileName);
                 }
 
                 if (!searchSnapshot.Complete)
@@ -5490,12 +5490,22 @@ public partial class LibraryIntegrityChecker(
             {
                 if (Directory.Exists(upscaledRoot))
                 {
-                    RootFilenameCandidateSnapshot snapshot = scanCache is not null
-                        ? scanCache.SearchRootByFileName(upscaledRoot, chapter.FileName)
-                        : new LibraryScanCache().SearchRootByFileName(
+                    RootFilenameCandidateSnapshot snapshot;
+                    if (scanCache is not null)
+                    {
+                        snapshot = scanCache.SearchRootByFileName(upscaledRoot, chapter.FileName);
+                    }
+                    else
+                    {
+                        // No scan cache was passed; use a local cache that is disposed with this
+                        // relocation instead of leaking an undisposed one.
+                        await using LibraryScanCache localScanCache = new();
+                        snapshot = localScanCache.SearchRootByFileName(
                             upscaledRoot,
                             chapter.FileName
                         );
+                    }
+
                     if (!snapshot.Complete)
                     {
                         scanCache?.InvalidateFilenameIndexesForPaths(upscaledRoot);
@@ -6735,18 +6745,30 @@ public partial class LibraryIntegrityChecker(
     {
         cancellationToken.ThrowIfCancellationRequested();
         LibraryScanCache cache = scanCache ?? new LibraryScanCache(_counters);
-        HashSet<string> titles = await cache.GetOwnedSeriesTitlesBaseAsync(
-            context,
-            manga,
-            logger,
-            cancellationToken
-        );
-        if (!string.IsNullOrWhiteSpace(expectedTitle))
+        bool ownsCache = scanCache is null;
+        try
         {
-            titles.Add(expectedTitle);
-        }
+            HashSet<string> titles = await cache.GetOwnedSeriesTitlesBaseAsync(
+                context,
+                manga,
+                logger,
+                cancellationToken
+            );
+            if (!string.IsNullOrWhiteSpace(expectedTitle))
+            {
+                titles.Add(expectedTitle);
+            }
 
-        return titles;
+            return titles;
+        }
+        finally
+        {
+            // Dispose the locally created cache; a caller-provided cache stays alive for the scan.
+            if (ownsCache)
+            {
+                cache.Dispose();
+            }
+        }
     }
 
     private LibraryMutationEpochCoordinator MutationEpochCoordinator =>
