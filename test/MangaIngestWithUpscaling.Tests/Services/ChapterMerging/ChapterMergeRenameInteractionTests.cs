@@ -513,8 +513,15 @@ public class ChapterMergeRenameInteractionTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
-    public async Task MergeHoldsGateWhileRenameStarts_RenameWaitsAndMovesFreshMergedRows()
+    public async Task MergeStaging_RunsOutsideLibraryGate_RenameWinsAndMergeRefusesWithoutMutation()
     {
+        // Staging packs the merged archives under the chapter write gate only, so the library
+        // mutation gate is not held while the metadata write blocks: the rename can take the
+        // library gate (it still waits on the chapter gate the packing holds), move the part
+        // archives to the new title directory and release it before the merge reacquires the
+        // gate. The merge must then fail closed on the moved inputs with zero target, journal,
+        // backup or database change instead of publishing stale staged bytes; a fresh run under
+        // the new title merges normally.
         CancellationToken ct = TestContext.Current.CancellationToken;
         Manga manga;
         await using (ApplicationDbContext setup = await _database.CreateContextAsync(ct))
@@ -577,29 +584,61 @@ public class ChapterMergeRenameInteractionTests : IAsyncDisposable
         );
 
         await Task.Delay(TimeSpan.FromMilliseconds(300), ct);
+        // Packing holds the chapter write gate for the part archives it reads, so the rename
+        // still waits on that gate even though the library mutation gate is free.
         Assert.False(renameTask.IsCompleted);
 
         blockingMetadata.Release();
-        await mergeTask.WaitAsync(TimeSpan.FromSeconds(30), ct);
-        RenameResult result = await renameTask.WaitAsync(TimeSpan.FromSeconds(30), ct);
-        Assert.Equal(RenameResult.Ok, result);
+        await Task.WhenAll(mergeTask, renameTask).WaitAsync(TimeSpan.FromSeconds(30), ct);
+        Assert.Equal(RenameResult.Ok, await renameTask);
 
         string newDir = Path.Combine(_notUpscaledRoot, "New Title");
-        Assert.True(File.Exists(Path.Combine(newDir, "Chapter 20.cbz")));
+        Assert.False(File.Exists(Path.Combine(newDir, "Chapter 20.cbz")));
+        Assert.True(File.Exists(Path.Combine(newDir, "Chapter 20.1.cbz")));
+        Assert.True(File.Exists(Path.Combine(newDir, "Chapter 20.2.cbz")));
         Assert.True(File.Exists(Path.Combine(newDir, "Chapter 21.cbz")));
-        Assert.False(File.Exists(Path.Combine(newDir, "Chapter 20.1.cbz")));
         Assert.False(Directory.Exists(oldDir) && Directory.EnumerateFiles(oldDir).Any());
-        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
-        List<Chapter> rows = await verify
-            .Chapters.Where(c => c.MangaId == manga.Id)
-            .OrderBy(c => c.FileName)
-            .ToListAsync(ct);
-        Assert.Equal(["Chapter 20.cbz", "Chapter 21.cbz"], rows.Select(r => r.FileName));
-        Assert.All(rows, row => Assert.StartsWith("New Title", row.RelativePath));
-        Assert.Equal(
-            "New Title",
-            (await verify.MangaSeries.SingleAsync(m => m.Id == manga.Id, ct)).PrimaryTitle
+        Assert.Empty(ChapterMergeJournal.EnumerateJournalFiles(_notUpscaledRoot));
+        Assert.DoesNotContain(Directory.GetFiles(newDir), path =>
+            path.EndsWith(".tmp", StringComparison.Ordinal)
+            || Path.GetFileName(path)
+                .StartsWith(TempSiblingPath.BackupSafetyPrefix, StringComparison.Ordinal)
         );
+        await using (ApplicationDbContext verify = await _database.CreateContextAsync(ct))
+        {
+            List<Chapter> rows = await verify
+                .Chapters.Where(c => c.MangaId == manga.Id)
+                .OrderBy(c => c.FileName)
+                .ToListAsync(ct);
+            Assert.Equal(
+                ["Chapter 20.1.cbz", "Chapter 20.2.cbz", "Chapter 21.cbz"],
+                rows.Select(r => r.FileName)
+            );
+            Assert.All(rows, row => Assert.StartsWith("New Title", row.RelativePath));
+            Assert.False(
+                await verify.MergedChapterInfos.AnyAsync(m => m.Chapter.MangaId == manga.Id, ct)
+            );
+            Assert.Equal(
+                "New Title",
+                (await verify.MangaSeries.SingleAsync(m => m.Id == manga.Id, ct)).PrimaryTitle
+            );
+        }
+
+        // A fresh run under the new title merges and publishes the merged archive.
+        await using ApplicationDbContext rerunDb = await _database.CreateContextAsync(ct);
+        ChapterMergeCoordinator rerunCoordinator = CreateCoordinator(rerunDb);
+        Manga rerunManga = await rerunDb
+            .MangaSeries.Include(m => m.Library)
+            .Include(m => m.Chapters)
+            .SingleAsync(m => m.Id == manga.Id, ct);
+        await rerunCoordinator
+            .ProcessExistingChapterPartsForMergingAsync(rerunManga, ct)
+            .WaitAsync(TimeSpan.FromSeconds(30), ct);
+
+        Assert.True(File.Exists(Path.Combine(newDir, "Chapter 20.cbz")));
+        Assert.False(File.Exists(Path.Combine(newDir, "Chapter 20.1.cbz")));
+        Assert.False(File.Exists(Path.Combine(newDir, "Chapter 20.2.cbz")));
+        Assert.Empty(ChapterMergeJournal.EnumerateJournalFiles(_notUpscaledRoot));
     }
 
     [Fact]
