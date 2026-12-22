@@ -81,10 +81,13 @@ operation):
   loads); stale/incomplete/uncovered snapshots fall through to the fresh loader (fail-closed).
   `ResolveMutationIndexAsync` also skips its fresh load when the supplied snapshot validates.
 - **Rename task and validated-snapshot opt-in**: `LibraryMutationSession.TryAcquireAsync(
-  reuseValidatedSnapshot: true)` short-circuits to the supplied snapshot when it still validates
-  under the held gate (complete, non-stale, version-current and root-covering) without invoking
-  the fresh loader, while a stale, incomplete, unversioned or uncovered snapshot still reloads
-  through the supplied loader fail-closed. `RenameUpscaledChaptersSeriesTask`, the `UpscaleTask`
+  reuseValidatedSnapshot: true)` and the synchronous `Acquire(..., reuseValidatedSnapshot: true)`
+  short-circuit to the supplied snapshot only when it still validates under the held gate
+  (complete, non-stale, version-current and root-covering) *and* its captured
+  `MutationStamp.RootSet` exactly equals the required root set; a snapshot captured for a wider or
+  different root set reloads through the supplied loader (so configuration changes such as a
+  cleared library root keep fail-closed loader semantics), as do stale, incomplete, unversioned or
+  uncovered snapshots. `RenameUpscaledChaptersSeriesTask`, the `UpscaleTask`
   publish path, `UpscaledChapterFileHelper.ReconcileCommittedUpscaledOutputAsync` (no-held-batch
   path), `ChapterProcessingService`'s no-held move path with a supplied snapshot, and
   `ChapterMergeCoordinator` (`EnsureFreshProtectedOriginalsAsync` and
@@ -350,6 +353,9 @@ stage under the chapter gate only and revalidate under their own library session
   `SplitApplicationService` and `ChapterDeletion` still perform one fresh load per operation;
   forced-fresh recovery loaders (`PendingRecovery`, `RecoveryMutationGuard`, journal acquisition)
   remain fresh by design.
+- **Opt-in reuse root-set exactness**: reused snapshots from the opt-in paths must have been
+  captured for exactly the caller's required root set; a wider/different-root snapshot (for
+  example after a library root was cleared) is treated as invalid and reloaded fail-closed.
 - **Other `TryAcquireAsync` callers opt out**: `UpscalingDistributionService.Pages`,
   `DistributedUpscaleTaskProcessor` and `RepairUpscaleTask` have no `reuseValidatedSnapshot`
   opt-out; `RepairUpscaleTask` reuses through the conditional `RepairService` loader, and the
