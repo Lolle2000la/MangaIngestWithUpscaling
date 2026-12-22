@@ -105,6 +105,7 @@ public sealed class UpscalerConfigValidator : IValidateOptions<UpscalerConfig>
         invalid.AddRange(options.FindInvalidPreprocessingSettings());
         invalid.AddRange(options.FindInvalidArchitecturePreference());
         invalid.AddRange(options.FindInvalidGpuBackendSettings());
+        invalid.AddRange(options.FindInvalidAvifEncoderSettings());
         invalid.AddRange(options.FindInvalidSessionCacheSettings());
         return invalid.Count == 0
             ? ValidateOptionsResult.Success
@@ -142,6 +143,29 @@ public static class UpscalerConfigBackendValidation
         if (!Enum.IsDefined(config.PreferredGpuBackend))
         {
             yield return $"{UpscalerConfig.Position}:{nameof(UpscalerConfig.PreferredGpuBackend)} = {(int)config.PreferredGpuBackend}: not a defined backend. Set it by name — Auto, CPU, CUDA, DirectML, OpenVINO, MIGraphX or WebGPU — not by number";
+        }
+    }
+}
+
+/// <summary>
+/// The AVIF-encoder half of <see cref="UpscalerConfigValidator"/>. A numeric value binds to an undefined
+/// enum member without an error, and the encoder would then silently pick a branch no operator asked for
+/// (an undefined <see cref="AvifEncoder"/> reads as neither NetVips nor a usable Av1Gpu). The same trade
+/// the GPU-backend check makes — an undefined value fails the boot here instead of being applied as
+/// something other than what was configured.
+/// </summary>
+public static class UpscalerConfigAvifEncoderValidation
+{
+    public static IEnumerable<string> FindInvalidAvifEncoderSettings(this UpscalerConfig config)
+    {
+        if (!Enum.IsDefined(config.AvifEncoder))
+        {
+            yield return $"{UpscalerConfig.Position}:{nameof(UpscalerConfig.AvifEncoder)} = {(int)config.AvifEncoder}: not a defined encoder. Set it by name — Auto, NetVips or Av1Gpu — not by number";
+        }
+
+        if (!Enum.IsDefined(config.AvifGpuChroma))
+        {
+            yield return $"{UpscalerConfig.Position}:{nameof(UpscalerConfig.AvifGpuChroma)} = {(int)config.AvifGpuChroma}: not a defined chroma. Set it by name — Auto, Yuv420 or Yuv444 — not by number";
         }
     }
 }

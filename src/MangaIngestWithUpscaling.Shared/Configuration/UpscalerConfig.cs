@@ -30,6 +30,45 @@ public enum GpuBackend
 }
 
 /// <summary>
+///     Which encoder produces the AVIF file for an upscaled page.
+///     <para>
+///     <see cref="Auto"/> (the default) uses the GPU encoder (<see cref="Av1Gpu"/>) whenever the page
+///     resolves to the CUDA backend, the native <c>avifgpu</c> library probes OK on that device, and the
+///     page fits the encoder's limits; otherwise it falls back to <see cref="NetVips"/>. <see cref="NetVips"/>
+///     always encodes on the CPU (libvips/AV1) and never touches the GPU encoder. <see cref="Av1Gpu"/>
+///     asks for the GPU encoder and, when it cannot be used, logs one warning and falls back to
+///     <see cref="NetVips"/> so pages keep being produced.
+///     </para>
+///     <para>
+///     Only AVIF pages are ever encoded by the GPU path; every other format uses the existing libvips
+///     writer regardless of this setting.
+///     </para>
+/// </summary>
+public enum AvifEncoder
+{
+    Auto,
+    NetVips,
+    Av1Gpu,
+}
+
+/// <summary>
+///     The chroma subsampling the GPU AVIF encoder writes for a colour page.
+///     <para>
+///     <see cref="Auto"/> (the default) writes 4:4:4 for a colour page — the user prioritises line-art
+///     quality, and 4:4:4 measures +2.7-3.2 dB PSNR over 4:2:0 for +0.6-0.9% bytes — and a mono YUV400
+///     page for a grayscale source. <see cref="Yuv444"/> forces 4:4:4 colour; <see cref="Yuv420"/> forces
+///     4:2:0 colour (smaller files, softer colour edges). A grayscale page is always encoded mono
+///     (YUV400) whatever this is set to, because there is no chroma to subsample.
+///     </para>
+/// </summary>
+public enum AvifGpuChroma
+{
+    Auto,
+    Yuv420,
+    Yuv444,
+}
+
+/// <summary>
 /// The list of <see cref="ImageFormatConversionRule"/>s a <see cref="UpscalerConfig"/> carries, with
 /// a type converter that maps the empty scalar the configuration binder emits for a JSON empty array
 /// to an empty list.
@@ -92,6 +131,18 @@ public record UpscalerConfig
     ///     Specifies which GPU backend / execution provider to use for ONNX Runtime. Auto will attempt to detect the best available option.
     /// </summary>
     public GpuBackend PreferredGpuBackend { get; set; } = GpuBackend.Auto;
+
+    /// <summary>
+    ///     Which encoder writes the AVIF file for an upscaled page. Bound from
+    ///     <c>Upscaler:AvifEncoder</c> (or <c>Ingest_Upscaler__AvifEncoder</c>). See <see cref="AvifEncoder"/>.
+    /// </summary>
+    public AvifEncoder AvifEncoder { get; set; } = AvifEncoder.Auto;
+
+    /// <summary>
+    ///     The chroma subsampling the GPU AVIF encoder writes for a colour page. Bound from
+    ///     <c>Upscaler:AvifGpuChroma</c> (or <c>Ingest_Upscaler__AvifGpuChroma</c>). See <see cref="AvifGpuChroma"/>.
+    /// </summary>
+    public AvifGpuChroma AvifGpuChroma { get; set; } = AvifGpuChroma.Auto;
 
     /// <summary>
     ///     When true, uses 16-bit floating point (FP16) half-precision models.

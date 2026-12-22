@@ -95,6 +95,20 @@ The environment variable for each setting follows the ASP.NET Core convention:
 | `VramSafetyMarginBytes` | `Ingest_Upscaler__VramSafetyMarginBytes` | *(unset)* | Safety margin subtracted from free VRAM, as a byte count or a size string (`512MiB`, `1.5 GiB`). Unset means automatic (256 MiB headless, 1.5–3.0 GiB with a desktop attached). A value that cannot be parsed fails startup. |
 | `VramExclusiveThresholdBytes` | `Ingest_Upscaler__VramExclusiveThresholdBytes` | `350 MiB` | Usage at or below which the card is treated as quasi-exclusive (minimal 256 MiB reserve), as a byte count or a size string (`700MiB`, `1 GiB`). Raise it when another process reliably shares the GPU but stays bounded — e.g. a video transcoder holding 700 MiB: at `1GiB` the budget again treats the card as exclusive. A value that cannot be parsed fails startup, like the other size settings; the default applies only while the setting is unset. See [Upscaling Memory Model](UPSCALING_MEMORY_MODEL.md). |
 | `RecalibrateDeviceMemory` | `Ingest_Upscaler__RecalibrateDeviceMemory` | `false` | Force the one-off per-device memory benchmark to run again on the next upscale. Normally unnecessary: the benchmark runs automatically the first time a device is seen and is cached in `device-memory-profile.json` next to the models. See [Upscaling Memory Model](UPSCALING_MEMORY_MODEL.md#6-per-model-calibration-per-device). |
+| `AvifEncoder` | `Ingest_Upscaler__AvifEncoder` | `Auto` | Which encoder writes the AVIF file. See [AVIF encoder](#avif-encoder). Set by name — a numeric value that names no encoder fails startup. |
+| `AvifGpuChroma` | `Ingest_Upscaler__AvifGpuChroma` | `Auto` | Chroma subsampling the GPU AVIF encoder writes for a colour page: `Auto`/`Yuv444` = 4:4:4, `Yuv420` = 4:2:0. Grayscale pages are always encoded mono (YUV400). Set by name. |
+
+#### AVIF encoder
+
+Only AVIF pages are affected; every other format uses the libvips writer regardless of these settings.
+
+| `AvifEncoder` value | Behaviour |
+|---|---|
+| `Auto` (default) | GPU encoder (`av1gpu`) for AVIF pages when the page resolves to the CUDA backend, the native library probes OK on that device, and the page fits the encoder's limits (65536 px per side, 35,651,584 output pixels); otherwise the NetVips/libvips writer. |
+| `NetVips` | Always encodes on the CPU (libvips/AV1); never touches the GPU encoder. |
+| `Av1Gpu` | Asks for the GPU encoder; when it cannot be used (not CUDA, probe failure, page too large), logs one warning and falls back to NetVips so pages keep being produced. |
+
+The GPU path accumulates every tile's inference output in device memory and encodes the page on the GPU inside the inference lease; a setup failure before the first tile retries the whole page on the CPU tiler, an encode failure after a complete page re-encodes the downloaded RGB with NetVips, an out-of-memory joins the existing halve-and-retry descent, and a CUDA fault from the encoder disables the GPU path for the rest of the process (pages fall back to NetVips; the session itself is not condemned — an encoder failure is never read as a model fault). While the GPU path is active, ~1280 MiB of the page's memory budget is reserved for the accumulator. The native library (`libavifgpu`, built from `native/av1gpu/`) is optional: a host without it simply never qualifies for the GPU path.
 
 #### `PreferredGpuBackend` values
 

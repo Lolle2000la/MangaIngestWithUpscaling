@@ -7,6 +7,7 @@ using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.Inference;
+using MangaIngestWithUpscaling.Shared.Services.Upscaling.AvifGpu;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Microsoft.ML.OnnxRuntime;
@@ -24,6 +25,21 @@ public class OnnxUpscaleEngine(
 ) : IOnnxUpscaleEngine
 {
     private string ModelsDirectory => config.Value.ResolvedModelsDirectory;
+
+    /// <summary>
+    /// Set when the native avifgpu encoder reports a CUDA fault: the device context is poisoned for
+    /// every later page, so the GPU AVIF path is disabled for the rest of the process (the engine is a
+    /// singleton, so "process-wide" and "engine-wide" are the same scope here) and pages fall back to
+    /// the CPU tiler with the NetVips writer. Never cleared — a restart is the only reset.
+    /// </summary>
+    private volatile bool _avifGpuDisabled;
+
+    /// <summary>
+    /// Whether the one-shot warning an explicit <see cref="AvifEncoder.Av1Gpu"/> gets for a page that
+    /// cannot use the GPU encoder has already been logged. The warning exists so an operator who asked
+    /// for the GPU encoder learns it is not being used; repeating it per page would be noise.
+    /// </summary>
+    private bool _avifGpuFallbackWarned;
 
     /// <summary>
     /// Side length of the tile used to find out whether a model can run on this device.
@@ -204,7 +220,8 @@ public class OnnxUpscaleEngine(
         byte[] Bytes,
         int Width,
         int Height,
-        bool IsGrayscale
+        bool IsGrayscale,
+        bool PreEncoded
     );
 
     public async Task UpscaleFileAsync(
@@ -313,24 +330,29 @@ public class OnnxUpscaleEngine(
                 // page cost *us* and not what the whole card did.
                 long? processVramBefore = ReadProcessMemoryBytes(deviceId);
 
-                (string model, byte[] upscaledBytes) = await UpscaleWithFirstWorkingModelAsync(
-                    inputPath,
-                    SelectCandidates,
-                    inputBytes,
-                    origWidth,
-                    origHeight,
-                    scale,
-                    deviceId,
-                    processVramBefore,
-                    allowProviderDemotion: true,
-                    cancellationToken
-                );
+                (string model, byte[] upscaledBytes, bool preEncoded) =
+                    await UpscaleWithFirstWorkingModelAsync(
+                        inputPath,
+                        SelectCandidates,
+                        inputBytes,
+                        origWidth,
+                        origHeight,
+                        scale,
+                        deviceId,
+                        processVramBefore,
+                        allowProviderDemotion: true,
+                        format,
+                        isGrayscale,
+                        quality,
+                        cancellationToken
+                    );
 
                 UpscaledPage page = new(
                     upscaledBytes,
                     origWidth * scale,
                     origHeight * scale,
-                    isGrayscale
+                    isGrayscale,
+                    preEncoded
                 );
 
                 // Compared against the reading taken before the page, not an absolute threshold: the
@@ -402,7 +424,16 @@ public class OnnxUpscaleEngine(
                 string partial = PartialPath(outputPath);
                 try
                 {
-                    WriteUpscaledPage(upscaled, partial, format, quality);
+                    if (upscaled.PreEncoded)
+                    {
+                        // The GPU encoder already produced the final file bytes; this is a copy, not
+                        // an encode, and the staged publish below is unchanged.
+                        await File.WriteAllBytesAsync(partial, upscaled.Bytes, cancellationToken);
+                    }
+                    else
+                    {
+                        WriteUpscaledPage(upscaled, partial, format, quality);
+                    }
                     // Acquire only for the publish move: encoding must not hold the chapter gate.
                     using IDisposable publishGate = await ChapterArchiveWriteGate
                         .AcquireAsync(outputPath, cancellationToken)
@@ -1200,7 +1231,11 @@ public class OnnxUpscaleEngine(
     /// find out is to run it and check.
     /// </para>
     /// </summary>
-    private async Task<(string Model, byte[] Bytes)> UpscaleWithFirstWorkingModelAsync(
+    private async Task<(
+        string Model,
+        byte[] Bytes,
+        bool PreEncoded
+    )> UpscaleWithFirstWorkingModelAsync(
         string inputPath,
         Func<IReadOnlyList<string>> selectCandidates,
         byte[] inputBytes,
@@ -1210,6 +1245,9 @@ public class OnnxUpscaleEngine(
         int deviceId,
         long? processVramBefore,
         bool allowProviderDemotion,
+        CompressionFormat format,
+        bool isGrayscale,
+        int? quality,
         CancellationToken cancellationToken
     )
     {
@@ -1242,7 +1280,7 @@ public class OnnxUpscaleEngine(
 
             try
             {
-                byte[] upscaled = await UpscaleWithModelAsync(
+                (byte[] upscaled, bool preEncoded) = await UpscaleWithModelAsync(
                     inputPath,
                     modelPath,
                     inputBytes,
@@ -1251,12 +1289,24 @@ public class OnnxUpscaleEngine(
                     scale,
                     deviceId,
                     processVramBefore,
+                    format,
+                    isGrayscale,
+                    quality,
                     cancellationToken
                 );
                 // A success clears the recurrence counter, so two failures separated by an
                 // otherwise healthy page are not read as a model that cannot run.
                 ClearModelFailure(new ModelScaleKey(modelPath, scale));
-                return (modelPath, upscaled);
+                return (modelPath, upscaled, preEncoded);
+            }
+            catch (Exception ex) when (ex is AvifGpuNativeException or AvifGpuUnavailableException)
+            {
+                // An avifgpu encoder failure says nothing about the model or the provider: it is
+                // rethrown as-is so the page fails on it, without marking the candidate unusable,
+                // invalidating the session or demoting the provider. (An Unavailable that reaches
+                // here escaped UpscaleWithModelAsync's whole-page CPU retry; rethrowing keeps the
+                // "never a model fault" property on every path.)
+                throw;
             }
             catch (NonFiniteModelOutputException ex)
             {
@@ -1384,6 +1434,9 @@ public class OnnxUpscaleEngine(
                     deviceId,
                     processVramBefore,
                     allowProviderDemotion: false,
+                    format,
+                    isGrayscale,
+                    quality,
                     cancellationToken
                 );
             }
@@ -1404,7 +1457,7 @@ public class OnnxUpscaleEngine(
     /// memory. The tile plan follows the model, because a grid that is affordable for one is not
     /// necessarily affordable for another.
     /// </summary>
-    private async Task<byte[]> UpscaleWithModelAsync(
+    private async Task<(byte[] Bytes, bool PreEncoded)> UpscaleWithModelAsync(
         string inputPath,
         string modelPath,
         byte[] inputBytes,
@@ -1413,6 +1466,9 @@ public class OnnxUpscaleEngine(
         int scale,
         int deviceId,
         long? processVramBefore,
+        CompressionFormat format,
+        bool isGrayscale,
+        int? quality,
         CancellationToken cancellationToken
     )
     {
@@ -1435,6 +1491,35 @@ public class OnnxUpscaleEngine(
         // and the page peaked at 15.2 GB of the 16.3 GB card, spilling 2.4 GB into GTT; the GTT safety
         // net answered by flushing the session, the memory did not come back, and the pages after that
         // planned against a nearly full card and fell below the 256 px quality floor.
+        // Whether this page's AVIF encode can run on the GPU encoder. The probe is reached only for
+        // AVIF pages on CUDA that want the GPU encoder (see AvifGpuSelection), and a sticky CUDA fault
+        // disables the path for every later page.
+        bool gpuAvifEligible = AvifGpuSelection.IsEligible(
+            format,
+            sessionFactory.GetEffectiveBackend(),
+            config.Value.AvifEncoder,
+            _avifGpuDisabled,
+            deviceId,
+            width,
+            height,
+            scale,
+            AvifGpuNative.IsDeviceSupported,
+            out string? gpuFallbackReason
+        );
+        if (
+            !gpuAvifEligible
+            && format == CompressionFormat.Avif
+            && config.Value.AvifEncoder == AvifEncoder.Av1Gpu
+            && !_avifGpuFallbackWarned
+        )
+        {
+            _avifGpuFallbackWarned = true;
+            logger.LogWarning(
+                "The GPU AVIF encoder was requested but cannot be used for this page ({Reason}); the page falls back to the NetVips encoder. This warning is logged once per process.",
+                gpuFallbackReason
+            );
+        }
+
         long ownSessionBytes = OwnSessionFootprintBytes(processVramBefore);
         long budget =
             config.Value.ResolvedMemoryBudgetBytes > 0
@@ -1446,6 +1531,11 @@ public class OnnxUpscaleEngine(
             Path.GetFileName(inputPath),
             ownSessionBytes / (1024 * 1024)
         );
+
+        // The accumulator holds the page's RGB buffer and the per-tile scratch on the device for the
+        // whole page; reserve that out of the inference budget so the planner does not size tiles
+        // against memory the encoder already owns.
+        budget = ApplyGpuAvifReservation(budget, gpuAvifEligible);
 
         return await Task.Run(
             () =>
@@ -1520,6 +1610,10 @@ public class OnnxUpscaleEngine(
                 );
 
                 byte[] upscaledBytes;
+                // Whether the attempt that ran produced the final file bytes on the GPU encoder
+                // (PreEncoded) rather than RGB the NetVips writer still has to encode.
+                bool preEncoded;
+                AvifGpuStats gpuStats = default;
                 OnnxTiler.TileSplit attempt = split;
                 // Whether the attempt that ran built its session's tensor shape fresh. Only such a
                 // page measures the shape's footprint: a page that reused a cached shape allocates
@@ -1566,15 +1660,65 @@ public class OnnxUpscaleEngine(
                                 observedProcessBefore = ReadProcessMemoryBytes(deviceId);
                             }
 
-                            upscaledBytes = UpscaleViaTiler(
-                                inputBytes,
-                                width,
-                                height,
-                                scale,
-                                sessionLease.Session,
-                                attempt,
-                                cancellationToken
-                            );
+                            if (gpuAvifEligible)
+                            {
+                                try
+                                {
+                                    (upscaledBytes, preEncoded, gpuStats) = UpscaleViaTilerGpu(
+                                        inputBytes,
+                                        width,
+                                        height,
+                                        scale,
+                                        sessionLease.Session,
+                                        attempt,
+                                        deviceId,
+                                        new AvifGpuEncodeOptions(
+                                            quality ?? 80,
+                                            isGrayscale,
+                                            ResolveGpuYuv444(
+                                                config.Value.AvifGpuChroma,
+                                                isGrayscale
+                                            )
+                                        ),
+                                        cancellationToken
+                                    );
+                                }
+                                catch (AvifGpuUnavailableException ex)
+                                {
+                                    // The GPU path could not be set up before producing anything (no
+                                    // accumulator, no binding): retry the whole page on the CPU tiler
+                                    // with the NetVips writer. The page is not failed over a capability
+                                    // gap.
+                                    logger.LogDebug(
+                                        ex,
+                                        "GPU AVIF path unavailable for {InputPath}; upscaling the page on the CPU tiler instead.",
+                                        Path.GetFileName(inputPath)
+                                    );
+                                    preEncoded = false;
+                                    upscaledBytes = UpscaleViaTiler(
+                                        inputBytes,
+                                        width,
+                                        height,
+                                        scale,
+                                        sessionLease.Session,
+                                        attempt,
+                                        cancellationToken
+                                    );
+                                }
+                            }
+                            else
+                            {
+                                preEncoded = false;
+                                upscaledBytes = UpscaleViaTiler(
+                                    inputBytes,
+                                    width,
+                                    height,
+                                    scale,
+                                    sessionLease.Session,
+                                    attempt,
+                                    cancellationToken
+                                );
+                            }
                         }
                         break;
                     }
@@ -1655,6 +1799,20 @@ public class OnnxUpscaleEngine(
                     }
                     catch (Exception ex) when (ex is not OperationCanceledException)
                     {
+                        if (ex is AvifGpuNativeException { Status: AvifGpuStatus.Cuda })
+                        {
+                            // Sticky: a CUDA fault from the encoder poisons the device context for
+                            // every later page. Disable the GPU AVIF path for the rest of the process
+                            // and surface the fault. It is deliberately not a model fault (see
+                            // IsModelFault), so the session stays cached.
+                            _avifGpuDisabled = true;
+                            logger.LogWarning(
+                                ex,
+                                "The avifgpu encoder reported a CUDA fault on device {Device}; the GPU AVIF path is disabled for the rest of this process and pages fall back to the CPU tiler with NetVips.",
+                                deviceId
+                            );
+                        }
+
                         // A cancelled page says nothing about the model, and dropping the session
                         // would make the next page rebuild it for nothing. The same holds for this
                         // code's own configuration faults — a TileSize the tiler rejects, a blend
@@ -1707,7 +1865,19 @@ public class OnnxUpscaleEngine(
                     shapeBuiltFresh
                 );
 
-                return upscaledBytes;
+                if (preEncoded)
+                {
+                    logger.LogDebug(
+                        "GPU AVIF encode for {InputPath}: {GpuMs:F1} ms encode, {EntropyMs:F1} ms entropy, {DeviceMb:F1} MB device, {Blocks} blocks.",
+                        Path.GetFileName(inputPath),
+                        gpuStats.GpuMs,
+                        gpuStats.EntropyMs,
+                        gpuStats.DeviceBytes / (1024.0 * 1024.0),
+                        gpuStats.Blocks
+                    );
+                }
+
+                return (upscaledBytes, preEncoded);
             },
             cancellationToken
         );
@@ -1816,6 +1986,73 @@ public class OnnxUpscaleEngine(
                 cancellationToken: cancellationToken
             )
         );
+
+    /// <summary>
+    /// The GPU AVIF seam: the engine-to-avifgpu call, isolated like <see cref="UpscaleViaTiler"/> so
+    /// the engine's GPU-path behaviour (the pre-encoded write, the whole-page CPU retry on a setup
+    /// failure, the descent on out-of-memory, the sticky disable on a CUDA fault) can be tested with an
+    /// injected fake instead of a GPU. The production path runs the accumulator loop on the single
+    /// inference thread: the CUDA provider keeps a per-thread context, and the accumulator's device
+    /// buffers are created and consumed by the thread that runs the inference.
+    /// </summary>
+    protected internal virtual (
+        byte[] Bytes,
+        bool PreEncoded,
+        AvifGpuStats Stats
+    ) UpscaleViaTilerGpu(
+        byte[] rgbBytes,
+        int width,
+        int height,
+        int scale,
+        InferenceSession session,
+        OnnxTiler.TileSplit split,
+        int deviceId,
+        AvifGpuEncodeOptions encode,
+        CancellationToken cancellationToken
+    ) =>
+        SingleThreadInferenceExecutor.Run(() =>
+            AvifGpuTiler.RunGpu(
+                rgbBytes,
+                width,
+                height,
+                scale,
+                session,
+                split,
+                deviceId,
+                encode,
+                cancellationToken
+            )
+        );
+
+    /// <summary>
+    /// The slice of the page's budget the GPU AVIF accumulator reserves. Isolated as a seam so the
+    /// reservation can be asserted without a GPU: the accumulator holds the page's RGB buffer and the
+    /// per-tile scratch on the device for the whole page, and the tile planner must not size tiles
+    /// against memory the encoder already owns. Clamped — the reservation can never make the budget
+    /// negative, so a page with a tiny explicit budget still plans something.
+    /// </summary>
+    protected internal virtual long ApplyGpuAvifReservation(long budget, bool gpuActive)
+    {
+        if (!gpuActive)
+        {
+            return budget;
+        }
+
+        long reserved = Math.Min(AvifGpuSelection.GpuReservationBytes, Math.Max(0, budget));
+        logger.LogDebug(
+            "Reserving {ReservedMb} MB of the {TotalMb} MB page budget for the GPU AVIF accumulator.",
+            reserved / (1024.0 * 1024.0),
+            budget / (1024.0 * 1024.0)
+        );
+        return budget - reserved;
+    }
+
+    /// <summary>
+    /// The chroma the GPU encoder writes for a colour page: Auto and Yuv444 are 4:4:4, Yuv420 is 4:2:0.
+    /// A grayscale page is encoded mono (YUV400) whatever this says — there is no chroma to subsample.
+    /// </summary>
+    private static bool ResolveGpuYuv444(AvifGpuChroma chroma, bool isGrayscale) =>
+        chroma != AvifGpuChroma.Yuv420;
 
     /// <summary>
     /// The automatic VRAM budget one page is planned with, with the engine's own cached session
