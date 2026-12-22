@@ -26,8 +26,13 @@ public static class PageSpoolArchiveAssembler
     /// <param name="maxEntryBytes">Per-entry decompressed ceiling.</param>
     /// <param name="maxArchiveBytes">Total decompressed ceiling for the output archive.</param>
     /// <param name="precomputedPageBytes">
-    ///     Bytes already accounted for the spooled pages (the spool's committed total), so the
-    ///     pass-through entries are bounded against the same single archive ceiling.
+    ///     Total bytes of the spooled pages already counted by the caller toward
+    ///     <paramref name="maxArchiveBytes" /> (for example the spool's committed page total). When
+    ///     non-zero the assembler accounts for that value once and does <b>not</b> add the copied
+    ///     page bytes again; it only verifies the copied pages fit that precomputed budget. Pass
+    ///     <c>0</c> when the caller has not pre-counted the pages: the assembler then counts every
+    ///     copied page itself. Either way each page is counted exactly once against the single
+    ///     archive ceiling.
     /// </param>
     public static void Assemble(
         string sourcePath,
@@ -84,10 +89,13 @@ public static class PageSpoolArchiveAssembler
         var handledSources = new HashSet<string>(StringComparer.Ordinal);
         var written = new HashSet<string>(StringComparer.Ordinal);
 
-        // Decompressed bytes already written: the spooled pages' committed total plus the
-        // pass-through entries copied below. Counting both against one ceiling matches the local
+        // Decompressed bytes already accounted: either the caller pre-counted the spooled page
+        // bytes (then copying a page must not add the same bytes a second time) or the assembler
+        // counts each entry as it copies it. Counting both against one ceiling matches the local
         // whole-CBZ path, which bounds the archive it writes as a single total.
         long archiveBytes = precomputedPageBytes;
+        long copiedPageBytes = 0;
+        bool pageBytesPrecomputed = precomputedPageBytes > 0;
 
         // Non-page entries first (ComicInfo.xml and friends) in the source's own order, then the
         // pages in index order — exactly what the whole-CBZ writer does, because the two paths must
@@ -132,6 +140,16 @@ public static class PageSpoolArchiveAssembler
             );
         }
 
+        // Pass-through entries are copied before any page check, so an already-over-ceiling
+        // precomputed page total must still be rejected when there are no pass-through entries.
+        if (archiveBytes > maxArchiveBytes)
+        {
+            throw new InvalidDataException(
+                $"Precomputed spooled page bytes ({precomputedPageBytes}) exceed the maximum total "
+                    + $"decompressed size of {maxArchiveBytes} bytes for one archive."
+            );
+        }
+
         // Iterate the deduplicated source map, as the server's assembler does: a malformed
         // descriptor list repeating a source name writes that page once, not twice.
         foreach (PageSpoolPageDescriptor page in bySource.Values.OrderBy(page => page.Index))
@@ -161,14 +179,30 @@ public static class PageSpoolArchiveAssembler
             ZipArchiveEntry outputEntry = output.CreateEntry(page.OutputName);
             using Stream input = File.OpenRead(pagePath);
             using Stream target = outputEntry.Open();
-            archiveBytes += ArchiveEntryCopier.CopyWithLimits(
-                input,
-                target,
-                maxEntryBytes,
-                maxArchiveBytes,
-                archiveBytes,
-                page.OutputName
-            );
+            if (pageBytesPrecomputed)
+            {
+                // The committed page total already covers these pages: verify the actual copied
+                // bytes fit inside that precomputed share without charging them a second time.
+                copiedPageBytes += ArchiveEntryCopier.CopyWithLimits(
+                    input,
+                    target,
+                    maxEntryBytes,
+                    precomputedPageBytes,
+                    copiedPageBytes,
+                    page.OutputName
+                );
+            }
+            else
+            {
+                archiveBytes += ArchiveEntryCopier.CopyWithLimits(
+                    input,
+                    target,
+                    maxEntryBytes,
+                    maxArchiveBytes,
+                    archiveBytes,
+                    page.OutputName
+                );
+            }
         }
     }
 }

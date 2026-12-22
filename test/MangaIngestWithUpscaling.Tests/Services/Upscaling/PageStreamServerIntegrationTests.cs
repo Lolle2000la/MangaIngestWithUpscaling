@@ -391,7 +391,7 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
         PageStreamSpool spool = _app.Services.GetRequiredService<PageStreamSpool>();
         string taskSpoolDirectory = Path.Combine(
             spool.SpoolParent,
-            PageStreamSpool.TaskKey(_taskId)
+            PageSpoolStore.SanitizeTaskKey(PageStreamSpool.TaskKey(_taskId))
         );
         string attemptDirectory = Assert.Single(
             Directory.GetDirectories(taskSpoolDirectory, "attempt-*")

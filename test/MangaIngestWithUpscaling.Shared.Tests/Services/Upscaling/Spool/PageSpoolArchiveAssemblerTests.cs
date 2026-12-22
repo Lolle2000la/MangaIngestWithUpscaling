@@ -189,24 +189,71 @@ public class PageSpoolArchiveAssemblerTests
         string source = CreateSourceArchive(
             env,
             ("1.png", new byte[] { 1 }),
-            ("2.png", new byte[] { 2 })
+            ("2.png", new byte[] { 2 }),
+            ("notes.txt", "0123456789")
         );
 
         string pagesDir = env.TrackTempDirectory("pages");
-        WritePage(pagesDir, 0, new byte[10]);
-        WritePage(pagesDir, 1, new byte[10]);
+        WritePage(pagesDir, 0, new byte[5]);
+        WritePage(pagesDir, 1, new byte[5]);
 
-        string destination = Path.Combine(env.Root, "out.cbz");
-        // The spool already accounts for 15 bytes; two 10-byte pages cannot both fit in 25.
+        // Two 5-byte pages (10 total) plus the 10-byte pass-through entry fits exactly in 20.
+        // Passing the committed page total (10) as precomputed must count it once, not add it
+        // again while copying the pages (the double-count would total 30 and reject).
+        string precomputedDestination = Path.Combine(env.Root, "precomputed.cbz");
+        PageSpoolArchiveAssembler.Assemble(
+            source,
+            Descriptors(("1.png", "001.png"), ("2.png", "002.png")),
+            index => Path.Combine(pagesDir, $"page_{index:D8}.bin"),
+            precomputedDestination,
+            maxEntryBytes: 1024,
+            maxArchiveBytes: 20,
+            precomputedPageBytes: 10
+        );
+        using (ZipArchive accepted = ZipFile.OpenRead(precomputedDestination))
+        {
+            Assert.Equal(3, accepted.Entries.Count);
+        }
+
+        // One byte below the single-counted total rejects with or without the precomputed total.
+        string precomputedOver = Path.Combine(env.Root, "precomputed-over.cbz");
         Assert.Throws<InvalidDataException>(() =>
             PageSpoolArchiveAssembler.Assemble(
                 source,
                 Descriptors(("1.png", "001.png"), ("2.png", "002.png")),
                 index => Path.Combine(pagesDir, $"page_{index:D8}.bin"),
-                destination,
+                precomputedOver,
                 maxEntryBytes: 1024,
-                maxArchiveBytes: 25,
-                precomputedPageBytes: 15
+                maxArchiveBytes: 19,
+                precomputedPageBytes: 10
+            )
+        );
+
+        string derivedDestination = Path.Combine(env.Root, "derived.cbz");
+        PageSpoolArchiveAssembler.Assemble(
+            source,
+            Descriptors(("1.png", "001.png"), ("2.png", "002.png")),
+            index => Path.Combine(pagesDir, $"page_{index:D8}.bin"),
+            derivedDestination,
+            maxEntryBytes: 1024,
+            maxArchiveBytes: 20,
+            precomputedPageBytes: 0
+        );
+        using (ZipArchive accepted = ZipFile.OpenRead(derivedDestination))
+        {
+            Assert.Equal(3, accepted.Entries.Count);
+        }
+
+        string derivedOver = Path.Combine(env.Root, "derived-over.cbz");
+        Assert.Throws<InvalidDataException>(() =>
+            PageSpoolArchiveAssembler.Assemble(
+                source,
+                Descriptors(("1.png", "001.png"), ("2.png", "002.png")),
+                index => Path.Combine(pagesDir, $"page_{index:D8}.bin"),
+                derivedOver,
+                maxEntryBytes: 1024,
+                maxArchiveBytes: 19,
+                precomputedPageBytes: 0
             )
         );
     }

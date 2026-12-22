@@ -514,10 +514,10 @@ public partial class UpscalingDistributionService
         string? tempPath = null;
         FileStream? pageFile = null;
         long written = 0;
-        // In-flight reservations, tracked per generation: an identity reset mid-upload discards the
-        // old generation's reservation, so releasing the whole amount against the latest generation
-        // would under-count the new one.
-        var reservedByGeneration = new Dictionary<long, long>();
+        // In-flight reservations belong to this session instance: an identity reset replaces the
+        // session (with its own accounting), so releasing this upload's reservation only affects
+        // the session it reserved on and never the replacement.
+        long reservedBytes = 0;
         bool sawChunk = false;
         bool sawLast = false;
         bool committed = false;
@@ -778,7 +778,7 @@ public partial class UpscalingDistributionService
                             session,
                             pageIndex,
                             length,
-                            out long generation
+                            out _
                         );
                         if (reservation != ReserveInFlightResult.Reserved)
                         {
@@ -804,8 +804,7 @@ public partial class UpscalingDistributionService
                             };
                         }
 
-                        reservedByGeneration[generation] =
-                            reservedByGeneration.GetValueOrDefault(generation) + length;
+                        reservedBytes += length;
                         written += length;
                         await pageFile!.WriteAsync(chunk.Chunk.Memory, context.CancellationToken);
                     }
@@ -939,11 +938,11 @@ public partial class UpscalingDistributionService
                 await pageFile.DisposeAsync();
             }
 
-            // Release the bytes this upload reserved; the committed page is counted in TotalBytes.
-            // A generation mismatch means an identity reset already discarded the reservation.
-            foreach ((long generation, long reserved) in reservedByGeneration)
+            // Release the bytes this upload reserved on this session; the committed page is
+            // counted in TotalBytes. A replacement session has its own separate accounting.
+            if (reservedBytes > 0)
             {
-                pageStreamSpool.ReleaseInFlight(session, generation, reserved);
+                pageStreamSpool.ReleaseInFlight(session, 0, reservedBytes);
             }
 
             if (!committed && tempPath is not null)
@@ -1281,7 +1280,7 @@ public partial class UpscalingDistributionService
             session,
             request.PageIndex,
             resultBytes.Length,
-            out long reservationGeneration
+            out _
         );
         if (reservation != ReserveInFlightResult.Reserved)
         {
@@ -1359,7 +1358,7 @@ public partial class UpscalingDistributionService
         }
         finally
         {
-            pageStreamSpool.ReleaseInFlight(session, reservationGeneration, resultBytes.Length);
+            pageStreamSpool.ReleaseInFlight(session, 0, resultBytes.Length);
         }
 
         if (commitResult != CommitPageResult.Committed)

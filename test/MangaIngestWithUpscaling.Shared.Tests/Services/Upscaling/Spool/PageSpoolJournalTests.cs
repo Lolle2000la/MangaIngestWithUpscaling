@@ -1,9 +1,120 @@
+using System.Text.Json;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling.Spool;
 
 namespace MangaIngestWithUpscaling.Shared.Tests.Services.Upscaling.Spool;
 
 public class PageSpoolJournalTests
 {
+    [Fact]
+    public void Adoption_AfterPageReplacement_ReusesAllPagesAndLeavesACleanJournal()
+    {
+        using var env = new SpoolTestEnvironment();
+        PageSpoolAttempt attempt = env.Store.OpenOrAdopt(SpoolTestEnvironment.Request());
+        Assert.Equal(
+            PageSpoolCommitResult.Committed,
+            SpoolTestEnvironment.Commit(env.Store, attempt, 0, [1, 2, 3])
+        );
+        Assert.Equal(
+            PageSpoolCommitResult.Committed,
+            SpoolTestEnvironment.Commit(env.Store, attempt, 1, [4, 5])
+        );
+        // Replace page 0: the journal now holds two records for index 0 and the earlier record's
+        // length/hash no longer describe the page file on disk.
+        Assert.Equal(
+            PageSpoolCommitResult.Committed,
+            SpoolTestEnvironment.Commit(env.Store, attempt, 0, [6, 7, 8, 9])
+        );
+        Assert.Equal(3, File.ReadAllLines(attempt.JournalPath).Length);
+        env.Store.CloseAttempt(attempt, PageSpoolState.Committed);
+
+        PageSpoolStore later = env.NewStore();
+        PageSpoolAttempt adopted = later.OpenOrAdopt(SpoolTestEnvironment.Request());
+
+        Assert.Equal([0, 1], adopted.Completed.OrderBy(index => index).ToArray());
+        Assert.Equal(4, adopted.PageSizes[0]);
+        Assert.Equal(2, adopted.PageSizes[1]);
+        Assert.Equal(6, adopted.TotalBytes);
+
+        // The superseded record was removed: one canonical record per valid page remains, so a later
+        // append starts from a clean journal.
+        string[] lines = File.ReadAllLines(attempt.JournalPath);
+        Assert.Equal(2, lines.Length);
+        PageSpoolJournal[] records = lines
+            .Select(line =>
+                JsonSerializer.Deserialize(line, PageSpoolJsonContext.Default.PageSpoolJournal)!
+            )
+            .ToArray();
+        Assert.Equal([0, 1], records.Select(record => record.Index).ToArray());
+
+        Assert.Equal(
+            PageSpoolCommitResult.Committed,
+            SpoolTestEnvironment.Commit(later, adopted, 1, [10])
+        );
+        Assert.Equal(3, File.ReadAllLines(attempt.JournalPath).Length);
+        Assert.Equal([0, 1], adopted.Completed.OrderBy(index => index).ToArray());
+    }
+
+    [Fact]
+    public void Adoption_MissingPage_DropsOnlyThatPageAndKeepsLaterPages()
+    {
+        using var env = new SpoolTestEnvironment();
+        PageSpoolOpenRequest request = SpoolTestEnvironment.Request(
+            pages: [("1.png", "1.png"), ("2.png", "2.png"), ("3.png", "3.png")]
+        );
+        PageSpoolAttempt attempt = env.Store.OpenOrAdopt(request);
+        SpoolTestEnvironment.Commit(env.Store, attempt, 0, [1]);
+        SpoolTestEnvironment.Commit(env.Store, attempt, 1, [2]);
+        SpoolTestEnvironment.Commit(env.Store, attempt, 2, [3]);
+        env.Store.CloseAttempt(attempt, PageSpoolState.Committed);
+
+        File.Delete(attempt.PagePath(1));
+
+        PageSpoolStore later = env.NewStore();
+        PageSpoolAttempt adopted = later.OpenOrAdopt(request);
+
+        Assert.Equal([0, 2], adopted.Completed.OrderBy(index => index).ToArray());
+        Assert.Equal(2, adopted.TotalBytes);
+        Assert.Equal(
+            [0, 2],
+            File.ReadAllLines(attempt.JournalPath)
+                .Select(line =>
+                    JsonSerializer
+                        .Deserialize(line, PageSpoolJsonContext.Default.PageSpoolJournal)!
+                        .Index
+                )
+                .ToArray()
+        );
+        Assert.Equal(
+            PageSpoolCommitResult.Committed,
+            SpoolTestEnvironment.Commit(later, adopted, 1, [9])
+        );
+        Assert.Equal([0, 1, 2], adopted.Completed.OrderBy(index => index).ToArray());
+    }
+
+    [Fact]
+    public void Adoption_MismatchedPage_DropsOnlyThatPageAndKeepsLaterPages()
+    {
+        using var env = new SpoolTestEnvironment();
+        PageSpoolOpenRequest request = SpoolTestEnvironment.Request(
+            pages: [("1.png", "1.png"), ("2.png", "2.png"), ("3.png", "3.png")]
+        );
+        PageSpoolAttempt attempt = env.Store.OpenOrAdopt(request);
+        SpoolTestEnvironment.Commit(env.Store, attempt, 0, [1]);
+        SpoolTestEnvironment.Commit(env.Store, attempt, 1, [2]);
+        SpoolTestEnvironment.Commit(env.Store, attempt, 2, [3]);
+        env.Store.CloseAttempt(attempt, PageSpoolState.Committed);
+
+        // Page 2's bytes no longer match its authoritative record; pages 0 and 1 still do.
+        File.WriteAllBytes(attempt.PagePath(2), [8, 8]);
+
+        PageSpoolStore later = env.NewStore();
+        PageSpoolAttempt adopted = later.OpenOrAdopt(request);
+
+        Assert.Equal([0, 1], adopted.Completed.OrderBy(index => index).ToArray());
+        Assert.Equal(2, adopted.TotalBytes);
+        Assert.Equal(2, File.ReadAllLines(attempt.JournalPath).Length);
+    }
+
     [Fact]
     public void PartialTrailingLine_IgnoredTruncatedAndNextAppendWorks()
     {

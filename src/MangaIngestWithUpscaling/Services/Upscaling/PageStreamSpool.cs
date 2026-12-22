@@ -549,15 +549,15 @@ public sealed class PageStreamSpool : IPageSpoolStore
     }
 
     /// <summary>
-    /// Reserves in-flight bytes for a page that is still streaming, so many concurrent uploads
-    /// cannot each write up to <c>MaxPageBytes</c> to temp before any committed-byte check runs.
-    /// Returns <see cref="ReserveInFlightResult.OverBudget"/> when the committed total plus this
-    /// page alone exceeds the per-task budget (deterministic), and
-    /// <see cref="ReserveInFlightResult.TransientlyFull"/> when only peers' in-flight reservations
-    /// push it over (retryable). A re-upload of a page that is already committed is measured against
-    /// the bytes it replaces. The returned <paramref name="generation"/> must be passed to
-    /// <see cref="ReleaseInFlight"/> so a reservation tagged with a stale generation cannot corrupt
-    /// the current accounting.
+    ///     Reserves in-flight bytes for a page that is still streaming, so many concurrent uploads
+    ///     cannot each write up to <c>MaxPageBytes</c> to temp before any committed-byte check runs.
+    ///     Returns <see cref="ReserveInFlightResult.OverBudget"/> when the committed total plus this
+    ///     page alone exceeds the per-task budget (deterministic), and
+    ///     <see cref="ReserveInFlightResult.TransientlyFull"/> when only peers' in-flight reservations
+    ///     push it over (retryable). A re-upload of a page that is already committed is measured against
+    ///     the bytes it replaces. Accounting is per session instance, so a replaced session's
+    ///     reservation is isolated from its replacement; <paramref name="generation"/> is an opaque
+    ///     compatibility token (currently zero) passed back to <see cref="ReleaseInFlight"/>.
     /// </summary>
     public ReserveInFlightResult TryReserveInFlight(
         PageStreamSession session,
@@ -568,7 +568,7 @@ public sealed class PageStreamSpool : IPageSpoolStore
     {
         lock (session.Gate)
         {
-            generation = session.Generation;
+            generation = 0;
             // A re-upload replaces the page's committed bytes, so account for the replaced page
             // rather than double-counting it against the budget.
             long previous = session.Attempt.PageSizes.GetValueOrDefault(pageIndex);
@@ -580,13 +580,12 @@ public sealed class PageStreamSpool : IPageSpoolStore
                 return ReserveInFlightResult.OverBudget;
             }
 
-            if (committedAfter + session.InFlightByGeneration.Values.Sum() > _maxTaskBytes)
+            if (committedAfter + session.InFlightBytes > _maxTaskBytes)
             {
                 return ReserveInFlightResult.TransientlyFull;
             }
 
-            session.InFlightByGeneration[generation] =
-                session.InFlightByGeneration.GetValueOrDefault(generation) + bytes;
+            session.InFlightBytes += bytes;
             return ReserveInFlightResult.Reserved;
         }
     }
@@ -596,22 +595,10 @@ public sealed class PageStreamSpool : IPageSpoolStore
     {
         lock (session.Gate)
         {
-            // A superseded session already discarded its reservation; releasing it here would
-            // subtract from the current session's in-flight accounting.
-            if (!session.InFlightByGeneration.TryGetValue(generation, out long reserved))
-            {
-                return;
-            }
-
-            long remaining = reserved - bytes;
-            if (remaining > 0)
-            {
-                session.InFlightByGeneration[generation] = remaining;
-            }
-            else
-            {
-                session.InFlightByGeneration.Remove(generation);
-            }
+            // Reservations belong to this session instance; a superseded session has its own
+            // accounting, so releasing its reservation cannot touch the replacement.
+            long remaining = session.InFlightBytes - bytes;
+            session.InFlightBytes = remaining > 0 ? remaining : 0;
         }
     }
 
@@ -716,9 +703,9 @@ public sealed class PageStreamSpool : IPageSpoolStore
                 destinationPath,
                 ArchiveSizeLimits.MaxEntryBytes,
                 _maxTaskBytes,
-                // The assembler counts the page bytes it copies itself; passing the committed total
-                // on top would charge every page twice against the single archive ceiling.
-                precomputedPageBytes: 0
+                // The server pre-counts the committed page total, so the assembler must not add the
+                // copied page bytes again (that would charge every page twice against the ceiling).
+                precomputedPageBytes: session.Attempt.TotalBytes
             );
         }
     }
@@ -795,19 +782,21 @@ public sealed class PageStreamSpool : IPageSpoolStore
     }
 
     /// <summary>
-    /// Removes a session from the spool and finalizes it (cheap, in-memory), closing its attempt
-    /// and returning its directory for the caller to delete. The recursive delete can be many
-    /// gigabytes, so a caller on a hot path should schedule <see cref="DeleteDirectory"/> rather
-    /// than block on it. Prefer <see cref="SealSession"/>, which keeps the directory for the sweep.
+    ///     Removes a session from the spool and finalizes it (cheap, in-memory), closing its attempt
+    ///     and returning its directory for the caller to delete. The recursive delete can be many
+    ///     gigabytes, so a caller on a hot path should schedule <see cref="DeleteDirectory"/> rather
+    ///     than block on it. Prefer <see cref="SealSession"/>, which keeps the directory for the sweep.
     /// </summary>
     public string? Detach(int taskId)
     {
-        if (_sessions.TryRemove(taskId, out PageStreamSession? session))
+        PageStreamSession? session = TryGetSession(taskId);
+        if (session is null || !TryFinalizeSession(session))
         {
-            return DetachCore(session, PageSpoolState.Abandoned);
+            return null;
         }
 
-        return null;
+        _store.CloseAttempt(session.Attempt, PageSpoolState.Abandoned);
+        return session.Directory;
     }
 
     /// <summary>
@@ -817,28 +806,45 @@ public sealed class PageStreamSpool : IPageSpoolStore
     /// </summary>
     public string? Detach(PageStreamSession session)
     {
-        if (_sessions.TryRemove(new KeyValuePair<int, PageStreamSession>(session.TaskId, session)))
+        if (!TryFinalizeSession(session))
         {
-            return DetachCore(session, PageSpoolState.Abandoned);
+            return null;
         }
 
-        return null;
+        _store.CloseAttempt(session.Attempt, PageSpoolState.Abandoned);
+        return session.Directory;
     }
 
-    private string? DetachCore(PageStreamSession session, PageSpoolState state)
+    /// <summary>
+    /// Finalizes one specific session under its gate and compare-and-removes it only while it is
+    /// still the task's current session. The held attempt is detached from the store before the
+    /// gate is released so a concurrent manifest can never grab the held handle and wrap an
+    /// attempt this finalization is about to close; the attempt lock itself is released by the
+    /// caller off the gate. Returns false when another owner already replaced or removed the
+    /// session (nothing is closed in that case).
+    /// </summary>
+    private bool TryFinalizeSession(PageStreamSession session)
     {
         lock (session.Gate)
         {
-            // Terminal under the gate: a concurrent TryBeginAssembly must not re-run assembly on a
-            // session whose directory is being deleted.
-            session.Finalized = true;
-        }
+            if (session.Finalized)
+            {
+                return false;
+            }
 
-        // Off the gate: closing writes a small STATE file and releases the attempt lock, while an
-        // assembly finishing up may still hold the gate. The directory is left for the caller to
-        // delete; the attempt leaves the store's open set either way.
-        _store.CloseAttempt(session.Attempt, state);
-        return session.Directory;
+            if (
+                !_sessions.TryRemove(
+                    new KeyValuePair<int, PageStreamSession>(session.TaskId, session)
+                )
+            )
+            {
+                return false;
+            }
+
+            session.Finalized = true;
+            _store.DetachAttempt(session.Attempt);
+            return true;
+        }
     }
 
     /// <summary>
@@ -850,12 +856,12 @@ public sealed class PageStreamSpool : IPageSpoolStore
     /// </summary>
     public bool SealSession(PageStreamSession session, PageSpoolState state)
     {
-        if (!_sessions.TryRemove(new KeyValuePair<int, PageStreamSession>(session.TaskId, session)))
+        if (!TryFinalizeSession(session))
         {
             return false;
         }
 
-        DetachCore(session, state);
+        _store.CloseAttempt(session.Attempt, state);
         return true;
     }
 
@@ -915,6 +921,7 @@ public sealed class PageStreamSpool : IPageSpoolStore
                 }
 
                 session.Finalized = true;
+                _store.DetachAttempt(session.Attempt);
                 attempt = session.Attempt;
             }
 
@@ -1076,17 +1083,11 @@ public sealed class PageStreamSession
     public long TotalBytes => Attempt.TotalBytes;
 
     /// <summary>
-    /// Bytes reserved by uploads that are still streaming, counted against the budget. Tracked per
-    /// generation so a reservation tagged with a stale generation cannot be released against (or
-    /// leak into) the current accounting.
+    ///     Bytes reserved by uploads that are still streaming, counted against the budget and
+    ///     guarded by <see cref="Gate"/>. Scoped to this session instance, so a superseded session's
+    ///     reservation can never affect the replacement's accounting.
     /// </summary>
-    public Dictionary<long, long> InFlightByGeneration { get; } = new();
-
-    /// <summary>
-    /// Bumped whenever this session's accounting is reset; a reservation or release tagged with a
-    /// stale generation is ignored.
-    /// </summary>
-    public long Generation { get; private set; }
+    public long InFlightBytes { get; set; }
 
     /// <summary>Committed byte count per page index, so a re-upload replaces rather than adds.</summary>
     public Dictionary<int, long> PageSizes => Attempt.PageSizes;

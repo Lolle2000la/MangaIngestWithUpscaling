@@ -20,33 +20,41 @@ The page-streaming design itself is described in [REMOTE_WORKER.md](REMOTE_WORKE
   page instead of re-streaming the whole chapter.
   - **Layout** under `UpscalerConfig.SpoolDirectory` (default
     `{temp}/mangaingestwithupscaling/page_spool`):
-    - `{taskKey}/attempt-{utcTicks}-{guid}/manifest.json` — schema version 1 plus the task key/id,
-      attempt id, created time, `identity`, `engine_identity`, `pipeline_fingerprint`,
-      `source_fingerprint` (strong SHA-256 content hash of the source archive),
-      `destination_identity`, optional source path and the page descriptors.
+    - `{sanitizedTaskKey}/attempt-{utcTicks}-{guid}/manifest.json` — schema version 1 plus the
+      task key/id, attempt id, created time, `identity`, `engine_identity`,
+      `pipeline_fingerprint`, `source_fingerprint` (strong SHA-256 content hash of the source
+      archive), `destination_identity`, optional source path and the page descriptors.
     - `pages/page_{index:D8}.bin` — committed page bytes.
     - `journal.jsonl` — append-only commit records (`index`, `file`, `length`, SHA-256, UTC time);
       the **journal record is the sole commit point**.
     - `STATE` — `Active`, `Interrupted`, `Committed`, `Published`, `Abandoned` or `Quarantined`.
     - `attempt.lock` — held for the whole life of an open attempt; the spool root also has a
       `.page-spool.lock` used only for short structural critical sections (listing, renames).
-    - Task keys are stable and sanitized to one path component (unsafe characters collapse to a
-      SHA-256 hex), so a restarted process finds the same task directory.
+    - Task keys are stable and sanitized to one path component: safe keys become `k-{taskKey}` and
+      unsafe keys become `h-{sha256}`, so neither form can collide with the reserved `.` /
+      `deleting-` / `quarantine-` / `attempt-` prefixes or with each other; a restarted process
+      finds the same task directory.
   - **Commit and adoption:** a page is written to a unique temp file, flushed to disk, renamed into
-    place and only then recorded in the journal (append + flush). On adoption the journal is
-    revalidated record by record: each record must parse, name a manifest page with the expected
-    file name, carry a plausible length and SHA-256, and the page file must exist with exactly that
-    length and hash. A torn trailing line is ignored and truncated; the first malformed or
-    unsatisfied record ends trust and everything from it on is dropped and truncated. Pages whose
-    file vanished are removed from the completed set and re-encoded. Re-uploading byte-identical
-    bytes is idempotent.
+    place and only then recorded in the journal (append + flush). On adoption complete journal lines
+    are first parsed structurally (known manifest page, expected file name, plausible length and
+    SHA-256 format). A partial trailing line is ignored; the first malformed middle line ends trust
+    so nothing after it is trusted. The last structurally valid record per page index is
+    authoritative and supersedes earlier records for that index (a replaced page does not
+    invalidate itself through its old record); superseded records need no file check. Each
+    authoritative record is then validated against its page file (existence, exact length, SHA-256):
+    an unsatisfied record drops only that page and every other valid page remains reusable. When
+    the journal is not already canonical (malformed/partial line, superseded record or dropped
+    page) it is rewritten atomically with only the valid authoritative records so later appends
+    start clean. Pages whose file vanished are re-encoded. Re-uploading byte-identical bytes is
+    idempotent.
   - **States and identity:** an attempt whose source/pipeline/engine/destination identity or page
     set no longer matches is not reused — a new attempt is created beside the old one and the old
     one is marked `Abandoned` for TTL/LRU cleanup. A corrupt manifest or a newer schema version is
-    quarantined after taking the attempt lock (renamed `quarantine-*`) and never adopted; the
-    sweep reclaims a quarantine directory once it is older than the retention. A matching
-    attempt locked by another owner is **contention, not corruption**: it is surfaced
-    (`PageSpoolContentionException`), never deleted, quarantined or competed against.
+    quarantined after taking the attempt lock (renamed `quarantine-*` and its `STATE` marked
+    `Quarantined`) and never adopted; the sweep reclaims a quarantine directory once it is older
+    than the retention. A matching attempt locked by another owner is **contention, not
+    corruption**: it is surfaced (`PageSpoolContentionException`), never deleted, quarantined or
+    competed against.
   - **Shutdown and publish:** graceful shutdown marks every open attempt `Interrupted` and releases
     its locks, leaving the directories on disk (no spool-root deletion). A successful publish marks
     the attempt `Published` and leaves it for cleanup. Cancellation and transient failures stay
@@ -69,7 +77,7 @@ The page-streaming design itself is described in [REMOTE_WORKER.md](REMOTE_WORKE
 | Event | What survives | What the next open does |
 |---|---|---|
 | Worker disconnect / transient failure | committed pages + journal (flushed) | adopts the attempt, resumes the missing pages |
-| Process crash mid-page | completed pages; at most an orphan temp page or a torn journal tail | cleans orphan temps, truncates the journal tail, re-fetches that page |
+| Process crash mid-page | completed pages; at most an orphan temp page or a torn journal tail | cleans orphan temps, rewrites the journal clean, re-fetches that page |
 | Graceful shutdown | committed pages | attempt marked `Interrupted`, locks released, directory left for adoption or sweep |
 | Successful publish | final archive; attempt marked `Published` | directory left for TTL/LRU cleanup |
 | Power loss | flushed file bytes may survive; directory-entry/rename durability not guaranteed | journal validation drops unvalidated entries and re-encodes those pages |
@@ -80,18 +88,23 @@ The page-streaming design itself is described in [REMOTE_WORKER.md](REMOTE_WORKE
 - **Where:** `PageSpoolStore.Sweep`/`EnsureReconciled`, `PageSpoolSweepService`, and
   `UpscalerConfig.SpoolSoftLimitBytes` / `MaxSpoolBytesPerTask` / `SpoolDirectory`.
 - **Current behaviour:**
-  - A sweep runs at startup (off the startup path) and hourly. It removes stale `Interrupted` /
-    `Abandoned` attempts — and unlocked `Active` attempts, which are crash leftovers and are treated
-    as `Interrupted` — older than 24 h, cleans orphan `*.tmp*` files under `pages/`, reclaims
-    leftover `deleting-*` directories after the retention, reclaims old `quarantine-*` directories
-    (a fresh or locked one is kept), and removes emptied task-key directories.
+  - A sweep runs at startup (off the startup path) and hourly. It removes stale idle attempts
+    (`Interrupted`, `Abandoned`, `Committed` and `Published`, plus unlocked `Active` attempts,
+    which are crash leftovers treated as `Interrupted`) older than the retention (24 h default),
+    cleans orphan `*.tmp*` files under the attempt's `pages/` directory, reclaims leftover
+    `deleting-*` directories after the retention, reclaims old `quarantine-*` directories (a fresh
+    or locked one is kept), and removes emptied task-key directories. Locked active attempts are
+    never reclaimed. A fresh `Published`/`Committed` attempt stays until the retention or an LRU
+    eviction.
   - `SpoolSoftLimitBytes` (default 16 GiB; `0` disables soft-limit cleanup) is a process-wide soft
     ceiling on the bytes held by the whole spool. When the spool is over it, the sweep evicts idle
     attempts (`Interrupted`, `Committed`, `Published`, `Abandoned`) oldest-touched first until it is
     back at the low-water mark of 80% of the limit. Active attempts (locked by another owner) are
-    **never** evicted. If every remaining attempt is active and the spool is still over the limit,
-    the sweep logs a warning and new attempts are refused (`PageSpoolCapacityException`; the server
-    answers gRPC `Unavailable` so the worker retries) — it never deletes active work.
+    **never** evicted. If one candidate cannot be renamed/deleted the sweep logs the failure once
+    and continues with the remaining idle candidates. If every remaining attempt is active and the
+    spool is still over the limit, the sweep logs a warning and new attempts are refused
+    (`PageSpoolCapacityException`; the server answers gRPC `Unavailable` so the worker retries) — it
+    never deletes active work.
   - `MaxSpoolBytesPerTask` (default 8 GiB) remains the per-task hard ceiling; the soft limit is
     process-wide and does not replace it.
   - In-memory approximate byte accounting is reconciled on every sweep; per-attempt commits keep it
@@ -119,7 +132,11 @@ The page-streaming design itself is described in [REMOTE_WORKER.md](REMOTE_WORKE
   sequential/singletons, and when no group is reused the planner falls back to sequential order.
   Output pages always keep the original index order and names. When an observed session key
   disagrees with the planned key, the remaining pages are replanned; `PageGrouping` disables
-  grouping and `PageLookahead` bounds the window.
+  grouping. The local planner plans the entire chapter in one plan and ignores `PageLookahead`,
+  which bounds only the streamed worker's lookahead window. The spool source fingerprint is the
+  full SHA-256 of the raw source when the source path (or the run's private snapshot) is readable
+  — including when a validated prefetch input is used — and only falls back to
+  `prefetch|{length}|{ContentSampleHash}` when that raw source file is unavailable.
 
 ## Worker lookahead, grouping and capability handshake
 

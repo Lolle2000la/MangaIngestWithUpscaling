@@ -1263,7 +1263,8 @@ public class OnnxUpscaleEngine(
                 tempOutCbz,
                 maxEntryBytes,
                 maxArchiveBytes,
-                precomputedPageBytes: committedAttempt.TotalBytes
+                // Pass 0: the assembler counts the copied page bytes itself against maxArchiveBytes.
+                precomputedPageBytes: 0
             );
 
             // Overwrite in one step: deleting the destination first would leave a window in which the

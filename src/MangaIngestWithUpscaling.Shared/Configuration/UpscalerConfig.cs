@@ -334,15 +334,17 @@ public record UpscalerConfig
 
     /// <summary>
     /// Dedicated, app-owned directory the semi-durable page spool is written under, shared by the
-    /// server's page-streaming spool and the local whole-CBZ path. Each task gets a stable task-key
-    /// directory (<c>server-{taskId}</c> on the server, <c>chapter-{chapterId}</c> or a path-hash
-    /// fallback locally) containing <c>attempt-{utcTicks}-{guid}</c> directories with the manifest,
-    /// journal, state, lock and page files, plus a root <c>.page-spool.lock</c>. The app creates
-    /// and sweeps only its own task/attempt directories, so do not point it at a directory that
-    /// holds unrelated data. Defaults to <c>{temp}/mangaingestwithupscaling/page_spool</c>. Total
-    /// spool size is bounded by <see cref="SpoolSoftLimitBytes"/> (which evicts idle attempts but
-    /// never active locked ones); set this to a path on a real disk when <c>/tmp</c> is a
-    /// RAM-backed tmpfs, so spooling large chapters cannot exhaust memory.
+    /// server's page-streaming spool and the local whole-CBZ path. Each task gets a stable,
+    /// sanitized task-key directory (<c>k-{taskKey}</c> for safe keys, <c>h-{sha256}</c> for unsafe
+    /// ones; logical keys are <c>server-{taskId}</c> on the server and <c>chapter-{chapterId}</c> or
+    /// a path-hash fallback locally) containing <c>attempt-{utcTicks}-{guid}</c> directories with
+    /// the manifest, journal, state, lock and page files, plus a root <c>.page-spool.lock</c>. The
+    /// app creates and sweeps only its own task/attempt directories, so do not point it at a
+    /// directory that holds unrelated data. Defaults to
+    /// <c>{temp}/mangaingestwithupscaling/page_spool</c>. Total spool size is bounded by
+    /// <see cref="SpoolSoftLimitBytes"/> (which evicts idle attempts but never active locked ones);
+    /// set this to a path on a real disk when <c>/tmp</c> is a RAM-backed tmpfs, so spooling large
+    /// chapters cannot exhaust memory.
     /// </summary>
     public string? SpoolDirectory { get; set; }
 
@@ -394,11 +396,12 @@ public record UpscalerConfig
             : DefaultSpoolSoftLimitBytes;
 
     /// <summary>
-    ///     How many pages ahead of the current one the streaming paths may prepare as one bounded
-    ///     grouping window (the worker's fetch lookahead and the local whole-CBZ planner). 1
-    ///     disables windowing (the worker keeps the legacy single <c>GetPages</c> stream in
-    ///     manifest order). Must be within 1..<see cref="MaxPageLookaheadSupported"/>; anything
-    ///     else fails startup in <see cref="UpscalerConfigValidator"/>.
+    ///     How many pages ahead of the current one the streamed remote worker may fetch and
+    ///     preprocess as one bounded grouping window. Applies only to the worker's streaming
+    ///     lookahead; the local whole-CBZ planner ignores it and plans the entire chapter in one
+    ///     plan. 1 disables worker windowing (the worker keeps the legacy single <c>GetPages</c>
+    ///     stream in manifest order). Must be within 1..<see cref="MaxPageLookaheadSupported"/>;
+    ///     anything else fails startup in <see cref="UpscalerConfigValidator"/>.
     /// </summary>
     public int PageLookahead { get; set; } = 12;
 

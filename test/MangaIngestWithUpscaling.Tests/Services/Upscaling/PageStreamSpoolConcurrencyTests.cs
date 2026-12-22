@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using MangaIngestWithUpscaling.Services.Upscaling;
 using MangaIngestWithUpscaling.Shared.Configuration;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
+using MangaIngestWithUpscaling.Shared.Services.Upscaling.Spool;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using NSubstitute;
@@ -264,7 +265,7 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
 
         Assert.True(_spool.IsComplete(session));
         // Every reservation was released: a leak here would refuse legitimate uploads later on.
-        Assert.Equal(0, ReadUnderGate(session, s => s.InFlightByGeneration.Values.Sum()));
+        Assert.Equal(0, ReadUnderGate(session, s => s.InFlightBytes));
         Assert.Equal(
             Enumerable.Range(0, pages).Sum(i => (long)(i + 1)),
             _spool.GetTotalBytes(session)
@@ -293,14 +294,14 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
         });
 
         Assert.Equal(2, granted.Count);
-        Assert.Equal(2 * half, ReadUnderGate(contended, s => s.InFlightByGeneration.Values.Sum()));
+        Assert.Equal(2 * half, ReadUnderGate(contended, s => s.InFlightBytes));
 
         foreach (long generation in granted)
         {
             _spool.ReleaseInFlight(contended, generation, half);
         }
 
-        Assert.Equal(0, ReadUnderGate(contended, s => s.InFlightByGeneration.Values.Sum()));
+        Assert.Equal(0, ReadUnderGate(contended, s => s.InFlightBytes));
     }
 
     [Fact]
@@ -563,6 +564,145 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
             WritePage(fresh, Identity, Engine, 0, new byte[] { 5, 6 })
         );
         Assert.True(File.Exists(fresh.PagePath(0)));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void ConcurrentAssemblyAndSeal_ManifestNeverWrapsTheSealedAttempt()
+    {
+        const int taskId = 212;
+        PageStreamSession session = _spool.GetOrCreateSession(taskId, Identity, Engine, 1);
+        Assert.True(_spool.TryBeginAssembly(session, Identity));
+
+        using var sealStarted = new ManualResetEventSlim(false);
+        using var sealFinished = new ManualResetEventSlim(false);
+        using var manifestFinished = new ManualResetEventSlim(false);
+        bool? sealResult = null;
+        Exception? sealError = null;
+        PageStreamSession? manifested = null;
+        Exception? manifestError = null;
+
+        var sealer = new Thread(() =>
+        {
+            try
+            {
+                sealStarted.Set();
+                sealResult = _spool.SealSession(session, PageSpoolState.Published);
+            }
+            catch (Exception ex)
+            {
+                sealError = ex;
+            }
+            finally
+            {
+                sealFinished.Set();
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "spool-seal-waiter",
+        };
+
+        var manifester = new Thread(() =>
+        {
+            try
+            {
+                manifested = _spool.GetOrCreateSession(taskId, Identity, Engine, 1);
+            }
+            catch (Exception ex)
+            {
+                manifestError = ex;
+            }
+            finally
+            {
+                manifestFinished.Set();
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "spool-manifest-waiter",
+        };
+
+        // Hold the gate the way an in-flight assembly does; the sealer must wait before it removes
+        // the current session, and a concurrent manifest must block rather than observe a missing
+        // session and wrap the still-open attempt.
+        using (session.Gate.EnterScope())
+        {
+            sealer.Start();
+            Assert.True(
+                sealStarted.Wait(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken)
+            );
+            Assert.True(
+                SpinWait.SpinUntil(
+                    () => (sealer.ThreadState & ThreadState.WaitSleepJoin) != 0,
+                    TimeSpan.FromSeconds(10)
+                ),
+                "SealSession did not wait on the session gate."
+            );
+            Assert.False(sealFinished.IsSet);
+            Assert.Same(session, _spool.TryGetSession(taskId));
+
+            manifester.Start();
+            Assert.False(
+                manifestFinished.Wait(
+                    TimeSpan.FromMilliseconds(250),
+                    TestContext.Current.CancellationToken
+                ),
+                "A manifest completed while the assembly gate was held."
+            );
+        }
+
+        Assert.True(sealer.Join(TimeSpan.FromSeconds(10)));
+        Assert.True(manifester.Join(TimeSpan.FromSeconds(10)));
+        Assert.Null(sealError);
+        Assert.True(sealResult);
+        // A manifest racing the seal may surface retryable contention instead of a session; either
+        // way it must never receive a session wrapping the attempt that was just closed.
+        Assert.True(
+            manifestError is null or PageSpoolContentionException,
+            manifestError?.ToString()
+        );
+        if (manifested is null || ReferenceEquals(manifested, session))
+        {
+            // The manifest either hit contention or won the gate during assembly and got the old
+            // in-progress session (which the finalizer then sealed). Asking again after the seal
+            // completed must return a fresh, usable session.
+            manifested = _spool.GetOrCreateSession(taskId, Identity, Engine, 1);
+        }
+
+        Assert.NotNull(manifested);
+        Assert.NotSame(session, manifested);
+        Assert.False(_spool.IsFinalized(manifested!));
+        Assert.NotEqual(session.Directory, manifested!.Directory);
+        // The fresh session wraps a live attempt, not the sealed/closed one.
+        Assert.Equal(
+            CommitPageResult.Committed,
+            WritePage(manifested, Identity, Engine, 0, new byte[] { 1, 2, 3 })
+        );
+        Assert.True(File.Exists(manifested.PagePath(0)));
+        // The sealed attempt is still recorded Published on disk and left for the sweep.
+        Assert.Equal("Published", File.ReadAllText(session.Attempt.StatePath).Trim());
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void SealAndDetach_ForAReplacedSession_DoNotCloseTheNewOwnersAttempt()
+    {
+        const int taskId = 213;
+        PageStreamSession old = _spool.GetOrCreateSession(taskId, IdentityA, Engine, 1);
+        PageStreamSession current = _spool.GetOrCreateSession(taskId, IdentityB, Engine, 1);
+        Assert.NotSame(old, current);
+
+        Assert.False(_spool.SealSession(old, PageSpoolState.Abandoned));
+        Assert.Null(_spool.Detach(old));
+
+        Assert.Same(current, _spool.TryGetSession(taskId));
+        Assert.False(_spool.IsFinalized(current));
+        Assert.Equal(
+            CommitPageResult.Committed,
+            WritePage(current, IdentityB, Engine, 0, new byte[] { 1, 2, 3 })
+        );
+        Assert.True(File.Exists(current.PagePath(0)));
     }
 
     [Fact]

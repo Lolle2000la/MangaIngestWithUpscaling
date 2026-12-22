@@ -410,9 +410,11 @@ public class UpscaleTask : BaseTask, IChapterTask
             // The spool identity is stable across retries even though the private snapshot and
             // run-staging paths are GUID-named per run. The source fingerprint is the full SHA-256
             // of the raw source bytes: the private snapshot this run created when there is one,
-            // otherwise the chapter's current source path after validation. Only when the source
-            // path is unavailable (a validated prefetch with the original moved) does it fall back
-            // to the prefetch's captured content sample.
+            // otherwise the chapter's current source path after validation (including a validated
+            // prefetch run whose raw source file still exists, so retries are comparable across
+            // prefetch and normal paths). Only when that raw source file is unavailable does it
+            // fall back to the prefetch fingerprint format
+            // "prefetch|{length}|{ContentSampleHash}".
             ISpoolContextUpscaler? spoolAwareUpscaler = upscaler as ISpoolContextUpscaler;
             PageUpscaleSpoolContext? spoolContext = null;
             if (spoolAwareUpscaler is not null)

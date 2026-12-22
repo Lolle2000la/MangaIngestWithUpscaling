@@ -101,7 +101,7 @@ public class OnnxUpscaleEngineSpoolTests : IDisposable
 
         Assert.Equal(2, engine1.TilerCalls);
         Assert.False(File.Exists(firstOutput));
-        string taskDir = Path.Combine(_spoolDir, "chapter-101");
+        string taskDir = Path.Combine(_spoolDir, "k-chapter-101");
         string firstAttempt = Assert.Single(Directory.GetDirectories(taskDir, "attempt-*"));
         Assert.Equal("Interrupted", ReadState(firstAttempt));
 
@@ -181,7 +181,7 @@ public class OnnxUpscaleEngineSpoolTests : IDisposable
         );
 
         Assert.False(File.Exists(firstOutput));
-        string taskDir = Path.Combine(_spoolDir, "chapter-102");
+        string taskDir = Path.Combine(_spoolDir, "k-chapter-102");
         string attemptDir = Assert.Single(Directory.GetDirectories(taskDir, "attempt-*"));
         Assert.Equal("Interrupted", ReadState(attemptDir));
 
@@ -237,7 +237,7 @@ public class OnnxUpscaleEngineSpoolTests : IDisposable
             )
         );
 
-        string taskDir = Path.Combine(_spoolDir, "chapter-103");
+        string taskDir = Path.Combine(_spoolDir, "k-chapter-103");
         string attemptDir = Assert.Single(Directory.GetDirectories(taskDir, "attempt-*"));
         string page0 = Path.Combine(attemptDir, "pages", "page_00000000.bin");
         Assert.True(File.Exists(page0));
@@ -302,7 +302,7 @@ public class OnnxUpscaleEngineSpoolTests : IDisposable
             )
         );
 
-        string taskDir = Path.Combine(_spoolDir, "chapter-104");
+        string taskDir = Path.Combine(_spoolDir, "k-chapter-104");
         string attemptDir = Assert.Single(Directory.GetDirectories(taskDir, "attempt-*"));
         Assert.True(File.Exists(Path.Combine(attemptDir, "pages", "page_00000000.bin")));
         // Move happened, journal append did not.
@@ -375,7 +375,7 @@ public class OnnxUpscaleEngineSpoolTests : IDisposable
         );
 
         Assert.Equal(3, engine2.TilerCalls);
-        string taskDir = Path.Combine(_spoolDir, "chapter-105");
+        string taskDir = Path.Combine(_spoolDir, "k-chapter-105");
         string[] attempts = Directory.GetDirectories(taskDir, "attempt-*");
         Assert.Equal(2, attempts.Length);
         Assert.Single(attempts, attempt => ReadState(attempt) == "Abandoned");
@@ -435,7 +435,7 @@ public class OnnxUpscaleEngineSpoolTests : IDisposable
         );
 
         Assert.Equal(3, engine2.TilerCalls);
-        string taskDir = Path.Combine(_spoolDir, "chapter-106");
+        string taskDir = Path.Combine(_spoolDir, "k-chapter-106");
         string[] attempts = Directory.GetDirectories(taskDir, "attempt-*");
         Assert.Equal(2, attempts.Length);
         Assert.Single(attempts, attempt => ReadState(attempt) == "Abandoned");
@@ -487,7 +487,7 @@ public class OnnxUpscaleEngineSpoolTests : IDisposable
         );
 
         Assert.Equal(3, engine2.TilerCalls);
-        string taskDir = Path.Combine(_spoolDir, "chapter-107");
+        string taskDir = Path.Combine(_spoolDir, "k-chapter-107");
         string[] attempts = Directory.GetDirectories(taskDir, "attempt-*");
         Assert.Equal(2, attempts.Length);
         Assert.Single(attempts, attempt => ReadState(attempt) == "Abandoned");
@@ -546,7 +546,7 @@ public class OnnxUpscaleEngineSpoolTests : IDisposable
         );
 
         Assert.Equal(3, engine2.TilerCalls);
-        string taskDir = Path.Combine(_spoolDir, "chapter-108");
+        string taskDir = Path.Combine(_spoolDir, "k-chapter-108");
         string[] attempts = Directory.GetDirectories(taskDir, "attempt-*");
         Assert.Equal(2, attempts.Length);
         Assert.Single(attempts, attempt => ReadState(attempt) == "Abandoned");
@@ -606,7 +606,7 @@ public class OnnxUpscaleEngineSpoolTests : IDisposable
         );
 
         Assert.Equal(2, engine2.TilerCalls);
-        string taskDir = Path.Combine(_spoolDir, "chapter-109");
+        string taskDir = Path.Combine(_spoolDir, "k-chapter-109");
         string attemptDir = Assert.Single(Directory.GetDirectories(taskDir, "attempt-*"));
         Assert.Equal("Published", ReadState(attemptDir));
     }
@@ -638,7 +638,7 @@ public class OnnxUpscaleEngineSpoolTests : IDisposable
         Assert.Equal(1, engine.TilerCalls);
         Assert.False(File.Exists(output));
         Assert.Empty(Directory.EnumerateFiles(_workDir, "*.tmp"));
-        string taskDir = Path.Combine(_spoolDir, "chapter-110");
+        string taskDir = Path.Combine(_spoolDir, "k-chapter-110");
         string attemptDir = Assert.Single(Directory.GetDirectories(taskDir, "attempt-*"));
         Assert.Equal("Abandoned", ReadState(attemptDir));
     }
@@ -686,7 +686,7 @@ public class OnnxUpscaleEngineSpoolTests : IDisposable
         Assert.True(error.ResetSpool);
         Assert.True(mutated);
         Assert.False(File.Exists(output));
-        string taskDir = Path.Combine(_spoolDir, "chapter-111");
+        string taskDir = Path.Combine(_spoolDir, "k-chapter-111");
         string attemptDir = Assert.Single(Directory.GetDirectories(taskDir, "attempt-*"));
         Assert.Equal("Abandoned", ReadState(attemptDir));
     }
@@ -719,7 +719,7 @@ public class OnnxUpscaleEngineSpoolTests : IDisposable
                     )
                 )
             );
-        string taskDir = Path.Combine(_spoolDir, expectedKey);
+        string taskDir = Path.Combine(_spoolDir, "k-" + expectedKey);
         Assert.True(Directory.Exists(taskDir));
         string attemptDir = Assert.Single(Directory.GetDirectories(taskDir, "attempt-*"));
         PageSpoolManifest manifest = JsonSerializer.Deserialize<PageSpoolManifest>(
@@ -734,6 +734,106 @@ public class OnnxUpscaleEngineSpoolTests : IDisposable
         Assert.False(string.IsNullOrEmpty(manifest.PipelineFingerprint));
         Assert.False(string.IsNullOrEmpty(manifest.EngineIdentity));
         Assert.Equal("Published", ReadState(attemptDir));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RewriteCbzAsync_SpooledOutputArchiveNearCap_CountsPagesAndNonImageOnce()
+    {
+        string source = CreateImageCbzWithExtras(
+            "archive-cap.cbz",
+            [("1.png", 20, 30), ("2.png", 24, 32)],
+            ("ComicInfo.xml", "<ComicInfo>" + new string('x', 8192) + "</ComicInfo>")
+        );
+        long sourceRawPageBytes;
+        long nonImageBytes;
+        using (ZipArchive sourceArchive = ZipFile.OpenRead(source))
+        {
+            sourceRawPageBytes = sourceArchive
+                .Entries.Where(entry => entry.Name.EndsWith(".png", StringComparison.Ordinal))
+                .Sum(entry => entry.Length);
+            nonImageBytes = sourceArchive.GetEntry("ComicInfo.xml")!.Length;
+        }
+
+        UpscalerConfig config = CreateConfig();
+        long probeMax = 64L * 1024 * 1024;
+        string probeOutput = Path.Combine(_workDir, "archive-cap-probe.cbz");
+        var (probeEngine, _) = CreateEngine(config);
+        await probeEngine.RewriteCbzAsync(
+            source,
+            probeOutput,
+            2,
+            CompressionFormat.Webp,
+            80,
+            progress: null,
+            maxEntryBytes: probeMax,
+            maxArchiveBytes: probeMax,
+            spoolContext: new PageUpscaleSpoolContext("chapter-cap-probe", "probe-fp", probeOutput),
+            cancellationToken: TestContext.Current.CancellationToken
+        );
+        long outputPageBytes;
+        using (ZipArchive probeArchive = ZipFile.OpenRead(probeOutput))
+        {
+            outputPageBytes = probeArchive
+                .Entries.Where(entry => entry.Name.EndsWith(".webp", StringComparison.Ordinal))
+                .Sum(entry => entry.Length);
+        }
+
+        long singleCountedTotal = outputPageBytes + nonImageBytes;
+        Assert.True(outputPageBytes > 0);
+        Assert.True(
+            sourceRawPageBytes < singleCountedTotal - 1,
+            "source extraction must pass so the output archive ceiling is what rejects the oversize case"
+        );
+
+        // A ceiling equal to rendered pages + non-image bytes must be accepted: charging the
+        // committed page total again during assembly would exceed it.
+        string acceptedOutput = Path.Combine(_workDir, "archive-cap-accepted.cbz");
+        var (acceptedEngine, _) = CreateEngine(config);
+        await acceptedEngine.RewriteCbzAsync(
+            source,
+            acceptedOutput,
+            2,
+            CompressionFormat.Webp,
+            80,
+            progress: null,
+            maxEntryBytes: probeMax,
+            maxArchiveBytes: singleCountedTotal,
+            spoolContext: new PageUpscaleSpoolContext(
+                "chapter-cap-accepted",
+                "accepted-fp",
+                acceptedOutput
+            ),
+            cancellationToken: TestContext.Current.CancellationToken
+        );
+        Assert.True(File.Exists(acceptedOutput));
+        using (ZipArchive acceptedArchive = ZipFile.OpenRead(acceptedOutput))
+        {
+            Assert.Equal(3, acceptedArchive.Entries.Count(entry => entry.Name.Length > 0));
+        }
+
+        // One byte under the single-counted total is still rejected by the archive ceiling.
+        string rejectedOutput = Path.Combine(_workDir, "archive-cap-rejected.cbz");
+        var (rejectedEngine, _) = CreateEngine(config);
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            rejectedEngine.RewriteCbzAsync(
+                source,
+                rejectedOutput,
+                2,
+                CompressionFormat.Webp,
+                80,
+                progress: null,
+                maxEntryBytes: probeMax,
+                maxArchiveBytes: singleCountedTotal - 1,
+                spoolContext: new PageUpscaleSpoolContext(
+                    "chapter-cap-rejected",
+                    "rejected-fp",
+                    rejectedOutput
+                ),
+                cancellationToken: TestContext.Current.CancellationToken
+            )
+        );
+        Assert.False(File.Exists(rejectedOutput));
     }
 
     [Fact]

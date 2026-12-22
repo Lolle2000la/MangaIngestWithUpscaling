@@ -5,13 +5,13 @@ using System.Text.Json.Serialization;
 namespace MangaIngestWithUpscaling.Shared.Services.Upscaling.Spool;
 
 /// <summary>
-///     What <see cref="PageSpoolJournal.LoadAndValidateAsync"/> trusted: the last valid record per
-///     page index, the journal byte offset up to which every record was validated, and whether the
-///     journal was truncated back to that offset.
+///     What <see cref="PageSpoolJournal.LoadAndValidateAsync"/> trusted: the valid authoritative
+///     record per page index, the clean journal byte length after validation, and whether the
+///     journal had to be rewritten to become clean.
 /// </summary>
-/// <param name="Pages">Valid committed pages by index; the last valid record per index wins.</param>
-/// <param name="TrustedByteOffset">Journal bytes up to and including the last trusted record.</param>
-/// <param name="Truncated">True when untrusted trailing bytes were removed from the journal.</param>
+/// <param name="Pages">Valid committed pages by index; the last structurally valid record per index is authoritative.</param>
+/// <param name="TrustedByteOffset">Byte length of the clean journal after validation.</param>
+/// <param name="Truncated">True when malformed, superseded, partial or invalid records were removed and the journal was rewritten atomically.</param>
 public sealed record PageSpoolJournalValidation(
     IReadOnlyDictionary<int, PageSpoolJournal> Pages,
     long TrustedByteOffset,
@@ -21,13 +21,16 @@ public sealed record PageSpoolJournalValidation(
 /// <summary>
 ///     One committed page as recorded in the attempt's journal: a JSON line appended under the
 ///     attempt commit gate every time a page is moved into place. The journal is the adoption-time
-///     source of truth for which pages are durable, so every record is validated against the manifest
-///     and the page file it names before it is trusted.
+///     source of truth for which pages are durable.
 ///     <para>
-///     Writing appends a single JSON line and flushes it to disk; reading on adoption validates
-///     every complete record against the manifest and the page files, stops trusting at the first
-///     record that is malformed or unsatisfied, and truncates the journal back to the last trusted
-///     byte so the next append starts clean.
+///     Writing appends a single JSON line and flushes it to disk. On adoption every complete line is
+///     first parsed structurally; the last structurally valid record for a page index supersedes
+///     earlier records for that index, and only that authoritative record is validated against the
+///     page file (existence, exact length and SHA-256). A superseded record therefore does not
+///     invalidate a replaced page. A partial trailing line is ignored, and the first malformed
+///     middle line ends trust so nothing after it is trusted. When any malformed/partial record, any
+///     dropped authoritative page, or any superseded record required cleanup, the journal is
+///     rewritten atomically with only the valid authoritative records so later appends start clean.
 ///     </para>
 /// </summary>
 public sealed record PageSpoolJournal(
@@ -77,14 +80,20 @@ public sealed record PageSpoolJournal(
     }
 
     /// <summary>
-    ///     Reads the journal of <paramref name="attemptDirectory"/>, validates every record, and
-    ///     truncates untrusted trailing bytes. A record is trusted only when it parses, names a
-    ///     manifest page with the expected file name, carries a plausible length and hash format,
-    ///     and the page file exists with exactly that length and SHA-256. The first record that is
-    ///     malformed or unsatisfied ends trust: everything from it on is dropped and the journal is
-    ///     cut back to the last trusted byte offset. A partial trailing line (no newline, or a
-    ///     torn write) is ignored and truncated like any other untrusted tail. Also deletes orphan
-    ///     <c>*.tmp*</c> files under the pages directory — call this under the attempt lock.
+    ///     Reads the journal of <paramref name="attemptDirectory"/>, validates it and rewrites it
+    ///     atomically when needed. Complete lines are parsed structurally first: a record is
+    ///     structurally valid only when it parses, names a manifest page with the expected file
+    ///     name, carries a plausible length and SHA-256 format. The first structurally invalid line
+    ///     ends trust — nothing from it on is trusted — while a partial trailing line without a
+    ///     newline is simply ignored. The last structurally valid record per page index is
+    ///     authoritative; earlier records for the same index are superseded and need no file check.
+    ///     Each authoritative record is then satisfied only when its page file exists with exactly
+    ///     the recorded length and SHA-256; an unsatisfied authoritative record drops that page only,
+    ///     never the other pages' valid records. When the journal is not already canonical (a
+    ///     malformed/partial line, a superseded record, or a dropped page), it is rewritten
+    ///     atomically with only the valid authoritative records so subsequent appends start clean.
+    ///     Also deletes orphan <c>*.tmp*</c> files under the attempt and pages directories — call
+    ///     this under the attempt lock.
     /// </summary>
     public static async Task<PageSpoolJournalValidation> LoadAndValidateAsync(
         string attemptDirectory,
@@ -93,66 +102,96 @@ public sealed record PageSpoolJournal(
     )
     {
         string pagesDirectory = Path.Combine(attemptDirectory, "pages");
+        PageSpoolFileIo.DeleteOrphanTempFiles(attemptDirectory);
         PageSpoolFileIo.DeleteOrphanTempFiles(pagesDirectory);
 
-        var pages = new Dictionary<int, PageSpoolJournal>();
         string journalPath = Path.Combine(attemptDirectory, "journal.jsonl");
         if (!System.IO.File.Exists(journalPath))
         {
-            return new PageSpoolJournalValidation(pages, 0, false);
+            return new PageSpoolJournalValidation(
+                new Dictionary<int, PageSpoolJournal>(),
+                0,
+                false
+            );
         }
 
         byte[] journal = await System.IO.File.ReadAllBytesAsync(journalPath);
-        long trustedOffset = 0;
+        var structurallyValid = new List<PageSpoolJournal>();
         int position = 0;
+        bool needsRewrite = false;
         while (position < journal.Length)
         {
             int newline = Array.IndexOf(journal, (byte)'\n', position);
             if (newline < 0)
             {
-                // A trailing line without a newline is a torn write: ignore it and cut it off.
+                // A trailing line without a newline is a torn write: ignore it and clean it off.
+                needsRewrite = true;
                 break;
             }
 
             int lineLength = newline - position;
-            long lineStart = position;
+            PageSpoolJournal? entry = TryParseLine(journal.AsSpan(position, lineLength));
             position = newline + 1;
-
-            PageSpoolJournal? entry = TryParseLine(
-                journal.AsSpan(position - lineLength - 1, lineLength)
-            );
-            if (entry is null || !IsValid(entry, manifest, pagesDirectory, maxTaskBytes))
+            if (entry is null || !HasValidSchema(entry, manifest, maxTaskBytes))
             {
-                // Stop trusting here; everything from this line on is unverified.
+                // Stop trusting here: a malformed middle line invalidates itself and everything after
+                // it, including lines that would otherwise look well-formed.
+                needsRewrite = true;
                 break;
             }
 
-            pages[entry.Index] = entry;
-            trustedOffset = position;
+            structurallyValid.Add(entry);
         }
 
-        bool truncated = trustedOffset < journal.Length;
-        if (truncated)
+        // Take the last structurally valid record per page index as authoritative. Superseded
+        // records (an earlier version of a page later replaced and re-journalled) are ignored for
+        // validation; they only mean the journal is not canonical and should be cleaned.
+        var authoritative = new Dictionary<int, PageSpoolJournal>();
+        foreach (PageSpoolJournal entry in structurallyValid)
         {
-            using FileStream stream = new(
-                journalPath,
-                FileMode.Open,
-                FileAccess.Write,
-                FileShare.None
-            );
-            stream.SetLength(trustedOffset);
-            stream.Flush(flushToDisk: true);
+            authoritative[entry.Index] = entry;
         }
 
-        return new PageSpoolJournalValidation(pages, trustedOffset, truncated);
+        if (authoritative.Count != structurallyValid.Count)
+        {
+            needsRewrite = true;
+        }
+
+        var validPages = new Dictionary<int, PageSpoolJournal>();
+        foreach (PageSpoolJournal entry in authoritative.Values)
+        {
+            if (IsSatisfied(entry, pagesDirectory))
+            {
+                validPages[entry.Index] = entry;
+            }
+            else
+            {
+                // The page file vanished or no longer matches the authoritative record: drop this
+                // page only and leave every other validated page reusable.
+                needsRewrite = true;
+            }
+        }
+
+        long trustedLength;
+        if (needsRewrite)
+        {
+            trustedLength = RewriteCleanJournal(
+                journalPath,
+                validPages.Values.OrderBy(entry => entry.Index)
+            );
+        }
+        else
+        {
+            trustedLength = journal.LongLength;
+        }
+
+        return new PageSpoolJournalValidation(validPages, trustedLength, needsRewrite);
     }
 
     private static PageSpoolJournal? TryParseLine(ReadOnlySpan<byte> line)
     {
         if (line.Length == 0)
         {
-            // An empty line carries no record; treat it as the end of trusted content rather than
-            // failing the whole journal.
             return null;
         }
 
@@ -166,10 +205,9 @@ public sealed record PageSpoolJournal(
         }
     }
 
-    private static bool IsValid(
+    private static bool HasValidSchema(
         PageSpoolJournal entry,
         PageSpoolManifest manifest,
-        string pagesDirectory,
         long maxTaskBytes
     )
     {
@@ -178,16 +216,14 @@ public sealed record PageSpoolJournal(
             return false;
         }
 
-        if (
-            !string.Equals(entry.File, $"page_{entry.Index:D8}.bin", StringComparison.Ordinal)
-            || entry.Length <= 0
-            || entry.Length > maxTaskBytes
-            || !IsSha256Hex(entry.Sha256)
-        )
-        {
-            return false;
-        }
+        return string.Equals(entry.File, $"page_{entry.Index:D8}.bin", StringComparison.Ordinal)
+            && entry.Length > 0
+            && entry.Length <= maxTaskBytes
+            && IsSha256Hex(entry.Sha256);
+    }
 
+    private static bool IsSatisfied(PageSpoolJournal entry, string pagesDirectory)
+    {
         string pagePath = Path.Combine(pagesDirectory, entry.File);
         if (!System.IO.File.Exists(pagePath))
         {
@@ -206,6 +242,59 @@ public sealed record PageSpoolJournal(
         catch (IOException)
         {
             return false;
+        }
+    }
+
+    private static long RewriteCleanJournal(
+        string journalPath,
+        IEnumerable<PageSpoolJournal> entries
+    )
+    {
+        string? directory = Path.GetDirectoryName(journalPath);
+        if (string.IsNullOrEmpty(directory))
+        {
+            directory = ".";
+        }
+
+        string tempPath = Path.Combine(
+            directory,
+            $"{Path.GetFileName(journalPath)}.{Guid.NewGuid():N}.tmp"
+        );
+        try
+        {
+            long length = 0;
+            using (
+                FileStream stream = new(
+                    tempPath,
+                    FileMode.CreateNew,
+                    FileAccess.Write,
+                    FileShare.None,
+                    4096,
+                    FileOptions.Asynchronous
+                )
+            )
+            {
+                foreach (PageSpoolJournal entry in entries)
+                {
+                    byte[] line = JsonSerializer.SerializeToUtf8Bytes(
+                        entry,
+                        PageSpoolJsonContext.Default.PageSpoolJournal
+                    );
+                    stream.Write(line);
+                    stream.WriteByte((byte)'\n');
+                    length += line.Length + 1;
+                }
+
+                stream.Flush(flushToDisk: true);
+            }
+
+            System.IO.File.Move(tempPath, journalPath, overwrite: true);
+            return length;
+        }
+        catch
+        {
+            PageSpoolFileIo.TryDelete(tempPath);
+            throw;
         }
     }
 

@@ -504,11 +504,24 @@ public sealed class PageSpoolStore
 
     /// <summary>
     ///     Marks the attempt's state, releases its lock and detaches it from this store. Idempotent;
-    ///     the directory is left on disk for the sweep.
+    ///     the directory is left on disk for the sweep. The store stops handing out the handle before
+    ///     the lock is released, so a concurrent open cannot wrap an attempt that is being closed.
     /// </summary>
     public void CloseAttempt(PageSpoolAttempt attempt, PageSpoolState state)
     {
+        DetachAttempt(attempt);
         attempt.Close(state);
+    }
+
+    /// <summary>
+    ///     Removes a held attempt from this store's open set without closing it. Used by a spool that
+    ///     finalizes a session under its own gate and then releases the attempt lock off that gate:
+    ///     once detached, a concurrent opener cannot pick up the held handle and wrap it while the
+    ///     close is about to happen; it either sees the still-held lock as contention or adopts /
+    ///     creates a fresh attempt after the terminal state is written.
+    /// </summary>
+    public void DetachAttempt(PageSpoolAttempt attempt)
+    {
         _openAttempts.TryRemove(
             new KeyValuePair<string, PageSpoolAttempt>(attempt.Directory, attempt)
         );
@@ -542,11 +555,12 @@ public sealed class PageSpoolStore
     }
 
     /// <summary>
-    ///     Reconciles the spool: reclaims stale Interrupted/Abandoned attempts (an unlocked Active
-    ///     attempt is a crash leftover and counts as Interrupted), cleans orphan temp files, and —
-    ///     when the soft limit is enabled and the spool is over it — evicts idle attempts oldest-touch
-    ///     first down to 80% of the limit. Active (locked) attempts are never deleted. Recursive
-    ///     deletes run outside the root lock, which is only held for the renames.
+    ///     Reconciles the spool: reclaims stale idle attempts (Interrupted, Abandoned, Committed,
+    ///     Published, quarantined leftovers; an unlocked Active attempt is a crash leftover and
+    ///     counts as Interrupted), cleans orphan temp files, and — when the soft limit is enabled
+    ///     and the spool is over it — evicts idle attempts oldest-touch first down to 80% of the
+    ///     limit. Active (locked) attempts are never deleted. Recursive deletes run outside the root
+    ///     lock, which is only held for the renames.
     /// </summary>
     public PageSpoolSweepResult Sweep(TimeSpan retention, TimeSpan? staleAttemptRetention = null)
     {
@@ -615,6 +629,9 @@ public sealed class PageSpoolStore
                                     effective
                                         is PageSpoolState.Interrupted
                                             or PageSpoolState.Abandoned
+                                            or PageSpoolState.Committed
+                                            or PageSpoolState.Published
+                                            or PageSpoolState.Quarantined
                                     && touched < staleCutoff
                                 )
                                 {
@@ -705,6 +722,7 @@ public sealed class PageSpoolStore
             if (SoftLimitEnabled && totalBytes > SoftLimitBytes)
             {
                 long lowWater = SoftLimitBytes - (SoftLimitBytes / 5);
+                bool warnedRenameFailure = false;
                 foreach (
                     (string directory, long bytes, DateTime _) in idle.OrderBy(entry =>
                             entry.Touched
@@ -719,7 +737,18 @@ public sealed class PageSpoolStore
 
                     if (!TryRenameForDeletion(directory, renamedForDeletion))
                     {
-                        break;
+                        // One undeletable candidate must not stop evicting the remaining idle
+                        // attempts; log the failure once per sweep and keep going.
+                        if (!warnedRenameFailure)
+                        {
+                            warnedRenameFailure = true;
+                            _logger.LogWarning(
+                                "Failed to rename spool attempt directory {Directory} for eviction; leaving it in place and continuing with other idle attempts.",
+                                directory
+                            );
+                        }
+
+                        continue;
                     }
 
                     totalBytes -= bytes;
@@ -1000,6 +1029,22 @@ public sealed class PageSpoolStore
             string name = Path.GetFileName(attemptDir);
             string quarantineDir = Path.Combine(taskDir, $"quarantine-{name}-{Guid.NewGuid():N}");
             Directory.Move(attemptDir, quarantineDir);
+            try
+            {
+                PageSpoolFileIo.WriteAllTextAtomic(
+                    Path.Combine(quarantineDir, "STATE"),
+                    PageSpoolState.Quarantined.ToString()
+                );
+            }
+            catch (IOException ex)
+            {
+                _logger.LogWarning(
+                    ex,
+                    "Failed to mark quarantined spool attempt '{Attempt}' as Quarantined.",
+                    quarantineDir
+                );
+            }
+
             _logger.LogWarning(
                 "Quarantined spool attempt '{Attempt}' (unusable manifest); it will not be adopted.",
                 attemptDir
@@ -1149,30 +1194,34 @@ public sealed class PageSpoolStore
     }
 
     /// <summary>
-    ///     Maps a task key to a safe single path component: anything with separators, traversal or
-    ///     otherwise unsafe characters collapses to its SHA-256 hex, so two distinct keys can never
-    ///     escape the spool parent or collide through path syntax.
+    ///     Maps a task key to a safe single path component. Safe keys get a <c>k-</c> prefix and
+    ///     anything unsafe collapses to an <c>h-</c>-prefixed SHA-256 hex. The prefixes keep both
+    ///     forms away from the sweep's reserved names (leading <c>.</c>, <c>deleting-</c>,
+    ///     <c>quarantine-</c>, <c>attempt-</c>) and prevent a hashed key from ever colliding with a
+    ///     literal key (which is always <c>k-</c>-prefixed), so two distinct keys can never map to
+    ///     the same directory or escape the spool parent.
     /// </summary>
     internal static string SanitizeTaskKey(string taskKey)
     {
         if (string.IsNullOrWhiteSpace(taskKey) || taskKey is "." or "..")
         {
-            return Hash(taskKey);
+            return HashedTaskKey(taskKey);
         }
 
         foreach (char c in taskKey)
         {
             if (!char.IsLetterOrDigit(c) && c is not ('-' or '_' or '.'))
             {
-                return Hash(taskKey);
+                return HashedTaskKey(taskKey);
             }
         }
 
-        return taskKey;
+        return "k-" + taskKey;
     }
 
-    private static string Hash(string value) =>
-        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value))).ToLowerInvariant();
+    private static string HashedTaskKey(string value) =>
+        "h-"
+        + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value))).ToLowerInvariant();
 
     private static void Touch(PageSpoolAttempt attempt)
     {
@@ -1190,8 +1239,20 @@ public sealed class PageSpoolStore
         }
     }
 
-    private static bool TryRenameForDeletion(string directory, List<string> renamed)
+    /// <summary>
+    ///     Test seam: makes the named directory's rename-for-deletion fail deterministically so a
+    ///     sweep test can prove one unrenamable idle candidate does not block evicting later ones.
+    ///     Null outside tests: production never blocks a rename.
+    /// </summary>
+    internal Func<string, bool>? RenameForDeletionBlockerForTests { get; set; }
+
+    private bool TryRenameForDeletion(string directory, List<string> renamed)
     {
+        if (RenameForDeletionBlockerForTests?.Invoke(directory) == true)
+        {
+            return false;
+        }
+
         string? parent = Path.GetDirectoryName(directory);
         if (parent is null)
         {

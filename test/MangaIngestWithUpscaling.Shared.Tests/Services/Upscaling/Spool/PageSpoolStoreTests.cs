@@ -56,7 +56,7 @@ public class PageSpoolStoreTests
 
         // Build the attempt directory by hand, exactly as a crashed-but-still-locked owner left it,
         // and hold the lock from this test.
-        string taskDir = Path.Combine(env.SpoolDirectory, "task-1");
+        string taskDir = Path.Combine(env.SpoolDirectory, "k-task-1");
         string attemptDir = Path.Combine(taskDir, "attempt-123");
         Directory.CreateDirectory(Path.Combine(attemptDir, "pages"));
         WriteManifest(attemptDir, schemaVersion: 1);
@@ -178,7 +178,7 @@ public class PageSpoolStoreTests
     public void OpenOrAdopt_NewerSchemaManifest_QuarantinesAndStartsFresh()
     {
         using var env = new SpoolTestEnvironment();
-        string taskDir = Path.Combine(env.SpoolDirectory, "task-1");
+        string taskDir = Path.Combine(env.SpoolDirectory, "k-task-1");
         string attemptDir = Path.Combine(taskDir, "attempt-1");
         Directory.CreateDirectory(Path.Combine(attemptDir, "pages"));
         WriteManifest(attemptDir, schemaVersion: PageSpoolManifest.CurrentSchemaVersion + 1);
@@ -188,7 +188,11 @@ public class PageSpoolStoreTests
 
         Assert.False(attempt.Adopted);
         Assert.True(Directory.Exists(attemptDir) is false);
-        Assert.Single(Directory.GetDirectories(taskDir, "quarantine-*"));
+        string quarantineDir = Assert.Single(Directory.GetDirectories(taskDir, "quarantine-*"));
+        Assert.Equal(
+            PageSpoolState.Quarantined.ToString(),
+            File.ReadAllText(Path.Combine(quarantineDir, "STATE")).Trim()
+        );
         Assert.Equal(1, env.Store.OpenAttemptCount);
     }
 
@@ -196,7 +200,7 @@ public class PageSpoolStoreTests
     public void OpenOrAdopt_CorruptManifest_Quarantines()
     {
         using var env = new SpoolTestEnvironment();
-        string taskDir = Path.Combine(env.SpoolDirectory, "task-1");
+        string taskDir = Path.Combine(env.SpoolDirectory, "k-task-1");
         string attemptDir = Path.Combine(taskDir, "attempt-1");
         Directory.CreateDirectory(Path.Combine(attemptDir, "pages"));
         File.WriteAllText(Path.Combine(attemptDir, "manifest.json"), "{ not json");
@@ -219,12 +223,41 @@ public class PageSpoolStoreTests
 
         string taskDir = Path.GetDirectoryName(attempt.Directory)!;
         string taskName = Path.GetFileName(taskDir);
-        Assert.Equal(64, taskName.Length);
-        Assert.Matches("^[0-9a-f]{64}$", taskName);
+        Assert.Equal(66, taskName.Length);
+        Assert.Matches("^h-[0-9a-f]{64}$", taskName);
         Assert.Equal(
             Path.GetFullPath(env.SpoolDirectory),
             Path.GetFullPath(Path.GetDirectoryName(taskDir)!)
         );
+    }
+
+    [Theory]
+    [InlineData(".hidden")]
+    [InlineData("deleting-old")]
+    [InlineData("quarantine-old")]
+    [InlineData("attempt-old")]
+    public void SanitizeTaskKey_NeverProducesAReservedPrefix(string taskKey)
+    {
+        string sanitized = PageSpoolStore.SanitizeTaskKey(taskKey);
+
+        Assert.StartsWith("k-", sanitized, StringComparison.Ordinal);
+        Assert.False(sanitized.StartsWith('.'), sanitized);
+        Assert.False(sanitized.StartsWith("deleting-", StringComparison.Ordinal));
+        Assert.False(sanitized.StartsWith("quarantine-", StringComparison.Ordinal));
+        Assert.False(sanitized.StartsWith("attempt-", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void SanitizeTaskKey_HashedFallbackCannotCollideWithALiteralKey()
+    {
+        string literalKey = "h-" + new string('a', 64);
+        string sanitizedLiteral = PageSpoolStore.SanitizeTaskKey(literalKey);
+        string sanitizedUnsafe = PageSpoolStore.SanitizeTaskKey("../../" + literalKey);
+
+        Assert.Equal("k-" + literalKey, sanitizedLiteral);
+        Assert.StartsWith("h-", sanitizedUnsafe, StringComparison.Ordinal);
+        Assert.NotEqual(sanitizedLiteral, sanitizedUnsafe);
+        Assert.Equal(sanitizedUnsafe, PageSpoolStore.SanitizeTaskKey("../../" + literalKey));
     }
 
     [Fact]

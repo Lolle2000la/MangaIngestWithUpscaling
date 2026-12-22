@@ -616,8 +616,8 @@ public class PageStreamSpoolTests : IDisposable
         // Releasing the superseded session's reservation must not subtract from the new identity's
         // accounting.
         _spool.ReleaseInFlight(session, reservation, 100);
-        Assert.Equal(50, replaced.InFlightByGeneration.Values.Single());
-        Assert.Empty(session.InFlightByGeneration);
+        Assert.Equal(50, replaced.InFlightBytes);
+        Assert.Equal(0, session.InFlightBytes);
     }
 
     [Fact]
@@ -921,7 +921,7 @@ public class PageStreamSpoolTests : IDisposable
         );
 
         // Releasing the first reservation frees the budget for the second.
-        _spool.ReleaseInFlight(session, session.Generation, PageStreamSpool.MaxTaskBytes - 1);
+        _spool.ReleaseInFlight(session, 0, PageStreamSpool.MaxTaskBytes - 1);
         Assert.Equal(
             ReserveInFlightResult.Reserved,
             _spool.TryReserveInFlight(session, 1, 2, out _)

@@ -70,6 +70,106 @@ public class PageSpoolSweepTests
     }
 
     [Fact]
+    public void Sweep_StalePublishedAndCommitted_ReclaimedFreshKeptAndLockedActiveProtected()
+    {
+        using var env = new SpoolTestEnvironment(softLimitBytes: "0");
+        DateTime old = DateTime.UtcNow.AddHours(-48);
+
+        // Open the locked active attempt first: opening a fresh store runs its own lazy reconcile
+        // sweep, which would otherwise reclaim the old Published/Committed attempts before this
+        // test's explicit sweep observes them.
+        PageSpoolAttempt active = env.Store.OpenOrAdopt(
+            SpoolTestEnvironment.Request(taskKey: "task-active")
+        );
+        Assert.Equal(
+            PageSpoolCommitResult.Committed,
+            SpoolTestEnvironment.Commit(env.Store, active, 0, new byte[15])
+        );
+        AgeAttempt(active, old);
+
+        string oldPublished = MakeAttempt(
+            env.SpoolDirectory,
+            "task-a",
+            "attempt-1",
+            PageSpoolState.Published,
+            old,
+            pageBytes: 30
+        );
+        string oldCommitted = MakeAttempt(
+            env.SpoolDirectory,
+            "task-a",
+            "attempt-2",
+            PageSpoolState.Committed,
+            old,
+            pageBytes: 20
+        );
+        string freshPublished = MakeAttempt(
+            env.SpoolDirectory,
+            "task-a",
+            "attempt-3",
+            PageSpoolState.Published,
+            DateTime.UtcNow,
+            pageBytes: 5
+        );
+        string freshCommitted = MakeAttempt(
+            env.SpoolDirectory,
+            "task-a",
+            "attempt-4",
+            PageSpoolState.Committed,
+            DateTime.UtcNow,
+            pageBytes: 5
+        );
+
+        PageSpoolSweepResult result = env.Store.Sweep(TimeSpan.FromHours(24));
+
+        Assert.Equal(2, result.DeletedCount);
+        Assert.Equal(50, result.DeletedBytes);
+        Assert.False(Directory.Exists(oldPublished));
+        Assert.False(Directory.Exists(oldCommitted));
+        Assert.True(Directory.Exists(freshPublished));
+        Assert.True(Directory.Exists(freshCommitted));
+        Assert.True(Directory.Exists(active.Directory));
+        Assert.Equal(15, result.ActiveBytes);
+        Assert.Equal(25, result.RemainingBytes);
+        Assert.Equal(25, env.Store.ApproxTotalBytes);
+    }
+
+    [Fact]
+    public void Sweep_LruEviction_RenameFailureDoesNotStopLaterCandidates()
+    {
+        using var env = new SpoolTestEnvironment(softLimitBytes: "100");
+        DateTime old = DateTime.UtcNow.AddHours(-2);
+
+        string blocked = MakeAttempt(
+            env.SpoolDirectory,
+            "task-a",
+            "attempt-1",
+            PageSpoolState.Committed,
+            old,
+            pageBytes: 60
+        );
+        string next = MakeAttempt(
+            env.SpoolDirectory,
+            "task-a",
+            "attempt-2",
+            PageSpoolState.Committed,
+            DateTime.UtcNow,
+            pageBytes: 60
+        );
+        env.Store.RenameForDeletionBlockerForTests = directory =>
+            string.Equals(directory, blocked, StringComparison.Ordinal);
+
+        PageSpoolSweepResult result = env.Store.Sweep(TimeSpan.FromHours(24));
+
+        Assert.Equal(1, result.DeletedCount);
+        Assert.Equal(60, result.DeletedBytes);
+        Assert.True(Directory.Exists(blocked));
+        Assert.False(Directory.Exists(next));
+        Assert.Equal(60, result.RemainingBytes);
+        Assert.False(result.OverTarget);
+    }
+
+    [Fact]
     public void Sweep_LruEvictsOldestIdleDownToLowWater()
     {
         using var env = new SpoolTestEnvironment(softLimitBytes: "100");
@@ -239,6 +339,23 @@ public class PageSpoolSweepTests
 
         Assert.False(File.Exists(orphan));
         Assert.True(Directory.Exists(attemptDir));
+    }
+
+    private static void AgeAttempt(PageSpoolAttempt attempt, DateTime touchedUtc)
+    {
+        File.SetLastWriteTimeUtc(attempt.StatePath, touchedUtc);
+        if (File.Exists(attempt.JournalPath))
+        {
+            File.SetLastWriteTimeUtc(attempt.JournalPath, touchedUtc);
+        }
+
+        foreach (string file in Directory.EnumerateFiles(attempt.PagesDirectory))
+        {
+            File.SetLastWriteTimeUtc(file, touchedUtc);
+        }
+
+        Directory.SetLastWriteTimeUtc(attempt.PagesDirectory, touchedUtc);
+        Directory.SetLastWriteTimeUtc(attempt.Directory, touchedUtc);
     }
 
     /// <summary>
