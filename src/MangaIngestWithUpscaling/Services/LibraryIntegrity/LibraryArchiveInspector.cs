@@ -173,11 +173,14 @@ public sealed class LibraryArchiveInspector
             bool sniffed = false;
             foreach (ZipArchiveEntry entry in archive.Entries)
             {
-                string currentExtension = Path.GetExtension(entry.FullName);
-                if (!ImageConstants.IsSupportedImageExtension(currentExtension))
+                // Page classification goes through the shared metadata-service predicate so the
+                // integrity page-set answer and the metadata readers' page lists cannot drift.
+                if (!MetadataHandlingService.IsChapterPageEntry(entry))
                 {
                     continue;
                 }
+
+                string currentExtension = Path.GetExtension(entry.FullName);
 
                 pageNames.Add(Path.GetFileNameWithoutExtension(entry.FullName));
 
@@ -258,26 +261,18 @@ public sealed class LibraryArchiveInspector
         {
             using Stream stream = comicInfoEntry.Open();
             XDocument document = XDocument.Load(stream);
-            return (ArchiveComicInfoStatus.Present, ReadMetadata(document), null);
+            // ComicInfo parsing goes through the shared metadata-service rule so the integrity
+            // metadata answer and the metadata readers' parse cannot drift.
+            return (
+                ArchiveComicInfoStatus.Present,
+                MetadataHandlingService.ReadComicInfoMetadata(document),
+                null
+            );
         }
         catch (Exception ex)
         {
             return (ArchiveComicInfoStatus.Corrupt, null, ex);
         }
-    }
-
-    private static ExtractedMetadata ReadMetadata(XDocument document)
-    {
-        if (document.Root == null)
-        {
-            return EmptyMetadata;
-        }
-
-        return new ExtractedMetadata(
-            document.Root.Element("Series")?.Value ?? string.Empty,
-            document.Root.Element("Title")?.Value ?? string.Empty,
-            document.Root.Element("Number")?.Value ?? string.Empty
-        );
     }
 }
 

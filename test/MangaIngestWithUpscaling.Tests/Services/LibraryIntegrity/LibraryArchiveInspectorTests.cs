@@ -1,7 +1,10 @@
 using System.IO.Compression;
 using System.Text;
+using System.Xml.Linq;
 using MangaIngestWithUpscaling.Services.LibraryIntegrity;
+using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
+using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 
 namespace MangaIngestWithUpscaling.Tests.Services.LibraryIntegrity;
@@ -254,6 +257,149 @@ public class LibraryArchiveInspectorTests : IDisposable
         Assert.Equal(["001", "002"], inspection.PageNames);
         Assert.Equal(ArchiveComicInfoStatus.Present, inspection.ComicInfoStatus);
         Assert.Equal(new ExtractedMetadata("S", "T", "7"), inspection.Metadata);
+    }
+
+    [Fact]
+    public async Task InspectAsync_PageClassificationAndMetadataParse_AgreeWithMetadataHandlingService()
+    {
+        // Parity guard for the de-duplicated parsing: the inspector and the metadata service
+        // must classify the same entries as pages (including mixed-case extensions, excluding
+        // .gif/.txt/ComicInfo.xml) and parse the same Series/Title/Number from the same XML.
+        byte[] pngBytes =
+        [
+            0x89,
+            0x50,
+            0x4E,
+            0x47,
+            0x0D,
+            0x0A,
+            0x1A,
+            0x0A,
+            0x00,
+            0x00,
+            0x00,
+            0x0D,
+            0x49,
+            0x48,
+            0x44,
+            0x52,
+        ];
+        byte[] jpegBytes = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46];
+        string path = CreateCbz(
+            "Parity/Ch1.cbz",
+            ("001.JPG", jpegBytes),
+            ("002.png", pngBytes),
+            ("003.gif", [0x47, 0x49, 0x46, 0x38]),
+            ("notes.txt", Encoding.UTF8.GetBytes("not a page")),
+            (
+                "ComicInfo.xml",
+                Encoding.UTF8.GetBytes(
+                    "<ComicInfo><Series>Parity Series</Series><Number>12</Number></ComicInfo>"
+                )
+            )
+        );
+        // Same page set under different extensions: PagesEqualAsync compares base names, so a
+        // page-predicate drift between the two readers would make this false.
+        string equivalent = CreateCbz(
+            "Parity/Ch1Equivalent.cbz",
+            ("001.jpeg", jpegBytes),
+            ("002.webp", pngBytes)
+        );
+        LibraryArchiveInspector inspector = new();
+        MetadataHandlingService metadata = new(
+            NullLogger<MetadataHandlingService>.Instance,
+            new GenericFileSystem()
+        );
+
+        ArchiveInspection inspection = await inspector.InspectAsync(
+            path,
+            sniffImageFormats: false,
+            TestContext.Current.CancellationToken
+        );
+        ComicInfoReadResult read = await metadata.ReadComicInfoAsync(path);
+        bool pagesEqual = await metadata.PagesEqualAsync(path, equivalent);
+
+        Assert.True(inspection.Opened);
+        Assert.Equal(["001", "002"], inspection.PageNames);
+        Assert.True(pagesEqual);
+        Assert.Equal(ArchiveComicInfoStatus.Present, inspection.ComicInfoStatus);
+        Assert.Equal(
+            read.HasComicInfo,
+            inspection.ComicInfoStatus == ArchiveComicInfoStatus.Present
+        );
+        // Missing Title parses as an empty string on both sides, not null.
+        Assert.Equal(new ExtractedMetadata("Parity Series", string.Empty, "12"), read.Metadata);
+        Assert.Equal(read.Metadata, inspection.Metadata);
+    }
+
+    [Fact]
+    public async Task InspectAsync_WithLooseComicInfoXmlDocument_ParsesIdenticallyToTheMetadataService()
+    {
+        string xml =
+            "<ComicInfo><Series>Loose Series</Series><Title>Chapter 2</Title><Number>2</Number></ComicInfo>";
+        LibraryArchiveInspector inspector = new();
+        ExtractedMetadata viaShared = MetadataHandlingService.ReadComicInfoMetadata(
+            XDocument.Parse(xml)
+        );
+        string looseDir = Path.Combine(_root, "Loose");
+        Directory.CreateDirectory(looseDir);
+        string loosePath = Path.Combine(looseDir, "ComicInfo.xml");
+        await File.WriteAllTextAsync(loosePath, xml, TestContext.Current.CancellationToken);
+        MetadataHandlingService metadata = new(
+            NullLogger<MetadataHandlingService>.Instance,
+            new GenericFileSystem()
+        );
+
+        ComicInfoReadResult read = await metadata.ReadComicInfoAsync(loosePath);
+
+        Assert.True(read.HasComicInfo);
+        Assert.Equal(new ExtractedMetadata("Loose Series", "Chapter 2", "2"), viaShared);
+        Assert.Equal(viaShared, read.Metadata);
+        // A loose XML file is not an archive: the inspector never opens it.
+        ArchiveInspection notAnArchive = await inspector.InspectAsync(
+            loosePath,
+            sniffImageFormats: false,
+            TestContext.Current.CancellationToken
+        );
+        Assert.False(notAnArchive.Opened);
+        Assert.Equal(0, inspector.ArchiveOpenCount);
+    }
+
+    [Fact]
+    public async Task InspectAsync_WhenComicInfoIsNestedOnly_ReportsAbsentLikeTheMetadataService()
+    {
+        string path = CreateCbz(
+            "Nested/Ch1.cbz",
+            ("001.png", [1, 2, 3]),
+            (
+                "Meta/ComicInfo.xml",
+                Encoding.UTF8.GetBytes(
+                    "<ComicInfo><Series>Nested Series</Series><Title>Nested</Title><Number>9</Number></ComicInfo>"
+                )
+            )
+        );
+        LibraryArchiveInspector inspector = new();
+        MetadataHandlingService metadata = new(
+            NullLogger<MetadataHandlingService>.Instance,
+            new GenericFileSystem()
+        );
+
+        ArchiveInspection inspection = await inspector.InspectAsync(
+            path,
+            sniffImageFormats: false,
+            TestContext.Current.CancellationToken
+        );
+        ComicInfoReadResult read = await metadata.ReadComicInfoAsync(path);
+
+        // Both readers only recognise a root-level entry: a nested file is not the chapter's
+        // metadata, so both answer absent/empty rather than parsing it.
+        Assert.False(read.HasComicInfo);
+        Assert.Equal(ArchiveComicInfoStatus.Absent, inspection.ComicInfoStatus);
+        Assert.Equal(read.Metadata, inspection.Metadata);
+        Assert.Equal(
+            new ExtractedMetadata(string.Empty, string.Empty, string.Empty),
+            inspection.Metadata
+        );
     }
 
     private string CreateCbz(string relativePath, params (string Name, byte[] Content)[] entries)

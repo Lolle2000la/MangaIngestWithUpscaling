@@ -23,6 +23,12 @@ public class LibraryIndexAndGateArchitectureGuardTests
         "src/MangaIngestWithUpscaling.Shared/Helpers/PhysicalPathResolver.cs";
     private const string UpscaledChapterFileHelperRelativePath =
         "src/MangaIngestWithUpscaling/Services/MetadataHandling/UpscaledChapterFileHelper.cs";
+    private const string ArchiveInspectorRelativePath =
+        "src/MangaIngestWithUpscaling/Services/LibraryIntegrity/LibraryArchiveInspector.cs";
+    private const string SplitApplicationRelativePath =
+        "src/MangaIngestWithUpscaling/Services/Analysis/SplitApplicationService.cs";
+    private const string RepairServiceRelativePath =
+        "src/MangaIngestWithUpscaling/Services/RepairServices/RepairService.cs";
 
     /// <summary>
     ///     Production directories scanned for <c>WithEntries</c> call sites. Tests are not
@@ -296,6 +302,117 @@ public class LibraryIndexAndGateArchitectureGuardTests
                     + "allowed whole-set-rebuild list; migrate it to a delta helper, a "
                     + "clone/composite or a fail-closed drop/reload instead of rebuilding the "
                     + "whole entry set"
+            );
+        }
+    }
+
+    /// <summary>
+    ///     <see cref="LibraryArchiveInspector" /> must answer its page-set and ComicInfo questions
+    ///     through the shared <c>MetadataHandlingService</c> rules (page predicate and ComicInfo
+    ///     parse) instead of keeping a private copy: the integrity answer and the metadata readers
+    ///     must not drift apart. It also keeps the single-open behavior: one
+    ///     <c>ZipFile.OpenReadAsync</c> call per inspection.
+    /// </summary>
+    [Fact]
+    public void LibraryArchiveInspector_UsesSharedMetadataRulesAndSingleOpen()
+    {
+        string repositoryRoot = FindRepositoryRoot();
+        string text = ReadSource(repositoryRoot, ArchiveInspectorRelativePath);
+
+        Assert.Contains(
+            "MetadataHandlingService.IsChapterPageEntry(",
+            text,
+            StringComparison.Ordinal
+        );
+        Assert.Contains(
+            "MetadataHandlingService.ReadComicInfoMetadata(",
+            text,
+            StringComparison.Ordinal
+        );
+        Assert.False(
+            text.Contains("IsSupportedImageExtension(", StringComparison.Ordinal),
+            "LibraryArchiveInspector must classify pages through the shared "
+                + "MetadataHandlingService.IsChapterPageEntry helper, not its own extension check."
+        );
+        Assert.False(
+            text.Contains(".Root.Element(", StringComparison.Ordinal),
+            "LibraryArchiveInspector must not keep a private ComicInfo XML parse: it must call "
+                + "MetadataHandlingService.ReadComicInfoMetadata so its metadata answer cannot drift."
+        );
+        Assert.Equal(1, CountOccurrences(text, "ZipFile.OpenReadAsync("));
+    }
+
+    /// <summary>
+    ///     The integrity scan's mutation epoch derives its original-archive view from the scan
+    ///     cache's cached baseline instead of building a second full index per library scan. A
+    ///     direct <c>OriginalArchiveIndex.FromEntries</c> in the scan cache would reintroduce the
+    ///     second build; the behavioral pins live in
+    ///     <c>LibraryScanCacheEpochViewTests</c> (one index build per scan, cached baseline kept
+    ///     across an epoch load/reload).
+    /// </summary>
+    [Fact]
+    public void LibraryScanCache_EpochIndexDerivesFromTheSharedBaseline()
+    {
+        string repositoryRoot = FindRepositoryRoot();
+        string text = ReadSource(repositoryRoot, ScanCacheRelativePath);
+
+        Assert.Contains("CachedOriginalArchiveIndex", text, StringComparison.Ordinal);
+        Assert.False(
+            text.Contains("OriginalArchiveIndex.FromEntries(", StringComparison.Ordinal),
+            "LibraryScanCache must derive the epoch's original-archive view from the scan-cached "
+                + "baseline (one DB build per library scan), not build its own index with FromEntries."
+        );
+    }
+
+    /// <summary>
+    ///     <see cref="SplitApplicationService" /> and <see cref="RepairService" /> stage their
+    ///     expensive temp work under the chapter gate only and acquire the library session
+    ///     afterwards (lock order library -> chapter -> permit, no chapter gate held while waiting
+    ///     for the library gate). Both must fail closed when the source/destination changed between
+    ///     staging and publishing.
+    /// </summary>
+    [Fact]
+    public void SplitAndRepair_StageOutsideTheLibraryGateAndFailClosedOnStalePublish()
+    {
+        string repositoryRoot = FindRepositoryRoot();
+
+        foreach (
+            string relativePath in new[] { SplitApplicationRelativePath, RepairServiceRelativePath }
+        )
+        {
+            string text = ReadSource(repositoryRoot, relativePath);
+
+            int stageRepack = text.IndexOf(
+                "ZipFile.CreateFromDirectory(",
+                StringComparison.Ordinal
+            );
+            int stagingTemp = text.IndexOf(".TempPath)", StringComparison.Ordinal);
+            int sessionAcquire = Math.Max(
+                text.IndexOf("LibraryMutationSession.TryAcquireAsync(", StringComparison.Ordinal),
+                text.IndexOf("LibraryMutationSession.Acquire(", StringComparison.Ordinal)
+            );
+
+            Assert.True(
+                stageRepack >= 0,
+                $"{relativePath} no longer stages its replacement archive into a sibling temp"
+            );
+            Assert.True(
+                sessionAcquire >= 0,
+                $"{relativePath} no longer acquires the library mutation session"
+            );
+            Assert.True(
+                stageRepack < sessionAcquire,
+                $"{relativePath} must build its staged temp archive before acquiring the library "
+                    + "mutation session (the library gate must not be held while staging)"
+            );
+            Assert.True(
+                stagingTemp > stageRepack,
+                $"{relativePath} must stage into a replacement .TempPath"
+            );
+            Assert.Contains(
+                "changed between staging and publishing",
+                text,
+                StringComparison.Ordinal
             );
         }
     }
