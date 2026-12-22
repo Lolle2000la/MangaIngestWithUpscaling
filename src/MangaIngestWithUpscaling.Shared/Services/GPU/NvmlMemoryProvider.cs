@@ -171,6 +171,13 @@ internal sealed class NativeNvmlBackend : INvmlBackend
     private const int NvmlErrorNotSupported = 3;
     private const int NvmlErrorInsufficientSize = 7;
 
+    // NVML_STRUCT_VERSION(Memory, 2): sizeof(nvmlMemory_v2_t) | (2 << 24). The struct's version
+    // field must carry exactly this — a plain 2 is not enough — or the driver answers
+    // nvmlDeviceGetMemoryInfo_v2 with NVML_ERROR_FUNCTION_NOT_FOUND (13) instead of filling it in.
+    internal static readonly uint NvmlMemoryInfoV2Version = (uint)(
+        Marshal.SizeOf<NvmlMemoryV2>() | (2 << 24)
+    );
+
     private static readonly string[] LibraryNames =
     [
         "libnvidia-ml.so.1",
@@ -215,7 +222,7 @@ internal sealed class NativeNvmlBackend : INvmlBackend
 
         if (_getMemoryInfoV2 is not null)
         {
-            var info = new NvmlMemoryV2();
+            var info = new NvmlMemoryV2 { Version = NvmlMemoryInfoV2Version };
             int rc = _getMemoryInfoV2(device, ref info);
             if (rc == NvmlSuccess)
             {
@@ -541,12 +548,16 @@ internal sealed class NativeNvmlBackend : INvmlBackend
 }
 
 /// <summary>
-/// <c>nvmlMemory_v2_t</c>: 32 bytes on the 64-bit ABI — four <c>unsigned long long</c> fields,
-/// with <c>reserved</c> always zero on current drivers.
+/// <c>nvmlMemory_v2_t</c>: 40 bytes on the 64-bit ABI — a <c>unsigned int version</c> padded to
+/// eight, then four <c>unsigned long long</c> fields. The driver populates the struct only when
+/// <see cref="Version"/> carries <c>NVML_STRUCT_VERSION(Memory, 2)</c> — the struct size OR'd
+/// with <c>2 &lt;&lt; 24</c>; any other value is refused with
+/// <c>NVML_ERROR_FUNCTION_NOT_FOUND</c> instead of being filled in.
 /// </summary>
 [StructLayout(LayoutKind.Sequential)]
 internal struct NvmlMemoryV2
 {
+    public uint Version;
     public ulong Total;
     public ulong Reserved;
     public ulong Free;

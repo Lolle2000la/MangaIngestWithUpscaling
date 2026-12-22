@@ -16,12 +16,19 @@ public class NvmlMemoryProviderTests
     [Trait("Category", "Unit")]
     public void NvmlMemoryV2_MatchesTheCLayout()
     {
-        // nvmlMemory_v2_t on the 64-bit ABI: four unsigned long longs, 32 bytes.
-        Assert.Equal(32, Marshal.SizeOf<NvmlMemoryV2>());
-        Assert.Equal(0, Marshal.OffsetOf<NvmlMemoryV2>(nameof(NvmlMemoryV2.Total)).ToInt64());
-        Assert.Equal(8, Marshal.OffsetOf<NvmlMemoryV2>(nameof(NvmlMemoryV2.Reserved)).ToInt64());
-        Assert.Equal(16, Marshal.OffsetOf<NvmlMemoryV2>(nameof(NvmlMemoryV2.Free)).ToInt64());
-        Assert.Equal(24, Marshal.OffsetOf<NvmlMemoryV2>(nameof(NvmlMemoryV2.Used)).ToInt64());
+        // nvmlMemory_v2_t on the 64-bit ABI: a u32 version padded to eight, then total, reserved,
+        // free and used as unsigned long longs — 40 bytes.
+        Assert.Equal(40, Marshal.SizeOf<NvmlMemoryV2>());
+        Assert.Equal(0, Marshal.OffsetOf<NvmlMemoryV2>(nameof(NvmlMemoryV2.Version)).ToInt64());
+        Assert.Equal(8, Marshal.OffsetOf<NvmlMemoryV2>(nameof(NvmlMemoryV2.Total)).ToInt64());
+        Assert.Equal(16, Marshal.OffsetOf<NvmlMemoryV2>(nameof(NvmlMemoryV2.Reserved)).ToInt64());
+        Assert.Equal(24, Marshal.OffsetOf<NvmlMemoryV2>(nameof(NvmlMemoryV2.Free)).ToInt64());
+        Assert.Equal(32, Marshal.OffsetOf<NvmlMemoryV2>(nameof(NvmlMemoryV2.Used)).ToInt64());
+
+        // The driver checks the version field against NVML_STRUCT_VERSION(Memory, 2) — the struct
+        // size OR'd with (2 << 24) — and answers NVML_ERROR_FUNCTION_NOT_FOUND for anything else,
+        // so a plain 2 is not enough.
+        Assert.Equal(0x02000028u, NativeNvmlBackend.NvmlMemoryInfoV2Version);
     }
 
     [Fact]
