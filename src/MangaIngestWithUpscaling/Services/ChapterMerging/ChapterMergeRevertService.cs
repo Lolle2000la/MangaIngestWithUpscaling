@@ -280,14 +280,30 @@ public class ChapterMergeRevertService(
                 )
                 .Select(c => c.Id)
                 .ToListAsync(cancellationToken);
-            OriginalArchiveIndex restoreGuardIndex =
-                replacedChapterIds.Count == 0
-                    ? protectedOriginals
-                    : protectedOriginals.WithEntries(
+            OriginalArchiveIndex restoreGuardIndex = protectedOriginals;
+            if (replacedChapterIds.Count > 0)
+            {
+                // Drop the replaced chapters' entries with per-chapter deltas instead of
+                // rebuilding the whole entry set. A delta that refuses (stale snapshot, missing
+                // library metadata or an unresolvable path) falls back to the full rebuild,
+                // exactly as before.
+                OriginalArchiveIndex? deltaIndex = protectedOriginals;
+                foreach (int replacedChapterId in replacedChapterIds)
+                {
+                    deltaIndex = deltaIndex?.TryReplaceChapterEntries(replacedChapterId, []);
+                    if (deltaIndex is null)
+                    {
+                        break;
+                    }
+                }
+
+                restoreGuardIndex = deltaIndex
+                    ?? protectedOriginals.WithEntries(
                         protectedOriginals.Entries.Where(entry =>
                             !replacedChapterIds.Contains(entry.ChapterId)
                         )
                     );
+            }
 
             // Never write a restored part over a protected original (including an internal symlink
             // resolving at another chapter's original).
@@ -1175,13 +1191,20 @@ public class ChapterMergeRevertService(
 
         // Restored originals are not saved yet, so make them visible to the protected-original
         // validation for the upscaled restore pass (for example an upscaled part symlinked to the
-        // newly restored original must still be refused).
+        // newly restored original must still be refused). Append them to the chapter's entries
+        // with a delta instead of rebuilding the whole entry set; a delta that refuses (stale
+        // snapshot, missing library metadata or an unresolvable pending path) falls back to the
+        // full rebuild, exactly as before.
         var pendingEntries = restoredNormalPartPaths
             .Select(path => new OriginalArchiveEntry(chapter.Id, path))
             .ToList();
-        OriginalArchiveIndex upscaledGuardIndex = protectedOriginals.WithEntries(
-            protectedOriginals.Entries.Concat(pendingEntries)
+        IReadOnlyList<string> pendingPaths = restoredNormalPartPaths.ToList();
+        OriginalArchiveIndex? pendingDelta = protectedOriginals.TryAddChapterPaths(
+            chapter.Id,
+            pendingPaths
         );
+        OriginalArchiveIndex upscaledGuardIndex = pendingDelta
+            ?? protectedOriginals.WithEntries(protectedOriginals.Entries.Concat(pendingEntries));
         Func<CancellationToken, Task<OriginalArchiveIndex>> reloadWithPending = async ct =>
         {
             OriginalArchiveIndex fresh = await OriginalArchiveIndex.LoadForLibraryAsync(
@@ -1189,7 +1212,10 @@ public class ChapterMergeRevertService(
                 library,
                 ct
             );
-            return fresh.WithEntries(fresh.Entries.Concat(pendingEntries));
+            return (
+                fresh.TryAddChapterPaths(chapter.Id, pendingPaths)
+                ?? fresh.WithEntries(fresh.Entries.Concat(pendingEntries))
+            );
         };
 
         MergePublishGuard upscaledRestoreGuard = new(

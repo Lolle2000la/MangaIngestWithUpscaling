@@ -1417,12 +1417,10 @@ public class DistributedUpscaleTaskProcessor(
                 // persistedTask.Data.Progress.StatusMessage = "Merging repaired pages";
                 _ = StatusChanged?.Invoke(persistedTask);
 
-                OriginalArchiveIndex mergeOriginals =
-                    await OriginalArchiveIndex.LoadForLibraryAsync(
-                        dbContext,
-                        chapter.Manga!.Library,
-                        serviceStoppingToken
-                    );
+                // Reuse the completion pre-flight index for the merge instead of reloading: the
+                // merge session re-validates the snapshot under the held library gate and reloads
+                // fresh through the loader below when it went stale, incomplete or unversioned
+                // meanwhile (only read-only analysis ran between the two loads).
                 Library library = chapter.Manga!.Library;
                 string?[] libraryRoots =
                 [
@@ -1433,7 +1431,7 @@ public class DistributedUpscaleTaskProcessor(
                     repairContext,
                     upscaledPath,
                     logger,
-                    mergeOriginals,
+                    protectedOriginals,
                     chapter.Id,
                     libraryRoots,
                     () =>
@@ -1977,13 +1975,11 @@ public class DistributedUpscaleTaskProcessor(
             }
             else
             {
-                // No missing pages, just remove extra pages and complete immediately
-                OriginalArchiveIndex mergeOriginals =
-                    await OriginalArchiveIndex.LoadForLibraryAsync(
-                        dbContext,
-                        chapter.Manga!.Library,
-                        serviceStoppingToken
-                    );
+                // No missing pages, just remove extra pages and complete immediately. Reuse the
+                // preparation pre-flight index for the merge instead of reloading: the merge
+                // session re-validates the snapshot under the held library gate and reloads
+                // fresh through the loader below when it went stale, incomplete or unversioned
+                // meanwhile (only read-only analysis ran between the two loads).
                 Library library = chapter.Manga!.Library;
                 string?[] libraryRoots =
                 [
@@ -1994,7 +1990,7 @@ public class DistributedUpscaleTaskProcessor(
                     repairContext,
                     upscaleTargetPath,
                     logger,
-                    mergeOriginals,
+                    protectedOriginals,
                     chapter.Id,
                     libraryRoots,
                     () =>

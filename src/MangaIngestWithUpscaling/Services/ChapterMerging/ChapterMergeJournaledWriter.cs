@@ -895,14 +895,20 @@ public static class ChapterMergeJournaledWriter
                 var rollbackGuard = new ChapterMergeRecoveryMutationGuard(
                     (requiredRoots, _) =>
                     {
+                        // Re-stamp the session index with the required roots' mutation versions
+                        // while sharing its entry storage instead of rebuilding every entry. A
+                        // stale or incomplete session index is handed back unchanged, and a null
+                        // refresh (empty roots or a concurrent invalidation) keeps the full
+                        // rebuild below, exactly as before.
                         OriginalArchiveIndex snapshot =
                             sessionIndex.IsComplete && !sessionIndex.IsStale
-                                ? OriginalArchiveIndex.FromEntries(
-                                    sessionIndex.Entries,
-                                    isComplete: true,
-                                    failureReason: null,
-                                    libraryRoots: requiredRoots
-                                )
+                                ? sessionIndex.RefreshMutationVersionBaseline(requiredRoots)
+                                    ?? OriginalArchiveIndex.FromEntries(
+                                        sessionIndex.Entries,
+                                        isComplete: true,
+                                        failureReason: null,
+                                        libraryRoots: requiredRoots
+                                    )
                                 : sessionIndex;
                         return Task.FromResult(snapshot);
                     },
