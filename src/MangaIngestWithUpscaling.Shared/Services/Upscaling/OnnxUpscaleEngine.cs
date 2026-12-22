@@ -1,15 +1,22 @@
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.IO.Compression;
+using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
 using AutoRegisterInject;
 using MangaIngestWithUpscaling.Shared.Configuration;
 using MangaIngestWithUpscaling.Shared.Constants;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
+using MangaIngestWithUpscaling.Shared.Services.ImageProcessing;
 using MangaIngestWithUpscaling.Shared.Services.Inference;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling.AvifGpu;
+using MangaIngestWithUpscaling.Shared.Services.Upscaling.Spool;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Microsoft.ML.OnnxRuntime;
 using Microsoft.ML.OnnxRuntime.Tensors;
@@ -22,9 +29,13 @@ public class OnnxUpscaleEngine(
     IOnnxSessionFactory sessionFactory,
     IOptions<UpscalerConfig> config,
     IDeviceMemoryCalibrator deviceCalibrator,
-    ILogger<OnnxUpscaleEngine> logger
+    ILogger<OnnxUpscaleEngine> logger,
+    PageSpoolStore? pageSpoolStore = null
 ) : IOnnxUpscaleEngine
 {
+    private readonly PageSpoolStore _pageSpoolStore = pageSpoolStore
+        ?? new PageSpoolStore(config, NullLogger<PageSpoolStore>.Instance);
+
     private string ModelsDirectory => config.Value.ResolvedModelsDirectory;
 
     /// <summary>
@@ -532,6 +543,27 @@ public class OnnxUpscaleEngine(
         IProgress<UpscaleProgress>? progress,
         CancellationToken cancellationToken
     ) =>
+        UpscaleCbzAsync(
+            inputCbzPath,
+            outputCbzPath,
+            scale,
+            format,
+            quality,
+            progress,
+            (PageUpscaleSpoolContext?)null,
+            cancellationToken
+        );
+
+    public Task UpscaleCbzAsync(
+        string inputCbzPath,
+        string outputCbzPath,
+        int scale,
+        CompressionFormat format,
+        int? quality,
+        IProgress<UpscaleProgress>? progress,
+        PageUpscaleSpoolContext? spoolContext,
+        CancellationToken cancellationToken
+    ) =>
         RewriteCbzAsync(
             inputCbzPath,
             outputCbzPath,
@@ -541,6 +573,7 @@ public class OnnxUpscaleEngine(
             progress,
             MaxArchiveEntryBytes,
             MaxArchiveBytes,
+            spoolContext,
             cancellationToken
         );
 
@@ -548,6 +581,35 @@ public class OnnxUpscaleEngine(
     /// The whole-CBZ implementation with the decompression caps as parameters.
     /// <see cref="UpscaleCbzAsync"/> passes the production constants; a test passes small values to
     /// exercise the caps against a crafted archive without generating a half-gigabyte entry.
+    /// </summary>
+    internal Task RewriteCbzAsync(
+        string inputCbzPath,
+        string outputCbzPath,
+        int scale,
+        CompressionFormat format,
+        int? quality,
+        IProgress<UpscaleProgress>? progress,
+        long maxEntryBytes,
+        long maxArchiveBytes,
+        CancellationToken cancellationToken
+    ) =>
+        RewriteCbzAsync(
+            inputCbzPath,
+            outputCbzPath,
+            scale,
+            format,
+            quality,
+            progress,
+            maxEntryBytes,
+            maxArchiveBytes,
+            (PageUpscaleSpoolContext?)null,
+            cancellationToken
+        );
+
+    /// <summary>
+    /// Whole-CBZ rewrite with an optional caller-supplied spool identity. Encoded pages live in the
+    /// semi-durable <see cref="PageSpoolStore"/> attempt so a retry of the same source and pipeline
+    /// adopts the committed pages; decode/extract scratch and the assembled archive stay ephemeral.
     /// </summary>
     internal async Task RewriteCbzAsync(
         string inputCbzPath,
@@ -558,6 +620,7 @@ public class OnnxUpscaleEngine(
         IProgress<UpscaleProgress>? progress,
         long maxEntryBytes,
         long maxArchiveBytes,
+        PageUpscaleSpoolContext? spoolContext,
         CancellationToken cancellationToken
     )
     {
@@ -584,123 +647,116 @@ public class OnnxUpscaleEngine(
         }
         string tempOutCbz = PartialPath(outputCbzPath);
 
+        PageSpoolAttempt? spoolAttempt = null;
+        PageSpoolState failureState = PageSpoolState.Interrupted;
+        bool published = false;
+
         try
         {
-            using (var inArchive = ZipFile.OpenRead(inputCbzPath))
-            using (var outArchive = ZipFile.Open(tempOutCbz, ZipArchiveMode.Create))
+            string targetExt = MangaJaNaiWorkerClient.ToExtension(format);
+
+            UpscalerConfig cfg = config.Value;
+            GpuBackend resolvedBackend = sessionFactory.GetEffectiveBackend();
+            bool useFp16 = cfg.ResolveUseFp16(resolvedBackend);
+            string engineIdentity = ComputeEngineIdentity(cfg, resolvedBackend);
+            string pipelineFingerprint = spoolContext?.PipelineFingerprint
+                is { Length: > 0 } suppliedPipeline
+                ? suppliedPipeline
+                : ComputePipelineFingerprint(
+                    cfg,
+                    resolvedBackend,
+                    useFp16,
+                    engineIdentity,
+                    scale,
+                    format,
+                    quality
+                );
+
+            string sourceFingerprint = spoolContext?.SourceFingerprint
+                is { Length: > 0 } suppliedSource
+                ? suppliedSource
+                : await ComputeFileSha256HexAsync(inputCbzPath, cancellationToken);
+
+            string taskKey = !string.IsNullOrWhiteSpace(spoolContext?.TaskKey)
+                ? spoolContext!.TaskKey
+                : "local-"
+                    + Sha256Hex(
+                        NormalizeSpoolPath(inputCbzPath) + "|" + NormalizeSpoolPath(outputCbzPath)
+                    );
+            string destinationIdentity = !string.IsNullOrWhiteSpace(
+                spoolContext?.DestinationIdentity
+            )
+                ? spoolContext!.DestinationIdentity!
+                : NormalizeSpoolPath(outputCbzPath);
+
+            long configuredMaxSpool = cfg.ResolvedMaxSpoolBytesPerTask;
+            long maxTaskBytes = Math.Min(
+                configuredMaxSpool > 0 ? configuredMaxSpool : MaxArchiveBytes,
+                maxArchiveBytes
+            );
+
+            PageSpoolAttempt? openedAttempt = null;
+            List<PageSpoolPageDescriptor> descriptors = [];
+            using (ZipArchive inArchive = ZipFile.OpenRead(inputCbzPath))
             {
-                // The one extension mapping both upscale paths share, so a format never resolves to
-                // ".jpg" here and ".jpeg" on the streamed path.
-                string targetExt = MangaJaNaiWorkerClient.ToExtension(format);
+                List<PlannedPage> plannedPages = BuildPagePlan(inArchive, targetExt, inputCbzPath);
+                descriptors = plannedPages.Select(page => page.Descriptor).ToList();
 
-                // Total decompressed bytes read out of the source archive so far, for the per-archive
-                // cap. Counted across both the page extraction and the non-image pass-through.
-                long archiveBytes = 0;
+                string identity = ComputeSpoolIdentity(
+                    sourceFingerprint,
+                    scale,
+                    format,
+                    quality,
+                    pipelineFingerprint,
+                    descriptors.Count
+                );
 
-                var entries = new List<ZipArchiveEntry>(inArchive.Entries.Count);
-                var seenNames = new HashSet<string>(StringComparer.Ordinal);
-                foreach (var entry in inArchive.Entries)
+                PageSpoolOpenRequest request = new(
+                    taskKey,
+                    null,
+                    identity,
+                    engineIdentity,
+                    pipelineFingerprint,
+                    sourceFingerprint,
+                    destinationIdentity,
+                    descriptors,
+                    maxTaskBytes,
+                    string.IsNullOrWhiteSpace(spoolContext?.SourcePath)
+                        ? inputCbzPath
+                        : spoolContext!.SourcePath
+                );
+
+                PageSpoolAttempt attempt = _pageSpoolStore.OpenOrAdopt(request);
+                openedAttempt = attempt;
+                spoolAttempt = attempt;
+
+                ReconcileAdoptedPages(attempt);
+
+                int total = descriptors.Count;
+                int current = 0;
+
+                var adoptedIndexes = new HashSet<int>(attempt.Completed);
+                foreach (PageSpoolPageDescriptor descriptor in descriptors)
                 {
-                    // An entry name that escapes the archive (absolute or parent-traversing) must
-                    // never be written into the output: Path.ChangeExtension/CreateEntry preserve
-                    // it verbatim, so a reader extracting the result could be made to write outside
-                    // its target. Directory entries (empty Name) carry no name to escape with and
-                    // are skipped by the copy loop below. The streamed path applies the same guard
-                    // via the shared ArchiveEntryNameGuard.
-                    if (
-                        string.IsNullOrEmpty(entry.Name)
-                        || ArchiveEntryNameGuard.IsSafeEntryName(entry.FullName)
-                    )
+                    if (!adoptedIndexes.Contains(descriptor.Index))
                     {
-                        // First occurrence wins, matching the streamed path
-                        // (PageStreamSpool.AssembleCore), so a malformed archive that repeats an entry
-                        // name yields the same page count on both paths.
-                        if (seenNames.Add(entry.FullName))
-                        {
-                            entries.Add(entry);
-                        }
                         continue;
                     }
 
-                    logger.LogWarning(
-                        "Skipping archive entry {Entry} of {InputPath}: its name could escape the output archive.",
-                        entry.FullName,
-                        Path.GetFileName(inputCbzPath)
-                    );
-                }
-                // Natural order, not ordinal: page order is content-critical and an ordinal
-                // comparison would place "10" before "2".
-                var imageEntries = entries
-                    .Where(e =>
-                        ImageConstants.SupportedImageExtensions.Contains(
-                            Path.GetExtension(e.FullName).ToLowerInvariant()
+                    current++;
+                    progress?.Report(
+                        new UpscaleProgress(
+                            total,
+                            current,
+                            "Upscaling",
+                            $"Upscaled {Path.GetFileName(descriptor.SourceName)}"
                         )
-                    )
-                    .OrderBy(e => e.FullName, NaturalEntryNameComparer.Instance)
-                    .ToList();
-
-                // Resolve the output name per entry, preserving the entry's folder. Two entries in
-                // one folder can share a stem (001.jpg + 001.png) and thus an output name; a zip
-                // entry name is not unique, so a name-keyed reader would keep only one and lose a
-                // page. The page-streaming path disambiguates the same way; mirror it here.
-                var outputNames = new HashSet<string>(StringComparer.Ordinal);
-                var pages = new List<(ZipArchiveEntry Entry, string OutputName)>(
-                    imageEntries.Count
-                );
-                foreach (var entry in imageEntries)
-                {
-                    string outputName = Path.ChangeExtension(entry.FullName, targetExt);
-                    if (!outputNames.Add(outputName))
-                    {
-                        string suffix = Path.GetExtension(outputName);
-                        string stem = outputName[..^suffix.Length];
-                        int n = 1;
-                        string candidate;
-                        do
-                        {
-                            candidate = $"{stem}_{n++}{suffix}";
-                        } while (!outputNames.Add(candidate));
-                        outputName = candidate;
-                    }
-
-                    pages.Add((entry, outputName));
-                }
-
-                int total = pages.Count;
-                int current = 0;
-
-                // Copy non-image entries directly (e.g. ComicInfo.xml)
-                foreach (var nonImg in entries.Where(e => !imageEntries.Contains(e)))
-                {
-                    if (string.IsNullOrEmpty(nonImg.Name))
-                        continue; // skip directory entries
-                    var newEntry = outArchive.CreateEntry(
-                        nonImg.FullName,
-                        CompressionLevel.Optimal
-                    );
-                    using var srcStream = nonImg.Open();
-                    using var dstStream = newEntry.Open();
-                    // Bounded like the page extraction: a crafted non-image entry is otherwise copied
-                    // at whatever size its stream yields.
-                    archiveBytes += ArchiveEntryCopier.CopyWithLimits(
-                        srcStream,
-                        dstStream,
-                        maxEntryBytes,
-                        maxArchiveBytes,
-                        archiveBytes,
-                        nonImg.FullName
                     );
                 }
 
-                // Pipelined: while page N runs on the GPU, page N-1 finishes encoding and is added to
-                // the archive. Only this loop touches outArchive, so no extra synchronization is needed.
-                (
-                    ZipArchiveEntry Entry,
-                    string OutputName,
-                    string TempIn,
-                    string TempOut,
-                    Task Write
-                )? pending = null;
+                // Pipelined: while the next page runs its inference, the previous page's encode is
+                // awaited and committed to the spool. Only this loop drives the pending tuple.
+                (PlannedPage Page, string TempIn, string TempOut, Task Write)? pending = null;
 
                 async Task FinalizePendingAsync()
                 {
@@ -713,11 +769,40 @@ public class OnnxUpscaleEngine(
                     try
                     {
                         await p.Write;
-                        outArchive.CreateEntryFromFile(
+                        PageSpoolCommitResult commitResult = await _pageSpoolStore.ImportPageAsync(
+                            attempt,
+                            p.Page.Descriptor.Index,
                             p.TempOut,
-                            p.OutputName,
-                            CompressionLevel.Optimal
+                            deleteSource: true,
+                            maxTaskBytes,
+                            cancellationToken
                         );
+                        switch (commitResult)
+                        {
+                            case PageSpoolCommitResult.Committed:
+                            case PageSpoolCommitResult.Duplicate:
+                                break;
+                            case PageSpoolCommitResult.OverBudget:
+                                throw new InvalidDataException(
+                                    $"Upscaled page {p.Page.Descriptor.Index} ('{p.Page.Descriptor.OutputName}') exceeds the per-task spool budget of {maxTaskBytes} bytes."
+                                );
+                            case PageSpoolCommitResult.CapacityExceeded:
+                                throw new PageSpoolCapacityException(
+                                    "The page spool reached its capacity while committing an upscaled page."
+                                );
+                            case PageSpoolCommitResult.AttemptClosed:
+                                throw new IOException(
+                                    "The page spool attempt was closed while committing an upscaled page."
+                                );
+                            case PageSpoolCommitResult.IdentityMismatch:
+                                throw new InvalidOperationException(
+                                    $"The page spool attempt no longer matches page {p.Page.Descriptor.Index} ('{p.Page.Descriptor.OutputName}')."
+                                );
+                            default:
+                                throw new InvalidOperationException(
+                                    $"Unexpected page spool commit result {commitResult}."
+                                );
+                        }
                     }
                     finally
                     {
@@ -727,15 +812,29 @@ public class OnnxUpscaleEngine(
 
                     current++;
                     progress?.Report(
-                        new UpscaleProgress(total, current, "Upscaling", $"Upscaled {p.Entry.Name}")
+                        new UpscaleProgress(
+                            total,
+                            current,
+                            "Upscaling",
+                            $"Upscaled {p.Page.Entry.Name}"
+                        )
                     );
                 }
 
                 try
                 {
-                    // Process image entries
-                    foreach (var (entry, outputName) in pages)
+                    // Total decompressed bytes read out of source pages for extraction: bounded by
+                    // the per-entry and per-archive ceilings exactly like the old path. The
+                    // assembler applies the archive ceiling to the output archive as a whole
+                    // (pass-through entries plus the committed page bytes).
+                    long sourceArchiveBytes = 0;
+                    foreach (PlannedPage page in plannedPages)
                     {
+                        if (attempt.Completed.Contains(page.Descriptor.Index))
+                        {
+                            continue;
+                        }
+
                         cancellationToken.ThrowIfCancellationRequested();
 
                         progress?.Report(
@@ -743,11 +842,10 @@ public class OnnxUpscaleEngine(
                                 total,
                                 current,
                                 "Upscaling",
-                                $"Upscaling {entry.Name}"
+                                $"Upscaling {page.Entry.Name}"
                             )
                         );
 
-                        string pageId = (current + (pending.HasValue ? 1 : 0)).ToString();
                         // Index-only input name: a source entry's stem can contain characters the
                         // host OS cannot put in a filename ("a:b.jpg" is legal on Linux and not on
                         // Windows), and building that path would fail the chapter permanently. The
@@ -755,16 +853,19 @@ public class OnnxUpscaleEngine(
                         // supported image extension because the entry was filtered on it.
                         string tempInPage = Path.Combine(
                             tempDir,
-                            $"in_{pageId}{Path.GetExtension(entry.Name)}"
+                            $"in_{page.Descriptor.Index}{Path.GetExtension(page.Entry.Name)}"
                         );
-                        string tempOutPage = Path.Combine(tempDir, $"out_{pageId}{targetExt}");
+                        string tempOutPage = Path.Combine(
+                            tempDir,
+                            $"out_{page.Descriptor.Index}{targetExt}"
+                        );
 
                         // Bounded decompression: the entry's declared length is not trusted (it can
                         // be unavailable, and a crafted archive can misdeclare it), so the bytes that
                         // actually pass through are counted. An oversized page fails the whole
-                        // chapter — the same deterministic failure the streamed path applies to a page
-                        // over its cap — instead of filling temp disk or process memory.
-                        using (Stream entryStream = entry.Open())
+                        // chapter — the same deterministic failure the streamed path applies to a
+                        // page over its cap — instead of filling temp disk or process memory.
+                        using (Stream entryStream = page.Entry.Open())
                         using (
                             FileStream pageFile = new(
                                 tempInPage,
@@ -774,13 +875,13 @@ public class OnnxUpscaleEngine(
                             )
                         )
                         {
-                            archiveBytes += ArchiveEntryCopier.CopyWithLimits(
+                            sourceArchiveBytes += ArchiveEntryCopier.CopyWithLimits(
                                 entryStream,
                                 pageFile,
                                 maxEntryBytes,
                                 maxArchiveBytes,
-                                archiveBytes,
-                                entry.FullName
+                                sourceArchiveBytes,
+                                page.Entry.FullName
                             );
                         }
 
@@ -799,7 +900,8 @@ public class OnnxUpscaleEngine(
                         }
                         catch
                         {
-                            // Never leave inference or an encode in flight while the temp dir is torn down.
+                            // Never leave inference or an encode in flight while the temp dir is
+                            // torn down.
                             await ObserveStagedAsync(inference);
                             TryDeleteFile(tempInPage);
                             TryDeleteFile(tempOutPage);
@@ -817,7 +919,7 @@ public class OnnxUpscaleEngine(
                             TryDeleteFile(tempOutPage);
                             throw;
                         }
-                        pending = (entry, outputName, tempInPage, tempOutPage, write);
+                        pending = (page, tempInPage, tempOutPage, write);
                     }
 
                     await FinalizePendingAsync();
@@ -834,6 +936,20 @@ public class OnnxUpscaleEngine(
                 }
             }
 
+            // The output archive is assembled only after every page is committed to the spool.
+            // Assembly also validates that the source archive's image entry set still matches the
+            // resolved descriptors, throwing PageStreamRestartException if the source changed.
+            PageSpoolAttempt committedAttempt = openedAttempt!;
+            PageSpoolArchiveAssembler.Assemble(
+                inputCbzPath,
+                descriptors,
+                index => committedAttempt.PagePath(index),
+                tempOutCbz,
+                maxEntryBytes,
+                maxArchiveBytes,
+                precomputedPageBytes: committedAttempt.TotalBytes
+            );
+
             // Overwrite in one step: deleting the destination first would leave a window in which the
             // chapter does not exist at all, and the move itself is atomic because the staged archive
             // is a sibling on the same volume. The gate covers only the publish move, not the encoding.
@@ -844,10 +960,69 @@ public class OnnxUpscaleEngine(
             )
             {
                 File.Move(tempOutCbz, outputCbzPath, overwrite: true);
+                published = true;
             }
+
+            _pageSpoolStore.MarkState(committedAttempt, PageSpoolState.Published);
+            _pageSpoolStore.CloseAttempt(committedAttempt, PageSpoolState.Published);
+        }
+        catch (OperationCanceledException)
+        {
+            failureState = PageSpoolState.Interrupted;
+            throw;
+        }
+        catch (IOException)
+        {
+            // Includes PageSpoolException (contention/capacity) and disk/network transient errors:
+            // the committed pages stay resumable.
+            failureState = PageSpoolState.Interrupted;
+            throw;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            failureState = PageSpoolState.Interrupted;
+            throw;
+        }
+        catch (Exception ex) when (IsTransientSpoolFailure(ex))
+        {
+            failureState = PageSpoolState.Interrupted;
+            throw;
+        }
+        catch
+        {
+            // Deterministic terminal failures (InvalidDataException/archive limits, unsupported
+            // input, source/descriptor mismatch) abandon the attempt so it is never adopted.
+            failureState = PageSpoolState.Abandoned;
+            throw;
         }
         finally
         {
+            if (spoolAttempt is not null)
+            {
+                try
+                {
+                    if (published)
+                    {
+                        if (!spoolAttempt.Closed)
+                        {
+                            _pageSpoolStore.CloseAttempt(spoolAttempt, PageSpoolState.Published);
+                        }
+                    }
+                    else if (!spoolAttempt.Closed)
+                    {
+                        _pageSpoolStore.CloseAttempt(spoolAttempt, failureState);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    logger.LogWarning(
+                        ex,
+                        "Failed to record terminal state for page spool attempt {Attempt}.",
+                        spoolAttempt.AttemptId
+                    );
+                }
+            }
+
             // Released whether the chapter succeeded, failed or was cancelled, exactly as the streamed
             // path does in its own finally. On the success-only path a chapter that failed (or timed
             // out) kept its session — and every buffer the provider grew for it — alive into its own
@@ -881,6 +1056,295 @@ public class OnnxUpscaleEngine(
             }
             catch { }
         }
+    }
+
+    private readonly record struct PlannedPage(
+        ZipArchiveEntry Entry,
+        PageSpoolPageDescriptor Descriptor
+    );
+
+    /// <summary>
+    /// Resolves the source archive's image entries into spool page descriptors: supported, safe
+    /// image entries in natural name order, first occurrence of a duplicate entry name winning,
+    /// with same-stem output-name collisions disambiguated exactly as the whole-CBZ and streamed
+    /// paths do.
+    /// </summary>
+    private List<PlannedPage> BuildPagePlan(
+        ZipArchive inArchive,
+        string targetExt,
+        string inputCbzPath
+    )
+    {
+        var seenNames = new HashSet<string>(StringComparer.Ordinal);
+        var imageEntries = new List<ZipArchiveEntry>();
+        foreach (ZipArchiveEntry entry in inArchive.Entries)
+        {
+            if (string.IsNullOrEmpty(entry.Name))
+            {
+                continue;
+            }
+
+            // An entry name that escapes the archive (absolute or parent-traversing) must never be
+            // written into the output.
+            if (!ArchiveEntryNameGuard.IsSafeEntryName(entry.FullName))
+            {
+                logger.LogWarning(
+                    "Skipping archive entry {Entry} of {InputPath}: its name could escape the output archive.",
+                    entry.FullName,
+                    Path.GetFileName(inputCbzPath)
+                );
+                continue;
+            }
+
+            // First occurrence wins, matching the streamed path.
+            if (!seenNames.Add(entry.FullName))
+            {
+                continue;
+            }
+
+            if (ImageConstants.IsSupportedImageExtension(Path.GetExtension(entry.FullName)))
+            {
+                imageEntries.Add(entry);
+            }
+        }
+
+        // Natural order, not ordinal: page order is content-critical and an ordinal comparison
+        // would place "10" before "2".
+        List<ZipArchiveEntry> ordered = imageEntries
+            .OrderBy(entry => entry.FullName, NaturalEntryNameComparer.Instance)
+            .ToList();
+
+        var outputNames = new HashSet<string>(StringComparer.Ordinal);
+        var pages = new List<PlannedPage>(ordered.Count);
+        int index = 0;
+        foreach (ZipArchiveEntry entry in ordered)
+        {
+            // Resolve the output name per entry, preserving the entry's folder. Two entries in
+            // one folder can share a stem (001.jpg + 001.png) and thus an output name; disambiguate
+            // so both pages survive.
+            string outputName = Path.ChangeExtension(entry.FullName, targetExt);
+            if (!outputNames.Add(outputName))
+            {
+                string suffix = Path.GetExtension(outputName);
+                string stem = outputName[..^suffix.Length];
+                int n = 1;
+                string candidate;
+                do
+                {
+                    candidate = $"{stem}_{n++}{suffix}";
+                } while (!outputNames.Add(candidate));
+                outputName = candidate;
+            }
+
+            pages.Add(
+                new PlannedPage(
+                    entry,
+                    new PageSpoolPageDescriptor(index, entry.FullName, outputName)
+                )
+            );
+            index++;
+        }
+
+        return pages;
+    }
+
+    /// <summary>
+    /// Re-checks adopted pages against the files on disk. The store validates and truncates the
+    /// journal when it adopts an attempt; this also covers a handle already held by this store
+    /// whose page file was removed since the commit.
+    /// </summary>
+    private static void ReconcileAdoptedPages(PageSpoolAttempt attempt)
+    {
+        lock (attempt.CommitGate)
+        {
+            foreach (int index in attempt.Completed.ToArray())
+            {
+                string pagePath = attempt.PagePath(index);
+                bool present = File.Exists(pagePath);
+                if (present && attempt.PageSizes.TryGetValue(index, out long expectedLength))
+                {
+                    present = new FileInfo(pagePath).Length == expectedLength;
+                }
+
+                if (!present)
+                {
+                    attempt.Completed.Remove(index);
+                    attempt.PageSizes.Remove(index);
+                }
+            }
+
+            attempt.RecalculateTotalBytes();
+        }
+    }
+
+    private static bool IsTransientSpoolFailure(Exception ex) =>
+        ExceptionChain.Contains(ex, current =>
+            current
+                is OperationCanceledException
+                    or IOException
+                    or UnauthorizedAccessException
+                    or TimeoutException
+                    or ObjectDisposedException
+                    or NonFiniteModelOutputException
+            || OnnxTiler.IsMemoryException(current)
+        );
+
+    private string ComputeEngineIdentity(UpscalerConfig cfg, GpuBackend resolvedBackend)
+    {
+        var material = new StringBuilder("local-engine|v1|");
+        material.Append(EngineIdentity.ForUpscaler(cfg, resolvedBackend));
+        material.Append("|avifEncoder=").Append(cfg.AvifEncoder);
+        material.Append("|avifGpuChroma=").Append(cfg.AvifGpuChroma);
+        return Sha256Hex(material.ToString());
+    }
+
+    private static string ComputePipelineFingerprint(
+        UpscalerConfig cfg,
+        GpuBackend resolvedBackend,
+        bool useFp16,
+        string engineIdentity,
+        int scale,
+        CompressionFormat format,
+        int? quality
+    )
+    {
+        ImagePreprocessingOptions preprocessing = ImagePreprocessingOptions.FromConfig(cfg);
+        var material = new StringBuilder("local-cbz-pipeline|v1|");
+        material.Append("input=cbz|");
+        material.Append("format=").Append((int)format).Append('|');
+        material.Append("ext=").Append(MangaJaNaiWorkerClient.ToExtension(format)).Append('|');
+        material.Append("scale=").Append(scale.ToString(CultureInfo.InvariantCulture)).Append('|');
+        material
+            .Append("quality=")
+            .Append(quality?.ToString(CultureInfo.InvariantCulture) ?? "default")
+            .Append('|');
+        material
+            .Append("preprocessing=")
+            .Append(PreprocessingFingerprint(preprocessing))
+            .Append('|');
+        material.Append("backend=").Append(resolvedBackend).Append('|');
+        material.Append("useFp16=").Append(useFp16).Append('|');
+        material
+            .Append("tileSize=")
+            .Append(cfg.TileSize.ToString(CultureInfo.InvariantCulture))
+            .Append('|');
+        material
+            .Append("architectures=")
+            .Append(
+                string.Join(
+                    ',',
+                    ModelArchitecturePreference.Resolve(cfg.PreferredModelArchitectures)
+                )
+            )
+            .Append('|');
+        material
+            .Append("memoryBudget=")
+            .Append(cfg.ResolvedMemoryBudgetBytes.ToString(CultureInfo.InvariantCulture))
+            .Append('|');
+        material.Append("avifEncoder=").Append(cfg.AvifEncoder).Append('|');
+        material.Append("avifGpuChroma=").Append(cfg.AvifGpuChroma).Append('|');
+        material.Append("models=").Append(cfg.ResolvedModelsDirectory).Append('|');
+        material.Append("assembly=").Append(EngineAssemblyInformationalVersion()).Append('|');
+        material.Append("engineIdentity=").Append(engineIdentity);
+        return Sha256Hex(material.ToString());
+    }
+
+    private static string PreprocessingFingerprint(ImagePreprocessingOptions options)
+    {
+        var material = new StringBuilder();
+        material
+            .Append(
+                options.MaxDimension is null or 0
+                    ? "-"
+                    : options.MaxDimension.Value.ToString(CultureInfo.InvariantCulture)
+            )
+            .Append('|')
+            .Append(options.EnableSmartDownscale)
+            .Append('|');
+        if (options.EnableSmartDownscale)
+        {
+            material
+                .Append(options.SmartDownscaleThreshold.ToString("R", CultureInfo.InvariantCulture))
+                .Append('|')
+                .Append(options.SmartDownscaleFactor.ToString("R", CultureInfo.InvariantCulture))
+                .Append('|');
+        }
+
+        foreach (ImageFormatConversionRule rule in options.FormatConversionRules ?? [])
+        {
+            material
+                .Append(rule.FromFormat)
+                .Append('>')
+                .Append(rule.ToFormat)
+                .Append('@')
+                .Append(rule.Quality?.ToString(CultureInfo.InvariantCulture) ?? "-")
+                .Append(',');
+        }
+
+        return material.ToString();
+    }
+
+    private static string ComputeSpoolIdentity(
+        string sourceFingerprint,
+        int scale,
+        CompressionFormat format,
+        int? quality,
+        string pipelineFingerprint,
+        int pageCount
+    )
+    {
+        var material = new StringBuilder("local-cbz-source|v1|");
+        material.Append("source=").Append(sourceFingerprint).Append('|');
+        material.Append("format=").Append((int)format).Append('|');
+        material.Append("scale=").Append(scale.ToString(CultureInfo.InvariantCulture)).Append('|');
+        material
+            .Append("quality=")
+            .Append(quality?.ToString(CultureInfo.InvariantCulture) ?? "default")
+            .Append('|');
+        material.Append("pipeline=").Append(pipelineFingerprint).Append('|');
+        material.Append("pages=").Append(pageCount.ToString(CultureInfo.InvariantCulture));
+        return Sha256Hex(material.ToString());
+    }
+
+    private static string EngineAssemblyInformationalVersion() =>
+        typeof(OnnxUpscaleEngine)
+            .Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()
+            ?.InformationalVersion
+        ?? typeof(OnnxUpscaleEngine).Assembly.GetName().Version?.ToString()
+        ?? "unknown";
+
+    private static string NormalizeSpoolPath(string path)
+    {
+        try
+        {
+            return Path.GetFullPath(path);
+        }
+        catch (Exception ex)
+            when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return path;
+        }
+    }
+
+    private static string Sha256Hex(string material) =>
+        Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(material)));
+
+    private static async Task<string> ComputeFileSha256HexAsync(
+        string path,
+        CancellationToken cancellationToken
+    )
+    {
+        await using FileStream stream = new(
+            path,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.ReadWrite | FileShare.Delete,
+            bufferSize: 81920,
+            FileOptions.Asynchronous | FileOptions.SequentialScan
+        );
+        using var sha256 = SHA256.Create();
+        byte[] hash = await sha256.ComputeHashAsync(stream, cancellationToken);
+        return Convert.ToHexStringLower(hash);
     }
 
     private static async Task ObserveAsync(Task task)

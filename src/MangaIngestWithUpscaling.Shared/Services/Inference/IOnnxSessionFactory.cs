@@ -41,6 +41,14 @@ public sealed class SessionLease : IDisposable
 }
 
 /// <summary>
+/// A next-use hint for one upscale-namespace session: the key an upcoming page is expected to
+/// request and how soon. <see cref="Distance"/> is lower for sooner — <c>0</c> is the page being
+/// planned next. Hints are advisory only: a wrong or stale hint can at worst cost one extra
+/// rebuild, never correctness.
+/// </summary>
+public sealed record SessionUseHint(string ModelPath, string Variant, int Distance = 0);
+
+/// <summary>
 /// Creates and caches <see cref="InferenceSession"/> instances configured with optimal
 /// execution providers (CUDA for NVIDIA, WebGPU for AMD/Intel/macOS/Windows, DirectML on Windows, or CPU fallback).
 /// <para>
@@ -213,6 +221,65 @@ public interface IOnnxSessionFactory : IDisposable
     /// </para>
     /// </summary>
     IReadOnlyList<(string ModelPath, string Variant)> GetResidentUpscaleSessionVariants() => [];
+
+    /// <summary>
+    /// Monotonic generation of the hint state. It starts at zero and is incremented by
+    /// <see cref="ClearUpscaleSessionHints"/>, by every cache flush or invalidation
+    /// (<see cref="InvalidateSession"/>, <see cref="InvalidateAllSessions"/>,
+    /// <see cref="ReleaseCachedSessions"/>, a backend demotion and factory disposal) and when the
+    /// effective upscale capacity changes. An ordinary <see cref="SetUpscaleSessionHints"/>
+    /// refresh does not bump it. A preload snapshots it and discards its result if it moved while
+    /// the session was being built.
+    /// <para>
+    /// The default implementation reports 0, so test doubles need not implement hinting.
+    /// </para>
+    /// </summary>
+    long UpscaleSessionHintEpoch => 0;
+
+    /// <summary>
+    /// Replaces the ordered list of upcoming upscale-namespace uses. Each hint names a model path
+    /// and variant and a distance where lower is sooner (<c>0</c> is the next/current use).
+    /// Duplicate keys collapse to the minimum distance; empty or unknown model paths are ignored.
+    /// Hints are advisory and only influence eviction and optional preloading, never which
+    /// session a caller gets.
+    /// <para>
+    /// The default implementation ignores them, which leaves test doubles and alternative
+    /// factories on their existing behaviour.
+    /// </para>
+    /// </summary>
+    void SetUpscaleSessionHints(IReadOnlyList<SessionUseHint> hints) { }
+
+    /// <summary>
+    /// Drops every upcoming-use hint and bumps <see cref="UpscaleSessionHintEpoch"/>. Any preload
+    /// in progress is told to cancel and its result will be discarded if it finishes anyway.
+    /// <para>
+    /// The default implementation does nothing; the epoch stays 0.
+    /// </para>
+    /// </summary>
+    void ClearUpscaleSessionHints() { }
+
+    /// <summary>
+    /// Optionally builds and caches an idle upscale-namespace session for an upcoming use, outside
+    /// the inference path. Synchronous and best-effort: it returns true only when it created and
+    /// inserted a new idle session, and false when it was skipped, disabled, already resident,
+    /// cancelled, raced a foreground acquisition, or failed. The key does not have to appear in
+    /// the current hint list; hints protect resident idle sessions from being evicted for a
+    /// preload and invalidate a preload whose hinted key is removed while it is being built. A
+    /// preload failure never propagates
+    /// (a session that cannot be created now will be reported by the foreground caller that
+    /// needs it). Disposal of the ONNX session itself is not abortable mid-construction; the
+    /// cancellation token is checked before and after the build and the result is discarded if
+    /// the preload was invalidated.
+    /// <para>
+    /// The default implementation reports false, so test doubles and alternative factories keep
+    /// their existing path.
+    /// </para>
+    /// </summary>
+    bool TryPreloadUpscaleSession(
+        string modelPath,
+        string variant,
+        CancellationToken cancellationToken = default
+    ) => false;
 
     private sealed class NullInferenceScope : IDisposable
     {

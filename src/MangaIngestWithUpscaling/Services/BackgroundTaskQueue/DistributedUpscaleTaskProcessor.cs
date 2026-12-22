@@ -19,6 +19,7 @@ using MangaIngestWithUpscaling.Shared.Services.Analysis;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
+using MangaIngestWithUpscaling.Shared.Services.Upscaling.Spool;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 
@@ -164,7 +165,9 @@ public class DistributedUpscaleTaskProcessor(
         }
 
         CleanupRepairFiles(checkAgainst.Id, logger);
-        DropPageSpool(checkAgainst.Id, logger);
+        // A canceled task can be re-dispatched, so seal its attempt Interrupted (resumable) instead
+        // of deleting it.
+        DropPageSpool(checkAgainst.Id, PageSpoolState.Interrupted, logger);
 
         // Raise the event after releasing _lock: a subscriber that re-enters the processor (e.g. to
         // query running state) must never be able to deadlock the processor by calling back in.
@@ -190,8 +193,9 @@ public class DistributedUpscaleTaskProcessor(
     /// </summary>
     public void ForgetTask(int taskId)
     {
-        // The row is gone, so any page spool for it is orphaned.
-        DropPageSpool(taskId, logger);
+        // The row is gone, so any page spool for it is orphaned; seal the attempt Interrupted and let
+        // the spool sweep reclaim it rather than deleting its directory inline.
+        DropPageSpool(taskId, PageSpoolState.Interrupted, logger);
 
         if (!RemoveFromRunningTasks(taskId))
         {
@@ -1137,9 +1141,9 @@ public class DistributedUpscaleTaskProcessor(
         var completionLogger = scope.ServiceProvider.GetRequiredService<
             ILogger<DistributedUpscaleTaskProcessor>
         >();
-        // A completed task may still have a partial page spool; drop it now that the task is
-        // terminal.
-        DropPageSpool(taskId, completionLogger);
+        // A completed task may still have a partial page spool; seal it Published now that the task
+        // is terminal (the attempt directory stays for the sweep).
+        DropPageSpool(taskId, PageSpoolState.Published, completionLogger);
 
         var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
         PersistedTask? dbTask = await dbContext.PersistedTasks.FirstOrDefaultAsync(t =>
@@ -1514,10 +1518,11 @@ public class DistributedUpscaleTaskProcessor(
     }
 
     /// <summary>
-    /// Drops any partial page spool/cache for a task so its temp bytes do not linger until the
-    /// retention sweep. Best-effort.
+    /// Seals any partial page spool for a task under <paramref name="state" /> and clears its cached
+    /// context, so the attempt is no longer the task's active one while its directory is left for the
+    /// spool sweep to reclaim (never deleted here). Best-effort.
     /// </summary>
-    private void DropPageSpool(int taskId, ILogger logger)
+    private void DropPageSpool(int taskId, PageSpoolState state, ILogger logger)
     {
         try
         {
@@ -1526,8 +1531,8 @@ public class DistributedUpscaleTaskProcessor(
             var spool = scope.ServiceProvider.GetRequiredService<IPageSpoolStore>();
             scope.ServiceProvider.GetRequiredService<PageContextCache>().Remove(taskId);
             // Capture the current session now and compare-and-remove that exact instance later, so a
-            // task that is re-dispatched before the offloaded detach runs does not have its fresh
-            // session (and directory) removed.
+            // task that is re-dispatched before the offloaded seal runs does not have its fresh
+            // session sealed.
             PageStreamSession? session = spool.TryGetSession(taskId);
             if (session is null)
             {
@@ -1535,24 +1540,22 @@ public class DistributedUpscaleTaskProcessor(
                 return;
             }
 
-            // Detach + delete off the caller's path. Detach acquires the session gate, which an
-            // in-flight assembly can hold for the whole (multi-GB) archive write, and this runs under
-            // the queue's enqueue semaphore; the recursive delete can also be many gigabytes.
+            PageStreamSession capturedSession = session;
+
+            // Seal off the caller's path: SealSession acquires the session gate, which an in-flight
+            // assembly can hold for the whole archive write, and this runs under the queue's enqueue
+            // semaphore. Sealing itself is cheap (a small STATE write and the lock release); the
+            // attempt directory stays on disk for the sweep.
             _ = Task.Run(() =>
             {
                 try
                 {
-                    string? directory = spool.Detach(session);
-                    if (directory is not null)
-                    {
-                        spool.DeleteDirectory(directory);
-                    }
-
+                    spool.SealSession(capturedSession, state);
                     ClearSpoolDropWarning(taskId);
                 }
                 catch (Exception ex)
                 {
-                    WarnSpoolDropOnce(taskId, ex, logger, null);
+                    WarnSpoolDropOnce(taskId, ex, logger, capturedSession.Directory);
                 }
             });
         }
@@ -1638,9 +1641,9 @@ public class DistributedUpscaleTaskProcessor(
                 );
             }
 
-            // Drop any partial page spool/cache for the failed task so its temp bytes do not linger
-            // until the retention sweep.
-            DropPageSpool(taskId, logger);
+            // Seal any partial page spool/cache for the failed task Abandoned; the attempt directory
+            // stays on disk for the sweep rather than being deleted inline.
+            DropPageSpool(taskId, PageSpoolState.Abandoned, logger);
 
             // A failed remote repair must also drop its RemoteRepairState and prepared CBZ/temp
             // files; otherwise they linger on disk until the next process restart.

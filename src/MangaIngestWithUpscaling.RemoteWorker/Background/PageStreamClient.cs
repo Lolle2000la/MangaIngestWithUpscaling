@@ -12,6 +12,7 @@ using MangaIngestWithUpscaling.Shared.Services.Analysis;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.ImageProcessing;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
+using MangaIngestWithUpscaling.Shared.Services.Upscaling.Spool;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using UpscalerProfile = MangaIngestWithUpscaling.Shared.Data.LibraryManagement.UpscalerProfile;
@@ -272,6 +273,7 @@ public sealed class PageStreamClient(
                 taskId,
                 manifest.TaskIdentity,
                 upscalerIdentity,
+                manifest.AttemptId,
                 uploads.Reader,
                 uploadSlots,
                 uploadFailureCts.Token
@@ -359,16 +361,17 @@ public sealed class PageStreamClient(
             {
                 Task chapterTask = workerClient.RunChapterAsync(
                     chapterRequest,
-                    FetchPagesAsync(
+                    FetchPlannedPagesAsync(
                         client,
                         taskId,
                         manifest.TaskIdentity,
                         missing,
                         nameByIndex,
+                        effectiveProfile,
                         sourceDirectory,
-                        uploadFailureCts.Token,
-                        preprocessing: ResolvePreprocessing(manifest),
-                        fetchedPaths: fetchedPagePaths
+                        ResolvePreprocessing(manifest),
+                        fetchedPagePaths,
+                        uploadFailureCts.Token
                     ),
                     progressReporter.Progress,
                     OnPageDone,
@@ -608,6 +611,7 @@ public sealed class PageStreamClient(
                         ResultJson = json,
                         TaskIdentity = manifest.TaskIdentity,
                         EngineIdentity = detectorIdentity,
+                        AttemptId = manifest.AttemptId,
                     },
                     deadline: DateTime.UtcNow.Add(PageTimeout),
                     cancellationToken: stoppingToken
@@ -680,6 +684,163 @@ public sealed class PageStreamClient(
         bool safeExtension =
             extension.Length is >= 2 and <= 10 && extension.Skip(1).All(char.IsAsciiLetterOrDigit);
         return safeExtension ? $"{pageIndex:D5}{extension}" : $"{pageIndex:D5}.img";
+    }
+
+    /// <summary>
+    /// Fetches the missing pages for the upscale path in bounded windows and yields each window's
+    /// pages in the order <see cref="PageGroupingPlanner" /> chooses, so pages that can share one
+    /// upscaling session run contiguously. With grouping disabled or a lookahead of 1 this falls back
+    /// to the original single <c>GetPages</c> stream over every missing page, in manifest order.
+    /// </summary>
+    private async IAsyncEnumerable<ChapterPage> FetchPlannedPagesAsync(
+        UpscalingService.UpscalingServiceClient client,
+        int taskId,
+        string taskIdentity,
+        IReadOnlyList<int> missingPages,
+        IReadOnlyDictionary<int, string> nameByIndex,
+        UpscalerProfile effectiveProfile,
+        string sourceDirectory,
+        ImagePreprocessingOptions preprocessing,
+        System.Collections.Concurrent.ConcurrentDictionary<int, string>? fetchedPaths,
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken
+    )
+    {
+        int lookahead = upscalerConfig.Value.PageLookahead;
+        bool groupingEnabled = upscalerConfig.Value.PageGrouping;
+        if (!groupingEnabled || lookahead <= 1)
+        {
+            // Grouping off or a window of one: keep the legacy single stream and manifest order, so
+            // the server reopens the source archive only once for the whole chapter.
+            await foreach (
+                ChapterPage page in FetchPagesAsync(
+                    client,
+                    taskId,
+                    taskIdentity,
+                    missingPages,
+                    nameByIndex,
+                    sourceDirectory,
+                    cancellationToken,
+                    preprocessing: preprocessing,
+                    fetchedPaths: fetchedPaths
+                )
+            )
+            {
+                yield return page;
+            }
+
+            yield break;
+        }
+
+        // Bounded lookahead: fetch and preprocess one window of pages at a time, then hand the
+        // window's pages to the worker in session-grouped order. The next window is only requested
+        // once the consumer pulls past the last page of this window, so at most PageLookahead fetched
+        // source pages wait on disk (OnPageDone deletes each one as it finishes) and only one
+        // GetPages stream is open at a time.
+        //
+        // The plan is per window and is not re-planned after an observed mismatch: the worker does
+        // not report an engine session key back through OnPageDone, so there is no observed key to
+        // compare against. Grouping only reorders pages within a window; the engine's own session
+        // cache still keys the next page's session correctly regardless of the planned order.
+        for (int offset = 0; offset < missingPages.Count; offset += lookahead)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            int windowCount = Math.Min(lookahead, missingPages.Count - offset);
+            var window = new List<int>(windowCount);
+            for (int i = 0; i < windowCount; i++)
+            {
+                window.Add(missingPages[offset + i]);
+            }
+
+            var pagesByIndex = new Dictionary<int, ChapterPage>(windowCount);
+            var entries = new List<PagePlanEntry>(windowCount);
+            await foreach (
+                ChapterPage page in FetchPagesAsync(
+                    client,
+                    taskId,
+                    taskIdentity,
+                    window,
+                    nameByIndex,
+                    sourceDirectory,
+                    cancellationToken,
+                    preprocessing: preprocessing,
+                    fetchedPaths: fetchedPaths
+                )
+            )
+            {
+                pagesByIndex[page.Index] = page;
+                entries.Add(BuildPlanEntry(page, effectiveProfile));
+            }
+
+            IReadOnlyList<int> plannedOrder = PageGroupingPlanner.Plan(entries, groupingEnabled);
+            foreach (int pageIndex in plannedOrder)
+            {
+                if (pagesByIndex.TryGetValue(pageIndex, out ChapterPage? page))
+                {
+                    yield return page;
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Reads the cheap header metadata of a fetched (and possibly preprocessed) page. Dimensions
+    /// come from the image header via libvips without decoding pixels. Grayscale is only reported as
+    /// definitive when the header itself says so (one band, or the Bw/Grey16 interpretation): a
+    /// colour header can still hold grayscale pixels, which only a pixel decode could tell, so it is
+    /// marked unknown and low-confidence and stays a singleton in the plan. A header read failure
+    /// degrades the same way rather than failing the chapter.
+    /// </summary>
+    private PageImageMetadata ReadPageMetadata(string path)
+    {
+        try
+        {
+            using NetVips.Image image = NetVips.Image.NewFromFile(
+                path,
+                access: NetVips.Enums.Access.Random
+            );
+            int width = image.Width;
+            int height = image.Height;
+            if (width <= 0 || height <= 0)
+            {
+                return new PageImageMetadata(0, 0, IsGrayscale: null, HasConfidence: false);
+            }
+
+            bool definitiveGrayscale =
+                image.Bands == 1
+                || image.Interpretation
+                    is NetVips.Enums.Interpretation.Bw
+                        or NetVips.Enums.Interpretation.Grey16;
+            return definitiveGrayscale
+                ? new PageImageMetadata(width, height, IsGrayscale: true, HasConfidence: true)
+                : new PageImageMetadata(width, height, IsGrayscale: null, HasConfidence: false);
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "Could not read the image header of fetched page {Path}; keeping it in original order.",
+                path
+            );
+            return new PageImageMetadata(0, 0, IsGrayscale: null, HasConfidence: false);
+        }
+    }
+
+    private PagePlanEntry BuildPlanEntry(ChapterPage page, UpscalerProfile effectiveProfile)
+    {
+        PageImageMetadata metadata = ReadPageMetadata(page.Path);
+        var key = new PagePlanKey(
+            ModelHint: null,
+            Width: metadata.Width,
+            Height: metadata.Height,
+            Scale: (int)effectiveProfile.ScalingFactor,
+            IsGrayscale: metadata.IsGrayscale,
+            Format: effectiveProfile.CompressionFormat.ToString(),
+            IsFp16: upscalerConfig.Value.UseFp16 ?? false,
+            Backend: upscalerConfig.Value.PreferredGpuBackend.ToString()
+        );
+        bool lowConfidence = !metadata.HasConfidence || metadata.Width <= 0 || metadata.Height <= 0;
+        return new PagePlanEntry(page.Index, key, lowConfidence);
     }
 
     /// <summary>
@@ -938,6 +1099,7 @@ public sealed class PageStreamClient(
         int taskId,
         string identity,
         string engineIdentityValue,
+        string attemptId,
         ChannelReader<PageUpload> uploads,
         SemaphoreSlim uploadSlots,
         CancellationToken stoppingToken
@@ -990,6 +1152,7 @@ public sealed class PageStreamClient(
                             Chunk = ByteString.CopyFrom(buffer, 0, bytesRead),
                             ContentIdentity = identity,
                             EngineIdentity = engineIdentityValue,
+                            AttemptId = attemptId,
                         },
                         stoppingToken
                     );
@@ -1008,6 +1171,7 @@ public sealed class PageStreamClient(
                     IsLast = true,
                     ContentIdentity = identity,
                     EngineIdentity = engineIdentityValue,
+                    AttemptId = attemptId,
                 },
                 stoppingToken
             );

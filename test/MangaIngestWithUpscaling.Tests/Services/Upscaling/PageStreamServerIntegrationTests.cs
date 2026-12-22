@@ -150,7 +150,11 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
     /// Builds and starts a server over the shared test database. <paramref name="maxSpoolBytesPerTask" />
     /// of 0 keeps the production default; a small value drives the handler-level budget checks.
     /// </summary>
-    private async Task<WebApplication> BuildAppAsync(long maxSpoolBytesPerTask)
+    private async Task<WebApplication> BuildAppAsync(
+        long maxSpoolBytesPerTask,
+        string? spoolDirectory = null,
+        string? spoolSoftLimitBytes = null
+    )
     {
         var builder = WebApplication.CreateBuilder();
         builder.WebHost.UseTestServer();
@@ -159,23 +163,24 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
         builder.Services.AddOptions();
         // The server owns preprocessing; disable it here so the streaming tests do not need a real
         // image-resize service on the worker side (the worker now takes its options from the server).
-        builder.Services.AddSingleton<IOptions<UpscalerConfig>>(
-            Options.Create(
-                new UpscalerConfig
-                {
-                    ImageFormatConversionRules = [],
-                    MaxDimensionBeforeUpscaling = null,
-                    EnableSmartDownscale = false,
-                    // Unique per built app: the spool task key is deterministic
-                    // (server-{taskId}), so two apps sharing a spool directory would see each
-                    // other's locked attempts as contention instead of starting clean.
-                    SpoolDirectory = Path.Combine(_root, $"spool-{Guid.NewGuid():N}"),
-                    MaxSpoolBytesPerTask = maxSpoolBytesPerTask.ToString(
-                        CultureInfo.InvariantCulture
-                    ),
-                }
-            )
-        );
+        var upscalerConfig = new UpscalerConfig
+        {
+            ImageFormatConversionRules = [],
+            MaxDimensionBeforeUpscaling = null,
+            EnableSmartDownscale = false,
+            // Unique per built app by default: the spool task key is deterministic
+            // (server-{taskId}), so two apps sharing a spool directory would see each
+            // other's locked attempts as contention instead of starting clean. Tests that
+            // exercise adoption/contention pass an explicit shared directory.
+            SpoolDirectory = spoolDirectory ?? Path.Combine(_root, $"spool-{Guid.NewGuid():N}"),
+            MaxSpoolBytesPerTask = maxSpoolBytesPerTask.ToString(CultureInfo.InvariantCulture),
+        };
+        if (spoolSoftLimitBytes is not null)
+        {
+            upscalerConfig.SpoolSoftLimitBytes = spoolSoftLimitBytes;
+        }
+
+        builder.Services.AddSingleton<IOptions<UpscalerConfig>>(Options.Create(upscalerConfig));
         builder.Services.AddDbContext<ApplicationDbContext>(o => _database.Configure(o));
         builder.Services.AddSingleton<TaskQueue>();
         builder.Services.AddScoped<IQueueCleanup, QueueCleanup>();
@@ -229,6 +234,15 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
         app.MapGrpcService<UpscalingDistributionService>();
         await app.StartAsync();
         return app;
+    }
+
+    private static GrpcChannel CreateChannel(WebApplication app)
+    {
+        TestServer server = app.GetTestServer();
+        return GrpcChannel.ForAddress(
+            server.BaseAddress,
+            new GrpcChannelOptions { HttpHandler = server.CreateHandler() }
+        );
     }
 
     public async ValueTask DisposeAsync()
@@ -371,6 +385,21 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
         Assert.Equal(new byte[] { 3, 2, 1 }, ReadEntry(zip, "001.webp"));
         Assert.Equal(new byte[] { 6, 5, 4 }, ReadEntry(zip, "002.webp"));
         Assert.Equal("<ComicInfo/>"u8.ToArray(), ReadEntry(zip, "ComicInfo.xml"));
+
+        // The finalized attempt is sealed Published and its directory is kept for the sweep, not
+        // deleted inline.
+        PageStreamSpool spool = _app.Services.GetRequiredService<PageStreamSpool>();
+        string taskSpoolDirectory = Path.Combine(
+            spool.SpoolParent,
+            PageStreamSpool.TaskKey(_taskId)
+        );
+        string attemptDirectory = Assert.Single(
+            Directory.GetDirectories(taskSpoolDirectory, "attempt-*")
+        );
+        Assert.Equal(
+            PageSpoolState.Published.ToString(),
+            File.ReadAllText(Path.Combine(attemptDirectory, "STATE")).Trim()
+        );
 
         await using ApplicationDbContext context = await _database.CreateContextAsync(
             TestContext.Current.CancellationToken
@@ -1217,6 +1246,384 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
         Assert.Equal("Series/Other.cbz", verifiedOther.RelativePath.Replace('\\', '/'));
         PersistedTask task = await verify.PersistedTasks.FirstAsync(t => t.Id == _taskId, ct);
         Assert.Equal(PersistedTaskStatus.Failed, task.Status);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task GetPageManifest_ReturnsAttemptIdDurableSpoolAndPipelineFingerprint()
+    {
+        var client = new RemoteUpscalingServiceClient(_channel);
+        RemotePageManifestResponse manifest = await client.GetPageManifestAsync(
+            new RemotePageManifestRequest
+            {
+                TaskId = _taskId,
+                EngineIdentity = UpscalerEngineIdentity,
+            },
+            cancellationToken: TestContext.Current.CancellationToken
+        );
+
+        PageStreamSpool spool = _app.Services.GetRequiredService<PageStreamSpool>();
+        PageStreamSession? session = spool.TryGetSession(_taskId);
+        Assert.NotNull(session);
+        Assert.NotEmpty(manifest.AttemptId);
+        Assert.Equal(session!.AttemptId, manifest.AttemptId);
+        Assert.True(manifest.DurableSpool);
+        Assert.Equal(
+            PageSpoolPipelineFingerprint.Compute(
+                manifest.TaskIdentity,
+                UpscalerEngineIdentity,
+                manifest
+                    .Pages.Select(p => new SpoolPageDescriptor(p.Index, p.SourceName, p.OutputName))
+                    .ToList()
+            ),
+            manifest.PipelineFingerprint
+        );
+
+        // A repeat manifest for the same pipeline adopts the same attempt instead of opening a new
+        // one beside it.
+        RemotePageManifestResponse second = await client.GetPageManifestAsync(
+            new RemotePageManifestRequest
+            {
+                TaskId = _taskId,
+                EngineIdentity = UpscalerEngineIdentity,
+            },
+            cancellationToken: TestContext.Current.CancellationToken
+        );
+        Assert.Equal(manifest.AttemptId, second.AttemptId);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task UploadPage_RejectsAStaleAttemptNonTerminallyWithoutCommittingThePage()
+    {
+        CancellationToken token = TestContext.Current.CancellationToken;
+        var client = new RemoteUpscalingServiceClient(_channel);
+        RemotePageManifestResponse manifest = await client.GetPageManifestAsync(
+            new RemotePageManifestRequest
+            {
+                TaskId = _taskId,
+                EngineIdentity = UpscalerEngineIdentity,
+            },
+            cancellationToken: token
+        );
+
+        RemoteUploadPageResponse response = await UploadPageAsync(
+            client,
+            _taskId,
+            0,
+            new byte[] { 1, 2, 3 },
+            manifest.TaskIdentity,
+            UpscalerEngineIdentity,
+            token,
+            attemptId: "attempt-that-was-superseded"
+        );
+
+        Assert.False(response.Success);
+        // A stale attempt is a restart (request a new manifest), not a terminal failure.
+        Assert.False(response.Terminal);
+        Assert.Contains("attempt", response.Message);
+        Assert.Contains("manifest", response.Message);
+        AssertPageNotCommitted(0);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task UploadPage_AcceptsTheMatchingAttemptIdAndIsIdempotentOnDuplicateUpload()
+    {
+        CancellationToken token = TestContext.Current.CancellationToken;
+        var client = new RemoteUpscalingServiceClient(_channel);
+        RemotePageManifestResponse manifest = await client.GetPageManifestAsync(
+            new RemotePageManifestRequest
+            {
+                TaskId = _taskId,
+                EngineIdentity = UpscalerEngineIdentity,
+            },
+            cancellationToken: token
+        );
+        Assert.NotEmpty(manifest.AttemptId);
+
+        RemoteUploadPageResponse first = await UploadPageAsync(
+            client,
+            _taskId,
+            0,
+            new byte[] { 1, 2, 3 },
+            manifest.TaskIdentity,
+            UpscalerEngineIdentity,
+            token,
+            attemptId: manifest.AttemptId
+        );
+        Assert.True(first.Success);
+
+        // Byte-identical re-upload of the same page: idempotent, still success, counted once.
+        RemoteUploadPageResponse duplicate = await UploadPageAsync(
+            client,
+            _taskId,
+            0,
+            new byte[] { 1, 2, 3 },
+            manifest.TaskIdentity,
+            UpscalerEngineIdentity,
+            token,
+            attemptId: manifest.AttemptId
+        );
+        Assert.True(duplicate.Success);
+
+        PageStreamSpool spool = _app.Services.GetRequiredService<PageStreamSpool>();
+        PageStreamSession session = spool.TryGetSession(_taskId)!;
+        Assert.Equal(
+            new[] { 0 },
+            spool.GetCompletedPages(session).OrderBy(index => index).ToArray()
+        );
+        Assert.Equal(3, spool.GetTotalBytes(session));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task UploadPageDetection_RejectsAStaleAttemptNonTerminally()
+    {
+        CancellationToken token = TestContext.Current.CancellationToken;
+        var client = new RemoteUpscalingServiceClient(_channel);
+        RemotePageManifestResponse manifest = await client.GetPageManifestAsync(
+            new RemotePageManifestRequest
+            {
+                TaskId = _detectTaskId,
+                EngineIdentity = DetectorEngineIdentity,
+            },
+            cancellationToken: token
+        );
+        Assert.NotEmpty(manifest.AttemptId);
+
+        RemoteUploadDetectionResultResponse stale = await client.UploadPageDetectionAsync(
+            new RemoteUploadPageDetectionRequest
+            {
+                TaskId = _detectTaskId,
+                PageIndex = 0,
+                ResultJson = "{}",
+                TaskIdentity = manifest.TaskIdentity,
+                EngineIdentity = DetectorEngineIdentity,
+                AttemptId = "attempt-that-was-superseded",
+            },
+            cancellationToken: token
+        );
+        Assert.False(stale.Success);
+        Assert.False(stale.Terminal);
+        Assert.Contains("attempt", stale.Message);
+
+        string validJson = JsonSerializer.Serialize(
+            new SplitDetectionResult { ImagePath = manifest.Pages[0].SourceName, Count = 0 },
+            SharedJsonContext.Default.SplitDetectionResult
+        );
+        RemoteUploadDetectionResultResponse accepted = await client.UploadPageDetectionAsync(
+            new RemoteUploadPageDetectionRequest
+            {
+                TaskId = _detectTaskId,
+                PageIndex = 0,
+                ResultJson = validJson,
+                TaskIdentity = manifest.TaskIdentity,
+                EngineIdentity = DetectorEngineIdentity,
+                AttemptId = manifest.AttemptId,
+            },
+            cancellationToken: token
+        );
+        Assert.True(accepted.Success);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CheckConnection_AdvertisesPageSpoolCapabilitiesAndAcceptsALegacyWorker()
+    {
+        var client = new RemoteUpscalingServiceClient(_channel);
+        int expectedCapabilities = (int)(
+            UpscalingCapabilities.DurableSpool
+            | UpscalingCapabilities.AttemptBoundUploads
+            | UpscalingCapabilities.SessionMetrics
+        );
+
+        // A legacy worker advertises capabilities 0; the handshake still succeeds and the server
+        // reports its own supported set.
+        RemoteCheckConnectionResponse legacy = await client.CheckConnectionAsync(
+            new RemoteCheckConnectionRequest
+            {
+                ProtocolVersion = UpscalingProtocolVersion.Current,
+                MinSupportedProtocolVersion = UpscalingProtocolVersion.MinSupported,
+                Capabilities = 0,
+            },
+            cancellationToken: TestContext.Current.CancellationToken
+        );
+        Assert.True(legacy.Success);
+        Assert.Equal(expectedCapabilities, legacy.Capabilities);
+        Assert.True((legacy.Capabilities & (int)UpscalingCapabilities.DurableSpool) != 0);
+        Assert.True((legacy.Capabilities & (int)UpscalingCapabilities.AttemptBoundUploads) != 0);
+        Assert.True((legacy.Capabilities & (int)UpscalingCapabilities.SessionMetrics) != 0);
+
+        // A worker advertising the same set gets the same response.
+        RemoteCheckConnectionResponse modern = await client.CheckConnectionAsync(
+            new RemoteCheckConnectionRequest
+            {
+                ProtocolVersion = UpscalingProtocolVersion.Current,
+                MinSupportedProtocolVersion = UpscalingProtocolVersion.MinSupported,
+                Capabilities = expectedCapabilities,
+            },
+            cancellationToken: TestContext.Current.CancellationToken
+        );
+        Assert.True(modern.Success);
+        Assert.Equal(expectedCapabilities, modern.Capabilities);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task GetPageManifest_WhenTheAttemptIsContended_ReturnsUnavailableAndLeavesTheActiveAttemptUntouched()
+    {
+        CancellationToken token = TestContext.Current.CancellationToken;
+        string spoolDirectory = Path.Combine(_root, "contended-spool");
+
+        // First replica answers the manifest and holds the attempt lock.
+        await using WebApplication firstApp = await BuildAppAsync(0, spoolDirectory);
+        using GrpcChannel firstChannel = CreateChannel(firstApp);
+        var firstClient = new RemoteUpscalingServiceClient(firstChannel);
+        RemotePageManifestResponse first = await firstClient.GetPageManifestAsync(
+            new RemotePageManifestRequest
+            {
+                TaskId = _taskId,
+                EngineIdentity = UpscalerEngineIdentity,
+            },
+            cancellationToken: token
+        );
+        Assert.NotEmpty(first.AttemptId);
+
+        // A second server instance over the same spool directory cannot acquire the attempt lock: the
+        // open must surface Unavailable (retryable), not fail the task or touch the active attempt.
+        await using WebApplication secondApp = await BuildAppAsync(0, spoolDirectory);
+        using GrpcChannel secondChannel = CreateChannel(secondApp);
+        var secondClient = new RemoteUpscalingServiceClient(secondChannel);
+        RpcException ex = await Assert.ThrowsAsync<RpcException>(() =>
+            secondClient
+                .GetPageManifestAsync(
+                    new RemotePageManifestRequest
+                    {
+                        TaskId = _taskId,
+                        EngineIdentity = UpscalerEngineIdentity,
+                    },
+                    cancellationToken: token
+                )
+                .ResponseAsync
+        );
+        Assert.Equal(StatusCode.Unavailable, ex.StatusCode);
+
+        PageStreamSpool firstSpool = firstApp.Services.GetRequiredService<PageStreamSpool>();
+        PageStreamSession? session = firstSpool.TryGetSession(_taskId);
+        Assert.NotNull(session);
+        Assert.Equal(first.AttemptId, session!.AttemptId);
+        Assert.True(Directory.Exists(session.Directory));
+
+        await using ApplicationDbContext context = await _database.CreateContextAsync(token);
+        PersistedTask task = await context.PersistedTasks.FirstAsync(t => t.Id == _taskId, token);
+        Assert.Equal(PersistedTaskStatus.Pending, task.Status);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task GetPageManifest_WhenTheSpoolIsAtCapacity_ReturnsUnavailable()
+    {
+        CancellationToken token = TestContext.Current.CancellationToken;
+        string spoolDirectory = Path.Combine(_root, "capacity-spool");
+
+        // First replica holds an active attempt with committed bytes.
+        await using WebApplication firstApp = await BuildAppAsync(0, spoolDirectory);
+        using GrpcChannel firstChannel = CreateChannel(firstApp);
+        var firstClient = new RemoteUpscalingServiceClient(firstChannel);
+        RemotePageManifestResponse manifest = await firstClient.GetPageManifestAsync(
+            new RemotePageManifestRequest
+            {
+                TaskId = _taskId,
+                EngineIdentity = UpscalerEngineIdentity,
+            },
+            cancellationToken: token
+        );
+        RemoteUploadPageResponse uploaded = await UploadPageAsync(
+            firstClient,
+            _taskId,
+            0,
+            new byte[] { 1, 2, 3 },
+            manifest.TaskIdentity,
+            UpscalerEngineIdentity,
+            token,
+            attemptId: manifest.AttemptId
+        );
+        Assert.True(uploaded.Success);
+
+        // A second replica over the same spool with a 1-byte soft limit cannot reclaim the active
+        // attempt, so admitting a new attempt must surface Unavailable rather than deleting it.
+        await using WebApplication secondApp = await BuildAppAsync(
+            0,
+            spoolDirectory,
+            spoolSoftLimitBytes: "1"
+        );
+        using GrpcChannel secondChannel = CreateChannel(secondApp);
+        var secondClient = new RemoteUpscalingServiceClient(secondChannel);
+        RpcException ex = await Assert.ThrowsAsync<RpcException>(() =>
+            secondClient
+                .GetPageManifestAsync(
+                    new RemotePageManifestRequest
+                    {
+                        TaskId = _taskId,
+                        EngineIdentity = UpscalerEngineIdentity,
+                    },
+                    cancellationToken: token
+                )
+                .ResponseAsync
+        );
+        Assert.Equal(StatusCode.Unavailable, ex.StatusCode);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task GetPageManifest_AdoptsCompletedPagesAfterAServerRestart()
+    {
+        CancellationToken token = TestContext.Current.CancellationToken;
+        string spoolDirectory = Path.Combine(_root, "restart-spool");
+
+        await using WebApplication firstApp = await BuildAppAsync(0, spoolDirectory);
+        using GrpcChannel firstChannel = CreateChannel(firstApp);
+        var firstClient = new RemoteUpscalingServiceClient(firstChannel);
+        RemotePageManifestResponse first = await firstClient.GetPageManifestAsync(
+            new RemotePageManifestRequest
+            {
+                TaskId = _taskId,
+                EngineIdentity = UpscalerEngineIdentity,
+            },
+            cancellationToken: token
+        );
+        Assert.NotEmpty(first.AttemptId);
+        RemoteUploadPageResponse uploaded = await UploadPageAsync(
+            firstClient,
+            _taskId,
+            0,
+            new byte[] { 1, 2, 3 },
+            first.TaskIdentity,
+            UpscalerEngineIdentity,
+            token,
+            attemptId: first.AttemptId
+        );
+        Assert.True(uploaded.Success);
+
+        // Graceful shutdown releases the attempt lock and marks it Interrupted while keeping the pages.
+        firstApp.Services.GetRequiredService<PageStreamSpool>().ShutdownGracefully();
+
+        await using WebApplication secondApp = await BuildAppAsync(0, spoolDirectory);
+        using GrpcChannel secondChannel = CreateChannel(secondApp);
+        var secondClient = new RemoteUpscalingServiceClient(secondChannel);
+        RemotePageManifestResponse adopted = await secondClient.GetPageManifestAsync(
+            new RemotePageManifestRequest
+            {
+                TaskId = _taskId,
+                EngineIdentity = UpscalerEngineIdentity,
+            },
+            cancellationToken: token
+        );
+
+        Assert.Equal(first.AttemptId, adopted.AttemptId);
+        Assert.True(adopted.DurableSpool);
+        Assert.Equal(new[] { 0 }, adopted.CompletedPages.OrderBy(index => index).ToArray());
     }
 
     private static bool TryCreateDirectoryLink(string linkPath, string targetPath)
@@ -2112,13 +2519,20 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
             cancellationToken: TestContext.Current.CancellationToken
         );
 
-        // Simulate a previous run that spooled every page but failed to finalize.
+        // Simulate a previous run that spooled every page but failed to finalize. Use the same page
+        // descriptors and destination identity the manifest resolved so the durable attempt is
+        // adopted instead of a fresh placeholder attempt being opened beside it.
         var spool = _app.Services.GetRequiredService<PageStreamSpool>();
-        PageStreamSession session = spool.GetOrCreateSession(
+        PageStreamSession session = await spool.GetOrCreateSessionAsync(
             _taskId,
             manifest.TaskIdentity,
             UpscalerEngineIdentity,
-            manifest.Pages.Count
+            manifest
+                .Pages.Select(p => new SpoolPageDescriptor(p.Index, p.SourceName, p.OutputName))
+                .ToList(),
+            _sourcePath,
+            _upscaledPath,
+            TestContext.Current.CancellationToken
         );
         foreach (var page in manifest.Pages)
         {
@@ -2168,11 +2582,16 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
         );
 
         var spool = _app.Services.GetRequiredService<PageStreamSpool>();
-        PageStreamSession session = spool.GetOrCreateSession(
+        PageStreamSession session = await spool.GetOrCreateSessionAsync(
             _detectTaskId,
             manifest.TaskIdentity,
             DetectorEngineIdentity,
-            manifest.Pages.Count
+            manifest
+                .Pages.Select(p => new SpoolPageDescriptor(p.Index, p.SourceName, p.OutputName))
+                .ToList(),
+            _sourcePath,
+            destinationIdentity: null,
+            cancellationToken: TestContext.Current.CancellationToken
         );
         foreach (var page in manifest.Pages)
         {
@@ -2295,11 +2714,16 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
 
         // Spool every detection result so the next manifest finalizes the chapter.
         var spool = _app.Services.GetRequiredService<PageStreamSpool>();
-        PageStreamSession session = spool.GetOrCreateSession(
+        PageStreamSession session = await spool.GetOrCreateSessionAsync(
             _detectTaskId,
             manifest.TaskIdentity,
             DetectorEngineIdentity,
-            manifest.Pages.Count
+            manifest
+                .Pages.Select(p => new SpoolPageDescriptor(p.Index, p.SourceName, p.OutputName))
+                .ToList(),
+            _sourcePath,
+            destinationIdentity: null,
+            cancellationToken: token
         );
         foreach (var page in manifest.Pages)
         {
@@ -2817,7 +3241,8 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
         byte[] payload,
         string taskIdentity,
         string engineIdentity,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        string attemptId = ""
     )
     {
         using var call = client.UploadPage(cancellationToken: cancellationToken);
@@ -2830,6 +3255,7 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
                 Chunk = ByteString.CopyFrom(payload),
                 ContentIdentity = taskIdentity,
                 EngineIdentity = engineIdentity,
+                AttemptId = attemptId,
             },
             cancellationToken
         );
@@ -2843,6 +3269,7 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
                 IsLast = true,
                 ContentIdentity = taskIdentity,
                 EngineIdentity = engineIdentity,
+                AttemptId = attemptId,
             },
             cancellationToken
         );

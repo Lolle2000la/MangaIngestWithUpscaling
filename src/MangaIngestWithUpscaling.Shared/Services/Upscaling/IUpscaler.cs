@@ -21,6 +21,19 @@ public interface IUpscaler
     );
 
     /// <summary>
+    /// Upscales a chapter with a stable page-spool identity. The default implementation forwards to
+    /// the context-free overload so existing implementations (and test doubles) stay valid.
+    /// </summary>
+    Task Upscale(
+        string inputPath,
+        string outputPath,
+        UpscalerProfile profile,
+        IProgress<UpscaleProgress>? progress,
+        PageUpscaleSpoolContext? spoolContext,
+        CancellationToken cancellationToken
+    ) => Upscale(inputPath, outputPath, profile, progress!, cancellationToken);
+
+    /// <summary>
     /// Preprocesses the input (resize/format conversion) if configured and returns a disposable
     /// handle to the archive that should be fed to <see cref="UpscalePreprocessedAsync"/>. The
     /// handle is a no-op wrapper around the original path when preprocessing is not needed. The
@@ -45,8 +58,30 @@ public interface IUpscaler
         CancellationToken cancellationToken
     );
 
+    /// <summary>
+    /// Upscales a preprocessed chapter with a stable page-spool identity. The default implementation
+    /// forwards to the context-free overload so existing implementations stay valid.
+    /// </summary>
+    Task UpscalePreprocessedAsync(
+        IPreprocessedInput preprocessed,
+        string outputPath,
+        UpscalerProfile profile,
+        IProgress<UpscaleProgress>? progress,
+        PageUpscaleSpoolContext? spoolContext,
+        CancellationToken cancellationToken
+    ) => UpscalePreprocessedAsync(preprocessed, outputPath, profile, progress, cancellationToken);
+
     Task DownloadModelsIfNecessary(CancellationToken cancellationToken);
 }
+
+/// <summary>
+///     Marker for an <see cref="IUpscaler"/> that actually honours the page-spool context overloads
+///     (rather than only satisfying them through the default forwarding implementation). Callers
+///     pass <see cref="PageUpscaleSpoolContext"/> only when the resolved upscaler advertises this
+///     capability, so test doubles of <see cref="IUpscaler"/> continue to receive the context-free
+///     calls they configure.
+/// </summary>
+public interface ISpoolContextUpscaler : IUpscaler { }
 
 /// <summary>
 /// Disposable handle to the archive (temporary preprocessed CBZ, or the original path) that

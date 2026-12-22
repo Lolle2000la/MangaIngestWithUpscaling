@@ -78,6 +78,12 @@ public sealed record UpscaleJobRequest
 
     /// <summary>Lossy compression quality; null uses the worker's workflow default.</summary>
     public int? Quality { get; init; }
+
+    /// <summary>
+    ///     Stable spool identity supplied by the local caller (chapter task key, raw source content
+    ///     fingerprint and final destination); null lets the engine derive a path-keyed fallback.
+    /// </summary>
+    public PageUpscaleSpoolContext? SpoolContext { get; init; }
 }
 
 /// <summary>
