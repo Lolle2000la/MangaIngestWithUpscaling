@@ -1,4 +1,9 @@
 ARG BASE_IMAGE=nvidia/cuda:13.5.0-cudnn-runtime-ubuntu24.04
+# The devel image builds libavifgpu.so (native/av1gpu); only the shared library
+# reaches the final image.  AV1GPU_CUDA_ARCHITECTURES is the CUDA architecture
+# list for that build (the NAS/RTX-5070-Ti-generation default: Ada = 89).
+ARG CUDA_DEVEL_IMAGE=nvidia/cuda:13.5.1-devel-ubuntu24.04
+ARG AV1GPU_CUDA_ARCHITECTURES=89
 
 FROM mcr.microsoft.com/dotnet/aspnet:10.0-noble AS dotnet-runtime
 
@@ -18,6 +23,20 @@ FROM build AS publish
 ARG BUILD_CONFIGURATION=Release
 ARG TARGETARCH
 RUN dotnet publish "./MangaIngestWithUpscaling.RemoteWorker.csproj" -c $BUILD_CONFIGURATION -a $TARGETARCH -o /app/publish /p:UseAppHost=false /p:PublishAot=false -p:OnnxRuntimeFlavor=Cuda
+
+# Stage: build libavifgpu.so — the on-device AVIF page encoder (pinned av1gpu
+# v0.14.0 + native/av1gpu/wrapper).  Everything here stays out of the final
+# image; only the shared library is copied across.
+FROM ${CUDA_DEVEL_IMAGE} AS av1gpu-build
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential cmake ninja-build pkg-config \
+    libjpeg-turbo8-dev libpng-dev libwebp-dev \
+    ca-certificates curl patch && \
+    rm -rf /var/lib/apt/lists/*
+COPY native/av1gpu /opt/av1gpu
+ARG AV1GPU_CUDA_ARCHITECTURES
+ENV AV1GPU_CUDA_ARCHITECTURES=${AV1GPU_CUDA_ARCHITECTURES}
+RUN bash /opt/av1gpu/build.sh /opt/av1gpu-src /opt/av1gpu-build /out
 
 FROM ${BASE_IMAGE} AS final
 WORKDIR /app
@@ -39,6 +58,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     rm -rf /var/lib/apt/lists/*
 
 COPY --from=publish /app/publish .
+
+# The on-device AVIF page encoder: the managed worker P/Invokes avifgpu_* from
+# /app/libavifgpu.so (libcudart.so.13 and libstdc++6 are in this runtime image).
+COPY --from=av1gpu-build --chmod=0644 /out/libavifgpu.so /app/libavifgpu.so
 
 ENV Ingest_Upscaler__SelectedDeviceIndex=1
 ENV Ingest_Upscaler__PreferredGpuBackend=CUDA

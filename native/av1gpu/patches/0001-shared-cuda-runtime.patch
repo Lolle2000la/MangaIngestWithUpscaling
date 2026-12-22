@@ -1,0 +1,45 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -98,7 +98,7 @@
+ if(CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA")
+   string(APPEND CMAKE_CUDA_FLAGS_RELEASE " -lineinfo")
+ endif()
+-set(CMAKE_CUDA_RUNTIME_LIBRARY Static)
++set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
+ if(CMAKE_CUDA_COMPILER_ID STREQUAL "Clang")
+   # Clang (-DCMAKE_CUDA_COMPILER=clang++; pick the toolkit with -DCUDAToolkit_ROOT): it still compiles with
+   # a toolkit newer than it knows, but would warn about that in every file
+@@ -131,7 +131,7 @@
+ 
+ # av1core GPU backend: symbolization + entropy coding, deblocking + CDEF
+ add_library(av1core_gpu STATIC av1core/src/gpu_entropy.cu av1core/src/gpu_postfilter.cu)
+-target_link_libraries(av1core_gpu PUBLIC av1core CUDA::cudart_static)
++target_link_libraries(av1core_gpu PUBLIC av1core CUDA::cudart)
+ # per-thread default stream: the entropy thread's batches run concurrently with the next encode.  Clang's driver
+ # passes -fgpu-default-stream on for HIP only (for CUDA it warns "argument unused"), so it goes to cc1 directly,
+ # which then does what nvcc does (cudaLaunchKernel_ptsz for <<<>>>, the _ptds runtime API)
+@@ -142,13 +142,13 @@
+ # av1f: libaom tune=iq decisions, variance boost, loop-filter / CDEF strength search
+ add_library(av1f STATIC av1f/src/varboost.cu av1f/src/lfsearch.cu)
+ target_include_directories(av1f PUBLIC av1f/include)
+-target_link_libraries(av1f PUBLIC av1core CUDA::cudart_static)
++target_link_libraries(av1f PUBLIC av1core CUDA::cudart)
+ target_compile_options(av1f PRIVATE ${AV1GPU_CUDA_OPTIONS})
+ 
+ # ingest: JPEG -> GPU-resident 4:2:0 planes (nvJPEG hardware/hybrid decode or CPU entropy decode + GPU IDCT)
+ add_library(gpujpegingest STATIC ingest/src/jpeg_reader.cpp ingest/src/kernels.cu ingest/src/pipeline.cu)
+ target_include_directories(gpujpegingest PUBLIC ingest/src)
+-target_link_libraries(gpujpegingest PUBLIC CUDA::cudart_static ${AV1GPU_NVJPEG} JPEG::JPEG Threads::Threads ${CMAKE_DL_LIBS}
++target_link_libraries(gpujpegingest PUBLIC CUDA::cudart ${AV1GPU_NVJPEG} JPEG::JPEG Threads::Threads ${CMAKE_DL_LIBS}
+   $<$<NOT:$<PLATFORM_ID:Windows>>:rt>)
+ 
+ # wavefront reconstruction, one instantiation (layout x bit depth) per file.  Their compile memory depends on the
+@@ -226,7 +226,7 @@
+     target_compile_options(${t} PRIVATE ${AV1GPU_CUDA_OPTIONS})
+   endforeach()
+   add_executable(gpu_dsp_test tests/gpu_dsp_test.cu)
+-  target_link_libraries(gpu_dsp_test av1core CUDA::cudart_static)
++  target_link_libraries(gpu_dsp_test av1core CUDA::cudart)
+   target_compile_options(gpu_dsp_test PRIVATE ${AV1GPU_CUDA_OPTIONS})
+   add_executable(varboost_test tests/varboost_test.cu)
+   target_link_libraries(varboost_test av1f)

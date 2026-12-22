@@ -1,0 +1,28 @@
+--- a/av1core/src/gpu_entropy.cu
++++ b/av1core/src/gpu_entropy.cu
+@@ -1666,15 +1666,17 @@
+ 
+ // k_sbsym's partition walk is recursive, so its stack need is not known to the driver: k_sbsym (208 bytes) + 5 levels
+ // of w_partition (176 each, 128x128 superblocks) + the palette helpers (w_pal_info 152, w_pal_colors 184) = 1,424
+-// bytes (ptxas, sm_89), above the default 1 KB.  Raised once, never lowered (the lossy encoder sets more already).
++// bytes (ptxas, sm_89), above the default 1 KB.  Never lowered (the lossy encoder sets more already).
++// avifgpu patch: the stack limit is a per-device limit and the libavifgpu wrapper may encode on any
++// device; the upstream std::once_flag raised it only for the device current at the first call, leaving
++// every other device at the default (k_sbsym would then fail to launch there).  Check-and-raise the
++// current device on every call instead: cudaDeviceGetLimit / SetLimit are cheap, and concurrent
++// callers setting the same limit is harmless.
+ static void ensure_walk_stack() {
+-    static std::once_flag once;
+-    std::call_once(once, [] {
+-        size_t cur = 0;
+-        if (cudaDeviceGetLimit(&cur, cudaLimitStackSize) == cudaSuccess && cur < 2048 &&
+-            cudaDeviceSetLimit(cudaLimitStackSize, 2048) != cudaSuccess)
+-            cudaGetLastError();
+-    });
++    size_t cur = 0;
++    if (cudaDeviceGetLimit(&cur, cudaLimitStackSize) == cudaSuccess && cur < 2048 &&
++        cudaDeviceSetLimit(cudaLimitStackSize, 2048) != cudaSuccess)
++        cudaGetLastError();
+ }
+ 
+ int run_batch_device(const DevBatch &b, cudaStream_t s, void *scratch, size_t scratchBytes, DevResult &out, std::string &err,
