@@ -1396,7 +1396,7 @@ public static class OnnxTiler
     /// <summary>
     /// Discovers available GPU VRAM and computes the safe memory budget for tile size estimation.
     /// Prioritizes Vulkan VK_EXT_memory_budget (driver-calculated memory budget across AMD, NVIDIA, Intel),
-    /// falling back to Linux DRM sysfs (AMD/Intel) and nvidia-smi (NVIDIA), and finally a safe default budget.
+    /// falling back to Linux DRM sysfs (AMD/Intel) and NVIDIA NVML / nvidia-smi, and finally a safe default budget.
     /// Automatically adapts to dedicated/NAS vs desktop environments.
     /// <para>
     /// The driver's own <c>heapBudget</c> is used verbatim only while the card counts as quasi-exclusive
@@ -1505,7 +1505,7 @@ public static class OnnxTiler
     /// what others hold, plus the caller's own footprint, which <see cref="BudgetFromVulkanMetrics"/>
     /// then takes back out as the discount — so the budget is the same on every page and the tile shape
     /// stops churning. That branch is portable (the driver reports it on Windows too). A system-wide
-    /// source (Linux DRM sysfs for AMD/Intel, nvidia-smi for NVIDIA on either OS) is the fallback for a
+    /// source (Linux DRM sysfs for AMD/Intel, NVML with an nvidia-smi fallback for NVIDIA on either OS) is the fallback for a
     /// host whose driver reports no budget, and there the caller's own footprint is discounted out of
     /// the figure instead.
     /// </para>
@@ -1596,8 +1596,8 @@ public static class OnnxTiler
 
     /// <summary>
     /// Total, used and free device memory from a source that measures the whole device rather than this
-    /// process: Linux DRM sysfs (AMD/Intel) or nvidia-smi (NVIDIA, both OSes). (0, 0, 0) when neither is
-    /// available, which is the case on a Windows AMD or Intel host.
+    /// process: Linux DRM sysfs (AMD/Intel) or NVIDIA memory via NVML, falling back to nvidia-smi.
+    /// (0, 0, 0) when neither is available, which is the case on a Windows AMD or Intel host.
     /// </summary>
     private static (long Total, long Used, long Free) GetSystemWideVramInfo(int deviceId)
     {
@@ -1715,7 +1715,7 @@ public static class OnnxTiler
             return (selected.Total, selected.Used, free);
         }
 
-        // 3. Fallback: NVIDIA (nvidia-smi)
+        // 3. Fallback: NVIDIA (NVML, then nvidia-smi)
         var nvidiaInfo = TryGetNvidiaGpuMemory(deviceId);
         if (nvidiaInfo.HasValue && nvidiaInfo.Value.Total > 0)
         {
@@ -1919,10 +1919,20 @@ public static class OnnxTiler
     private const int NvidiaSmiTimeoutMs = 1000;
 
     /// <summary>
-    /// Runs <c>nvidia-smi</c> with <paramref name="arguments"/> and returns its stdout, or null when it
-    /// is not installed, fails, or does not finish inside <see cref="NvidiaSmiTimeoutMs"/>.
+    /// Test seam replacing the <c>nvidia-smi</c> subprocess, mirroring <see cref="RunImplOverride" />:
+    /// a test that pins the NVML-first ordering needs to observe that no subprocess was spawned, and
+    /// to script the output of the one that is. Production never sets it.
     /// </summary>
-    private static string? RunNvidiaSmi(string arguments)
+    internal static AsyncLocal<Func<string, string?>?> NvidiaSmiImplOverride { get; } = new();
+
+    private static string? RunNvidiaSmi(string arguments) =>
+        (NvidiaSmiImplOverride.Value ?? DefaultNvidiaSmiRun)(arguments);
+
+    /// <summary>
+    /// Runs <c>nvidia-smi</c> with <paramref name="arguments" /> and returns its stdout, or null when it
+    /// is not installed, fails, or does not finish inside <see cref="NvidiaSmiTimeoutMs" />.
+    /// </summary>
+    private static string? DefaultNvidiaSmiRun(string arguments)
     {
         try
         {
@@ -1976,8 +1986,19 @@ public static class OnnxTiler
         }
     }
 
-    private static (long Total, long Used)? TryGetNvidiaGpuMemory(int deviceId)
+    /// <summary>
+    /// Whole-device NVIDIA memory for <paramref name="deviceId" />, in bytes, from whichever source
+    /// can answer: NVML directly when the driver is loaded (the same figures nvidia-smi's
+    /// <c>memory.total</c>/<c>memory.used</c> columns carry, without the subprocess), and the
+    /// <c>nvidia-smi</c> probe otherwise. Null when neither could be asked.
+    /// </summary>
+    internal static (long Total, long Used)? TryGetNvidiaGpuMemory(int deviceId)
     {
+        if (NvmlMemoryProvider.TryGetDeviceMemory(deviceId, out NvmlDeviceMemory nvml))
+        {
+            return (nvml.Total, nvml.Used);
+        }
+
         string? output = RunNvidiaSmi(
             $"--id={deviceId} --query-gpu=memory.total,memory.used --format=csv,noheader,nounits"
         );
@@ -2004,13 +2025,27 @@ public static class OnnxTiler
     }
 
     /// <summary>
-    /// This process's own device memory as nvidia-smi reports it, or null when nvidia-smi could not be
-    /// asked. This is the per-process source for a host whose driver puts a device-wide figure in
-    /// <c>VK_EXT_memory_budget</c> (see <see cref="VulkanUsageIsDeviceWide"/>): there nvidia-smi is the
-    /// only thing that separates this process's allocations from every other tenant's.
+    /// This process's own device memory as the NVIDIA driver reports it, or null when neither source
+    /// could be asked. NVML answers first when the driver is loaded: its compute-running-process list
+    /// carries the same per-process figures nvidia-smi's <c>--query-compute-apps</c> table does,
+    /// without the subprocess. This is the per-process source for a host whose driver puts a
+    /// device-wide figure in <c>VK_EXT_memory_budget</c> (see <see cref="VulkanUsageIsDeviceWide" />):
+    /// there the per-process query is the only thing that separates this process's allocations from
+    /// every other tenant's.
     /// </summary>
-    private static long? TryGetNvidiaProcessMemoryBytes(int deviceId)
+    internal static long? TryGetNvidiaProcessMemoryBytes(int deviceId)
     {
+        if (
+            NvmlMemoryProvider.TryGetProcessMemoryBytes(
+                deviceId,
+                Environment.ProcessId,
+                out long nvmlBytes
+            )
+        )
+        {
+            return nvmlBytes;
+        }
+
         string? output = RunNvidiaSmi(
             $"--id={deviceId} --query-compute-apps=pid,used_memory --format=csv,noheader,nounits"
         );

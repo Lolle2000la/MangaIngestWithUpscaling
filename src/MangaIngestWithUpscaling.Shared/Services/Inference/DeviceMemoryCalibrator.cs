@@ -1180,22 +1180,52 @@ public interface IDeviceMemorySampler
 
 /// <summary>
 /// Samples device memory on a background thread while an action runs and reports the peak. The
-/// ~1 ms sampling interval is the same one the calibration and the engine's own diagnostics use.
+/// sampling interval is coarse enough that the device probe behind each reading stays a small
+/// fraction of the measurement it feeds, and fine enough to catch the allocation peak of a
+/// benchmark point that runs for hundreds of milliseconds.
 /// </summary>
 internal sealed class DeviceMemorySampler : IDeviceMemorySampler
 {
     public static readonly DeviceMemorySampler Instance = new();
 
-    public long Read(int deviceId)
+    /// <summary>
+    /// How long the sampling loop waits between readings. The previous ~1 ms interval made the
+    /// probe — an <c>nvidia-smi</c> subprocess, 1.3–1.7 s per call on the measured host — the
+    /// dominant cost of the measurement it was feeding. A 20 ms grid still resolves the peak of a
+    /// benchmark point that runs for hundreds of milliseconds, and the NVML-backed probe it now
+    /// triggers is cheap enough that the grid is about catching peaks, not about saving calls.
+    /// </summary>
+    internal const int SamplingIntervalMs = 20;
+
+    private readonly Func<int, long> _read;
+    private readonly Action<int> _sleep;
+
+    internal DeviceMemorySampler()
+        : this(
+            static deviceId =>
+            {
+                // VRAM + GTT. A card that spills keeps part of the footprint in shared memory, and the engine's
+                // own recovery watches GTT growth for exactly that reason. Measuring VRAM alone would read a
+                // too-small footprint on a spilling card, fit bytes-per-pixel below the truth from it, and let
+                // the planner pick a larger tile than the device can really hold. On a card that does not spill
+                // GTT stays near zero, so the sum changes nothing there.
+                var (vram, gtt) = OnnxTiler.GetGpuMemoryUsage(deviceId);
+                return vram + gtt;
+            },
+            Thread.Sleep
+        ) { }
+
+    /// <summary>
+    /// Test seam: replaces the device reader and the loop's sleep so the sampling interval can be
+    /// pinned without a device and without real-time waits.
+    /// </summary>
+    internal DeviceMemorySampler(Func<int, long> read, Action<int> sleep)
     {
-        // VRAM + GTT. A card that spills keeps part of the footprint in shared memory, and the engine's
-        // own recovery watches GTT growth for exactly that reason. Measuring VRAM alone would read a
-        // too-small footprint on a spilling card, fit bytes-per-pixel below the truth from it, and let
-        // the planner pick a larger tile than the device can really hold. On a card that does not spill
-        // GTT stays near zero, so the sum changes nothing there.
-        var (vram, gtt) = OnnxTiler.GetGpuMemoryUsage(deviceId);
-        return vram + gtt;
+        _read = read;
+        _sleep = sleep;
     }
+
+    public long Read(int deviceId) => _read(deviceId);
 
     public long Measure(int deviceId, Action action)
     {
@@ -1212,7 +1242,7 @@ internal sealed class DeviceMemorySampler : IDeviceMemorySampler
                     {
                         Volatile.Write(ref peak, value);
                     }
-                    Thread.Sleep(1);
+                    _sleep(SamplingIntervalMs);
                 }
             },
             cts.Token
@@ -1222,7 +1252,7 @@ internal sealed class DeviceMemorySampler : IDeviceMemorySampler
         {
             action();
             // Peak readings lag the actual allocation, so let the sampler catch up before reading
-            Thread.Sleep(20);
+            _sleep(SamplingIntervalMs);
         }
         finally
         {
