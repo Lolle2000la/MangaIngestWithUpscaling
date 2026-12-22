@@ -185,6 +185,21 @@ public class OnnxUpscaleEngine(
     /// </summary>
     private long _ownSessionMeasuredDeltaBytes;
 
+    /// <summary>
+    /// The predicted peak of every upscale-namespace session variant the engine has run a page
+    /// on and the factory still holds, keyed by the variant string <see cref="SessionKey.ForUpscale"/>
+    /// builds. With multi-session caching the fallback discount (used only where the driver has no
+    /// per-process figure) has to cover every resident grid, not just the last one that ran, so
+    /// the fallback sums these; entries for variants the factory no longer holds are pruned
+    /// against <see cref="IOnnxSessionFactory.GetResidentUpscaleSessionVariants"/> after every
+    /// page. Guarded by <see cref="_sessionShapeGate"/>.
+    /// <para>
+    /// Empty while the effective capacity is 1 — the single-session behaviour keeps using
+    /// <see cref="_ownSessionPeakBytes"/> alone, exactly as before.
+    /// </para>
+    /// </summary>
+    private readonly Dictionary<string, long> _residentPeakBytes = new(StringComparer.Ordinal);
+
     private readonly record struct UpscaledPage(
         byte[] Bytes,
         int Width,
@@ -362,7 +377,7 @@ public class OnnxUpscaleEngine(
                     // drain — the footprint would stay up through the next page, which then budgets
                     // against it. No inference scope is held here (the page's own ended with
                     // UpscaleWithModelAsync), which is what makes the write lock safe to take.
-                    sessionFactory.ReleaseCachedSessions();
+                    ReleaseFactorySessionsAndForgetPeaks();
                     GC.Collect();
                 }
 
@@ -796,7 +811,7 @@ public class OnnxUpscaleEngine(
             // lock on this thread is safe.
             try
             {
-                sessionFactory.ReleaseCachedSessions();
+                ReleaseFactorySessionsAndForgetPeaks();
                 GC.Collect();
             }
             catch (ObjectDisposedException)
@@ -1518,6 +1533,9 @@ public class OnnxUpscaleEngine(
                 // previous grid's session first (see there).
                 long observedVramBefore = vramBefore;
                 long? observedProcessBefore = processVramBefore;
+                // The variant the attempt that ran acquired under, null on the single-session path
+                // (see AcquireSessionForShape).
+                string? acquiredVariant = null;
                 while (true)
                 {
                     try
@@ -1527,13 +1545,11 @@ public class OnnxUpscaleEngine(
                         // waits for every in-flight scope, so a caller that decided under the gate
                         // and released outside it could be interleaved with another page's fetch,
                         // which would then run on a session cached for the previous shape.
-                        (
-                            IDisposable sessionScope,
-                            InferenceSession session,
-                            bool shapeChanged
-                        ) = AcquireSessionForShape(modelPath, attempt);
+                        (SessionLease sessionLease, bool shapeChanged, string? variant) =
+                            AcquireSessionForShape(modelPath, attempt, isFp16, scale);
                         shapeBuiltFresh = shapeChanged;
-                        using (sessionScope)
+                        acquiredVariant = variant;
+                        using (sessionLease)
                         {
                             if (shapeChanged)
                             {
@@ -1555,7 +1571,7 @@ public class OnnxUpscaleEngine(
                                 width,
                                 height,
                                 scale,
-                                session,
+                                sessionLease.Session,
                                 attempt,
                                 cancellationToken
                             );
@@ -1662,7 +1678,7 @@ public class OnnxUpscaleEngine(
                 // here with the halved split.
                 lock (_sessionShapeGate)
                 {
-                    _ownSessionPeakBytes = OnnxTiler.PredictTilePeakBytes(
+                    long predictedPeak = OnnxTiler.PredictTilePeakBytes(
                         attempt,
                         scale,
                         modelPath,
@@ -1670,6 +1686,15 @@ public class OnnxUpscaleEngine(
                         isFp16,
                         profile
                     );
+                    _ownSessionPeakBytes = predictedPeak;
+                    if (acquiredVariant is not null)
+                    {
+                        // Multi-session path: the variant's predicted peak joins the per-variant
+                        // figures the budget fallback sums, and variants the factory no longer
+                        // holds are dropped from it.
+                        _residentPeakBytes[acquiredVariant] = predictedPeak;
+                        PruneResidentPeakBytesLocked();
+                    }
                 }
 
                 RecordObservedTileFootprint(
@@ -1855,9 +1880,51 @@ public class OnnxUpscaleEngine(
         // No per-process figure (a Vulkan implementation without the extension's per-process answer,
         // an unavailable nvidia-smi): the grid's cost is the best available figure, as it always was.
         // Returning zero instead would shrink the budget rather than merely make it less precise.
+        // With multi-session caching several grids may be resident at once, and each holds its own
+        // arena, so the fallback also sums the predicted peaks of every variant the factory still
+        // holds — discounting only the last grid would charge the other residents to the other
+        // tenants and shrink the budget below what the card can actually spare.
         lock (_sessionShapeGate)
         {
-            return Math.Max(_ownSessionPeakBytes, _ownSessionMeasuredDeltaBytes);
+            long fallback = Math.Max(_ownSessionPeakBytes, _ownSessionMeasuredDeltaBytes);
+            if (_residentPeakBytes.Count > 0)
+            {
+                long residentSum = 0;
+                foreach (long predictedPeak in _residentPeakBytes.Values)
+                {
+                    residentSum += predictedPeak;
+                }
+
+                fallback = Math.Max(fallback, residentSum);
+            }
+
+            return fallback;
+        }
+    }
+
+    /// <summary>
+    /// Drops the per-variant footprint figures for sessions the factory no longer holds, so the
+    /// fallback discount cannot keep charging for an evicted grid. Called under
+    /// <see cref="_sessionShapeGate"/>; the factory call inside it takes only the factory's own
+    /// lock, which never reaches back into the engine's gate.
+    /// </summary>
+    private void PruneResidentPeakBytesLocked()
+    {
+        if (_residentPeakBytes.Count == 0)
+        {
+            return;
+        }
+
+        IReadOnlyList<string> resident = sessionFactory.GetResidentUpscaleSessionVariants();
+        List<string> evicted =
+        [
+            .. _residentPeakBytes.Keys.Where(variant =>
+                !resident.Contains(variant, StringComparer.Ordinal)
+            ),
+        ];
+        foreach (string variant in evicted)
+        {
+            _residentPeakBytes.Remove(variant);
         }
     }
 
@@ -1883,6 +1950,14 @@ public class OnnxUpscaleEngine(
     /// device probe's small tile leaves it as — so the execution provider's per-shape buffer cache
     /// cannot accumulate across a chapter. See <see cref="_sessionShape"/> for the measurement.
     /// <para>
+    /// That release-on-shape-change is the single-session behaviour, taken when
+    /// <see cref="IOnnxSessionFactory.GetEffectiveSessionCapacity"/> is 1. Above it the engine
+    /// acquires under a variant keyed by model, backend, dtype, padded tensor shape and scale
+    /// (<see cref="SessionKey.ForUpscale"/>): a shape change adds a cache entry instead of
+    /// flushing, the factory's LRU decides what leaves, and the lease protects the session from
+    /// eviction while the page runs on it.
+    /// </para>
+    /// <para>
     /// The shape gate is held across the decision, the release and the fetch. Releasing is a
     /// write-lock operation that waits for every in-flight inference scope to drain, so a caller that
     /// only took the gate for the decision and released after it could interleave with another page:
@@ -1895,7 +1970,9 @@ public class OnnxUpscaleEngine(
     /// <para>
     /// <see cref="ShapeChanged"/> is the decision itself, reported to the caller because it is also
     /// the only page that measures anything about the shape's footprint: a fresh shape allocates its
-    /// buffers now, a reused one allocates nothing (see <c>RecordObservedTileFootprint</c>).
+    /// buffers now, a reused one allocates nothing (see <c>RecordObservedTileFootprint</c>). In the
+    /// multi-session path it is the lease's <see cref="SessionLease.Created"/>: a miss means the
+    /// grid's buffers are being allocated by this page, a hit means they are already held.
     /// </para>
     /// </summary>
     /// <summary>
@@ -1970,23 +2047,48 @@ public class OnnxUpscaleEngine(
         }
     }
 
-    private (IDisposable Scope, InferenceSession Session, bool ShapeChanged) AcquireSessionForShape(
+    private (SessionLease Lease, bool ShapeChanged, string? Variant) AcquireSessionForShape(
         string modelPath,
-        OnnxTiler.TileSplit split
+        OnnxTiler.TileSplit split,
+        bool isFp16,
+        int scale
     )
     {
         lock (_sessionShapeGate)
         {
+            (int paddedWidth, int paddedHeight) = OnnxTiler.UniformTileTensorShape(split);
+
+            if (sessionFactory.GetEffectiveSessionCapacity() > 1)
+            {
+                // Multi-session caching: the variant carries everything that makes this grid's
+                // session distinct, so a shape change adds a cache entry instead of flushing the
+                // whole cache, and the factory's LRU decides what leaves. The registration still
+                // happens, so a backend demotion that drops the capacity back to 1 between pages
+                // finds the single-session path comparing against the shape that last ran.
+                RegisterSessionShapeLocked(modelPath, split);
+                string variant = SessionKey.ForUpscale(
+                    sessionFactory.GetEffectiveBackend(),
+                    isFp16,
+                    paddedWidth,
+                    paddedHeight,
+                    scale
+                );
+                SessionLease lease = sessionFactory.AcquireSession(modelPath, variant);
+                return (lease, lease.Created, variant);
+            }
+
             bool shapeChanged = RegisterSessionShapeLocked(modelPath, split);
             if (shapeChanged)
             {
-                (int paddedWidth, int paddedHeight) = OnnxTiler.UniformTileTensorShape(split);
                 logger.LogDebug(
                     "Tile shape for {Model} changed to {Width}x{Height}; releasing the cached session so the execution provider's per-shape buffer cache cannot accumulate across the chapter.",
                     Path.GetFileName(modelPath),
                     paddedWidth,
                     paddedHeight
                 );
+                // The flush frees every resident session, so the per-variant figures the budget
+                // fallback discounts go with them.
+                _residentPeakBytes.Clear();
                 sessionFactory.ReleaseCachedSessions();
                 GC.Collect();
             }
@@ -1998,7 +2100,11 @@ public class OnnxUpscaleEngine(
             try
             {
                 InferenceSession session = sessionFactory.GetOrCreateSession(modelPath);
-                return (scope, session, shapeChanged);
+                return (
+                    new SessionLease(session, created: false, scope.Dispose),
+                    shapeChanged,
+                    null
+                );
             }
             catch
             {
@@ -2024,8 +2130,28 @@ public class OnnxUpscaleEngine(
         lock (_sessionShapeGate)
         {
             RegisterSessionShapeLocked(modelPath, split);
+            // The flush frees every resident session in every namespace — the OOM backstop, which
+            // the multi-session cache does not soften — so the per-variant figures the budget
+            // fallback discounts go with them.
+            _residentPeakBytes.Clear();
             sessionFactory.ReleaseCachedSessions();
         }
+    }
+
+    /// <summary>
+    /// Synchronously flushes the factory's whole cache and drops the per-variant footprint figures
+    /// the budget fallback discounts, for the call sites where the engine provably holds no
+    /// inference scope and needs the memory gone before its next step (the GTT safety net, the
+    /// chapter boundary).
+    /// </summary>
+    private void ReleaseFactorySessionsAndForgetPeaks()
+    {
+        lock (_sessionShapeGate)
+        {
+            _residentPeakBytes.Clear();
+        }
+
+        sessionFactory.ReleaseCachedSessions();
     }
 
     /// <summary>

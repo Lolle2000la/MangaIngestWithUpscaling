@@ -68,8 +68,51 @@ public sealed class OnnxSessionFactory(
     /// becomes ready after boot is picked up without a process restart.
     /// </summary>
     private static readonly TimeSpan BackendTransientRetryInterval = TimeSpan.FromSeconds(60);
-    private readonly Dictionary<string, InferenceSession> _sessions = new(StringComparer.Ordinal);
-    private readonly LinkedList<string> _lruOrder = new();
+
+    /// <summary>
+    /// One cache namespace. Entries are keyed by (model full path, variant) and ordered by
+    /// least-recently-used; the dictionary and the list are only ever modified together under
+    /// <see cref="_lock"/>, which is what lets an entry carry its list node for O(1) recency
+    /// touches.
+    /// </summary>
+    private sealed class NamespaceCache
+    {
+        public Dictionary<SessionCacheKey, CacheEntry> Entries { get; } = new();
+        public LinkedList<SessionCacheKey> Lru { get; } = new();
+    }
+
+    /// <summary>A cache entry's key: the model's full path plus the variant ("" for the default namespace).</summary>
+    private readonly record struct SessionCacheKey(string ModelPath, string Variant);
+
+    private sealed class CacheEntry
+    {
+        public required SessionCacheKey Key { get; init; }
+        public required InferenceSession Session { get; init; }
+
+        /// <summary>
+        /// Active leases (see <see cref="AcquireSession"/>). An entry with leases is skipped by
+        /// eviction even when the cache is over capacity: a session a caller is running on stays
+        /// resident for the next page instead of being retired and rebuilt.
+        /// </summary>
+        public int Leases;
+
+        public LinkedListNode<SessionCacheKey>? Node;
+    }
+
+    /// <summary>
+    /// The default namespace: the detector's and the calibrator's sessions, keyed by model path
+    /// with an empty variant. Capacity is <see cref="MaxCachedSessions"/> (one) whatever
+    /// <see cref="UpscalerConfig.MaxCachedSessions"/> says — the upscaler's capacity buys the
+    /// upscale namespace only, and the detector keeps the single-session behaviour it was measured
+    /// with.
+    /// </summary>
+    private readonly NamespaceCache _defaultSessions = new();
+
+    /// <summary>
+    /// The upscale namespace: the upscaler's sessions, keyed by (model path, variant). Capacity
+    /// comes from <see cref="GetEffectiveSessionCapacity"/>.
+    /// </summary>
+    private readonly NamespaceCache _upscaleSessions = new();
 
     /// <summary>
     /// Sessions removed from the cache (evicted or invalidated) that a caller may still be running
@@ -88,7 +131,28 @@ public sealed class OnnxSessionFactory(
     private readonly ReaderWriterLockSlim _activeExecutionLock = new(
         LockRecursionPolicy.SupportsRecursion
     );
+
+    /// <summary>
+    /// The default namespace's capacity: one session, the behaviour the detector and the
+    /// calibrator were measured with. The upscale namespace's capacity comes from
+    /// <see cref="UpscalerConfig.MaxCachedSessions"/> and <see cref="GetEffectiveSessionCapacity"/>.
+    /// </summary>
     public const int MaxCachedSessions = 1;
+
+    /// <summary>
+    /// The capacity automatic (<see cref="UpscalerConfig.MaxCachedSessions"/> = 0) resolves to on
+    /// CUDA, the one backend whose per-shape buffer accumulation a multi-session cache pays for
+    /// with measured rebuilds instead of GTT spills. Every other resolved backend keeps one
+    /// session per model.
+    /// </summary>
+    internal const int AutoCudaSessionCacheCapacity = 3;
+
+    /// <summary>
+    /// Test seam: when set, it replaces the backend-to-capacity resolution so tests can exercise
+    /// multi-session caching on a host without a CUDA device. Null in production.
+    /// </summary>
+    internal Func<Shared.Configuration.GpuBackend, int>? CapacityResolverOverride { get; set; }
+
     private volatile bool _disposed;
 
     public IDisposable EnterInferenceScope()
@@ -111,61 +175,234 @@ public sealed class OnnxSessionFactory(
         }
     }
 
-    public InferenceSession GetOrCreateSession(string modelPath)
+    public InferenceSession GetOrCreateSession(string modelPath) =>
+        GetOrCreateSessionCore(modelPath, variant: null);
+
+    /// <inheritdoc />
+    public InferenceSession GetOrCreateSession(string modelPath, string variant) =>
+        GetOrCreateSessionCore(modelPath, variant);
+
+    /// <inheritdoc />
+    public SessionLease AcquireSession(string modelPath, string? variant = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
-        string fullPath = Path.GetFullPath(modelPath);
+        // The scope is entered before the entry is leased, so the drain that disposes retired
+        // sessions — which takes the write lock and therefore waits for this scope — can never
+        // free a session this method is about to hand out. Between the two steps another thread
+        // can still retire the entry (its lease count is not up yet); retirement only defers the
+        // disposal to that drain, so the worst case is a session rebuilt once more, never a
+        // use-after-free.
+        IDisposable scope = EnterInferenceScope();
+        try
+        {
+            lock (_lock)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+
+                NamespaceCache cache = variant is null ? _defaultSessions : _upscaleSessions;
+                SessionCacheKey key = new(Path.GetFullPath(modelPath), variant ?? string.Empty);
+                bool created = false;
+
+                if (!cache.Entries.TryGetValue(key, out CacheEntry? entry))
+                {
+                    EvictIdleToFitLocked(cache, CapacityFor(cache));
+                    InferenceSession session = CreateSession(key.ModelPath);
+                    entry = new CacheEntry { Key = key, Session = session };
+                    created = true;
+                    cache.Entries[key] = entry;
+                    entry.Node = cache.Lru.AddLast(key);
+                    LogCacheMiss(key, cache);
+                }
+
+                TouchLru(cache, entry);
+                entry.Leases++;
+                return new SessionLease(entry.Session, created, () =>
+                    ReleaseLease(cache, variant is null, key, entry, scope)
+                );
+            }
+        }
+        catch
+        {
+            scope.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Ends one lease: decrements the entry's lease count and, when the cache is now over
+    /// capacity, trims it back. The scope is exited last and exactly once (the lease itself is
+    /// idempotent), after the cache bookkeeping — which never blocks on the scope — is done.
+    /// </summary>
+    private void ReleaseLease(
+        NamespaceCache cache,
+        bool defaultNamespace,
+        SessionCacheKey key,
+        CacheEntry entry,
+        IDisposable scope
+    )
+    {
+        try
+        {
+            lock (_lock)
+            {
+                if (entry.Leases > 0)
+                {
+                    entry.Leases--;
+                }
+
+                // A released lease can leave the cache above capacity (entries held while all
+                // were leased are allowed to exceed it); trim the idle excess back down.
+                int capacity = defaultNamespace ? MaxCachedSessions : GetEffectiveSessionCapacity();
+                if (cache.Entries.Count > capacity)
+                {
+                    EvictIdleOverCapacityLocked(cache, capacity);
+                }
+            }
+        }
+        finally
+        {
+            scope.Dispose();
+        }
+    }
+
+    private InferenceSession GetOrCreateSessionCore(string modelPath, string? variant)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
 
         lock (_lock)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
 
-            if (_sessions.TryGetValue(fullPath, out var existing))
+            NamespaceCache cache = variant is null ? _defaultSessions : _upscaleSessions;
+            SessionCacheKey key = new(Path.GetFullPath(modelPath), variant ?? string.Empty);
+
+            if (cache.Entries.TryGetValue(key, out CacheEntry? existing))
             {
-                RemoveFromLru(fullPath);
-                _lruOrder.AddLast(fullPath);
-                return existing;
+                TouchLru(cache, existing);
+                return existing.Session;
             }
 
-            // Evict least-recently-used sessions if at capacity
-            while (_sessions.Count >= MaxCachedSessions && _lruOrder.Count > 0)
-            {
-                string oldestPath = _lruOrder.First!.Value;
-                _lruOrder.RemoveFirst();
+            EvictIdleToFitLocked(cache, CapacityFor(cache));
 
-                if (_sessions.Remove(oldestPath, out var oldSession))
-                {
-                    logger.LogInformation(
-                        "Evicting least recently used model {OldModel} to free GPU memory (capacity {Capacity})",
-                        Path.GetFileName(oldestPath),
-                        MaxCachedSessions
-                    );
-
-                    // Retired rather than disposed here: this runs while the caller holds its read
-                    // scope, and the write lock a synchronous dispose needs would deadlock the same
-                    // thread.
-                    RetireLocked(oldSession);
-                }
-            }
-
-            // Said at Debug rather than Information: with MaxCachedSessions == 1 every model switch
-            // rebuilds a session, and a chapter that cycles through its candidate models does that once
-            // per page. Without this line the only visible symptom is a multi-second pause and a VRAM
-            // plot that falls and climbs again, which is what an operator reported.
-            logger.LogDebug(
-                "Session cache miss for {Model}; building one (capacity {Capacity}, currently cached: {Cached}).",
-                Path.GetFileName(fullPath),
-                MaxCachedSessions,
-                _sessions.Count
-            );
-
-            InferenceSession session = CreateSession(fullPath);
-            _sessions[fullPath] = session;
-            _lruOrder.AddLast(fullPath);
+            // Said at Debug rather than Information: with a capacity of 1 every model switch
+            // rebuilds a session, and a chapter that cycles through its candidate models does that
+            // once per page. Without this line the only visible symptom is a multi-second pause
+            // and a VRAM plot that falls and climbs again, which is what an operator reported.
+            InferenceSession session = CreateSession(key.ModelPath);
+            var entry = new CacheEntry { Key = key, Session = session };
+            cache.Entries[key] = entry;
+            entry.Node = cache.Lru.AddLast(key);
+            LogCacheMiss(key, cache);
             return session;
         }
     }
+
+    /// <summary>
+    /// The capacity of one namespace: the default namespace is always one session; the upscale
+    /// namespace follows <see cref="GetEffectiveSessionCapacity"/>. Called under
+    /// <see cref="_lock"/>; the backend resolution it reaches takes only
+    /// <see cref="_backendGate"/>, which never takes <see cref="_lock"/>.
+    /// </summary>
+    private int CapacityFor(NamespaceCache cache) =>
+        ReferenceEquals(cache, _defaultSessions)
+            ? MaxCachedSessions
+            : GetEffectiveSessionCapacity();
+
+    /// <summary>
+    /// Moves <paramref name="entry"/> to the most-recently-used end of its namespace's list.
+    /// Called under <see cref="_lock"/>.
+    /// </summary>
+    private static void TouchLru(NamespaceCache cache, CacheEntry entry)
+    {
+        if (entry.Node is not null)
+        {
+            cache.Lru.Remove(entry.Node);
+            entry.Node = cache.Lru.AddLast(entry.Key);
+        }
+    }
+
+    /// <summary>
+    /// Retires idle entries until the cache holds fewer than <paramref name="capacity"/> sessions,
+    /// making room for the entry the caller is about to add. Leased entries are skipped even at
+    /// capacity: a session a caller is running on is not eviction material, and when every entry
+    /// is leased the cache is allowed to exceed capacity until a lease is released (or a later
+    /// acquire finds an idle one). Called under <see cref="_lock"/>.
+    /// </summary>
+    private void EvictIdleToFitLocked(NamespaceCache cache, int capacity)
+    {
+        while (cache.Entries.Count >= capacity)
+        {
+            if (!TryEvictOldestIdleLocked(cache))
+            {
+                return;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Retires idle entries until the cache holds at most <paramref name="capacity"/> sessions.
+    /// Called under <see cref="_lock"/>, after leases have been released or entries added.
+    /// </summary>
+    private void EvictIdleOverCapacityLocked(NamespaceCache cache, int capacity)
+    {
+        while (cache.Entries.Count > capacity)
+        {
+            if (!TryEvictOldestIdleLocked(cache))
+            {
+                return;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Retires the least-recently-used entry that no lease holds. Returns false when every entry
+    /// is leased, which is the signal for the callers above to stop rather than dispose a
+    /// session a caller is running on. Called under <see cref="_lock"/>.
+    /// </summary>
+    private bool TryEvictOldestIdleLocked(NamespaceCache cache)
+    {
+        for (
+            LinkedListNode<SessionCacheKey>? node = cache.Lru.First;
+            node is not null;
+            node = node.Next
+        )
+        {
+            if (
+                cache.Entries.TryGetValue(node.Value, out CacheEntry? candidate)
+                && candidate.Leases == 0
+            )
+            {
+                cache.Entries.Remove(node.Value);
+                cache.Lru.Remove(node);
+                candidate.Node = null;
+
+                logger.LogInformation(
+                    "Evicting least recently used session ({Model}, variant {Variant}) to free GPU memory; {Namespace} capacity was reached",
+                    Path.GetFileName(node.Value.ModelPath),
+                    node.Value.Variant.Length == 0 ? "-" : node.Value.Variant,
+                    ReferenceEquals(cache, _defaultSessions) ? "default" : "upscale"
+                );
+
+                // Retired rather than disposed here: eviction runs while the evicting caller may
+                // hold a read scope, and the write lock a synchronous dispose needs would
+                // deadlock the same thread.
+                RetireLocked(candidate.Session);
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private void LogCacheMiss(SessionCacheKey key, NamespaceCache cache) =>
+        logger.LogDebug(
+            "Session cache miss for {Model} (variant {Variant}); building one ({Namespace} namespace, currently cached: {Cached}).",
+            Path.GetFileName(key.ModelPath),
+            key.Variant.Length == 0 ? "-" : key.Variant,
+            ReferenceEquals(cache, _defaultSessions) ? "default" : "upscale",
+            cache.Entries.Count
+        );
 
     public void InvalidateSession(string modelPath)
     {
@@ -177,34 +414,87 @@ public sealed class OnnxSessionFactory(
         {
             if (_disposed)
                 return;
-            if (_sessions.Remove(fullPath, out var session))
-            {
-                RemoveFromLru(fullPath);
-                RetireLocked(session);
-            }
+
+            // Every variant and every namespace: a model fault says something about the file,
+            // not about one shape's session, and the engine's probe paths invalidate by model
+            // path alone.
+            RetireModelLocked(_defaultSessions, fullPath);
+            RetireModelLocked(_upscaleSessions, fullPath);
         }
     }
 
     /// <summary>
-    /// Removes <paramref name="fullPath"/> from the LRU list.
-    /// <para>
-    /// Ordinal, matching <see cref="_sessions"/>: both are keyed by the same full paths, so an ordinal
-    /// removal finds the entry the cache holds. A case-insensitive match would remove the wrong node on
-    /// a case-sensitive filesystem, where two paths differing only in case are different models — the
-    /// list would lose an entry the cache still has, and the eviction order would no longer describe
-    /// the sessions it exists to order.
-    /// </para>
+    /// Retires every entry of <paramref name="modelPath"/> from one namespace.
+    /// Called under <see cref="_lock"/>.
     /// </summary>
-    private void RemoveFromLru(string fullPath)
+    private void RetireModelLocked(NamespaceCache cache, string modelPath)
     {
-        for (LinkedListNode<string>? node = _lruOrder.First; node is not null; node = node.Next)
+        List<SessionCacheKey> matches =
+        [
+            .. cache.Entries.Keys.Where(key =>
+                string.Equals(key.ModelPath, modelPath, StringComparison.Ordinal)
+            ),
+        ];
+
+        foreach (SessionCacheKey key in matches)
         {
-            if (string.Equals(node.Value, fullPath, StringComparison.Ordinal))
+            if (cache.Entries.Remove(key, out CacheEntry? entry))
             {
-                _lruOrder.Remove(node);
-                return;
+                if (entry.Node is not null)
+                {
+                    cache.Lru.Remove(entry.Node);
+                    entry.Node = null;
+                }
+
+                RetireLocked(entry.Session);
             }
         }
+    }
+
+    /// <inheritdoc />
+    public IReadOnlyList<string> GetResidentUpscaleSessionVariants()
+    {
+        lock (_lock)
+        {
+            if (_disposed)
+                return [];
+
+            return [.. _upscaleSessions.Entries.Keys.Select(key => key.Variant)];
+        }
+    }
+
+    /// <inheritdoc />
+    public int GetEffectiveSessionCapacity()
+    {
+        if (CapacityResolverOverride is { } resolver)
+        {
+            return resolver(GetEffectiveBackend());
+        }
+
+        return ResolveSessionCacheCapacity(config.Value.MaxCachedSessions, GetEffectiveBackend());
+    }
+
+    /// <summary>
+    /// The capacity resolution itself, isolated so it can be tested without a CUDA device:
+    /// automatic (0) is <see cref="AutoCudaSessionCacheCapacity"/> on CUDA and one everywhere
+    /// else; an explicit value is honoured on CUDA (clamped to the supported range, which
+    /// <see cref="UpscalerConfigValidator"/> already rejects outside of) and clamped to one
+    /// elsewhere, where a second resident session doubles the per-shape buffer cache's cost for
+    /// no measured gain.
+    /// </summary>
+    internal static int ResolveSessionCacheCapacity(int configured, GpuBackend backend)
+    {
+        if (backend != GpuBackend.CUDA)
+        {
+            return 1;
+        }
+
+        if (configured <= 0)
+        {
+            return AutoCudaSessionCacheCapacity;
+        }
+
+        return Math.Min(configured, Shared.Configuration.UpscalerConfig.MaxCachedSessionsSupported);
     }
 
     /// <summary>
@@ -303,13 +593,16 @@ public sealed class OnnxSessionFactory(
             if (_disposed)
                 return;
 
-            foreach (var session in _sessions.Values)
+            foreach (NamespaceCache cache in new[] { _defaultSessions, _upscaleSessions })
             {
-                RetireLocked(session);
-            }
+                foreach (CacheEntry entry in cache.Entries.Values)
+                {
+                    RetireLocked(entry.Session);
+                }
 
-            _sessions.Clear();
-            _lruOrder.Clear();
+                cache.Entries.Clear();
+                cache.Lru.Clear();
+            }
         }
     }
 
@@ -324,9 +617,13 @@ public sealed class OnnxSessionFactory(
             if (_disposed)
                 return;
 
-            batch = [.. _sessions.Values, .. _retired];
-            _sessions.Clear();
-            _lruOrder.Clear();
+            batch = [.. SnapshotAllLocked(), .. _retired];
+            foreach (NamespaceCache cache in new[] { _defaultSessions, _upscaleSessions })
+            {
+                cache.Entries.Clear();
+                cache.Lru.Clear();
+            }
+
             _retired.Clear();
         }
 
@@ -361,6 +658,24 @@ public sealed class OnnxSessionFactory(
         {
             _activeExecutionLock.ExitWriteLock();
         }
+    }
+
+    /// <summary>
+    /// Every session in every namespace, for the synchronous flush and the shutdown teardown.
+    /// Called under <see cref="_lock"/>.
+    /// </summary>
+    private List<InferenceSession> SnapshotAllLocked()
+    {
+        List<InferenceSession> all = [];
+        foreach (NamespaceCache cache in new[] { _defaultSessions, _upscaleSessions })
+        {
+            foreach (CacheEntry entry in cache.Entries.Values)
+            {
+                all.Add(entry.Session);
+            }
+        }
+
+        return all;
     }
 
     public InferenceSession CreateSession(string modelPath)
@@ -1085,9 +1400,13 @@ public sealed class OnnxSessionFactory(
         List<InferenceSession> sessionsToDispose;
         lock (_lock)
         {
-            sessionsToDispose = [.. _sessions.Values, .. _retired];
-            _sessions.Clear();
-            _lruOrder.Clear();
+            sessionsToDispose = [.. SnapshotAllLocked(), .. _retired];
+            foreach (NamespaceCache cache in new[] { _defaultSessions, _upscaleSessions })
+            {
+                cache.Entries.Clear();
+                cache.Lru.Clear();
+            }
+
             _retired.Clear();
         }
 

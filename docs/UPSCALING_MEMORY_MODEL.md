@@ -96,16 +96,24 @@ A freshly created session reserves ~380 MB of VRAM on this card before any infer
 WebGPU EP arenas, Dawn/Vulkan driver-side allocations and pipeline caches). It is subtracted from
 the budget once, as `OnnxTiler.SessionReservationBytes` (384 MiB).
 
-### 1.4 One session at a time
+### 1.4 Bounded session cache
 
-`OnnxSessionFactory` caches exactly one model (`MaxCachedSessions = 1`), because a second resident
-model doubles `C` for no gain while consecutive chapters are the common case. The page-break
-detector shares the same factory, so on a worker that runs detection and upscaling at the same time
-the two evict each other's model: every switch pays a reload. That is a throughput cost, not a
-correctness one — `EnterInferenceScope` takes a **read** lock, so the two do run concurrently rather
-than being serialised, and the eviction is made safe by retiring the session and disposing it only
-once every scope has drained (`OnnxSessionFactory.RetireLocked` / `DrainRetired`) — and it is the
-deliberate price of keeping `C` to a single model.
+`OnnxSessionFactory` caches in two namespaces. The detector's (and the calibrator's) default
+namespace holds exactly one model (`MaxCachedSessions = 1`), because a second resident model
+doubles `C` for no gain while consecutive chapters are the common case. The upscaler's namespace
+holds sessions keyed by model and padded tile shape with the capacity `Upscaler:MaxCachedSessions`
+gives — automatic (0) is 3 on CUDA and 1 on every other resolved backend — so pages that alternate
+shapes or models reuse a resident session instead of paying a rebuild (and, on WebGPU, a GTT
+spill) on every change. Eviction is least-recently-used and skips entries a lease is held on; the
+eviction is made safe by retiring the session and disposing it only once every scope has drained
+(`OnnxSessionFactory.RetireLocked` / `DrainRetired`). The multi-session cache trades device memory
+for fewer rebuilds: every resident session holds its own arena, the engine's budget fallback
+discounts the sum of the resident grids' predicted footprints where the driver has no per-process
+figure, and the out-of-memory descent and the chapter boundary release everything regardless of
+capacity. The page-break detector shares the same factory but lives in its own namespace, so it no
+longer evicts the upscaler's page sessions — the switch it still causes with the upscaler's probe
+sessions is a throughput cost, not a correctness one: `EnterInferenceScope` takes a **read** lock,
+so the two do run concurrently rather than being serialised.
 
 The detector infers one window at a time, sized to the same budget tile sizing uses: the whole page in
 a single pass when it fits, otherwise the largest window that does (a window's context rows are

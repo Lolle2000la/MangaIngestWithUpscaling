@@ -105,9 +105,27 @@ public sealed class UpscalerConfigValidator : IValidateOptions<UpscalerConfig>
         invalid.AddRange(options.FindInvalidPreprocessingSettings());
         invalid.AddRange(options.FindInvalidArchitecturePreference());
         invalid.AddRange(options.FindInvalidGpuBackendSettings());
+        invalid.AddRange(options.FindInvalidSessionCacheSettings());
         return invalid.Count == 0
             ? ValidateOptionsResult.Success
             : ValidateOptionsResult.Fail(invalid);
+    }
+}
+
+/// <summary>
+/// The session-cache half of <see cref="UpscalerConfigValidator"/>. The capacity is clamped
+/// silently on non-CUDA backends and bounded by the factory on CUDA, so an out-of-range value
+/// would otherwise be applied as something other than what was configured — the same trade-off
+/// the VRAM utilization fraction makes.
+/// </summary>
+public static class UpscalerConfigSessionCacheValidation
+{
+    public static IEnumerable<string> FindInvalidSessionCacheSettings(this UpscalerConfig config)
+    {
+        if (config.MaxCachedSessions is < 0 or > UpscalerConfig.MaxCachedSessionsSupported)
+        {
+            yield return $"{UpscalerConfig.Position}:{nameof(UpscalerConfig.MaxCachedSessions)} = {config.MaxCachedSessions}: expected 0 (automatic) or 1-{UpscalerConfig.MaxCachedSessionsSupported}";
+        }
     }
 }
 

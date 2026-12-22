@@ -132,6 +132,36 @@ public record UpscalerConfig
     public int TileSize { get; set; } = 0;
 
     /// <summary>
+    ///     Maximum number of upscale sessions the session cache keeps resident, keyed by model
+    ///     and padded tile shape (the upscaler's namespace; the detector's and calibrator's
+    ///     sessions are a separate namespace and are not counted).
+    ///     <para>
+    ///     0 (the default) is automatic: 3 on CUDA — the one backend whose per-shape buffer
+    ///     accumulation a multi-session cache turns into measured rebuild savings instead of GTT
+    ///     spills — and 1 on every other resolved backend. An explicit value in
+    ///     1..<see cref="MaxCachedSessionsSupported"/> is honoured on CUDA and clamped to 1
+    ///     elsewhere (a second resident session doubles the per-shape buffer cache's cost there
+    ///     for no measured gain). The value must be within 0..<see cref="MaxCachedSessionsSupported"/>;
+    ///     anything else fails startup in <see cref="UpscalerConfigValidator"/>.
+    ///     </para>
+    ///     <para>
+    ///     The multi-session cache trades device memory for fewer session rebuilds when pages
+    ///     alternate shapes or models: every resident session holds its own arena, and the
+    ///     engine's budget fallback discounts the sum of the resident grids' predicted footprints.
+    ///     Out-of-memory descent and the chapter boundary release everything regardless of the
+    ///     capacity.
+    ///     </para>
+    /// </summary>
+    public int MaxCachedSessions { get; set; } = 0;
+
+    /// <summary>
+    ///     The largest <see cref="MaxCachedSessions"/> the validator accepts. Above it the per-resident-session
+    ///     arenas stop being a bounded trade and start being a guarantee of out-of-memory descent on
+    ///     any card smaller than the sum of the grids.
+    /// </summary>
+    public const int MaxCachedSessionsSupported = 8;
+
+    /// <summary>
     ///     Memory budget for automatic tile size estimation, as a byte count or a size string
     ///     (<c>1GiB</c>, <c>12 GiB</c>, <c>12288MiB</c>). Unset or empty means 0
     ///     (<see cref="ResolvedMemoryBudgetBytes"/>), which tells tile sizing to detect the budget

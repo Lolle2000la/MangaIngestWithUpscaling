@@ -479,4 +479,56 @@ public class UpscalerConfigValidatorTests
         Assert.Empty(
             new UpscalerConfig { PreferredGpuBackend = backend }.FindInvalidGpuBackendSettings()
         );
+
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(9)]
+    [InlineData(int.MinValue)]
+    [InlineData(int.MaxValue)]
+    public void RejectsAnOutOfRangeMaxCachedSessions(int value)
+    {
+        // The factory clamps an explicit value to 1 on non-CUDA backends and bounds it on CUDA,
+        // so an out-of-range value would be applied as something other than what was configured —
+        // the same trade-off the VRAM utilization fraction makes. Fail the boot instead.
+        List<string> invalid = new UpscalerConfig { MaxCachedSessions = value }
+            .FindInvalidSessionCacheSettings()
+            .ToList();
+
+        Assert.Single(invalid);
+        Assert.Contains("Upscaler:MaxCachedSessions", invalid[0], StringComparison.Ordinal);
+        Assert.Contains("expected 0 (automatic) or 1-8", invalid[0], StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(0)] // automatic: 3 on CUDA, 1 elsewhere
+    [InlineData(1)]
+    [InlineData(8)]
+    public void AcceptsMaxCachedSessionsInRange(int value) =>
+        Assert.Empty(
+            new UpscalerConfig { MaxCachedSessions = value }.FindInvalidSessionCacheSettings()
+        );
+
+    [Fact]
+    public void ValidateResult_FailsForAnOutOfRangeMaxCachedSessions()
+    {
+        // The wiring half: the range check must be part of Validate's aggregation, not just a
+        // helper nobody calls — an unset or in-range configuration must still pass.
+        var validator = new UpscalerConfigValidator();
+
+        ValidateOptionsResult result = validator.Validate(
+            null,
+            new UpscalerConfig { MaxCachedSessions = 9 }
+        );
+
+        Assert.True(result.Failed);
+        Assert.Contains(
+            "Upscaler:MaxCachedSessions",
+            result.FailureMessage,
+            StringComparison.Ordinal
+        );
+        Assert.Equal(
+            ValidateOptionsResult.Success,
+            validator.Validate(null, new UpscalerConfig { MaxCachedSessions = 0 })
+        );
+    }
 }
