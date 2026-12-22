@@ -86,8 +86,10 @@ operation):
   the fresh loader, while a stale, incomplete, unversioned or uncovered snapshot still reloads
   through the supplied loader fail-closed. `RenameUpscaledChaptersSeriesTask`, the `UpscaleTask`
   publish path, `UpscaledChapterFileHelper.ReconcileCommittedUpscaledOutputAsync` (no-held-batch
-  path) and `ChapterProcessingService`'s no-held move path with a supplied snapshot opt in; other
-  callers default to always invoking their loader (see Residuals).
+  path), `ChapterProcessingService`'s no-held move path with a supplied snapshot, and
+  `ChapterMergeCoordinator` (`EnsureFreshProtectedOriginalsAsync` and
+  `TryAcquireMergeMutationSessionAsync`) opt in; other callers default to always invoking their
+  loader (see Residuals).
 - **Workspace loader adapters**: `LibraryIndexWorkspace.CreateFreshLoaderAdapter` routes a session
   or boundary fresh loader through the validated slot (zero DB load when the stored snapshot
   still validates under the held gate, otherwise a fail-closed fresh reload), and callers settle
@@ -95,8 +97,8 @@ operation):
   flows it now backs `MangaLibraryMover` target-directory ensure and empty source-directory
   cleanup, `MangaMerger` empty-directory cleanup, and
   `IngestProcessor.DeletePendingIngestPartFilesAsync` (which unions the library's configured
-  roots with the pending deletions' ingest roots and reuses/settles that union slot instead of a
-  direct per-batch `LoadForLibraryAsync`).
+  roots with the pending deletions' ingest roots and reuses/settles a dedicated pending-deletion
+  slot keyed by that union root set instead of a direct per-batch `LoadForLibraryAsync`).
 - **Image-filter batch**: `ApplyImageFiltersTask` shares one operation-scoped
   `LibraryIndexWorkspace` + slot across the batch; each chapter still owns its own batch, mark and
   single version publication, reuses the settled snapshot under its held gate and settles the
@@ -113,8 +115,9 @@ operation):
   empty-directory cleanup load through the fresh loader instead of the pre-save snapshot. The
   pending ingest-part deletion batch (`DeletePendingIngestPartFilesAsync`) routes through the same
   workspace over the union of configured library roots and pending ingest roots, reusing and
-  settling that union slot. An unexpected version advance or failed settlement drops the slot and
-  the next acquisition reloads fail-closed.
+  settling a dedicated pending-deletion workspace slot keyed by that union root set so normal
+  configured-root sessions keep their own slot and settle cleanly. An unexpected version advance
+  or failed settlement drops the slot and the next acquisition reloads fail-closed.
 - **Repair**: repair flows reuse their pre-flight protected-original index for the merge session
   instead of a second full load (re-validate under the gate; reload fresh when stale).
 - **Merge/revert**: revert drops/appends chapter entries through delta helpers only — the retired
@@ -173,9 +176,10 @@ operation):
   instead of a tracked load per chapter. Each parallel worker keeps its own fresh context, used
   only for its own queries and validated writes; before persisting a row mutation its tracked
   copy is detached and `PersistChapterMutationsAsync` issues one conditional `ExecuteUpdateAsync`
-  predicate over `Id`/`MangaId`/`FileName`/`RelativePath`/`IsUpscaled`/`UpscalerProfileId` (plus
-  `ModifiedAt` unless timestamp updates are skipped) matching the guard (`ChapterRowGuard`)'s
-  last committed state, with a no-op validation when no guarded field changes. A zero-row update
+  predicate over `Id`/`MangaId`/`FileName`/`RelativePath`/`IsUpscaled`/`UpscalerProfileId`
+  matching the guard (`ChapterRowGuard`)'s last committed state, with a no-op validation when no
+  guarded field changes; `ModifiedAt` is not a guard field and is set only on a successful write
+  unless timestamp updates are skipped (`SkipTimestampUpdates`). A zero-row update
   or missing validated row fails closed through the existing epoch-poison/error path (the log
   distinguishes a removed row from a changed one), so a concurrent writer changing the row after
   preload or between persists is never overwritten. The guard validates against the last
@@ -293,18 +297,28 @@ library-gate hold for throughput (merge/revert copies and ZIP writes would other
 every mutator). Conflict safety comes from under-gate revalidation before any journal, backup or
 target write: fingerprints/hashes, page sets, source/target snapshots and protected originals are
 rechecked under the reacquired gate and a mismatch fails closed — nothing is written and no
-version is bumped. The archive fingerprint is the file length, last-write/creation timestamps and
-the SHA-256 of a head+tail sample (first 4 KiB and last 4 KiB, ≤ 8 KiB total). The contract is
-cooperative in-process mutation detection: a cooperative writer, scan or mutation must change the
-length, a timestamp or bytes within the sampled head/tail. It is not a cryptographic
-integrity/authenticity guarantee, not adversarial tamper detection, and not cross-process detection
-beyond the mutation-version stamp model; a same-length, same-timestamp change confined to the middle
-of the file outside the sampled head/tail is intentionally outside the cooperative contract and can
-go undetected. No full-file hash is computed or claimed. The planning session is released before
-packing, so another mutator can interleave and its version advance is refused by the under-gate
-validation. Classic `ChapterPartMerger` merge and restore flows stage under the chapter gate only
-and revalidate under their own library session before publish (the legacy no-guard path has no
-library session or version publication).
+version is bumped. Two archive-integrity mechanisms are used, with different blind spots:
+
+- **Sampled probe (metadata staging, split apply, repair merge, ingest source preparation)**:
+  `ArchiveMutationBoundary.TryProbeReadableArchive`, `SplitApplicationService.TryProbeSourceArchive`,
+  `RepairService.TryProbeRepairTarget` and `IngestProcessor.CaptureIngestSourceProbe` /
+  `TryReadIngestFileProbe` compare file length, last-write/creation timestamps and the SHA-256 of
+  a head+tail sample (first 4 KiB and last 4 KiB, ≤ 8 KiB total). The contract is cooperative
+  in-process mutation detection: a cooperative writer, scan or mutation must change the length, a
+  timestamp or bytes within the sampled head/tail. A same-length, same-timestamp change confined
+  to the middle of the file outside the sampled head/tail can go undetected in these flows; no
+  full-file hash is computed for them or claimed.
+- **Full-file SHA-256 content hashes (journaled merge, revert, classic merge/restore, recovery
+  guard and post-commit recovery)**: these flows compute full-file SHA-256 hashes
+  (`ContentHash.ComputeSha256HexAsync`) plus page/symlink/structural facts for sources, targets and
+  staged/consumed archives, so they do not share the sampled mid-file blind spot. A full hash is
+  still not a cryptographic integrity/authenticity guarantee and not adversarial tamper detection,
+  and cross-process advances remain outside the mutation-version stamp model.
+
+The planning session is released before packing, so another mutator can interleave and its version
+advance is refused by the under-gate validation. Classic `ChapterPartMerger` merge and restore flows
+stage under the chapter gate only and revalidate under their own library session before publish
+(the legacy no-guard path has no library session or version publication).
 
 ## Invariants preserved
 
@@ -345,14 +359,20 @@ library session or version publication).
   root — and the target slot for a same-library merge — under one batch; failed ensures expect no
   publication; deviation fails closed and logs a warning); no deeper publication-level
   observability beyond that settle warning.
-- **Sampled fingerprint, not full-file**: staged-publish / under-gate revalidation (metadata
-  staging, split apply, repair merge, journaled merge, revert, classic merge, ingest source
-  preparation) compares file length, last-write/creation timestamps and the SHA-256 of a head+tail
-  sample (first 4 KiB and last 4 KiB, ≤ 8 KiB total). This is cooperative in-process mutation
-  detection only — not a cryptographic integrity/authenticity guarantee, not adversarial tamper
-  detection, and not cross-process detection beyond the mutation-version stamp model. A
-  same-length, same-timestamp mid-file change outside the sampled head/tail can go undetected; no
-  full-file hash protection is claimed or implemented (a full hash is deliberately not required).
+- **Sampled probe vs full-file hash boundary**: the staged-publish / under-gate revalidation probe
+  for metadata staging, split apply, repair merge and ingest source preparation
+  (`ArchiveMutationBoundary.TryProbeReadableArchive`, `SplitApplicationService.TryProbeSourceArchive`,
+  `RepairService.TryProbeRepairTarget`, `IngestProcessor.CaptureIngestSourceProbe` /
+  `TryReadIngestFileProbe`) compares file length, last-write/creation timestamps and the SHA-256 of a
+  head+tail sample (first 4 KiB and last 4 KiB, ≤ 8 KiB total); no full-file hash is computed for
+  those flows or claimed for them. It is cooperative in-process mutation detection only, and a
+  same-length, same-timestamp mid-file change outside the sampled head/tail can go undetected there.
+  Journaled merge, revert, classic merge/restore and the recovery guard/post-commit recovery instead
+  compute full-file SHA-256 content hashes (`ContentHash.ComputeSha256HexAsync`) plus
+  page/symlink/structural facts for sources, targets and staged/consumed archives, so they do not
+  share that sampled mid-file blind spot. Neither mechanism is a cryptographic integrity/authenticity
+  guarantee or adversarial tamper detection, and cross-process advances remain outside the
+  mutation-version stamp model.
 - **Created-directory cleanup residuals**: old journals written before `CreatedDirectories` existed
   carry no directory list and cannot clean staging-created directories. The creator's recorded list
   is lost if its own journal was removed before a sibling rollback or an offline recovery pass

@@ -20742,6 +20742,201 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
         Assert.Equal(rivalProfile.Id, preserved.UpscalerProfileId);
     }
 
+    [Theory]
+    [InlineData("FileName")]
+    [InlineData("MangaId")]
+    [Trait("Category", "Integration")]
+    public async Task PersistChapterMutationsAsync_RivalChangesUnwrittenGuardedField_RefusesAndPreservesRivalValue(
+        string rivalField
+    )
+    {
+        // The conditional UPDATE predicate covers every guarded field, including ones this worker
+        // does not write (FileName, MangaId). A rival change to such a field must still make the
+        // worker's RelativePath-only write affect zero rows and fail closed.
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using ApplicationDbContext seed = _db.CreateContext();
+        var library = new Library
+        {
+            Name = "Lib",
+            NotUpscaledLibraryPath = Path.Combine(
+                Path.GetTempPath(),
+                "integrity-row-guard-unwritten-" + rivalField
+            ),
+        };
+        var manga = new Manga { PrimaryTitle = "Series", Library = library };
+        var otherManga = new Manga { PrimaryTitle = "Other Series", Library = library };
+        var chapter = new Chapter
+        {
+            FileName = "Ch1.cbz",
+            RelativePath = Path.Combine("Series", "Ch1.cbz"),
+            Manga = manga,
+            IsUpscaled = false,
+        };
+        manga.Chapters.Add(chapter);
+        library.MangaSeries.Add(manga);
+        library.MangaSeries.Add(otherManga);
+        seed.Libraries.Add(library);
+        await seed.SaveChangesAsync(ct);
+
+        Chapter snapshot = await seed
+            .Chapters.AsNoTracking()
+            .SingleAsync(c => c.Id == chapter.Id, ct);
+        LibraryIntegrityChecker.ChapterRowGuard guard =
+            LibraryIntegrityChecker.ChapterRowGuard.Capture(snapshot);
+        snapshot.RelativePath = Path.Combine("Series", "Ch1-renamed.cbz");
+
+        string rivalFileName = "Ch1-rival.cbz";
+        int rivalMangaId = otherManga.Id;
+        var interceptor = new BeforeGuardedChapterUpdateInterceptor(async token =>
+        {
+            await using ApplicationDbContext rivalContext = _db.CreateContext();
+            Chapter live = await rivalContext.Chapters.SingleAsync(c => c.Id == chapter.Id, token);
+            if (rivalField == "FileName")
+            {
+                live.FileName = rivalFileName;
+            }
+            else
+            {
+                live.MangaId = rivalMangaId;
+            }
+
+            await rivalContext.SaveChangesAsync(token);
+        });
+        DbContextOptions<ApplicationDbContext> options = _db.CreateOptions(builder =>
+            builder.AddInterceptors(interceptor)
+        );
+        await using ApplicationDbContext workerContext = new(options);
+        var logger = new CapturingLogger<LibraryIntegrityChecker>();
+        LibraryIntegrityChecker checker = CreateChecker(workerContext, logger: logger);
+
+        InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            checker.PersistChapterMutationsAsync(workerContext, snapshot, guard, ct)
+        );
+
+        Assert.True(interceptor.Triggered, "the guarded UPDATE interceptor never fired");
+        Assert.Contains(
+            "Refusing to persist integrity changes",
+            error.Message,
+            StringComparison.Ordinal
+        );
+        Assert.Contains(
+            "the row changed since the scan snapshot was loaded",
+            error.Message,
+            StringComparison.Ordinal
+        );
+        Assert.Contains(logger.Entries, entry =>
+            entry.Level == LogLevel.Warning
+            && entry.Message.Contains(
+                "Refusing to persist integrity changes",
+                StringComparison.Ordinal
+            )
+        );
+        Assert.Equal(Path.Combine("Series", "Ch1.cbz"), guard.RelativePath);
+        Assert.Equal("Ch1.cbz", guard.FileName);
+        Assert.Equal(manga.Id, guard.MangaId);
+
+        await using ApplicationDbContext verify = _db.CreateContext();
+        Chapter preserved = await verify
+            .Chapters.AsNoTracking()
+            .SingleAsync(c => c.Id == chapter.Id, ct);
+        Assert.Equal(Path.Combine("Series", "Ch1.cbz"), preserved.RelativePath);
+        if (rivalField == "FileName")
+        {
+            Assert.Equal(rivalFileName, preserved.FileName);
+            Assert.Equal(manga.Id, preserved.MangaId);
+        }
+        else
+        {
+            Assert.Equal("Ch1.cbz", preserved.FileName);
+            Assert.Equal(rivalMangaId, preserved.MangaId);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task PersistChapterMutationsAsync_RivalChangesWrittenFieldWhileWorkerWritesAnother_RefusesAndPreservesRivalPath()
+    {
+        // A worker that only updates IsUpscaled still predicated its UPDATE on the guarded
+        // RelativePath, so a rival path change immediately before the UPDATE must fail closed and
+        // leave the rival path in place.
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using ApplicationDbContext seed = _db.CreateContext();
+        var library = new Library
+        {
+            Name = "Lib",
+            NotUpscaledLibraryPath = Path.Combine(
+                Path.GetTempPath(),
+                "integrity-row-guard-written-field"
+            ),
+        };
+        var manga = new Manga { PrimaryTitle = "Series", Library = library };
+        var chapter = new Chapter
+        {
+            FileName = "Ch1.cbz",
+            RelativePath = Path.Combine("Series", "Ch1.cbz"),
+            Manga = manga,
+            IsUpscaled = false,
+        };
+        manga.Chapters.Add(chapter);
+        library.MangaSeries.Add(manga);
+        seed.Libraries.Add(library);
+        await seed.SaveChangesAsync(ct);
+
+        Chapter snapshot = await seed
+            .Chapters.AsNoTracking()
+            .SingleAsync(c => c.Id == chapter.Id, ct);
+        LibraryIntegrityChecker.ChapterRowGuard guard =
+            LibraryIntegrityChecker.ChapterRowGuard.Capture(snapshot);
+        snapshot.IsUpscaled = true;
+
+        string rivalPath = Path.Combine("Concurrent", "Ch1.cbz");
+        var interceptor = new BeforeGuardedChapterUpdateInterceptor(async token =>
+        {
+            await using ApplicationDbContext rivalContext = _db.CreateContext();
+            Chapter live = await rivalContext.Chapters.SingleAsync(c => c.Id == chapter.Id, token);
+            live.RelativePath = rivalPath;
+            await rivalContext.SaveChangesAsync(token);
+        });
+        DbContextOptions<ApplicationDbContext> options = _db.CreateOptions(builder =>
+            builder.AddInterceptors(interceptor)
+        );
+        await using ApplicationDbContext workerContext = new(options);
+        var logger = new CapturingLogger<LibraryIntegrityChecker>();
+        LibraryIntegrityChecker checker = CreateChecker(workerContext, logger: logger);
+
+        InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            checker.PersistChapterMutationsAsync(workerContext, snapshot, guard, ct)
+        );
+
+        Assert.True(interceptor.Triggered, "the guarded UPDATE interceptor never fired");
+        Assert.Contains(
+            "Refusing to persist integrity changes",
+            error.Message,
+            StringComparison.Ordinal
+        );
+        Assert.Contains(
+            "the row changed since the scan snapshot was loaded",
+            error.Message,
+            StringComparison.Ordinal
+        );
+        Assert.Contains(logger.Entries, entry =>
+            entry.Level == LogLevel.Warning
+            && entry.Message.Contains(
+                "Refusing to persist integrity changes",
+                StringComparison.Ordinal
+            )
+        );
+        Assert.Equal(Path.Combine("Series", "Ch1.cbz"), guard.RelativePath);
+        Assert.False(guard.IsUpscaled);
+
+        await using ApplicationDbContext verify = _db.CreateContext();
+        Chapter preserved = await verify
+            .Chapters.AsNoTracking()
+            .SingleAsync(c => c.Id == chapter.Id, ct);
+        Assert.Equal(rivalPath, preserved.RelativePath);
+        Assert.False(preserved.IsUpscaled);
+    }
+
     [Fact]
     [Trait("Category", "Integration")]
     public async Task PersistChapterMutationsAsync_ConcurrentRemovalBeforeGuardedUpdate_RefusesAsRemoved()

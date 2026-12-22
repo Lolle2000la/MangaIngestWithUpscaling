@@ -1872,7 +1872,10 @@ public partial class IngestProcessor(
     ///     Deletes the ingest input parts consumed by a merge, after the database save succeeded. Each
     ///     delete is validated under its own ingest root against a freshly reloaded protected-original
     ///     index, so an internal symlink resolving to any recorded library original is refused and
-    ///     preserved. Failures are logged and leave the part recoverable.
+    ///     preserved. Failures are logged and leave the part recoverable. Uses a dedicated
+    ///     pending-deletion workspace slot keyed by the union of configured library roots and pending
+    ///     ingest roots, so normal configured-root sweep sessions keep their own slot and settle
+    ///     cleanly.
     /// </summary>
     internal async Task DeletePendingIngestPartFilesAsync(
         List<PendingIngestPartDeletion> pendingDeletions,
@@ -1894,7 +1897,7 @@ public partial class IngestProcessor(
             .ToArray();
         LibraryRootSet rootsRootSet = LibraryRootSet.Create(roots);
         FreshOriginalArchiveIndexLoader loader = originalsWorkspace.CreateFreshLoaderAdapter(
-            OperationOriginalsSlot,
+            OperationPendingDeletionOriginalsSlot,
             rootsRootSet,
             ct => LoadOriginalIndexCoveringRootsAsync(library, roots, ct)
         );
@@ -1966,7 +1969,7 @@ public partial class IngestProcessor(
         if (session.Batch.MutationVersionPublished)
         {
             bool settled = await originalsWorkspace.SettleAsync(
-                OperationOriginalsSlot,
+                OperationPendingDeletionOriginalsSlot,
                 rootsRootSet,
                 applyDelta: null,
                 heldBatch: null,
@@ -1974,9 +1977,9 @@ public partial class IngestProcessor(
             );
             if (!settled)
             {
-                originalsWorkspace.Drop(OperationOriginalsSlot);
+                originalsWorkspace.Drop(OperationPendingDeletionOriginalsSlot);
                 logger.LogWarning(
-                    "The ingest operation workspace snapshot could not be settled after deleting consumed ingest part files; the next acquisition will reload the original archive index."
+                    "The pending ingest-part deletion workspace snapshot could not be settled after deleting consumed ingest part files; the next acquisition will reload the original archive index."
                 );
             }
         }
@@ -4271,6 +4274,15 @@ public partial class IngestProcessor(
 
     /// <summary>Workspace slot key for the sweep's validated library original archive snapshot.</summary>
     private const string OperationOriginalsSlot = "ingest-library-originals";
+
+    /// <summary>
+    ///     Workspace slot key for pending ingest-part deletion batches, whose captured roots are the
+    ///     union of the configured library roots and the pending ingest roots. Kept separate from
+    ///     <see cref="OperationOriginalsSlot" /> so a configured-root sweep session never tries to
+    ///     settle a union-root snapshot under a narrower batch.
+    /// </summary>
+    private const string OperationPendingDeletionOriginalsSlot =
+        "ingest-pending-deletion-originals";
 
     /// <summary>
     ///     Acquires a library mutation session for every configured root of <paramref name="library" />

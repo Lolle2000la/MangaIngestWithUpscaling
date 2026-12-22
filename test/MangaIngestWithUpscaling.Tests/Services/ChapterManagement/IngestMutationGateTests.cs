@@ -1,4 +1,5 @@
 using System.IO.Compression;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Text.Json;
 using MangaIngestWithUpscaling.Data;
@@ -2861,6 +2862,161 @@ public class IngestMutationGateTests : IAsyncDisposable
             Assert.False(LibraryArchiveMutationGate.IsTracked(ingestRoot));
             await db.DisposeAsync();
         }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task DeletePendingIngestPartFiles_NormalSessionAfterPendingDeletion_SettlesCleanlyAndKeepsSlotsSeparate()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (
+            TestDatabase database,
+            ApplicationDbContext db,
+            Library trackedLibrary,
+            Manga trackedManga,
+            string regularRoot,
+            string ingestRoot,
+            IndexQueryCountingInterceptor indexLoads,
+            IngestSetup setup
+        ) = await CreateDeletePendingHarnessAsync("delete-pending-normal-session", ct);
+        await using (database)
+        {
+            var workspace = new LibraryIndexWorkspace();
+            string part1 = Path.Combine(ingestRoot, "Series", "Chapter 1.1.cbz");
+            await CreateArchiveAsync(part1, 1, ct);
+            long regularBefore = MutationGateTestSupport.Version(regularRoot);
+            long ingestBefore = MutationGateTestSupport.Version(ingestRoot);
+
+            await setup.Processor.DeletePendingIngestPartFilesAsync(
+                [new(ingestRoot, Path.Combine("Series", "Chapter 1.1.cbz"), "Chapter 1.1.cbz")],
+                trackedLibrary,
+                workspace,
+                ct
+            );
+
+            Assert.False(File.Exists(part1));
+            Assert.Equal(1, indexLoads.Count);
+            Assert.Equal(regularBefore + 1, MutationGateTestSupport.Version(regularRoot));
+            Assert.Equal(ingestBefore + 1, MutationGateTestSupport.Version(ingestRoot));
+            Assert.True(workspace.HasSlot("ingest-pending-deletion-originals"));
+            Assert.False(workspace.HasSlot("ingest-library-originals"));
+            LibraryRootSet pendingRoots = GetSlotCapturedRoots(
+                workspace,
+                "ingest-pending-deletion-originals"
+            );
+            Assert.True(pendingRoots.ContainsRoot(regularRoot));
+            Assert.True(pendingRoots.ContainsRoot(ingestRoot));
+
+            long regularAfterPending = MutationGateTestSupport.Version(regularRoot);
+            long ingestAfterPending = MutationGateTestSupport.Version(ingestRoot);
+
+            object? normalSession = await InvokeAcquireLibraryMutationSessionAsync(
+                setup.Processor,
+                trackedLibrary,
+                workspace,
+                ct
+            );
+            Assert.NotNull(normalSession);
+            InvokeMarkMutationStarting(normalSession!);
+            await ((IAsyncDisposable)normalSession!).DisposeAsync();
+
+            // The normal configured-root session must settle without the "could not be settled"
+            // warning, publish only its configured root, and leave the pending-deletion slot intact.
+            Assert.DoesNotContain(setup.Logger.Entries, entry =>
+                entry.Message.Contains("could not be settled", StringComparison.Ordinal)
+            );
+            Assert.Equal(regularAfterPending + 1, MutationGateTestSupport.Version(regularRoot));
+            Assert.Equal(ingestAfterPending, MutationGateTestSupport.Version(ingestRoot));
+            Assert.Equal(2, indexLoads.Count);
+            Assert.True(workspace.HasSlot("ingest-pending-deletion-originals"));
+            Assert.True(workspace.HasSlot("ingest-library-originals"));
+            LibraryRootSet normalRoots = GetSlotCapturedRoots(
+                workspace,
+                "ingest-library-originals"
+            );
+            Assert.True(normalRoots.ContainsRoot(regularRoot));
+            Assert.False(normalRoots.ContainsRoot(ingestRoot));
+            LibraryRootSet pendingRootsAfterNormal = GetSlotCapturedRoots(
+                workspace,
+                "ingest-pending-deletion-originals"
+            );
+            Assert.True(pendingRootsAfterNormal.ContainsRoot(regularRoot));
+            Assert.True(pendingRootsAfterNormal.ContainsRoot(ingestRoot));
+
+            // A later pending-deletion batch reloads fail-closed after the normal publication and
+            // still deletes the part and publishes both roots.
+            string part2 = Path.Combine(ingestRoot, "Series", "Chapter 1.2.cbz");
+            await CreateArchiveAsync(part2, 2, ct);
+            long regularBeforeSecond = MutationGateTestSupport.Version(regularRoot);
+            long ingestBeforeSecond = MutationGateTestSupport.Version(ingestRoot);
+            await setup.Processor.DeletePendingIngestPartFilesAsync(
+                [new(ingestRoot, Path.Combine("Series", "Chapter 1.2.cbz"), "Chapter 1.2.cbz")],
+                trackedLibrary,
+                workspace,
+                ct
+            );
+
+            Assert.False(File.Exists(part2));
+            Assert.Equal(3, indexLoads.Count);
+            Assert.Equal(regularBeforeSecond + 1, MutationGateTestSupport.Version(regularRoot));
+            Assert.Equal(ingestBeforeSecond + 1, MutationGateTestSupport.Version(ingestRoot));
+            Assert.DoesNotContain(setup.Logger.Entries, entry =>
+                entry.Message.Contains("could not be settled", StringComparison.Ordinal)
+            );
+            await db.DisposeAsync();
+        }
+    }
+
+    private static async Task<object?> InvokeAcquireLibraryMutationSessionAsync(
+        IngestProcessor processor,
+        Library library,
+        LibraryIndexWorkspace workspace,
+        CancellationToken cancellationToken
+    )
+    {
+        MethodInfo method = typeof(IngestProcessor).GetMethod(
+            "AcquireLibraryMutationSessionAsync",
+            BindingFlags.Instance | BindingFlags.NonPublic
+        )
+            ?? throw new InvalidOperationException(
+                "AcquireLibraryMutationSessionAsync was not found on IngestProcessor"
+            );
+        object result = method.Invoke(
+            processor,
+            [library, "test-normal-session", workspace, cancellationToken, null, null]
+        ) ?? throw new InvalidOperationException("the acquisition call returned null");
+        var task = (Task)result;
+        await task;
+        return result.GetType().GetProperty("Result")!.GetValue(result);
+    }
+
+    private static void InvokeMarkMutationStarting(object session)
+    {
+        MethodInfo mark = session
+            .GetType()
+            .GetMethod("MarkMutationStarting", BindingFlags.Instance | BindingFlags.Public)
+            ?? throw new InvalidOperationException(
+                "MarkMutationStarting was not found on the operation session"
+            );
+        mark.Invoke(session, null);
+    }
+
+    private static LibraryRootSet GetSlotCapturedRoots(
+        LibraryIndexWorkspace workspace,
+        string slotKey
+    )
+    {
+        FieldInfo slotsField = typeof(LibraryIndexWorkspace).GetField(
+            "_slots",
+            BindingFlags.Instance | BindingFlags.NonPublic
+        ) ?? throw new InvalidOperationException("LibraryIndexWorkspace._slots was not found");
+        var slots = (System.Collections.IDictionary)slotsField.GetValue(workspace)!;
+        object slot = slots[slotKey]
+            ?? throw new InvalidOperationException($"workspace slot '{slotKey}' is empty");
+        OriginalArchiveIndex index = Assert.IsType<OriginalArchiveIndex>(
+            slot.GetType().GetProperty("Snapshot")!.GetValue(slot)
+        );
+        return index.MutationStamp.RootSet;
     }
 
     private async Task<(
