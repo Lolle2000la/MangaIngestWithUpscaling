@@ -1673,13 +1673,16 @@ public class ChapterMergeRevertServiceTests : IAsyncDisposable
                 TestContext.Current.CancellationToken
             );
 
-            // The parts are restored beside the merged archive the row points at.
+            // The parts are staged into a private sibling directory beside the merged archive
+            // the row points at; publishing stays deferred until the under-gate validation.
             await _mockChapterPartMerger
                 .Received(1)
                 .RestoreChapterPartsAsync(
                     mergedPath,
                     Arg.Any<List<OriginalChapterPart>>(),
-                    Path.Combine(root, title),
+                    Arg.Is<string>(directory =>
+                        Path.GetDirectoryName(directory) == Path.Combine(root, title)
+                    ),
                     Arg.Any<CancellationToken>()
                 );
         }
