@@ -55,62 +55,14 @@ public sealed class LibraryArchiveMutationLease : IDisposable, IAsyncDisposable
 ///         Only in-process writers that cooperate through this gate are serialised; external
 ///         writers can still race the filesystem.
 ///     </para>
+///     <para>
+///         This type is a thin facade: gate state lives in <see cref="LibraryMutationCoordinator" />,
+///         resolved roots in <see cref="LibraryRootSet" /> and captured versions in
+///         <see cref="LibraryMutationStamp" />. Each entry point resolves its roots exactly once.
+///     </para>
 /// </remarks>
 public static class LibraryArchiveMutationGate
 {
-    private sealed class Entry
-    {
-        // Not disposed: a waiting or releasing holder can outlive any owner that would dispose it,
-        // and SemaphoreSlim only needs disposal when AvailableWaitHandle is used.
-        public SemaphoreSlim Semaphore { get; } = new(1, 1);
-
-        // Holders plus waiters; the entry is dropped from the dictionary when this reaches zero.
-        public int References { get; set; }
-    }
-
-    private sealed class Scope((string Key, Entry Entry)[] acquired) : IDisposable
-    {
-        private int _released;
-
-        public void Dispose()
-        {
-            if (Interlocked.Exchange(ref _released, 1) != 0)
-            {
-                return;
-            }
-
-            // Reverse of acquisition order keeps the release symmetric with the sorted acquire.
-            for (int i = acquired.Length - 1; i >= 0; i--)
-            {
-                acquired[i].Entry.Semaphore.Release();
-                Return(acquired[i].Key, acquired[i].Entry);
-            }
-        }
-    }
-
-    private sealed class NoOpScope : IDisposable
-    {
-        public static readonly NoOpScope Instance = new();
-
-        public void Dispose() { }
-    }
-
-    // Never held across an await: it only guards the dictionary.
-    private static readonly object Sync = new();
-
-    private static readonly Dictionary<string, Entry> Gates = new(StringComparer.OrdinalIgnoreCase);
-
-    // Test/diagnostic signal so tests can await a queued waiter deterministically instead of
-    // sleeping. Replaced under Sync whenever a gate entry's reference count changes.
-    private static TaskCompletionSource _referencesChanged = CreateReferencesChangedSignal();
-
-    // Monotonic per-gate-key mutation versions guarded by Sync. Kept separately from Gates so a
-    // version survives after the last holder releases a gate entry. Marking roots increments each
-    // distinct normalized gate key once, keeping unrelated libraries independent.
-    private static readonly Dictionary<string, long> Versions = new(
-        StringComparer.OrdinalIgnoreCase
-    );
-
     /// <summary>
     ///     Waits for exclusive use of every valid library root in <paramref name="libraryRoots" />.
     ///     Null, whitespace and invalid roots are skipped. Gate keys are deduplicated and acquired
@@ -122,47 +74,10 @@ public static class LibraryArchiveMutationGate
         CancellationToken cancellationToken = default
     )
     {
-        string[] keys = GetSortedKeys(libraryRoots);
-        if (keys.Length == 0)
-        {
-            return new LibraryArchiveMutationLease(NoOpScope.Instance);
-        }
-
-        var acquired = new List<(string Key, Entry Entry)>(keys.Length);
-        try
-        {
-            foreach (string key in keys)
-            {
-                Entry entry = Rent(key);
-                bool waited = false;
-                try
-                {
-                    await entry.Semaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
-                    waited = true;
-                }
-                finally
-                {
-                    if (!waited)
-                    {
-                        Return(key, entry);
-                    }
-                }
-
-                acquired.Add((key, entry));
-            }
-
-            return new LibraryArchiveMutationLease(new Scope(acquired.ToArray()));
-        }
-        catch
-        {
-            for (int i = acquired.Count - 1; i >= 0; i--)
-            {
-                acquired[i].Entry.Semaphore.Release();
-                Return(acquired[i].Key, acquired[i].Entry);
-            }
-
-            throw;
-        }
+        LibraryRootSet rootSet = LibraryRootSet.Create(libraryRoots);
+        return await LibraryMutationCoordinator
+            .AcquireAsync(rootSet, cancellationToken)
+            .ConfigureAwait(false);
     }
 
     /// <summary>
@@ -171,43 +86,8 @@ public static class LibraryArchiveMutationGate
     /// </summary>
     public static LibraryArchiveMutationLease Acquire(IEnumerable<string?> libraryRoots)
     {
-        string[] keys = GetSortedKeys(libraryRoots);
-        if (keys.Length == 0)
-        {
-            return new LibraryArchiveMutationLease(NoOpScope.Instance);
-        }
-
-        var acquired = new List<(string Key, Entry Entry)>(keys.Length);
-        try
-        {
-            foreach (string key in keys)
-            {
-                Entry entry = Rent(key);
-                try
-                {
-                    entry.Semaphore.Wait();
-                }
-                catch
-                {
-                    Return(key, entry);
-                    throw;
-                }
-
-                acquired.Add((key, entry));
-            }
-
-            return new LibraryArchiveMutationLease(new Scope(acquired.ToArray()));
-        }
-        catch
-        {
-            for (int i = acquired.Count - 1; i >= 0; i--)
-            {
-                acquired[i].Entry.Semaphore.Release();
-                Return(acquired[i].Key, acquired[i].Entry);
-            }
-
-            throw;
-        }
+        LibraryRootSet rootSet = LibraryRootSet.Create(libraryRoots);
+        return LibraryMutationCoordinator.Acquire(rootSet);
     }
 
     /// <summary>
@@ -218,53 +98,14 @@ public static class LibraryArchiveMutationGate
     /// </summary>
     public static LibraryArchiveMutationLease? TryAcquire(IEnumerable<string?> libraryRoots)
     {
-        string[] keys = GetSortedKeys(libraryRoots);
-        if (keys.Length == 0)
-        {
-            return new LibraryArchiveMutationLease(NoOpScope.Instance);
-        }
-
-        var acquired = new List<(string Key, Entry Entry)>(keys.Length);
-        foreach (string key in keys)
-        {
-            Entry entry = Rent(key);
-            bool taken;
-            try
-            {
-                taken = entry.Semaphore.Wait(0);
-            }
-            catch
-            {
-                Return(key, entry);
-                ReleaseAcquired(acquired);
-                return null;
-            }
-
-            if (!taken)
-            {
-                Return(key, entry);
-                ReleaseAcquired(acquired);
-                return null;
-            }
-
-            acquired.Add((key, entry));
-        }
-
-        return new LibraryArchiveMutationLease(new Scope(acquired.ToArray()));
-    }
-
-    private static void ReleaseAcquired(List<(string Key, Entry Entry)> acquired)
-    {
-        for (int i = acquired.Count - 1; i >= 0; i--)
-        {
-            acquired[i].Entry.Semaphore.Release();
-            Return(acquired[i].Key, acquired[i].Entry);
-        }
+        LibraryRootSet rootSet = LibraryRootSet.Create(libraryRoots);
+        return LibraryMutationCoordinator.TryAcquire(rootSet);
     }
 
     /// <summary>
     ///     Acquires a <see cref="LibraryMutationBatch" /> for every valid library root in
-    ///     <paramref name="libraryRoots" />, waiting when another mutation holds a root.
+    ///     <paramref name="libraryRoots" />, waiting when another mutation holds a root. The root
+    ///     set is resolved once and shared with the batch.
     /// </summary>
     public static async Task<LibraryMutationBatch> AcquireBatchAsync(
         IEnumerable<string?> libraryRoots,
@@ -272,17 +113,23 @@ public static class LibraryArchiveMutationGate
     )
     {
         string?[] roots = libraryRoots.ToArray();
-        LibraryArchiveMutationLease lease = await AcquireAsync(roots, cancellationToken)
+        LibraryRootSet rootSet = LibraryRootSet.Create(roots);
+        LibraryArchiveMutationLease lease = await LibraryMutationCoordinator
+            .AcquireAsync(rootSet, cancellationToken)
             .ConfigureAwait(false);
-        return new LibraryMutationBatch(roots, lease);
+        return new LibraryMutationBatch(roots, rootSet, lease);
     }
 
-    /// <summary>Blocking batch acquisition, symmetrical with <see cref="AcquireBatchAsync" />.</summary>
+    /// <summary>
+    ///     Blocking batch acquisition, symmetrical with <see cref="AcquireBatchAsync" />. The root
+    ///     set is resolved once and shared with the batch.
+    /// </summary>
     public static LibraryMutationBatch AcquireBatch(IEnumerable<string?> libraryRoots)
     {
         string?[] roots = libraryRoots.ToArray();
-        LibraryArchiveMutationLease lease = Acquire(roots);
-        return new LibraryMutationBatch(roots, lease);
+        LibraryRootSet rootSet = LibraryRootSet.Create(roots);
+        LibraryArchiveMutationLease lease = LibraryMutationCoordinator.Acquire(rootSet);
+        return new LibraryMutationBatch(roots, rootSet, lease);
     }
 
     /// <summary>
@@ -292,8 +139,9 @@ public static class LibraryArchiveMutationGate
     public static LibraryMutationBatch? TryAcquireBatch(IEnumerable<string?> libraryRoots)
     {
         string?[] roots = libraryRoots.ToArray();
-        LibraryArchiveMutationLease? lease = TryAcquire(roots);
-        return lease is null ? null : new LibraryMutationBatch(roots, lease);
+        LibraryRootSet rootSet = LibraryRootSet.Create(roots);
+        LibraryArchiveMutationLease? lease = LibraryMutationCoordinator.TryAcquire(rootSet);
+        return lease is null ? null : new LibraryMutationBatch(roots, rootSet, lease);
     }
 
     /// <summary>
@@ -308,20 +156,7 @@ public static class LibraryArchiveMutationGate
             return;
         }
 
-        string[] keys = GetSortedKeys(libraryRoots);
-        if (keys.Length == 0)
-        {
-            return;
-        }
-
-        lock (Sync)
-        {
-            foreach (string key in keys)
-            {
-                Versions.TryGetValue(key, out long version);
-                Versions[key] = unchecked(version + 1);
-            }
-        }
+        LibraryMutationCoordinator.Publish(LibraryRootSet.Create(libraryRoots));
     }
 
     /// <summary>
@@ -331,26 +166,7 @@ public static class LibraryArchiveMutationGate
     /// </summary>
     public static IReadOnlyDictionary<string, long> GetMutationVersions(
         IEnumerable<string?> libraryRoots
-    )
-    {
-        string[] keys = GetSortedKeys(libraryRoots);
-        var snapshot = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
-        if (keys.Length == 0)
-        {
-            return new System.Collections.ObjectModel.ReadOnlyDictionary<string, long>(snapshot);
-        }
-
-        lock (Sync)
-        {
-            foreach (string key in keys)
-            {
-                Versions.TryGetValue(key, out long version);
-                snapshot[key] = version;
-            }
-        }
-
-        return new System.Collections.ObjectModel.ReadOnlyDictionary<string, long>(snapshot);
-    }
+    ) => LibraryMutationCoordinator.CaptureStamp(libraryRoots).Generations;
 
     /// <summary>
     ///     Whether any key in a captured version map has a different current version. An empty map
@@ -365,19 +181,7 @@ public static class LibraryArchiveMutationGate
             return true;
         }
 
-        lock (Sync)
-        {
-            foreach (KeyValuePair<string, long> pair in capturedVersions)
-            {
-                Versions.TryGetValue(pair.Key, out long current);
-                if (current != pair.Value)
-                {
-                    return true;
-                }
-            }
-        }
-
-        return false;
+        return !LibraryMutationCoordinator.AreGenerationsCurrent(capturedVersions, out _);
     }
 
     /// <summary>
@@ -393,21 +197,18 @@ public static class LibraryArchiveMutationGate
         ArgumentNullException.ThrowIfNull(capturedVersions);
         ArgumentNullException.ThrowIfNull(libraryRoots);
 
-        string[] keys = GetSortedKeys(libraryRoots);
-        if (keys.Length == 0)
+        LibraryRootSet rootSet = LibraryRootSet.Create(libraryRoots);
+        if (rootSet.GateKeys.Count == 0)
         {
             return true;
         }
 
-        foreach (string key in keys)
+        if (capturedVersions.Count == 0)
         {
-            if (!capturedVersions.ContainsKey(key))
-            {
-                return false;
-            }
+            return false;
         }
 
-        return true;
+        return LibraryMutationCoordinator.CoversGenerations(capturedVersions, rootSet);
     }
 
     /// <summary>
@@ -421,31 +222,10 @@ public static class LibraryArchiveMutationGate
         CancellationToken cancellationToken = default
     )
     {
-        while (true)
-        {
-            Task signal;
-            lock (Sync)
-            {
-                if (ReferencesFor(libraryRoot) >= expected)
-                {
-                    return;
-                }
-
-                signal = _referencesChanged.Task;
-            }
-
-            await signal.WaitAsync(cancellationToken).ConfigureAwait(false);
-        }
-    }
-
-    private static TaskCompletionSource CreateReferencesChangedSignal() =>
-        new(TaskCreationOptions.RunContinuationsAsynchronously);
-
-    private static void SignalReferencesChangedLocked()
-    {
-        TaskCompletionSource previous = _referencesChanged;
-        _referencesChanged = CreateReferencesChangedSignal();
-        previous.TrySetResult();
+        LibraryRootSet rootSet = LibraryRootSet.Create([libraryRoot]);
+        await LibraryMutationCoordinator
+            .WaitForKeysReferencesAtLeastAsync(rootSet.GateKeys, expected, cancellationToken)
+            .ConfigureAwait(false);
     }
 
     /// <summary>
@@ -454,24 +234,8 @@ public static class LibraryArchiveMutationGate
     /// </summary>
     internal static bool IsTracked(string? libraryRoot)
     {
-        IReadOnlyList<string> keys = GetGateKeys(libraryRoot);
-        if (keys.Count == 0)
-        {
-            return false;
-        }
-
-        lock (Sync)
-        {
-            foreach (string key in keys)
-            {
-                if (Gates.ContainsKey(key))
-                {
-                    return true;
-                }
-            }
-
-            return false;
-        }
+        LibraryRootSet rootSet = LibraryRootSet.Create([libraryRoot]);
+        return LibraryMutationCoordinator.AnyTracked(rootSet.GateKeys);
     }
 
     /// <summary>
@@ -480,102 +244,11 @@ public static class LibraryArchiveMutationGate
     /// </summary>
     internal static int ReferencesFor(string? libraryRoot)
     {
-        IReadOnlyList<string> keys = GetGateKeys(libraryRoot);
-        if (keys.Count == 0)
-        {
-            return 0;
-        }
-
-        lock (Sync)
-        {
-            int references = 0;
-            foreach (string key in keys)
-            {
-                if (Gates.TryGetValue(key, out Entry? entry) && entry.References > references)
-                {
-                    references = entry.References;
-                }
-            }
-
-            return references;
-        }
+        LibraryRootSet rootSet = LibraryRootSet.Create([libraryRoot]);
+        return LibraryMutationCoordinator.ReferencesForKeys(rootSet.GateKeys);
     }
 
     internal static IReadOnlyCollection<string> GetGateKeysForRoots(
         IEnumerable<string?> libraryRoots
-    ) => GetSortedKeys(libraryRoots);
-
-    private static string[] GetSortedKeys(IEnumerable<string?> libraryRoots)
-    {
-        ArgumentNullException.ThrowIfNull(libraryRoots);
-
-        var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (string? root in libraryRoots)
-        {
-            foreach (string key in GetGateKeys(root))
-            {
-                keys.Add(key);
-            }
-        }
-
-        if (keys.Count == 0)
-        {
-            return [];
-        }
-
-        string[] sorted = new string[keys.Count];
-        keys.CopyTo(sorted);
-        Array.Sort(sorted, StringComparer.OrdinalIgnoreCase);
-        return sorted;
-    }
-
-    private static IReadOnlyList<string> GetGateKeys(string? libraryRoot)
-    {
-        if (
-            string.IsNullOrWhiteSpace(libraryRoot)
-            || !PhysicalPathResolver.TryNormalizeFullPath(libraryRoot, out _)
-        )
-        {
-            return [];
-        }
-
-        try
-        {
-            return PhysicalPathResolver.GetGateKeys(libraryRoot);
-        }
-        catch (ArgumentException)
-        {
-            // An invalid root cannot identify a real library, so it never participates in a gate.
-            return [];
-        }
-    }
-
-    private static Entry Rent(string key)
-    {
-        lock (Sync)
-        {
-            if (!Gates.TryGetValue(key, out Entry? entry))
-            {
-                entry = new Entry();
-                Gates.Add(key, entry);
-            }
-
-            entry.References++;
-            SignalReferencesChangedLocked();
-            return entry;
-        }
-    }
-
-    private static void Return(string key, Entry entry)
-    {
-        lock (Sync)
-        {
-            if (--entry.References == 0)
-            {
-                Gates.Remove(key);
-            }
-
-            SignalReferencesChangedLocked();
-        }
-    }
+    ) => LibraryRootSet.Create(libraryRoots).GateKeys;
 }

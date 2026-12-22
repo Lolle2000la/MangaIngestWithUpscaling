@@ -14,6 +14,30 @@ public static class PhysicalPathResolver
 {
     private const int MaxLinkResolutionSteps = 64;
 
+    // Diagnostics counter: how many times gate-key resolution (symlink probing) has actually run.
+    private static long _gateKeyResolutionCount;
+
+    // The current probe scope: an AsyncLocal reference, so the scope flows through awaits and
+    // child tasks (every resolution inside it lands on the same counter box) without polluting —
+    // or being polluted by — other concurrent flows measuring the process-global counter.
+    private static readonly AsyncLocal<GateKeyResolutionProbeScope?> GateKeyResolutionProbe = new();
+
+    /// <summary>
+    ///     The number of <see cref="GetGateKeys" /> invocations that reached symlink resolution.
+    ///     Tests and diagnostics use it to prove callers resolve each distinct root at most once.
+    /// </summary>
+    internal static long GateKeyResolutionCount => Interlocked.Read(ref _gateKeyResolutionCount);
+
+    /// <summary>
+    ///     Starts a nesting-safe counting scope over <see cref="GetGateKeys" /> resolutions: the
+    ///     scope's <see cref="GateKeyResolutionProbeScope.Count" /> receives every resolution
+    ///     performed while the scope is current, including resolutions inside awaited
+    ///     continuations and child tasks. Disposing the scope restores the previous one. Tests use
+    ///     it to pin exact probe counts per operation without racing other tests through the
+    ///     process-global counter.
+    /// </summary>
+    internal static GateKeyResolutionProbeScope BeginGateKeyResolutionProbe() => new();
+
     /// <summary>
     ///     Lexically normalises <paramref name="path" /> to a full path without a trailing directory
     ///     separator. Returns false for null/whitespace or a path the platform rejects.
@@ -156,6 +180,9 @@ public static class PhysicalPathResolver
             );
         }
 
+        Interlocked.Increment(ref _gateKeyResolutionCount);
+        GateKeyResolutionProbe.Value?.Record();
+
         if (
             !TryResolvePhysicalPath(path, out string resolved)
             || string.Equals(resolved, lexical, StringComparison.OrdinalIgnoreCase)
@@ -165,6 +192,43 @@ public static class PhysicalPathResolver
         }
 
         return [lexical, TrimPath(resolved)];
+    }
+
+    /// <summary>
+    ///     A probe-counting scope over <see cref="PhysicalPathResolver.GetGateKeys" /> resolutions
+    ///     started by <see cref="PhysicalPathResolver.BeginGateKeyResolutionProbe" />. Nesting is
+    ///     safe: disposing restores the previously current scope, and repeated disposal is a
+    ///     no-op.
+    /// </summary>
+    internal sealed class GateKeyResolutionProbeScope : IDisposable
+    {
+        private readonly long[] _count = new long[1];
+        private readonly GateKeyResolutionProbeScope? _previous;
+        private int _disposed;
+
+        // Internal rather than private: the enclosing resolver creates scopes through
+        // BeginGateKeyResolutionProbe, and an outer type cannot reach a nested type's private
+        // members.
+        internal GateKeyResolutionProbeScope()
+        {
+            _previous = GateKeyResolutionProbe.Value;
+            GateKeyResolutionProbe.Value = this;
+        }
+
+        /// <summary>The resolutions recorded in this scope so far (thread-safe).</summary>
+        internal long Count => Interlocked.Read(ref _count[0]);
+
+        internal void Record() => Interlocked.Increment(ref _count[0]);
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
+
+            GateKeyResolutionProbe.Value = _previous;
+        }
     }
 
     private static bool TryResolveFirstLink(

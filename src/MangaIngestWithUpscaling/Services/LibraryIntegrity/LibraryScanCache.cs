@@ -106,7 +106,7 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
 
     public void RefreshCachedOriginalIndexBaselineIfCurrent(
         int libraryId,
-        IEnumerable<string?> libraryRoots
+        LibraryRootSet libraryRoots
     )
     {
         if (OriginalIndexes.TryGetValue(libraryId, out CachedOriginalArchiveIndex? cached))
@@ -114,6 +114,17 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
             cached.RefreshBaselineIfCurrent(libraryRoots);
         }
     }
+
+    /// <summary>
+    /// Compatibility overload resolving <paramref name="libraryRoots" /> once through
+    /// <see cref="LibraryRootSet.Create" />; see
+    /// <see cref="RefreshCachedOriginalIndexBaselineIfCurrent(int, LibraryRootSet)" />.
+    /// </summary>
+    public void RefreshCachedOriginalIndexBaselineIfCurrent(
+        int libraryId,
+        IEnumerable<string?> libraryRoots
+    ) =>
+        RefreshCachedOriginalIndexBaselineIfCurrent(libraryId, LibraryRootSet.Create(libraryRoots));
 
     /// <summary>
     /// Returns the library's candidate-ownership title snapshot, building it at most once per
@@ -1221,7 +1232,8 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
         ApplicationDbContext context,
         Library library,
         IntegrityCounters counters,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        LibraryRootSet? libraryRoots = null
     )
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -1266,7 +1278,8 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
                     context,
                     library,
                     counters,
-                    cancellationToken
+                    cancellationToken,
+                    libraryRoots: libraryRoots
                 );
             if (createdEpoch is null || createdIndex is null)
             {
@@ -1377,6 +1390,7 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
         private readonly SemaphoreSlim _reloadGate = new(1, 1);
         private readonly LibraryScanCache? _cache;
         private readonly Library _library;
+        private readonly LibraryRootSet _libraryRoots;
         private readonly IntegrityCounters _counters;
         private readonly object _rootMapsSync = new();
         private readonly Dictionary<string, EpochRootFilenameState> _rootMaps = new(
@@ -1425,6 +1439,7 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
         private LibraryMutationCommitEpoch(
             LibraryScanCache? cache,
             Library library,
+            LibraryRootSet libraryRoots,
             IntegrityCounters counters,
             OriginalArchiveIndex index,
             RowPathInventory rowPathInventory
@@ -1432,6 +1447,7 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
         {
             _cache = cache;
             _library = library;
+            _libraryRoots = libraryRoots;
             _counters = counters;
             _index = index;
             ApplyRowInventoryLocked(rowPathInventory);
@@ -1540,9 +1556,15 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
             ApplicationDbContext context,
             Library library,
             IntegrityCounters counters,
-            CancellationToken cancellationToken
+            CancellationToken cancellationToken,
+            LibraryRootSet? libraryRoots = null
         )
         {
+            LibraryRootSet effectiveRoots = libraryRoots
+                ?? LibraryRootSet.Create([
+                    library.NotUpscaledLibraryPath,
+                    library.UpscaledLibraryPath,
+                ]);
             (OriginalArchiveIndex? loaded, RowPathInventory? rowPaths, string? failure) =
                 await TryLoadFreshSnapshotAsync(
                     cache,
@@ -1557,7 +1579,14 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
             }
 
             counters.IncrementEpochCreate();
-            var epoch = new LibraryMutationCommitEpoch(cache, library, counters, loaded, rowPaths);
+            var epoch = new LibraryMutationCommitEpoch(
+                cache,
+                library,
+                effectiveRoots,
+                counters,
+                loaded,
+                rowPaths
+            );
             return (epoch, loaded, null);
         }
 
@@ -1700,11 +1729,8 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
             }
         }
 
-        private bool IsIndexCurrentLocked(OriginalArchiveIndex? index)
-        {
-            string?[] roots = [_library.NotUpscaledLibraryPath, _library.UpscaledLibraryPath];
-            return OriginalArchiveIndex.TryValidateVersionedSnapshot(index, roots, out _);
-        }
+        private bool IsIndexCurrentLocked(OriginalArchiveIndex? index) =>
+            LibraryMutationValidation.TryValidateVersionedSnapshot(index, _libraryRoots, out _);
 
         /// <summary>
         /// Publishes this batch's mutation version while the gate is still held and re-captures
@@ -1735,12 +1761,18 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
                 }
 
                 batch.PublishMutationVersion();
-                string?[] roots = [_library.NotUpscaledLibraryPath, _library.UpscaledLibraryPath];
-                if (!current.RefreshMutationVersionBaseline(roots))
+                OriginalArchiveIndex? refreshed = current.RefreshMutationVersionBaseline(
+                    batch.RootSet
+                );
+                if (refreshed is null)
                 {
                     PoisonLocked();
                     return false;
                 }
+
+                // The old snapshot keeps its captured stamp untouched and fails closed through
+                // the generation mismatch; only this epoch moves to the refreshed sharing copy.
+                _index = refreshed;
 
                 bool unsyncedSharedIndex = _hasUnsyncedSharedIndexDelta;
                 _hasUnsyncedSharedIndexDelta = false;
@@ -1752,7 +1784,10 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
                     }
                     else
                     {
-                        _cache.RefreshCachedOriginalIndexBaselineIfCurrent(_library.Id, roots);
+                        _cache.RefreshCachedOriginalIndexBaselineIfCurrent(
+                            _library.Id,
+                            batch.RootSet
+                        );
                     }
                 }
 
@@ -2380,7 +2415,14 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
                     return false;
                 }
 
-                _index = RefreshCapturedBaselineLocked(updated);
+                OriginalArchiveIndex? refreshed = RefreshCapturedBaselineLocked(updated);
+                if (refreshed is null)
+                {
+                    PoisonLocked();
+                    return false;
+                }
+
+                _index = refreshed;
                 current.Invalidate();
                 if (newPaths.Count > 0)
                 {
@@ -2434,7 +2476,14 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
                     return false;
                 }
 
-                _index = RefreshCapturedBaselineLocked(updated);
+                OriginalArchiveIndex? refreshed = RefreshCapturedBaselineLocked(updated);
+                if (refreshed is null)
+                {
+                    PoisonLocked();
+                    return false;
+                }
+
+                _index = refreshed;
                 current.Invalidate();
                 if (
                     RowPathByChapter.TryGetValue(chapterId, out string? mappedRowPath)
@@ -2465,7 +2514,14 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
                     return false;
                 }
 
-                _index = RefreshCapturedBaselineLocked(updated);
+                OriginalArchiveIndex? refreshed = RefreshCapturedBaselineLocked(updated);
+                if (refreshed is null)
+                {
+                    PoisonLocked();
+                    return false;
+                }
+
+                _index = refreshed;
                 current.Invalidate();
                 if (
                     RowPathByChapter.TryGetValue(chapterId, out string? mappedRowPath)
@@ -2544,7 +2600,14 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
                     return false;
                 }
 
-                _index = RefreshCapturedBaselineLocked(updated);
+                OriginalArchiveIndex? refreshed = RefreshCapturedBaselineLocked(updated);
+                if (refreshed is null)
+                {
+                    PoisonLocked();
+                    return false;
+                }
+
+                _index = refreshed;
                 current.Invalidate();
                 RemoveMappedRowPathLocked(chapterId, path);
                 return true;
@@ -2568,7 +2631,14 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
                     return false;
                 }
 
-                _index = RefreshCapturedBaselineLocked(updated);
+                OriginalArchiveIndex? refreshed = RefreshCapturedBaselineLocked(updated);
+                if (refreshed is null)
+                {
+                    PoisonLocked();
+                    return false;
+                }
+
+                _index = refreshed;
                 current.Invalidate();
                 // Keep the epoch row-path inventory consistent with the updated index: a
                 // chapter without an indexed row path yet adopts its first added path. An
@@ -2622,17 +2692,21 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
             return current;
         }
 
-        private OriginalArchiveIndex RefreshCapturedBaselineLocked(OriginalArchiveIndex updated)
+        private OriginalArchiveIndex? RefreshCapturedBaselineLocked(OriginalArchiveIndex updated)
         {
             // The epoch holds the library mutation gate while applying its own deltas; re-capture
             // the current version baseline so its own under-gate snapshot stays current if this
-            // batch has published (or a future per-batch worker publishes) a version bump.
-            updated.RefreshMutationVersionBaseline([
-                _library.NotUpscaledLibraryPath,
-                _library.UpscaledLibraryPath,
-            ]);
+            // batch has published (or a future per-batch worker publishes) a version bump. The
+            // refreshed index shares entry storage with the delta result; a null result means the
+            // baseline cannot be re-captured and the caller must poison fail-closed.
+            OriginalArchiveIndex? refreshed = updated.RefreshMutationVersionBaseline(_libraryRoots);
+            if (refreshed is null)
+            {
+                return null;
+            }
+
             _hasUnsyncedSharedIndexDelta = true;
-            return updated;
+            return refreshed;
         }
 
         internal void MarkSharedIndexSynchronized()

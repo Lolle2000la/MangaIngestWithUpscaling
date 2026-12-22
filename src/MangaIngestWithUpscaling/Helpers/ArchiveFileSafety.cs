@@ -1026,9 +1026,10 @@ public static class ArchiveFileSafety
             ? [normalizedSourceRoot]
             : [normalizedSourceRoot, normalizedTargetRoot];
         if (
-            !OriginalArchiveIndex.TryValidateVersionedSnapshot(
+            !LibraryMutationValidation.TryValidateVersionedSnapshot(
                 protectedOriginals,
                 requiredRoots,
+                heldLibraryBatch,
                 out string? snapshotFailure
             )
         )

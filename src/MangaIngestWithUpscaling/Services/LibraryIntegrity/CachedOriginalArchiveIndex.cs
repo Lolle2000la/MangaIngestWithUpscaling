@@ -1,4 +1,5 @@
 using MangaIngestWithUpscaling.Helpers;
+using MangaIngestWithUpscaling.Shared.Helpers;
 
 namespace MangaIngestWithUpscaling.Services.LibraryIntegrity;
 
@@ -111,9 +112,11 @@ internal sealed class CachedOriginalArchiveIndex
     /// <summary>
     /// Re-captures the current mutation version baseline on a still-current complete cached
     /// index after the checker's own successful held-gate batch published its version bump.
-    /// Stale/incomplete snapshots are left untouched so the next load reloads fresh.
+    /// Stale/incomplete snapshots are left untouched so the next load reloads fresh. The
+    /// refreshed index shares entry storage with the old one; the old instance is never
+    /// invalidated or mutated, and its readers fail closed through the generation mismatch.
     /// </summary>
-    internal void RefreshBaselineIfCurrent(IEnumerable<string?> libraryRoots)
+    internal void RefreshBaselineIfCurrent(LibraryRootSet libraryRoots)
     {
         lock (_sync)
         {
@@ -123,9 +126,23 @@ internal sealed class CachedOriginalArchiveIndex
                 return;
             }
 
-            current.RefreshMutationVersionBaseline(libraryRoots);
+            OriginalArchiveIndex? refreshed = current.RefreshMutationVersionBaseline(libraryRoots);
+            if (refreshed is null)
+            {
+                return;
+            }
+
+            _index = refreshed;
         }
     }
+
+    /// <summary>
+    /// Compatibility overload resolving <paramref name="libraryRoots" /> once through
+    /// <see cref="LibraryRootSet.Create" />; see
+    /// <see cref="RefreshBaselineIfCurrent(LibraryRootSet)" />.
+    /// </summary>
+    internal void RefreshBaselineIfCurrent(IEnumerable<string?> libraryRoots) =>
+        RefreshBaselineIfCurrent(LibraryRootSet.Create(libraryRoots));
 
     internal bool TryPublishDelta(
         OriginalArchiveIndex expectedBase,

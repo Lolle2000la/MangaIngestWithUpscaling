@@ -994,9 +994,10 @@ public static class ChapterMergeJournaledWriter
         }
 
         if (
-            !OriginalArchiveIndex.TryValidateVersionedSnapshot(
+            !LibraryMutationValidation.TryValidateVersionedSnapshot(
                 index,
                 requiredRoots,
+                request.Session.Batch,
                 out string? reason
             )
         )

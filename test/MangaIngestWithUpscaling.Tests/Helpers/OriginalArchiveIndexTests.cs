@@ -2580,7 +2580,7 @@ public class OriginalArchiveIndexTests
 
     [Fact]
     [Trait("Category", "Unit")]
-    public void RefreshMutationVersionBaseline_EmptyRecapturedMap_ReturnsFalseAndKeepsVersions()
+    public void RefreshMutationVersionBaseline_EmptyRecapturedMap_ReturnsNullAndKeepsVersions()
     {
         string root = Path.Combine(
             Path.GetTempPath(),
@@ -2592,7 +2592,9 @@ public class OriginalArchiveIndexTests
         );
         IReadOnlyDictionary<string, long> before = index.LibraryMutationVersions;
 
-        Assert.False(index.RefreshMutationVersionBaseline([null, "   "]));
+        // Blank-only roots resolve to an empty root set, so no new snapshot is returned and the
+        // existing one must keep its captured versions untouched.
+        Assert.Null(index.RefreshMutationVersionBaseline([null, "   "]));
 
         Assert.Same(before, index.LibraryMutationVersions);
         Assert.Equal([root], index.CapturedLibraryRoots);

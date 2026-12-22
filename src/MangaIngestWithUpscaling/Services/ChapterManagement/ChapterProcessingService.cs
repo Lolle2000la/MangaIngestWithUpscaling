@@ -255,7 +255,8 @@ public partial class ChapterProcessingService(
 
                 string? snapshotFailure = LibraryMutationValidation.ValidateVersionedSnapshot(
                     protectedOriginals,
-                    roots
+                    roots,
+                    heldLibraryMutationBatch
                 );
                 if (snapshotFailure is not null)
                 {

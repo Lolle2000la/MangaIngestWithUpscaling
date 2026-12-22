@@ -804,6 +804,56 @@ public class ArchiveMutationBoundaryMetadataTests : IDisposable
         Assert.False(File.Exists(path));
     }
 
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task EnsureSeriesMetadataAsync_WithHeldBatchAndInvalidNonBlankRoot_RefusesBeforeAnyWrite()
+    {
+        // An embedded NUL makes the root non-blank but unnormalizable. The old coverage proof
+        // resolved required roots through a subset construction that silently skips roots whose
+        // normalization fails, so the invalid root produced an empty subset that every batch
+        // "covered" and the mutation proceeded; the per-root check must refuse it instead.
+        string invalidRoot = _tempDir + Path.DirectorySeparatorChar + "bad" + '\0' + "root";
+        string path = CreateCbz(
+            "InvalidRootSeries/unchanged.cbz",
+            new ExtractedMetadata("Series", "Chapter 5", "5")
+        );
+        byte[] originalBytes = await File.ReadAllBytesAsync(
+            path,
+            TestContext.Current.CancellationToken
+        );
+        var metadata = Substitute.For<IMetadataHandlingService>();
+
+        using LibraryMutationBatch batch = LibraryArchiveMutationGate.AcquireBatch([_tempDir]);
+
+        // The batch cannot cover a root it cannot resolve: no gate keys derive from it.
+        Assert.False(batch.Covers(invalidRoot));
+
+        MetadataEnsureResult result = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
+            metadata,
+            NullLogger.Instance,
+            path,
+            "New Series",
+            TestContext.Current.CancellationToken,
+            protectedOriginals: CreateVersionedIndex(),
+            libraryRoots: [invalidRoot],
+            heldLibraryMutationBatch: batch
+        );
+
+        Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
+        Assert.False(result.IsSatisfied);
+        Assert.Equal(
+            $"the held library mutation batch does not cover library root '{invalidRoot}'",
+            result.Reason
+        );
+        Assert.Equal(
+            originalBytes,
+            await File.ReadAllBytesAsync(path, TestContext.Current.CancellationToken)
+        );
+        await metadata
+            .DidNotReceiveWithAnyArgs()
+            .WriteComicInfoAsync(default(string)!, default(ExtractedMetadata)!);
+    }
+
     private OriginalArchiveIndex CreateVersionedIndex() =>
         OriginalArchiveIndex.FromEntries([], libraryRoots: [_tempDir]);
 

@@ -57,17 +57,23 @@ public sealed class OriginalArchiveIndex
     private readonly long _maxOrderBucket;
     private readonly string? _notRoot;
     private readonly IReadOnlyDictionary<int, IReadOnlyList<string>>? _titlesByMangaId;
-    private IReadOnlyList<string> _capturedLibraryRoots;
+    private readonly IndexedState _state;
+    private readonly LibraryMutationStamp _stamp;
     private long _classifyPathIdentityCalls;
     private long _evaluationEntriesExamined;
     private long _resolvedEntryPathCalls;
     private long _entryOperations;
     private int _stale;
+
+    // Serialises invalidation with stamp refresh/copy on this instance: a refresh checks
+    // staleness, captures the stamp and creates the sharing copy inside one critical section, so
+    // a concurrent Invalidate can never slip between the check and the copy and make the refresh
+    // hand back the stale instance itself. Invalidate only takes this lock; nothing that holds
+    // it reaches back into the coordinator's lock in the reverse order, so no deadlock exists.
+    private readonly object _staleSync = new();
+
     private IReadOnlyList<OriginalArchiveEntry>? _materializedEntries;
-    private static readonly IReadOnlyDictionary<string, long> EmptyMutationVersions =
-        new System.Collections.ObjectModel.ReadOnlyDictionary<string, long>(
-            new Dictionary<string, long>()
-        );
+    private static long _baselineRefreshOperationCount;
 
     private OriginalArchiveIndex(
         IReadOnlyList<OriginalArchiveEntry> entries,
@@ -75,23 +81,17 @@ public sealed class OriginalArchiveIndex
         string? failureReason,
         string? notRoot = null,
         IReadOnlyDictionary<int, IReadOnlyList<string>>? titlesByMangaId = null,
-        IReadOnlyDictionary<string, long>? libraryMutationVersions = null,
-        IReadOnlyList<string>? capturedLibraryRoots = null
+        LibraryMutationStamp? mutationStamp = null
     )
         : this(
-            CreateInitialState(
-                entries,
-                isComplete,
-                failureReason,
-                notRoot,
-                titlesByMangaId,
-                libraryMutationVersions ?? EmptyMutationVersions,
-                capturedLibraryRoots ?? []
-            )
+            CreateInitialState(entries, isComplete, failureReason, notRoot, titlesByMangaId),
+            mutationStamp ?? LibraryMutationStamp.Empty
         ) { }
 
-    private OriginalArchiveIndex(IndexedState state)
+    private OriginalArchiveIndex(IndexedState state, LibraryMutationStamp stamp)
     {
+        _state = state;
+        _stamp = stamp;
         _entriesByNormalizedPath = state.EntriesByNormalizedPath;
         _entriesByResolvedPath = state.EntriesByResolvedPath;
         _entriesByResolvedPathIgnoreCase = state.EntriesByResolvedPathIgnoreCase;
@@ -101,10 +101,8 @@ public sealed class OriginalArchiveIndex
         _maxOrderBucket = state.MaxOrderBucket;
         _notRoot = state.NotRoot;
         _titlesByMangaId = state.TitlesByMangaId;
-        _capturedLibraryRoots = state.CapturedLibraryRoots;
         IsComplete = state.IsComplete;
         FailureReason = state.FailureReason;
-        LibraryMutationVersions = state.LibraryMutationVersions;
         _resolvedEntryPathCalls = state.ResolvedEntryPathCallCount;
         _entryOperations = state.EntryOperationsCount;
     }
@@ -114,29 +112,32 @@ public sealed class OriginalArchiveIndex
     /// unversioned synthetic indexes). A boundary mutation compares this map with the current
     /// per-key versions so only completed epochs on this library's roots invalidate the snapshot.
     /// </summary>
-    internal IReadOnlyDictionary<string, long> LibraryMutationVersions { get; private set; }
+    internal IReadOnlyDictionary<string, long> LibraryMutationVersions => _stamp.Generations;
 
     /// <summary>
     /// Non-blank, normalized library roots whose mutation versions were captured for this snapshot.
     /// Used to validate that a snapshot covers the roots it claims to protect, including when two
     /// snapshots are combined.
     /// </summary>
-    internal IReadOnlyList<string> CapturedLibraryRoots => _capturedLibraryRoots;
+    internal IReadOnlyList<string> CapturedLibraryRoots => _stamp.RootSet.Roots;
+
+    /// <summary>The immutable mutation stamp captured for this snapshot's roots.</summary>
+    internal LibraryMutationStamp MutationStamp => _stamp;
 
     internal const string StaleIndexReason =
         "the original archive index is stale because the library changed after it was loaded";
 
     internal const string StaleLibraryMutationReason =
-        "the protected original archive index predates a completed library-wide mutation; reload the index before mutating";
+        LibraryMutationStamp.StaleLibraryMutationReason;
 
     internal const string UnversionedSnapshotReason =
-        "the original archive index is not versioned for the current library mutation state; load it under the library mutation gate with its library roots";
+        LibraryMutationStamp.UnversionedSnapshotReason;
 
     internal const string UncoveredSnapshotRootReason =
-        "the original archive index does not carry mutation versions for the required library root(s)";
+        LibraryMutationStamp.UncoveredSnapshotRootReason;
 
     internal const string MissingVersionedSnapshotReason =
-        "a complete versioned original archive index is required";
+        LibraryMutationStamp.MissingVersionedSnapshotReason;
 
     /// <summary>
     /// Returns null when this snapshot may authorize a mutation: it is complete, not explicitly
@@ -155,18 +156,13 @@ public sealed class OriginalArchiveIndex
             return $"the original archive index is incomplete ({FailureReason ?? "unknown load failure"})";
         }
 
-        if (LibraryMutationVersions.Count == 0)
-        {
-            return UnversionedSnapshotReason;
-        }
-
-        if (LibraryArchiveMutationGate.HasMutationVersionChanged(LibraryMutationVersions))
+        string? reason = _stamp.GetCurrentRefusal(out bool versionChanged);
+        if (reason is not null && versionChanged)
         {
             Invalidate();
-            return StaleLibraryMutationReason;
         }
 
-        return null;
+        return reason;
     }
 
     /// <summary>
@@ -178,7 +174,12 @@ public sealed class OriginalArchiveIndex
     internal bool ValidateVersionedForMutation(
         IEnumerable<string?> requiredLibraryRoots,
         out string? reason
-    ) => TryValidateVersionedSnapshot(this, requiredLibraryRoots, out reason);
+    ) =>
+        LibraryMutationValidation.TryValidateVersionedSnapshot(
+            this,
+            requiredLibraryRoots,
+            out reason
+        );
 
     /// <summary>
     /// Static form of <see cref="ValidateVersionedForMutation" /> for callers holding nullable
@@ -189,41 +190,22 @@ public sealed class OriginalArchiveIndex
         OriginalArchiveIndex? snapshot,
         IEnumerable<string?> requiredLibraryRoots,
         out string? reason
-    )
-    {
-        ArgumentNullException.ThrowIfNull(requiredLibraryRoots);
-        if (snapshot is null)
-        {
-            reason = MissingVersionedSnapshotReason;
-            return false;
-        }
-
-        reason = snapshot.GetMutationStaleReason();
-        if (reason is not null)
-        {
-            return false;
-        }
-
-        if (
-            !LibraryArchiveMutationGate.MutationVersionsCoverRoots(
-                snapshot.LibraryMutationVersions,
-                requiredLibraryRoots
-            )
-        )
-        {
-            reason = UncoveredSnapshotRootReason;
-            return false;
-        }
-
-        reason = null;
-        return true;
-    }
+    ) =>
+        LibraryMutationValidation.TryValidateVersionedSnapshot(
+            snapshot,
+            requiredLibraryRoots,
+            out reason
+        );
 
     internal static string? ValidateVersionedSnapshot(
         OriginalArchiveIndex? snapshot,
         IEnumerable<string?> requiredLibraryRoots
     ) =>
-        TryValidateVersionedSnapshot(snapshot, requiredLibraryRoots, out string? reason)
+        LibraryMutationValidation.TryValidateVersionedSnapshot(
+            snapshot,
+            requiredLibraryRoots,
+            out string? reason
+        )
             ? null
             : reason;
 
@@ -246,28 +228,108 @@ public sealed class OriginalArchiveIndex
 
     /// <summary>
     /// Internal-only seam for a caller that holds the library mutation gate and has just applied
-    /// its own mutation deltas to this snapshot: re-captures the current per-key versions for the
-    /// supplied roots so its own under-gate snapshot stays current. Never exposed publicly.
+    /// its own mutation deltas to this snapshot: captures a fresh stamp for <paramref name="libraryRoots" />
+    /// and returns a new index sharing this index's entry storage but carrying the new stamp, so its
+    /// own under-gate snapshot stays current. Never exposed publicly; never mutates this instance.
     /// </summary>
-    internal bool RefreshMutationVersionBaseline(IEnumerable<string?> libraryRoots)
+    internal OriginalArchiveIndex? RefreshMutationVersionBaseline(LibraryRootSet libraryRoots)
     {
-        if (IsStale || !IsComplete || libraryRoots is null)
+        ArgumentNullException.ThrowIfNull(libraryRoots);
+        if (libraryRoots.IsEmpty)
         {
-            return false;
+            return null;
         }
 
-        string[] roots = NormalizeLibraryRoots(libraryRoots);
-        IReadOnlyDictionary<string, long> recaptured =
-            LibraryArchiveMutationGate.GetMutationVersions(roots);
-        if (recaptured.Count == 0)
+        // The staleness re-check, stamp capture and copy creation are one critical section, so
+        // this never returns this instance or a copy of a snapshot invalidated mid-refresh: a
+        // concurrent Invalidate either lands before the re-check (this returns null) or after
+        // the copy was built (the copy starts non-stale). CaptureStamp takes the coordinator's
+        // lock inside _staleSync; no code path takes the coordinator lock and then _staleSync,
+        // so this ordering cannot deadlock.
+        lock (_staleSync)
         {
-            return false;
-        }
+            if (IsStale || !IsComplete)
+            {
+                return null;
+            }
 
-        LibraryMutationVersions = recaptured;
-        _capturedLibraryRoots = roots;
-        return true;
+            LibraryMutationStamp stamp = LibraryMutationCoordinator.CaptureStamp(libraryRoots);
+            if (!stamp.IsVersioned)
+            {
+                return null;
+            }
+
+            OriginalArchiveIndex refreshed = CreateCopyWithStampLocked(stamp);
+            Interlocked.Increment(ref _baselineRefreshOperationCount);
+            return refreshed;
+        }
     }
+
+    /// <summary>
+    /// Compatibility overload resolving <paramref name="libraryRoots" /> once through
+    /// <see cref="LibraryRootSet.Create" />; see
+    /// <see cref="RefreshMutationVersionBaseline(LibraryRootSet)" />. Returns null for null roots.
+    /// </summary>
+    internal OriginalArchiveIndex? RefreshMutationVersionBaseline(
+        IEnumerable<string?>? libraryRoots
+    )
+    {
+        if (libraryRoots is null)
+        {
+            return null;
+        }
+
+        return RefreshMutationVersionBaseline(LibraryRootSet.Create(libraryRoots));
+    }
+
+    /// <summary>
+    /// Returns a new index sharing this index's exact entry storage and counters but carrying
+    /// <paramref name="stamp" /> instead of this index's stamp. Returns <c>this</c> unchanged when
+    /// this index is stale or incomplete so a stale snapshot is never resurrected; the new instance
+    /// always starts non-stale.
+    /// </summary>
+    internal OriginalArchiveIndex WithStamp(LibraryMutationStamp stamp)
+    {
+        ArgumentNullException.ThrowIfNull(stamp);
+        lock (_staleSync)
+        {
+            if (IsStale || !IsComplete)
+            {
+                return this;
+            }
+
+            return CreateCopyWithStampLocked(stamp);
+        }
+    }
+
+    /// <summary>
+    /// Builds the sharing copy under <see cref="_staleSync" />: the caller has verified this
+    /// instance is current and complete. The copy shares this index's entry storage and counters
+    /// but carries <paramref name="stamp" /> instead of this index's stamp, and always starts
+    /// non-stale.
+    /// </summary>
+    private OriginalArchiveIndex CreateCopyWithStampLocked(LibraryMutationStamp stamp) =>
+        new(_state, stamp)
+        {
+            _classifyPathIdentityCalls = Interlocked.Read(ref _classifyPathIdentityCalls),
+            _evaluationEntriesExamined = Interlocked.Read(ref _evaluationEntriesExamined),
+            _resolvedEntryPathCalls = Volatile.Read(ref _resolvedEntryPathCalls),
+            _entryOperations = Volatile.Read(ref _entryOperations),
+            // Share the materialized entry list when one exists so a structural-sharing baseline
+            // refresh never re-materializes (and never returns a different Entries reference).
+            _materializedEntries = Volatile.Read(ref _materializedEntries),
+        };
+
+    /// <summary>True when this index shares its entry storage with <paramref name="other" />.</summary>
+    internal bool SharesIndexStorageWith(OriginalArchiveIndex other)
+    {
+        ArgumentNullException.ThrowIfNull(other);
+        return ReferenceEquals(_state, other._state);
+    }
+
+    /// <summary>Test-only counter of successful baseline refreshes across all indexes.</summary>
+    internal static long BaselineRefreshOperationCount =>
+        Interlocked.Read(ref _baselineRefreshOperationCount);
 
     /// <summary>
     /// Compatibility projection: summed captured version, or -1 for an unversioned snapshot.
@@ -294,9 +356,7 @@ public sealed class OriginalArchiveIndex
         bool isComplete,
         string? failureReason,
         string? notRoot,
-        IReadOnlyDictionary<int, IReadOnlyList<string>>? titlesByMangaId,
-        IReadOnlyDictionary<string, long> libraryMutationVersions,
-        IReadOnlyList<string> capturedLibraryRoots
+        IReadOnlyDictionary<int, IReadOnlyList<string>>? titlesByMangaId
     )
     {
         var byNormalized = ImmutableDictionary.CreateBuilder<string, EntryBucket>(
@@ -343,9 +403,7 @@ public sealed class OriginalArchiveIndex
             IsComplete: isComplete,
             FailureReason: failureReason,
             ResolvedEntryPathCallCount: resolvedEntryPathCalls,
-            EntryOperationsCount: entries.Count,
-            LibraryMutationVersions: libraryMutationVersions,
-            CapturedLibraryRoots: capturedLibraryRoots
+            EntryOperationsCount: entries.Count
         );
     }
 
@@ -457,9 +515,17 @@ public sealed class OriginalArchiveIndex
 
     /// <summary>
     /// Marks the index stale after an operation changed files/a chapter graph the index was built
-    /// from. A caller that still needs to evaluate must load a fresh index.
+    /// from. A caller that still needs to evaluate must load a fresh index. Idempotent; serialised
+    /// with stamp refresh/copy on <see cref="_staleSync" /> so a refresh can never observe this
+    /// instance as current and then hand it back.
     /// </summary>
-    public void Invalidate() => Interlocked.Exchange(ref _stale, 1);
+    public void Invalidate()
+    {
+        lock (_staleSync)
+        {
+            Volatile.Write(ref _stale, 1);
+        }
+    }
 
     /// <summary>
     /// Builds an index of every recorded original archive path in <paramref name="library" />:
@@ -524,17 +590,15 @@ public sealed class OriginalArchiveIndex
             return invalidInput;
         }
 
-        string[] capturedRoots = NormalizeLibraryRoots([notRoot, library.UpscaledLibraryPath]);
-        IReadOnlyDictionary<string, long> mutationVersions =
-            LibraryArchiveMutationGate.GetMutationVersions(capturedRoots);
+        LibraryRootSet libraryRoots = LibraryRootSet.Create([notRoot, library.UpscaledLibraryPath]);
+        LibraryMutationStamp mutationStamp = LibraryMutationCoordinator.CaptureStamp(libraryRoots);
         (LoadedLibraryArchiveData? data, OriginalArchiveIndex? incomplete) =
             await LoadLibraryArchiveDataAsync(
                 dbContext,
                 library,
                 preloadedLibraryMangas: null,
                 notRoot,
-                capturedRoots,
-                mutationVersions,
+                mutationStamp,
                 cancellationToken
             );
         if (data is null)
@@ -575,17 +639,15 @@ public sealed class OriginalArchiveIndex
             return invalidInput;
         }
 
-        string[] capturedRoots = NormalizeLibraryRoots([notRoot, library.UpscaledLibraryPath]);
-        IReadOnlyDictionary<string, long> mutationVersions =
-            LibraryArchiveMutationGate.GetMutationVersions(capturedRoots);
+        LibraryRootSet libraryRoots = LibraryRootSet.Create([notRoot, library.UpscaledLibraryPath]);
+        LibraryMutationStamp mutationStamp = LibraryMutationCoordinator.CaptureStamp(libraryRoots);
         (LoadedLibraryArchiveData? data, OriginalArchiveIndex? incomplete) =
             await LoadLibraryArchiveDataAsync(
                 dbContext,
                 library,
                 preloadedLibraryMangas,
                 notRoot,
-                capturedRoots,
-                mutationVersions,
+                mutationStamp,
                 cancellationToken
             );
         if (data is null)
@@ -656,8 +718,7 @@ public sealed class OriginalArchiveIndex
         Library library,
         IReadOnlyList<Manga>? preloadedLibraryMangas,
         string notRoot,
-        string[] capturedRoots,
-        IReadOnlyDictionary<string, long> mutationVersions,
+        LibraryMutationStamp mutationStamp,
         CancellationToken cancellationToken
     )
     {
@@ -728,8 +789,7 @@ public sealed class OriginalArchiveIndex
                     notRoot,
                     storedTitlesByMangaId,
                     chapterRows,
-                    mutationVersions,
-                    capturedRoots
+                    mutationStamp
                 ),
                 null
             );
@@ -762,8 +822,7 @@ public sealed class OriginalArchiveIndex
             failureReason: null,
             notRoot: data.NotRoot,
             titlesByMangaId: data.TitlesByMangaId,
-            libraryMutationVersions: data.MutationVersions,
-            capturedLibraryRoots: data.CapturedRoots
+            mutationStamp: data.MutationStamp
         );
     }
 
@@ -771,8 +830,7 @@ public sealed class OriginalArchiveIndex
         string NotRoot,
         IReadOnlyDictionary<int, IReadOnlyList<string>> TitlesByMangaId,
         List<ChapterRow> ChapterRows,
-        IReadOnlyDictionary<string, long> MutationVersions,
-        string[] CapturedRoots
+        LibraryMutationStamp MutationStamp
     );
 
     /// <summary>
@@ -807,12 +865,11 @@ public sealed class OriginalArchiveIndex
             return Incomplete("the chapter has no stored relative path for its original archive");
         }
 
-        string[] capturedRoots = NormalizeLibraryRoots([
+        LibraryRootSet libraryRoots = LibraryRootSet.Create([
             normalizedRoot,
             chapter.Manga?.Library?.UpscaledLibraryPath,
         ]);
-        IReadOnlyDictionary<string, long> mutationVersions =
-            LibraryArchiveMutationGate.GetMutationVersions(capturedRoots);
+        LibraryMutationStamp mutationStamp = LibraryMutationCoordinator.CaptureStamp(libraryRoots);
         string rowPath;
         try
         {
@@ -879,8 +936,7 @@ public sealed class OriginalArchiveIndex
             failureReason: null,
             notRoot: normalizedRoot,
             titlesByMangaId: titlesByMangaId,
-            libraryMutationVersions: mutationVersions,
-            capturedLibraryRoots: capturedRoots
+            mutationStamp: mutationStamp
         );
     }
 
@@ -898,26 +954,21 @@ public sealed class OriginalArchiveIndex
     )
     {
         ArgumentNullException.ThrowIfNull(entries);
-        string[] capturedRoots = NormalizeLibraryRoots(libraryRoots);
-        IReadOnlyDictionary<string, long> mutationVersions =
-            capturedRoots.Length == 0
-                ? EmptyMutationVersions
-                : LibraryArchiveMutationGate.GetMutationVersions(capturedRoots);
+        LibraryRootSet rootSet = LibraryRootSet.Create(libraryRoots ?? []);
+        LibraryMutationStamp mutationStamp = LibraryMutationCoordinator.CaptureStamp(rootSet);
         return new OriginalArchiveIndex(
             entries.ToList(),
             isComplete,
             isComplete
                 ? failureReason
                 : failureReason ?? "the original archive index is incomplete",
-            libraryMutationVersions: mutationVersions,
-            capturedLibraryRoots: capturedRoots
+            mutationStamp: mutationStamp
         );
     }
 
     /// <summary>
-    /// Returns a complete snapshot with the supplied entries and the same captured per-key library
-    /// mutation version map as this index, so refreshing derived entries retains stale-snapshot
-    /// protection.
+    /// Returns a complete snapshot with the supplied entries and the same immutable mutation stamp
+    /// as this index, so refreshing derived entries retains stale-snapshot protection.
     /// </summary>
     public OriginalArchiveIndex WithEntries(IEnumerable<OriginalArchiveEntry> entries)
     {
@@ -928,8 +979,7 @@ public sealed class OriginalArchiveIndex
             failureReason: FailureReason,
             notRoot: _notRoot,
             titlesByMangaId: _titlesByMangaId,
-            libraryMutationVersions: LibraryMutationVersions,
-            capturedLibraryRoots: _capturedLibraryRoots
+            mutationStamp: _stamp
         );
     }
 
@@ -982,41 +1032,36 @@ public sealed class OriginalArchiveIndex
             return Incomplete("the second original archive index is stale");
         }
 
-        if (first.LibraryMutationVersions.Count == 0)
+        if (!first.MutationStamp.IsVersioned)
         {
             return Incomplete(
                 $"the first original archive index cannot authorize a combined mutation: {UnversionedSnapshotReason}"
             );
         }
 
-        if (second.LibraryMutationVersions.Count == 0)
+        if (!second.MutationStamp.IsVersioned)
         {
             return Incomplete(
                 $"the second original archive index cannot authorize a combined mutation: {UnversionedSnapshotReason}"
             );
         }
 
-        var combinedVersions = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
-        foreach (KeyValuePair<string, long> pair in first.LibraryMutationVersions)
+        if (
+            !LibraryMutationStamp.TryMergeGenerations(
+                first.MutationStamp.Generations,
+                second.MutationStamp.Generations,
+                out IReadOnlyDictionary<string, long>? merged,
+                out string? conflictFailure
+            )
+        )
         {
-            combinedVersions[pair.Key] = pair.Value;
-        }
-
-        foreach (KeyValuePair<string, long> pair in second.LibraryMutationVersions)
-        {
-            if (combinedVersions.TryGetValue(pair.Key, out long existing) && existing != pair.Value)
-            {
-                return Incomplete(
-                    "the combined original archive indexes carry conflicting mutation versions for a shared gate key"
-                );
-            }
-
-            combinedVersions[pair.Key] = pair.Value;
+            return Incomplete(conflictFailure!);
         }
 
         if (
-            !first.ValidateVersionedForMutation(
-                first.CapturedLibraryRoots,
+            !LibraryMutationValidation.TryValidateVersionedSnapshot(
+                first,
+                first.MutationStamp.RootSet,
                 out string? firstFailure
             )
         )
@@ -1027,8 +1072,9 @@ public sealed class OriginalArchiveIndex
         }
 
         if (
-            !second.ValidateVersionedForMutation(
-                second.CapturedLibraryRoots,
+            !LibraryMutationValidation.TryValidateVersionedSnapshot(
+                second,
+                second.MutationStamp.RootSet,
                 out string? secondFailure
             )
         )
@@ -1038,14 +1084,13 @@ public sealed class OriginalArchiveIndex
             );
         }
 
-        string[] capturedRoots = NormalizeLibraryRoots(
-            first
-                .CapturedLibraryRoots.Concat(second.CapturedLibraryRoots)
-                .Concat(requiredLibraryRoots ?? [])
+        LibraryRootSet combinedRoots = LibraryRootSet.Union(
+            first.MutationStamp.RootSet,
+            second.MutationStamp.RootSet,
+            requiredLibraryRoots
         );
-        IReadOnlyDictionary<string, long> combinedMap =
-            new System.Collections.ObjectModel.ReadOnlyDictionary<string, long>(combinedVersions);
-        if (!LibraryArchiveMutationGate.MutationVersionsCoverRoots(combinedMap, capturedRoots))
+        LibraryMutationStamp combinedStamp = LibraryMutationStamp.Create(combinedRoots, merged!);
+        if (!combinedStamp.Covers(combinedRoots))
         {
             return Incomplete(UncoveredSnapshotRootReason);
         }
@@ -1066,8 +1111,7 @@ public sealed class OriginalArchiveIndex
             entries,
             isComplete: true,
             failureReason: null,
-            libraryMutationVersions: combinedMap,
-            capturedLibraryRoots: capturedRoots
+            mutationStamp: combinedStamp
         );
     }
 
@@ -1722,10 +1766,9 @@ public sealed class OriginalArchiveIndex
                 IsComplete: true,
                 FailureReason: null,
                 ResolvedEntryPathCallCount: resolvedEntryPathCalls,
-                EntryOperationsCount: entryOperations,
-                LibraryMutationVersions: LibraryMutationVersions,
-                CapturedLibraryRoots: _capturedLibraryRoots
-            )
+                EntryOperationsCount: entryOperations
+            ),
+            _stamp
         );
     }
 
@@ -2191,34 +2234,6 @@ public sealed class OriginalArchiveIndex
             _ => "could not be verified distinct from",
         };
 
-    private static string[] NormalizeLibraryRoots(IEnumerable<string?>? libraryRoots)
-    {
-        if (libraryRoots is null)
-        {
-            return [];
-        }
-
-        var roots = new List<string>();
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (string? root in libraryRoots)
-        {
-            if (
-                string.IsNullOrWhiteSpace(root)
-                || !PhysicalPathResolver.TryNormalizeFullPath(root, out string normalizedRoot)
-            )
-            {
-                continue;
-            }
-
-            if (seen.Add(normalizedRoot))
-            {
-                roots.Add(root);
-            }
-        }
-
-        return roots.ToArray();
-    }
-
     private static OriginalArchiveIndex Incomplete(string reason) =>
         new([], isComplete: false, failureReason: reason);
 
@@ -2443,8 +2458,6 @@ public sealed class OriginalArchiveIndex
         bool IsComplete,
         string? FailureReason,
         long ResolvedEntryPathCallCount,
-        long EntryOperationsCount,
-        IReadOnlyDictionary<string, long> LibraryMutationVersions,
-        IReadOnlyList<string> CapturedLibraryRoots
+        long EntryOperationsCount
     );
 }

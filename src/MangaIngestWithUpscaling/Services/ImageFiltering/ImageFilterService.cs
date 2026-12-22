@@ -293,7 +293,11 @@ public class ImageFilterService : IImageFilterService
                     }
                 }
 
-                string? snapshotFailure = ValidateVersionedSnapshot(snapshot, roots);
+                string? snapshotFailure = ValidateVersionedSnapshot(
+                    snapshot,
+                    roots,
+                    effectiveBatch
+                );
                 if (snapshotFailure is not null)
                 {
                     RefuseFilterMutation(result, snapshotFailure);
@@ -846,8 +850,9 @@ public class ImageFilterService : IImageFilterService
 
     private static string? ValidateVersionedSnapshot(
         OriginalArchiveIndex? index,
-        IReadOnlyCollection<string?> requiredRoots
-    ) => OriginalArchiveIndex.ValidateVersionedSnapshot(index, requiredRoots);
+        IReadOnlyCollection<string?> requiredRoots,
+        LibraryMutationBatch? knownBatch = null
+    ) => LibraryMutationValidation.ValidateVersionedSnapshot(index, requiredRoots, knownBatch);
 
     private static async Task<(
         OriginalArchiveIndex? Index,
