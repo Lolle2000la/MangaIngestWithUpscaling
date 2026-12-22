@@ -7,37 +7,147 @@ its cause quickly.
 
 The page-streaming design itself is described in [REMOTE_WORKER.md](REMOTE_WORKER.md).
 
-## Resume is per server process, not across a server restart
+## Durable resume and the semi-durable spool
 
-- **Where:** `PageStreamSpool` (`SpoolRoot`, the in-memory `_sessions`/completed set) and the
-  page-streaming contract in `protos/upscaling-dist.proto` ("a re-dispatched task resumes where it
-  left off").
-- **Current behaviour:** within **one server process lifetime** a dropped worker or connection
-  resumes where it left off: the manifest reports the already-spooled pages and the worker only
-  re-produces the missing ones. Across a **server restart** there is no resume: the completed set
-  is in memory and each process owns a unique spool root (`{SpoolParent}/{ProcessId}-{Guid}`), so
-  the restarted process starts with an empty session and re-streams (and re-upscales) the whole
-  chapter. The old page bytes may survive on disk — a graceful shutdown deletes the process's own
-  root; a crash leaves it until the startup/periodic sweep ages it out (24 h retention) — but the
-  new session directory cannot see them, so they are orphaned.
-- **Symptom to watch for:** after a server restart, in-flight chapters upscale from scratch again
-  and temp disk usage briefly holds two copies of the chapter until the old spool root is swept.
-- **Direction (follow-up, deliberately not implemented here):** persist the per-task session
-  (identity + completed-page set) so a restarted process can adopt an existing spool root and
-  resume rather than re-stream. That requires discovering and identity-validating the on-disk page
-  files before reuse, which is a separate, riskier change.
+- **Where:** `PageSpoolStore`, `PageSpoolAttempt`, `PageSpoolJournal`, `PageSpoolManifest` and
+  `PageSpoolLocks` (`Shared/Services/Upscaling/Spool`), the server's `PageStreamSpool` (stable task
+  key `server-{taskId}`), the local whole-CBZ path in `OnnxUpscaleEngine` (task key
+  `chapter-{chapterId}` supplied by `UpscaleTask`, falling back to a hash of the normalized
+  source/destination paths), and the page-streaming contract in `protos/upscaling-dist.proto`.
+- **Current behaviour:** the spool is **semi-durable** and shared by the server's page-streaming
+  spool and the local whole-CBZ engine. A dropped worker, a transient failure, a cancelled task or a
+  server restart adopts the committed pages of a matching attempt and resumes at the first missing
+  page instead of re-streaming the whole chapter.
+  - **Layout** under `UpscalerConfig.SpoolDirectory` (default
+    `{temp}/mangaingestwithupscaling/page_spool`):
+    - `{taskKey}/attempt-{utcTicks}-{guid}/manifest.json` — schema version 1 plus the task key/id,
+      attempt id, created time, `identity`, `engine_identity`, `pipeline_fingerprint`,
+      `source_fingerprint` (strong SHA-256 content hash of the source archive),
+      `destination_identity`, optional source path and the page descriptors.
+    - `pages/page_{index:D8}.bin` — committed page bytes.
+    - `journal.jsonl` — append-only commit records (`index`, `file`, `length`, SHA-256, UTC time);
+      the **journal record is the sole commit point**.
+    - `STATE` — `Active`, `Interrupted`, `Committed`, `Published`, `Abandoned` or `Quarantined`.
+    - `attempt.lock` — held for the whole life of an open attempt; the spool root also has a
+      `.page-spool.lock` used only for short structural critical sections (listing, renames).
+    - Task keys are stable and sanitized to one path component (unsafe characters collapse to a
+      SHA-256 hex), so a restarted process finds the same task directory.
+  - **Commit and adoption:** a page is written to a unique temp file, flushed to disk, renamed into
+    place and only then recorded in the journal (append + flush). On adoption the journal is
+    revalidated record by record: each record must parse, name a manifest page with the expected
+    file name, carry a plausible length and SHA-256, and the page file must exist with exactly that
+    length and hash. A torn trailing line is ignored and truncated; the first malformed or
+    unsatisfied record ends trust and everything from it on is dropped and truncated. Pages whose
+    file vanished are removed from the completed set and re-encoded. Re-uploading byte-identical
+    bytes is idempotent.
+  - **States and identity:** an attempt whose source/pipeline/engine/destination identity or page
+    set no longer matches is not reused — a new attempt is created beside the old one and the old
+    one is marked `Abandoned` for TTL/LRU cleanup. A corrupt manifest or a newer schema version is
+    quarantined after taking the attempt lock (renamed `quarantine-*`) and never adopted; the
+    sweep reclaims a quarantine directory once it is older than the retention. A matching
+    attempt locked by another owner is **contention, not corruption**: it is surfaced
+    (`PageSpoolContentionException`), never deleted, quarantined or competed against.
+  - **Shutdown and publish:** graceful shutdown marks every open attempt `Interrupted` and releases
+    its locks, leaving the directories on disk (no spool-root deletion). A successful publish marks
+    the attempt `Published` and leaves it for cleanup. Cancellation and transient failures stay
+    resumable as `Interrupted`; deterministic terminal failures mark the attempt `Abandoned`.
+  - **Crash vs. power loss:** page files, manifest, state and journal use
+    `Flush(flushToDisk: true)`. Process-crash recovery is the guaranteed contract: a crash leaves at
+    most an orphan temp file or a torn journal tail, both reclaimed on the next adoption or sweep.
+    Portable .NET APIs do not guarantee that directory-entry/rename metadata is durable across
+    **power loss**, so a power loss can lose a recently committed page or journal directory entry
+    even though the file bytes were flushed; adoption detects the missing/mismatched entry and
+    re-encodes that page.
+- **Symptom to watch for:** a chapter that restarts from the beginning after a server restart or a
+  retry usually means the identity/pipeline/source fingerprint changed (new attempt), the old attempt
+  was locked by another owner (contention surfaced as a retry), or the spool directory is not on the
+  same volume/path the previous process used. A corrupt or newer-schema attempt is quarantined,
+  logged once, and never adopted.
 
-## Spool location and budget (Finding 3)
+### Crash matrix
 
-- **Where:** `PageStreamSpool` (`SpoolRoot`, `_maxTaskBytes`).
-- **Current behaviour:** the root and the per-task budget are configurable
-  (`UpscalerConfig.SpoolDirectory`, `UpscalerConfig.MaxSpoolBytesPerTask`, default 8 GiB); the root
-  defaults to a subdirectory of the system temp directory. There is still **no process-wide cap**, so
-  several large chapters spooling at once are bounded only by the sum of their per-task budgets.
-- **Symptom to watch for:** a container whose `/tmp` is a tmpfs (RAM-backed) exhausting host memory
-  when several large chapters spool at once even though each is within its per-task budget.
-- **Direction:** set `SpoolDirectory` to a real disk volume and consider a global (process-wide)
-  budget in addition to the per-task one.
+| Event | What survives | What the next open does |
+|---|---|---|
+| Worker disconnect / transient failure | committed pages + journal (flushed) | adopts the attempt, resumes the missing pages |
+| Process crash mid-page | completed pages; at most an orphan temp page or a torn journal tail | cleans orphan temps, truncates the journal tail, re-fetches that page |
+| Graceful shutdown | committed pages | attempt marked `Interrupted`, locks released, directory left for adoption or sweep |
+| Successful publish | final archive; attempt marked `Published` | directory left for TTL/LRU cleanup |
+| Power loss | flushed file bytes may survive; directory-entry/rename durability not guaranteed | journal validation drops unvalidated entries and re-encodes those pages |
+| Source/pipeline/engine/schema change | nothing mixed | new attempt created; old one abandoned or quarantined |
+
+## Spool cleanup, soft limit and single-replica locks (Finding 3)
+
+- **Where:** `PageSpoolStore.Sweep`/`EnsureReconciled`, `PageSpoolSweepService`, and
+  `UpscalerConfig.SpoolSoftLimitBytes` / `MaxSpoolBytesPerTask` / `SpoolDirectory`.
+- **Current behaviour:**
+  - A sweep runs at startup (off the startup path) and hourly. It removes stale `Interrupted` /
+    `Abandoned` attempts — and unlocked `Active` attempts, which are crash leftovers and are treated
+    as `Interrupted` — older than 24 h, cleans orphan `*.tmp*` files under `pages/`, reclaims
+    leftover `deleting-*` directories after the retention, reclaims old `quarantine-*` directories
+    (a fresh or locked one is kept), and removes emptied task-key directories.
+  - `SpoolSoftLimitBytes` (default 16 GiB; `0` disables soft-limit cleanup) is a process-wide soft
+    ceiling on the bytes held by the whole spool. When the spool is over it, the sweep evicts idle
+    attempts (`Interrupted`, `Committed`, `Published`, `Abandoned`) oldest-touched first until it is
+    back at the low-water mark of 80% of the limit. Active attempts (locked by another owner) are
+    **never** evicted. If every remaining attempt is active and the spool is still over the limit,
+    the sweep logs a warning and new attempts are refused (`PageSpoolCapacityException`; the server
+    answers gRPC `Unavailable` so the worker retries) — it never deletes active work.
+  - `MaxSpoolBytesPerTask` (default 8 GiB) remains the per-task hard ceiling; the soft limit is
+    process-wide and does not replace it.
+  - In-memory approximate byte accounting is reconciled on every sweep; per-attempt commits keep it
+    approximately current between sweeps.
+  - **Single-replica / advisory-lock assumption:** exclusion relies on advisory `FileShare.None`
+    locks on `.page-spool.lock` and `attempt.lock`. They are sufficient for the supported
+    single-replica deployment (one server process on one host) and must not be treated as a
+    cross-host distributed lock. Multi-replica deployment is still **unsupported** (see below).
+- **Symptom to watch for:** a container whose `/tmp` is a tmpfs (RAM-backed) can still exhaust host
+  memory when the spool is large, even within the soft limit; set `SpoolDirectory` to a real disk
+  volume. A chapter repeatedly returning `Unavailable` while the spool is over target means every
+  remaining attempt is active and the limit needs raising or the disk/volume needs checking.
+
+## Local whole-CBZ spool, grouping and observed feedback
+
+- **Where:** `OnnxUpscaleEngine.RewriteCbzAsync` and `PageGroupingPlanner`.
+- **Current behaviour:** only encoded output pages are spooled. The preprocessing temp CBZ,
+  decode/extract scratch files and source snapshots remain ephemeral; the final archive is still
+  assembled into a sibling temp file next to the destination and published atomically.
+- **Grouping:** metadata for the plan is collected during the preprocessing decode (no second full
+  decode); where that is unavailable the planner falls back to header-only dimensions with an
+  unknown grayscale flag and low confidence. Pages are grouped by the provisional plan key
+  (grayscale/mode, dimensions, scale, output format/backend/precision, model hint). Groups execute
+  in first-occurrence order and keep original index order within a group; low-confidence pages stay
+  sequential/singletons, and when no group is reused the planner falls back to sequential order.
+  Output pages always keep the original index order and names. When an observed session key
+  disagrees with the planned key, the remaining pages are replanned; `PageGrouping` disables
+  grouping and `PageLookahead` bounds the window.
+
+## Worker lookahead, grouping and capability handshake
+
+- **Where:** `PageStreamClient.FetchPlannedPagesAsync` / `ReadPageMetadata`, `PageGroupingPlanner`,
+  `UpscalingCapabilities` and `ServerCapabilities`.
+- **Lookahead and grouping:** `PageLookahead` (default 12) bounds how many pages ahead the worker
+  fetches and preprocesses as one window. Within each window pages are grouped by their provisional
+  plan key and yielded to the local engine in the planned order; the next window is only requested
+  after the consumer pulls past the last page of the current one. Metadata comes from the
+  preprocessing decode already performed for each page (final dimensions and grayscale); where
+  preprocessing is disabled or produced no metadata the worker falls back to a header-only read
+  (dimensions without decoding pixels) and grayscale is only considered definitive when the header
+  says so (one band, or the Bw/Grey16 interpretation); anything else is low-confidence and stays a
+  singleton. `PageGrouping=false`, `PageLookahead=1`, or an old server that does not advertise
+  durable spool support (manifest `DurableSpool` flag or negotiated capability) keeps the legacy
+  single `GetPages` stream in manifest order. There is no server-issued scheduling control plane; a
+  failure or cancellation stops further windows. The worker's plan is per window and is not re-planned after an observed
+  mismatch (the worker does not report an observed engine session key back); the engine's own
+  session cache still keys the next page correctly.
+- **Attempt id and compatibility:** the manifest carries an attempt id, which the worker echoes on
+  every page and detection upload. A stale/conflicting attempt id is rejected non-terminally
+  (`Retry`, request a new manifest); duplicate uploads that are byte-identical are idempotent. The
+  capability handshake is additive on `CheckConnection` (`UpscalingCapabilities`: `DurableSpool`,
+  `AttemptBoundUploads`, `SessionMetrics`) with the protocol version still 3 and range-overlap
+  compatibility: an old server (0 capabilities) with a new worker keeps the legacy empty attempt id
+  and sequential streaming; a new server accepts an empty attempt id from an old worker and keeps
+  the legacy path. Optional observed session metrics (`SessionMetrics`) are advertised but not yet
+  implemented (deferred).
 
 ## Worker upload backlog (Finding 5) — fixed
 
@@ -104,13 +214,14 @@ process-local, matching the repair state beside it and the supported single-repl
   confined between the windows is not detected.
 - Cross-instance mutual exclusion for a chapter is process-local (see `TaskQueue.AcquireChapterGateAsync`);
   a multi-replica deployment needs a DB-level conditional claim. **Single-replica is the supported
-  deployment today**: the queue is in-memory and the chapter gate is process-local, so a multi-replica
-  deployment can run conflicting chapter tasks. Treat multi-replica as unsupported until a DB-level
-  conditional claim (or advisory lock) replaces the gate.
+  deployment today**: the queue is in-memory, the chapter gate and `PageContextCache` are
+  process-local, and the spool's advisory file locks are not a cross-host distributed lock, so a
+  multi-replica deployment can run conflicting chapter tasks. Treat multi-replica as unsupported
+  until a DB-level conditional claim (or equivalent) replaces the gate.
 - `IPageSpoolStore` returns the mutable concrete `PageStreamSession` and omits `Remove`/`SweepStale`,
-  so it is a test seam rather than a distributed abstraction. Direction: return an opaque handle plus
-  an immutable snapshot and move budget/gate access behind store methods (or rename it to say
-  "process-local").
+  so it is a test seam rather than a distributed abstraction. The spool itself is durable across
+  restarts but still bound to one replica. Direction: return an opaque handle plus an immutable
+  snapshot and move budget/gate access behind store methods (or rename it to say "single-replica").
 - `AtomicFileReplacement` documents a "sibling temp" invariant but does not enforce it; a temp on
   another volume silently degrades the move to a copy.
 - `ImageResizeService` format conversion writes new-extension bytes and moves them over the original
@@ -131,10 +242,10 @@ process-local, matching the repair state beside it and the supported single-repl
 - An identity-raced manifest can pair new descriptors with the old identity while the old session is
   still `Assembling`; it self-heals via a `GetPages` `FailedPrecondition` at the cost of extra
   restart round-trips.
-- `TouchRoot` is not refreshed during a long single-page upload or assembly, so a sibling replica's
-  `SweepStale` could in theory reclaim an in-use spool within the retention window.
 - Detection stem-collision handling and detection-upload exception classification are inconsistent
   with the upscale path (both preserve the spool, so safe).
+- Optional observed session metrics (`UpscalingCapabilities.SessionMetrics`) are advertised in the
+  capability handshake but deferred: no manifest currently carries per-session spool metrics.
 - On host shutdown the in-process upscale worker terminates gracefully via `CancellationToken`.
 
 ## Architecture follow-ups (still open)
@@ -159,7 +270,7 @@ Done:
 2. **One restart/retry taxonomy.** `PageStreamDisposition` + `PageStreamRejections` and a single
    shared `PageStreamRestartException`; the wire `terminal` bool is mapped in one place.
 3. **`IPageSpoolStore`.** The store seam exists and states the single-replica constraint once; the
-   concrete `PageStreamSpool` is the (process-local) implementation.
+   concrete `PageStreamSpool` is the durable-across-restarts, single-replica implementation.
 4. **`AtomicFileReplacement`.** The "build a sibling temp → atomic move → sweep stale temps" pattern
    is single-sourced for split apply and the streamed-chapter assembly (the repair assembly now uses
    it too).

@@ -199,8 +199,11 @@ public record UpscalerConfig
     ///     The multi-session cache trades device memory for fewer session rebuilds when pages
     ///     alternate shapes or models: every resident session holds its own arena, and the
     ///     engine's budget fallback discounts the sum of the resident grids' predicted footprints.
-    ///     Out-of-memory descent and the chapter boundary release everything regardless of the
-    ///     capacity.
+    ///     Eviction is least-recently-used, skips entries a lease is held on, and consults the
+    ///     advisory next-use hints when present (evicting entries with no upcoming use first, then
+    ///     the farthest next-use, with LRU order breaking ties). Out-of-memory descent and the
+    ///     chapter boundary release everything regardless of the capacity. Optional preloading is
+    ///     off by default; see <see cref="PreloadSessions"/>.
     ///     </para>
     /// </summary>
     public int MaxCachedSessions { get; set; } = 0;
@@ -330,19 +333,27 @@ public record UpscalerConfig
     public string? PreferredModelArchitectures { get; set; }
 
     /// <summary>
-    /// Dedicated, app-owned directory the page-streaming spool is written to. The app creates its own
-    /// <c>{process id}-{guid}</c> roots under it and sweeps only those, so do not point it at a
-    /// directory that holds unrelated data. Defaults to a subdirectory of the system temp directory.
-    /// Set this to a path on a real disk when <c>/tmp</c> is a RAM-backed tmpfs, so spooling large
-    /// chapters cannot exhaust memory.
+    /// Dedicated, app-owned directory the semi-durable page spool is written under, shared by the
+    /// server's page-streaming spool and the local whole-CBZ path. Each task gets a stable task-key
+    /// directory (<c>server-{taskId}</c> on the server, <c>chapter-{chapterId}</c> or a path-hash
+    /// fallback locally) containing <c>attempt-{utcTicks}-{guid}</c> directories with the manifest,
+    /// journal, state, lock and page files, plus a root <c>.page-spool.lock</c>. The app creates
+    /// and sweeps only its own task/attempt directories, so do not point it at a directory that
+    /// holds unrelated data. Defaults to <c>{temp}/mangaingestwithupscaling/page_spool</c>. Total
+    /// spool size is bounded by <see cref="SpoolSoftLimitBytes"/> (which evicts idle attempts but
+    /// never active locked ones); set this to a path on a real disk when <c>/tmp</c> is a
+    /// RAM-backed tmpfs, so spooling large chapters cannot exhaust memory.
     /// </summary>
     public string? SpoolDirectory { get; set; }
 
     /// <summary>
-    /// Upper bound on the bytes spooled for one streamed task, so a single chapter cannot fill the
-    /// disk. Defaults to <see cref="ArchiveSizeLimits.DefaultMaxArchiveBytes"/> (8 GiB), the same
-    /// value the whole-CBZ path applies as a fixed bound; unlike that bound, this one is
-    /// configurable. There is no process-wide cap; see
+    /// Hard upper bound on the bytes spooled for one task (the streamed server spool and the local
+    /// whole-CBZ spool), so a single chapter cannot fill the disk. Defaults to
+    /// <see cref="ArchiveSizeLimits.DefaultMaxArchiveBytes"/> (8 GiB), the same value the
+    /// whole-CBZ path applies as a fixed bound; unlike that bound, this one is configurable. A
+    /// resolved value of 0 falls back to that 8 GiB default; an unparseable configured value is
+    /// rejected at startup by <see cref="UpscalerConfigValidator"/>. The process-wide ceiling is
+    /// the soft limit in <see cref="SpoolSoftLimitBytes"/>; see
     /// <c>docs/PAGE_STREAMING_KNOWN_LIMITATIONS.md</c>.
     /// </summary>
     public string? MaxSpoolBytesPerTask { get; set; } =
@@ -356,22 +367,26 @@ public record UpscalerConfig
     /// <summary>
     ///     Soft upper bound on the bytes the whole page spool holds at once, as a byte count or a
     ///     size string (<c>16 GiB</c>, <c>512 MiB</c>). When the spool grows past it, a sweep
-    ///     evicts idle attempts oldest-touch first down to 80% of the limit; while every remaining
-    ///     attempt is active, new work is refused rather than evicting it. Set to <c>0</c> to
-    ///     disable soft-limit cleanup entirely. Defaults to
+    ///     evicts idle attempts (Interrupted, Committed, Published, Abandoned) oldest-touched first
+    ///     down to 80% of the limit; active attempts (locked by another owner) are never evicted,
+    ///     and while every remaining attempt is active new work is refused rather than evicting it.
+    ///     Set to <c>0</c> to disable soft-limit cleanup entirely. Defaults to
     ///     <see cref="DefaultSpoolSoftLimitBytes"/>.
     /// </summary>
     public string? SpoolSoftLimitBytes { get; set; } = "16 GiB";
 
     /// <summary>
     ///     The default soft spool limit (16 GiB) used when <see cref="SpoolSoftLimitBytes"/> is
-    ///     unset or unparseable.
+    ///     unset. A configured value that cannot be parsed is rejected at startup by
+    ///     <see cref="UpscalerConfigValidator"/> rather than silently using this default.
     /// </summary>
     public const long DefaultSpoolSoftLimitBytes = 16L * 1024 * 1024 * 1024;
 
     /// <summary>
-    ///     Gets the parsed soft spool limit. Unset or unparseable falls back to
-    ///     <see cref="DefaultSpoolSoftLimitBytes"/>; 0 means soft-limit cleanup is disabled.
+    ///     Gets the parsed soft spool limit. Unset falls back to
+    ///     <see cref="DefaultSpoolSoftLimitBytes"/>; 0 means soft-limit cleanup is disabled. A
+    ///     configured unparseable value never reaches this property — it fails startup in
+    ///     <see cref="UpscalerConfigValidator"/>.
     /// </summary>
     public long ResolvedSpoolSoftLimitBytes =>
         ByteSize.TryParse(SpoolSoftLimitBytes, out ByteSize parsed)
@@ -379,9 +394,11 @@ public record UpscalerConfig
             : DefaultSpoolSoftLimitBytes;
 
     /// <summary>
-    ///     How many pages ahead of the current one the streaming paths may prepare. Must be within
-    ///     1..<see cref="MaxPageLookaheadSupported"/>; anything else fails startup in
-    ///     <see cref="UpscalerConfigValidator"/>.
+    ///     How many pages ahead of the current one the streaming paths may prepare as one bounded
+    ///     grouping window (the worker's fetch lookahead and the local whole-CBZ planner). 1
+    ///     disables windowing (the worker keeps the legacy single <c>GetPages</c> stream in
+    ///     manifest order). Must be within 1..<see cref="MaxPageLookaheadSupported"/>; anything
+    ///     else fails startup in <see cref="UpscalerConfigValidator"/>.
     /// </summary>
     public int PageLookahead { get; set; } = 12;
 
@@ -391,16 +408,23 @@ public record UpscalerConfig
     public const int MaxPageLookaheadSupported = 256;
 
     /// <summary>
-    ///     When enabled (the default), pages whose upscaling plan keys match are executed
-    ///     contiguously so they can share one session; low-confidence pages stay singletons.
+    ///     When enabled (the default), pages whose provisional upscaling plan keys match
+    ///     (grayscale/mode, dimensions, scale, output format/backend/precision, model hint) are
+    ///     executed contiguously so they can share one session; low-confidence pages stay
+    ///     singletons, and the output archive keeps the original page order and names. Disabling it
+    ///     keeps the legacy sequential execution order.
     /// </summary>
     public bool PageGrouping { get; set; } = true;
 
     /// <summary>
-    ///     When enabled, upscaling sessions for the planned page group are preloaded before the
-    ///     page that needs them, hiding session-rebuild cost behind the previous page's work.
-    ///     Disabled by default: preloading holds device memory for sessions the chapter may never
-    ///     reach.
+    ///     When enabled, an upcoming upscaling session (from the engine's observed next-use hints)
+    ///     may be preloaded before the page that needs it, hiding session-rebuild cost behind the
+    ///     previous page's work. Disabled by default: preloading holds device memory for sessions
+    ///     the chapter may never reach. Only takes effect on CUDA with an effective session
+    ///     capacity above 1; one preload runs at a time and only when a free or evictable unhinted
+    ///     slot exists, never evicting hinted or leased sessions. Gated by measured VRAM slack
+    ///     (skipped when the estimate is unknown or insufficient), cancellable, best-effort, and
+    ///     never delays a foreground acquire.
     /// </summary>
     public bool PreloadSessions { get; set; } = false;
 

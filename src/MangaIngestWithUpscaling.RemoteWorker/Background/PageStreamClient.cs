@@ -365,6 +365,7 @@ public sealed class PageStreamClient(
                         client,
                         taskId,
                         manifest.TaskIdentity,
+                        manifest.DurableSpool,
                         missing,
                         nameByIndex,
                         effectiveProfile,
@@ -689,13 +690,15 @@ public sealed class PageStreamClient(
     /// <summary>
     /// Fetches the missing pages for the upscale path in bounded windows and yields each window's
     /// pages in the order <see cref="PageGroupingPlanner" /> chooses, so pages that can share one
-    /// upscaling session run contiguously. With grouping disabled or a lookahead of 1 this falls back
-    /// to the original single <c>GetPages</c> stream over every missing page, in manifest order.
+    /// upscaling session run contiguously. With grouping disabled, a lookahead of 1, or an old server
+    /// that does not advertise durable spool support, this falls back to the original single
+    /// <c>GetPages</c> stream over every missing page, in manifest order.
     /// </summary>
     private async IAsyncEnumerable<ChapterPage> FetchPlannedPagesAsync(
         UpscalingService.UpscalingServiceClient client,
         int taskId,
         string taskIdentity,
+        bool manifestDurableSpool,
         IReadOnlyList<int> missingPages,
         IReadOnlyDictionary<int, string> nameByIndex,
         UpscalerProfile effectiveProfile,
@@ -707,10 +710,15 @@ public sealed class PageStreamClient(
     {
         int lookahead = upscalerConfig.Value.PageLookahead;
         bool groupingEnabled = upscalerConfig.Value.PageGrouping;
-        if (!groupingEnabled || lookahead <= 1)
+        // Windowed grouping relies on the server's durable spool/attempt-bound semantics. An old
+        // server neither advertises DurableSpool nor sends a manifest attempt id, so keep the
+        // legacy single sequential stream (empty attempt id) against it.
+        bool durableServer =
+            manifestDurableSpool || ServerCapabilities.Has(UpscalingCapabilities.DurableSpool);
+        if (!groupingEnabled || lookahead <= 1 || !durableServer)
         {
-            // Grouping off or a window of one: keep the legacy single stream and manifest order, so
-            // the server reopens the source archive only once for the whole chapter.
+            // Grouping off, a window of one, or a legacy server: keep the legacy single stream
+            // and manifest order, so the server reopens the source archive only once for the chapter.
             await foreach (
                 ChapterPage page in FetchPagesAsync(
                     client,
@@ -754,6 +762,10 @@ public sealed class PageStreamClient(
 
             var pagesByIndex = new Dictionary<int, ChapterPage>(windowCount);
             var entries = new List<PagePlanEntry>(windowCount);
+            var metadataByIndex = new System.Collections.Concurrent.ConcurrentDictionary<
+                int,
+                PreprocessedPageMetadata
+            >();
             await foreach (
                 ChapterPage page in FetchPagesAsync(
                     client,
@@ -764,12 +776,14 @@ public sealed class PageStreamClient(
                     sourceDirectory,
                     cancellationToken,
                     preprocessing: preprocessing,
-                    fetchedPaths: fetchedPaths
+                    fetchedPaths: fetchedPaths,
+                    fetchedMetadata: metadataByIndex
                 )
             )
             {
                 pagesByIndex[page.Index] = page;
-                entries.Add(BuildPlanEntry(page, effectiveProfile));
+                metadataByIndex.TryGetValue(page.Index, out PreprocessedPageMetadata? pageMetadata);
+                entries.Add(BuildPlanEntry(page, effectiveProfile, pageMetadata));
             }
 
             IReadOnlyList<int> plannedOrder = PageGroupingPlanner.Plan(entries, groupingEnabled);
@@ -784,12 +798,13 @@ public sealed class PageStreamClient(
     }
 
     /// <summary>
-    /// Reads the cheap header metadata of a fetched (and possibly preprocessed) page. Dimensions
-    /// come from the image header via libvips without decoding pixels. Grayscale is only reported as
-    /// definitive when the header itself says so (one band, or the Bw/Grey16 interpretation): a
-    /// colour header can still hold grayscale pixels, which only a pixel decode could tell, so it is
-    /// marked unknown and low-confidence and stays a singleton in the plan. A header read failure
-    /// degrades the same way rather than failing the chapter.
+    /// Reads the cheap header metadata of a fetched (and possibly preprocessed) page when
+    /// preprocessing metadata is unavailable. Dimensions come from the image header via libvips
+    /// without decoding pixels. Grayscale is only reported as definitive when the header itself says
+    /// so (one band, or the Bw/Grey16 interpretation): a colour header can still hold grayscale
+    /// pixels, which only a pixel decode could tell, so it is marked unknown and low-confidence and
+    /// stays a singleton in the plan. A header read failure degrades the same way rather than
+    /// failing the chapter.
     /// </summary>
     private PageImageMetadata ReadPageMetadata(string path)
     {
@@ -826,9 +841,20 @@ public sealed class PageStreamClient(
         }
     }
 
-    private PagePlanEntry BuildPlanEntry(ChapterPage page, UpscalerProfile effectiveProfile)
+    private PagePlanEntry BuildPlanEntry(
+        ChapterPage page,
+        UpscalerProfile effectiveProfile,
+        PreprocessedPageMetadata? preprocessedMetadata = null
+    )
     {
-        PageImageMetadata metadata = ReadPageMetadata(page.Path);
+        PageImageMetadata metadata = preprocessedMetadata is null
+            ? ReadPageMetadata(page.Path)
+            : new PageImageMetadata(
+                preprocessedMetadata.Width,
+                preprocessedMetadata.Height,
+                preprocessedMetadata.IsGrayscale,
+                preprocessedMetadata.HasConfidence
+            );
         var key = new PagePlanKey(
             ModelHint: null,
             Width: metadata.Width,
@@ -860,7 +886,11 @@ public sealed class PageStreamClient(
             CancellationToken cancellationToken,
         bool preprocess = true,
         ImagePreprocessingOptions? preprocessing = null,
-        System.Collections.Concurrent.ConcurrentDictionary<int, string>? fetchedPaths = null
+        System.Collections.Concurrent.ConcurrentDictionary<int, string>? fetchedPaths = null,
+        System.Collections.Concurrent.ConcurrentDictionary<
+            int,
+            PreprocessedPageMetadata
+        >? fetchedMetadata = null
     )
     {
         if (missingPages.Count == 0)
@@ -1014,14 +1044,23 @@ public sealed class PageStreamClient(
                     string pagePath = currentPath;
                     if (resizeService is not null)
                     {
-                        string preprocessedPath = await resizeService.PreprocessImageInPlaceAsync(
-                            currentPath,
-                            preprocessingOptions!,
-                            cancellationToken
-                        );
-                        if (!string.IsNullOrEmpty(preprocessedPath))
+                        // Preprocessing already decoded the page, so reuse the final dimensions and
+                        // grayscale it learned rather than decoding/reading headers again. The result
+                        // path is authoritative when a format conversion renamed the page.
+                        PreprocessedImageResult? preprocessed =
+                            await resizeService.PreprocessImageInPlaceWithMetadataAsync(
+                                currentPath,
+                                preprocessingOptions!,
+                                cancellationToken
+                            );
+                        if (!string.IsNullOrEmpty(preprocessed?.Path))
                         {
-                            pagePath = preprocessedPath;
+                            pagePath = preprocessed.Path;
+                        }
+
+                        if (preprocessed?.Metadata is { } pageMetadata)
+                        {
+                            fetchedMetadata?.TryAdd(currentIndex, pageMetadata);
                         }
                     }
 

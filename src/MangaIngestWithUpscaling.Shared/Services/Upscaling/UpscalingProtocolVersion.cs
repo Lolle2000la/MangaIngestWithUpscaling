@@ -15,6 +15,16 @@ namespace MangaIngestWithUpscaling.Shared.Services.Upscaling;
 /// check guards compatibility. Any future version-dependent behavior must first carry the overlap's
 /// upper bound on the wire and use it on both sides; otherwise a newer peer could emit a field or RPC
 /// an older one cannot interpret.
+/// <para>
+/// Additive optional features are negotiated separately on the same handshake as
+/// <see cref="UpscalingCapabilities"/> bit flags (<see cref="UpscalingCapabilities.DurableSpool"/>,
+/// <see cref="UpscalingCapabilities.AttemptBoundUploads"/>,
+/// <see cref="UpscalingCapabilities.SessionMetrics"/>). A peer that sends none (0) is a legacy build
+/// with no optional capabilities, and each side relies only on the intersection; that keeps the
+/// protocol version and the range-overlap check unchanged while old servers/new workers and new
+/// servers/old workers stay compatible through the legacy wire shape (empty attempt id, legacy
+/// sequential streaming).
+/// </para>
 /// </summary>
 public static class UpscalingProtocolVersion
 {

@@ -10,7 +10,9 @@ using Microsoft.Extensions.Options;
 namespace MangaIngestWithUpscaling.Shared.Services.Upscaling.Spool;
 
 /// <summary>Outcome of one <see cref="PageSpoolStore.Sweep"/> pass.</summary>
-/// <param name="DeletedCount">How many attempt directories were reclaimed (stale or evicted).</param>
+/// <param name="DeletedCount">
+/// How many attempt/quarantine directories were reclaimed (stale, quarantined or evicted).
+/// </param>
 /// <param name="DeletedBytes">Bytes those attempts held when they were reclaimed.</param>
 /// <param name="RemainingBytes">Total spool bytes left after the sweep.</param>
 /// <param name="ActiveBytes">Bytes held by attempts another owner has locked; never deleted.</param>
@@ -641,6 +643,44 @@ public sealed class PageSpoolStore
                             catch (IOException)
                             {
                                 // Vanished between enumeration and stat: nothing to do.
+                            }
+                        }
+                        else if (name.StartsWith("quarantine-", StringComparison.Ordinal))
+                        {
+                            // A corrupt/newer-schema attempt renamed aside by OpenOrAdopt. It is a
+                            // closed attempt, so once it is older than the retention it can be
+                            // reclaimed like a stale attempt; a locked one is still protected.
+                            long bytes = DirectoryBytes(attemptDir);
+                            totalBytes += bytes;
+                            DateTime quarantineTouched;
+                            try
+                            {
+                                quarantineTouched = Directory.GetLastWriteTimeUtc(attemptDir);
+                            }
+                            catch (IOException)
+                            {
+                                continue;
+                            }
+
+                            PageSpoolAttemptLock? probe = PageSpoolAttemptLock.TryAcquire(
+                                attemptDir
+                            );
+                            if (probe is null)
+                            {
+                                activeBytes += bytes;
+                                continue;
+                            }
+
+                            try
+                            {
+                                if (quarantineTouched < retentionCutoff)
+                                {
+                                    staleDeletes.Add((attemptDir, bytes));
+                                }
+                            }
+                            finally
+                            {
+                                probe.Dispose();
                             }
                         }
                     }

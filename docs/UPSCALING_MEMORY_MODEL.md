@@ -104,16 +104,38 @@ doubles `C` for no gain while consecutive chapters are the common case. The upsc
 holds sessions keyed by model and padded tile shape with the capacity `Upscaler:MaxCachedSessions`
 gives — automatic (0) is 3 on CUDA and 1 on every other resolved backend — so pages that alternate
 shapes or models reuse a resident session instead of paying a rebuild (and, on WebGPU, a GTT
-spill) on every change. Eviction is least-recently-used and skips entries a lease is held on; the
-eviction is made safe by retiring the session and disposing it only once every scope has drained
-(`OnnxSessionFactory.RetireLocked` / `DrainRetired`). The multi-session cache trades device memory
-for fewer rebuilds: every resident session holds its own arena, the engine's budget fallback
-discounts the sum of the resident grids' predicted footprints where the driver has no per-process
-figure, and the out-of-memory descent and the chapter boundary release everything regardless of
-capacity. The page-break detector shares the same factory but lives in its own namespace, so it no
-longer evicts the upscaler's page sessions — the switch it still causes with the upscaler's probe
-sessions is a throughput cost, not a correctness one: `EnterInferenceScope` takes a **read** lock,
-so the two do run concurrently rather than being serialised.
+spill) on every change. Eviction is least-recently-used and skips entries a lease is held on (the
+cache is allowed to exceed capacity temporarily while every entry is leased, and trims back on
+release); the eviction is made safe by retiring the session and disposing it only once every scope
+has drained (`OnnxSessionFactory.RetireLocked` / `DrainRetired`). The multi-session cache trades
+device memory for fewer rebuilds: every resident session holds its own arena, the engine's budget
+fallback discounts the sum of the resident grids' predicted footprints where the driver has no
+per-process figure, and the out-of-memory descent and the chapter boundary release everything
+regardless of capacity. The page-break detector shares the same factory but lives in its own
+namespace, so it no longer evicts the upscaler's page sessions — the switch it still causes with
+the upscaler's probe sessions is a throughput cost, not a correctness one: `EnterInferenceScope`
+takes a **read** lock, so the two do run concurrently rather than being serialised.
+
+**Next-use hints and preload.** The engine supplies advisory upcoming-use hints
+(`SessionUseHint` with a distance where lower is sooner) to the upscaler namespace through
+`SetUpscaleSessionHints` / `ClearUpscaleSessionHints` and clears them at chapter end; hints only
+influence eviction and optional preloading, never which session a page gets. Eviction picks an
+entry with no upcoming use first, then the farthest next-use, with LRU order breaking ties, and
+never evicts a leased entry. Hints are dropped and `UpscaleSessionHintEpoch` is bumped by
+`InvalidateSession`, `InvalidateAllSessions`, `ReleaseCachedSessions`, a backend demotion, a change
+in effective upscale capacity and disposal; an ordinary hint refresh does not bump it, so an
+in-flight preload survives a plan refresh of the same key.
+
+Optional preloading is off by default (`Upscaler:PreloadSessions`). When enabled it is only active
+on CUDA with an effective upscale capacity above 1; one preload runs at a time, builds the ONNX
+session outside the cache lock, and only inserts into a free or evictable unhinted slot — it never
+evicts hinted or leased sessions. It snapshots the hint epoch and key generation and discards its
+result if either moved while building, is cancellable, and is gated by measured VRAM slack (skipped
+when the estimate is unknown or insufficient). A foreground acquire always has priority and never
+waits on a preload; a preload failure is logged at debug and never fails inference. A/B
+measurement of the preload benefit on the NAS is still pending; the feature is optional and off by
+default. The spool's `SpoolSoftLimitBytes` is a disk/temp-spool limit and has no effect on this
+VRAM budget.
 
 The detector infers one window at a time, sized to the same budget tile sizing uses: the whole page in
 a single pass when it fits, otherwise the largest window that does (a window's context rows are
@@ -498,6 +520,7 @@ longer has to spell out `367001600`:
 | `VramSafetyMarginBytes` | `512MiB`, `1.5 GiB`, unset |
 | `VramExclusiveThresholdBytes` | `700MiB`, `1 GiB`, `350MiB`, unset |
 | `MaxSpoolBytesPerTask` | `8 GiB`, `2GiB`, `8589934592` |
+| `SpoolSoftLimitBytes` | `16 GiB`, `512MiB`, `0` (disables soft-limit cleanup) |
 
 Decimal suffixes are powers of 1000, binary ones powers of 1024 — `1GB` is 1000000000 and `1GiB` is
 1073741824. The distinction exists precisely because the arithmetic in this document is binary, so

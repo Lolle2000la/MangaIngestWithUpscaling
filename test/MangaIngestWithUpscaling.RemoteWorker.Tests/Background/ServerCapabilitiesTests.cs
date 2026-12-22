@@ -5,11 +5,15 @@ using Xunit;
 
 namespace MangaIngestWithUpscaling.RemoteWorker.Tests.Background;
 
+[CollectionDefinition("ServerCapabilitiesState", DisableParallelization = true)]
+public sealed class ServerCapabilitiesStateCollection { }
+
 /// <summary>
 /// Pins the worker-side capability handshake: a legacy server advertising 0 negotiates nothing and
 /// keeps every optional feature on its legacy wire shape, while a new server's bits are intersected
 /// with what this worker speaks. The static state is reset before and after every test.
 /// </summary>
+[Collection("ServerCapabilitiesState")]
 public class ServerCapabilitiesTests
 {
     [Fact]

@@ -150,6 +150,45 @@ public class PageSpoolSweepTests
     }
 
     [Fact]
+    public void Sweep_QuarantineDirectories_OldReclaimedFreshKeptAndActiveAttemptProtected()
+    {
+        using var env = new SpoolTestEnvironment(softLimitBytes: "0");
+        DateTime old = DateTime.UtcNow.AddHours(-48);
+        string taskDir = Path.Combine(env.SpoolDirectory, "task-a");
+
+        // A locked active attempt for the same task key must stay untouched and accounted. Open it
+        // first: opening a fresh store performs its own lazy reconcile sweep.
+        PageSpoolAttempt active = env.Store.OpenOrAdopt(
+            SpoolTestEnvironment.Request(taskKey: "task-a")
+        );
+        Assert.Equal(
+            PageSpoolCommitResult.Committed,
+            SpoolTestEnvironment.Commit(env.Store, active, 0, new byte[40])
+        );
+
+        // An old quarantine and a fresh one, each holding committed-looking page bytes.
+        string oldQuarantine = MakeQuarantine(taskDir, "quarantine-old", old, pageBytes: 30);
+        string freshQuarantine = MakeQuarantine(
+            taskDir,
+            "quarantine-fresh",
+            DateTime.UtcNow,
+            pageBytes: 20
+        );
+
+        PageSpoolSweepResult result = env.Store.Sweep(TimeSpan.FromHours(24));
+
+        Assert.Equal(1, result.DeletedCount);
+        Assert.Equal(30, result.DeletedBytes);
+        Assert.False(Directory.Exists(oldQuarantine));
+        Assert.True(Directory.Exists(freshQuarantine));
+        Assert.True(Directory.Exists(active.Directory));
+        Assert.Equal(40, result.ActiveBytes);
+        // Remaining bytes are the active attempt (40) plus the kept fresh quarantine (20).
+        Assert.Equal(60, result.RemainingBytes);
+        Assert.Equal(60, env.Store.ApproxTotalBytes);
+    }
+
+    [Fact]
     public void Sweep_EmptyTaskDirectories_AreReclaimed()
     {
         using var env = new SpoolTestEnvironment(softLimitBytes: "0");
@@ -206,6 +245,38 @@ public class PageSpoolSweepTests
     ///     Builds an attempt directory by hand (no lock held) with a backdated mtime, the way a
     ///     crash or an old run would leave it.
     /// </summary>
+    /// <summary>
+    ///     Builds a quarantined attempt directory by hand (state Quarantined, no lock held) with a
+    ///     backdated timestamp, the way OpenOrAdopt leaves one aside.
+    /// </summary>
+    private static string MakeQuarantine(
+        string taskDirectory,
+        string name,
+        DateTime touchedUtc,
+        int pageBytes = 0
+    )
+    {
+        string quarantineDir = Path.Combine(taskDirectory, name);
+        string pagesDir = Path.Combine(quarantineDir, "pages");
+        Directory.CreateDirectory(pagesDir);
+        File.WriteAllText(
+            Path.Combine(quarantineDir, "STATE"),
+            PageSpoolState.Quarantined.ToString()
+        );
+        if (pageBytes > 0)
+        {
+            string page = Path.Combine(pagesDir, "page_00000000.bin");
+            File.WriteAllBytes(page, new byte[pageBytes]);
+            File.SetLastWriteTimeUtc(page, touchedUtc);
+        }
+
+        File.SetLastWriteTimeUtc(Path.Combine(quarantineDir, "STATE"), touchedUtc);
+        Directory.SetLastWriteTimeUtc(pagesDir, touchedUtc);
+        Directory.SetLastWriteTimeUtc(quarantineDir, touchedUtc);
+        Directory.SetLastWriteTimeUtc(taskDirectory, touchedUtc);
+        return quarantineDir;
+    }
+
     private static string MakeAttempt(
         string spoolDirectory,
         string taskKey,
