@@ -15491,9 +15491,10 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 && command.Contains("MangaAlternativeTitles", StringComparison.OrdinalIgnoreCase)
                 && command.Contains("\"LibraryId\" = @", StringComparison.Ordinal)
             );
-            // One cached library graph load plus one fresh mutation-epoch original index load
-            // (which reads MangaSeries/OtherTitles for the library).
-            Assert.Equal(2, libraryGraphLoads);
+            // The scan cache loads the library graph once; the mutation epoch derives from the
+            // cached original index and its rebuild path reuses that same cached graph instead
+            // of reading MangaSeries/OtherTitles again, so one graph load backs both views.
+            Assert.Equal(1, libraryGraphLoads);
         }
         finally
         {

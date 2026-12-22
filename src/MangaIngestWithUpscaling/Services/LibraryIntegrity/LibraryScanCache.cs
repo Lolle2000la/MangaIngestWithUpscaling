@@ -1016,8 +1016,11 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
 
     /// <summary>
     /// Marks every cached original index stale and drops the candidate-ownership title
-    /// snapshot cache. Called when a destructive mutation epoch is created so no cached
-    /// authorization survives across the epoch boundary.
+    /// snapshot cache. Called when a mutation epoch load really fails or its shared baseline
+    /// cannot be validated, so no cached authorization survives a state the epoch could not
+    /// adopt. The unified epoch load itself reuses this cache's baseline (see
+    /// <see cref="LibraryMutationCommitEpoch" />) and deliberately does NOT invalidate it when
+    /// the epoch derives from the same data.
     /// </summary>
     /// <remarks>
     /// Shared root directory indexes are deliberately not invalidated here. Guarded mutations
@@ -1187,9 +1190,13 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
     }
 
     /// <summary>
-    /// Cached library-wide mutation epoch snapshot: one fresh complete original archive index,
-    /// row path inventory and lazy complete per-root filename maps that receive the same
-    /// move/delete/create deltas as the filesystem mutations. When the epoch is cache-backed its
+    /// Cached library-wide mutation epoch snapshot: one fresh complete original archive index
+    /// (derived from the scan cache's <see cref="CachedOriginalArchiveIndex" /> when the cache
+    /// backs this epoch, so one database build per library backs both views; the epoch then
+    /// re-resolves the baseline's entry paths against the current filesystem with no DB re-query,
+    /// keeping its guards honest across filesystem changes that did not advance the mutation
+    /// version), row path inventory and lazy complete per-root filename maps that receive the
+    /// same move/delete/create deltas as the filesystem mutations. When the epoch is cache-backed its
     /// per-root maps are the scan cache's shared <see cref="LibraryDirectoryIndex" /> instances, so
     /// one enumeration per root backs both views and a single delta application updates both. The
     /// library mutation gate is NOT held between mutation batches; each mutation operation acquires
@@ -1385,7 +1392,8 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
                     context,
                     library,
                     counters,
-                    cancellationToken
+                    cancellationToken,
+                    effectiveRoots
                 );
             if (loaded is null || rowPaths is null)
             {
@@ -1413,19 +1421,60 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
             ApplicationDbContext context,
             Library library,
             IntegrityCounters counters,
-            CancellationToken cancellationToken
+            CancellationToken cancellationToken,
+            LibraryRootSet? requiredRoots = null
         )
         {
-            cache?.InvalidateCachesForMutationEpoch();
             counters.IncrementEpochIndexLoad();
+
+            // Unified scan-cache/epoch view: with a cache the epoch derives from the library's
+            // CachedOriginalArchiveIndex instead of building a second full index, so one DB
+            // build per library backs both views. The cached baseline is reused when it still
+            // validates under the held gate and is loaded through the scan-cached library graph
+            // when it must be rebuilt. The epoch then re-resolves the baseline's entry paths
+            // against the current filesystem (no DB re-query; stamp, not-root and titles are
+            // shared) before guarding any mutation, because the baseline resolved them at build
+            // time and a filesystem change that did not advance the mutation version — an
+            // original archive replaced by a symlink mid-scan, say — would otherwise leave those
+            // resolved paths stale and the guard could authorize a delete onto a live target.
+            // The cached baseline is only invalidated on a real load failure or version/coverage
+            // mismatch, never when the epoch loads the same data.
+            bool sharedCacheLoad = cache is not null && library.Id != 0;
             OriginalArchiveIndex loaded;
             try
             {
-                loaded = await OriginalArchiveIndex.LoadForLibraryAsync(
-                    context,
-                    library,
-                    cancellationToken
-                );
+                if (sharedCacheLoad)
+                {
+                    CachedOriginalArchiveIndex cached = cache!.OriginalIndexes.GetOrAdd(
+                        library.Id,
+                        static _ => new CachedOriginalArchiveIndex()
+                    );
+                    loaded = await cached.GetAsync(
+                        async token =>
+                        {
+                            List<Manga> libraryMangas = await cache!.GetLibraryGraphAsync(
+                                context,
+                                library,
+                                token
+                            );
+                            return await OriginalArchiveIndex.LoadForLibraryAsync(
+                                context,
+                                library,
+                                libraryMangas,
+                                token
+                            );
+                        },
+                        cancellationToken
+                    );
+                }
+                else
+                {
+                    loaded = await OriginalArchiveIndex.LoadForLibraryAsync(
+                        context,
+                        library,
+                        cancellationToken
+                    );
+                }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -1433,11 +1482,13 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
             }
             catch (Exception ex)
             {
+                cache?.InvalidateCachesForMutationEpoch();
                 return (null, null, $"could not load a fresh original archive index: {ex.Message}");
             }
 
             if (loaded is null)
             {
+                cache?.InvalidateCachesForMutationEpoch();
                 return (null, null, "the fresh original archive index was null");
             }
 
@@ -1447,7 +1498,40 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
                     ? "the fresh original archive index is already stale"
                     : $"the fresh original archive index is incomplete ({loaded.FailureReason ?? "unknown load failure"})";
                 loaded.Invalidate();
+                cache?.InvalidateCachesForMutationEpoch();
                 return (null, null, reason);
+            }
+
+            if (sharedCacheLoad)
+            {
+                if (
+                    requiredRoots is not null
+                    && !LibraryMutationValidation.TryValidateVersionedSnapshot(
+                        loaded,
+                        requiredRoots,
+                        out string? validationReason
+                    )
+                )
+                {
+                    // A real version/coverage mismatch: coordinate invalidation so no cached
+                    // authorization survives across the epoch boundary, and fail closed.
+                    loaded.Invalidate();
+                    cache!.InvalidateCachesForMutationEpoch();
+                    return (
+                        null,
+                        null,
+                        $"the shared original archive index could not be validated for the mutation epoch ({validationReason})"
+                    );
+                }
+
+                // Re-resolve the baseline's entry paths against the current filesystem. The
+                // cached baseline resolved them when it was built, so a filesystem change that
+                // did not advance the mutation version would leave those resolved paths stale
+                // and the epoch's guards could authorize a mutation onto a stale physical
+                // identity. WithEntries rebuilds a distinct instance — the epoch's deltas and
+                // invalidations never touch the cached baseline — sharing the stamp, not-root
+                // and titles, with no database re-query, so one DB build still backs both views.
+                loaded = loaded.WithEntries(loaded.Entries);
             }
 
             RowPathInventory rowPaths;
@@ -1476,9 +1560,9 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
         /// <summary>
         /// Called with the library mutation gate held: verifies this snapshot is still current
         /// for every covered root (not stale, complete, captured versions still match and cover
-        /// the roots) and reloads a fresh index/row inventory and clears derived maps when
-        /// another writer advanced the versions. Returns false (and poisons the epoch) when a
-        /// fresh complete load cannot be produced; fail closed.
+        /// the roots) and reloads a fresh index/row inventory and invalidates the derived root
+        /// maps when another writer advanced the versions. Returns false (and poisons the epoch)
+        /// when a fresh complete load cannot be produced; fail closed.
         /// </summary>
         internal async Task<bool> EnsureCurrentUnderHeldBatchAsync(
             ApplicationDbContext context,
@@ -1510,7 +1594,8 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
                         context,
                         _library,
                         _counters,
-                        cancellationToken
+                        cancellationToken,
+                        _libraryRoots
                     );
                 lock (_sync)
                 {
@@ -2549,7 +2634,22 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
             {
                 foreach (LibraryDirectoryIndex state in _rootMaps.Values)
                 {
-                    state.Reset();
+                    if (_cache is null)
+                    {
+                        // A transient epoch owns its directory indexes: drop their built data
+                        // with it, exactly like Dispose does.
+                        state.Reset();
+                    }
+                    else
+                    {
+                        // A cache-backed epoch shares the scan cache's per-root indexes, whose
+                        // documented semantics keep them alive across epoch lifecycle events
+                        // (see Dispose). Never Reset a shared map: that would silently clear
+                        // its dirty state and force a full re-enumeration. Invalidate marks it
+                        // dirty so the next access rebuilds it fail-closed while any existing
+                        // dirty state is preserved.
+                        state.Invalidate();
+                    }
                 }
             }
         }
