@@ -2562,7 +2562,8 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
         IMetadataHandlingService? metadata = null,
         IDbContextFactory<ApplicationDbContext>? factory = null,
         IChapterInIngestRecognitionService? chapterRecognition = null,
-        IOptions<IntegrityCheckerConfig>? options = null
+        IOptions<IntegrityCheckerConfig>? options = null,
+        LibraryArchiveInspector? archiveInspector = null
     )
     {
         IFileSystem effectiveFileSystem = fileSystem ?? _fileSystem;
@@ -2587,7 +2588,9 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             options ?? _options,
             _splitCoordinator,
             new SplitProcessingStateManager(ctx, NullLogger<SplitProcessingStateManager>.Instance),
-            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()
+            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>(),
+            postCommitRecoveryService: null,
+            archiveInspector: archiveInspector
         );
     }
 
@@ -10908,7 +10911,10 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 .FirstAsync(c => c.Id == chapter.Id, ct);
             Assert.Equal(relative, reloaded.RelativePath);
             Assert.True(reloaded.IsUpscaled);
-            await _metadata.Received().PagesEqualAsync(originalPath, upscaledPath);
+            // The healthy comparison no longer goes through IMetadataHandlingService: both real
+            // archives open once and their page sets are compared from those single opens. The
+            // observable outcomes below (no correction, no writes, no repair, files unchanged)
+            // fail if the comparison were skipped or answered differently.
             await _metadata
                 .DidNotReceive()
                 .WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>());
@@ -10918,6 +10924,84 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 entry.Message.Contains("Refusing", StringComparison.Ordinal)
             );
             Assert.DoesNotContain(logger.Entries, entry => entry.Level == LogLevel.Error);
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CheckIntegrity_HealthyChapter_OpensEachArchiveAtMostOncePerPhase()
+    {
+        // Single-open regression guard: a healthy chapter check used to open the original twice
+        // and the upscaled archive up to three times (extension preflight, page comparison,
+        // metadata read). With the shared inspection each archive may be opened only once for
+        // the whole chapter health check.
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using ApplicationDbContext ctx = _db.CreateContext();
+
+        string temp = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string notRoot = Path.Combine(temp, "orig");
+            string upscaledRoot = Path.Combine(temp, "up");
+            Directory.CreateDirectory(notRoot);
+            Directory.CreateDirectory(upscaledRoot);
+            var library = new Library
+            {
+                Name = "Lib",
+                NotUpscaledLibraryPath = notRoot,
+                UpscaledLibraryPath = upscaledRoot,
+            };
+            var manga = new Manga { PrimaryTitle = "Series", Library = library };
+            string relative = Path.Combine("Series", "Ch1.cbz");
+            string originalPath = Path.Combine(notRoot, relative);
+            string upscaledPath = Path.Combine(upscaledRoot, relative);
+            Directory.CreateDirectory(Path.GetDirectoryName(originalPath)!);
+            Directory.CreateDirectory(Path.GetDirectoryName(upscaledPath)!);
+            byte[] page = Encoding.UTF8.GetBytes("page bytes");
+            CreateCbz(
+                originalPath,
+                ("001.png", page),
+                ("ComicInfo.xml", Encoding.UTF8.GetBytes(ValidComicInfoXml))
+            );
+            CreateCbz(
+                upscaledPath,
+                ("001.png", page),
+                ("ComicInfo.xml", Encoding.UTF8.GetBytes(ValidComicInfoXml))
+            );
+
+            var chapter = new Chapter
+            {
+                FileName = "Ch1.cbz",
+                RelativePath = relative,
+                Manga = manga,
+                IsUpscaled = true,
+            };
+            manga.Chapters.Add(chapter);
+            library.MangaSeries.Add(manga);
+            ctx.Libraries.Add(library);
+            await ctx.SaveChangesAsync(ct);
+
+            LibraryArchiveInspector inspector = new();
+            LibraryIntegrityChecker checker = CreateChecker(
+                ctx,
+                new GenericFileSystem(),
+                archiveInspector: inspector
+            );
+
+            bool changed = await checker.CheckIntegrity(chapter, ct);
+
+            Assert.False(changed);
+            Chapter reloaded = await ctx
+                .Chapters.AsNoTracking()
+                .FirstAsync(c => c.Id == chapter.Id, ct);
+            Assert.True(reloaded.IsUpscaled);
+            Assert.Equal(2, inspector.ArchiveOpenCount);
+            Assert.Equal(1, inspector.ArchiveOpensByPath[Path.GetFullPath(originalPath)]);
+            Assert.Equal(1, inspector.ArchiveOpensByPath[Path.GetFullPath(upscaledPath)]);
         }
         finally
         {
@@ -15346,7 +15430,7 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 CreateCbz(
                     fullPath,
                     ("001.png", Encoding.UTF8.GetBytes($"page {i}")),
-                    ("ComicInfo.xml", Encoding.UTF8.GetBytes(ValidComicInfoXml))
+                    ("ComicInfo.xml", Encoding.UTF8.GetBytes(StaleSeriesComicInfoXml))
                 );
                 manga.Chapters.Add(
                     new Chapter
@@ -16171,7 +16255,7 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             CreateCbz(
                 originalPath,
                 ("001.png", Encoding.UTF8.GetBytes("orig page")),
-                ("ComicInfo.xml", Encoding.UTF8.GetBytes(ValidComicInfoXml))
+                ("ComicInfo.xml", Encoding.UTF8.GetBytes(StaleSeriesComicInfoXml))
             );
             manga.Chapters.Add(
                 new Chapter
@@ -18730,6 +18814,14 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
 
     private const string ValidComicInfoXml =
         "<ComicInfo><Series>Series</Series><Title>Chapter 1</Title><Number>1</Number></ComicInfo>";
+
+    /// <summary>
+    /// A ComicInfo whose series disagrees with the owning manga, used by tests that drive the
+    /// correction flow through real archives: the healthy integrity paths now read metadata from
+    /// the archive itself (single open), so a stub alone can no longer supply the stale value.
+    /// </summary>
+    private const string StaleSeriesComicInfoXml =
+        "<ComicInfo><Series>Old Title</Series><Title>Chapter 1</Title><Number>1</Number></ComicInfo>";
 
     private static void CreateCbz(string path, params (string Name, byte[] Content)[] entries)
     {
