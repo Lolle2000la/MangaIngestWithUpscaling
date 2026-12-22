@@ -27,8 +27,11 @@ public enum UpscalingCapabilities
     AttemptBoundUploads = 2,
 
     /// <summary>
-    ///     Manifests carry per-session spool metrics (committed byte accounting) that a worker can
-    ///     act on, such as pacing its uploads against the per-task budget.
+    ///     Manifests carry per-session spool metrics (the attempt's committed byte accounting and
+    ///     the server's resolved per-task hard byte budget) in <c>spool_committed_bytes</c> and
+    ///     <c>spool_max_task_bytes</c>, so a worker can log pacing information and fail fast instead
+    ///     of uploading bytes the server's budget would reject. These are spool accounting figures,
+    ///     not ONNX Runtime session statistics.
     /// </summary>
     SessionMetrics = 4,
 

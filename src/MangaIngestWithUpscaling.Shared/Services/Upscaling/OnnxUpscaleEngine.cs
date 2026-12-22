@@ -811,118 +811,65 @@ public class OnnxUpscaleEngine(
                 // Provisional model hint per (grayscale, height): the first candidate the engine's
                 // own selection would pick for that page shape. It makes two pages with the same
                 // metadata group together before any page has run; the observed model replaces it
-                // as soon as a page resolves, and a difference triggers a replan for the rest.
-                IReadOnlyList<ModelArchitecture> architecturePreference =
-                    ModelArchitecturePreference.Resolve(cfg.PreferredModelArchitectures);
-                var modelHintCache = new Dictionary<(bool IsGrayscale, int Height), string?>();
-                string? ProvisionalModelHint(bool isGrayscale, int height)
-                {
-                    var cacheKey = (isGrayscale, height);
-                    if (modelHintCache.TryGetValue(cacheKey, out string? cached))
-                    {
-                        return cached;
-                    }
-
-                    string? hint = null;
-                    try
-                    {
-                        IReadOnlyList<string> candidates = SelectModelCandidates(
-                            ModelsDirectory,
-                            isGrayscale,
-                            height,
-                            scale,
-                            architecturePreference,
-                            useFp16
-                        );
-                        if (candidates.Count > 0)
-                        {
-                            hint = Path.GetFileName(candidates[0]);
-                        }
-                    }
-                    catch (Exception ex)
-                        when (ex
-                                is IOException
-                                    or UnauthorizedAccessException
-                                    or DirectoryNotFoundException
-                        )
-                    {
-                        logger.LogDebug(
-                            ex,
-                            "Could not derive a provisional model hint for {Width}x{Height} page grouping.",
-                            height,
-                            height
-                        );
-                    }
-
-                    modelHintCache[cacheKey] = hint;
-                    return hint;
-                }
+                // as soon as a page resolves, and a difference triggers a replan for the rest. The
+                // shared resolver and key builder are the same ones the streamed worker uses, so the
+                // two planning paths cannot drift.
+                var planContext = new PagePlanContext(
+                    scale,
+                    targetExt,
+                    useFp16,
+                    resolvedBackend.ToString(),
+                    ProvisionalModelHintResolver.Create(
+                        ModelsDirectory,
+                        scale,
+                        useFp16,
+                        cfg.PreferredModelArchitectures,
+                        logger
+                    )
+                );
 
                 var planEntries = new Dictionary<int, PagePlanEntry>(missingIndexes.Count);
                 foreach (int pageIndex in missingIndexes)
                 {
                     PlannedPage page = plannedByIndex[pageIndex];
-                    PreprocessedPageMetadata? metadata = metadataLookup.TryGet(
-                        page.Descriptor.SourceName,
-                        out PreprocessedPageMetadata? found
+                    PageImageMetadata? metadata;
+                    if (
+                        metadataLookup.TryGet(
+                            page.Descriptor.SourceName,
+                            out PreprocessedPageMetadata? found
+                        )
                     )
-                        ? found
-                        : TryReadHeaderMetadata(page.Entry, page.Descriptor.SourceName);
+                    {
+                        metadata = PagePlanBuilder.FromPreprocessed(found);
+                    }
+                    else
+                    {
+                        // The local engine deliberately treats a header-only fallback read as low
+                        // confidence even when the header is definitive grayscale; preprocessing
+                        // metadata is the trusted source.
+                        metadata = PageImageHeaderReader.ReadFromZipEntry(
+                            page.Entry,
+                            logger,
+                            definitiveGrayscaleIsConfident: false
+                        );
+                    }
 
-                    bool confident =
-                        metadata is
-                        { HasConfidence: true, IsGrayscale: not null, Width: > 0, Height: > 0 };
-                    string? hint =
-                        confident && metadata is not null
-                            ? ProvisionalModelHint(metadata.IsGrayscale!.Value, metadata.Height)
-                            : null;
-                    var key = new PagePlanKey(
-                        hint,
-                        metadata?.Width ?? 0,
-                        metadata?.Height ?? 0,
-                        scale,
-                        metadata?.IsGrayscale,
-                        targetExt,
-                        useFp16,
-                        resolvedBackend.ToString()
-                    );
-                    planEntries[pageIndex] = new PagePlanEntry(
+                    planEntries[pageIndex] = PagePlanBuilder.BuildEntry(
                         pageIndex,
-                        key,
-                        LowConfidence: !confident
+                        metadata,
+                        planContext
                     );
                 }
 
-                var processedIndexes = new HashSet<int>();
-                var observedByPlanKey = new Dictionary<PagePlanKey, ObservedUpscaleSession>();
                 List<SessionUseHint>? lastHints = null;
                 long lastHintEpoch = -1;
                 ObservedUpscaleSession? currentObserved = null;
                 int deviceId = Math.Max(0, cfg.SelectedDeviceIndex - 1);
 
-                IReadOnlyList<int> order = PageGroupingPlanner.Plan(
-                    planEntries.Values.OrderBy(entry => entry.PageIndex).ToList(),
+                var tracker = new PagePlanTracker<ObservedUpscaleSession>(
+                    planEntries.Values.OrderBy(entry => entry.PageIndex),
                     cfg.PageGrouping
                 );
-
-                List<PagePlanEntry> CurrentEntries() =>
-                    planEntries.Values.OrderBy(entry => entry.PageIndex).ToList();
-
-                int? NextUpcomingIndex()
-                {
-                    foreach (int candidate in order)
-                    {
-                        if (
-                            !processedIndexes.Contains(candidate)
-                            && planEntries.ContainsKey(candidate)
-                        )
-                        {
-                            return candidate;
-                        }
-                    }
-
-                    return null;
-                }
 
                 // Next-use hints are advisory: only upcoming pages whose session has already been
                 // observed earlier in this chapter contribute; an unknown key is skipped rather than
@@ -932,16 +879,16 @@ public class OnnxUpscaleEngine(
                 {
                     List<SessionUseHint> hints = [];
                     var seen = new HashSet<(string ModelPath, string Variant)>();
-                    foreach (int pageIndex in order)
+                    foreach (int pageIndex in tracker.Order)
                     {
-                        if (processedIndexes.Contains(pageIndex))
+                        if (tracker.IsProcessed(pageIndex))
                         {
                             continue;
                         }
 
                         if (
-                            !planEntries.TryGetValue(pageIndex, out PagePlanEntry? entry)
-                            || !observedByPlanKey.TryGetValue(
+                            !tracker.TryGetEntry(pageIndex, out PagePlanEntry? entry)
+                            || !tracker.TryGetObserved(
                                 entry.Key,
                                 out ObservedUpscaleSession observed
                             )
@@ -1056,14 +1003,14 @@ public class OnnxUpscaleEngine(
                     while (true)
                     {
                         cancellationToken.ThrowIfCancellationRequested();
-                        int? nextIndex = NextUpcomingIndex();
+                        int? nextIndex = tracker.NextUpcomingIndex();
                         if (nextIndex is not { } pageIndex)
                         {
                             break;
                         }
 
                         PlannedPage page = plannedByIndex[pageIndex];
-                        PagePlanEntry plannedEntry = planEntries[pageIndex];
+                        PagePlanEntry plannedEntry = tracker.GetEntry(pageIndex);
                         PagePlanKey predictedKey = plannedEntry.Key;
 
                         UpdateSessionHints();
@@ -1152,76 +1099,31 @@ public class OnnxUpscaleEngine(
                             throw;
                         }
                         pending = (page, tempInPage, tempOutPage, inferred.Write);
-                        processedIndexes.Add(pageIndex);
+                        tracker.MarkProcessed(pageIndex);
                         currentObserved = inferred.Session;
 
                         // Observed session feedback: the page resolved to a concrete model/variant.
-                        // Record it for hints and, when it contradicts the predicted model, re-plan
-                        // only the pages that have not run yet; committed pages are untouched.
+                        // Record it for hints and, when it contradicts the predicted model, the shared
+                        // tracker corrects the matching keys and re-plans only the pages that have not
+                        // run yet; committed pages are untouched.
                         ObservedUpscaleSession observed = inferred.Session;
                         var observedKey = predictedKey with
                         {
                             ModelHint = Path.GetFileName(observed.ModelPath),
                         };
-                        observedByPlanKey[predictedKey] = observed;
-                        observedByPlanKey[observedKey] = observed;
-                        planEntries[pageIndex] = plannedEntry with { Key = observedKey };
-
-                        bool meaningfulMismatch =
-                            predictedKey.ModelHint is not null
-                            && !string.Equals(
-                                predictedKey.ModelHint,
-                                observedKey.ModelHint,
-                                StringComparison.Ordinal
-                            );
-                        if (meaningfulMismatch)
-                        {
-                            foreach (int otherIndex in planEntries.Keys.ToList())
-                            {
-                                if (otherIndex == pageIndex)
-                                {
-                                    continue;
-                                }
-
-                                PagePlanEntry other = planEntries[otherIndex];
-                                if (other.Key == predictedKey)
-                                {
-                                    planEntries[otherIndex] = other with { Key = observedKey };
-                                }
-                            }
-
-                            if (cfg.PageGrouping)
-                            {
-                                List<int> remaining = missingIndexes
-                                    .Where(index =>
-                                        !processedIndexes.Contains(index) && index != pageIndex
-                                    )
-                                    .ToList();
-                                if (remaining.Count > 0)
-                                {
-                                    order = PageGroupingPlanner.Replan(
-                                        CurrentEntries(),
-                                        remaining,
-                                        pageIndex,
-                                        observedKey,
-                                        groupingEnabled: true
-                                    );
-                                }
-                            }
-                        }
-
+                        tracker.UpdateObserved(pageIndex, observedKey, observed);
                         UpdateSessionHints();
 
                         if (cfg.PreloadSessions)
                         {
-                            int? upcoming = NextUpcomingIndex();
+                            int? upcoming = tracker.NextUpcomingIndex();
                             if (
                                 upcoming is { } upcomingIndex
-                                && planEntries.TryGetValue(
+                                && tracker.TryGetEntry(
                                     upcomingIndex,
                                     out PagePlanEntry? upcomingEntry
                                 )
-                                && observedByPlanKey.TryGetValue(
+                                && tracker.TryGetObserved(
                                     upcomingEntry.Key,
                                     out ObservedUpscaleSession nextObserved
                                 )
@@ -1587,49 +1489,6 @@ public class OnnxUpscaleEngine(
 
             metadata = null;
             return false;
-        }
-    }
-
-    /// <summary>
-    ///     Cheap header-only read for a page preprocessing did not report metadata for: dimensions are
-    ///     read from the loader header (no pixel decode) and grayscale is only definitive when the
-    ///     header itself says one band / Bw / Grey16. Anything else stays unknown and low confidence.
-    /// </summary>
-    private PreprocessedPageMetadata? TryReadHeaderMetadata(
-        ZipArchiveEntry entry,
-        string sourceName
-    )
-    {
-        try
-        {
-            using Stream stream = entry.Open();
-            using NetVips.Image image = NetVips.Image.NewFromStream(
-                stream,
-                access: NetVips.Enums.Access.Random
-            );
-            bool? isGrayscale =
-                image.Bands == 1
-                || image.Interpretation
-                    is NetVips.Enums.Interpretation.Bw
-                        or NetVips.Enums.Interpretation.Grey16
-                    ? true
-                    : null;
-            return new PreprocessedPageMetadata(
-                PreprocessedPageMetadata.NormalizeEntryName(sourceName),
-                image.Width,
-                image.Height,
-                isGrayscale,
-                HasConfidence: false
-            );
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            logger.LogDebug(
-                ex,
-                "Could not read header metadata for page {Entry}; it will run as a singleton.",
-                sourceName
-            );
-            return null;
         }
     }
 

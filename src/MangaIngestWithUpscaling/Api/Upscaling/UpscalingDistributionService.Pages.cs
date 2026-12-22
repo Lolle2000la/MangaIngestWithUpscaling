@@ -309,6 +309,11 @@ public partial class UpscalingDistributionService
             AttemptId = session.AttemptId,
             DurableSpool = true,
             PipelineFingerprint = pipelineFingerprint,
+            // Capability-gated spool metrics: the committed bytes reflect the attempt's adopted
+            // pages too, so a resumed manifest reports what a retry already holds against the
+            // per-task budget. Both fields are set on every manifest of this server.
+            SpoolCommittedBytes = pageStreamSpool.GetTotalBytes(session),
+            SpoolMaxTaskBytes = pageStreamSpool.EffectiveMaxTaskBytes,
         };
         response.Pages.AddRange(
             pageContext.Pages.Select(p => new PageDescriptor

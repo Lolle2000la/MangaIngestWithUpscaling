@@ -71,6 +71,18 @@ public interface IPageSpoolStore
     IReadOnlyCollection<int> GetCompletedPages(PageStreamSession session);
 
     /// <summary>
+    /// Bytes committed to the session so far, reported in a manifest's capability-gated spool
+    /// metrics.
+    /// </summary>
+    long GetTotalBytes(PageStreamSession session);
+
+    /// <summary>
+    /// The spool's resolved per-task hard byte budget, reported in a manifest's capability-gated
+    /// spool metrics.
+    /// </summary>
+    long EffectiveMaxTaskBytes { get; }
+
+    /// <summary>
     /// Opens a unique temp file for a page so a caller can stream bytes straight to disk instead of
     /// buffering the whole page in memory. The page is only recorded as done once
     /// <see cref="TryCommitPage"/> moves the temp file into place.

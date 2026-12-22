@@ -1268,6 +1268,10 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
         Assert.NotEmpty(manifest.AttemptId);
         Assert.Equal(session!.AttemptId, manifest.AttemptId);
         Assert.True(manifest.DurableSpool);
+        Assert.True(manifest.HasSpoolCommittedBytes);
+        Assert.Equal(0L, manifest.SpoolCommittedBytes);
+        Assert.True(manifest.HasSpoolMaxTaskBytes);
+        Assert.Equal(PageStreamSpool.MaxTaskBytes, manifest.SpoolMaxTaskBytes);
         Assert.Equal(
             PageSpoolPipelineFingerprint.Compute(
                 manifest.TaskIdentity,
@@ -1290,6 +1294,74 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
             cancellationToken: TestContext.Current.CancellationToken
         );
         Assert.Equal(manifest.AttemptId, second.AttemptId);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task GetPageManifest_ReportsCommittedBytesAfterAnUploadAndAfterRestartAdoption()
+    {
+        CancellationToken token = TestContext.Current.CancellationToken;
+        string spoolDirectory = Path.Combine(_root, "metrics-spool");
+
+        await using WebApplication firstApp = await BuildAppAsync(0, spoolDirectory);
+        using GrpcChannel firstChannel = CreateChannel(firstApp);
+        var firstClient = new RemoteUpscalingServiceClient(firstChannel);
+        RemotePageManifestResponse first = await firstClient.GetPageManifestAsync(
+            new RemotePageManifestRequest
+            {
+                TaskId = _taskId,
+                EngineIdentity = UpscalerEngineIdentity,
+            },
+            cancellationToken: token
+        );
+        Assert.True(first.HasSpoolCommittedBytes);
+        Assert.Equal(0L, first.SpoolCommittedBytes);
+        Assert.True(first.HasSpoolMaxTaskBytes);
+        Assert.Equal(PageStreamSpool.MaxTaskBytes, first.SpoolMaxTaskBytes);
+
+        RemoteUploadPageResponse uploaded = await UploadPageAsync(
+            firstClient,
+            _taskId,
+            0,
+            new byte[] { 1, 2, 3 },
+            first.TaskIdentity,
+            UpscalerEngineIdentity,
+            token,
+            attemptId: first.AttemptId
+        );
+        Assert.True(uploaded.Success);
+
+        RemotePageManifestResponse resumed = await firstClient.GetPageManifestAsync(
+            new RemotePageManifestRequest
+            {
+                TaskId = _taskId,
+                EngineIdentity = UpscalerEngineIdentity,
+            },
+            cancellationToken: token
+        );
+        Assert.Equal(first.AttemptId, resumed.AttemptId);
+        Assert.True(resumed.HasSpoolCommittedBytes);
+        Assert.Equal(3L, resumed.SpoolCommittedBytes);
+        Assert.Equal(first.SpoolMaxTaskBytes, resumed.SpoolMaxTaskBytes);
+
+        // The same accounting survives a restart: the adopted attempt's committed bytes are reported
+        // so a resuming worker budgets against them instead of starting from zero.
+        firstApp.Services.GetRequiredService<PageStreamSpool>().ShutdownGracefully();
+        await using WebApplication secondApp = await BuildAppAsync(0, spoolDirectory);
+        using GrpcChannel secondChannel = CreateChannel(secondApp);
+        var secondClient = new RemoteUpscalingServiceClient(secondChannel);
+        RemotePageManifestResponse adopted = await secondClient.GetPageManifestAsync(
+            new RemotePageManifestRequest
+            {
+                TaskId = _taskId,
+                EngineIdentity = UpscalerEngineIdentity,
+            },
+            cancellationToken: token
+        );
+        Assert.True(adopted.HasSpoolCommittedBytes);
+        Assert.Equal(3L, adopted.SpoolCommittedBytes);
+        Assert.Equal(first.SpoolMaxTaskBytes, adopted.SpoolMaxTaskBytes);
+        Assert.Contains(0, adopted.CompletedPages);
     }
 
     [Fact]
@@ -1623,6 +1695,9 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
 
         Assert.Equal(first.AttemptId, adopted.AttemptId);
         Assert.True(adopted.DurableSpool);
+        Assert.True(adopted.HasSpoolCommittedBytes);
+        Assert.Equal(3L, adopted.SpoolCommittedBytes);
+        Assert.True(adopted.HasSpoolMaxTaskBytes);
         Assert.Equal(new[] { 0 }, adopted.CompletedPages.OrderBy(index => index).ToArray());
     }
 
@@ -3345,6 +3420,10 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
 
         public IReadOnlyCollection<int> GetCompletedPages(PageStreamSession session) =>
             inner.GetCompletedPages(session);
+
+        public long GetTotalBytes(PageStreamSession session) => inner.GetTotalBytes(session);
+
+        public long EffectiveMaxTaskBytes => inner.EffectiveMaxTaskBytes;
 
         public FileStream BeginPageWrite(
             PageStreamSession session,

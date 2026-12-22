@@ -107,6 +107,12 @@ public sealed class PageStreamSpool : IPageSpoolStore
                 : MaxTaskBytes;
     }
 
+    /// <summary>
+    /// The resolved per-task hard byte budget this spool enforces on every attempt, for reporting in
+    /// a manifest's capability-gated spool metrics.
+    /// </summary>
+    public long EffectiveMaxTaskBytes => _maxTaskBytes;
+
     /// <summary>The directory every spool task directory lives under.</summary>
     public string SpoolParent => _store.SpoolParent;
 

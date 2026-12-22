@@ -191,6 +191,32 @@ public sealed class PageStreamClient(
             .Select(p => p.Index)
             .ToList();
 
+        // Capability-gated spool metrics: only a server that negotiated SessionMetrics and sent both
+        // optional fields is trusted; a legacy server (or a missing field) leaves the worker on its
+        // previous behaviour of letting the server reject an over-budget upload.
+        PageStreamSpoolMetrics? spoolMetrics = ResolveSpoolMetrics(manifest);
+        if (spoolMetrics is not null)
+        {
+            logger.LogInformation(
+                "Task {TaskId} spool metrics: {CommittedBytes}/{MaxTaskBytes} bytes committed ({RemainingBytes} bytes remaining), {ResumedPages} page(s) already spooled.",
+                taskId,
+                spoolMetrics.CommittedBytes,
+                spoolMetrics.MaxTaskBytes,
+                spoolMetrics.RemainingBytes,
+                completed.Count
+            );
+
+            if (missing.Count > 0 && spoolMetrics.IsExhausted)
+            {
+                // The spool has already reached its per-task ceiling and pages remain: every future
+                // upload is rejected terminally as over budget. Fail fast before fetching and
+                // upscaling anything the server would discard.
+                throw new InvalidOperationException(
+                    $"Task {taskId} cannot make progress: the server spool already holds {spoolMetrics.CommittedBytes} of its {spoolMetrics.MaxTaskBytes}-byte per-task budget while {missing.Count} page(s) remain; further uploads would be rejected as over budget."
+                );
+            }
+        }
+
         // Reclaim directories an earlier run left behind: a worker killed mid-chapter never reaches its
         // own cleanup, and nothing else owns these directories.
         DeleteStaleWorkDirectories();
@@ -276,6 +302,7 @@ public sealed class PageStreamClient(
                 manifest.AttemptId,
                 uploads.Reader,
                 uploadSlots,
+                spoolMetrics,
                 uploadFailureCts.Token
             );
             _ = uploadTask.ContinueWith(
@@ -748,7 +775,10 @@ public sealed class PageStreamClient(
         // The plan is per window and is not re-planned after an observed mismatch: the worker does
         // not report an engine session key back through OnPageDone, so there is no observed key to
         // compare against. Grouping only reorders pages within a window; the engine's own session
-        // cache still keys the next page's session correctly regardless of the planned order.
+        // cache still keys the next page's session correctly regardless of the planned order. Both
+        // this window plan and the local engine's whole-chapter plan go through the same shared
+        // PagePlanBuilder and PagePlanTracker, so the key/order/replan logic cannot drift.
+        PagePlanContext planContext = CreatePlanContext(effectiveProfile);
         for (int offset = 0; offset < missingPages.Count; offset += lookahead)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -783,11 +813,11 @@ public sealed class PageStreamClient(
             {
                 pagesByIndex[page.Index] = page;
                 metadataByIndex.TryGetValue(page.Index, out PreprocessedPageMetadata? pageMetadata);
-                entries.Add(BuildPlanEntry(page, effectiveProfile, pageMetadata));
+                entries.Add(BuildPlanEntry(page, planContext, pageMetadata));
             }
 
-            IReadOnlyList<int> plannedOrder = PageGroupingPlanner.Plan(entries, groupingEnabled);
-            foreach (int pageIndex in plannedOrder)
+            var tracker = new PagePlanTracker<object?>(entries, groupingEnabled);
+            foreach (int pageIndex in tracker.Order)
             {
                 if (pagesByIndex.TryGetValue(pageIndex, out ChapterPage? page))
                 {
@@ -798,75 +828,41 @@ public sealed class PageStreamClient(
     }
 
     /// <summary>
-    /// Reads the cheap header metadata of a fetched (and possibly preprocessed) page when
-    /// preprocessing metadata is unavailable. Dimensions come from the image header via libvips
-    /// without decoding pixels. Grayscale is only reported as definitive when the header itself says
-    /// so (one band, or the Bw/Grey16 interpretation): a colour header can still hold grayscale
-    /// pixels, which only a pixel decode could tell, so it is marked unknown and low-confidence and
-    /// stays a singleton in the plan. A header read failure degrades the same way rather than
-    /// failing the chapter.
+    ///     Builds the shared planning context for one chapter: the profile's scale and format, the
+    ///     configured precision and backend, and the provisional model-hint resolver derived from the
+    ///     worker's models directory (the same resolver the local engine uses, so equal inputs produce
+    ///     equal plan keys). When the models directory is unavailable the resolver degrades to a null
+    ///     hint.
     /// </summary>
-    private PageImageMetadata ReadPageMetadata(string path)
+    private PagePlanContext CreatePlanContext(UpscalerProfile effectiveProfile)
     {
-        try
-        {
-            using NetVips.Image image = NetVips.Image.NewFromFile(
-                path,
-                access: NetVips.Enums.Access.Random
-            );
-            int width = image.Width;
-            int height = image.Height;
-            if (width <= 0 || height <= 0)
-            {
-                return new PageImageMetadata(0, 0, IsGrayscale: null, HasConfidence: false);
-            }
-
-            bool definitiveGrayscale =
-                image.Bands == 1
-                || image.Interpretation
-                    is NetVips.Enums.Interpretation.Bw
-                        or NetVips.Enums.Interpretation.Grey16;
-            return definitiveGrayscale
-                ? new PageImageMetadata(width, height, IsGrayscale: true, HasConfidence: true)
-                : new PageImageMetadata(width, height, IsGrayscale: null, HasConfidence: false);
-        }
-        catch (Exception ex)
-        {
-            logger.LogDebug(
-                ex,
-                "Could not read the image header of fetched page {Path}; keeping it in original order.",
-                path
-            );
-            return new PageImageMetadata(0, 0, IsGrayscale: null, HasConfidence: false);
-        }
+        int scale = (int)effectiveProfile.ScalingFactor;
+        bool useFp16 = upscalerConfig.Value.UseFp16 ?? false;
+        return new PagePlanContext(
+            scale,
+            effectiveProfile.CompressionFormat.ToString(),
+            useFp16,
+            upscalerConfig.Value.PreferredGpuBackend.ToString(),
+            ProvisionalModelHintResolver.Create(
+                upscalerConfig.Value.ResolvedModelsDirectory,
+                scale,
+                useFp16,
+                upscalerConfig.Value.PreferredModelArchitectures,
+                logger
+            )
+        );
     }
 
     private PagePlanEntry BuildPlanEntry(
         ChapterPage page,
-        UpscalerProfile effectiveProfile,
+        PagePlanContext planContext,
         PreprocessedPageMetadata? preprocessedMetadata = null
     )
     {
-        PageImageMetadata metadata = preprocessedMetadata is null
-            ? ReadPageMetadata(page.Path)
-            : new PageImageMetadata(
-                preprocessedMetadata.Width,
-                preprocessedMetadata.Height,
-                preprocessedMetadata.IsGrayscale,
-                preprocessedMetadata.HasConfidence
-            );
-        var key = new PagePlanKey(
-            ModelHint: null,
-            Width: metadata.Width,
-            Height: metadata.Height,
-            Scale: (int)effectiveProfile.ScalingFactor,
-            IsGrayscale: metadata.IsGrayscale,
-            Format: effectiveProfile.CompressionFormat.ToString(),
-            IsFp16: upscalerConfig.Value.UseFp16 ?? false,
-            Backend: upscalerConfig.Value.PreferredGpuBackend.ToString()
-        );
-        bool lowConfidence = !metadata.HasConfidence || metadata.Width <= 0 || metadata.Height <= 0;
-        return new PagePlanEntry(page.Index, key, lowConfidence);
+        PageImageMetadata? metadata = preprocessedMetadata is not null
+            ? PagePlanBuilder.FromPreprocessed(preprocessedMetadata)
+            : PageImageHeaderReader.ReadFromPath(page.Path, logger);
+        return PagePlanBuilder.BuildEntry(page.Index, metadata, planContext);
     }
 
     /// <summary>
@@ -1133,6 +1129,20 @@ public sealed class PageStreamClient(
         return total < cap ? total : cap;
     }
 
+    /// <summary>
+    ///     Reads the server's spool metrics when the session has negotiated
+    ///     <see cref="UpscalingCapabilities.SessionMetrics" /> and the manifest carries both optional
+    ///     fields with a positive budget. Anything else is treated as absent so legacy servers and
+    ///     older manifest shapes keep the previous behaviour.
+    /// </summary>
+    private static PageStreamSpoolMetrics? ResolveSpoolMetrics(PageManifestResponse manifest) =>
+        ServerCapabilities.Has(UpscalingCapabilities.SessionMetrics)
+        && manifest.HasSpoolCommittedBytes
+        && manifest.HasSpoolMaxTaskBytes
+        && manifest.SpoolMaxTaskBytes > 0
+            ? new PageStreamSpoolMetrics(manifest.SpoolCommittedBytes, manifest.SpoolMaxTaskBytes)
+            : null;
+
     private async Task UploadLoopAsync(
         UpscalingService.UpscalingServiceClient client,
         int taskId,
@@ -1141,9 +1151,16 @@ public sealed class PageStreamClient(
         string attemptId,
         ChannelReader<PageUpload> uploads,
         SemaphoreSlim uploadSlots,
+        PageStreamSpoolMetrics? spoolMetrics,
         CancellationToken stoppingToken
     )
     {
+        // Track the committed total locally so a page that would push the task past the server's
+        // per-task budget is stopped before its bytes are sent (the server would reject it
+        // terminally anyway). A replacement page is charged against the bytes it replaces, matching
+        // the server's accounting.
+        long committedBytes = spoolMetrics?.CommittedBytes ?? 0;
+        var uploadedPageSizes = new Dictionary<int, long>();
         await foreach (PageUpload upload in uploads.ReadAllAsync(stoppingToken))
         {
             // Re-read the live engine identity at the point a page is stamped for upload. The
@@ -1169,8 +1186,28 @@ public sealed class PageStreamClient(
                 );
 
             int chunkNumber = 0;
+            long pageBytes;
             await using (FileStream file = File.OpenRead(upload.Path))
             {
+                pageBytes = file.Length;
+                if (spoolMetrics is not null)
+                {
+                    long replacedBytes = uploadedPageSizes.GetValueOrDefault(upload.PageIndex);
+                    PageStreamSpoolMetrics projected = spoolMetrics with
+                    {
+                        CommittedBytes = committedBytes,
+                    };
+                    if (projected.WouldExceed(pageBytes, replacedBytes))
+                    {
+                        // Deterministic over-budget failure: the server's per-task budget cannot
+                        // admit this page, so it would reject the upload terminally. Fail with the
+                        // same terminal disposition without sending the doomed bytes.
+                        throw new InvalidOperationException(
+                            $"Uploading page {upload.PageIndex} ({pageBytes} bytes) of task {taskId} would bring the server spool to {projected.ProjectedCommittedBytes(pageBytes, replacedBytes)} bytes, exceeding its {projected.MaxTaskBytes}-byte per-task budget."
+                        );
+                    }
+                }
+
                 byte[] buffer = new byte[ChunkSizeBytes];
                 int bytesRead;
                 while (
@@ -1232,6 +1269,13 @@ public sealed class PageStreamClient(
                 throw new InvalidOperationException(
                     $"Uploading page {upload.PageIndex} of task {taskId} failed: {response.Message}"
                 );
+            }
+
+            if (spoolMetrics is not null)
+            {
+                long replacedBytes = uploadedPageSizes.GetValueOrDefault(upload.PageIndex);
+                committedBytes = committedBytes - replacedBytes + pageBytes;
+                uploadedPageSizes[upload.PageIndex] = pageBytes;
             }
 
             if (upload.DeleteAfterUpload)

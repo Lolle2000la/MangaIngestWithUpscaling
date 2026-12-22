@@ -135,6 +135,15 @@ message PageManifestResponse {
   // Fingerprint of the pipeline (content identity + engine identity + page descriptors) this
   // manifest was built from. Two manifests with different fingerprints never share an attempt.
   string pipeline_fingerprint = 12;
+  // Capability-gated (UpscalingCapabilities.SessionMetrics): bytes already committed in this
+  // task's spool attempt (the sum of the completed page sizes, including pages adopted by a
+  // resumed manifest). Absent on a legacy server; 0 is a valid value for an empty attempt.
+  optional int64 spool_committed_bytes = 13;
+  // Capability-gated (UpscalingCapabilities.SessionMetrics): the server's resolved per-task hard
+  // byte budget (UpscalerConfig.MaxSpoolBytesPerTask). An upload that would exceed it is rejected
+  // terminally, so a worker can use the committed figure to avoid sending bytes that are already
+  // doomed. Absent on a legacy server; always positive when present.
+  optional int64 spool_max_task_bytes = 14;
 }
 
 message GetPagesRequest {

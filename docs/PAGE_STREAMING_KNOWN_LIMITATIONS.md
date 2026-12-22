@@ -120,42 +120,51 @@ The page-streaming design itself is described in [REMOTE_WORKER.md](REMOTE_WORKE
 
 ## Local whole-CBZ spool, grouping and observed feedback
 
-- **Where:** `OnnxUpscaleEngine.RewriteCbzAsync` and `PageGroupingPlanner`.
+- **Where:** `OnnxUpscaleEngine.RewriteCbzAsync`, `PageGroupingPlanner`,
+  `PagePlanBuilder` and `PagePlanTracker` (`Shared/Services/Upscaling/Spool`).
 - **Current behaviour:** only encoded output pages are spooled. The preprocessing temp CBZ,
   decode/extract scratch files and source snapshots remain ephemeral; the final archive is still
   assembled into a sibling temp file next to the destination and published atomically.
 - **Grouping:** metadata for the plan is collected during the preprocessing decode (no second full
-  decode); where that is unavailable the planner falls back to header-only dimensions with an
-  unknown grayscale flag and low confidence. Pages are grouped by the provisional plan key
-  (grayscale/mode, dimensions, scale, output format/backend/precision, model hint). Groups execute
-  in first-occurrence order and keep original index order within a group; low-confidence pages stay
-  sequential/singletons, and when no group is reused the planner falls back to sequential order.
-  Output pages always keep the original index order and names. When an observed session key
-  disagrees with the planned key, the remaining pages are replanned; `PageGrouping` disables
-  grouping. The local planner plans the entire chapter in one plan and ignores `PageLookahead`,
-  which bounds only the streamed worker's lookahead window. The spool source fingerprint is the
+  decode); where that is unavailable the planner falls back to the shared header-only reader
+  (`PageImageHeaderReader`) with dimensions and an unknown grayscale flag and low confidence (the
+  local engine deliberately keeps every header-only read low confidence; the streamed worker trusts
+  a definitive one-band/`Bw`/`Grey16` header). Pages are grouped by the provisional plan key built
+  by the shared `PagePlanBuilder` (grayscale/mode, dimensions, scale, output format/backend/precision,
+  model hint from the shared provisional-hint resolver). Groups execute in first-occurrence order and
+  keep original index order within a group; low-confidence pages stay sequential/singletons, and when
+  no group is reused the planner falls back to sequential order. Output pages always keep the
+  original index order and names. `PagePlanTracker` owns the plan order, the processed set, and the
+  observed-session feedback: when an observed session key disagrees with the planned model hint, the
+  remaining pages are replanned; `PageGrouping` disables grouping. The local planner plans the entire
+  chapter in one plan and ignores `PageLookahead`, which bounds only the streamed worker's lookahead
+  window. The spool source fingerprint is the
   full SHA-256 of the raw source when the source path (or the run's private snapshot) is readable
   — including when a validated prefetch input is used — and only falls back to
   `prefetch|{length}|{ContentSampleHash}` when that raw source file is unavailable.
 
 ## Worker lookahead, grouping and capability handshake
 
-- **Where:** `PageStreamClient.FetchPlannedPagesAsync` / `ReadPageMetadata`, `PageGroupingPlanner`,
-  `UpscalingCapabilities` and `ServerCapabilities`.
+- **Where:** `PageStreamClient.FetchPlannedPagesAsync`, `PagePlanBuilder`, `PagePlanTracker`,
+  `PageImageHeaderReader`, `ProvisionalModelHintResolver`, `UpscalingCapabilities` and
+  `ServerCapabilities`.
 - **Lookahead and grouping:** `PageLookahead` (default 12) bounds how many pages ahead the worker
   fetches and preprocesses as one window. Within each window pages are grouped by their provisional
   plan key and yielded to the local engine in the planned order; the next window is only requested
   after the consumer pulls past the last page of the current one. Metadata comes from the
   preprocessing decode already performed for each page (final dimensions and grayscale); where
-  preprocessing is disabled or produced no metadata the worker falls back to a header-only read
-  (dimensions without decoding pixels) and grayscale is only considered definitive when the header
-  says so (one band, or the Bw/Grey16 interpretation); anything else is low-confidence and stays a
-  singleton. `PageGrouping=false`, `PageLookahead=1`, or an old server that does not advertise
-  durable spool support (manifest `DurableSpool` flag or negotiated capability) keeps the legacy
-  single `GetPages` stream in manifest order. There is no server-issued scheduling control plane; a
-  failure or cancellation stops further windows. The worker's plan is per window and is not re-planned after an observed
-  mismatch (the worker does not report an observed engine session key back); the engine's own
-  session cache still keys the next page correctly.
+  preprocessing is disabled or produced no metadata the worker falls back to the shared header-only
+  reader (`PageImageHeaderReader`, dimensions without decoding pixels, grayscale definitive only when
+  the header says one band / Bw / Grey16; anything else is low-confidence and stays a singleton).
+  The key and order are built with the same `PagePlanBuilder`/`PagePlanTracker` and
+  `ProvisionalModelHintResolver` as the local engine, so equal metadata/context produce equal keys.
+  `PageGrouping=false`, `PageLookahead=1`, or an old server that does not advertise durable spool
+  support (manifest `DurableSpool` flag or negotiated capability) keeps the legacy single `GetPages`
+  stream in manifest order. There is no server-issued scheduling control plane; a failure or
+  cancellation stops further windows. The worker's plan is per window and is not re-planned after an
+  observed mismatch (the worker does not report an observed engine session key back); the shared
+  `PagePlanTracker` supports that feedback if it is ever propagated, and the engine's own session
+  cache still keys the next page correctly.
 - **Attempt id and compatibility:** the manifest carries an attempt id, which the worker echoes on
   every page and detection upload. A stale/conflicting attempt id is rejected non-terminally
   (`Retry`, request a new manifest); duplicate uploads that are byte-identical are idempotent. The
@@ -163,8 +172,16 @@ The page-streaming design itself is described in [REMOTE_WORKER.md](REMOTE_WORKE
   `AttemptBoundUploads`, `SessionMetrics`) with the protocol version still 3 and range-overlap
   compatibility: an old server (0 capabilities) with a new worker keeps the legacy empty attempt id
   and sequential streaming; a new server accepts an empty attempt id from an old worker and keeps
-  the legacy path. Optional observed session metrics (`SessionMetrics`) are advertised but not yet
-  implemented (deferred).
+  the legacy path.
+- **Session metrics:** when `SessionMetrics` is negotiated, a manifest carries the optional
+  `spool_committed_bytes` (the attempt's committed total, including pages adopted by a resumed
+  manifest) and `spool_max_task_bytes` (the server's resolved per-task hard budget). The worker logs
+  committed/max/remaining once per manifest, fails terminally before fetching if the committed total
+  already reached the budget while pages remain, and before uploading a page refuses terminally when
+  its actual output size plus the committed total (discounting a replaced page) would exceed the
+  budget, so it never sends bytes the server would reject. A legacy server, an unnegotiated
+  capability, or a missing/non-positive field keeps the previous behaviour (server-side rejection).
+  These are spool byte-accounting figures, not ONNX Runtime session statistics.
 
 ## Worker upload backlog (Finding 5) — fixed
 
@@ -261,8 +278,10 @@ process-local, matching the repair state beside it and the supported single-repl
   restart round-trips.
 - Detection stem-collision handling and detection-upload exception classification are inconsistent
   with the upscale path (both preserve the spool, so safe).
-- Optional observed session metrics (`UpscalingCapabilities.SessionMetrics`) are advertised in the
-  capability handshake but deferred: no manifest currently carries per-session spool metrics.
+- Optional observed session metrics (`UpscalingCapabilities.SessionMetrics`) are implemented as
+  manifest spool byte accounting (`spool_committed_bytes`/`spool_max_task_bytes`); the worker logs
+  them and fails fast on an over-budget upload. The local engine's observed-session feedback is still
+  not propagated back to the streamed worker planner, so that path does not replan on a mismatch.
 - On host shutdown the in-process upscale worker terminates gracefully via `CancellationToken`.
 
 ## Architecture follow-ups (still open)

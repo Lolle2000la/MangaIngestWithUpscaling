@@ -1720,6 +1720,265 @@ public class PageStreamClientTests
     }
 
     [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RunAsync_WithSessionMetrics_WhenBudgetAlreadyExhausted_FailsTerminallyBeforeFetching()
+    {
+        string directory = Directory
+            .CreateTempSubdirectory("page_stream_metrics_exhausted")
+            .FullName;
+        try
+        {
+            ServerCapabilities.Reset();
+            try
+            {
+                ServerCapabilities.Negotiate((int)UpscalingCapabilities.SessionMetrics);
+                string source = CreateSourceCbz(directory);
+                string destination = Path.Combine(directory, "out.cbz");
+                var server = new FakePageServer(source, destination)
+                {
+                    SpoolCommittedBytes = 10,
+                    SpoolMaxTaskBytes = 10,
+                };
+                var client = server.CreateClient();
+                var worker = new FakeWorkerClient();
+                var sut = CreateClient(worker);
+
+                InvalidOperationException error =
+                    await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                        sut.RunAsync(client, 1, Profile, TestContext.Current.CancellationToken)
+                    );
+
+                Assert.Contains("per-task budget", error.Message);
+                Assert.Equal(
+                    PageStreamDisposition.Terminal,
+                    RemoteTaskProcessor.ClassifyStreamingDisposition(error)
+                );
+                Assert.Empty(server.RequestedPages);
+                Assert.Equal(0, worker.ProcessedPages);
+                Assert.Empty(server.Uploaded);
+            }
+            finally
+            {
+                ServerCapabilities.Reset();
+            }
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RunAsync_WithSessionMetrics_StopsBeforeUploadingAPageThatWouldExceedTheBudget()
+    {
+        string directory = Directory.CreateTempSubdirectory("page_stream_metrics_page").FullName;
+        try
+        {
+            ServerCapabilities.Reset();
+            try
+            {
+                ServerCapabilities.Negotiate((int)UpscalingCapabilities.SessionMetrics);
+                string source = CreateSourceCbz(directory);
+                string destination = Path.Combine(directory, "out.cbz");
+                // Each fake "upscaled" page is 3 bytes; a 4-byte budget accepts page 0 and must stop
+                // page 1 before its bytes are sent.
+                var server = new FakePageServer(source, destination)
+                {
+                    SpoolCommittedBytes = 0,
+                    SpoolMaxTaskBytes = 4,
+                };
+                var client = server.CreateClient();
+                var sut = CreateClient(new FakeWorkerClient());
+
+                InvalidOperationException error =
+                    await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                        sut.RunAsync(client, 1, Profile, TestContext.Current.CancellationToken)
+                    );
+
+                Assert.Contains("per-task budget", error.Message);
+                Assert.Equal(
+                    PageStreamDisposition.Terminal,
+                    RemoteTaskProcessor.ClassifyStreamingDisposition(error)
+                );
+                Assert.Equal(new[] { 0 }, server.Uploaded.Keys.Order());
+                Assert.Contains(0, server.Completed);
+                Assert.DoesNotContain(1, server.Completed);
+                Assert.False(File.Exists(destination));
+            }
+            finally
+            {
+                ServerCapabilities.Reset();
+            }
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RunAsync_WithSessionMetrics_ResumedCommittedBytesCountTowardsBudget()
+    {
+        string directory = Directory.CreateTempSubdirectory("page_stream_metrics_resume").FullName;
+        try
+        {
+            ServerCapabilities.Reset();
+            try
+            {
+                ServerCapabilities.Negotiate((int)UpscalingCapabilities.SessionMetrics);
+                string source = CreateSourceCbz(directory);
+                string destination = Path.Combine(directory, "out.cbz");
+                // Page 0 was adopted by this manifest for 3 bytes; adding the 3-byte page 1 to a
+                // 5-byte budget would exceed it, so the worker must fail before uploading page 1.
+                var server = new FakePageServer(source, destination)
+                {
+                    SpoolCommittedBytes = 3,
+                    SpoolMaxTaskBytes = 5,
+                };
+                server.Completed.Add(0);
+                var client = server.CreateClient();
+                var sut = CreateClient(new FakeWorkerClient());
+
+                InvalidOperationException error =
+                    await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                        sut.RunAsync(client, 1, Profile, TestContext.Current.CancellationToken)
+                    );
+
+                Assert.Contains("5-byte per-task budget", error.Message);
+                Assert.Equal(new[] { 1 }, server.RequestedPages);
+                Assert.Empty(server.Uploaded);
+            }
+            finally
+            {
+                ServerCapabilities.Reset();
+            }
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RunAsync_WithSessionMetrics_ExactBudgetRemainingIsAllowed()
+    {
+        string directory = Directory.CreateTempSubdirectory("page_stream_metrics_exact").FullName;
+        try
+        {
+            ServerCapabilities.Reset();
+            try
+            {
+                ServerCapabilities.Negotiate((int)UpscalingCapabilities.SessionMetrics);
+                string source = CreateSourceCbz(directory);
+                string destination = Path.Combine(directory, "out.cbz");
+                // 2 committed + the 3-byte remaining page is exactly the 5-byte budget, which the
+                // server accepts (strict-greater check), so the worker must upload it.
+                var server = new FakePageServer(source, destination)
+                {
+                    SpoolCommittedBytes = 2,
+                    SpoolMaxTaskBytes = 5,
+                };
+                server.Completed.Add(0);
+                var client = server.CreateClient();
+                var sut = CreateClient(new FakeWorkerClient());
+
+                await sut.RunAsync(client, 1, Profile, TestContext.Current.CancellationToken);
+
+                Assert.Equal(new[] { 1 }, server.RequestedPages);
+                Assert.Equal(new[] { 1 }, server.Uploaded.Keys.Order());
+                Assert.True(File.Exists(destination));
+            }
+            finally
+            {
+                ServerCapabilities.Reset();
+            }
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RunAsync_WithoutSessionMetricsCapability_IgnoresManifestMetrics()
+    {
+        string directory = Directory.CreateTempSubdirectory("page_stream_metrics_legacy").FullName;
+        try
+        {
+            // A server that did not negotiate SessionMetrics may still populate the fields (a future
+            // partial rollout); a legacy worker must ignore them rather than changing its behaviour.
+            ServerCapabilities.Reset();
+            string source = CreateSourceCbz(directory);
+            string destination = Path.Combine(directory, "out.cbz");
+            var server = new FakePageServer(source, destination)
+            {
+                SpoolCommittedBytes = 10,
+                SpoolMaxTaskBytes = 10,
+            };
+            var client = server.CreateClient();
+            var sut = CreateClient(new FakeWorkerClient());
+
+            await sut.RunAsync(client, 1, Profile, TestContext.Current.CancellationToken);
+
+            Assert.Equal(new[] { 0, 1 }, server.RequestedPages);
+            Assert.Equal(new[] { 0, 1 }, server.Uploaded.Keys.Order());
+            Assert.True(File.Exists(destination));
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Theory]
+    [InlineData(null, null)]
+    [InlineData(0L, null)]
+    [InlineData(0L, 0L)]
+    [Trait("Category", "Unit")]
+    public async Task RunAsync_WithSessionMetricsNegotiatedButFieldsAbsentOrInvalid_KeepsLegacyBehaviour(
+        long? committedBytes,
+        long? maxTaskBytes
+    )
+    {
+        string directory = Directory.CreateTempSubdirectory("page_stream_metrics_absent").FullName;
+        try
+        {
+            ServerCapabilities.Reset();
+            try
+            {
+                ServerCapabilities.Negotiate((int)UpscalingCapabilities.SessionMetrics);
+                string source = CreateSourceCbz(directory);
+                string destination = Path.Combine(directory, "out.cbz");
+                var server = new FakePageServer(source, destination)
+                {
+                    SpoolCommittedBytes = committedBytes,
+                    SpoolMaxTaskBytes = maxTaskBytes,
+                };
+                var client = server.CreateClient();
+                var sut = CreateClient(new FakeWorkerClient());
+
+                await sut.RunAsync(client, 1, Profile, TestContext.Current.CancellationToken);
+
+                Assert.Equal(new[] { 0, 1 }, server.RequestedPages);
+                Assert.Equal(new[] { 0, 1 }, server.Uploaded.Keys.Order());
+                Assert.True(File.Exists(destination));
+            }
+            finally
+            {
+                ServerCapabilities.Reset();
+            }
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
     [Trait("Category", "Integration")]
     public async Task RunAsync_WithPreprocessingMetadata_GroupsColourAndGrayscalePages()
     {
@@ -2441,6 +2700,13 @@ public class PageStreamClientTests
         public string AttemptId { get; set; } = "attempt-1";
 
         /// <summary>
+        /// Capability-gated spool metrics to advertise in the manifest. Null leaves the proto
+        /// optional field unset, modelling an older server or a partial manifest.
+        /// </summary>
+        public long? SpoolCommittedBytes { get; set; }
+        public long? SpoolMaxTaskBytes { get; set; }
+
+        /// <summary>
         /// Whether the manifest advertises a durable spool. Defaults to a new server; tests that
         /// model an old server set this false together with an empty <see cref="AttemptId" />.
         /// </summary>
@@ -2630,6 +2896,16 @@ public class PageStreamClientTests
                 response.Pages.AddRange(Pages);
             }
             response.CompletedPages.AddRange(Completed);
+            if (SpoolCommittedBytes is long committed)
+            {
+                response.SpoolCommittedBytes = committed;
+            }
+
+            if (SpoolMaxTaskBytes is long max)
+            {
+                response.SpoolMaxTaskBytes = max;
+            }
+
             return response;
         }
 
