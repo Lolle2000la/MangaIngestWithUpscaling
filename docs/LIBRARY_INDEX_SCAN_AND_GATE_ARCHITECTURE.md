@@ -381,10 +381,15 @@ stage under the chapter gate only and revalidate under their own library session
   - Original placement: duplicate path/DB checks run under the held session, and image-filter
     rewrite + merge-info cleanup share the single held session/batch (tests pin one placement
     version and a shared batch); splitting would change batch/version semantics.
-  - Upscaled publish: the staging move destination is inside the upscaled library root (a
-    cross-volume copy is a full-file move under the gate), so it cannot write inside the library
-    tree before the gate; staging batch/publish/duplicate cleanup are separate gated
-    batches/versions pinned by tests.
+  - Upscaled publish: the staging move destination is inside the upscaled library root, and it
+    stays under its existing held staging batch/staging-publish-cleanup sequence because moving it
+    outside the gate is deferred to avoid changing the currently pinned staging/version sequence
+    and semantics. It is not semantically impossible — ingest source preparation already writes
+    sibling temps inside library/upscaled roots outside the library gate (`IngestProcessor`
+    staging; `TempSiblingPath` temps under those roots) — so it could be a future candidate (stage a
+    sibling temp under the appropriate write gate/allowed root, then acquire the library session
+    and revalidate/fingerprint/publish atomically) if version/publication semantics are revisited.
+    Staging batch/publish/duplicate cleanup remain separate gated batches/versions pinned by tests.
   - Duplicate ingest-source cleanup and pending part deletion: expensive hash prechecks already
     run outside; under-gate re-verify + quarantine/delete is safety-critical (pending deletion is
     a production-dead legacy branch).

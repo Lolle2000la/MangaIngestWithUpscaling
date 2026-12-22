@@ -135,6 +135,53 @@ public class LibraryMutationSessionTests : IDisposable
 
     [Fact]
     [Trait("Category", "Unit")]
+    public async Task TryAcquireAsync_WithReversedRootOrder_ReusesSnapshotWithoutInvokingLoader()
+    {
+        string rootA = Path.Combine(_tempDir, "session-reversed-a");
+        string rootB = Path.Combine(_tempDir, "session-reversed-b");
+        Directory.CreateDirectory(rootA);
+        Directory.CreateDirectory(rootB);
+        Chapter chapter = CreateChapter(rootA);
+        OriginalArchiveIndex snapshot = OriginalArchiveIndex.FromEntries(
+            [new OriginalArchiveEntry(chapter.Id, Path.Combine(rootA, "Series", "Ch1.cbz"))],
+            libraryRoots: [rootA, rootB]
+        );
+        long before = MutationGateTestSupport.Version(rootA, rootB);
+        int loaderCalls = 0;
+
+        LibraryMutationSession? session = await LibraryMutationSession.TryAcquireAsync(
+            [rootB, rootA],
+            snapshot,
+            freshOriginalsLoader: _ =>
+            {
+                Interlocked.Increment(ref loaderCalls);
+                return Task.FromResult(snapshot);
+            },
+            NullLogger.Instance,
+            TestContext.Current.CancellationToken,
+            reuseValidatedSnapshot: true
+        );
+
+        Assert.NotNull(session);
+        Assert.Equal(0, loaderCalls);
+        Assert.Same(snapshot, session!.Index);
+        Assert.True(LibraryArchiveMutationGate.IsTracked(rootA));
+        Assert.True(LibraryArchiveMutationGate.IsTracked(rootB));
+        Assert.Equal(before, MutationGateTestSupport.Version(rootA, rootB));
+
+        session.MarkMutationStarting();
+        await session.DisposeAsync();
+
+        Assert.Equal(
+            before + LibraryArchiveMutationGate.GetGateKeysForRoots([rootA, rootB]).Count,
+            MutationGateTestSupport.Version(rootA, rootB)
+        );
+        Assert.False(LibraryArchiveMutationGate.IsTracked(rootA));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(rootB));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public async Task TryAcquireAsync_WithWiderSuppliedSnapshot_ReloadsForExactRequiredRoots()
     {
         string rootA = Path.Combine(_tempDir, "session-reuse-wider-a");
@@ -259,6 +306,47 @@ public class LibraryMutationSessionTests : IDisposable
         Assert.Same(snapshot, session!.Index);
         session.Dispose();
         Assert.False(LibraryArchiveMutationGate.IsTracked(root));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void Acquire_WithReversedRootOrder_ReusesSnapshotWithoutInvokingLoader()
+    {
+        string rootA = Path.Combine(_tempDir, "session-sync-reversed-a");
+        string rootB = Path.Combine(_tempDir, "session-sync-reversed-b");
+        Directory.CreateDirectory(rootA);
+        Directory.CreateDirectory(rootB);
+        Chapter chapter = CreateChapter(rootA);
+        OriginalArchiveIndex snapshot = OriginalArchiveIndex.FromEntries(
+            [new OriginalArchiveEntry(chapter.Id, Path.Combine(rootA, "Series", "Ch1.cbz"))],
+            libraryRoots: [rootA, rootB]
+        );
+        long before = MutationGateTestSupport.Version(rootA, rootB);
+        int loaderCalls = 0;
+
+        LibraryMutationSession? session = LibraryMutationSession.Acquire(
+            [rootB, rootA],
+            snapshot,
+            freshOriginalsLoader: () =>
+            {
+                Interlocked.Increment(ref loaderCalls);
+                return snapshot;
+            },
+            NullLogger.Instance,
+            reuseValidatedSnapshot: true
+        );
+
+        Assert.NotNull(session);
+        Assert.Equal(0, loaderCalls);
+        Assert.Same(snapshot, session!.Index);
+        Assert.True(LibraryArchiveMutationGate.IsTracked(rootA));
+        Assert.True(LibraryArchiveMutationGate.IsTracked(rootB));
+
+        session.Dispose();
+
+        Assert.Equal(before, MutationGateTestSupport.Version(rootA, rootB));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(rootA));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(rootB));
     }
 
     [Fact]
@@ -414,6 +502,36 @@ public class LibraryMutationSessionTests : IDisposable
         Assert.False(LibraryArchiveMutationGate.IsTracked(rootA));
         Assert.False(LibraryArchiveMutationGate.IsTracked(rootB));
         Assert.Equal(before, MutationGateTestSupport.Version([rootA]));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task TryAcquireAsync_WithReuseOptInAndMissingRootSnapshotWithoutLoader_FailsClosedAndReleasesGateWithoutPublishing()
+    {
+        string rootA = Path.Combine(_tempDir, "session-reuse-missing-a");
+        string rootB = Path.Combine(_tempDir, "session-reuse-missing-b");
+        Directory.CreateDirectory(rootA);
+        Directory.CreateDirectory(rootB);
+        Chapter chapter = CreateChapter(rootA);
+        OriginalArchiveIndex missingRoot = OriginalArchiveIndex.FromEntries(
+            [new OriginalArchiveEntry(chapter.Id, Path.Combine(rootA, "Series", "Ch1.cbz"))],
+            libraryRoots: [rootA]
+        );
+        long before = MutationGateTestSupport.Version(rootA, rootB);
+
+        LibraryMutationSession? session = await LibraryMutationSession.TryAcquireAsync(
+            [rootB, rootA],
+            missingRoot,
+            freshOriginalsLoader: null,
+            NullLogger.Instance,
+            TestContext.Current.CancellationToken,
+            reuseValidatedSnapshot: true
+        );
+
+        Assert.Null(session);
+        Assert.False(LibraryArchiveMutationGate.IsTracked(rootA));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(rootB));
+        Assert.Equal(before, MutationGateTestSupport.Version(rootA, rootB));
     }
 
     [Fact]
@@ -624,6 +742,77 @@ public class LibraryMutationSessionTests : IDisposable
 
         Assert.Equal(0, reloadCalls);
         Assert.Same(exact, result);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task ChapterMergeLibraryMutation_LoadFreshUnderHeldGate_WithReversedRootOrder_ReturnsSnapshotWithoutReload()
+    {
+        string rootA = Path.Combine(_tempDir, "merge-load-reversed-a");
+        string rootB = Path.Combine(_tempDir, "merge-load-reversed-b");
+        Directory.CreateDirectory(rootA);
+        Directory.CreateDirectory(rootB);
+        Chapter chapter = CreateChapter(rootA);
+        OriginalArchiveIndex exact = OriginalArchiveIndex.FromEntries(
+            [new OriginalArchiveEntry(chapter.Id, Path.Combine(rootA, "Series", "Ch1.cbz"))],
+            libraryRoots: [rootA, rootB]
+        );
+        int reloadCalls = 0;
+
+        OriginalArchiveIndex result = await ChapterMergeLibraryMutation.LoadFreshUnderHeldGateAsync(
+            exact,
+            [rootB, rootA, null],
+            _ =>
+            {
+                Interlocked.Increment(ref reloadCalls);
+                return Task.FromResult<OriginalArchiveIndex?>(null);
+            },
+            "merge chapter parts",
+            NullLogger.Instance,
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.Equal(0, reloadCalls);
+        Assert.Same(exact, result);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task ChapterMergeLibraryMutation_LoadFreshUnderHeldGate_WithWiderSnapshotAndReloadReturningReversedExactRoots_Succeeds()
+    {
+        string rootA = Path.Combine(_tempDir, "merge-load-wider-reversed-a");
+        string rootB = Path.Combine(_tempDir, "merge-load-wider-reversed-b");
+        string extraRoot = Path.Combine(_tempDir, "merge-load-wider-reversed-extra");
+        Directory.CreateDirectory(rootA);
+        Directory.CreateDirectory(rootB);
+        Directory.CreateDirectory(extraRoot);
+        Chapter chapter = CreateChapter(rootA);
+        OriginalArchiveIndex wider = OriginalArchiveIndex.FromEntries(
+            [new OriginalArchiveEntry(chapter.Id, Path.Combine(rootA, "Series", "Ch1.cbz"))],
+            libraryRoots: [rootA, rootB, extraRoot]
+        );
+        OriginalArchiveIndex reloaded = OriginalArchiveIndex.FromEntries(
+            [new OriginalArchiveEntry(chapter.Id, Path.Combine(rootA, "Series", "Ch1.cbz"))],
+            libraryRoots: [rootB, rootA]
+        );
+        string?[] roots = [rootA, rootB, null];
+        int reloadCalls = 0;
+
+        OriginalArchiveIndex result = await ChapterMergeLibraryMutation.LoadFreshUnderHeldGateAsync(
+            wider,
+            roots,
+            _ =>
+            {
+                Interlocked.Increment(ref reloadCalls);
+                return Task.FromResult<OriginalArchiveIndex?>(reloaded);
+            },
+            "merge chapter parts",
+            NullLogger.Instance,
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.Equal(1, reloadCalls);
+        Assert.Same(reloaded, result);
     }
 
     [Fact]

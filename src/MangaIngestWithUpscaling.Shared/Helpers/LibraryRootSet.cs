@@ -20,6 +20,11 @@ namespace MangaIngestWithUpscaling.Shared.Helpers;
 ///         <see cref="TryCreateSubset" /> proves coverage purely from the cached mapping without any
 ///         file system probes; an unknown valid required root makes the proof fail.
 ///     </para>
+///     <para>
+///         Equality compares both the root set and the derived gate-key set for exact set equality
+///         (case-insensitively), ignoring the first-seen order of the roots. The hash code is
+///         order-independent and consistent with that equality.
+///     </para>
 /// </remarks>
 public sealed class LibraryRootSet : IEquatable<LibraryRootSet>
 {
@@ -329,8 +334,31 @@ public sealed class LibraryRootSet : IEquatable<LibraryRootSet>
             return true;
         }
 
-        return Roots.SequenceEqual(other.Roots, StringComparer.OrdinalIgnoreCase)
-            && GateKeys.SequenceEqual(other.GateKeys, StringComparer.OrdinalIgnoreCase);
+        return SetEquals(Roots, other.Roots) && SetEquals(GateKeys, other.GateKeys);
+    }
+
+    private static bool SetEquals(IReadOnlyList<string> left, IReadOnlyList<string> right)
+    {
+        if (ReferenceEquals(left, right))
+        {
+            return true;
+        }
+
+        if (left.Count != right.Count)
+        {
+            return false;
+        }
+
+        var set = new HashSet<string>(left, StringComparer.OrdinalIgnoreCase);
+        foreach (string value in right)
+        {
+            if (!set.Contains(value))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /// <inheritdoc />
@@ -339,17 +367,22 @@ public sealed class LibraryRootSet : IEquatable<LibraryRootSet>
     /// <inheritdoc />
     public override int GetHashCode()
     {
-        HashCode hash = new();
+        // Order-insensitive so equal root sets built in different orders hash identically.
+        int rootsHash = 0;
         foreach (string root in Roots)
         {
-            hash.Add(root, StringComparer.OrdinalIgnoreCase);
+            rootsHash ^= StringComparer.OrdinalIgnoreCase.GetHashCode(root);
         }
 
+        int gateKeysHash = 0;
         foreach (string key in GateKeys)
         {
-            hash.Add(key, StringComparer.OrdinalIgnoreCase);
+            gateKeysHash ^= StringComparer.OrdinalIgnoreCase.GetHashCode(key);
         }
 
+        HashCode hash = new();
+        hash.Add(rootsHash);
+        hash.Add(gateKeysHash);
         return hash.ToHashCode();
     }
 }

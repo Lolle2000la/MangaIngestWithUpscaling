@@ -778,6 +778,79 @@ public class RepairServiceTests
 
     [Fact]
     [Trait("Category", "Unit")]
+    public void MergeRepairResults_WithReversedRootOrder_ReusesSnapshotWithoutCallingFreshLoader()
+    {
+        string workDir = Directory.CreateTempSubdirectory("repair-reversed-work-").FullName;
+        string notUpscaledRoot = Directory
+            .CreateTempSubdirectory("repair-reversed-original-")
+            .FullName;
+        string upscaledRoot = Directory
+            .CreateTempSubdirectory("repair-reversed-upscaled-")
+            .FullName;
+        string destDir = Directory.CreateTempSubdirectory("repair-reversed-dest-").FullName;
+        try
+        {
+            string destination = Path.Combine(destDir, "Chapter 1.cbz");
+            File.WriteAllText(destination, "stale");
+            File.WriteAllBytes(Path.Combine(upscaledRoot, "001.png"), [1, 2, 3]);
+            var context = new RepairContext
+            {
+                WorkDirectory = workDir,
+                UpscaledDirectory = upscaledRoot,
+                HasMissingPages = false,
+            };
+            string?[] snapshotRoots = [notUpscaledRoot, upscaledRoot, destDir];
+            string?[] libraryRoots = [destDir, upscaledRoot, notUpscaledRoot];
+            OriginalArchiveIndex exactRootSnapshot = ChapterMergeMutationTestSupport.VersionedIndex(
+                [new OriginalArchiveEntry(1, Path.Combine(notUpscaledRoot, "Other.cbz"))],
+                snapshotRoots
+            );
+            long versionBefore = MutationGateTestSupport.Version(snapshotRoots);
+            int loaderCalls = 0;
+            Func<OriginalArchiveIndex?> freshLoader = () =>
+            {
+                Interlocked.Increment(ref loaderCalls);
+                throw new InvalidOperationException(
+                    "the reversed-order exact-root snapshot must be reused without calling the fresh loader"
+                );
+            };
+
+            new RepairService(new GenericFileSystem()).MergeRepairResults(
+                context,
+                destination,
+                Substitute.For<ILogger>(),
+                exactRootSnapshot,
+                ownerChapterId: 7,
+                libraryRoots: libraryRoots,
+                freshOriginalsLoader: freshLoader
+            );
+
+            Assert.Equal(0, loaderCalls);
+            Assert.Equal(
+                versionBefore + ChapterMergeMutationTestSupport.VersionIncrement(snapshotRoots),
+                MutationGateTestSupport.Version(snapshotRoots)
+            );
+            foreach (string? root in snapshotRoots)
+            {
+                Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(root));
+            }
+
+            using var archive = ZipFile.OpenRead(destination);
+            Assert.Contains(archive.Entries, e => e.Name == "001.png");
+            Assert.Empty(Directory.GetFiles(destDir, "*.tmp"));
+            Assert.Empty(Directory.GetFiles(destDir, ".miwu-staged-*"));
+        }
+        finally
+        {
+            Directory.Delete(workDir, recursive: true);
+            Directory.Delete(notUpscaledRoot, recursive: true);
+            Directory.Delete(upscaledRoot, recursive: true);
+            Directory.Delete(destDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public void MergeRepairResults_WithWiderRootSnapshotAndNoLoader_RefusesAndPreservesDestination()
     {
         string workDir = Directory.CreateTempSubdirectory("repair-wider-work-").FullName;
