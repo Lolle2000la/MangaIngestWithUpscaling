@@ -811,10 +811,21 @@ public class MangaMerger(
                     {
                         try
                         {
-                            await metadataChanger.ApplyMangaTitleToUpscaledAsync(
+                            await ApplyUpscaledTitleInWorkspaceAsync(
+                                metadataChanger,
+                                indexWorkspace,
+                                targetOriginalsSlot,
+                                sourceOriginalsSlot,
+                                targetLibrary,
+                                sourceLibrary,
+                                sameLibrary,
                                 chapterMove.Chapter,
                                 primary.PrimaryTitle!,
-                                chapterMove.UpscaledSourcePath
+                                chapterMove.UpscaledSourcePath,
+                                rawTargetLoader,
+                                rawSourceLoader,
+                                seedTargetRoots,
+                                cancellationToken
                             );
                         }
                         catch (Exception ex)
@@ -1269,6 +1280,223 @@ public class MangaMerger(
                     chapterMove.Chapter.FileName
                 );
             }
+        }
+    }
+
+    /// <summary>
+    ///     Applies the primary title to a moved chapter's upscaled archive while reusing the merge
+    ///     operation workspace instead of rebuilding a full original archive index per chapter. One
+    ///     library mutation batch is held over the involved libraries' configured roots: the
+    ///     relocation validates the supplied workspace snapshot under that gate (cross-library merges
+    ///     receive an O(1) composite of both slots so the source library roots stay protected without
+    ///     a reload) and reuses it when it is current, only falling back to a fresh load when it is
+    ///     not. The batch publishes the relocation's single publication explicitly while still held
+    ///     and that publication is settled into both slots under the same batch, so the next chapter
+    ///     acquisition starts from current baselines; any version deviation fails the settlement
+    ///     closed and drops the affected slot so the next acquisition reloads fresh.
+    /// </summary>
+    private async Task ApplyUpscaledTitleInWorkspaceAsync(
+        IMangaMetadataChanger metadataChanger,
+        LibraryIndexWorkspace indexWorkspace,
+        string targetOriginalsSlot,
+        string sourceOriginalsSlot,
+        Library targetLibrary,
+        Library? sourceLibrary,
+        bool sameLibrary,
+        Chapter chapter,
+        string primaryTitle,
+        string upscaledSourcePath,
+        FreshOriginalArchiveIndexLoader rawTargetLoader,
+        FreshOriginalArchiveIndexLoader rawSourceLoader,
+        LibraryRootSet targetWorkspaceRoots,
+        CancellationToken cancellationToken
+    )
+    {
+        string[] batchRoots = BuildUpscaledApplyRoots(targetLibrary, sourceLibrary, sameLibrary);
+        LibraryMutationBatch batch = await LibraryArchiveMutationGate.AcquireBatchAsync(
+            batchRoots,
+            cancellationToken
+        );
+        try
+        {
+            OriginalArchiveIndex? protectedOriginals =
+                await BuildUpscaledApplyProtectedOriginalsAsync(
+                    indexWorkspace,
+                    targetOriginalsSlot,
+                    sourceOriginalsSlot,
+                    targetLibrary,
+                    sourceLibrary,
+                    rawTargetLoader,
+                    rawSourceLoader,
+                    targetWorkspaceRoots,
+                    cancellationToken
+                );
+            await metadataChanger.ApplyMangaTitleToUpscaledAsync(
+                chapter,
+                primaryTitle,
+                upscaledSourcePath,
+                protectedOriginals,
+                batch
+            );
+        }
+        finally
+        {
+            try
+            {
+                bool published = batch.MutationStarted;
+                if (published)
+                {
+                    batch.PublishMutationVersion();
+                }
+
+                await SettleAfterUpscaledTitleAsync(
+                    indexWorkspace,
+                    targetOriginalsSlot,
+                    sourceOriginalsSlot,
+                    targetLibrary,
+                    sourceLibrary,
+                    chapter,
+                    published,
+                    batch,
+                    cancellationToken
+                );
+            }
+            finally
+            {
+                batch.Dispose();
+            }
+        }
+    }
+
+    private static string[] BuildUpscaledApplyRoots(
+        Library targetLibrary,
+        Library? sourceLibrary,
+        bool sameLibrary
+    )
+    {
+        IEnumerable<string?> roots = LibraryMutationValidation.ConfiguredRoots(targetLibrary);
+        if (!sameLibrary && sourceLibrary is not null)
+        {
+            roots = roots.Concat(LibraryMutationValidation.ConfiguredRoots(sourceLibrary));
+        }
+
+        return roots
+            .Where(root => !string.IsNullOrWhiteSpace(root))
+            .Select(root => root!)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+    }
+
+    /// <summary>
+    ///     Builds the protected-original snapshot for an upscaled title application from the
+    ///     operation workspace: each slot is acquired through the workspace (an O(1) clone while it
+    ///     validates, otherwise a fresh load) and the two are combined as an O(1) composite so a
+    ///     cross-library source root stays protected without reloading either library. Returns null
+    ///     when no validated snapshot can be built, letting the title application fall back to its
+    ///     own fail-closed fresh load.
+    /// </summary>
+    private static async Task<OriginalArchiveIndex?> BuildUpscaledApplyProtectedOriginalsAsync(
+        LibraryIndexWorkspace indexWorkspace,
+        string targetOriginalsSlot,
+        string sourceOriginalsSlot,
+        Library targetLibrary,
+        Library? sourceLibrary,
+        FreshOriginalArchiveIndexLoader rawTargetLoader,
+        FreshOriginalArchiveIndexLoader rawSourceLoader,
+        LibraryRootSet targetWorkspaceRoots,
+        CancellationToken cancellationToken
+    )
+    {
+        OriginalArchiveIndex? targetOriginals = await indexWorkspace.GetOrLoadAsync(
+            targetOriginalsSlot,
+            targetWorkspaceRoots,
+            rawTargetLoader,
+            cancellationToken
+        );
+        if (targetOriginals is null || sourceLibrary is null)
+        {
+            return targetOriginals;
+        }
+
+        LibraryRootSet sourceRoots = LibraryRootSet.Create(
+            LibraryMutationValidation.ConfiguredRoots(sourceLibrary)
+        );
+        OriginalArchiveIndex? sourceOriginals = await indexWorkspace.GetOrLoadAsync(
+            sourceOriginalsSlot,
+            sourceRoots,
+            rawSourceLoader,
+            cancellationToken
+        );
+        if (sourceOriginals is null)
+        {
+            return null;
+        }
+
+        string?[] combinedRoots = LibraryMutationValidation
+            .ConfiguredRoots(targetLibrary)
+            .Concat(LibraryMutationValidation.ConfiguredRoots(sourceLibrary))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        OriginalArchiveIndex combined = OriginalArchiveIndex.Combine(
+            targetOriginals,
+            sourceOriginals,
+            combinedRoots
+        );
+        return combined.IsComplete ? combined : null;
+    }
+
+    /// <summary>
+    ///     Settles both workspace slots after an upscaled title application under the still-held
+    ///     batch. When the application published (marked the batch), every gate key of each slot's
+    ///     configured roots advanced by exactly one (the held batch covered those roots); when it
+    ///     published nothing every captured version must be unchanged. The delta is empty because
+    ///     the relocation touches only the upscaled archive, never an original entry path. Any
+    ///     deviation drops the slot and the next acquisition reloads fresh.
+    /// </summary>
+    private async Task SettleAfterUpscaledTitleAsync(
+        LibraryIndexWorkspace indexWorkspace,
+        string targetOriginalsSlot,
+        string sourceOriginalsSlot,
+        Library targetLibrary,
+        Library? sourceLibrary,
+        Chapter chapter,
+        bool published,
+        LibraryMutationBatch heldBatch,
+        CancellationToken cancellationToken
+    )
+    {
+        LibraryRootSet? targetExpected = published
+            ? LibraryRootSet.Create(LibraryMutationValidation.ConfiguredRoots(targetLibrary))
+            : null;
+        LibraryRootSet? sourceExpected =
+            published && sourceLibrary is not null
+                ? LibraryRootSet.Create(LibraryMutationValidation.ConfiguredRoots(sourceLibrary))
+                : null;
+        bool targetSettled = await indexWorkspace.SettleAsync(
+            targetOriginalsSlot,
+            targetExpected,
+            null,
+            heldBatch,
+            cancellationToken
+        );
+        bool sourceSettled = true;
+        if (indexWorkspace.HasSlot(sourceOriginalsSlot))
+        {
+            sourceSettled = await indexWorkspace.SettleAsync(
+                sourceOriginalsSlot,
+                sourceExpected,
+                null,
+                heldBatch,
+                cancellationToken
+            );
+        }
+
+        if (!targetSettled || !sourceSettled)
+        {
+            logger.LogWarning(
+                "Could not settle the merge workspace snapshots after applying the title to upscaled chapter {FileName}: the library mutation versions changed in an unexpected way; the affected slots will reload a fresh index on the next chapter.",
+                chapter.FileName
+            );
         }
     }
 
