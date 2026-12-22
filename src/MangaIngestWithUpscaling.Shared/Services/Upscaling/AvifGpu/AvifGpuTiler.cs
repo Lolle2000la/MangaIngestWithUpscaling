@@ -304,7 +304,23 @@ internal static class AvifGpuTiler
                 // device and healthy enough to download. Hand them to the NetVips writer instead of
                 // failing the page. A CUDA fault is not downgraded — it is sticky, and the engine
                 // disables the GPU path and surfaces it.
-                byte[] rgb = accumulator.DownloadRgb(width, height);
+                //
+                // The accumulator's page is in OUTPUT pixels (the descriptor above sizes it
+                // width*scale by height*scale), and the native download contract sizes the host
+                // buffer page_width*page_height*3 — so the fallback downloads the scaled page, not
+                // the source. The long computation guards the int cast: a page whose scaled side
+                // exceeds the maximum array dimension cannot be described by the download at all.
+                long pageWidth = (long)width * scale;
+                long pageHeight = (long)height * scale;
+                if (pageWidth > int.MaxValue || pageHeight > int.MaxValue)
+                {
+                    throw new InvalidOperationException(
+                        $"The GPU page is {pageWidth}x{pageHeight} px, which exceeds the maximum dimension the "
+                            + "encode-failure RGB download can describe."
+                    );
+                }
+
+                byte[] rgb = accumulator.DownloadRgb((int)pageWidth, (int)pageHeight);
                 return (rgb, false, default);
             }
         }
@@ -335,7 +351,9 @@ internal static class AvifGpuTiler
 
         // The 7-argument OrtMemoryInfo is the only constructor that accepts a device id: the legacy
         // 4-argument form throws "Specified device is not supported" for a CUDA device (measured).
-        OrtMemoryInfo cpuMemory = new(
+        // Both are native handles: they are disposed with the tile's run and stay alive through
+        // RunWithBinding (which completes synchronously inside RunBinding, before either dispose).
+        using OrtMemoryInfo cpuMemory = new(
             "Cpu",
             OrtMemoryInfoDeviceType.CPU,
             0,
@@ -344,7 +362,7 @@ internal static class AvifGpuTiler
             0,
             OrtAllocatorType.DeviceAllocator
         );
-        OrtMemoryInfo cudaMemory = new(
+        using OrtMemoryInfo cudaMemory = new(
             "cuda",
             OrtMemoryInfoDeviceType.GPU,
             OnnxTiler.NvidiaVendorId,
@@ -461,7 +479,14 @@ internal static class AvifGpuTiler
             using OrtIoBinding binding = session.CreateIoBinding();
             binding.BindInput(ModelInputName, input);
             binding.BindOutput(ModelOutputName, output);
-            session.RunWithBinding(new RunOptions(), binding);
+
+            // RunOptions is a native handle too: disposed with the run, which completes
+            // synchronously before the dispose. The disposal order of the surrounding usings is
+            // binding, output, input — every one of them after RunWithBinding has returned, and
+            // the output value wraps the accumulator's device buffer (owned by the accumulator,
+            // not by this value), so releasing the values cannot free memory the run wrote into.
+            using RunOptions runOptions = new();
+            session.RunWithBinding(runOptions, binding);
         }
         finally
         {

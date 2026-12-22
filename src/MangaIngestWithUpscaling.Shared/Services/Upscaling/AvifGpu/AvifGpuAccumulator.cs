@@ -240,21 +240,33 @@ internal sealed class AvifGpuAccumulator : IAvifGpuAccumulator
                 );
             }
 
-            int length = checked((int)outSize);
-            byte[] avif = new byte[length];
-            if (length > 0)
+            // The native buffer is malloc()'d by the encode: every exit from here — including the
+            // ones the copy itself throws (an out-of-range size, an allocation failure, a faulted
+            // copy) — must hand it back, or the page's AVIF leaks for the life of the process.
+            try
             {
-                Marshal.Copy(outAvif, avif, 0, length);
-            }
+                int length = checked((int)outSize);
+                byte[] avif = new byte[length];
+                if (length > 0)
+                {
+                    Marshal.Copy(outAvif, avif, 0, length);
+                }
 
-            AvifGpuPInvoke.avifgpu_free(outAvif);
-            stats = new AvifGpuStats(
-                nativeStats.GpuMs,
-                nativeStats.EntropyMs,
-                nativeStats.DeviceBytes,
-                nativeStats.Blocks
-            );
-            return avif;
+                stats = new AvifGpuStats(
+                    nativeStats.GpuMs,
+                    nativeStats.EntropyMs,
+                    nativeStats.DeviceBytes,
+                    nativeStats.Blocks
+                );
+                return avif;
+            }
+            finally
+            {
+                if (outAvif != IntPtr.Zero)
+                {
+                    AvifGpuPInvoke.avifgpu_free(outAvif);
+                }
+            }
         }
         finally
         {

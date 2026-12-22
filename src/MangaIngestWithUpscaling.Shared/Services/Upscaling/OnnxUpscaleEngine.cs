@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.IO.Compression;
 using System.Runtime.InteropServices;
 using AutoRegisterInject;
@@ -202,19 +203,34 @@ public class OnnxUpscaleEngine(
     private long _ownSessionMeasuredDeltaBytes;
 
     /// <summary>
-    /// The predicted peak of every upscale-namespace session variant the engine has run a page
-    /// on and the factory still holds, keyed by the variant string <see cref="SessionKey.ForUpscale"/>
-    /// builds. With multi-session caching the fallback discount (used only where the driver has no
-    /// per-process figure) has to cover every resident grid, not just the last one that ran, so
-    /// the fallback sums these; entries for variants the factory no longer holds are pruned
-    /// against <see cref="IOnnxSessionFactory.GetResidentUpscaleSessionVariants"/> after every
-    /// page. Guarded by <see cref="_sessionShapeGate"/>.
+    /// The predicted peak of every upscale-namespace session the engine has run a page on and the
+    /// factory still holds, keyed by (model full path, variant) so the same variant on two models
+    /// is accounted separately. With multi-session caching the fallback discount (used only where
+    /// the driver has no per-process figure) has to cover every resident grid, not just the last
+    /// one that ran, so the fallback sums these. The figures are reconciled against
+    /// <see cref="IOnnxSessionFactory.GetResidentUpscaleSessionVariants"/> both after every page
+    /// and when the budget is read: the factory can drop a variant on its own (an LRU eviction,
+    /// a demotion flush, a capacity drop), and a stale figure would keep being charged and
+    /// over-discount the budget. Guarded by <see cref="_sessionShapeGate"/>.
     /// <para>
     /// Empty while the effective capacity is 1 — the single-session behaviour keeps using
     /// <see cref="_ownSessionPeakBytes"/> alone, exactly as before.
     /// </para>
     /// </summary>
-    private readonly Dictionary<string, long> _residentPeakBytes = new(StringComparer.Ordinal);
+    private readonly Dictionary<(string ModelPath, string Variant), long> _residentPeakBytes =
+        new();
+
+    /// <summary>
+    /// The input dtype each model resolved to, keyed by model path and the backend the session
+    /// would be built on. Read by the page's dtype probe above capacity one, where fetching the
+    /// upscaler through the default namespace would keep a duplicate resident. Bounded like the
+    /// verdict cache: overflow clears it and restarts, which only costs the next page one
+    /// temporary session — never a wrong answer.
+    /// </summary>
+    private readonly ConcurrentDictionary<
+        (string ModelPath, GpuBackend Backend),
+        bool
+    > _modelInputFp16 = new();
 
     private readonly record struct UpscaledPage(
         byte[] Bytes,
@@ -1407,6 +1423,15 @@ public class OnnxUpscaleEngine(
             GpuBackend next = sessionFactory.DemoteBackend(failedOn);
             if (next != failedOn)
             {
+                // DemoteBackend released the sessions built on the abandoned backend, so the
+                // per-variant figures the budget fallback discounts are stale the moment it
+                // returns. Clear them here rather than let the next budget read discover it:
+                // the demotion is the factory's own flush, which the engine cannot intercept.
+                lock (_sessionShapeGate)
+                {
+                    _residentPeakBytes.Clear();
+                }
+
                 // The verdicts above were recorded on the provider that has just been abandoned; a
                 // model that cannot run there is exactly what the next provider is being tried for.
                 lock (_modelUsable)
@@ -1549,16 +1574,34 @@ public class OnnxUpscaleEngine(
                 }
                 catch { }
 
-                // Scoped like the inference path below: with MaxCachedSessions == 1 a concurrent job
-                // could evict and dispose this session between the fetch and the metadata read, and
-                // reading InputMetadata off a disposed session is a native call.
                 bool isFp16;
-                using (sessionFactory.EnterInferenceScope())
+                if (sessionFactory.GetEffectiveSessionCapacity() > 1)
                 {
-                    InferenceSession probeSession = sessionFactory.GetOrCreateSession(modelPath);
-                    isFp16 =
-                        probeSession.InputMetadata.TryGetValue("input", out var inputMeta)
-                        && inputMeta.ElementType == typeof(Float16);
+                    // Multi-session caching: the pages run on variant-keyed sessions in the
+                    // upscale namespace, and the default namespace's single slot belongs to the
+                    // detector and the calibrator. Fetching the upscaler there for the dtype
+                    // would keep a second copy of the model's weights resident beside the
+                    // variants — unaccounted in the budget fallback, and evictable by the
+                    // detector's next fetch. The answer is a property of the model file, so it
+                    // is cached per (model, backend) and read from a temporary un-cached
+                    // session on a miss: one build per process, never a duplicate resident.
+                    isFp16 = ResolveInputIsFp16(modelPath);
+                }
+                else
+                {
+                    // Scoped like the inference path below: with MaxCachedSessions == 1 a
+                    // concurrent job could evict and dispose this session between the fetch
+                    // and the metadata read, and reading InputMetadata off a disposed session
+                    // is a native call.
+                    using (sessionFactory.EnterInferenceScope())
+                    {
+                        InferenceSession probeSession = sessionFactory.GetOrCreateSession(
+                            modelPath
+                        );
+                        isFp16 =
+                            probeSession.InputMetadata.TryGetValue("input", out var inputMeta)
+                            && inputMeta.ElementType == typeof(Float16);
+                    }
                 }
 
                 OnnxTiler.TileSplit split =
@@ -1848,9 +1891,12 @@ public class OnnxUpscaleEngine(
                     if (acquiredVariant is not null)
                     {
                         // Multi-session path: the variant's predicted peak joins the per-variant
-                        // figures the budget fallback sums, and variants the factory no longer
-                        // holds are dropped from it.
-                        _residentPeakBytes[acquiredVariant] = predictedPeak;
+                        // figures the budget fallback sums, keyed by (model full path, variant) —
+                        // the same normalization the factory keys its cache with — so the same
+                        // variant on two models is accounted separately, and variants the factory
+                        // no longer holds are dropped from it.
+                        _residentPeakBytes[(Path.GetFullPath(modelPath), acquiredVariant)] =
+                            predictedPeak;
                         PruneResidentPeakBytesLocked();
                     }
                 }
@@ -2123,6 +2169,13 @@ public class OnnxUpscaleEngine(
         // tenants and shrink the budget below what the card can actually spare.
         lock (_sessionShapeGate)
         {
+            // Reconcile against the factory's resident state before summing: the factory can
+            // drop variants on its own between pages (an LRU eviction, a demotion flush, a
+            // capacity drop), and a stale figure would keep being charged — over-discounting
+            // the budget the other tenants are entitled to. The post-page prune covers the
+            // page's own acquires; this covers everything the factory did since.
+            PruneResidentPeakBytesLocked();
+
             long fallback = Math.Max(_ownSessionPeakBytes, _ownSessionMeasuredDeltaBytes);
             if (_residentPeakBytes.Count > 0)
             {
@@ -2152,16 +2205,17 @@ public class OnnxUpscaleEngine(
             return;
         }
 
-        IReadOnlyList<string> resident = sessionFactory.GetResidentUpscaleSessionVariants();
-        List<string> evicted =
+        IReadOnlyList<(string ModelPath, string Variant)> resident =
+            sessionFactory.GetResidentUpscaleSessionVariants();
+        // Tuple equality compares the two strings with the default (ordinal) string equality,
+        // the same the dictionary's keys use.
+        List<(string ModelPath, string Variant)> evicted =
         [
-            .. _residentPeakBytes.Keys.Where(variant =>
-                !resident.Contains(variant, StringComparer.Ordinal)
-            ),
+            .. _residentPeakBytes.Keys.Where(key => !resident.Contains(key)),
         ];
-        foreach (string variant in evicted)
+        foreach ((string ModelPath, string Variant) key in evicted)
         {
-            _residentPeakBytes.Remove(variant);
+            _residentPeakBytes.Remove(key);
         }
     }
 
@@ -2314,6 +2368,15 @@ public class OnnxUpscaleEngine(
                 return (lease, lease.Created, variant);
             }
 
+            // Single-session path: the fallback discount uses _ownSessionPeakBytes alone. Drop
+            // any per-variant figures left from a multi-session era — a backend demotion between
+            // pages can drop the capacity to 1 while the factory's flush retires the old
+            // variants — so the discount cannot charge grids this path will never run.
+            if (_residentPeakBytes.Count > 0)
+            {
+                _residentPeakBytes.Clear();
+            }
+
             bool shapeChanged = RegisterSessionShapeLocked(modelPath, split);
             if (shapeChanged)
             {
@@ -2411,6 +2474,39 @@ public class OnnxUpscaleEngine(
     }
 
     /// <summary>
+    /// The model input's dtype, remembered per (model path, backend) so the page's plan does not
+    /// rebuild a session to read it. A miss builds a temporary un-cached session: above capacity
+    /// one the default namespace's single slot belongs to the detector and the calibrator, and a
+    /// resident upscaler copy there would double the weights beside the variant cache — which is
+    /// why this path exists only above capacity one. The session is in no cache, so nothing
+    /// evicts it and no inference scope is needed around the metadata read; this method disposes
+    /// it. The answer is the model file's, so the one-time build is paid once per process, not
+    /// per page.
+    /// </summary>
+    private bool ResolveInputIsFp16(string modelPath)
+    {
+        GpuBackend backend = sessionFactory.GetEffectiveBackend();
+        var cacheKey = (modelPath, backend);
+        if (_modelInputFp16.TryGetValue(cacheKey, out bool cached))
+        {
+            return cached;
+        }
+
+        using InferenceSession probeSession = sessionFactory.CreateSession(modelPath);
+        bool isFp16 =
+            probeSession.InputMetadata.TryGetValue("input", out var inputMeta)
+            && inputMeta.ElementType == typeof(Float16);
+
+        if (_modelInputFp16.Count >= ModelUsableCacheCapacity)
+        {
+            _modelInputFp16.Clear();
+        }
+
+        _modelInputFp16[cacheKey] = isFp16;
+        return isFp16;
+    }
+
+    /// <summary>
     /// Whether this model can run on the configured device at this scale, remembered for the
     /// process after the first answer.
     /// <para>
@@ -2478,15 +2574,19 @@ public class OnnxUpscaleEngine(
             usable = await Task.Run(
                 () =>
                 {
-                    // The scope is taken before the fetch so an eviction cannot dispose the session
-                    // between the lookup and the Run below.
-                    using (sessionFactory.EnterInferenceScope())
+                    if (sessionFactory.GetEffectiveSessionCapacity() > 1)
                     {
-                        InferenceSession session = sessionFactory.GetOrCreateSession(modelPath);
-
-                        // The decode is what rejects a broken model, so the probe goes through it. It
-                        // runs on the pages' thread, so the provider's per-thread context for this
-                        // session is the one the pages then reuse instead of a second one.
+                        // Temporary un-cached session, for the dtype probe's reason: above
+                        // capacity one the default namespace's single slot belongs to the
+                        // detector and the calibrator, and a resident upscaler copy there
+                        // would double the model's weights beside the variant cache —
+                        // unaccounted in the budget fallback and evictable by the detector's
+                        // next fetch. The verdict is cached per (model, scale), so the
+                        // one-time rebuild is paid once per verdict, not per page. The probe
+                        // still runs on the single inference thread, so it does not allocate a
+                        // second per-thread provider context on a pool thread; the session
+                        // itself goes away with the probe.
+                        using InferenceSession session = sessionFactory.CreateSession(modelPath);
                         _ = SingleThreadInferenceExecutor.Run(() =>
                             OnnxTiler.UpscaleTile(
                                 CreateProbeTile(ModelProbeTilePixels),
@@ -2497,6 +2597,30 @@ public class OnnxUpscaleEngine(
                                 cancellationToken
                             )
                         );
+                    }
+                    else
+                    {
+                        // The scope is taken before the fetch so an eviction cannot dispose the
+                        // session between the lookup and the Run below.
+                        using (sessionFactory.EnterInferenceScope())
+                        {
+                            InferenceSession session = sessionFactory.GetOrCreateSession(modelPath);
+
+                            // The decode is what rejects a broken model, so the probe goes
+                            // through it. It runs on the pages' thread, so the provider's
+                            // per-thread context for this session is the one the pages then
+                            // reuse instead of a second one.
+                            _ = SingleThreadInferenceExecutor.Run(() =>
+                                OnnxTiler.UpscaleTile(
+                                    CreateProbeTile(ModelProbeTilePixels),
+                                    ModelProbeTilePixels,
+                                    ModelProbeTilePixels,
+                                    scale,
+                                    session,
+                                    cancellationToken
+                                )
+                            );
+                        }
                     }
 
                     return true;

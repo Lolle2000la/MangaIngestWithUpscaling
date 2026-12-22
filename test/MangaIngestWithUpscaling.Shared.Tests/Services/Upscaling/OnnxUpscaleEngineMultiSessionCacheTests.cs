@@ -33,6 +33,13 @@ public class OnnxUpscaleEngineMultiSessionCacheTests : IDisposable
     private const int WiderWidth = 512;
     private const int Scale = 2;
 
+    /// <summary>
+    /// The budget the recording engine's <see cref="OnnxUpscaleEngine.ReadAutoVramBudget"/> seam
+    /// returns when the config does not pin <c>MemoryBudgetBytes</c>: large enough for the tiny
+    /// model that the whole page is a single tile, so the footprint under test is that one grid's.
+    /// </summary>
+    private const long FixedBudget = 4L * 1024 * 1024 * 1024;
+
     private readonly string _tempDir;
 
     public OnnxUpscaleEngineMultiSessionCacheTests()
@@ -259,6 +266,135 @@ public class OnnxUpscaleEngineMultiSessionCacheTests : IDisposable
         Assert.Equal(1, factory.VariantSessionCount);
     }
 
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task Probes_AboveCapacityOne_NeverFetchTheDefaultNamespaceForTheUpscaler()
+    {
+        // Above capacity one the default namespace's single slot belongs to the detector and the
+        // calibrator. Fetching the upscaler through the one-argument path for the dtype or the
+        // usability probe would keep a second copy of the model's weights resident beside the
+        // variants — unaccounted in the budget fallback, and evictable by the detector's next
+        // fetch. The probes must run on temporary un-cached sessions instead: one build per probe
+        // cache entry (per process, not per page), never a resident duplicate.
+        string modelPath = TinyOnnxModel.WriteNearestUpscaler(_tempDir, Scale);
+        var factory = new MultiSessionFactory(modelPath, capacity: 3);
+        var engine = new SeamEngine(
+            factory,
+            Options.Create(new UpscalerConfig { ModelsDirectory = _tempDir, UseCPU = true }),
+            Substitute.For<IDeviceMemoryCalibrator>(),
+            NullLogger<OnnxUpscaleEngine>.Instance
+        );
+
+        await RunPageAsync(engine, "1.webp", Width, Height);
+        await RunPageAsync(engine, "2.webp", Width, Height); // same shape: the variant is reused
+
+        // The one-argument fetch was never taken for the upscaler…
+        Assert.Equal(0, factory.DefaultNamespaceFetches);
+        // …and the probes' temporary sessions were built: one dtype probe and one usability probe
+        // on page 1; page 2 hits both caches and builds nothing.
+        Assert.Equal(2, factory.UncachedSessions.Count);
+        // The page itself ran on the variant cache alone, and the second page reused it.
+        Assert.Equal(1, factory.VariantSessionCount);
+        Assert.Equal(2, factory.Acquisitions.Count);
+        Assert.False(factory.Acquisitions[1].Created);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task ProbePaths_AtCapacityOne_KeepFetchingTheDefaultNamespaceSession()
+    {
+        // At capacity one the probes keep the sequence they were written with: the dtype probe,
+        // the usability probe and the page's own fetch all go through the one-argument
+        // GetOrCreateSession inside an inference scope, on the same default-namespace session.
+        // The temporary-session probe paths exist only above capacity one, where a resident
+        // duplicate would actually cost memory — they must not leak into this path.
+        string modelPath = TinyOnnxModel.WriteNearestUpscaler(_tempDir, Scale);
+        var factory = new MultiSessionFactory(modelPath, capacity: 1);
+        var engine = new SeamEngine(
+            factory,
+            Options.Create(new UpscalerConfig { ModelsDirectory = _tempDir, UseCPU = true }),
+            Substitute.For<IDeviceMemoryCalibrator>(),
+            NullLogger<OnnxUpscaleEngine>.Instance
+        );
+
+        await RunPageAsync(engine, "1.webp", Width, Height);
+
+        // One fetch each for the dtype probe, the usability probe and the page's session.
+        Assert.Equal(3, factory.DefaultNamespaceFetches);
+        Assert.Empty(factory.UncachedSessions);
+        Assert.Equal(0, factory.VariantSessionCount);
+        Assert.Empty(factory.Acquisitions);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task StaleVariantFigure_IsDropped_WhenTheFactoryEvictsTheSessionOnItsOwn()
+    {
+        // The budget fallback discounts the sum of the predicted peaks of every variant the
+        // engine has run and the factory still holds. The factory can drop a variant between
+        // pages — an LRU eviction, a demotion flush — without the engine seeing it; a figure
+        // left behind for it would keep being charged and over-discount the budget the other
+        // tenants are entitled to. Page 1 runs shape A, page 2 shape B (both resident), the
+        // factory evicts A on its own, and page 3's budget read must discount B's figure alone —
+        // not A's plus B's.
+        string modelPath = TinyOnnxModel.WriteNearestUpscaler(_tempDir, Scale);
+        var factory = new MultiSessionFactory(modelPath, capacity: 3);
+        var engine = new SeamEngine(
+            factory,
+            Options.Create(new UpscalerConfig { ModelsDirectory = _tempDir, UseCPU = true }),
+            Substitute.For<IDeviceMemoryCalibrator>(),
+            NullLogger<OnnxUpscaleEngine>.Instance
+        );
+
+        long peakA = ExpectedFootprint(modelPath, Width, Height);
+        long peakB = ExpectedFootprint(modelPath, WiderWidth, Height);
+        Assert.True(peakA > 0, "the predicted peak must be positive for the sum to over-discount");
+        Assert.True(peakB > 0);
+
+        await RunPageAsync(engine, "1.webp", Width, Height); // shape A resident
+        await RunPageAsync(engine, "2.webp", WiderWidth, Height); // shape B resident
+        string variantA = factory.Acquisitions[0].Variant;
+        factory.EvictResidentVariant(variantA); // the factory's own decision, unseen by the engine
+        await RunPageAsync(engine, "3.webp", Width, Height); // shape A again
+
+        // One budget read per page. Page 1 holds nothing yet; page 2 discounts A alone; page 3
+        // must discount B alone — A's figure is stale the moment the factory evicted it. Without
+        // the reconciliation the sum would charge A's grid too (peakA + peakB), which is what
+        // this pins down.
+        Assert.Equal(3, engine.OwnSessionBytesSeen.Count);
+        Assert.Equal(0, engine.OwnSessionBytesSeen[0]);
+        Assert.Equal(peakA, engine.OwnSessionBytesSeen[1]);
+        Assert.Equal(peakB, engine.OwnSessionBytesSeen[2]);
+    }
+
+    /// <summary>
+    /// The predicted peak the engine records for the grid a page of the given size runs: the
+    /// planner's split for that page, recomputed here from the same inputs so the test pins the
+    /// figure rather than "something positive" — a discount built from the wrong grid would size
+    /// the next page against the wrong memory.
+    /// </summary>
+    private static long ExpectedFootprint(string modelPath, int width, int height)
+    {
+        long modelSizeBytes = new FileInfo(modelPath).Length;
+        OnnxTiler.TileSplit split = OnnxTiler.PlanTileSplit(
+            width,
+            height,
+            Scale,
+            modelPath,
+            FixedBudget,
+            modelSizeBytes,
+            IsFp16(modelPath)
+        );
+
+        return OnnxTiler.PredictTilePeakBytes(
+            split,
+            Scale,
+            modelPath,
+            modelSizeBytes,
+            IsFp16(modelPath)
+        );
+    }
+
     private async Task RunPageAsync(
         OnnxUpscaleEngine engine,
         string outputName,
@@ -304,18 +440,24 @@ public class OnnxUpscaleEngineMultiSessionCacheTests : IDisposable
     }
 
     /// <summary>
-    /// A factory double with a variant dimension: sessions are keyed by variant (the engine's
-    /// <see cref="SessionKey.ForUpscale"/> strings) and the one-argument path keeps a separate
+    /// A factory double with a variant dimension: sessions are keyed by (model full path, variant)
+    /// — the same composite the real factory keys its cache with, normalized with
+    /// <see cref="Path.GetFullPath"/> the same way — and the one-argument path keeps a separate
     /// default-namespace entry, mirroring the real factory's split. Records every acquisition so
-    /// the tests can pin which variant a page ran under and whether it was fresh.
+    /// the tests can pin which variant a page ran under and whether it was fresh, every
+    /// one-argument fetch so a probe test can prove the default namespace was left alone above
+    /// capacity one, and every un-cached session so a probe test can count the temporary sessions
+    /// the engine builds for its probes there.
     /// </summary>
     private sealed class MultiSessionFactory(string modelPath, int capacity) : IOnnxSessionFactory
     {
         private const string DefaultVariant = "__default__";
         private readonly Lock _lock = new();
-        private readonly Dictionary<string, InferenceSession> _sessions = new(
-            StringComparer.Ordinal
-        );
+
+        private readonly Dictionary<
+            (string ModelPath, string Variant),
+            InferenceSession
+        > _sessions = new();
 
         /// <summary>Every <see cref="AcquireSession"/> call, in order.</summary>
         public List<(
@@ -330,6 +472,12 @@ public class OnnxUpscaleEngineMultiSessionCacheTests : IDisposable
         /// <summary>How often the synchronous flush ran.</summary>
         public int ReleaseCalls { get; private set; }
 
+        /// <summary>How often the one-argument <see cref="GetOrCreateSession"/> was called.</summary>
+        public int DefaultNamespaceFetches { get; private set; }
+
+        /// <summary>Every session <see cref="CreateSession"/> handed out, in order.</summary>
+        public List<InferenceSession> UncachedSessions { get; } = [];
+
         /// <summary>How many variant (upscale-namespace) sessions are resident.</summary>
         public int VariantSessionCount
         {
@@ -337,13 +485,20 @@ public class OnnxUpscaleEngineMultiSessionCacheTests : IDisposable
             {
                 lock (_lock)
                 {
-                    return _sessions.Keys.Count(key => key != DefaultVariant);
+                    return _sessions.Keys.Count(key => key.Variant != DefaultVariant);
                 }
             }
         }
 
-        public InferenceSession GetOrCreateSession(string modelPath) =>
-            GetOrCreateSessionCore(modelPath, DefaultVariant);
+        public InferenceSession GetOrCreateSession(string modelPath)
+        {
+            lock (_lock)
+            {
+                DefaultNamespaceFetches++;
+            }
+
+            return GetOrCreateSessionCore(modelPath, DefaultVariant);
+        }
 
         public InferenceSession GetOrCreateSession(string modelPath, string variant) =>
             GetOrCreateSessionCore(modelPath, variant);
@@ -353,7 +508,8 @@ public class OnnxUpscaleEngineMultiSessionCacheTests : IDisposable
             string key = variant ?? DefaultVariant;
             lock (_lock)
             {
-                bool created = !_sessions.ContainsKey(key);
+                (string ModelPath, string Variant) cacheKey = (Path.GetFullPath(modelPath), key);
+                bool created = !_sessions.ContainsKey(cacheKey);
                 InferenceSession session = GetOrCreateSessionCore(modelPath, key);
                 Acquisitions.Add((key, created, session));
                 return new SessionLease(session, created, static () => { });
@@ -362,15 +518,53 @@ public class OnnxUpscaleEngineMultiSessionCacheTests : IDisposable
 
         public int GetEffectiveSessionCapacity() => capacity;
 
-        public IReadOnlyList<string> GetResidentUpscaleSessionVariants()
+        public IReadOnlyList<(string ModelPath, string Variant)> GetResidentUpscaleSessionVariants()
         {
             lock (_lock)
             {
-                return _sessions.Keys.Where(key => key != DefaultVariant).ToList();
+                return
+                [
+                    .. _sessions
+                        .Keys.Where(key => key.Variant != DefaultVariant)
+                        .Select(key => (key.ModelPath, key.Variant)),
+                ];
             }
         }
 
-        public InferenceSession CreateSession(string modelPath) => new(modelPath);
+        public InferenceSession CreateSession(string modelPath)
+        {
+            InferenceSession session = new(modelPath);
+            lock (_lock)
+            {
+                UncachedSessions.Add(session);
+            }
+
+            return session;
+        }
+
+        /// <summary>
+        /// Drops one resident variant the way the factory's own LRU does — the session leaves the
+        /// cache (and is disposed) without the engine seeing it — so a test can pin that the
+        /// engine's budget figures are reconciled against the factory's resident state instead of
+        /// accumulating across evictions.
+        /// </summary>
+        public void EvictResidentVariant(string variant)
+        {
+            lock (_lock)
+            {
+                List<(string ModelPath, string Variant)> evicted =
+                [
+                    .. _sessions.Keys.Where(key => key.Variant == variant),
+                ];
+                foreach ((string ModelPath, string Variant) key in evicted)
+                {
+                    InferenceSession session = _sessions[key];
+                    _sessions.Remove(key);
+                    session.Dispose();
+                    Disposed.Add(session);
+                }
+            }
+        }
 
         public void InvalidateSession(string modelPath)
         {
@@ -406,10 +600,14 @@ public class OnnxUpscaleEngineMultiSessionCacheTests : IDisposable
         {
             lock (_lock)
             {
-                if (!_sessions.TryGetValue(variant, out InferenceSession? session))
+                (string ModelPath, string Variant) cacheKey = (
+                    Path.GetFullPath(modelPath),
+                    variant
+                );
+                if (!_sessions.TryGetValue(cacheKey, out InferenceSession? session))
                 {
                     session = new InferenceSession(modelPath);
-                    _sessions[variant] = session;
+                    _sessions[cacheKey] = session;
                 }
 
                 return session;
@@ -449,11 +647,28 @@ public class OnnxUpscaleEngineMultiSessionCacheTests : IDisposable
     {
         public Queue<long> ProcessReadings { get; } = new();
 
+        /// <summary>
+        /// Every discount the engine asked the budget to apply, in order. Empty while the config
+        /// pins <c>MemoryBudgetBytes</c> — an explicit budget is the operator's own number and is
+        /// never discounted.
+        /// </summary>
+        public List<long> OwnSessionBytesSeen { get; } = [];
+
         public Exception? TilerFault { get; init; }
 
         public int TilerFaultsLeft { get; set; }
 
         public int TilerFaultsThrown { get; private set; }
+
+        protected internal override long ReadAutoVramBudget(int deviceId, long ownSessionBytes)
+        {
+            lock (OwnSessionBytesSeen)
+            {
+                OwnSessionBytesSeen.Add(ownSessionBytes);
+            }
+
+            return FixedBudget;
+        }
 
         protected internal override long? ReadProcessMemoryBytes(int deviceId)
         {

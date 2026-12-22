@@ -742,7 +742,18 @@ public class OnnxSessionFactoryTests : IDisposable
             b = factory.AcquireSession(modelPath, "v2");
             c = factory.AcquireSession(modelPath, "v3");
 
-            Assert.Equal(3, factory.GetResidentUpscaleSessionVariants().Count);
+            // The resident report is keyed by (model full path, variant): the engine accounts
+            // every model's figures separately, so a variant-only report — or one that dropped
+            // the model path — would let two models' sessions collide in its books.
+            Assert.Equivalent(
+                new[]
+                {
+                    (Path.GetFullPath(modelPath), "v1"),
+                    (Path.GetFullPath(modelPath), "v2"),
+                    (Path.GetFullPath(modelPath), "v3"),
+                },
+                factory.GetResidentUpscaleSessionVariants()
+            );
             Assert.False(IsDisposed(a.Session));
             Assert.False(IsDisposed(b.Session));
             Assert.False(IsDisposed(c.Session));

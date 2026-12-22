@@ -452,14 +452,14 @@ public sealed class OnnxSessionFactory(
     }
 
     /// <inheritdoc />
-    public IReadOnlyList<string> GetResidentUpscaleSessionVariants()
+    public IReadOnlyList<(string ModelPath, string Variant)> GetResidentUpscaleSessionVariants()
     {
         lock (_lock)
         {
             if (_disposed)
                 return [];
 
-            return [.. _upscaleSessions.Entries.Keys.Select(key => key.Variant)];
+            return [.. _upscaleSessions.Entries.Keys.Select(key => (key.ModelPath, key.Variant))];
         }
     }
 

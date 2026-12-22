@@ -201,16 +201,18 @@ public interface IOnnxSessionFactory : IDisposable
     int GetEffectiveSessionCapacity() => 1;
 
     /// <summary>
-    /// The variant keys currently resident in the upscale namespace, in no particular order. The
-    /// engine discounts its budget fallback against the predicted footprint of every resident
-    /// session, so it needs to know which variants the cache still holds.
+    /// The (model full path, variant) keys currently resident in the upscale namespace, in no
+    /// particular order. The engine discounts its budget fallback against the predicted footprint
+    /// of every resident session, so it needs to know which variants the cache still holds — and
+    /// which model each belongs to: the same variant string can be resident for two models, and
+    /// the engine accounts for their figures separately and prunes them separately.
     /// <para>
     /// The default implementation reports nothing, which the engine reads as "no variant is
     /// resident": its per-variant figures are then dropped and the fallback discount falls back
     /// to the last grid's figures, as it did before multi-session caching existed.
     /// </para>
     /// </summary>
-    IReadOnlyList<string> GetResidentUpscaleSessionVariants() => [];
+    IReadOnlyList<(string ModelPath, string Variant)> GetResidentUpscaleSessionVariants() => [];
 
     private sealed class NullInferenceScope : IDisposable
     {

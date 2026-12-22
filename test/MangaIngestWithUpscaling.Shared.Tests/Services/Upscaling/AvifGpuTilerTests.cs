@@ -347,7 +347,10 @@ public class AvifGpuTilerTests : IDisposable
         Assert.False(preEncoded);
         Assert.Equal(0.0, stats.GpuMs);
         Assert.Equal(1, accumulator.DownloadCalls);
-        Assert.Equal((64, 64), accumulator.LastDownloadSize);
+        // The accumulator's page is in output pixels (64x64 at scale 2 is a 128x128 page, the
+        // size the descriptor sized it with), and the native download contract sizes the host
+        // buffer page_width*page_height*3 — so the fallback must ask for the scaled page.
+        Assert.Equal((128, 128), accumulator.LastDownloadSize);
         Assert.Equal(1, accumulator.DisposeCalls);
     }
 
