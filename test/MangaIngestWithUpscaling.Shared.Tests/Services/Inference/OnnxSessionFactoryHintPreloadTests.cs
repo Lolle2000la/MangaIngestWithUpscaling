@@ -833,24 +833,29 @@ public class OnnxSessionFactoryHintPreloadTests : IDisposable
         );
 
         // SessionLease's inference scope is thread-affine (ReaderWriterLockSlim), so acquiring
-        // and disposing the lease must happen on the same thread.
+        // and disposing the lease must happen on the same thread. Start the foreground acquire only
+        // after the preload is blocked inside its creator: if the foreground won scheduling it would
+        // build and cache the key first, the preload would correctly see the key resident and return
+        // false without entering the override, and `entered` would never be set.
         InferenceSession? acquiredSession = null;
         bool acquiredCreated = false;
-        Task foreground = Task.Run(
-            () =>
-            {
-                using SessionLease lease = factory.AcquireSession(modelPath, "v1");
-                acquiredSession = lease.Session;
-                acquiredCreated = lease.Created;
-                acquiredGate.Set();
-                releaseAcquired.Wait(TestContext.Current.CancellationToken);
-            },
-            TestContext.Current.CancellationToken
-        );
+        Task? foreground = null;
         try
         {
             Assert.True(
                 entered.Wait(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken)
+            );
+
+            foreground = Task.Run(
+                () =>
+                {
+                    using SessionLease lease = factory.AcquireSession(modelPath, "v1");
+                    acquiredSession = lease.Session;
+                    acquiredCreated = lease.Created;
+                    acquiredGate.Set();
+                    releaseAcquired.Wait(TestContext.Current.CancellationToken);
+                },
+                TestContext.Current.CancellationToken
             );
 
             // The foreground acquire must finish while the preload is still blocked in its
@@ -892,10 +897,14 @@ public class OnnxSessionFactoryHintPreloadTests : IDisposable
         {
             release.Set();
             releaseAcquired.Set();
-            await foreground.WaitAsync(
-                TimeSpan.FromSeconds(10),
-                TestContext.Current.CancellationToken
-            );
+            if (foreground is not null)
+            {
+                await foreground.WaitAsync(
+                    TimeSpan.FromSeconds(10),
+                    TestContext.Current.CancellationToken
+                );
+            }
+
             await preload.WaitAsync(
                 TimeSpan.FromSeconds(10),
                 TestContext.Current.CancellationToken
