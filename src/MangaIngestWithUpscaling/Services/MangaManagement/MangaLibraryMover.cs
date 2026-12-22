@@ -446,21 +446,12 @@ public class MangaLibraryMover(
             indexWorkspace.CreateFreshLoaderAdapter(
                 targetOriginalsSlot,
                 LibraryRootSet.Create(LibraryMutationValidation.ConfiguredRoots(targetLibrary)),
-                async ct =>
-                {
-                    OriginalArchiveIndex reloaded = await OriginalArchiveIndex.LoadForLibraryAsync(
-                        dbContext,
+                ct =>
+                    ReloadTargetOriginalsWithMovedEntriesAsync(
                         targetLibrary,
+                        movedTargetEntries,
                         ct
-                    );
-                    OriginalArchiveEntry[] movedSoFar = movedTargetEntries.ToArray();
-                    if (!reloaded.IsComplete || reloaded.IsStale || movedSoFar.Length == 0)
-                    {
-                        return reloaded;
-                    }
-
-                    return reloaded.WithEntries(reloaded.Entries.Concat(movedSoFar));
-                }
+                    )
             );
         try
         {
@@ -666,6 +657,52 @@ public class MangaLibraryMover(
                 )
             );
         }
+    }
+
+    /// <summary>
+    ///     Reloads the target library's original archive index after the workspace dropped its
+    ///     slot, and folds the chapter targets moved so far into the reloaded snapshot with
+    ///     per-chapter deltas instead of a whole-set rebuild. The database rows are unchanged
+    ///     until the final save, so the reload observes the pre-move rows and the folded deltas
+    ///     are what make the committed moves visible to the boundary. The reload runs under the
+    ///     boundary's held library gate, so a delta can only refuse when a moved path can no
+    ///     longer be resolved; that fails closed by returning the reloaded snapshot invalidated,
+    ///     which the workspace/boundary validation refuses rather than evaluating without the
+    ///     moved entries.
+    /// </summary>
+    internal async Task<OriginalArchiveIndex> ReloadTargetOriginalsWithMovedEntriesAsync(
+        Library targetLibrary,
+        IReadOnlyList<OriginalArchiveEntry> movedSoFar,
+        CancellationToken cancellationToken
+    )
+    {
+        OriginalArchiveIndex reloaded = await OriginalArchiveIndex.LoadForLibraryAsync(
+            dbContext,
+            targetLibrary,
+            cancellationToken
+        );
+        if (!reloaded.IsComplete || reloaded.IsStale || movedSoFar.Count == 0)
+        {
+            return reloaded;
+        }
+
+        OriginalArchiveIndex? folded = reloaded;
+        foreach (OriginalArchiveEntry moved in movedSoFar)
+        {
+            folded = folded?.TryAddChapterPaths(moved.ChapterId, [moved.Path]);
+            if (folded is null)
+            {
+                break;
+            }
+        }
+
+        if (folded is null)
+        {
+            reloaded.Invalidate();
+            return reloaded;
+        }
+
+        return folded;
     }
 
     private async Task RollBackMovesAsync(

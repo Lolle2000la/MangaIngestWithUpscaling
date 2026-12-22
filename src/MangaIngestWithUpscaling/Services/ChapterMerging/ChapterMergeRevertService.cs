@@ -284,9 +284,10 @@ public class ChapterMergeRevertService(
             if (replacedChapterIds.Count > 0)
             {
                 // Drop the replaced chapters' entries with per-chapter deltas instead of
-                // rebuilding the whole entry set. A delta that refuses (stale snapshot, missing
-                // library metadata or an unresolvable path) falls back to the full rebuild,
-                // exactly as before.
+                // rebuilding the whole entry set. The held-gate session index is complete,
+                // current and metadata-backed, so a delta can only refuse on an unusable
+                // snapshot; a whole-set rebuild of such a snapshot would carry the same
+                // defect, so the revert fails closed before any part is restored.
                 OriginalArchiveIndex? deltaIndex = protectedOriginals;
                 foreach (int replacedChapterId in replacedChapterIds)
                 {
@@ -298,10 +299,8 @@ public class ChapterMergeRevertService(
                 }
 
                 restoreGuardIndex = deltaIndex
-                    ?? protectedOriginals.WithEntries(
-                        protectedOriginals.Entries.Where(entry =>
-                            !replacedChapterIds.Contains(entry.ChapterId)
-                        )
+                    ?? throw new InvalidOperationException(
+                        $"Refusing to revert merged chapter {chapter.FileName}: the replaced chapters' original archive entries could not be dropped from the held-gate index snapshot. The revert was aborted before any part was restored."
                     );
             }
 
@@ -1192,19 +1191,18 @@ public class ChapterMergeRevertService(
         // Restored originals are not saved yet, so make them visible to the protected-original
         // validation for the upscaled restore pass (for example an upscaled part symlinked to the
         // newly restored original must still be refused). Append them to the chapter's entries
-        // with a delta instead of rebuilding the whole entry set; a delta that refuses (stale
-        // snapshot, missing library metadata or an unresolvable pending path) falls back to the
-        // full rebuild, exactly as before.
-        var pendingEntries = restoredNormalPartPaths
-            .Select(path => new OriginalArchiveEntry(chapter.Id, path))
-            .ToList();
+        // with a delta instead of rebuilding the whole entry set. A delta that refuses (stale
+        // snapshot, missing library metadata or an unresolvable pending path) means the guard
+        // cannot see every path this pass is about to write, so the revert fails closed instead
+        // of rebuilding a snapshot that would carry the same defect.
         IReadOnlyList<string> pendingPaths = restoredNormalPartPaths.ToList();
-        OriginalArchiveIndex? pendingDelta = protectedOriginals.TryAddChapterPaths(
+        OriginalArchiveIndex upscaledGuardIndex = protectedOriginals.TryAddChapterPaths(
             chapter.Id,
             pendingPaths
-        );
-        OriginalArchiveIndex upscaledGuardIndex = pendingDelta
-            ?? protectedOriginals.WithEntries(protectedOriginals.Entries.Concat(pendingEntries));
+        )
+            ?? throw new InvalidOperationException(
+                $"Refusing to restore upscaled parts for merged chapter {chapter.FileName}: a pending restored part path could not be made visible to the protected-original guard. The revert was aborted before any upscaled part was written."
+            );
         Func<CancellationToken, Task<OriginalArchiveIndex>> reloadWithPending = async ct =>
         {
             OriginalArchiveIndex fresh = await OriginalArchiveIndex.LoadForLibraryAsync(
@@ -1214,7 +1212,9 @@ public class ChapterMergeRevertService(
             );
             return (
                 fresh.TryAddChapterPaths(chapter.Id, pendingPaths)
-                ?? fresh.WithEntries(fresh.Entries.Concat(pendingEntries))
+                ?? throw new InvalidOperationException(
+                    $"Refusing to reload the protected-original guard with the pending restored part paths for merged chapter {chapter.FileName}: the fresh original archive index is unusable or a pending restored part path cannot be resolved under the held library gate."
+                )
             );
         };
 

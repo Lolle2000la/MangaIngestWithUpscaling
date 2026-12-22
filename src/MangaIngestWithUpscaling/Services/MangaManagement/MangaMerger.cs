@@ -549,6 +549,13 @@ public class MangaMerger(
             // merge commit's single publication is still the only version change (true for the
             // first operation; a later operation's settlement fails closed and its first chapter
             // acquisition simply reloads).
+            //
+            // This WithEntries is an intentional structural whole-set SEED, not a migratable
+            // delta fallback: a same-library merge must protect the UNION of two independently
+            // growing entry lists (source + shared target), which no per-chapter delta can
+            // express because neither list is a bounded chapter delta of the other. It runs once
+            // per operation (not per chapter) and is enumerated in the WithEntries architecture
+            // guard's allowed call sites.
             if (
                 operation.ChapterMoves.Count > 0
                 && sourceLibrary is not null
@@ -941,6 +948,12 @@ public class MangaMerger(
     ///     versions and library metadata. Keeping the loaded metadata is what lets a later
     ///     workspace settlement apply O(changed-chapter) deltas instead of rebuilding the entry
     ///     set. A stale/incomplete live load or missing versions fail closed.
+    ///     The trailing <c>WithEntries</c> is an intentional structural whole-set rebuild, not a
+    ///     migratable delta fallback: the merge's committed entry list replaces the database-derived
+    ///     entry set wholesale (post-move paths across many chapters at once), which no bounded
+    ///     per-chapter delta can express; the live load contributes the current stamp and library
+    ///     metadata and the rebuild splices the caller's list into it. This call site is enumerated
+    ///     in the WithEntries architecture guard's allowed list.
     /// </summary>
     private FreshOriginalArchiveIndexLoader CreateFreshSnapshotLoader(
         Library library,

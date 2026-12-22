@@ -8,9 +8,10 @@ namespace MangaIngestWithUpscaling.Tests.Architecture;
 /// the journal/root scan caches stay probe-free (they read the coordinator's generations
 /// instead of re-resolving gate keys), path-resolution memoization stays build-scoped
 /// (no static/global <see cref="PathResolutionContext"/> cache), the upscaled chapter helper
-/// keeps its clone-swap instead of falling back to full entry rebuilds, and the integrity
+/// keeps its clone-swap instead of falling back to full entry rebuilds, the integrity
 /// scan keeps one shared per-root <c>LibraryDirectoryIndex</c> instead of duplicate
-/// filename-map views.
+/// filename-map views, and production <c>WithEntries</c> whole-set rebuilds stay confined
+/// to the enumerated structural call sites.
 /// </summary>
 public class LibraryIndexAndGateArchitectureGuardTests
 {
@@ -22,6 +23,34 @@ public class LibraryIndexAndGateArchitectureGuardTests
         "src/MangaIngestWithUpscaling.Shared/Helpers/PhysicalPathResolver.cs";
     private const string UpscaledChapterFileHelperRelativePath =
         "src/MangaIngestWithUpscaling/Services/MetadataHandling/UpscaledChapterFileHelper.cs";
+
+    /// <summary>
+    ///     Production directories scanned for <c>WithEntries</c> call sites. Tests are not
+    ///     production code and keep using the rebuild helper freely.
+    /// </summary>
+    private static readonly string[] ProductionScanDirectories = ["src", "tools"];
+
+    /// <summary>
+    ///     The only production call sites allowed to rebuild a whole <c>OriginalArchiveIndex</c>
+    ///     entry set with <c>WithEntries</c>. Every other production flow must drop, fold or
+    ///     re-stamp its entries through the delta helpers, a clone/composite or a fail-closed
+    ///     drop/reload, because a whole-set rebuild re-resolves and re-indexes the library.
+    ///     Adding a call site here is a deliberate architectural decision that must be justified
+    ///     in the code comment and in docs/LIBRARY_INDEX_SCAN_AND_GATE_ARCHITECTURE.md.
+    /// </summary>
+    private static readonly (
+        string RelativePath,
+        int ExpectedCallSites
+    )[] AllowedWithEntriesCallSites =
+    [
+        (
+            // Same-library structural source seed (union of two growing entry lists) and the
+            // fresh-snapshot loader (committed post-move entry list replacing the DB-derived set
+            // wholesale) — both documented at the call site as intentional whole-set rebuilds.
+            "src/MangaIngestWithUpscaling/Services/MangaManagement/MangaMerger.cs",
+            2
+        ),
+    ];
 
     /// <summary>
     /// The scan-wide journal/root caches resolve each root's gate keys once and then compare
@@ -194,6 +223,86 @@ public class LibraryIndexAndGateArchitectureGuardTests
             "LibraryScanCache must declare its single shared per-root filename map as "
                 + "ConcurrentDictionary<string, LibraryDirectoryIndex> _rootFilenameIndexes"
         );
+    }
+
+    /// <summary>
+    ///     Production <c>WithEntries</c> whole-set rebuilds are confined to the enumerated
+    ///     structural call sites: every other production flow migrates its entries through the
+    ///     delta helpers, a clone/composite or a fail-closed drop/reload. A new call site (or a
+    ///     new call inside an allowed file) fails here until it is added to the allowlist with a
+    ///     documented rationale, which keeps the library-index consolidation from regressing.
+    /// </summary>
+    [Fact]
+    public void ProductionWithEntriesCallSites_MatchTheAllowedList()
+    {
+        string repositoryRoot = FindRepositoryRoot();
+        var actual = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (string scanDirectory in ProductionScanDirectories)
+        {
+            string fullScanDirectory = Path.Combine(repositoryRoot, scanDirectory);
+            if (!Directory.Exists(fullScanDirectory))
+            {
+                continue;
+            }
+
+            foreach (
+                string file in Directory.EnumerateFiles(
+                    fullScanDirectory,
+                    "*.cs",
+                    SearchOption.AllDirectories
+                )
+            )
+            {
+                int count = CountOccurrences(File.ReadAllText(file), ".WithEntries(");
+                if (count > 0)
+                {
+                    string relativePath = Path.GetRelativePath(repositoryRoot, file)
+                        .Replace('\\', '/');
+                    actual[relativePath] = count;
+                }
+            }
+        }
+
+        foreach ((string relativePath, int expectedCallSites) in AllowedWithEntriesCallSites)
+        {
+            Assert.True(
+                actual.TryGetValue(relativePath, out int observedCallSites),
+                $"allowed WithEntries call site {relativePath} no longer calls WithEntries; "
+                    + "remove it from the allowlist"
+            );
+            Assert.True(
+                expectedCallSites == observedCallSites,
+                $"WithEntries call sites in {relativePath} changed from {expectedCallSites} to "
+                    + $"{observedCallSites}; a new whole-set rebuild must be justified at the call "
+                    + "site and added to the allowlist deliberately"
+            );
+        }
+
+        foreach ((string relativePath, int observedCallSites) in actual)
+        {
+            Assert.True(
+                Array.Exists(AllowedWithEntriesCallSites, allowed =>
+                    allowed.RelativePath == relativePath
+                ),
+                $"{relativePath} calls WithEntries {observedCallSites} time(s) but is not on the "
+                    + "allowed whole-set-rebuild list; migrate it to a delta helper, a "
+                    + "clone/composite or a fail-closed drop/reload instead of rebuilding the "
+                    + "whole entry set"
+            );
+        }
+    }
+
+    private static int CountOccurrences(string text, string value)
+    {
+        int count = 0;
+        int index = 0;
+        while ((index = text.IndexOf(value, index, StringComparison.Ordinal)) >= 0)
+        {
+            count++;
+            index += value.Length;
+        }
+
+        return count;
     }
 
     private static string ReadSource(string repositoryRoot, string relativePath)
