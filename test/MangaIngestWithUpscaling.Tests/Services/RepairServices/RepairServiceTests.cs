@@ -769,6 +769,188 @@ public class RepairServiceTests
         }
     }
 
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task MergeRepairResults_StagesRepairArchiveWithoutHoldingLibraryGate_ThenPublishesUnderIt()
+    {
+        // The expensive ZIP build runs under the chapter gate only; the library gate is acquired
+        // afterwards for the short revalidate/mark/commit/publish window. While an external writer
+        // holds the library gate, the staged sibling temp must appear (build done) without the
+        // merge completing, and the chapter gate must be free — waiting for the library gate
+        // never holds the chapter gate.
+        string workDir = Directory.CreateTempSubdirectory("repair-staging-work-").FullName;
+        string upscaledDir = Directory.CreateTempSubdirectory("repair-staging-upscaled-").FullName;
+        string destDir = Directory.CreateTempSubdirectory("repair-staging-dest-").FullName;
+        try
+        {
+            string destination = Path.Combine(destDir, "Chapter 1.cbz");
+            File.WriteAllText(destination, "stale");
+            File.WriteAllBytes(Path.Combine(upscaledDir, "001.png"), [1, 2, 3]);
+            var context = new RepairContext
+            {
+                WorkDirectory = workDir,
+                UpscaledDirectory = upscaledDir,
+                MissingPagesCbz = string.Empty,
+                UpscaledMissingCbz = string.Empty,
+                HasMissingPages = false,
+            };
+            string?[] roots = [destDir];
+            OriginalArchiveIndex index = ChapterMergeMutationTestSupport.VersionedIndex([], roots);
+            long versionBefore = MutationGateTestSupport.Version(roots);
+            var service = new RepairService(new GenericFileSystem());
+
+            using LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
+                roots,
+                TestContext.Current.CancellationToken
+            );
+            Task merge = Task.Run(
+                () =>
+                    service.MergeRepairResults(
+                        context,
+                        destination,
+                        Substitute.For<ILogger>(),
+                        index,
+                        ownerChapterId: 7,
+                        libraryRoots: roots
+                    ),
+                TestContext.Current.CancellationToken
+            );
+
+            await WaitForStagedBuildAsync(
+                destDir,
+                destination,
+                TestContext.Current.CancellationToken
+            );
+
+            // The build finished while the external writer still holds the library gate: the
+            // merge is parked on the library-gate wait and the destination is untouched.
+            Assert.False(merge.IsCompleted);
+            Assert.Equal("stale", File.ReadAllText(destination));
+
+            held.Dispose();
+            await merge.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+
+            Assert.Equal(
+                versionBefore + ChapterMergeMutationTestSupport.VersionIncrement(roots),
+                MutationGateTestSupport.Version(roots)
+            );
+            Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(destDir));
+            using var archive = ZipFile.OpenRead(destination);
+            Assert.Contains(archive.Entries, e => e.Name == "001.png");
+            Assert.Empty(Directory.GetFiles(destDir, "*.tmp"));
+        }
+        finally
+        {
+            Directory.Delete(workDir, recursive: true);
+            Directory.Delete(upscaledDir, recursive: true);
+            Directory.Delete(destDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task MergeRepairResults_WhenDestinationChangesDuringStaging_RefusesWithoutOverwriting()
+    {
+        // The destination fingerprint captured under the staging gate is revalidated under the
+        // publish gates; a same-length rewrite that lands between staging and publishing must
+        // fail closed instead of overwriting the concurrent writer's bytes with the staged
+        // repair.
+        string workDir = Directory.CreateTempSubdirectory("repair-swap-work-").FullName;
+        string upscaledDir = Directory.CreateTempSubdirectory("repair-swap-upscaled-").FullName;
+        string destDir = Directory.CreateTempSubdirectory("repair-swap-dest-").FullName;
+        try
+        {
+            string destination = Path.Combine(destDir, "Chapter 1.cbz");
+            File.WriteAllText(destination, "stale");
+            File.WriteAllBytes(Path.Combine(upscaledDir, "001.png"), [1, 2, 3]);
+            var context = new RepairContext
+            {
+                WorkDirectory = workDir,
+                UpscaledDirectory = upscaledDir,
+                MissingPagesCbz = string.Empty,
+                UpscaledMissingCbz = string.Empty,
+                HasMissingPages = false,
+            };
+            string?[] roots = [destDir];
+            OriginalArchiveIndex index = ChapterMergeMutationTestSupport.VersionedIndex([], roots);
+            long versionBefore = MutationGateTestSupport.Version(roots);
+            var service = new RepairService(new GenericFileSystem());
+
+            using LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(
+                roots,
+                TestContext.Current.CancellationToken
+            );
+            Task merge = Task.Run(
+                () =>
+                    service.MergeRepairResults(
+                        context,
+                        destination,
+                        Substitute.For<ILogger>(),
+                        index,
+                        ownerChapterId: 7,
+                        libraryRoots: roots
+                    ),
+                TestContext.Current.CancellationToken
+            );
+
+            await WaitForStagedBuildAsync(
+                destDir,
+                destination,
+                TestContext.Current.CancellationToken
+            );
+
+            // Same length, different bytes: the sampled fingerprint (not just the length) has to
+            // catch the concurrent rewrite between staging and publishing.
+            byte[] concurrentBytes = "OTHER"u8.ToArray();
+            File.WriteAllBytes(destination, concurrentBytes);
+
+            held.Dispose();
+            IOException error = await Assert.ThrowsAsync<IOException>(async () => await merge);
+
+            Assert.Contains("changed between staging and publishing", error.Message);
+            // Refused before the mark: the externally written destination is preserved, no
+            // version is published and the staged temp is reclaimed.
+            Assert.Equal(concurrentBytes, File.ReadAllBytes(destination));
+            Assert.Equal(versionBefore, MutationGateTestSupport.Version(roots));
+            Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(destDir));
+            Assert.Empty(Directory.GetFiles(destDir, "*.tmp"));
+            Assert.Empty(Directory.GetFiles(destDir, ".miwu-backup-*"));
+        }
+        finally
+        {
+            Directory.Delete(workDir, recursive: true);
+            Directory.Delete(upscaledDir, recursive: true);
+            Directory.Delete(destDir, recursive: true);
+        }
+    }
+
+    /// <summary>
+    ///     Waits until the staged sibling temp exists and the staging chapter gate has been
+    ///     released — i.e. the build finished and the merge is now parked on the library-gate
+    ///     wait — without timing sleeps.
+    /// </summary>
+    private static async Task WaitForStagedBuildAsync(
+        string destDir,
+        string destination,
+        CancellationToken cancellationToken
+    )
+    {
+        for (int attempt = 0; attempt < 600; attempt++)
+        {
+            if (
+                Directory.GetFiles(destDir, "*.tmp").Length > 0
+                && ChapterArchiveWriteGate.ReferencesFor(destination) == 0
+            )
+            {
+                return;
+            }
+
+            await Task.Delay(TimeSpan.FromMilliseconds(50), cancellationToken);
+        }
+
+        Assert.Fail("The staged repair archive was not observed while the library gate was held.");
+    }
+
     private sealed class HookedFileSystem : IFileSystem
     {
         private readonly GenericFileSystem _inner = new();
