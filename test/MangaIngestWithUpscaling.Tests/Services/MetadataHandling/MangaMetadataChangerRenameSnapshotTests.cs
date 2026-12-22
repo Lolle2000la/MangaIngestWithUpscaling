@@ -126,7 +126,11 @@ public class MangaMetadataChangerRenameSnapshotTests : IAsyncDisposable
             .WaitAsync(TimeSpan.FromSeconds(60), ct);
 
         Assert.Equal(RenameResult.Ok, result);
-        Assert.Equal(1, queryCounter.Count);
+        // One chapter select is the versioned original archive index loaded under the gate; the
+        // second is the fresh manga/chapter row reload under that same held gate so a concurrent
+        // merge/revert committed while waiting cannot be pre-flighted through stale rows. Any
+        // per-chapter query would grow this with chapterCount.
+        Assert.Equal(2, queryCounter.Count);
         Assert.Equal(chapterCount, observations.Count);
         Assert.All(observations, entry =>
         {

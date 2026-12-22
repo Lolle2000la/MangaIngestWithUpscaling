@@ -18,6 +18,7 @@ using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Services.QuietHours;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
+using MangaIngestWithUpscaling.Tests.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Localization;
@@ -612,7 +613,7 @@ public class ChapterPartMergerTests : IDisposable
 
     [Fact]
     [Trait("Category", "Unit")]
-    public void GroupChaptersForAdditionToExistingMerged_WithLatestChapter_ShouldExclude()
+    public void GroupChaptersForAdditionToExistingMerged_WithLatestChapter_ShouldIncludeMatchingPlanner()
     {
         // Arrange
         var chapters = new List<FoundChapter> { CreateFoundChapter("Chapter 2.3.cbz", "2.3") };
@@ -633,8 +634,11 @@ public class ChapterPartMergerTests : IDisposable
             baseNumber => baseNumber == "2"
         ); // 2 is latest
 
-        // Assert
-        Assert.Empty(result); // Should be excluded because 2 is the latest chapter
+        // Assert: additions to an existing merged row follow the production planner, which allows
+        // them even for the latest base chapter.
+        Assert.True(result.TryGetValue("2", out List<FoundChapter>? group));
+        FoundChapter added = Assert.Single(group!);
+        Assert.Equal("Chapter 2.3.cbz", added.FileName);
     }
 
     [Fact]
@@ -1631,18 +1635,29 @@ public class ChapterMergeRevertServiceTests : IAsyncDisposable
             {
                 Chapter = mergedChapter,
                 MergedChapterNumber = "8",
-                OriginalParts = [new OriginalChapterPart { FileName = "Chapter 8.1.cbz" }],
+                OriginalParts =
+                [
+                    new OriginalChapterPart
+                    {
+                        FileName = "Chapter 8.1.cbz",
+                        StartPageIndex = 0,
+                        EndPageIndex = 0,
+                        PageNames = ["0001.png"],
+                    },
+                ],
             };
             _dbContext.MergedChapterInfos.Add(mergedChapterInfo);
             await _dbContext.SaveChangesAsync(TestContext.Current.CancellationToken);
 
             string mergedPath = Path.Combine(root, mergedChapter.RelativePath);
             Directory.CreateDirectory(Path.GetDirectoryName(mergedPath)!);
-            await File.WriteAllTextAsync(
-                mergedPath,
-                "merged",
-                TestContext.Current.CancellationToken
-            );
+            using (ZipArchive archive = ZipFile.Open(mergedPath, ZipArchiveMode.Create))
+            {
+                ZipArchiveEntry page = archive.CreateEntry("0001.png");
+                using Stream pageStream = page.Open();
+                byte[] pageBytes = MergeTestPageFixtures.FromPayload("0001.png", [1, 2, 3]);
+                pageStream.Write(pageBytes, 0, pageBytes.Length);
+            }
 
             _mockChapterPartMerger
                 .RestoreChapterPartsAsync(
@@ -3089,8 +3104,20 @@ public class PartialUpscalingMergeTests : IAsyncDisposable
             ),
             new List<OriginalChapterPart>
             {
-                new() { FileName = "Chapter 7.1.cbz", PageNames = ["001.jpg"] },
-                new() { FileName = "Chapter 7.2.cbz", PageNames = ["002.jpg"] },
+                new()
+                {
+                    FileName = "Chapter 7.1.cbz",
+                    StartPageIndex = 0,
+                    EndPageIndex = 0,
+                    PageNames = ["001.jpg"],
+                },
+                new()
+                {
+                    FileName = "Chapter 7.2.cbz",
+                    StartPageIndex = 1,
+                    EndPageIndex = 1,
+                    PageNames = ["002.jpg"],
+                },
             },
             "7"
         );
@@ -3201,8 +3228,20 @@ public class PartialUpscalingMergeTests : IAsyncDisposable
             ),
             new List<OriginalChapterPart>
             {
-                new() { FileName = "Chapter 8.1.cbz", PageNames = ["001.jpg"] },
-                new() { FileName = "Chapter 8.2.cbz", PageNames = ["002.jpg"] },
+                new()
+                {
+                    FileName = "Chapter 8.1.cbz",
+                    StartPageIndex = 0,
+                    EndPageIndex = 0,
+                    PageNames = ["001.jpg"],
+                },
+                new()
+                {
+                    FileName = "Chapter 8.2.cbz",
+                    StartPageIndex = 1,
+                    EndPageIndex = 1,
+                    PageNames = ["002.jpg"],
+                },
             },
             "8"
         );
@@ -3380,10 +3419,8 @@ public class PartialUpscalingMergeTests : IAsyncDisposable
         {
             var entry = zip.CreateEntry($"{i:D3}.jpg");
             using var stream = entry.Open();
-            using var writer = new BinaryWriter(stream);
-            // Write minimal JPEG header
-            writer.Write(new byte[] { 0xFF, 0xD8, 0xFF, 0xE0 });
-            writer.Write(CreateTestImageBytes());
+            byte[] pageBytes = MergeTestPageFixtures.FromPayload(".jpg", CreateTestImageBytes());
+            stream.Write(pageBytes, 0, pageBytes.Length);
         }
 
         // Add ComicInfo.xml
@@ -3532,8 +3569,20 @@ public class ChapterMergeRevertCornerCaseTests : IAsyncDisposable
             ChapterId = chapter.Id,
             OriginalParts = new List<OriginalChapterPart>
             {
-                new() { FileName = "Chapter 5.1.cbz", PageNames = ["001.jpg"] },
-                new() { FileName = "Chapter 5.2.cbz", PageNames = ["002.jpg"] },
+                new()
+                {
+                    FileName = "Chapter 5.1.cbz",
+                    StartPageIndex = 0,
+                    EndPageIndex = 0,
+                    PageNames = ["001.jpg"],
+                },
+                new()
+                {
+                    FileName = "Chapter 5.2.cbz",
+                    StartPageIndex = 1,
+                    EndPageIndex = 1,
+                    PageNames = ["002.jpg"],
+                },
             },
             MergedChapterNumber = "5",
         };
@@ -3679,9 +3728,27 @@ public class ChapterMergeRevertCornerCaseTests : IAsyncDisposable
             ChapterId = chapter.Id,
             OriginalParts = new List<OriginalChapterPart>
             {
-                new() { FileName = "Chapter 6.1.cbz", PageNames = ["001.jpg"] },
-                new() { FileName = "Chapter 6.2.cbz", PageNames = ["002.jpg"] },
-                new() { FileName = "Chapter 6.3.cbz", PageNames = ["003.jpg"] },
+                new()
+                {
+                    FileName = "Chapter 6.1.cbz",
+                    StartPageIndex = 0,
+                    EndPageIndex = 0,
+                    PageNames = ["001.jpg"],
+                },
+                new()
+                {
+                    FileName = "Chapter 6.2.cbz",
+                    StartPageIndex = 1,
+                    EndPageIndex = 1,
+                    PageNames = ["002.jpg"],
+                },
+                new()
+                {
+                    FileName = "Chapter 6.3.cbz",
+                    StartPageIndex = 2,
+                    EndPageIndex = 2,
+                    PageNames = ["003.jpg"],
+                },
             },
             MergedChapterNumber = "6",
         };
@@ -3826,9 +3893,27 @@ public class ChapterMergeRevertCornerCaseTests : IAsyncDisposable
             ChapterId = chapter.Id,
             OriginalParts = new List<OriginalChapterPart>
             {
-                new() { FileName = "Chapter 7.1.cbz", PageNames = ["001.jpg"] },
-                new() { FileName = "Chapter 7.2.cbz", PageNames = ["002.jpg"] },
-                new() { FileName = "Chapter 7.3.cbz", PageNames = ["003.jpg"] },
+                new()
+                {
+                    FileName = "Chapter 7.1.cbz",
+                    StartPageIndex = 0,
+                    EndPageIndex = 0,
+                    PageNames = ["001.jpg"],
+                },
+                new()
+                {
+                    FileName = "Chapter 7.2.cbz",
+                    StartPageIndex = 1,
+                    EndPageIndex = 1,
+                    PageNames = ["002.jpg"],
+                },
+                new()
+                {
+                    FileName = "Chapter 7.3.cbz",
+                    StartPageIndex = 2,
+                    EndPageIndex = 2,
+                    PageNames = ["003.jpg"],
+                },
             },
             MergedChapterNumber = "7",
         };
@@ -3954,7 +4039,13 @@ public class ChapterMergeRevertCornerCaseTests : IAsyncDisposable
             ChapterId = chapter.Id,
             OriginalParts = new List<OriginalChapterPart>
             {
-                new() { FileName = "Chapter 8.1.cbz", PageNames = ["001.jpg"] },
+                new()
+                {
+                    FileName = "Chapter 8.1.cbz",
+                    StartPageIndex = 0,
+                    EndPageIndex = 0,
+                    PageNames = ["001.jpg"],
+                },
             },
             MergedChapterNumber = "8",
         };
@@ -4017,8 +4108,20 @@ public class ChapterMergeRevertCornerCaseTests : IAsyncDisposable
             ChapterId = chapter.Id,
             OriginalParts = new List<OriginalChapterPart>
             {
-                new() { FileName = "Chapter 9.1.cbz", PageNames = ["001.jpg"] },
-                new() { FileName = "Chapter 9.2.cbz", PageNames = ["002.jpg"] },
+                new()
+                {
+                    FileName = "Chapter 9.1.cbz",
+                    StartPageIndex = 0,
+                    EndPageIndex = 0,
+                    PageNames = ["001.jpg"],
+                },
+                new()
+                {
+                    FileName = "Chapter 9.2.cbz",
+                    StartPageIndex = 1,
+                    EndPageIndex = 1,
+                    PageNames = ["002.jpg"],
+                },
             },
             MergedChapterNumber = "9",
         };
@@ -4118,8 +4221,20 @@ public class ChapterMergeRevertCornerCaseTests : IAsyncDisposable
             ChapterId = chapter.Id,
             OriginalParts = new List<OriginalChapterPart>
             {
-                new() { FileName = "Chapter 10.1.cbz", PageNames = ["001.jpg"] },
-                new() { FileName = "Chapter 10.2.cbz", PageNames = ["002.jpg"] },
+                new()
+                {
+                    FileName = "Chapter 10.1.cbz",
+                    StartPageIndex = 0,
+                    EndPageIndex = 0,
+                    PageNames = ["001.jpg"],
+                },
+                new()
+                {
+                    FileName = "Chapter 10.2.cbz",
+                    StartPageIndex = 1,
+                    EndPageIndex = 1,
+                    PageNames = ["002.jpg"],
+                },
             },
             MergedChapterNumber = "10",
         };
@@ -4232,8 +4347,20 @@ public class ChapterMergeRevertCornerCaseTests : IAsyncDisposable
             ChapterId = chapter.Id,
             OriginalParts = new List<OriginalChapterPart>
             {
-                new() { FileName = "Chapter 11.1.cbz", PageNames = ["001.jpg"] },
-                new() { FileName = "Chapter 11.2.cbz", PageNames = ["002.jpg"] },
+                new()
+                {
+                    FileName = "Chapter 11.1.cbz",
+                    StartPageIndex = 0,
+                    EndPageIndex = 0,
+                    PageNames = ["001.jpg"],
+                },
+                new()
+                {
+                    FileName = "Chapter 11.2.cbz",
+                    StartPageIndex = 1,
+                    EndPageIndex = 1,
+                    PageNames = ["002.jpg"],
+                },
             },
             MergedChapterNumber = "11",
         };
@@ -4354,11 +4481,15 @@ public class ChapterMergeRevertCornerCaseTests : IAsyncDisposable
             new()
             {
                 FileName = "Chapter 20.1.cbz",
+                StartPageIndex = 0,
+                EndPageIndex = 0,
                 PageNames = new List<string> { "001.jpg" },
             },
             new()
             {
                 FileName = "Chapter 20.2.cbz",
+                StartPageIndex = 1,
+                EndPageIndex = 1,
                 PageNames = new List<string> { "002.jpg" },
             },
         };
@@ -4518,8 +4649,20 @@ public class ChapterMergeRevertCornerCaseTests : IAsyncDisposable
             ChapterId = chapterA.Id,
             OriginalParts = new List<OriginalChapterPart>
             {
-                new() { FileName = "Chapter 12.1.cbz", PageNames = ["001.jpg"] },
-                new() { FileName = "Chapter 12.2.cbz", PageNames = ["002.jpg"] },
+                new()
+                {
+                    FileName = "Chapter 12.1.cbz",
+                    StartPageIndex = 0,
+                    EndPageIndex = 0,
+                    PageNames = ["001.jpg"],
+                },
+                new()
+                {
+                    FileName = "Chapter 12.2.cbz",
+                    StartPageIndex = 1,
+                    EndPageIndex = 1,
+                    PageNames = ["002.jpg"],
+                },
             },
             MergedChapterNumber = "12",
         };
@@ -4611,10 +4754,8 @@ public class ChapterMergeRevertCornerCaseTests : IAsyncDisposable
         {
             var entry = zip.CreateEntry($"{i:D3}.jpg");
             using var stream = entry.Open();
-            using var writer = new BinaryWriter(stream);
-            // Write minimal JPEG header
-            writer.Write(new byte[] { 0xFF, 0xD8, 0xFF, 0xE0 });
-            writer.Write(CreateTestImageBytes());
+            byte[] pageBytes = MergeTestPageFixtures.FromPayload(".jpg", CreateTestImageBytes());
+            stream.Write(pageBytes, 0, pageBytes.Length);
         }
 
         // Add ComicInfo.xml
@@ -5492,7 +5633,8 @@ public class ChapterMergeSaveOrderingTests : IAsyncDisposable
         foreach (string name in entryNames)
         {
             using Stream stream = archive.CreateEntry(name).Open();
-            stream.Write(System.Text.Encoding.UTF8.GetBytes($"page bytes for {name}"));
+            byte[] pageBytes = MergeTestPageFixtures.FromText(name, $"page bytes for {name}");
+            stream.Write(pageBytes, 0, pageBytes.Length);
         }
     }
 

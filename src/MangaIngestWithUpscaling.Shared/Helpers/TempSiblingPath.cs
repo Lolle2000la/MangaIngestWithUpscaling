@@ -39,6 +39,23 @@ public static class TempSiblingPath
     public const string BackupSafetyPrefix = ".miwu-backup-";
 
     /// <summary>
+    ///     Durable merge/revert journal sibling to its target:
+    ///     <c>.miwu-merge-journal-&lt;operationId&gt;.json</c>. Never swept; a stale journal is the
+    ///     recovery record of an interrupted operation.
+    /// </summary>
+    public const string MergeJournalPrefix = ".miwu-merge-journal-";
+
+    /// <summary>
+    ///     Quarantined bytes set aside during recovery: <c>.miwu-quarantine-*</c>. Never swept; surfaced
+    ///     as a warning when encountered.
+    /// </summary>
+    public const string QuarantineSafetyPrefix = ".miwu-quarantine-";
+
+    /// <summary>File name of the durable journal for <paramref name="operationId" />.</summary>
+    public static string MergeJournalFileName(string operationId) =>
+        $"{MergeJournalPrefix}{operationId}.json";
+
+    /// <summary>
     ///     Prefix of run-owned transient upscale artifacts written directly in the upscaled library
     ///     root while an upscale runs without holding the library mutation gate:
     ///     <c>.miwu-upscale-&lt;runId&gt;.cbz</c> (staging output) and
@@ -175,6 +192,13 @@ public static class TempSiblingPath
                         path
                     );
                 }
+                else if (IsMergeJournalName(name) || IsQuarantineSafetyName(name))
+                {
+                    logger.LogWarning(
+                        "Preserved durable safety artifact {Path}; it is a merge journal or quarantined recovery record and was left in place.",
+                        path
+                    );
+                }
             }
         }
         catch (Exception ex)
@@ -242,6 +266,15 @@ public static class TempSiblingPath
             return;
         }
 
+        if (IsMergeJournalName(name) || IsQuarantineSafetyName(name))
+        {
+            logger.LogWarning(
+                "Preserved durable safety artifact {Path}; it is a merge journal or quarantined recovery record and was left in place.",
+                path
+            );
+            return;
+        }
+
         logger.LogWarning(
             "Preserved unrecognized safety artifact {Path}; it was left in place in case it holds recovery or in-progress data.",
             path
@@ -271,6 +304,21 @@ public static class TempSiblingPath
     /// <summary>True for run-owned transient upscale staging/snapshot artifacts (<c>.miwu-upscale-*</c>).</summary>
     public static bool IsUpscaleRunArtifactName(string name) =>
         name.StartsWith(UpscaleRunArtifactPrefix, StringComparison.Ordinal);
+
+    /// <summary>
+    ///     True for durable merge/revert journals (<c>.miwu-merge-journal-&lt;operationId&gt;.json</c>).
+    /// </summary>
+    public static bool IsMergeJournalName(string name) =>
+        name.StartsWith(MergeJournalPrefix, StringComparison.Ordinal)
+        && name.EndsWith(".json", StringComparison.Ordinal);
+
+    /// <summary>
+    ///     True for quarantined duplicate/recovery bytes (<c>.miwu-delete-*</c> or
+    ///     <c>.miwu-quarantine-*</c>), which must never be swept.
+    /// </summary>
+    public static bool IsQuarantineSafetyName(string name) =>
+        IsSafetyQuarantineName(name)
+        || name.StartsWith(QuarantineSafetyPrefix, StringComparison.Ordinal);
 
     /// <summary>
     ///     True when <paramref name="directory" /> contains any <c>.miwu-</c> safety artifact or a

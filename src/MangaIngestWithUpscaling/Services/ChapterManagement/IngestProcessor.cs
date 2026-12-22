@@ -53,6 +53,21 @@ public partial class IngestProcessor(
 {
     public async Task ProcessAsync(Library library, CancellationToken cancellationToken)
     {
+        if (library.Id != 0 && dbContext.Entry(library).State == EntityState.Detached)
+        {
+            Library? trackedLibrary = await dbContext
+                .Libraries.Include(l => l.UpscalerProfile)
+                .Include(l => l.FilterRules)
+                .Include(l => l.RenameRules)
+                .Include(l => l.FilteredImages)
+                .Include(l => l.IngestPaths)
+                .FirstOrDefaultAsync(l => l.Id == library.Id, cancellationToken);
+            if (trackedLibrary is not null)
+            {
+                library = trackedLibrary;
+            }
+        }
+
         if (!dbContext.Entry(library).Reference(l => l.UpscalerProfile).IsLoaded)
         {
             await dbContext
@@ -96,7 +111,6 @@ public partial class IngestProcessor(
         List<string> ingestPaths = library
             .IngestPaths.OrderBy(p => p.SortOrder)
             .Select(p => p.Path)
-            .Where(p => !string.IsNullOrWhiteSpace(p))
             .ToList();
 
         if (ingestPaths.Count == 0)
@@ -104,6 +118,34 @@ public partial class IngestProcessor(
             logger.LogWarning(
                 "Library {libraryName} has no ingest paths configured. Skipping ingest.",
                 library.Name
+            );
+            return;
+        }
+
+        if (ingestPaths.Any(string.IsNullOrWhiteSpace))
+        {
+            logger.LogError(
+                "Refusing to ingest library {LibraryId} ({libraryName}): a configured ingest path is blank. No files were moved or deleted.",
+                library.Id,
+                library.Name
+            );
+            return;
+        }
+
+        if (
+            !ChapterMergeRootRules.TryValidateIngestRootsAgainstLibraryRoots(
+                ingestPaths,
+                library.NotUpscaledLibraryPath,
+                library.UpscaledLibraryPath,
+                out string ingestRootAliasError
+            )
+        )
+        {
+            logger.LogError(
+                "Refusing to ingest library {LibraryId} ({libraryName}): {Reason}. No files were moved or deleted.",
+                library.Id,
+                library.Name,
+                ingestRootAliasError
             );
             return;
         }
@@ -222,19 +264,103 @@ public partial class IngestProcessor(
         var upscalerProfileCache = new Dictionary<UpscalerProfileJsonDto, UpscalerProfile>();
         var processedSeriesEntities = new List<Manga>(); // Track processed series for retroactive merging
 
-        foreach (var (series, processedItems) in chaptersBySeries)
+        var resolvedGroups = new List<ResolvedIngestTitleGroup>();
+        foreach (var (seriesTitle, processedItems) in chaptersBySeries)
         {
             ProcessedChapterInfo firstItem = processedItems.First();
             var originalSeriesTitle = originalSeriesMap[
                 Path.Combine(firstItem.IngestRootPath, firstItem.Original.RelativePath)
             ];
-            Manga seriesEntity = await chapterProcessingService.GetOrCreateMangaSeriesAsync(
+            Manga resolvedSeries = await chapterProcessingService.GetOrCreateMangaSeriesAsync(
                 library,
-                series,
+                seriesTitle,
                 originalSeriesTitle,
                 cancellationToken
             );
-            processedSeriesEntities.Add(seriesEntity); // Track this series
+            if (
+                resolvedSeries.Id != 0
+                && dbContext.Entry(resolvedSeries).State == EntityState.Detached
+            )
+            {
+                Manga? trackedSeries = await dbContext
+                    .MangaSeries.Include(m => m.Library)
+                    .Include(m => m.UpscalerProfilePreference)
+                    .Include(m => m.Chapters)
+                    .FirstOrDefaultAsync(m => m.Id == resolvedSeries.Id, cancellationToken);
+                if (trackedSeries is not null)
+                {
+                    resolvedSeries = trackedSeries;
+                }
+            }
+
+            resolvedGroups.Add(
+                new ResolvedIngestTitleGroup(seriesTitle, processedItems, resolvedSeries)
+            );
+        }
+
+        // The planner-driven merge path resolves manga entities first so title variants that map to
+        // the same manga are merged together into one plan/execution per manga. The legacy path
+        // keeps the historical one-work-unit-per-title-group behaviour for substitutes.
+        List<IngestWorkUnit> workUnits;
+        if (chapterPartMerger is IChapterPartMergerGuarded)
+        {
+            var aggregated = new List<(Manga Manga, List<ProcessedChapterInfo> Items)>();
+            foreach (ResolvedIngestTitleGroup group in resolvedGroups)
+            {
+                (Manga Manga, List<ProcessedChapterInfo> Items)? existing = null;
+                for (int i = 0; i < aggregated.Count; i++)
+                {
+                    if (SameManga(aggregated[i].Manga, group.Manga))
+                    {
+                        existing = aggregated[i];
+                        break;
+                    }
+                }
+
+                if (existing is null)
+                {
+                    aggregated.Add((group.Manga, group.Items.ToList()));
+                }
+                else
+                {
+                    existing.Value.Items.AddRange(group.Items);
+                }
+            }
+
+            var distinctMangas = new List<Manga>();
+            workUnits = new List<IngestWorkUnit>();
+            foreach ((Manga unitManga, List<ProcessedChapterInfo> items) in aggregated)
+            {
+                workUnits.Add(
+                    new IngestWorkUnit(
+                        unitManga,
+                        items.OrderBy(pci => pci.IsUpscaled).ToList(),
+                        unitManga.PrimaryTitle ?? string.Empty
+                    )
+                );
+                if (!distinctMangas.Any(existingManga => SameManga(existingManga, unitManga)))
+                {
+                    distinctMangas.Add(unitManga);
+                }
+            }
+
+            processedSeriesEntities.AddRange(distinctMangas);
+        }
+        else
+        {
+            workUnits = resolvedGroups
+                .Select(group => new IngestWorkUnit(group.Manga, group.Items, group.SeriesTitle))
+                .ToList();
+            processedSeriesEntities.AddRange(resolvedGroups.Select(group => group.Manga));
+        }
+
+        for (int workUnitIndex = 0; workUnitIndex < workUnits.Count; workUnitIndex++)
+        {
+            IngestWorkUnit workUnit = workUnits[workUnitIndex];
+            string series = workUnit.SeriesKey;
+            Manga seriesEntity = workUnit.Manga;
+            List<ProcessedChapterInfo> processedItems = workUnit.Items;
+            ProcessedChapterInfo firstItem = processedItems.First();
 
             // Check if chapter merging is enabled for this library/series
             bool shouldMergeChapterParts = seriesEntity.MergeChapterParts
@@ -244,63 +370,102 @@ public partial class IngestProcessor(
             ChapterMergeResult? mergeResult = null;
             var pendingIngestPartDeletions = new List<PendingIngestPartDeletion>();
             OriginalArchiveIndex? ingestMergeOriginals = null;
+            ChapterMergeIngestMergeResult? ingestPlannerMerge = null;
+            List<Chapter>? ingestPreMergeChapters = null;
 
             if (shouldMergeChapterParts && chapterPartMerger != null)
             {
-                if (await TryValidateIngestMergeRootsAsync(library, cancellationToken))
+                if (chapterPartMerger is IChapterPartMergerGuarded)
                 {
-                    OriginalArchiveIndex candidate = await OriginalArchiveIndex.LoadForLibraryAsync(
-                        dbContext,
-                        library,
-                        cancellationToken
-                    );
-                    if (!candidate.IsComplete || candidate.IsStale)
+                    List<ProcessedChapterInfo> nonUpscaledItems = processedItems
+                        .Where(pci => !pci.IsUpscaled)
+                        .ToList();
+                    if (nonUpscaledItems.Count > 0)
                     {
-                        logger.LogError(
-                            "Refusing to merge ingested chapter parts for series {SeriesTitle}: the original archive index is incomplete ({Reason}). All input parts were preserved.",
-                            seriesEntity.PrimaryTitle,
-                            candidate.FailureReason ?? "index is stale"
-                        );
-                    }
-                    else
-                    {
-                        string mergeSeriesDirectory = ChapterArchivePath.SeriesDirectory(
-                            library.NotUpscaledLibraryPath,
-                            seriesEntity.PrimaryTitle!
-                        );
-                        if (
-                            !await EnsureLibraryDirectoryUnderGateAsync(
-                                library,
-                                mergeSeriesDirectory,
-                                "merge output directory",
-                                cancellationToken
+                        ingestPreMergeChapters = await dbContext
+                            .Chapters.AsNoTracking()
+                            .Where(c => c.MangaId == seriesEntity.Id)
+                            .ToListAsync(cancellationToken);
+                        List<ChapterMergeIngestCandidate> candidates = nonUpscaledItems
+                            .Select(CreateIngestMergeCandidate)
+                            .ToList();
+                        List<string> ingestRoots = nonUpscaledItems
+                            .Select(pci => pci.IngestRootPath)
+                            .Where(root => !string.IsNullOrWhiteSpace(root))
+                            .Distinct(
+                                OperatingSystem.IsWindows()
+                                    ? StringComparer.OrdinalIgnoreCase
+                                    : StringComparer.Ordinal
                             )
-                        )
+                            .ToList();
+                        ingestPlannerMerge =
+                            await chapterMergeCoordinator.MergeIngestedChapterPartsAsync(
+                                library,
+                                seriesEntity,
+                                candidates,
+                                ingestRoots,
+                                cancellationToken
+                            );
+                    }
+                }
+                else
+                {
+                    if (await TryValidateIngestMergeRootsAsync(library, cancellationToken))
+                    {
+                        OriginalArchiveIndex candidate =
+                            await OriginalArchiveIndex.LoadForLibraryAsync(
+                                dbContext,
+                                library,
+                                cancellationToken
+                            );
+                        if (!candidate.IsComplete || candidate.IsStale)
                         {
                             logger.LogError(
-                                "Refusing to merge ingested chapter parts for series {SeriesTitle}: the merged output directory could not be created or validated under the library mutation gate. All input parts were preserved.",
-                                seriesEntity.PrimaryTitle
+                                "Refusing to merge ingested chapter parts for series {SeriesTitle}: the original archive index is incomplete ({Reason}). All input parts were preserved.",
+                                seriesEntity.PrimaryTitle,
+                                candidate.FailureReason ?? "index is stale"
                             );
                         }
                         else
                         {
-                            OriginalArchiveIndex refreshedCandidate =
-                                await OriginalArchiveIndex.LoadForLibraryAsync(
-                                    dbContext,
+                            string mergeSeriesDirectory = ChapterArchivePath.SeriesDirectory(
+                                library.NotUpscaledLibraryPath,
+                                seriesEntity.PrimaryTitle!
+                            );
+                            if (
+                                !await EnsureLibraryDirectoryUnderGateAsync(
                                     library,
+                                    mergeSeriesDirectory,
+                                    "merge output directory",
                                     cancellationToken
-                                );
-                            if (!refreshedCandidate.IsComplete || refreshedCandidate.IsStale)
+                                )
+                            )
                             {
                                 logger.LogError(
-                                    "Refusing to merge ingested chapter parts for series {SeriesTitle}: the original archive index reload under the library mutation gate failed ({Reason}). All input parts were preserved.",
-                                    seriesEntity.PrimaryTitle,
-                                    refreshedCandidate.FailureReason ?? "index is stale"
+                                    "Refusing to merge ingested chapter parts for series {SeriesTitle}: the merged output directory could not be created or validated under the library mutation gate. All input parts were preserved.",
+                                    seriesEntity.PrimaryTitle
                                 );
                             }
                             else
                             {
-                                ingestMergeOriginals = refreshedCandidate;
+                                OriginalArchiveIndex refreshedCandidate =
+                                    await OriginalArchiveIndex.LoadForLibraryAsync(
+                                        dbContext,
+                                        library,
+                                        cancellationToken
+                                    );
+                                if (!refreshedCandidate.IsComplete || refreshedCandidate.IsStale)
+                                {
+                                    logger.LogError(
+                                        "Refusing to merge ingested chapter parts for series {SeriesTitle}: the original archive index reload under the library mutation gate failed ({Reason}). All input parts were preserved.",
+                                        seriesEntity.PrimaryTitle,
+                                        refreshedCandidate.FailureReason ?? "index is stale"
+                                    );
+                                }
+                                else
+                                {
+                                    ingestMergeOriginals = refreshedCandidate;
+                                }
                             }
                         }
                     }
@@ -654,6 +819,193 @@ public partial class IngestProcessor(
                 }
 
                 finalProcessedItems = mergedProcessedItems;
+            }
+
+            if (ingestPlannerMerge is not null)
+            {
+                HashSet<string> handledSourcePaths = new(
+                    ingestPlannerMerge.HandledSourcePaths,
+                    StringComparer.Ordinal
+                );
+                finalProcessedItems = processedItems
+                    .Where(pci =>
+                        pci.IsUpscaled
+                        || !handledSourcePaths.Contains(ResolveIngestCandidateSourcePath(pci))
+                    )
+                    .ToList();
+
+                if (ingestPreMergeChapters is not null && ingestPlannerMerge.Merges.Count > 0)
+                {
+                    HashSet<string> mergedPartNames = ingestPlannerMerge
+                        .Merges.SelectMany(info => info.OriginalParts)
+                        .Select(part => part.FileName)
+                        .ToHashSet(StringComparer.Ordinal);
+                    HashSet<int> mergedTargetIds = ingestPlannerMerge
+                        .Merges.Select(info => info.TargetChapterId)
+                        .Where(id => id is not null)
+                        .Select(id => id!.Value)
+                        .ToHashSet();
+                    // Only cancel tasks of the consumed original part rows. The merged target row
+                    // keeps its newly scheduled full-upscale task (the merge cleared its upscaled
+                    // state), so including target ids here would cancel the required requeue.
+                    List<Chapter> originalsForMerge = ingestPreMergeChapters
+                        .Where(chapter =>
+                            !mergedTargetIds.Contains(chapter.Id)
+                            && mergedPartNames.Contains(chapter.FileName)
+                        )
+                        .ToList();
+                    if (originalsForMerge.Count > 0)
+                    {
+                        await CancelUpscaleTasksForOriginalPartsAsync(
+                            originalsForMerge,
+                            cancellationToken
+                        );
+                    }
+
+                    foreach (MergeInfo mergeInfo in ingestPlannerMerge.Merges)
+                    {
+                        logger.LogInformation(
+                            "Merged {PartCount} ingested chapter parts into {MergedFileName}",
+                            mergeInfo.OriginalParts.Count,
+                            mergeInfo.MergedChapter.FileName
+                        );
+                    }
+                }
+
+                if (ingestPlannerMerge.ExecutionAttempted || ingestPlannerMerge.Merges.Count > 0)
+                {
+                    int mergedMangaId = seriesEntity.Id;
+                    // Clearing the tracker detaches every work unit's manga/library tracked before
+                    // the loop; reload and rebind all of them so later series in this sweep still
+                    // persist their chapters instead of mutating detached entities.
+                    dbContext.ChangeTracker.Clear();
+                    upscalerProfileCache.Clear();
+                    List<int> trackedMangaIds = workUnits
+                        .Select(unit => unit.Manga?.Id ?? 0)
+                        .Concat(processedSeriesEntities.Select(m => m.Id))
+                        .Where(id => id != 0)
+                        .Distinct()
+                        .ToList();
+                    Dictionary<int, Manga> reloadedMangas = await ReloadTrackedMangasAsync(
+                        dbContext,
+                        trackedMangaIds,
+                        cancellationToken
+                    );
+
+                    for (int index = 0; index < workUnits.Count; index++)
+                    {
+                        int unitMangaId = workUnits[index].Manga?.Id ?? 0;
+                        if (
+                            unitMangaId != 0
+                            && reloadedMangas.TryGetValue(unitMangaId, out Manga? trackedManga)
+                        )
+                        {
+                            workUnits[index] = workUnits[index] with { Manga = trackedManga };
+                        }
+                        else if (unitMangaId != 0)
+                        {
+                            logger.LogError(
+                                "Skipping further chapters for series {SeriesTitle}: the manga row {MangaId} could not be reloaded after an ingest merge in the same sweep.",
+                                workUnits[index].SeriesKey,
+                                unitMangaId
+                            );
+                            workUnits[index] = workUnits[index] with
+                            {
+                                Items = new List<ProcessedChapterInfo>(),
+                            };
+                        }
+                    }
+
+                    for (int index = 0; index < processedSeriesEntities.Count; index++)
+                    {
+                        if (
+                            processedSeriesEntities[index].Id != 0
+                            && reloadedMangas.TryGetValue(
+                                processedSeriesEntities[index].Id,
+                                out Manga? trackedManga
+                            )
+                        )
+                        {
+                            processedSeriesEntities[index] = trackedManga;
+                        }
+                    }
+
+                    Manga? reloadedSeries = reloadedMangas.GetValueOrDefault(mergedMangaId);
+                    Library? reloadedLibrary = reloadedSeries?.Library
+                        ?? reloadedMangas
+                            .Values.Select(m => m.Library)
+                            .FirstOrDefault(libraryCandidate => libraryCandidate is not null);
+                    if (reloadedLibrary is not null)
+                    {
+                        library = reloadedLibrary;
+                    }
+
+                    if (reloadedSeries is null)
+                    {
+                        logger.LogError(
+                            "Refusing to place further chapters for series {SeriesTitle}: the manga row {MangaId} could not be reloaded after the ingest merge.",
+                            seriesEntity.PrimaryTitle,
+                            mergedMangaId
+                        );
+                        finalProcessedItems = new List<ProcessedChapterInfo>();
+                    }
+                    else
+                    {
+                        seriesEntity = reloadedSeries;
+                        library = reloadedSeries.Library ?? library;
+
+                        Library effectiveLibrary = reloadedSeries.Library ?? library;
+                        foreach (MergeInfo mergeInfo in ingestPlannerMerge.Merges)
+                        {
+                            if (mergeInfo.TargetChapterId is not int targetChapterId)
+                            {
+                                continue;
+                            }
+
+                            Chapter? mergedChapter = reloadedSeries.Chapters.FirstOrDefault(
+                                chapter => chapter.Id == targetChapterId
+                            );
+                            if (mergedChapter is null)
+                            {
+                                continue;
+                            }
+
+                            mergedChapter.Manga = reloadedSeries;
+                            scans.Add(chapterChangedNotifier.Notify(mergedChapter, false));
+                            // A merge that cleared upscaled state recorded RequiresFullUpscale in
+                            // the durable journal and the coordinator's post-commit recovery handler
+                            // already ran upscale task management for the merged target, including
+                            // split detection when the library requires it. Don't enqueue a second
+                            // detection/upscale task here.
+                            if (mergeInfo.UpscaledCleared)
+                            {
+                                logger.LogDebug(
+                                    "Skipping ingest split-detection scheduling for merged chapter {FileName} (Chapter ID: {ChapterId}): the merge post-commit handler already managed its upscale task",
+                                    mergedChapter.FileName,
+                                    mergedChapter.Id
+                                );
+                            }
+                            else
+                            {
+                                allProcessedChapters.Add(mergedChapter);
+                            }
+
+                            if (
+                                !mergeInfo.UpscaledCleared
+                                && effectiveLibrary.UpscaleOnIngest
+                                && reloadedSeries.ShouldUpscale != false
+                                && effectiveLibrary.UpscalerProfileId is not null
+                            )
+                            {
+                                await dbContext
+                                    .Entry(mergedChapter)
+                                    .Reference(c => c.UpscalerProfile)
+                                    .LoadAsync(cancellationToken);
+                                chaptersToUpscale.Add(mergedChapter);
+                            }
+                        }
+                    }
+                }
             }
 
             // Move chapters to the target path in file system as specified by the libraries NotUpscaledLibraryPath property.
@@ -1351,6 +1703,32 @@ public partial class IngestProcessor(
         {
             logger.LogError(
                 "Refusing to merge ingested chapter parts: the library is unavailable. All input parts were preserved."
+            );
+            return false;
+        }
+
+        if (library.IngestPaths.Any(path => string.IsNullOrWhiteSpace(path.Path)))
+        {
+            logger.LogError(
+                "Refusing to merge ingested chapter parts for library {LibraryId}: a configured ingest path is blank. All input parts were preserved.",
+                library.Id
+            );
+            return false;
+        }
+
+        if (
+            !ChapterMergeRootRules.TryValidateIngestRootsAgainstLibraryRoots(
+                library.IngestPaths.Select(path => path.Path),
+                library.NotUpscaledLibraryPath,
+                library.UpscaledLibraryPath,
+                out string ingestRootAliasError
+            )
+        )
+        {
+            logger.LogError(
+                "Refusing to merge ingested chapter parts for library {LibraryId}: {Reason}. All input parts were preserved.",
+                library.Id,
+                ingestRootAliasError
             );
             return false;
         }
@@ -3568,6 +3946,38 @@ public partial class IngestProcessor(
         }
     }
 
+    private async Task<Dictionary<int, Manga>> ReloadTrackedMangasAsync(
+        ApplicationDbContext context,
+        IEnumerable<int> mangaIds,
+        CancellationToken cancellationToken
+    )
+    {
+        var reloaded = new Dictionary<int, Manga>();
+        foreach (int mangaId in mangaIds)
+        {
+            Manga? tracked = await context
+                .MangaSeries.Include(m => m.Library)
+                    .ThenInclude(l => l.UpscalerProfile)
+                .Include(m => m.Library)
+                    .ThenInclude(l => l.FilterRules)
+                .Include(m => m.Library)
+                    .ThenInclude(l => l.RenameRules)
+                .Include(m => m.Library)
+                    .ThenInclude(l => l.FilteredImages)
+                .Include(m => m.Library)
+                    .ThenInclude(l => l.IngestPaths)
+                .Include(m => m.UpscalerProfilePreference)
+                .Include(m => m.Chapters)
+                .FirstOrDefaultAsync(m => m.Id == mangaId, cancellationToken);
+            if (tracked is not null)
+            {
+                reloaded[mangaId] = tracked;
+            }
+        }
+
+        return reloaded;
+    }
+
     private record ProcessedChapterInfo(
         FoundChapter Original,
         FoundChapter Renamed,
@@ -3575,4 +3985,34 @@ public partial class IngestProcessor(
         bool IsUpscaled,
         UpscalerProfileJsonDto? UpscalerProfile
     );
+
+    private sealed record ResolvedIngestTitleGroup(
+        string SeriesTitle,
+        List<ProcessedChapterInfo> Items,
+        Manga Manga
+    );
+
+    private sealed record IngestWorkUnit(
+        Manga Manga,
+        List<ProcessedChapterInfo> Items,
+        string SeriesKey
+    );
+
+    private static bool SameManga(Manga left, Manga right) =>
+        ReferenceEquals(left, right) || (left.Id != 0 && left.Id == right.Id);
+
+    private static string ResolveIngestCandidateSourcePath(ProcessedChapterInfo pci) =>
+        Path.Combine(pci.IngestRootPath, pci.Original.RelativePath);
+
+    private static ChapterMergeIngestCandidate CreateIngestMergeCandidate(
+        ProcessedChapterInfo pci
+    ) =>
+        new(
+            pci.Renamed.FileName,
+            pci.Renamed.RelativePath,
+            ResolveIngestCandidateSourcePath(pci),
+            ChapterNumberHelper.ExtractChapterNumber(pci.Renamed),
+            pci.Renamed.Metadata,
+            pci.Renamed.StorageType
+        );
 }

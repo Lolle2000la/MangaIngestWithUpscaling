@@ -13,6 +13,7 @@ using MangaIngestWithUpscaling.Shared.Services.ChapterRecognition;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
+using MangaIngestWithUpscaling.Tests.Testing;
 using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging;
 using NSubstitute;
@@ -78,7 +79,8 @@ public class ChapterMergeCoordinatorPublishTests : IDisposable
         Assert.EndsWith(".tmp", source, StringComparison.Ordinal);
 
         // The previous merged archive is preserved recoverably as a durable backup before publish;
-        // a failed publish can restore it, and on success it stays as the recovery copy.
+        // a failed publish can restore it. This legacy append primitive finishes its publish without
+        // a database commit, so it removes the backup and journal after a successful publish.
         (string backupSource, string backupDestination) = Assert.Single(moves, move =>
             move.Destination != _mergedPath
         );
@@ -89,8 +91,9 @@ public class ChapterMergeCoordinatorPublishTests : IDisposable
             Path.GetFileName(backupDestination),
             StringComparison.Ordinal
         );
-        Assert.True(File.Exists(backupDestination));
+        Assert.False(File.Exists(backupDestination));
         AssertNoTempSibling();
+        Assert.Empty(ChapterMergeJournal.EnumerateJournalFiles(_libraryRoot));
 
         using var archive = ZipFile.OpenRead(_mergedPath);
         Assert.Equal(
@@ -154,6 +157,41 @@ public class ChapterMergeCoordinatorPublishTests : IDisposable
         await merge.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
         using var archive = ZipFile.OpenRead(_mergedPath);
         Assert.Equal(2, archive.Entries.Count);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task AddPartsToExistingMergedChapter_WhenAnotherRewriteHoldsTheNewPartSourceGate_WaitsForTheGate()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        CreateChapter(_mergedPath, "0001.png");
+        CreateChapter(_newPartPath, "0001.png");
+        byte[] before = await File.ReadAllBytesAsync(_mergedPath, ct);
+        ChapterMergeCoordinator coordinator = CreateCoordinator(
+            CreateRecordingFileSystem(new List<(string, string)>())
+        );
+        using IDisposable held = await ChapterArchiveWriteGate.AcquireExclusiveAsync(
+            [_newPartPath],
+            ct
+        );
+
+        Task merge = Task.Run(
+            () => InvokeAddPartsAsync(coordinator),
+            TestContext.Current.CancellationToken
+        );
+        await ChapterArchiveWriteGate
+            .WaitForReferencesAtLeastAsync([_newPartPath], expected: 2, ct)
+            .WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+        Assert.False(merge.IsCompleted);
+        Assert.Equal(before, await File.ReadAllBytesAsync(_mergedPath, ct));
+
+        held.Dispose();
+        await merge.WaitAsync(TimeSpan.FromSeconds(30), ct);
+        using var archive = ZipFile.OpenRead(_mergedPath);
+        Assert.Equal(2, archive.Entries.Count);
+        Assert.True(File.Exists(_newPartPath));
+        Assert.Empty(ChapterMergeJournal.EnumerateJournalFiles(_libraryRoot));
     }
 
     [Fact]
@@ -347,6 +385,46 @@ public class ChapterMergeCoordinatorPublishTests : IDisposable
         Assert.True(File.Exists(_newPartPath));
     }
 
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task AddPartsToExistingMergedChapter_WhenPublishFailsAfterBackup_RollsBackWithoutDeadlock()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        CreateChapter(_mergedPath, "0001.png", "0002.png");
+        CreateChapter(_newPartPath, "0001.png");
+        byte[] before = await File.ReadAllBytesAsync(_mergedPath, ct);
+        var fileSystem = Substitute.For<IFileSystem>();
+        fileSystem
+            .When(f => f.Move(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<bool>()))
+            .Do(call =>
+            {
+                string source = call.ArgAt<string>(0);
+                string destination = call.ArgAt<string>(1);
+                if (
+                    string.Equals(destination, _mergedPath, StringComparison.Ordinal)
+                    && source.Contains(".merge.", StringComparison.Ordinal)
+                )
+                {
+                    throw new IOException("injected publish failure after backup");
+                }
+
+                File.Move(source, destination, call.ArgAt<bool>(2));
+            });
+        ChapterMergeCoordinator coordinator = CreateCoordinator(fileSystem);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            InvokeAddPartsAsync(coordinator).WaitAsync(TimeSpan.FromSeconds(5), ct)
+        );
+
+        Assert.Equal(before, await File.ReadAllBytesAsync(_mergedPath, ct));
+        Assert.True(File.Exists(_newPartPath));
+        Assert.Empty(ChapterMergeJournal.EnumerateJournalFiles(_libraryRoot));
+        Assert.Empty(Directory.GetFiles(_seriesDir, TempSiblingPath.BackupSafetyPrefix + "*"));
+        AssertNoTempSibling();
+        Assert.Equal(0, ChapterArchiveWriteGate.ReferencesFor(_mergedPath));
+        Assert.False(ChapterArchiveWriteGate.IsTracked(_mergedPath));
+    }
+
     private sealed class LibraryArchiveMutationBatchHolder : IDisposable
     {
         private readonly LibraryMutationBatch _batch;
@@ -494,7 +572,8 @@ public class ChapterMergeCoordinatorPublishTests : IDisposable
         foreach (string name in entryNames)
         {
             using Stream stream = archive.CreateEntry(name).Open();
-            stream.Write(System.Text.Encoding.UTF8.GetBytes($"page bytes for {name}"));
+            byte[] pageBytes = MergeTestPageFixtures.FromText(name, $"page bytes for {name}");
+            stream.Write(pageBytes, 0, pageBytes.Length);
         }
     }
 

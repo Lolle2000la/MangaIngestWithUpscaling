@@ -265,6 +265,15 @@ public static class ArchiveFileSafety
         ClassifyPathIdentity(left, right) == PathIdentity.Same;
 
     /// <summary>
+    ///     True only when two configured directory roots are proven to name the same directory entry:
+    ///     exact normalized equality, symlink-resolved equality, or a case-variant spelling proven to
+    ///     land on the same existing entry on a case-insensitive filesystem. Case-variant siblings on
+    ///     a case-sensitive filesystem are never matched. Never throws.
+    /// </summary>
+    internal static bool RootsAreSame(string? left, string? right) =>
+        ClassifyPathIdentity(left, right) == PathIdentity.Same;
+
+    /// <summary>
     /// Pre-resolved-candidate overload of <see cref="ClassifyPathIdentity" />. The candidate's
     /// normalized and resolved forms are computed once by the caller and reused against many
     /// other paths; the classification semantics (including case-only differences and

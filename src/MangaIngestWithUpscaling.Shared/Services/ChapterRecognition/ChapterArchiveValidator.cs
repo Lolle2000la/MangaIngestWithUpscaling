@@ -311,7 +311,7 @@ public static partial class ChapterArchiveValidator
     private static bool IsUsablePage(ZipArchiveEntry entry)
     {
         string extension = Path.GetExtension(entry.FullName);
-        if (!ImageConstants.IsSupportedImageExtension(extension))
+        if (!ImageConstants.IsSupportedImageFileName(entry.FullName))
         {
             return false;
         }

@@ -11,6 +11,7 @@ using MangaIngestWithUpscaling.Services.Analysis;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
+using MangaIngestWithUpscaling.Services.ChapterMerging;
 using MangaIngestWithUpscaling.Services.ChapterRecognition;
 using MangaIngestWithUpscaling.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Constants;
@@ -42,7 +43,8 @@ public partial class LibraryIntegrityChecker(
     IOptions<IntegrityCheckerConfig> configOptions,
     ISplitProcessingCoordinator splitProcessingCoordinator,
     ISplitProcessingStateManager stateManager,
-    IStringLocalizer<LibraryIntegrityChecker> localizer
+    IStringLocalizer<LibraryIntegrityChecker> localizer,
+    IChapterMergePostCommitRecoveryService? postCommitRecoveryService = null
 ) : ILibraryIntegrityChecker
 {
     // Bound concurrency to avoid overloading disk/CPU and to keep services thread-safe
@@ -258,6 +260,21 @@ public partial class LibraryIntegrityChecker(
             return false;
         }
 
+        (bool mergeRecoveryChanged, bool mergeRecoveryNeedsAttention) =
+            await RecoverPendingMergeJournalsForLibraryAsync(
+                library,
+                "library scan",
+                ct,
+                scanCache
+            );
+        if (mergeRecoveryNeedsAttention)
+        {
+            // Pending journal recovery needs attention: fail closed before any legacy cleanup,
+            // chapter repair, missing-row commit or orphan adoption can mutate this scope.
+            EmitPreservedLegacyPartialWarnings(library, scanCache);
+            return mergeRecoveryChanged;
+        }
+
         bool legacyPartialsChanged = await CleanupBrokenLegacyPartialsAsync(library, scanCache, ct);
 
         // Parallelize per-chapter within the library using fresh DbContexts per task
@@ -280,7 +297,7 @@ public partial class LibraryIntegrityChecker(
             .Where(c => c.Manga!.Library!.Id == library.Id)
             .Select(c => c.Id)
             .ToListAsync(ct);
-        int anyChange = legacyPartialsChanged ? 1 : 0;
+        int anyChange = mergeRecoveryChanged || legacyPartialsChanged ? 1 : 0;
 
         var parallelOptions = new ParallelOptions
         {
@@ -409,6 +426,26 @@ public partial class LibraryIntegrityChecker(
             return false;
         }
 
+        bool mergeRecoveryChanged = false;
+        bool mergeRecoveryNeedsAttention = false;
+        if (library is not null)
+        {
+            (mergeRecoveryChanged, mergeRecoveryNeedsAttention) =
+                await RecoverPendingMergeJournalsForLibraryAsync(
+                    library,
+                    $"manga scan of '{manga.PrimaryTitle}'",
+                    ct,
+                    scanCache
+                );
+        }
+
+        if (mergeRecoveryNeedsAttention)
+        {
+            // Fail closed before chapter checks, missing-row commits or orphan adoption can mutate
+            // anything in this manga's scope.
+            return mergeRecoveryChanged;
+        }
+
         int totalChapters = await dbContext
             .Chapters.Where(c => c.MangaId == manga.Id)
             .CountAsync(ct);
@@ -422,7 +459,7 @@ public partial class LibraryIntegrityChecker(
             .Where(c => c.MangaId == manga.Id)
             .Select(c => c.Id)
             .ToListAsync(ct);
-        int anyChange = 0;
+        int anyChange = mergeRecoveryChanged ? 1 : 0;
         var parallelOptions = new ParallelOptions
         {
             MaxDegreeOfParallelism = _maxDegreeOfParallelism,
@@ -528,6 +565,27 @@ public partial class LibraryIntegrityChecker(
                 return true; // Root refusal/unavailability needs attention and must not mutate anything
             }
 
+            bool mergeRecoveryChanged = false;
+            bool mergeRecoveryNeedsAttention = false;
+            if (library is not null)
+            {
+                (mergeRecoveryChanged, mergeRecoveryNeedsAttention) =
+                    await RecoverPendingMergeJournalsForChapterAsync(
+                        chapter,
+                        library,
+                        $"chapter scan of '{chapter.FileName}'",
+                        cancellationToken ?? CancellationToken.None,
+                        scanCache
+                    );
+            }
+
+            if (mergeRecoveryNeedsAttention)
+            {
+                // Fail closed before original/upscaled repair, missing-row commits or orphan
+                // reconciliation can mutate this chapter's scope.
+                return mergeRecoveryChanged;
+            }
+
             var origIntegrity = await CheckOriginalIntegrity(chapter, cancellationToken, scanCache);
             bool missingCommitChanged = false;
             if (library is not null)
@@ -572,7 +630,7 @@ public partial class LibraryIntegrityChecker(
                 scanCache,
                 cancellationToken ?? CancellationToken.None
             );
-            return chapterChanged || orphanChanged;
+            return chapterChanged || orphanChanged || mergeRecoveryChanged;
         }
         catch (OperationCanceledException)
             when (cancellationToken is { IsCancellationRequested: true })
@@ -632,6 +690,134 @@ public partial class LibraryIntegrityChecker(
         }
 
         return null;
+    }
+
+    private async Task<(
+        bool Changed,
+        bool NeedsAttention
+    )> RecoverPendingMergeJournalsForLibraryAsync(
+        Library library,
+        string scanScope,
+        CancellationToken cancellationToken,
+        LibraryScanCache? scanCache = null
+    )
+    {
+        try
+        {
+            if (
+                scanCache is not null
+                && !scanCache.HasJournalFilesUnderAnyRoot(
+                    ChapterMergeLibraryMutation.Roots(library)
+                )
+            )
+            {
+                return (false, false);
+            }
+
+            ChapterMergePendingRecoverySummary summary =
+                await ChapterMergePendingRecovery.RecoverLibraryAsync(
+                    dbContext,
+                    library,
+                    logger,
+                    cancellationToken,
+                    postCommitRecoveryService is null ? null : postCommitRecoveryService.HandleAsync
+                );
+            if (summary.Changed)
+            {
+                logger.LogInformation(
+                    "Recovered pending merge/revert journals in library {LibraryName} before {ScanScope}.",
+                    library.Name,
+                    scanScope
+                );
+            }
+
+            if (summary.NeedsAttention)
+            {
+                logger.LogWarning(
+                    "Pending merge/revert journal recovery in library {LibraryName} before {ScanScope} needs attention: {Reason}. The journals were left untouched.",
+                    library.Name,
+                    scanScope,
+                    summary.ConflictReason ?? "unresolved journal conflict"
+                );
+            }
+
+            return (summary.Changed, summary.NeedsAttention);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(
+                ex,
+                "Pending merge/revert journal recovery in library {LibraryName} before {ScanScope} failed; the scan continues without touching the journals.",
+                library.Name,
+                scanScope
+            );
+            return (false, true);
+        }
+    }
+
+    /// <summary>
+    ///     Fast no-journal path for a single-chapter scan: only the chapter's own series directory
+    ///     (and a library root for root-level chapters) is inspected shallowly. When no journal is
+    ///     present no recursive walk of the library root happens; when one is present the normal
+    ///     library-scoped recovery runs under the library mutation gate.
+    /// </summary>
+    private async Task<(
+        bool Changed,
+        bool NeedsAttention
+    )> RecoverPendingMergeJournalsForChapterAsync(
+        Chapter chapter,
+        Library library,
+        string scanScope,
+        CancellationToken cancellationToken,
+        LibraryScanCache? scanCache = null
+    )
+    {
+        var candidateDirectories = new List<(string Root, string Directory)>();
+        var seenCandidates = new HashSet<string>(
+            OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal
+        );
+        foreach (string? root in ChapterMergeLibraryMutation.Roots(library))
+        {
+            if (string.IsNullOrWhiteSpace(root))
+            {
+                continue;
+            }
+
+            if (seenCandidates.Add(root))
+            {
+                candidateDirectories.Add((root, root));
+            }
+
+            if (!string.IsNullOrWhiteSpace(chapter.RelativePath))
+            {
+                string? directory = Path.GetDirectoryName(Path.Combine(root, chapter.RelativePath));
+                if (!string.IsNullOrWhiteSpace(directory) && seenCandidates.Add(directory))
+                {
+                    candidateDirectories.Add((root, directory));
+                }
+            }
+        }
+
+        bool anyJournal = candidateDirectories.Any(candidate =>
+            ChapterMergeJournal
+                .EnumerateJournalFilesInDirectory(candidate.Directory, candidate.Root)
+                .Count > 0
+        );
+        if (!anyJournal)
+        {
+            return (false, false);
+        }
+
+        return await RecoverPendingMergeJournalsForLibraryAsync(
+            library,
+            scanScope,
+            cancellationToken,
+            scanCache
+        );
     }
 
     /// <summary>
@@ -791,6 +977,14 @@ public partial class LibraryIntegrityChecker(
                     artifactKind = "backup archive";
                 }
                 else if (TempSiblingPath.IsSafetyQuarantineName(name))
+                {
+                    artifactKind = "quarantined duplicate/recovery file";
+                }
+                else if (TempSiblingPath.IsMergeJournalName(name))
+                {
+                    artifactKind = "merge/revert recovery journal";
+                }
+                else if (TempSiblingPath.IsQuarantineSafetyName(name))
                 {
                     artifactKind = "quarantined duplicate/recovery file";
                 }

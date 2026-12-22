@@ -5,6 +5,7 @@ using MangaIngestWithUpscaling.Services.ChapterMerging;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
+using MangaIngestWithUpscaling.Tests.Testing;
 using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging.Abstractions;
 using NSubstitute;
@@ -177,7 +178,8 @@ public class ChapterPartMergerRestoreGateOrderingTests : IDisposable
         for (int i = 0; i < pageCount; i++)
         {
             using Stream entry = archive.CreateEntry($"{i:D4}.jpg").Open();
-            entry.Write([0xFF, 0xD8, 0xFF, 0xE0, (byte)i]);
+            byte[] pageBytes = MergeTestPageFixtures.FromPayload(".jpg", [(byte)i]);
+            entry.Write(pageBytes, 0, pageBytes.Length);
         }
 
         return path;

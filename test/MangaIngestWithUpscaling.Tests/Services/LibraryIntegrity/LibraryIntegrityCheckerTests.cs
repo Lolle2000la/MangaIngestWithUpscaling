@@ -13,6 +13,7 @@ using MangaIngestWithUpscaling.Services.Analysis;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
+using MangaIngestWithUpscaling.Services.ChapterMerging;
 using MangaIngestWithUpscaling.Services.ChapterRecognition;
 using MangaIngestWithUpscaling.Services.LibraryFiltering;
 using MangaIngestWithUpscaling.Services.LibraryIntegrity;
@@ -7193,6 +7194,78 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
         Assert.True(afterCleanup.IsUpscaled);
         Assert.Equal(layout.CanonicalRelative, afterCleanup.RelativePath);
         Assert.Equal(1, await ctx.Chapters.CountAsync(ct));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CheckForOrphanedFiles_UnresolvedJournal_RefusesDestructiveSupersededOrphanCleanup()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using ApplicationDbContext ctx = _db.CreateContext();
+        using SupersededOrphanLayout layout = await SetupSupersededOrphanAsync(
+            ctx,
+            chapterMarkedUpscaled: true
+        );
+        byte[] orphanBytes = await File.ReadAllBytesAsync(layout.OrphanPath, ct);
+        byte[] targetBytes = await File.ReadAllBytesAsync(layout.CanonicalUpscaledPath, ct);
+        string journalPath = ChapterMergeJournal.GetJournalPath(
+            layout.OriginalPath,
+            "unresolvedorphan"
+        );
+        await ChapterMergeJournal.WriteAsync(
+            journalPath,
+            new ChapterMergeJournalRecord
+            {
+                OperationId = "unresolvedorphan",
+                Kind = ChapterMergeJournalKind.Merge,
+                LibraryId = layout.Library.Id,
+                MangaId = layout.Manga.Id,
+                LibraryRoot = layout.NotRoot,
+                TargetFullPath = layout.OriginalPath,
+                TargetRelativePath = layout.CanonicalRelative,
+                TargetPreExisted = true,
+                TargetPreHash = "not-the-recorded-pre-hash",
+                TargetPostHash = "not-the-recorded-post-hash",
+                Phase = ChapterMergeJournalPhase.Published,
+            },
+            ct
+        );
+
+        var logger = new CapturingLogger<LibraryIntegrityChecker>();
+        LibraryIntegrityChecker checker = CreateChecker(
+            ctx,
+            new GenericFileSystem(),
+            logger,
+            metadata: CreateRealMetadataHandling()
+        );
+
+        bool changed = await InvokeCheckForOrphanedFilesAsync(
+            checker,
+            layout.Library,
+            CreateScanCache(),
+            ct
+        );
+
+        Assert.False(changed);
+        Assert.True(File.Exists(layout.OrphanPath));
+        Assert.Equal(orphanBytes, await File.ReadAllBytesAsync(layout.OrphanPath, ct));
+        Assert.True(File.Exists(layout.CanonicalUpscaledPath));
+        Assert.Equal(targetBytes, await File.ReadAllBytesAsync(layout.CanonicalUpscaledPath, ct));
+        Assert.True(File.Exists(layout.OriginalPath));
+        Assert.True(File.Exists(journalPath));
+        Assert.Empty(GetDeleteQuarantineTempFiles(layout.Temp));
+        Assert.True(HasLogEntry(logger, LogLevel.Warning, "needs attention", "left untouched"));
+        Assert.True(
+            HasLogEntry(
+                logger,
+                LogLevel.Error,
+                "Refusing to scan for orphaned files",
+                "pending merge/revert journal recovery needs attention"
+            )
+        );
+        Assert.False(
+            HasLogEntry(logger, LogLevel.Information, "Deleted superseded upscaled orphan file")
+        );
     }
 
     [Theory]

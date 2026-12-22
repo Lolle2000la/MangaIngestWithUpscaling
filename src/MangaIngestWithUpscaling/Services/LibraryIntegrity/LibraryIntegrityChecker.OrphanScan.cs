@@ -11,6 +11,7 @@ using MangaIngestWithUpscaling.Services.Analysis;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
+using MangaIngestWithUpscaling.Services.ChapterMerging;
 using MangaIngestWithUpscaling.Services.ChapterRecognition;
 using MangaIngestWithUpscaling.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Constants;
@@ -113,6 +114,8 @@ public partial class LibraryIntegrityChecker
         bool ownsOrphanScanCache = scanCache is null;
         try
         {
+            // Surface durable safety artifacts before the root policy check, as upstream did: it is
+            // read-only and warns operators even when the scan then refuses the root.
             SurfacePreservedSafetyArtifactsInLibraryRoots(
                 library,
                 targetManga is null
@@ -122,6 +125,9 @@ public partial class LibraryIntegrityChecker
                 orphanScanCache
             );
 
+            // Refuse unavailable/aliased roots before journal recovery mutates any files; the
+            // recovery itself runs under the same root policy and must not act on a root the scan
+            // has already refused.
             ArchiveDecision? rootDecision = await GetLibraryRootScanDecisionAsync(
                 library,
                 cancellationToken
@@ -167,7 +173,27 @@ public partial class LibraryIntegrityChecker
                 return false;
             }
 
-            bool anyChanges = false;
+            (bool mergeRecoveryChanged, bool journalNeedsAttention) =
+                await RecoverPendingMergeJournalsForLibraryAsync(
+                    library,
+                    targetManga is null
+                        ? "orphan scan"
+                        : $"orphan scan of '{targetManga.PrimaryTitle}'",
+                    cancellationToken,
+                    orphanScanCache
+                );
+            if (journalNeedsAttention)
+            {
+                // An unresolved journal may own files this scan would otherwise adopt or delete.
+                // Fail closed for every destructive action and report the conflict instead.
+                logger.LogError(
+                    "Refusing to scan for orphaned files in library {LibraryName} because pending merge/revert journal recovery needs attention. Preserving all files and rows.",
+                    library.Name
+                );
+                return false;
+            }
+
+            bool anyChanges = mergeRecoveryChanged;
 
             await using ApplicationDbContext orphanContext =
                 await dbContextFactory.CreateDbContextAsync(cancellationToken);
@@ -233,6 +259,14 @@ public partial class LibraryIntegrityChecker
                 cancellationToken
             );
 
+            // Materialize the journal target reservations once per orphan scan so each orphan does
+            // not walk the whole library roots again (O(orphans x files) -> O(files + orphans)).
+            OrphanJournalIndex journalIndex = await OrphanJournalIndex.LoadAsync(
+                ChapterMergeLibraryMutation.Roots(library),
+                orphanScanCache,
+                cancellationToken
+            );
+
             // Group files by their canonical path (treating original and upscaled as variants of the same chapter)
             var chapterGroups = await GroupChaptersByCanonicalPath(
                 allFoundChapters,
@@ -254,7 +288,8 @@ public partial class LibraryIntegrityChecker
                             snapshot,
                             cancellationToken,
                             scopedManga,
-                            orphanScanCache
+                            orphanScanCache,
+                            journalIndex
                         ) || anyChanges;
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -417,6 +452,255 @@ public partial class LibraryIntegrityChecker
         group.UpscalerProfileDto = upscalerProfile;
     }
 
+    private sealed class OrphanJournalIndex
+    {
+        private readonly List<string> _reservedPaths;
+        private readonly Dictionary<string, IReadOnlyList<string>> _directoryFiles = new(
+            OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal
+        );
+
+        private OrphanJournalIndex(List<string> reservedPaths) => _reservedPaths = reservedPaths;
+
+        public static async Task<OrphanJournalIndex> LoadAsync(
+            IEnumerable<string?> roots,
+            LibraryScanCache? scanCache,
+            CancellationToken cancellationToken
+        )
+        {
+            var reservedPaths = new List<string>();
+            var journalPaths = new HashSet<string>(StringComparer.Ordinal);
+            foreach (string? root in roots)
+            {
+                if (string.IsNullOrWhiteSpace(root))
+                {
+                    continue;
+                }
+
+                IReadOnlyList<string> files = scanCache is not null
+                    ? scanCache.GetJournalFilesForRoot(root)
+                    : ChapterMergeJournal.EnumerateJournalFiles(root);
+                foreach (string journal in files)
+                {
+                    journalPaths.Add(journal);
+                }
+            }
+
+            foreach (string journal in journalPaths.OrderBy(path => path, StringComparer.Ordinal))
+            {
+                try
+                {
+                    ChapterMergeJournalReadResult read = await ChapterMergeJournal.ReadAsync(
+                        journal,
+                        cancellationToken
+                    );
+                    if (read.Status != ChapterMergeJournalReadStatus.Valid || read.Record is null)
+                    {
+                        continue;
+                    }
+
+                    foreach (string? path in EnumerateJournalReferencedPaths(read.Record))
+                    {
+                        if (!string.IsNullOrWhiteSpace(path))
+                        {
+                            reservedPaths.Add(path);
+                        }
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // Best effort; malformed/unreadable journals are reported elsewhere.
+                }
+            }
+
+            return new OrphanJournalIndex(reservedPaths);
+        }
+
+        private static IEnumerable<string?> EnumerateJournalReferencedPaths(
+            ChapterMergeJournalRecord record
+        )
+        {
+            yield return record.TargetFullPath;
+            yield return record.BackupPath;
+            yield return record.StagingTempPath;
+            foreach (ChapterMergeJournalConsumedFile consumed in record.ConsumedFiles)
+            {
+                yield return consumed.FullPath;
+            }
+
+            if (record.Upscaled is not null)
+            {
+                yield return record.Upscaled.TargetFullPath;
+                yield return record.Upscaled.BackupPath;
+                yield return record.Upscaled.StagingTempPath;
+                foreach (ChapterMergeJournalConsumedFile consumed in record.Upscaled.ConsumedFiles)
+                {
+                    yield return consumed.FullPath;
+                }
+            }
+
+            if (record.Revert is not null)
+            {
+                yield return record.Revert.UpscaledMergedArchivePath;
+                yield return record.Revert.UpscaledMergedArchiveBackupPath;
+                foreach (ChapterMergeJournalConsumedFile part in record.Revert.RestoredParts)
+                {
+                    yield return part.FullPath;
+                }
+
+                foreach (
+                    ChapterMergeJournalConsumedFile part in record.Revert.RestoredUpscaledParts
+                )
+                {
+                    yield return part.FullPath;
+                }
+
+                foreach (string? staging in record.Revert.StagingTempPaths)
+                {
+                    yield return staging;
+                }
+            }
+        }
+
+        public static OrphanJournalIndex Empty { get; } = new([]);
+
+        public bool MatchesCandidatePaths(IReadOnlyList<string> candidatePaths) =>
+            _reservedPaths.Any(reserved =>
+                candidatePaths.Any(candidate =>
+                    ArchiveFileSafety.PathsAreExactlyEqual(candidate, reserved)
+                )
+            );
+
+        public IReadOnlyList<string> GetDirectoryFileNames(string directory)
+        {
+            if (!_directoryFiles.TryGetValue(directory, out IReadOnlyList<string>? files))
+            {
+                try
+                {
+                    files = Directory.Exists(directory)
+                        ? Directory
+                            .EnumerateFiles(directory)
+                            .Select(Path.GetFileName)
+                            .Where(name => !string.IsNullOrEmpty(name))
+                            .Select(name => name!)
+                            .ToList()
+                        : [];
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    files = [];
+                }
+
+                _directoryFiles[directory] = files;
+            }
+
+            return files;
+        }
+    }
+
+    private static bool IsLikelyMergeOutputOrphan(
+        Library library,
+        ChapterGroup group,
+        Manga? associatedManga,
+        OrphanScanSnapshot snapshot,
+        OrphanJournalIndex journalIndex
+    )
+    {
+        FoundChapter? source = group.OriginalChapter ?? group.UpscaledChapter;
+        if (source is null)
+        {
+            return false;
+        }
+
+        string? chapterNumber = ChapterNumberHelper.ExtractChapterNumber(source.FileName);
+        if (
+            chapterNumber is null
+            || !ChapterNumberHelper.TryParseChapterNumber(chapterNumber, out decimal numeric)
+            || Math.Abs(numeric - Math.Floor(numeric)) > 0.0000001m
+            || !ChapterNumberHelper.TryGetBaseChapterNumber(chapterNumber, out string baseNumber)
+        )
+        {
+            return false;
+        }
+
+        string? canonicalRelativePath = group.CanonicalRelativePath;
+        string? sourceRelativePath = source.RelativePath;
+        string?[] roots = ChapterMergeLibraryMutation.Roots(library);
+        var candidatePaths = new List<string>();
+        foreach (string? root in roots)
+        {
+            if (string.IsNullOrWhiteSpace(root))
+            {
+                continue;
+            }
+
+            foreach (string? relative in new[] { canonicalRelativePath, sourceRelativePath })
+            {
+                if (!string.IsNullOrWhiteSpace(relative))
+                {
+                    candidatePaths.Add(Path.Combine(root, relative));
+                }
+            }
+        }
+
+        if (journalIndex.MatchesCandidatePaths(candidatePaths))
+        {
+            return true;
+        }
+
+        var checkedDirectories = new HashSet<string>(
+            OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal
+        );
+        foreach (string? root in roots)
+        {
+            if (string.IsNullOrWhiteSpace(root) || string.IsNullOrWhiteSpace(sourceRelativePath))
+            {
+                continue;
+            }
+
+            string directory = Path.GetDirectoryName(Path.Combine(root, sourceRelativePath))
+                ?? root;
+            if (!checkedDirectories.Add(directory))
+            {
+                continue;
+            }
+
+            foreach (string fileName in journalIndex.GetDirectoryFileNames(directory))
+            {
+                if (string.Equals(fileName, source.FileName, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                string? siblingNumber = ChapterNumberHelper.ExtractChapterNumber(fileName);
+                if (
+                    siblingNumber is not null
+                    && ChapterNumberHelper.IsChapterPartNumber(siblingNumber, baseNumber)
+                )
+                {
+                    return true;
+                }
+            }
+        }
+
+        // Only tracked sibling-part chapters of the associated manga in the same directory count as
+        // evidence that this orphan is a merge output; an unrelated manga's Chapter 5.1 must not
+        // block adopting an orphan Chapter 5.cbz (and vice versa).
+        if (
+            associatedManga is not null
+            && snapshot.HasSiblingPartChapterInSameSeries(
+                associatedManga.Id,
+                Path.GetDirectoryName(sourceRelativePath) ?? string.Empty,
+                baseNumber,
+                source.FileName
+            )
+        )
+        {
+            return true;
+        }
+
+        return false;
+    }
+
     private async Task<bool> ProcessOrphanedChapterGroupAsync(
         ApplicationDbContext context,
         Library library,
@@ -424,7 +708,8 @@ public partial class LibraryIntegrityChecker
         OrphanScanSnapshot snapshot,
         CancellationToken cancellationToken,
         Manga? targetManga = null,
-        LibraryScanCache? scanCache = null
+        LibraryScanCache? scanCache = null,
+        OrphanJournalIndex? journalIndex = null
     )
     {
         await snapshot.EnsureFreshAsync(context, library, cancellationToken);
@@ -622,6 +907,7 @@ public partial class LibraryIntegrityChecker
                 freshCheck.UniqueFileNameMatch,
                 associatedManga != null,
                 scanCache,
+                journalIndex,
                 cancellationToken
             );
             await RememberReconciledChapterAsync(
@@ -683,6 +969,24 @@ public partial class LibraryIntegrityChecker
                 "Skipping creation for orphaned chapter group '{CanonicalPath}' (file '{FileName}') because the chapter lookup changed or became ambiguous before creation. Leaving everything untouched.",
                 group.CanonicalRelativePath,
                 groupFileName
+            );
+            return false;
+        }
+
+        if (
+            IsLikelyMergeOutputOrphan(
+                library,
+                group,
+                associatedManga,
+                snapshot,
+                journalIndex ?? OrphanJournalIndex.Empty
+            )
+        )
+        {
+            logger.LogWarning(
+                "Orphaned original file '{FileName}' at '{RelativePath}' appears to be a merged chapter output awaiting merge/revert recovery; leaving it untouched and not creating a plain chapter row.",
+                group.OriginalChapter.FileName,
+                group.OriginalChapter.RelativePath
             );
             return false;
         }
@@ -1278,6 +1582,7 @@ public partial class LibraryIntegrityChecker
         bool uniqueFileNameMatch,
         bool associationConfident,
         LibraryScanCache? scanCache,
+        OrphanJournalIndex? journalIndex,
         CancellationToken cancellationToken
     )
     {
@@ -1494,6 +1799,12 @@ public partial class LibraryIntegrityChecker
                     orphanUpscaledSource!,
                     canonicalUpscaledPath
                 );
+            bool orphanReservedByJournal =
+                journalIndex is not null
+                && journalIndex.MatchesCandidatePaths([
+                    orphanUpscaledSource!,
+                    canonicalUpscaledPath,
+                ]);
 
             if (targetExists)
             {
@@ -1560,7 +1871,7 @@ public partial class LibraryIntegrityChecker
                         // association, proven distinct path identity, and strong verification of
                         // the preserved canonical target before and after quarantining the source.
                         // Page-name equality alone authorizes a move, never either delete.
-                        if (associationConfident && identical)
+                        if (associationConfident && identical && !orphanReservedByJournal)
                         {
                             if (
                                 await TryDeleteDuplicateFileGuardedAsync(
@@ -1607,6 +1918,7 @@ public partial class LibraryIntegrityChecker
                                 associationConfident
                                 && uniqueFileNameMatch
                                 && orphanIdentity == PathIdentity.Different
+                                && !orphanReservedByJournal
                             )
                             {
                                 // Differing metadata/zip bytes are historical drift; the canonical
@@ -1660,6 +1972,8 @@ public partial class LibraryIntegrityChecker
                                     !associationConfident
                                         ? "its series association is not unambiguous"
                                     : !uniqueFileNameMatch ? "the filename match is not unique"
+                                    : orphanReservedByJournal
+                                        ? "a pending merge/revert journal reserves it"
                                     : $"its path identity could not be proven distinct from the canonical target ({orphanIdentity})";
                                 logger.LogWarning(
                                     "Preserving both upscaled archives for chapter '{FileName}' ({ChapterId}): orphan source '{SourcePath}' differs byte-wise from canonical target '{CanonicalPath}' and {IneligibleReason}. Deleting a duplicate requires byte-identical content or a strongly verified canonical target.",
@@ -1670,6 +1984,16 @@ public partial class LibraryIntegrityChecker
                                     ineligibleReason
                                 );
                             }
+                        }
+                        else if (orphanReservedByJournal)
+                        {
+                            logger.LogWarning(
+                                "Preserving orphaned upscaled source '{SourcePath}' for chapter '{FileName}' ({ChapterId}) because a pending merge/revert journal reserves it or its canonical target '{CanonicalPath}'.",
+                                orphanUpscaledSource,
+                                chapter.FileName,
+                                chapter.Id,
+                                canonicalUpscaledPath
+                            );
                         }
                         else
                         {
@@ -1716,7 +2040,7 @@ public partial class LibraryIntegrityChecker
                             // delete it through the semantic superseded-source path only after
                             // strong verification of the canonical target and a confident unique
                             // association.
-                            if (associationConfident && identical)
+                            if (associationConfident && identical && !orphanReservedByJournal)
                             {
                                 if (
                                     await TryDeleteDuplicateFileGuardedAsync(
@@ -1757,6 +2081,16 @@ public partial class LibraryIntegrityChecker
                             {
                                 logger.LogWarning(
                                     "Preserving upscaled source '{SourcePath}' while adopting canonical upscale '{CanonicalPath}' for chapter '{FileName}' ({ChapterId}) because the files are not byte-identical; this scan only removes byte-identical duplicates, and a later scan may remove this superseded source only after strong verification of the canonical target.",
+                                    orphanUpscaledSource,
+                                    canonicalUpscaledPath,
+                                    chapter.FileName,
+                                    chapter.Id
+                                );
+                            }
+                            else if (orphanReservedByJournal)
+                            {
+                                logger.LogWarning(
+                                    "Preserving upscaled source '{SourcePath}' while adopting canonical upscale '{CanonicalPath}' for chapter '{FileName}' ({ChapterId}) because a pending merge/revert journal reserves it.",
                                     orphanUpscaledSource,
                                     canonicalUpscaledPath,
                                     chapter.FileName,

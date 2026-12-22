@@ -872,6 +872,96 @@ public class MangaLibraryMoverTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
+    public async Task MoveMangaAsync_WhenTargetLibraryRootsChangeWhileWaitingForGate_RefusesWithoutMovesOrDirectories()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using TestDatabase database = TestDatabaseFactory.Create();
+        Library sourceLibrary = CreateTestLibrary("Stale Wait Source");
+        Library targetLibrary = CreateTestLibrary("Stale Wait Target");
+        Manga manga = CreateTestManga(sourceLibrary, "Test Manga");
+        Chapter chapter = CreateTestChapter(manga, "chapter1.cbz");
+        manga.Chapters.Add(chapter);
+        await using (ApplicationDbContext seed = await database.CreateContextAsync(ct))
+        {
+            seed.Libraries.AddRange(sourceLibrary, targetLibrary);
+            seed.MangaSeries.Add(manga);
+            await seed.SaveChangesAsync(ct);
+        }
+
+        string sourcePath = Path.Combine(
+            sourceLibrary.NotUpscaledLibraryPath,
+            chapter.RelativePath
+        );
+        Directory.CreateDirectory(Path.GetDirectoryName(sourcePath)!);
+        await File.WriteAllTextAsync(sourcePath, "chapter-content", ct);
+        string oldTargetSeriesDirectory = Path.Combine(
+            targetLibrary.NotUpscaledLibraryPath!,
+            "Test Manga"
+        );
+        string oldTargetUpscaledSeriesDirectory = Path.Combine(
+            targetLibrary.UpscaledLibraryPath!,
+            "Test Manga"
+        );
+        string newTargetRoot = Path.Combine(_tempDir, "Stale Wait Target Changed");
+        Directory.CreateDirectory(newTargetRoot);
+
+        LibraryMutationBatch holder = await LibraryArchiveMutationGate.AcquireBatchAsync(
+            [targetLibrary.NotUpscaledLibraryPath, targetLibrary.UpscaledLibraryPath],
+            ct
+        );
+        await using ApplicationDbContext db = await database.CreateContextAsync(ct);
+        MangaLibraryMover mover = new(
+            Substitute.For<ILogger<MangaLibraryMover>>(),
+            db,
+            Substitute.For<ITaskQueue>(),
+            new GenericFileSystem()
+        );
+        Manga trackedManga = await db
+            .MangaSeries.Include(m => m.Library)
+            .Include(m => m.Chapters)
+            .SingleAsync(m => m.Id == manga.Id, ct);
+        Library trackedTarget = await db.Libraries.SingleAsync(l => l.Id == targetLibrary.Id, ct);
+        Task moveTask;
+        try
+        {
+            moveTask = Task.Run(() => mover.MoveMangaAsync(trackedManga, trackedTarget, ct), ct);
+            await MutationGateTestSupport
+                .WaitForGateWaiterAsync(
+                    targetLibrary.NotUpscaledLibraryPath!,
+                    expectedReferences: 2,
+                    ct
+                )
+                .WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+            await using ApplicationDbContext update = await database.CreateContextAsync(ct);
+            Library row = await update.Libraries.SingleAsync(l => l.Id == targetLibrary.Id, ct);
+            row.NotUpscaledLibraryPath = newTargetRoot;
+            await update.SaveChangesAsync(ct);
+        }
+        finally
+        {
+            holder.Dispose();
+        }
+
+        await moveTask.WaitAsync(TimeSpan.FromSeconds(30), ct);
+
+        Assert.True(File.Exists(sourcePath));
+        Assert.False(Directory.Exists(oldTargetSeriesDirectory));
+        Assert.False(Directory.Exists(oldTargetUpscaledSeriesDirectory));
+        await using ApplicationDbContext verify = await database.CreateContextAsync(ct);
+        Chapter stored = await verify.Chapters.SingleAsync(c => c.Id == chapter.Id, ct);
+        Assert.Equal(
+            sourceLibrary.Id,
+            await verify
+                .MangaSeries.Where(m => m.Id == manga.Id)
+                .Select(m => m.LibraryId)
+                .SingleAsync(ct)
+        );
+        Assert.Equal(Path.Combine("Test Manga", "chapter1.cbz"), stored.RelativePath);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
     public async Task MoveMangaAsync_WhileTargetLibraryGateIsHeld_WaitsBeforeCreatingDirectoriesAndPublishesVersions()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;

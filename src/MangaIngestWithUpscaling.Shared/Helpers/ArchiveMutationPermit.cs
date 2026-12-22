@@ -35,6 +35,15 @@ public sealed class ArchiveMutationPermit
     public bool Active => Volatile.Read(ref _active) != 0;
 
     /// <summary>
+    ///     True when the current asynchronous flow has an active <see cref="ArchiveMutationPermit" />
+    ///     that covers every gate key of <paramref name="path" />. Callers nested inside a boundary
+    ///     use this to skip re-acquiring only the gates the boundary already owns while still
+    ///     acquiring gates for paths the permit does not cover.
+    /// </summary>
+    public static bool IsCoveredByActivePermit(string path) =>
+        Current is { Active: true } permit && permit.Covers(path);
+
+    /// <summary>
     ///     True when this permit is still active and every gate key
     ///     (<see cref="PhysicalPathResolver.GetGateKeys" />) for <paramref name="path" /> is covered;
     ///     keys are matched case-insensitively like the gate itself.

@@ -31,6 +31,12 @@ public sealed record MergePublishGuard(
 ///     pass the protected-original context without changing the established <see cref="IChapterPartMerger" />
 ///     signatures that test substitutes target.
 /// </summary>
+public sealed record RestoredChapterPartPublication(
+    string FileName,
+    string FullPath,
+    string ContentHash
+);
+
 public interface IChapterPartMergerGuarded : IChapterPartMerger
 {
     Task<ChapterMergeResult> ProcessChapterMergingAsync(
@@ -77,7 +83,14 @@ public interface IChapterPartMergerGuarded : IChapterPartMerger
         CancellationToken cancellationToken,
         MergePublishGuard? restoreGuard,
         LibraryMutationBatch? heldLibraryBatch = null,
-        OriginalArchiveIndex? heldOriginals = null
+        OriginalArchiveIndex? heldOriginals = null,
+        Func<RestoredChapterPartPublication, CancellationToken, Task>? onPartPublishedAsync = null,
+        Func<
+            RestoredChapterPartPublication,
+            string,
+            CancellationToken,
+            Task
+        >? prepareArchiveReplacementAsync = null
     );
 }
 
@@ -88,100 +101,79 @@ public partial class ChapterPartMerger(
     ILogger<ChapterPartMerger> logger
 ) : IChapterPartMergerGuarded
 {
-    private const decimal ChapterPartIncrement = 0.1m;
-    private const decimal DecimalComparisonTolerance = 0.001m;
-
     public Dictionary<string, List<FoundChapter>> GroupChapterPartsForMerging(
         IEnumerable<FoundChapter> chapters,
         Func<string, bool> isLastChapter
     )
     {
         var result = new Dictionary<string, List<FoundChapter>>();
-
+        List<FoundChapter> chapterList = chapters.ToList();
         logger.LogDebug(
             "GroupChapterPartsForMerging: Processing {ChapterCount} chapters",
-            chapters.Count()
+            chapterList.Count
         );
 
-        foreach (FoundChapter chapter in chapters)
+        if (chapterList.Count == 0)
         {
-            string? chapterNumber = ExtractChapterNumber(chapter);
-            if (chapterNumber == null)
-            {
-                logger.LogDebug(
-                    "GroupChapterPartsForMerging: Skipping {FileName} - no chapter number extracted",
-                    chapter.FileName
-                );
-                continue;
-            }
-
-            string? baseNumber = ExtractBaseChapterNumber(chapterNumber);
-            if (baseNumber == null)
-            {
-                logger.LogDebug(
-                    "GroupChapterPartsForMerging: Skipping {FileName} (chapter {ChapterNumber}) - no base number extracted",
-                    chapter.FileName,
-                    chapterNumber
-                );
-                continue;
-            }
-
-            // Don't merge if this is the latest chapter
-            if (isLastChapter(baseNumber))
-            {
-                logger.LogDebug(
-                    "GroupChapterPartsForMerging: Skipping {FileName} (chapter {ChapterNumber}, base {BaseNumber}) - is latest chapter",
-                    chapter.FileName,
-                    chapterNumber,
-                    baseNumber
-                );
-                continue;
-            }
-
-            if (!result.ContainsKey(baseNumber))
-            {
-                result[baseNumber] = new List<FoundChapter>();
-            }
-
-            result[baseNumber].Add(chapter);
-            logger.LogDebug(
-                "GroupChapterPartsForMerging: Added {FileName} (chapter {ChapterNumber}) to base group {BaseNumber}",
-                chapter.FileName,
-                chapterNumber,
-                baseNumber
-            );
+            return result;
         }
 
-        // Only return groups that have more than one part AND have consecutive decimal steps
-        // For groups with gaps, extract only the consecutive sequence from the beginning
-        var filteredResult = new Dictionary<string, List<FoundChapter>>();
-
-        foreach (var kvp in result.Where(kvp => kvp.Value.Count > 1))
+        var sourceByKey = new Dictionary<string, FoundChapter>(StringComparer.Ordinal);
+        var ingestCandidates = new List<ChapterMergeChapter>(chapterList.Count);
+        foreach (FoundChapter chapter in chapterList)
         {
-            List<FoundChapter> consecutiveChapters = GetConsecutiveChapterParts(kvp.Value, kvp.Key);
-            if (consecutiveChapters.Count > 1)
+            ChapterMergeChapter dto = ChapterMergeChapter.FromFoundChapter(chapter);
+            sourceByKey.TryAdd(MergeLookupKey(dto.FileName, dto.ChapterNumber), chapter);
+            ingestCandidates.Add(dto);
+        }
+
+        var snapshot = new ChapterMergeSnapshot
+        {
+            PrimaryTitle = "Series",
+            IngestCandidates = ingestCandidates,
+        };
+        ChapterMergePlanResult planResult = ChapterMergePlanner.CreatePlan(
+            snapshot,
+            new ChapterMergeOptions
             {
-                filteredResult[kvp.Key] = consecutiveChapters;
-                if (consecutiveChapters.Count < kvp.Value.Count)
+                LatestChapterPredicate = isLastChapter,
+                ValidateExistingPageMetadata = false,
+            }
+        );
+
+        foreach (ChapterMergePlan plan in planResult.Plans)
+        {
+            if (plan.Action != ChapterMergePlanAction.CreateNewMerge)
+            {
+                continue;
+            }
+
+            var group = new List<FoundChapter>();
+            foreach (ChapterMergePlannedMember member in plan.Members)
+            {
+                if (
+                    sourceByKey.TryGetValue(
+                        MergeLookupKey(member.FileName, member.ChapterNumber),
+                        out FoundChapter? source
+                    )
+                )
                 {
-                    logger.LogDebug(
-                        "GroupChapterPartsForMerging: Found {ConsecutiveCount} consecutive chapters out of {TotalCount} for base {BaseNumber}",
-                        consecutiveChapters.Count,
-                        kvp.Value.Count,
-                        kvp.Key
-                    );
+                    group.Add(source);
                 }
+            }
+
+            if (group.Count > 1)
+            {
+                result[plan.BaseChapterNumber] = group;
             }
         }
 
         logger.LogDebug(
-            "GroupChapterPartsForMerging: Initial groups: {InitialCount}, After filtering: {FilteredCount}. Groups: [{Groups}]",
-            result.Count,
-            filteredResult.Count,
-            string.Join(", ", filteredResult.Keys)
+            "GroupChapterPartsForMerging: Groups: [{Groups}]",
+            string.Join(", ", result.Keys)
         );
 
-        return filteredResult;
+        return result;
     }
 
     /// <summary>
@@ -202,140 +194,174 @@ public partial class ChapterPartMerger(
     )
     {
         var result = new Dictionary<string, List<FoundChapter>>();
-
+        List<FoundChapter> chapterList = chapters.ToList();
         logger.LogDebug(
             "GroupChaptersForAdditionToExistingMerged: Processing {ChapterCount} chapters, {ExistingMergedCount} existing merged base numbers: [{ExistingMerged}]",
-            chapters.Count(),
+            chapterList.Count,
             existingMergedBaseNumbers.Count,
             string.Join(", ", existingMergedBaseNumbers)
         );
 
-        // Group candidate chapters by base number first
-        var candidatesByBase = new Dictionary<string, List<FoundChapter>>();
+        var sourceByKey = new Dictionary<string, FoundChapter>(StringComparer.Ordinal);
+        var candidatesByBase = new Dictionary<
+            string,
+            List<(ChapterMergeChapter Dto, decimal BaseNumber)>
+        >(StringComparer.Ordinal);
 
-        foreach (FoundChapter chapter in chapters)
+        foreach (FoundChapter chapter in chapterList)
         {
             string? chapterNumber = ExtractChapterNumber(chapter);
             if (chapterNumber == null)
             {
-                logger.LogDebug(
-                    "GroupChaptersForAdditionToExistingMerged: Skipping {FileName} - no chapter number extracted",
-                    chapter.FileName
-                );
                 continue;
             }
 
-            string? baseNumber = ExtractBaseChapterNumber(chapterNumber);
-            if (baseNumber == null)
+            if (!ChapterNumberHelper.TryGetBaseChapterNumber(chapterNumber, out string baseNumber))
             {
-                logger.LogDebug(
-                    "GroupChaptersForAdditionToExistingMerged: Skipping {FileName} (chapter {ChapterNumber}) - no base number extracted",
-                    chapter.FileName,
-                    chapterNumber
-                );
                 continue;
             }
 
-            // Only consider chapters whose base number matches an existing merged chapter
             if (!existingMergedBaseNumbers.Contains(baseNumber))
             {
-                logger.LogDebug(
-                    "GroupChaptersForAdditionToExistingMerged: Skipping {FileName} (chapter {ChapterNumber}, base {BaseNumber}) - base number not in existing merged chapters",
-                    chapter.FileName,
-                    chapterNumber,
-                    baseNumber
-                );
                 continue;
             }
 
-            // Don't merge if this is the latest chapter
-            if (isLastChapter(baseNumber))
+            // Additions to an existing merged row are the continuation of an already-approved merge;
+            // the production planner allows them even when the base is the latest chapter, so this
+            // helper deliberately does not apply the latest-chapter exclusion here.
+            if (!ChapterNumberHelper.IsChapterPartNumber(chapterNumber, baseNumber))
             {
-                logger.LogDebug(
-                    "GroupChaptersForAdditionToExistingMerged: Skipping {FileName} (chapter {ChapterNumber}, base {BaseNumber}) - is latest chapter",
-                    chapter.FileName,
-                    chapterNumber,
-                    baseNumber
-                );
                 continue;
             }
 
-            // Validate that this is a proper chapter part (has decimal part)
-            if (!IsChapterPart(chapterNumber, baseNumber))
+            if (!existingMergedParts.ContainsKey(baseNumber))
             {
-                logger.LogDebug(
-                    "GroupChaptersForAdditionToExistingMerged: Skipping {FileName} (chapter {ChapterNumber}, base {BaseNumber}) - not a valid chapter part",
-                    chapter.FileName,
-                    chapterNumber,
-                    baseNumber
-                );
                 continue;
             }
 
-            if (!candidatesByBase.ContainsKey(baseNumber))
+            if (!ChapterNumberHelper.TryGetBaseNumber(chapterNumber, out decimal baseDecimal))
             {
-                candidatesByBase[baseNumber] = new List<FoundChapter>();
+                continue;
             }
 
-            candidatesByBase[baseNumber].Add(chapter);
-            logger.LogDebug(
-                "GroupChaptersForAdditionToExistingMerged: Added candidate {FileName} (chapter {ChapterNumber}) for base group {BaseNumber}",
-                chapter.FileName,
-                chapterNumber,
-                baseNumber
-            );
+            ChapterMergeChapter dto = ChapterMergeChapter.FromFoundChapter(chapter) with
+            {
+                ChapterNumber = chapterNumber,
+            };
+            sourceByKey.TryAdd(MergeLookupKey(dto.FileName, dto.ChapterNumber), chapter);
+            if (!candidatesByBase.TryGetValue(baseNumber, out var baseCandidates))
+            {
+                baseCandidates = [];
+                candidatesByBase[baseNumber] = baseCandidates;
+            }
+
+            baseCandidates.Add((dto, baseDecimal));
         }
 
-        // Now validate consecutive sequences for each base number
+        if (candidatesByBase.Count == 0)
+        {
+            return result;
+        }
+
+        var syntheticExisting = new List<ChapterMergeExistingMerged>();
+        var ingestCandidates = new List<ChapterMergeChapter>();
+        int syntheticId = 0;
         foreach (var (baseNumber, candidates) in candidatesByBase)
         {
-            // Get the existing merged parts for this base number
-            if (!existingMergedParts.TryGetValue(baseNumber, out List<string>? mergedParts))
+            List<string> mergedParts = existingMergedParts[baseNumber];
+            var syntheticParts = new List<(string PartNumber, decimal Value)>();
+            foreach (string partNumber in mergedParts)
             {
-                logger.LogDebug(
-                    "GroupChaptersForAdditionToExistingMerged: No existing merged parts info for base {BaseNumber}, skipping validation",
-                    baseNumber
+                if (!ChapterNumberHelper.TryParseChapterNumber(partNumber, out decimal partValue))
+                {
+                    continue;
+                }
+
+                syntheticParts.Add((partNumber, partValue));
+            }
+
+            syntheticParts.Sort((left, right) => left.Value.CompareTo(right.Value));
+            var originalParts = new List<OriginalChapterPart>();
+            for (int i = 0; i < syntheticParts.Count; i++)
+            {
+                originalParts.Add(
+                    new OriginalChapterPart
+                    {
+                        FileName = $"Chapter {syntheticParts[i].PartNumber}.cbz",
+                        ChapterNumber = syntheticParts[i].PartNumber,
+                        Metadata = new ExtractedMetadata(
+                            "Series",
+                            null,
+                            syntheticParts[i].PartNumber
+                        ),
+                        PageNames = [$"{i:D4}.jpg"],
+                        StartPageIndex = i,
+                        EndPageIndex = i,
+                    }
                 );
+            }
+
+            syntheticId++;
+            syntheticExisting.Add(
+                new ChapterMergeExistingMerged
+                {
+                    MergedChapterInfoId = syntheticId,
+                    ChapterId = -syntheticId,
+                    FileName = $"Chapter {baseNumber}.cbz",
+                    RelativePath = $"Chapter {baseNumber}.cbz",
+                    MergedChapterNumber = baseNumber,
+                    OriginalParts = originalParts,
+                }
+            );
+            ingestCandidates.AddRange(candidates.Select(candidate => candidate.Dto));
+        }
+
+        var snapshot = new ChapterMergeSnapshot
+        {
+            PrimaryTitle = "Series",
+            IngestCandidates = ingestCandidates,
+            ExistingMerged = syntheticExisting,
+        };
+        ChapterMergePlanResult planResult = ChapterMergePlanner.CreatePlan(
+            snapshot,
+            new ChapterMergeOptions
+            {
+                LatestChapterPredicate = isLastChapter,
+                ValidateExistingPageMetadata = false,
+            }
+        );
+
+        foreach (ChapterMergePlan plan in planResult.Plans)
+        {
+            if (
+                plan.Action
+                    is not (
+                        ChapterMergePlanAction.ExtendExistingMerged
+                        or ChapterMergePlanAction.RebuildExistingMerged
+                    )
+                || plan.NewMembers.Count == 0
+            )
+            {
                 continue;
             }
 
-            // Combine existing parts with candidates to check for consecutive sequence
-            var allChapters = mergedParts
-                .Select(num => CreateFoundChapter($"Chapter {num}.cbz", num))
-                .Concat(candidates)
-                .ToList();
-
-            // Use GetConsecutiveChapterParts to find the consecutive sequence
-            List<FoundChapter> consecutiveChapters = GetConsecutiveChapterParts(
-                allChapters,
-                baseNumber
-            );
-
-            // Find which candidates are in the consecutive sequence
-            var consecutiveCandidates = candidates
-                .Where(c =>
-                    consecutiveChapters.Any(cc =>
-                        cc.FileName == c.FileName || cc.Metadata.Number == c.Metadata.Number
+            var group = new List<FoundChapter>();
+            foreach (ChapterMergePlannedMember member in plan.NewMembers)
+            {
+                if (
+                    sourceByKey.TryGetValue(
+                        MergeLookupKey(member.FileName, member.ChapterNumber),
+                        out FoundChapter? source
                     )
                 )
-                .ToList();
-
-            if (consecutiveCandidates.Any())
-            {
-                result[baseNumber] = consecutiveCandidates;
-                logger.LogDebug(
-                    "GroupChaptersForAdditionToExistingMerged: Will add {Count} consecutive chapters to existing merged base {BaseNumber}",
-                    consecutiveCandidates.Count,
-                    baseNumber
-                );
+                {
+                    group.Add(source);
+                }
             }
-            else if (candidates.Any())
+
+            if (group.Count > 0)
             {
-                logger.LogDebug(
-                    "GroupChaptersForAdditionToExistingMerged: Rejected {Count} candidates for base {BaseNumber} due to gaps in sequence",
-                    candidates.Count,
-                    baseNumber
-                );
+                result[plan.BaseChapterNumber] = group;
             }
         }
 
@@ -1345,7 +1371,8 @@ public partial class ChapterPartMerger(
             cancellationToken,
             restoreGuard: null,
             heldLibraryBatch: null,
-            heldOriginals: null
+            heldOriginals: null,
+            onPartPublishedAsync: null
         );
 
     public Task<List<FoundChapter>> RestoreChapterPartsAsync(
@@ -1355,7 +1382,14 @@ public partial class ChapterPartMerger(
         CancellationToken cancellationToken,
         MergePublishGuard? restoreGuard,
         LibraryMutationBatch? heldLibraryBatch = null,
-        OriginalArchiveIndex? heldOriginals = null
+        OriginalArchiveIndex? heldOriginals = null,
+        Func<RestoredChapterPartPublication, CancellationToken, Task>? onPartPublishedAsync = null,
+        Func<
+            RestoredChapterPartPublication,
+            string,
+            CancellationToken,
+            Task
+        >? prepareArchiveReplacementAsync = null
     ) =>
         RestoreChapterPartsCoreAsync(
             mergedChapterPath,
@@ -1364,7 +1398,9 @@ public partial class ChapterPartMerger(
             cancellationToken,
             restoreGuard,
             heldLibraryBatch,
-            heldOriginals
+            heldOriginals,
+            onPartPublishedAsync,
+            prepareArchiveReplacementAsync
         );
 
     private async Task<List<FoundChapter>> RestoreChapterPartsCoreAsync(
@@ -1374,7 +1410,14 @@ public partial class ChapterPartMerger(
         CancellationToken cancellationToken,
         MergePublishGuard? restoreGuard,
         LibraryMutationBatch? heldLibraryBatch,
-        OriginalArchiveIndex? heldOriginals
+        OriginalArchiveIndex? heldOriginals,
+        Func<RestoredChapterPartPublication, CancellationToken, Task>? onPartPublishedAsync = null,
+        Func<
+            RestoredChapterPartPublication,
+            string,
+            CancellationToken,
+            Task
+        >? prepareArchiveReplacementAsync = null
     )
     {
         if (
@@ -1554,7 +1597,9 @@ public partial class ChapterPartMerger(
                 restoreGuard,
                 activeLibraryBatch,
                 restoreOriginals,
-                restoreLibraryRoots
+                restoreLibraryRoots,
+                onPartPublishedAsync,
+                prepareArchiveReplacementAsync
             );
         }
         finally
@@ -1580,254 +1625,405 @@ public partial class ChapterPartMerger(
         MergePublishGuard? restoreGuard,
         LibraryMutationBatch? activeLibraryBatch,
         OriginalArchiveIndex? restoreOriginals,
-        string?[] restoreLibraryRoots
+        string?[] restoreLibraryRoots,
+        Func<RestoredChapterPartPublication, CancellationToken, Task>? onPartPublishedAsync,
+        Func<
+            RestoredChapterPartPublication,
+            string,
+            CancellationToken,
+            Task
+        >? prepareArchiveReplacementAsync
     )
     {
-        var restoredChapters = new List<FoundChapter>();
+        var restoredChapters = new List<(int Index, FoundChapter Chapter)>();
+        var publishedParts = new List<(string Path, string Hash)>();
+        List<(OriginalChapterPart Part, int Index)> processingOrder = originalParts
+            .Select((part, index) => (Part: part, Index: index))
+            .ToList();
+        if (prepareArchiveReplacementAsync is not null)
+        {
+            // A base-in-place merge's base part has the merged archive's own filename. Restore
+            // every other part first so the merged archive is read out completely and closed
+            // before its path is replaced by the restored base part.
+            processingOrder =
+            [
+                .. processingOrder.Where(item =>
+                    !IsPartAtMergedArchivePath(
+                        normalizedOutputDirectory,
+                        item.Part.FileName,
+                        mergedChapterPath
+                    )
+                ),
+                .. processingOrder.Where(item =>
+                    IsPartAtMergedArchivePath(
+                        normalizedOutputDirectory,
+                        item.Part.FileName,
+                        mergedChapterPath
+                    )
+                ),
+            ];
+        }
 
-        await using (
-            ZipArchive mergedArchive = await ZipFile.OpenReadAsync(
+        try
+        {
+            ZipArchive? openArchive = await ZipFile.OpenReadAsync(
                 mergedChapterPath,
                 cancellationToken
-            )
-        )
-        {
-            foreach (OriginalChapterPart originalPart in originalParts)
+            );
+            try
             {
-                if (
-                    !ChapterArchivePath.TryResolveForMutation(
-                        normalizedOutputDirectory,
-                        originalPart.FileName,
-                        out string partPath,
-                        out string partPathError
-                    )
-                )
+                foreach ((OriginalChapterPart originalPart, int originalIndex) in processingOrder)
                 {
-                    throw new InvalidOperationException(
-                        $"Refusing to restore chapter part '{originalPart.FileName}': {partPathError}. No files were changed."
-                    );
-                }
-
-                // Build the restored part in a sibling staging temp and publish it exclusively;
-                // the live path is never opened for writing, so an existing part is preserved and
-                // a failure cannot leave a truncated/partial live archive. The staging temp name is
-                // fixed before the gate so the gate covers both paths, while the stale-temp sweep
-                // (a destructive write in the library directory) happens only after the chapter gate
-                // is held and the library mutation batch is marked.
-                string stagedPartPath = TempSiblingPath.For(partPath, "restore");
-
-                using IDisposable gate = await ChapterArchiveWriteGate.AcquireExclusiveAsync(
-                    [partPath, stagedPartPath],
-                    cancellationToken
-                );
-                using IDisposable permit = ArchiveMutationPermit.CreateScope([
-                    partPath,
-                    stagedPartPath,
-                ]);
-
-                if (PathEntryExists(partPath))
-                {
-                    throw new IOException(
-                        $"Refusing to restore chapter part '{partPath}': the path already exists and will not be overwritten."
-                    );
-                }
-
-                if (PathEntryExists(stagedPartPath))
-                {
-                    throw new IOException(
-                        $"Refusing to restore chapter part '{partPath}': the staging path '{stagedPartPath}' already exists."
-                    );
-                }
-
-                if (restoreGuard is not null)
-                {
+                    ZipArchive mergedArchive = openArchive!;
                     if (
-                        restoreOriginals is null
-                        || !ChapterMergeLibraryMutation.IsVersionedAndCurrentCovering(
-                            restoreOriginals,
-                            restoreLibraryRoots
-                        )
-                    )
-                    {
-                        restoreOriginals = restoreGuard.ReloadProtectedOriginals is null
-                            ? null
-                            : await restoreGuard.ReloadProtectedOriginals(cancellationToken);
-                    }
-
-                    if (
-                        restoreOriginals is null
-                        || !ChapterMergeLibraryMutation.IsVersionedAndCurrentCovering(
-                            restoreOriginals,
-                            restoreLibraryRoots
+                        !ChapterArchivePath.TryResolveForMutation(
+                            normalizedOutputDirectory,
+                            originalPart.FileName,
+                            out string partPath,
+                            out string partPathError
                         )
                     )
                     {
                         throw new InvalidOperationException(
-                            $"Refusing to restore chapter part '{partPath}': the original archive index is incomplete, stale or pre-epoch. No files were changed."
+                            $"Refusing to restore chapter part '{originalPart.FileName}': {partPathError}. No files were changed."
                         );
                     }
 
-                    ArchiveDecision lockedRestoreDecision = restoreOriginals!.Evaluate(
-                        partPath,
-                        restoreGuard.OwnerChapterId,
-                        restoreGuard.OperationTargetsOwnOriginal,
-                        logger
-                    );
-                    if (lockedRestoreDecision.Action != ArchiveMutationDecision.Proceed)
-                    {
-                        throw new InvalidOperationException(
-                            $"Refusing to restore chapter part '{partPath}': {lockedRestoreDecision.Reason}. No files were changed."
-                        );
-                    }
-                }
+                    // Build the restored part in a sibling staging temp and publish it exclusively;
+                    // the live path is never opened for writing, so an existing part is preserved and
+                    // a failure cannot leave a truncated/partial live archive. The staging temp name is
+                    // fixed before the gate so the gate covers both paths, while the stale-temp sweep
+                    // (a destructive write in the library directory) happens only after the chapter gate
+                    // is held and the library mutation batch is marked. A base-in-place merge's base
+                    // part has the merged archive's own filename, and a revert holds that path's gate
+                    // (covered by the active permit) for the whole restore: only paths the current
+                    // permit does not cover are acquired, so the restore cannot wait on its own gate
+                    // while still serialising against every unrelated writer.
+                    bool replacesMergedArchive =
+                        prepareArchiveReplacementAsync is not null
+                        && ArchiveFileSafety.IsProvenSameEntry(partPath, mergedChapterPath);
+                    string stagedPartPath = TempSiblingPath.For(partPath, "restore");
 
-                // Everything below (stale-temp sweep, staged write, exclusive publish) is a
-                // destructive library write for this part, so the held batch must be marked first.
-                activeLibraryBatch?.MarkMutationStarting();
-                using AtomicFileReplacement replacement = AtomicFileReplacement.BeginWithTempPath(
-                    partPath,
-                    stagedPartPath,
-                    logger
-                );
-
-                // Create the individual part CBZ in the staging temp.
-                await using (
-                    ZipArchive partArchive = await ZipFile.OpenAsync(
-                        stagedPartPath,
-                        ZipArchiveMode.Create,
+                    using IDisposable gate = await ChapterArchiveWriteGate.AcquireUncoveredAsync(
+                        [partPath, stagedPartPath],
                         cancellationToken
-                    )
-                )
-                {
-                    // Extract pages for this part
-                    for (int i = originalPart.StartPageIndex; i <= originalPart.EndPageIndex; i++)
+                    );
+                    using IDisposable permit = ArchiveMutationPermit.CreateScope([
+                        partPath,
+                        stagedPartPath,
+                    ]);
+
+                    if (PathEntryExists(partPath))
                     {
-                        ZipArchiveEntry? mergedEntry = FindPageByIndex(mergedArchive, i);
-
-                        if (mergedEntry != null)
+                        if (
+                            !replacesMergedArchive
+                            || PathEntryIsSymlink(partPath)
+                            || !File.Exists(partPath)
+                        )
                         {
-                            // Restore original page name if available (backward compatibility for legacy records)
-                            string originalPageName;
-                            int pageIndexWithinPart = i - originalPart.StartPageIndex;
-
-                            if (
-                                originalPart.PageNames != null
-                                && pageIndexWithinPart >= 0
-                                && pageIndexWithinPart < originalPart.PageNames.Count
-                            )
-                            {
-                                // Use original page name from stored metadata
-                                originalPageName = originalPart.PageNames[pageIndexWithinPart];
-                                logger.LogDebug(
-                                    "Using stored original page name: {PageName} for page index {PageIndex}",
-                                    originalPageName,
-                                    i
-                                );
-                            }
-                            else
-                            {
-                                // Fallback for legacy records without PageNames or incomplete data
-                                originalPageName =
-                                    $"{pageIndexWithinPart:D4}{Path.GetExtension(mergedEntry.Name)}";
-                                logger.LogDebug(
-                                    "Using generated page name: {PageName} for page index {PageIndex} (legacy compatibility)",
-                                    originalPageName,
-                                    i
-                                );
-                            }
-
-                            ZipArchiveEntry partEntry = partArchive.CreateEntry(originalPageName);
-                            await using (
-                                Stream mergedStream = await mergedEntry.OpenAsync(cancellationToken)
-                            )
-                            await using (
-                                Stream partStream = await partEntry.OpenAsync(cancellationToken)
-                            )
-                            {
-                                await mergedStream.CopyToAsync(partStream, cancellationToken);
-                            }
-                        }
-                        else
-                        {
-                            logger.LogWarning(
-                                "Could not find page at index {PageIndex} in merged archive {MergedFile}",
-                                i,
-                                Path.GetFileName(mergedChapterPath)
+                            throw new IOException(
+                                $"Refusing to restore chapter part '{partPath}': the path already exists and will not be overwritten."
                             );
                         }
                     }
 
-                    // Create ComicInfo.xml with original content if available, otherwise use metadata
-                    if (!string.IsNullOrEmpty(originalPart.OriginalComicInfoXml))
+                    if (PathEntryExists(stagedPartPath))
                     {
-                        // Use the complete original ComicInfo.xml content for full metadata preservation
-                        ZipArchiveEntry comicInfoEntry = partArchive.CreateEntry("ComicInfo.xml");
-                        await using (
-                            Stream comicInfoStream = await comicInfoEntry.OpenAsync(
-                                cancellationToken
+                        throw new IOException(
+                            $"Refusing to restore chapter part '{partPath}': the staging path '{stagedPartPath}' already exists."
+                        );
+                    }
+
+                    if (restoreGuard is not null)
+                    {
+                        if (
+                            restoreOriginals is null
+                            || !ChapterMergeLibraryMutation.IsVersionedAndCurrentCovering(
+                                restoreOriginals,
+                                restoreLibraryRoots
                             )
                         )
-                        await using (var writer = new StreamWriter(comicInfoStream))
                         {
-                            await writer.WriteAsync(originalPart.OriginalComicInfoXml);
+                            restoreOriginals = restoreGuard.ReloadProtectedOriginals is null
+                                ? null
+                                : await restoreGuard.ReloadProtectedOriginals(cancellationToken);
                         }
 
-                        logger.LogDebug(
-                            "Restored original ComicInfo.xml for {FileName} ({Length} characters)",
-                            originalPart.FileName,
-                            originalPart.OriginalComicInfoXml.Length
+                        if (
+                            restoreOriginals is null
+                            || !ChapterMergeLibraryMutation.IsVersionedAndCurrentCovering(
+                                restoreOriginals,
+                                restoreLibraryRoots
+                            )
+                        )
+                        {
+                            throw new InvalidOperationException(
+                                $"Refusing to restore chapter part '{partPath}': the original archive index is incomplete, stale or pre-epoch. No files were changed."
+                            );
+                        }
+
+                        ArchiveDecision lockedRestoreDecision = restoreOriginals!.Evaluate(
+                            partPath,
+                            restoreGuard.OwnerChapterId,
+                            restoreGuard.OperationTargetsOwnOriginal,
+                            logger
+                        );
+                        if (lockedRestoreDecision.Action != ArchiveMutationDecision.Proceed)
+                        {
+                            throw new InvalidOperationException(
+                                $"Refusing to restore chapter part '{partPath}': {lockedRestoreDecision.Reason}. No files were changed."
+                            );
+                        }
+                    }
+
+                    // Everything below (stale-temp sweep, staged write, exclusive publish) is a
+                    // destructive library write for this part, so the held batch must be marked first.
+                    activeLibraryBatch?.MarkMutationStarting();
+                    using AtomicFileReplacement replacement =
+                        AtomicFileReplacement.BeginWithTempPath(partPath, stagedPartPath, logger);
+
+                    // Create the individual part CBZ in the staging temp.
+                    await using (
+                        ZipArchive partArchive = await ZipFile.OpenAsync(
+                            stagedPartPath,
+                            ZipArchiveMode.Create,
+                            cancellationToken
+                        )
+                    )
+                    {
+                        // Extract pages for this part
+                        for (
+                            int i = originalPart.StartPageIndex;
+                            i <= originalPart.EndPageIndex;
+                            i++
+                        )
+                        {
+                            ZipArchiveEntry? mergedEntry = FindPageByIndex(mergedArchive, i);
+
+                            if (mergedEntry != null)
+                            {
+                                // Restore original page name if available (backward compatibility for legacy records)
+                                string originalPageName;
+                                int pageIndexWithinPart = i - originalPart.StartPageIndex;
+
+                                if (
+                                    originalPart.PageNames != null
+                                    && pageIndexWithinPart >= 0
+                                    && pageIndexWithinPart < originalPart.PageNames.Count
+                                )
+                                {
+                                    // Use original page name from stored metadata
+                                    originalPageName = originalPart.PageNames[pageIndexWithinPart];
+                                    logger.LogDebug(
+                                        "Using stored original page name: {PageName} for page index {PageIndex}",
+                                        originalPageName,
+                                        i
+                                    );
+                                }
+                                else
+                                {
+                                    // Fallback for legacy records without PageNames or incomplete data
+                                    originalPageName =
+                                        $"{pageIndexWithinPart:D4}{Path.GetExtension(mergedEntry.Name)}";
+                                    logger.LogDebug(
+                                        "Using generated page name: {PageName} for page index {PageIndex} (legacy compatibility)",
+                                        originalPageName,
+                                        i
+                                    );
+                                }
+
+                                ZipArchiveEntry partEntry = partArchive.CreateEntry(
+                                    originalPageName
+                                );
+                                await using (
+                                    Stream mergedStream = await mergedEntry.OpenAsync(
+                                        cancellationToken
+                                    )
+                                )
+                                await using (
+                                    Stream partStream = await partEntry.OpenAsync(cancellationToken)
+                                )
+                                {
+                                    await mergedStream.CopyToAsync(partStream, cancellationToken);
+                                }
+                            }
+                            else
+                            {
+                                logger.LogWarning(
+                                    "Could not find page at index {PageIndex} in merged archive {MergedFile}",
+                                    i,
+                                    Path.GetFileName(mergedChapterPath)
+                                );
+                            }
+                        }
+
+                        // Create ComicInfo.xml with original content if available, otherwise use metadata
+                        if (!string.IsNullOrEmpty(originalPart.OriginalComicInfoXml))
+                        {
+                            // Use the complete original ComicInfo.xml content for full metadata preservation
+                            ZipArchiveEntry comicInfoEntry = partArchive.CreateEntry(
+                                "ComicInfo.xml"
+                            );
+                            await using (
+                                Stream comicInfoStream = await comicInfoEntry.OpenAsync(
+                                    cancellationToken
+                                )
+                            )
+                            await using (var writer = new StreamWriter(comicInfoStream))
+                            {
+                                await writer.WriteAsync(originalPart.OriginalComicInfoXml);
+                            }
+
+                            logger.LogDebug(
+                                "Restored original ComicInfo.xml for {FileName} ({Length} characters)",
+                                originalPart.FileName,
+                                originalPart.OriginalComicInfoXml.Length
+                            );
+                        }
+                        else
+                        {
+                            // Fallback to generating ComicInfo.xml from basic metadata (backward compatibility)
+                            await metadataHandling.WriteComicInfoAsync(
+                                partArchive,
+                                originalPart.Metadata
+                            );
+                            logger.LogDebug(
+                                "Generated ComicInfo.xml from basic metadata for {FileName} (legacy compatibility)",
+                                originalPart.FileName
+                            );
+                        }
+                    }
+
+                    // Verify the staged archive is a complete readable ZIP before publishing.
+                    try
+                    {
+                        await using ZipArchive stagedCheck = await ZipFile.OpenReadAsync(
+                            stagedPartPath,
+                            cancellationToken
+                        );
+                        _ = stagedCheck.Entries.Count;
+                    }
+                    catch (Exception ex) when (ex is InvalidDataException or IOException)
+                    {
+                        throw new IOException(
+                            $"Refusing to publish restored chapter part '{partPath}': the staged archive '{stagedPartPath}' is not readable: {ex.Message}",
+                            ex
                         );
                     }
-                    else
+
+                    string? stagedHash = null;
+                    if (replacesMergedArchive)
                     {
-                        // Fallback to generating ComicInfo.xml from basic metadata (backward compatibility)
-                        await metadataHandling.WriteComicInfoAsync(
-                            partArchive,
-                            originalPart.Metadata
+                        // Record the restored part hash and move the consumed merged archive to its
+                        // backup before the archive path is replaced. The archive is fully read and
+                        // closed here so no platform refuses the backup move and no later part needs it.
+                        stagedHash = await ContentHash.ComputeSha256HexAsync(
+                            stagedPartPath,
+                            cancellationToken
                         );
-                        logger.LogDebug(
-                            "Generated ComicInfo.xml from basic metadata for {FileName} (legacy compatibility)",
-                            originalPart.FileName
+                        await openArchive!.DisposeAsync();
+                        openArchive = null;
+                        await prepareArchiveReplacementAsync!(
+                            new RestoredChapterPartPublication(
+                                originalPart.FileName,
+                                partPath,
+                                stagedHash
+                            ),
+                            stagedPartPath,
+                            cancellationToken
+                        );
+
+                        if (PathEntryExists(partPath))
+                        {
+                            throw new IOException(
+                                $"Refusing to publish restored chapter part '{partPath}': the merged archive path still exists after the replacement backup was prepared."
+                            );
+                        }
+                    }
+
+                    // Exclusive publish: fails if anything appeared at the destination.
+                    replacement.CommitExclusive();
+
+                    if (!File.Exists(partPath) || PathEntryExists(stagedPartPath))
+                    {
+                        throw new IOException(
+                            $"Publishing restored chapter part '{partPath}' could not be verified (target exists: {File.Exists(partPath)}, staging temp remains: {PathEntryExists(stagedPartPath)})."
+                        );
+                    }
+
+                    restoredChapters.Add(
+                        (
+                            originalIndex,
+                            new FoundChapter(
+                                originalPart.FileName,
+                                Path.GetRelativePath(normalizedOutputDirectory, partPath),
+                                ChapterStorageType.Cbz,
+                                originalPart.Metadata
+                            )
+                        )
+                    );
+                    string publishedHash = stagedHash
+                        ?? await ContentHash.ComputeSha256HexAsync(partPath, cancellationToken);
+                    publishedParts.Add((partPath, publishedHash));
+                    if (onPartPublishedAsync is not null && !replacesMergedArchive)
+                    {
+                        // An in-place replacement part is recorded through the replacement callback
+                        // (the journal's target post-hash), not as an ordinary restored part: its path
+                        // is the merged archive's, which rollback handles through the backup.
+                        await onPartPublishedAsync(
+                            new RestoredChapterPartPublication(
+                                originalPart.FileName,
+                                partPath,
+                                publishedHash
+                            ),
+                            cancellationToken
                         );
                     }
                 }
-
-                // Verify the staged archive is a complete readable ZIP before publishing.
+            }
+            finally
+            {
+                if (openArchive is not null)
+                {
+                    await openArchive.DisposeAsync();
+                }
+            }
+        }
+        catch
+        {
+            for (int i = publishedParts.Count - 1; i >= 0; i--)
+            {
+                (string publishedPath, string publishedHash) = publishedParts[i];
                 try
                 {
-                    await using ZipArchive stagedCheck = await ZipFile.OpenReadAsync(
-                        stagedPartPath,
-                        cancellationToken
-                    );
-                    _ = stagedCheck.Entries.Count;
-                }
-                catch (Exception ex) when (ex is InvalidDataException or IOException)
-                {
-                    throw new IOException(
-                        $"Refusing to publish restored chapter part '{partPath}': the staged archive '{stagedPartPath}' is not readable: {ex.Message}",
-                        ex
-                    );
-                }
+                    if (!File.Exists(publishedPath))
+                    {
+                        continue;
+                    }
 
-                // Exclusive publish: fails if anything appeared at the destination.
-                replacement.CommitExclusive();
-
-                if (!File.Exists(partPath) || PathEntryExists(stagedPartPath))
-                {
-                    throw new IOException(
-                        $"Publishing restored chapter part '{partPath}' could not be verified (target exists: {File.Exists(partPath)}, staging temp remains: {PathEntryExists(stagedPartPath)})."
+                    string currentHash = await ContentHash.ComputeSha256HexAsync(
+                        publishedPath,
+                        CancellationToken.None
                     );
-                }
-
-                restoredChapters.Add(
-                    new FoundChapter(
-                        originalPart.FileName,
-                        Path.GetRelativePath(normalizedOutputDirectory, partPath),
-                        ChapterStorageType.Cbz,
-                        originalPart.Metadata
+                    if (
+                        string.Equals(currentHash, publishedHash, StringComparison.Ordinal)
+                        && new FileInfo(publishedPath).LinkTarget is null
                     )
-                );
+                    {
+                        File.Delete(publishedPath);
+                    }
+                }
+                catch (Exception rollbackEx)
+                {
+                    logger.LogWarning(
+                        rollbackEx,
+                        "Could not remove restored chapter part {PartPath} after a failed restore; it remains for recovery.",
+                        publishedPath
+                    );
+                }
             }
+
+            throw;
         }
 
         logger.LogInformation(
@@ -1836,7 +2032,31 @@ public partial class ChapterPartMerger(
             Path.GetFileName(mergedChapterPath)
         );
 
-        return restoredChapters;
+        return restoredChapters.OrderBy(item => item.Index).Select(item => item.Chapter).ToList();
+    }
+
+    private static bool IsPartAtMergedArchivePath(
+        string normalizedOutputDirectory,
+        string fileName,
+        string mergedChapterPath
+    ) =>
+        ChapterArchivePath.TryResolveForMutation(
+            normalizedOutputDirectory,
+            fileName,
+            out string candidatePath,
+            out _
+        ) && ArchiveFileSafety.IsProvenSameEntry(candidatePath, mergedChapterPath);
+
+    private static bool PathEntryIsSymlink(string path)
+    {
+        try
+        {
+            return new FileInfo(path).LinkTarget is not null;
+        }
+        catch
+        {
+            return true;
+        }
     }
 
     private static bool PathEntryExists(string path)
@@ -1920,25 +2140,12 @@ public partial class ChapterPartMerger(
 
     private bool IsLatestChapter(string baseNumber, HashSet<string> allChapterNumbers)
     {
-        if (!decimal.TryParse(baseNumber, out decimal baseNum))
+        if (!ChapterNumberHelper.TryParseChapterNumber(baseNumber, out decimal baseNum))
         {
             return false;
         }
 
-        // Check if there are any chapter numbers higher than this base number
-        foreach (string chapterNumber in allChapterNumbers)
-        {
-            if (decimal.TryParse(chapterNumber, out decimal num))
-            {
-                decimal chapterBaseNum = Math.Floor(num);
-                if (chapterBaseNum > baseNum)
-                {
-                    return false; // There's a higher chapter, so this isn't the latest
-                }
-            }
-        }
-
-        return true; // No higher chapters found, this is the latest
+        return ChapterNumberHelper.IsLatestChapterBase(Math.Floor(baseNum), allChapterNumbers);
     }
 
     private string? ExtractChapterNumber(string fileName)
@@ -1948,46 +2155,29 @@ public partial class ChapterPartMerger(
 
     private string? ExtractChapterNumber(FoundChapter chapter)
     {
-        // Try to extract from metadata first
-        if (!string.IsNullOrEmpty(chapter.Metadata.Number))
+        return ChapterNumberHelper.ExtractChapterNumber(chapter);
+    }
+
+    private static string MergeLookupKey(string fileName, string? chapterNumber)
+    {
+        string canonicalNumber = chapterNumber ?? string.Empty;
+        if (ChapterNumberHelper.TryParseChapterNumber(canonicalNumber, out decimal parsed))
         {
-            return chapter.Metadata.Number;
+            canonicalNumber = ChapterNumberHelper.FormatChapterNumber(parsed);
         }
 
-        // Try to extract from chapter title
-        if (!string.IsNullOrEmpty(chapter.Metadata.ChapterTitle))
-        {
-            Match match = ChapterNumberHelper
-                .ChapterNumberRegex()
-                .Match(chapter.Metadata.ChapterTitle);
-            if (match.Success)
-            {
-                string num = match.Groups["num"].Value;
-                string subnum = match.Groups["subnum"].Value;
-                return string.IsNullOrEmpty(subnum) ? num : $"{num}.{subnum}";
-            }
-        }
-
-        // Try to extract from filename
-        Match fileMatch = ChapterNumberHelper.ChapterNumberRegex().Match(chapter.FileName);
-        if (fileMatch.Success)
-        {
-            string num = fileMatch.Groups["num"].Value;
-            string subnum = fileMatch.Groups["subnum"].Value;
-            return string.IsNullOrEmpty(subnum) ? num : $"{num}.{subnum}";
-        }
-
-        return null;
+        return $"{fileName}\u001f{canonicalNumber}";
     }
 
     private string? ExtractBaseChapterNumber(string chapterNumber)
     {
-        if (decimal.TryParse(chapterNumber, out decimal number))
+        if (ChapterNumberHelper.TryGetBaseChapterNumber(chapterNumber, out string baseNumber))
         {
-            return Math.Floor(number).ToString();
+            return baseNumber;
         }
 
-        // Handle cases like "22.1" -> "22"
+        // Preserve the legacy fallback for non-numeric input; numeric parsing is invariant and the
+        // base number is always formatted invariantly.
         int dotIndex = chapterNumber.IndexOf('.', StringComparison.Ordinal);
         if (dotIndex > 0)
         {
@@ -2004,7 +2194,7 @@ public partial class ChapterPartMerger(
             return null;
         }
 
-        if (decimal.TryParse(chapterNumber, out decimal number))
+        if (ChapterNumberHelper.TryParseChapterNumber(chapterNumber, out decimal number))
         {
             return number;
         }
@@ -2014,25 +2204,7 @@ public partial class ChapterPartMerger(
 
     private string GenerateMergedFileName(FoundChapter firstPart, string baseChapterNumber)
     {
-        string extension = Path.GetExtension(firstPart.FileName);
-        string nameWithoutExtension = Path.GetFileNameWithoutExtension(firstPart.FileName);
-
-        // Replace the chapter number in the filename with the base number
-        string baseFileName = ChapterNumberHelper
-            .ChapterNumberRegex()
-            .Replace(nameWithoutExtension, match =>
-                match.Value.Replace(
-                    match.Groups["num"].Value
-                        + (
-                            string.IsNullOrEmpty(match.Groups["subnum"].Value)
-                                ? ""
-                                : "." + match.Groups["subnum"].Value
-                        ),
-                    baseChapterNumber
-                )
-            );
-
-        return $"{baseFileName}{extension}";
+        return ChapterNumberHelper.GenerateMergedFileName(firstPart.FileName, baseChapterNumber);
     }
 
     private string? GenerateMergedChapterTitle(string? originalTitle, string baseChapterNumber)
@@ -2042,20 +2214,7 @@ public partial class ChapterPartMerger(
             return null;
         }
 
-        // Replace the chapter number in the title with the base number
-        return ChapterNumberHelper
-            .ChapterNumberRegex()
-            .Replace(originalTitle, match =>
-                match.Value.Replace(
-                    match.Groups["num"].Value
-                        + (
-                            string.IsNullOrEmpty(match.Groups["subnum"].Value)
-                                ? ""
-                                : "." + match.Groups["subnum"].Value
-                        ),
-                    baseChapterNumber
-                )
-            );
+        return ChapterNumberHelper.ReplaceChapterNumberWithBase(originalTitle, baseChapterNumber);
     }
 
     /// <summary>
@@ -2087,7 +2246,8 @@ public partial class ChapterPartMerger(
                 return new
                 {
                     Chapter = chapter,
-                    Number = chapterNum != null && decimal.TryParse(chapterNum, out decimal num)
+                    Number = chapterNum != null
+                    && ChapterNumberHelper.TryParseChapterNumber(chapterNum, out decimal num)
                         ? (decimal?)num
                         : null,
                 };
@@ -2110,81 +2270,16 @@ public partial class ChapterPartMerger(
             return new List<FoundChapter>();
         }
 
-        if (!decimal.TryParse(baseNumber, out decimal baseNum))
+        if (!ChapterNumberHelper.TryParseChapterNumber(baseNumber, out decimal baseNum))
         {
             return new List<FoundChapter>();
         }
 
-        var consecutiveChapters = new List<FoundChapter>();
-
-        // Process each chapter to find the consecutive sequence
-        for (int i = 0; i < chaptersWithNumbers.Count; i++)
-        {
-            decimal currentNumber = chaptersWithNumbers[i].Number!.Value;
-
-            if (i == 0)
-            {
-                // First chapter: validate starting position
-                if (Math.Abs(currentNumber - baseNum) < DecimalComparisonTolerance)
-                {
-                    // Starting with base number is valid
-                    consecutiveChapters.Add(chaptersWithNumbers[i].Chapter);
-                }
-                else if (
-                    Math.Abs(currentNumber - (baseNum + ChapterPartIncrement))
-                    < DecimalComparisonTolerance
-                )
-                {
-                    // Starting with .1 is valid
-                    consecutiveChapters.Add(chaptersWithNumbers[i].Chapter);
-                }
-                else
-                {
-                    // Invalid start (e.g., starting with .3)
-                    break;
-                }
-            }
-            else
-            {
-                // Not the first chapter: check if it's consecutive
-                decimal previousNumber = chaptersWithNumbers[i - 1].Number!.Value;
-
-                if (Math.Abs(previousNumber - baseNum) < DecimalComparisonTolerance)
-                {
-                    // After base, can be .1 or .2
-                    if (
-                        Math.Abs(currentNumber - (baseNum + ChapterPartIncrement))
-                            < DecimalComparisonTolerance
-                        || Math.Abs(currentNumber - (baseNum + (ChapterPartIncrement * 2)))
-                            < DecimalComparisonTolerance
-                    )
-                    {
-                        consecutiveChapters.Add(chaptersWithNumbers[i].Chapter);
-                    }
-                    else
-                    {
-                        // Gap detected after base number
-                        break;
-                    }
-                }
-                else
-                {
-                    // After a decimal part, must increment by 0.1
-                    decimal expectedNext = previousNumber + ChapterPartIncrement;
-                    if (Math.Abs(currentNumber - expectedNext) < DecimalComparisonTolerance)
-                    {
-                        consecutiveChapters.Add(chaptersWithNumbers[i].Chapter);
-                    }
-                    else
-                    {
-                        // Gap detected
-                        break;
-                    }
-                }
-            }
-        }
-
-        return consecutiveChapters;
+        int sequenceCount = ChapterNumberHelper.CountLeadingConsecutiveParts(
+            chaptersWithNumbers.Select(x => x.Number!.Value).ToList(),
+            baseNum
+        );
+        return chaptersWithNumbers.Take(sequenceCount).Select(x => x.Chapter).ToList();
     }
 
     /// <summary>
@@ -2213,7 +2308,9 @@ public partial class ChapterPartMerger(
         List<decimal> chapterNumbers = chapters
             .Select(ExtractChapterNumber)
             .Where(n => n != null)
-            .Select(n => decimal.TryParse(n, out decimal num) ? num : (decimal?)null)
+            .Select(n =>
+                ChapterNumberHelper.TryParseChapterNumber(n, out decimal num) ? (decimal?)num : null
+            )
             .Where(n => n.HasValue)
             .Select(n => n!.Value)
             .OrderBy(n => n)
@@ -2230,93 +2327,13 @@ public partial class ChapterPartMerger(
             return false;
         }
 
-        if (!decimal.TryParse(baseNumber, out decimal baseNum))
+        if (!ChapterNumberHelper.TryParseChapterNumber(baseNumber, out decimal baseNum))
         {
             return false;
         }
 
-        // Check if we have the base number
-        bool hasBaseNumber = chapterNumbers.Contains(baseNum);
-
-        // Analyze the sequence pattern
-        for (int i = 0; i < chapterNumbers.Count; i++)
-        {
-            decimal currentNumber = chapterNumbers[i];
-
-            if (currentNumber == baseNum)
-            {
-                // Base number must be first in sequence
-                if (i != 0)
-                {
-                    return false;
-                }
-
-                // Next number after base can be .1 or .2 (special case)
-                if (i + 1 < chapterNumbers.Count)
-                {
-                    decimal nextNumber = chapterNumbers[i + 1];
-                    if (
-                        nextNumber != baseNum + ChapterPartIncrement
-                        && nextNumber != baseNum + (ChapterPartIncrement * 2)
-                    )
-                    {
-                        return false; // Invalid jump from base
-                    }
-                }
-            }
-            else
-            {
-                // For decimal parts, determine expected value based on position and context
-                decimal expectedValue;
-
-                if (hasBaseNumber)
-                {
-                    // Sequence includes base number
-                    if (i == 1)
-                    {
-                        // First decimal after base can be .1 or .2
-                        expectedValue = chapterNumbers[1]; // Accept whatever comes after base
-
-                        // But validate it's a reasonable decimal part (.1, .2, etc.)
-                        decimal decimalPart = expectedValue - baseNum;
-                        if (
-                            decimalPart != ChapterPartIncrement
-                            && decimalPart != ChapterPartIncrement * 2
-                        )
-                        {
-                            return false; // Invalid decimal part after base
-                        }
-                    }
-                    else
-                    {
-                        // Subsequent decimals must increment by 0.1
-                        expectedValue = chapterNumbers[i - 1] + ChapterPartIncrement;
-                    }
-                }
-                else
-                {
-                    // Sequence starts with decimal (e.g., 22.1, 22.2, 22.3)
-                    if (i == 0)
-                    {
-                        // First number should be base + 0.1
-                        expectedValue = baseNum + ChapterPartIncrement;
-                    }
-                    else
-                    {
-                        // Subsequent numbers increment by 0.1
-                        expectedValue = chapterNumbers[i - 1] + ChapterPartIncrement;
-                    }
-                }
-
-                // Check if current number matches expected (with floating point tolerance)
-                if (Math.Abs(currentNumber - expectedValue) > DecimalComparisonTolerance)
-                {
-                    return false;
-                }
-            }
-        }
-
-        return true;
+        return ChapterNumberHelper.CountLeadingConsecutiveParts(chapterNumbers, baseNum)
+            == chapterNumbers.Count;
     }
 
     /// <summary>
@@ -2328,37 +2345,7 @@ public partial class ChapterPartMerger(
     /// <returns>True if this is a valid chapter part for the base number</returns>
     private bool IsChapterPart(string chapterNumber, string baseNumber)
     {
-        if (!decimal.TryParse(chapterNumber, out decimal fullNumber))
-        {
-            return false;
-        }
-
-        if (!decimal.TryParse(baseNumber, out decimal baseNum))
-        {
-            return false;
-        }
-
-        // Check if the chapter number starts with the base number and has a decimal part
-        decimal decimalPart = fullNumber - baseNum;
-
-        // Must have a positive decimal part less than 1
-        if (decimalPart <= 0 || decimalPart >= 1)
-        {
-            return false;
-        }
-
-        // Check the original string format to ensure it's a valid single decimal digit (e.g., .1, .2, not .10)
-        int dotIndex = chapterNumber.IndexOf('.', StringComparison.Ordinal);
-        if (dotIndex > 0 && dotIndex < chapterNumber.Length - 1)
-        {
-            string decimalPartStr = chapterNumber[(dotIndex + 1)..];
-            // Only allow single digit decimal parts (1-9)
-            return decimalPartStr.Length == 1
-                && char.IsDigit(decimalPartStr[0])
-                && decimalPartStr != "0";
-        }
-
-        return false;
+        return ChapterNumberHelper.IsChapterPartNumber(chapterNumber, baseNumber);
     }
 
     /// <summary>
@@ -2374,11 +2361,8 @@ public partial class ChapterPartMerger(
         );
     }
 
-    private static bool IsImageFile(string fileName)
-    {
-        string extension = Path.GetExtension(fileName).ToLowerInvariant();
-        return ImageConstants.IsSupportedImageExtension(extension);
-    }
+    private static bool IsImageFile(string fileName) =>
+        ImageConstants.IsSupportedImageFileName(fileName);
 }
 
 /// <summary>

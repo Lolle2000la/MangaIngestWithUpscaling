@@ -173,6 +173,15 @@ public class SplitProcessingCoordinator(
         CancellationToken cancellationToken = default
     )
     {
+        // Serialise the dedupe check and enqueue for one chapter across concurrent callers (the
+        // coordinator is scoped, so the gate is process-wide keyed by chapter id). Two callers
+        // checking then enqueuing concurrently would otherwise both miss the other's task and
+        // enqueue duplicates. Different chapters never contend; cancellation while waiting throws
+        // without holding the gate.
+        using IDisposable chapterGate = await AcquireDetectionEnqueueGateAsync(
+            chapterId,
+            cancellationToken
+        );
         var db = context ?? dbContext;
         var chapter = await db
             .Chapters.Include(c => c.Manga)
@@ -209,7 +218,16 @@ public class SplitProcessingCoordinator(
             return false;
         }
 
-        await EnqueueDetectionAsync(chapterId, context, cancellationToken);
+        if (await HasExistingDetectionTaskAsync(db, chapterId, cancellationToken))
+        {
+            logger.LogInformation(
+                "Split detection is already pending for chapter {ChapterId}; skipping duplicate enqueue.",
+                chapterId
+            );
+            return true;
+        }
+
+        await EnqueueDetectionCoreAsync(chapterId, context, cancellationToken);
         return true;
     }
 
@@ -219,15 +237,40 @@ public class SplitProcessingCoordinator(
         CancellationToken cancellationToken = default
     )
     {
+        // A direct enqueue (the LibraryIntegrityChecker ShouldProcess-then-Enqueue path) takes the
+        // same per-chapter gate and re-checks for a pending task under it, so two callers racing on
+        // the same chapter cannot both pass their check and enqueue duplicates.
+        using IDisposable chapterGate = await AcquireDetectionEnqueueGateAsync(
+            chapterId,
+            cancellationToken
+        );
+        await EnqueueDetectionCoreAsync(chapterId, context, cancellationToken);
+    }
+
+    private async Task EnqueueDetectionCoreAsync(
+        int chapterId,
+        ApplicationDbContext? context,
+        CancellationToken cancellationToken
+    )
+    {
+        // Callers running in parallel (see LibraryIntegrityChecker) pass their own context; the
+        // shared scoped context must not be used from multiple workers at once.
+        var db = context ?? dbContext;
+        if (await HasExistingDetectionTaskAsync(db, chapterId, cancellationToken))
+        {
+            logger.LogInformation(
+                "Split detection is already pending for chapter {ChapterId}; skipping duplicate enqueue.",
+                chapterId
+            );
+            return;
+        }
+
         logger.LogInformation(
             "Enqueuing split detection for chapter {ChapterId} (Version {Version})",
             chapterId,
             SplitDetectionService.CURRENT_DETECTOR_VERSION
         );
 
-        // Callers running in parallel (see LibraryIntegrityChecker) pass their own context; the
-        // shared scoped context must not be used from multiple workers at once.
-        var db = context ?? dbContext;
         var chapter = await db
             .Chapters.Include(c => c.Manga)
             .FirstOrDefaultAsync(c => c.Id == chapterId, cancellationToken);
@@ -293,6 +336,99 @@ public class SplitProcessingCoordinator(
                         SplitDetectionService.CURRENT_DETECTOR_VERSION
                     )
                 );
+            }
+        }
+    }
+
+    private sealed class DetectionEnqueueGateEntry
+    {
+        public SemaphoreSlim Semaphore { get; } = new(1, 1);
+        public int References { get; set; }
+    }
+
+    private static readonly object DetectionEnqueueGatesSync = new();
+    private static readonly Dictionary<int, DetectionEnqueueGateEntry> DetectionEnqueueGates =
+        new();
+
+    internal static int TrackedDetectionEnqueueGateCount
+    {
+        get
+        {
+            lock (DetectionEnqueueGatesSync)
+            {
+                return DetectionEnqueueGates.Count;
+            }
+        }
+    }
+
+    private static async Task<IDisposable> AcquireDetectionEnqueueGateAsync(
+        int chapterId,
+        CancellationToken cancellationToken
+    )
+    {
+        DetectionEnqueueGateEntry entry;
+        lock (DetectionEnqueueGatesSync)
+        {
+            if (!DetectionEnqueueGates.TryGetValue(chapterId, out entry!))
+            {
+                entry = new DetectionEnqueueGateEntry();
+                DetectionEnqueueGates[chapterId] = entry;
+            }
+
+            entry.References++;
+        }
+
+        bool waited = false;
+        try
+        {
+            await entry.Semaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
+            waited = true;
+        }
+        finally
+        {
+            if (!waited)
+            {
+                ReturnDetectionEnqueueGate(chapterId, entry);
+            }
+        }
+
+        return new DetectionEnqueueGateReleaser(chapterId, entry);
+    }
+
+    private static void ReturnDetectionEnqueueGate(int chapterId, DetectionEnqueueGateEntry entry)
+    {
+        lock (DetectionEnqueueGatesSync)
+        {
+            entry.References--;
+            if (entry.References > 0)
+            {
+                return;
+            }
+
+            if (
+                DetectionEnqueueGates.TryGetValue(chapterId, out DetectionEnqueueGateEntry? current)
+                && ReferenceEquals(current, entry)
+            )
+            {
+                DetectionEnqueueGates.Remove(chapterId);
+                entry.Semaphore.Dispose();
+            }
+        }
+    }
+
+    private sealed class DetectionEnqueueGateReleaser(
+        int chapterId,
+        DetectionEnqueueGateEntry entry
+    ) : IDisposable
+    {
+        private int _released;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _released, 1) == 0)
+            {
+                entry.Semaphore.Release();
+                ReturnDetectionEnqueueGate(chapterId, entry);
             }
         }
     }

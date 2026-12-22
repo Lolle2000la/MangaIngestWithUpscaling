@@ -4,8 +4,10 @@ using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
+using MangaIngestWithUpscaling.Services.ChapterMerging;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
+using Microsoft.EntityFrameworkCore;
 
 namespace MangaIngestWithUpscaling.Services.MangaManagement;
 
@@ -14,7 +16,8 @@ public class MangaLibraryMover(
     ILogger<MangaLibraryMover> logger,
     ApplicationDbContext dbContext,
     ITaskQueue taskQueue,
-    IFileSystem fileSystem
+    IFileSystem fileSystem,
+    IChapterMergePostCommitRecoveryService? postCommitRecoveryService = null
 ) : IMangaLibraryMover
 {
     public async Task MoveMangaAsync(
@@ -49,6 +52,13 @@ public class MangaLibraryMover(
         {
             return;
         }
+
+        // Refresh both library navigations from fresh rows so a stale tracked Library object after
+        // another process changed its roots cannot resolve files from an old path.
+        await RefreshLibraryFromFreshAsync(oldLibrary, cancellationToken);
+        await RefreshLibraryFromFreshAsync(targetLibrary, cancellationToken);
+        string?[] initialSourceRoots = LibraryMutationValidation.ConfiguredRoots(oldLibrary);
+        string?[] initialTargetRoots = LibraryMutationValidation.ConfiguredRoots(targetLibrary);
 
         // Moving originals between the same or aliased roots could move a file onto itself or write
         // through an upscaled/not-upscaled alias. Refuse before any database or file mutation.
@@ -115,6 +125,80 @@ public class MangaLibraryMover(
             }
         }
 
+        ChapterMergePendingRecoverySummary oldJournalRecovery = new(false, false, [], null);
+        if (
+            ChapterMergePendingRecovery.HasPendingJournalInDirectoryScopes(
+                ChapterMergePendingRecovery.BuildRelevantJournalScopes(
+                    oldLibrary,
+                    manga.Chapters,
+                    [manga.PrimaryTitle]
+                )
+            )
+        )
+        {
+            oldJournalRecovery = await ChapterMergePendingRecovery.RecoverLibraryAsync(
+                dbContext,
+                oldLibrary,
+                logger,
+                cancellationToken,
+                postCommitRecoveryService is null ? null : postCommitRecoveryService.HandleAsync
+            );
+        }
+        if (oldJournalRecovery.NeedsAttention)
+        {
+            logger.LogError(
+                "Refusing to move manga {MangaId} ({PrimaryTitle}): pending merge/revert journal recovery needs attention in the source library ({Reason}). No files or database rows were changed.",
+                manga.Id,
+                manga.PrimaryTitle,
+                oldJournalRecovery.ConflictReason ?? "unresolved journal conflict"
+            );
+            return;
+        }
+
+        ChapterMergePendingRecoverySummary targetJournalRecovery = new(false, false, [], null);
+        if (
+            ChapterMergePendingRecovery.HasPendingJournalInDirectoryScopes(
+                ChapterMergePendingRecovery.BuildRelevantJournalScopes(
+                    targetLibrary,
+                    manga.Chapters,
+                    [manga.PrimaryTitle]
+                )
+            )
+        )
+        {
+            targetJournalRecovery = await ChapterMergePendingRecovery.RecoverLibraryAsync(
+                dbContext,
+                targetLibrary,
+                logger,
+                cancellationToken,
+                postCommitRecoveryService is null ? null : postCommitRecoveryService.HandleAsync
+            );
+        }
+        if (targetJournalRecovery.NeedsAttention)
+        {
+            logger.LogError(
+                "Refusing to move manga {MangaId} ({PrimaryTitle}): pending merge/revert journal recovery needs attention in the target library ({Reason}). No files or database rows were changed.",
+                manga.Id,
+                manga.PrimaryTitle,
+                targetJournalRecovery.ConflictReason ?? "unresolved journal conflict"
+            );
+            return;
+        }
+
+        List<Chapter>? freshChapters = await LoadFreshChaptersForMoveAsync(
+            manga,
+            cancellationToken
+        );
+        if (freshChapters is null)
+        {
+            logger.LogError(
+                "Refusing to move manga {MangaId} ({PrimaryTitle}): its fresh chapter rows could not be loaded. No files or database rows were changed.",
+                manga.Id,
+                manga.PrimaryTitle
+            );
+            return;
+        }
+
         OriginalArchiveIndex sourceOriginals = await OriginalArchiveIndex.LoadForLibraryAsync(
             dbContext,
             oldLibrary,
@@ -164,7 +248,7 @@ public class MangaLibraryMover(
         // library and the target must be distinct from every original in the target library; an
         // existing target is never overwritten.
         var movePlan = new List<ChapterMovePlan>();
-        foreach (var chapter in manga.Chapters)
+        foreach (var chapter in freshChapters)
         {
             if (
                 !ChapterArchivePath.TryResolveForMutation(
@@ -279,6 +363,40 @@ public class MangaLibraryMover(
         {
             logger.LogError(
                 "Refusing to move manga {MangaId} ({PrimaryTitle}) to library {TargetLibraryId}: a validated library mutation session could not create the target series directories. No files or database rows were changed.",
+                manga.Id,
+                manga.PrimaryTitle,
+                targetLibrary.Id
+            );
+            return;
+        }
+
+        // The directory gate may have waited for a writer. Re-read both libraries from fresh rows
+        // and refuse if any configured root changed while waiting, so files are never moved using a
+        // stale root path resolved before the wait.
+        await RefreshLibraryFromFreshAsync(oldLibrary, cancellationToken);
+        await RefreshLibraryFromFreshAsync(targetLibrary, cancellationToken);
+        if (
+            !LibraryMutationValidation
+                .ConfiguredRoots(oldLibrary)
+                .SequenceEqual(initialSourceRoots, StringComparer.Ordinal)
+            || !LibraryMutationValidation
+                .ConfiguredRoots(targetLibrary)
+                .SequenceEqual(initialTargetRoots, StringComparer.Ordinal)
+        )
+        {
+            logger.LogError(
+                "Refusing to move manga {MangaId} ({PrimaryTitle}) to library {TargetLibraryId} because a library root changed while waiting for the library mutation gate. No files or database rows were changed.",
+                manga.Id,
+                manga.PrimaryTitle,
+                targetLibrary.Id
+            );
+            return;
+        }
+
+        if (!await AreMovePlanRowsCurrentAsync(manga, movePlan, cancellationToken))
+        {
+            logger.LogError(
+                "Refusing to move manga {MangaId} ({PrimaryTitle}) to library {TargetLibraryId}: the chapter rows changed while waiting for the library mutation gate. No files or database rows were changed.",
                 manga.Id,
                 manga.PrimaryTitle,
                 targetLibrary.Id
@@ -420,7 +538,7 @@ public class MangaLibraryMover(
             cancellationToken
         );
 
-        foreach (var chapter in manga.Chapters)
+        foreach (var chapter in freshChapters)
         {
             // Now we should move the upscaled chapters. Here we have this quite annoying problem that we can't just move the files.
             // They may still be upscaling or have other tasks pending. So what we will do is to enqueue a task to "rename" the chapters.
@@ -613,6 +731,32 @@ public class MangaLibraryMover(
 
         await using (session)
         {
+            // Re-read the library row under the held gate: roots may have changed while this call
+            // waited for the gate. Refuse before creating any directory using the stale root.
+            await RefreshLibraryFromFreshAsync(targetLibrary, cancellationToken);
+            string?[] currentRoots = LibraryMutationValidation.ConfiguredRoots(targetLibrary);
+            if (
+                !currentRoots.SequenceEqual(roots, StringComparer.Ordinal)
+                || string.IsNullOrWhiteSpace(targetLibrary.NotUpscaledLibraryPath)
+                || !ArchiveFileSafety.IsStrictlyUnderDirectory(
+                    targetNotUpscaledDirectory,
+                    targetLibrary.NotUpscaledLibraryPath
+                )
+                || (
+                    targetUpscaledDirectory is not null
+                    && (
+                        string.IsNullOrWhiteSpace(targetLibrary.UpscaledLibraryPath)
+                        || !ArchiveFileSafety.IsStrictlyUnderDirectory(
+                            targetUpscaledDirectory,
+                            targetLibrary.UpscaledLibraryPath
+                        )
+                    )
+                )
+            )
+            {
+                return false;
+            }
+
             if (
                 !EvaluateTargetDirectory(targetNotUpscaledDirectory, session.Index)
                 || (
@@ -742,4 +886,115 @@ public class MangaLibraryMover(
         string TargetPath,
         string TargetRelativePath
     );
+
+    private async Task<List<Chapter>?> LoadFreshChaptersForMoveAsync(
+        Manga manga,
+        CancellationToken cancellationToken
+    )
+    {
+        await using ApplicationDbContext? freshContext =
+            ChapterMergePendingRecovery.TryCreateFreshDbContext(dbContext);
+        ApplicationDbContext queryContext = freshContext ?? dbContext;
+        List<Chapter> freshRows = await queryContext
+            .Chapters.AsNoTracking()
+            .Where(c => c.MangaId == manga.Id)
+            .ToListAsync(cancellationToken);
+
+        var trackedChapters = new Dictionary<int, Chapter>();
+        foreach (var entry in dbContext.ChangeTracker.Entries<Chapter>())
+        {
+            if (entry.State is EntityState.Unchanged or EntityState.Modified)
+            {
+                trackedChapters[entry.Entity.Id] = entry.Entity;
+            }
+        }
+
+        var freshChapters = new List<Chapter>(freshRows.Count);
+        foreach (Chapter fresh in freshRows)
+        {
+            if (!trackedChapters.TryGetValue(fresh.Id, out Chapter? tracked))
+            {
+                tracked = await dbContext.Chapters.FirstOrDefaultAsync(
+                    c => c.Id == fresh.Id,
+                    cancellationToken
+                );
+                if (tracked is null)
+                {
+                    continue;
+                }
+            }
+
+            tracked.FileName = fresh.FileName;
+            tracked.RelativePath = fresh.RelativePath;
+            tracked.IsUpscaled = fresh.IsUpscaled;
+            tracked.UpscalerProfileId = fresh.UpscalerProfileId;
+            tracked.MangaId = fresh.MangaId;
+            tracked.Manga ??= manga;
+            freshChapters.Add(tracked);
+        }
+
+        return freshChapters;
+    }
+
+    private async Task RefreshLibraryFromFreshAsync(
+        Library library,
+        CancellationToken cancellationToken
+    )
+    {
+        await using ApplicationDbContext? freshContext =
+            ChapterMergePendingRecovery.TryCreateFreshDbContext(dbContext);
+        ApplicationDbContext queryContext = freshContext ?? dbContext;
+        Library? fresh = await queryContext
+            .Libraries.AsNoTracking()
+            .FirstOrDefaultAsync(candidate => candidate.Id == library.Id, cancellationToken);
+        if (fresh is null)
+        {
+            return;
+        }
+
+        if (dbContext.Entry(library).State == EntityState.Detached)
+        {
+            dbContext.Libraries.Attach(library);
+        }
+
+        dbContext.Entry(library).CurrentValues.SetValues(fresh);
+    }
+
+    private async Task<bool> AreMovePlanRowsCurrentAsync(
+        Manga manga,
+        IReadOnlyList<ChapterMovePlan> movePlan,
+        CancellationToken cancellationToken
+    )
+    {
+        await using ApplicationDbContext? freshContext =
+            ChapterMergePendingRecovery.TryCreateFreshDbContext(dbContext);
+        ApplicationDbContext queryContext = freshContext ?? dbContext;
+        List<Chapter> freshRows = await queryContext
+            .Chapters.AsNoTracking()
+            .Where(c => c.MangaId == manga.Id)
+            .ToListAsync(cancellationToken);
+        if (freshRows.Count != movePlan.Count)
+        {
+            return false;
+        }
+
+        foreach (ChapterMovePlan plan in movePlan)
+        {
+            Chapter? row = freshRows.FirstOrDefault(c => c.Id == plan.Chapter.Id);
+            if (
+                row is null
+                || !string.Equals(
+                    row.RelativePath,
+                    plan.Chapter.RelativePath,
+                    StringComparison.Ordinal
+                )
+                || !string.Equals(row.FileName, plan.Chapter.FileName, StringComparison.Ordinal)
+            )
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
 }

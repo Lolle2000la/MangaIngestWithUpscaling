@@ -106,6 +106,21 @@ public interface IChapterMergeCoordinator
         Manga manga,
         CancellationToken cancellationToken = default
     );
+
+    /// <summary>
+    ///     Planner-driven, journaled merge for chapter parts discovered during ingest. The candidate
+    ///     parts have no library chapter row yet; existing stored chapters and merged-chapter rows of
+    ///     <paramref name="manga" /> are included in the same snapshot so ingest-time and retroactive
+    ///     merges share ordering, stored-path and conflict semantics under one held library mutation
+    ///     session. Consumed ingest input files are deleted by post-commit journal recovery.
+    /// </summary>
+    Task<ChapterMergeIngestMergeResult> MergeIngestedChapterPartsAsync(
+        Library library,
+        Manga manga,
+        IReadOnlyList<ChapterMergeIngestCandidate> candidates,
+        IReadOnlyCollection<string> ingestRoots,
+        CancellationToken cancellationToken = default
+    );
 }
 
 /// <summary>
