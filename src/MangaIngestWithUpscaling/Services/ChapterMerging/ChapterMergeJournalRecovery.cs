@@ -1288,20 +1288,22 @@ public static class ChapterMergeJournalRecovery
         );
 
     /// <summary>
-    ///     Removes staging-created destination directories recorded in the journal after a rollback
-    ///     deleted the published target. Only directories proven strictly under the journal's
-    ///     allowed library roots (<see cref="ChapterMergeJournalRecord.LibraryRoot" /> or
+    ///     Removes staging-created destination directories recorded in the journal after a rollback.
+    ///     Only directories proven strictly under the journal's allowed library roots
+    ///     (<see cref="ChapterMergeJournalRecord.LibraryRoot" /> or
     ///     <see cref="ChapterMergeJournalRecord.UpscaledLibraryRoot" />) are considered; invalid,
-    ///     out-of-root and root paths are ignored. Removal is deepest-first, non-recursive and
-    ///     only when still empty, so pre-existing, non-empty or concurrently populated directories
-    ///     are preserved. Best-effort with a warning; never fails recovery.
+    ///     relative, out-of-root, symlinked and root paths are ignored. Removal is deepest-first,
+    ///     non-recursive and only when still empty, so pre-existing, non-empty or concurrently
+    ///     populated directories are preserved. Best-effort with a warning; never fails recovery.
+    ///     Exposed internally so batch recovery and the journaled writer share the exact safety
+    ///     rules instead of duplicating them.
     /// </summary>
-    private static void CleanupRecordedCreatedEmptyDirectories(
-        ChapterMergeJournalRecord record,
+    internal static void CleanupRecordedCreatedEmptyDirectories(
+        ChapterMergeJournalRecord? record,
         ILogger? logger
     )
     {
-        if (record.CreatedDirectories is null || record.CreatedDirectories.Count == 0)
+        if (record?.CreatedDirectories is null || record.CreatedDirectories.Count == 0)
         {
             return;
         }
@@ -1320,62 +1322,11 @@ public static class ChapterMergeJournalRecovery
             return;
         }
 
-        var candidates = new List<string>();
-        var seen = new HashSet<string>(
-            OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal
+        ChapterMergeStagingDirectories.TryRemoveCreatedEmptyDirectories(
+            record.CreatedDirectories,
+            logger,
+            allowedRoots
         );
-        foreach (string? directory in record.CreatedDirectories)
-        {
-            if (
-                string.IsNullOrWhiteSpace(directory)
-                || !PhysicalPathResolver.TryNormalizeFullPath(directory, out string normalized)
-                || !allowedRoots.Any(root =>
-                    ArchiveFileSafety.IsStrictlyUnderDirectoryBothWays(normalized, root)
-                )
-            )
-            {
-                continue;
-            }
-
-            if (seen.Add(normalized))
-            {
-                candidates.Add(normalized);
-            }
-        }
-
-        // A child path is always longer than its parent, so longest-first is deepest-first and a
-        // parent created together with its child can be removed once its child is gone.
-        candidates.Sort((left, right) => right.Length.CompareTo(left.Length));
-        foreach (string directory in candidates)
-        {
-            try
-            {
-                if (!Directory.Exists(directory))
-                {
-                    continue;
-                }
-
-                if (new DirectoryInfo(directory).LinkTarget is not null)
-                {
-                    continue;
-                }
-
-                if (Directory.EnumerateFileSystemEntries(directory).Any())
-                {
-                    continue;
-                }
-
-                Directory.Delete(directory, recursive: false);
-            }
-            catch (Exception ex)
-            {
-                logger?.LogWarning(
-                    ex,
-                    "Could not remove journal-recorded created directory {Directory}.",
-                    directory
-                );
-            }
-        }
     }
 
     /// <summary>
@@ -1456,7 +1407,6 @@ public static class ChapterMergeJournalRecovery
             heldBatch?.MarkMutationStarting();
         }
 
-        bool publishedTargetDeleted = false;
         foreach (ChapterMergeRecoveryAction action in decision.Actions)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -1511,7 +1461,6 @@ public static class ChapterMergeJournalRecovery
                     case ChapterMergeRecoveryActionKind.DeleteUpscaledPublishedTarget:
                         if (!File.Exists(action.SourcePath))
                         {
-                            publishedTargetDeleted = true;
                             break;
                         }
 
@@ -1535,10 +1484,6 @@ public static class ChapterMergeJournalRecovery
                                 errors.Add(
                                     $"{action.Kind} '{action.SourcePath}' refused: {targetDeleteDecision.Reason}"
                                 );
-                            }
-                            else
-                            {
-                                publishedTargetDeleted = true;
                             }
                         }
 
@@ -1670,10 +1615,13 @@ public static class ChapterMergeJournalRecovery
             }
         }
 
-        if (publishedTargetDeleted)
+        if (removeJournal && decision.Outcome == ChapterMergeRecoveryOutcome.RolledBack)
         {
             // Runs after the journal was removed so a journal that lived inside a created target
-            // directory no longer makes that directory look non-empty.
+            // directory no longer makes that directory look non-empty. It is not gated on this
+            // pass deleting the published target: a pre-publish rollback (no target yet) or a
+            // retry after a crash between target deletion and journal removal still owns the
+            // staging-created directories. A failed journal delete keeps the gate and journal.
             CleanupRecordedCreatedEmptyDirectories(read.Record, logger);
         }
 

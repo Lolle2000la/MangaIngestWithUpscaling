@@ -6657,8 +6657,8 @@ public partial class LibraryIntegrityChecker(
     // Process a single chapter from its preloaded snapshot. The snapshot graph is owned by this
     // worker and is never tracked; the fresh per-worker context serves only the checks' required
     // queries and the validated writes, and a tracked DbContext is never shared between parallel
-    // workers. Before any mutation is persisted the live row is re-loaded and validated against
-    // the pristine snapshot state, so a concurrent change is never overwritten.
+    // workers. Before any mutation is persisted the live row must still match the pristine snapshot
+    // state in the conditional update's predicate, so a concurrent change is never overwritten.
     internal async Task<bool> ProcessChapterByIdAsync(
         Chapter? chapterSnapshot,
         CancellationToken cancellationToken,
@@ -6777,10 +6777,10 @@ public partial class LibraryIntegrityChecker(
     /// <summary>
     /// Persists the chapter-row mutations a snapshot-mode worker accumulated on its detached
     /// graph. The fresh per-worker context is used only here and for the checks' required
-    /// queries: the row is re-loaded fresh for every persist, validated against the guard
-    /// advanced by this worker's last committed write and only then written, so a concurrent
-    /// change between persists is never overwritten. A null guard means the chapter is
-    /// tracked by the caller's context (single-chapter scan paths), which keeps the plain save.
+    /// queries: the write is a single conditional update whose predicate matches every guarded
+    /// field of the row at this worker's last committed state, so a concurrent change between
+    /// persists is never overwritten. A null guard means the chapter is tracked by the caller's
+    /// context (single-chapter scan paths), which keeps the plain save.
     /// </summary>
     internal async Task PersistChapterMutationsAsync(
         ApplicationDbContext context,
@@ -6808,31 +6808,104 @@ public partial class LibraryIntegrityChecker(
             tracked.State = EntityState.Detached;
         }
 
-        Chapter? row = await context.Chapters.FirstOrDefaultAsync(
-            c => c.Id == chapter.Id,
+        // Capture the guard state into locals so the predicate is translatable by every provider.
+        int guardId = rowGuard.Id;
+        int guardMangaId = rowGuard.MangaId;
+        string guardFileName = rowGuard.FileName;
+        string guardRelativePath = rowGuard.RelativePath;
+        bool guardIsUpscaled = rowGuard.IsUpscaled;
+        int? guardUpscalerProfileId = rowGuard.UpscalerProfileId;
+
+        IQueryable<Chapter> guardedRows;
+        if (guardUpscalerProfileId is { } guardProfileId)
+        {
+            guardedRows = context.Chapters.Where(c =>
+                c.Id == guardId
+                && c.MangaId == guardMangaId
+                && c.FileName == guardFileName
+                && c.RelativePath == guardRelativePath
+                && c.IsUpscaled == guardIsUpscaled
+                && c.UpscalerProfileId == guardProfileId
+            );
+        }
+        else
+        {
+            guardedRows = context.Chapters.Where(c =>
+                c.Id == guardId
+                && c.MangaId == guardMangaId
+                && c.FileName == guardFileName
+                && c.RelativePath == guardRelativePath
+                && c.IsUpscaled == guardIsUpscaled
+                && c.UpscalerProfileId == null
+            );
+        }
+
+        string targetRelativePath = chapter.RelativePath;
+        bool targetIsUpscaled = chapter.IsUpscaled;
+        int? targetUpscalerProfileId = chapter.UpscalerProfileId;
+
+        bool noOp =
+            string.Equals(targetRelativePath, guardRelativePath, StringComparison.Ordinal)
+            && targetIsUpscaled == guardIsUpscaled
+            && targetUpscalerProfileId == guardUpscalerProfileId;
+
+        if (noOp)
+        {
+            // No field would change, so there is nothing to write (and ModifiedAt must not be
+            // bumped), but the row must still exist and still match the guard.
+            if (!await guardedRows.AnyAsync(cancellationToken))
+            {
+                throw await RefuseChapterRowWriteAsync(context, chapter.Id, cancellationToken);
+            }
+
+            rowGuard.Commit(chapter);
+            return;
+        }
+
+        bool skipTimestampUpdates = context.SkipTimestampUpdates;
+        DateTime modifiedAt = DateTime.UtcNow;
+        int affected = await guardedRows.ExecuteUpdateAsync(
+            setters =>
+            {
+                setters
+                    .SetProperty(c => c.RelativePath, targetRelativePath)
+                    .SetProperty(c => c.IsUpscaled, targetIsUpscaled)
+                    .SetProperty(c => c.UpscalerProfileId, targetUpscalerProfileId);
+                if (!skipTimestampUpdates)
+                {
+                    setters.SetProperty(c => c.ModifiedAt, modifiedAt);
+                }
+            },
             cancellationToken
         );
-        if (row == null)
+
+        if (affected != 1)
         {
-            string removed =
-                $"Refusing to persist integrity changes for chapter {chapter.Id}: the row was removed after the scan snapshot was loaded.";
-            logger.LogWarning("{Message}", removed);
-            throw new InvalidOperationException(removed);
+            throw await RefuseChapterRowWriteAsync(context, chapter.Id, cancellationToken);
         }
 
-        if (!rowGuard.Matches(row))
-        {
-            string changed =
-                $"Refusing to persist integrity changes for chapter {chapter.Id}: the row changed since the scan snapshot was loaded (current RelativePath '{row.RelativePath}').";
-            logger.LogWarning("{Message}", changed);
-            throw new InvalidOperationException(changed);
-        }
-
-        row.RelativePath = chapter.RelativePath;
-        row.IsUpscaled = chapter.IsUpscaled;
-        row.UpscalerProfileId = chapter.UpscalerProfileId;
-        await context.SaveChangesAsync(cancellationToken);
         rowGuard.Commit(chapter);
+    }
+
+    /// <summary>
+    /// Builds the fail-closed refusal for a guarded chapter write whose live row no longer matches
+    /// the guard, distinguishing a removed row from a changed one and logging the same warning.
+    /// </summary>
+    private async Task<InvalidOperationException> RefuseChapterRowWriteAsync(
+        ApplicationDbContext context,
+        int chapterId,
+        CancellationToken cancellationToken
+    )
+    {
+        Chapter? row = await context
+            .Chapters.AsNoTracking()
+            .FirstOrDefaultAsync(c => c.Id == chapterId, cancellationToken);
+        string message =
+            row == null
+                ? $"Refusing to persist integrity changes for chapter {chapterId}: the row was removed after the scan snapshot was loaded."
+                : $"Refusing to persist integrity changes for chapter {chapterId}: the row changed since the scan snapshot was loaded (current RelativePath '{row.RelativePath}').";
+        logger.LogWarning("{Message}", message);
+        return new InvalidOperationException(message);
     }
 
     /// <summary>
@@ -6844,6 +6917,7 @@ public partial class LibraryIntegrityChecker(
     /// </summary>
     internal sealed class ChapterRowGuard
     {
+        private readonly int _id;
         private readonly int _mangaId;
         private readonly string _fileName;
         private string _relativePath;
@@ -6852,6 +6926,7 @@ public partial class LibraryIntegrityChecker(
 
         private ChapterRowGuard(Chapter chapter)
         {
+            _id = chapter.Id;
             _mangaId = chapter.MangaId;
             _fileName = chapter.FileName;
             _relativePath = chapter.RelativePath;
@@ -6861,8 +6936,21 @@ public partial class LibraryIntegrityChecker(
 
         public static ChapterRowGuard Capture(Chapter chapter) => new(chapter);
 
+        internal int Id => _id;
+
+        internal int MangaId => _mangaId;
+
+        internal string FileName => _fileName;
+
+        internal string RelativePath => _relativePath;
+
+        internal bool IsUpscaled => _isUpscaled;
+
+        internal int? UpscalerProfileId => _upscalerProfileId;
+
         public bool Matches(Chapter row) =>
-            row.MangaId == _mangaId
+            row.Id == _id
+            && row.MangaId == _mangaId
             && string.Equals(row.FileName, _fileName, StringComparison.Ordinal)
             && string.Equals(row.RelativePath, _relativePath, StringComparison.Ordinal)
             && row.IsUpscaled == _isUpscaled

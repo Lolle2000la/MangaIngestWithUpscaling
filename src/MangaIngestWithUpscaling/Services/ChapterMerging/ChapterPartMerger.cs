@@ -840,6 +840,93 @@ public partial class ChapterPartMerger(
         public bool Published { get; set; }
     }
 
+    private sealed record RestoreSourceSnapshot(
+        string FullPath,
+        string ContentHash,
+        IReadOnlyList<string> PageNames,
+        bool IsSymbolicLink
+    );
+
+    private sealed record RestoreTargetSnapshot(
+        bool Exists,
+        bool IsSymbolicLink,
+        bool IsRegularFile,
+        string? ContentHash
+    );
+
+    private sealed class RestorePartPlan
+    {
+        public required OriginalChapterPart OriginalPart { get; init; }
+        public required int OriginalIndex { get; init; }
+        public required string FinalPath { get; init; }
+        public required string TempPath { get; init; }
+        public required bool ReplacesMergedArchive { get; init; }
+        public RestoreTargetSnapshot TargetPreState { get; set; } = new(false, false, false, null);
+        public string StagedContentHash { get; set; } = string.Empty;
+        public IReadOnlyList<string> StagedPageNames { get; set; } = [];
+        public bool Published { get; set; }
+    }
+
+    private sealed class RestoreStaging
+    {
+        public required string NormalizedOutputDirectory { get; init; }
+        public required string MergedChapterPath { get; init; }
+        public required RestoreSourceSnapshot MergedSnapshot { get; init; }
+        public required List<RestorePartPlan> Parts { get; init; }
+    }
+
+    private static readonly AsyncLocal<Action<RestoreStagingContext>?> AfterRestoreStagingHookForTest =
+        new();
+
+    internal static IDisposable BeginAfterRestoreStagingHookForTest(
+        Action<RestoreStagingContext> hook
+    )
+    {
+        ArgumentNullException.ThrowIfNull(hook);
+        Action<RestoreStagingContext>? previous = AfterRestoreStagingHookForTest.Value;
+        AfterRestoreStagingHookForTest.Value = hook;
+        return new AfterRestoreStagingHookScope(previous);
+    }
+
+    private sealed class AfterRestoreStagingHookScope(Action<RestoreStagingContext>? previous)
+        : IDisposable
+    {
+        public void Dispose() => AfterRestoreStagingHookForTest.Value = previous;
+    }
+
+    internal sealed record RestoreStagingPart(
+        string FileName,
+        string FinalPath,
+        string TempPath,
+        bool ReplacesMergedArchive
+    )
+    {
+        public string PartPath => FinalPath;
+        public string DestinationPath => FinalPath;
+        public string StagedTempPath => TempPath;
+    }
+
+    internal sealed record RestoreStagingContext(
+        string MergedChapterPath,
+        IReadOnlyList<RestoreStagingPart> Parts
+    )
+    {
+        public string MergedArchivePath => MergedChapterPath;
+        public string MergedPath => MergedChapterPath;
+        public IReadOnlyList<string> FinalPaths => Parts.Select(part => part.FinalPath).ToList();
+        public IReadOnlyList<string> OutputPaths => FinalPaths;
+        public IReadOnlyList<string> PartPaths => FinalPaths;
+        public IReadOnlyList<string> PartFinalPaths => FinalPaths;
+        public IReadOnlyList<string> StagedTempPaths =>
+            Parts.Select(part => part.TempPath).ToList();
+        public IReadOnlyList<string> TempPaths => StagedTempPaths;
+        public IReadOnlyList<string> PartTempPaths => StagedTempPaths;
+        public IReadOnlyList<string> PartStagedTempPaths => StagedTempPaths;
+        public IReadOnlyList<bool> ReplacesMergedArchiveFlags =>
+            Parts.Select(part => part.ReplacesMergedArchive).ToList();
+        public IReadOnlyList<bool> ReplacesMergedArchive => ReplacesMergedArchiveFlags;
+    }
+
     private static readonly AsyncLocal<Action?> AfterMergedStagingHookForTest = new();
 
     internal static IDisposable BeginAfterStagingHookForTest(Action hook)
@@ -1714,7 +1801,8 @@ public partial class ChapterPartMerger(
             restoreGuard: null,
             heldLibraryBatch: null,
             heldOriginals: null,
-            onPartPublishedAsync: null
+            onPartPublishedAsync: null,
+            prepareArchiveReplacementAsync: null
         );
 
     public Task<List<FoundChapter>> RestoreChapterPartsAsync(
@@ -1786,173 +1874,143 @@ public partial class ChapterPartMerger(
             )
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToArray();
+
+        if (restoreGuard is not null)
+        {
+            if (
+                string.IsNullOrWhiteSpace(restoreGuard.LibraryRoot)
+                || !ArchiveFileSafety.IsStrictlyUnderDirectory(
+                    normalizedOutputDirectory,
+                    restoreGuard.LibraryRoot
+                )
+            )
+            {
+                throw new InvalidOperationException(
+                    $"Refusing to restore chapter parts into '{normalizedOutputDirectory}': the output directory is not strictly inside the library root '{restoreGuard.LibraryRoot}'. No files were changed."
+                );
+            }
+
+            if (heldLibraryBatch is not null && !heldLibraryBatch.Covers(restoreGuard.LibraryRoot))
+            {
+                throw new InvalidOperationException(
+                    $"Refusing to restore chapter parts into '{normalizedOutputDirectory}': the held library mutation batch does not cover library root '{restoreGuard.LibraryRoot}'. No files were changed."
+                );
+            }
+        }
+
         LibraryMutationSession? ownedLibrarySession = null;
         LibraryMutationBatch? activeLibraryBatch = heldLibraryBatch;
         OriginalArchiveIndex? restoreOriginals = heldOriginals ?? restoreGuard?.ProtectedOriginals;
-
+        RestoreStaging? staging = null;
         try
         {
-            if (restoreGuard is not null)
-            {
-                if (
-                    string.IsNullOrWhiteSpace(restoreGuard.LibraryRoot)
-                    || !ArchiveFileSafety.IsStrictlyUnderDirectory(
-                        normalizedOutputDirectory,
-                        restoreGuard.LibraryRoot
-                    )
-                )
-                {
-                    throw new InvalidOperationException(
-                        $"Refusing to restore chapter parts into '{normalizedOutputDirectory}': the output directory is not strictly inside the library root '{restoreGuard.LibraryRoot}'. No files were changed."
-                    );
-                }
-
-                if (heldLibraryBatch is not null)
-                {
-                    if (!heldLibraryBatch.Covers(restoreGuard.LibraryRoot))
-                    {
-                        throw new InvalidOperationException(
-                            $"Refusing to restore chapter parts into '{normalizedOutputDirectory}': the held library mutation batch does not cover library root '{restoreGuard.LibraryRoot}'. No files were changed."
-                        );
-                    }
-                }
-                else
-                {
-                    ownedLibrarySession = await LibraryMutationSession.TryAcquireAsync(
-                        restoreLibraryRoots,
-                        restoreGuard.ProtectedOriginals,
-                        ct =>
-                            ChapterMergeLibraryMutation.LoadFreshUnderHeldGateAsync(
-                                restoreGuard.ProtectedOriginals,
-                                restoreLibraryRoots,
-                                async reloadCt =>
-                                    restoreGuard.ReloadProtectedOriginals is null
-                                        ? null
-                                        : await restoreGuard.ReloadProtectedOriginals(reloadCt),
-                                "restore chapter parts",
-                                logger,
-                                ct
-                            ),
-                        logger,
-                        cancellationToken
-                    );
-                    if (ownedLibrarySession is null)
-                    {
-                        throw new InvalidOperationException(
-                            $"Refusing to restore chapter parts into '{normalizedOutputDirectory}': no complete fresh original archive index is available under the library mutation gate. No files were changed."
-                        );
-                    }
-
-                    activeLibraryBatch = ownedLibrarySession.Batch;
-                    restoreOriginals = ownedLibrarySession.Index;
-                }
-
-                if (restoreOriginals is null)
-                {
-                    if (
-                        heldLibraryBatch is not null
-                        && restoreGuard.ReloadProtectedOriginals is not null
-                    )
-                    {
-                        restoreOriginals = await restoreGuard.ReloadProtectedOriginals(
-                            cancellationToken
-                        );
-                    }
-
-                    if (
-                        restoreOriginals is null
-                        || !ChapterMergeLibraryMutation.IsVersionedAndCurrentCovering(
-                            restoreOriginals,
-                            restoreLibraryRoots,
-                            activeLibraryBatch
-                        )
-                    )
-                    {
-                        throw new InvalidOperationException(
-                            $"Refusing to restore chapter parts into '{normalizedOutputDirectory}': the original archive index is incomplete, stale or pre-epoch. No files were changed."
-                        );
-                    }
-                }
-                else if (
-                    !ChapterMergeLibraryMutation.IsVersionedAndCurrentCovering(
-                        restoreOriginals,
-                        restoreLibraryRoots,
-                        activeLibraryBatch
-                    )
-                )
-                {
-                    OriginalArchiveIndex? reloaded = restoreGuard.ReloadProtectedOriginals is null
-                        ? null
-                        : await restoreGuard.ReloadProtectedOriginals(cancellationToken);
-                    if (
-                        reloaded is null
-                        || !ChapterMergeLibraryMutation.IsVersionedAndCurrentCovering(
-                            reloaded,
-                            restoreLibraryRoots,
-                            activeLibraryBatch
-                        )
-                    )
-                    {
-                        throw new InvalidOperationException(
-                            $"Refusing to restore chapter parts into '{normalizedOutputDirectory}': no complete fresh original archive index is available under the library mutation gate. No files were changed."
-                        );
-                    }
-
-                    restoreOriginals = reloaded;
-                }
-
-                // Validate every restored destination path and its protected-original protection under
-                // the held library gate before any staging temp/directory write can happen.
-                foreach (OriginalChapterPart originalPart in originalParts)
-                {
-                    if (
-                        !ChapterArchivePath.TryResolveForMutation(
-                            normalizedOutputDirectory,
-                            originalPart.FileName,
-                            out string guardedPartPath,
-                            out string guardedPathError
-                        )
-                    )
-                    {
-                        throw new InvalidOperationException(
-                            $"Refusing to restore chapter part '{originalPart.FileName}': {guardedPathError}. No files were changed."
-                        );
-                    }
-
-                    ArchiveDecision preDecision = restoreOriginals!.Evaluate(
-                        guardedPartPath,
-                        restoreGuard.OwnerChapterId,
-                        restoreGuard.OperationTargetsOwnOriginal,
-                        logger
-                    );
-                    if (preDecision.Action != ArchiveMutationDecision.Proceed)
-                    {
-                        throw new InvalidOperationException(
-                            $"Refusing to restore chapter part '{guardedPartPath}': {preDecision.Reason}. No files were changed."
-                        );
-                    }
-                }
-            }
-
-            return await RestoreChapterPartsLoopAsync(
+            // Phase A (staging): build every restored part archive in a private sibling temp under
+            // the chapter write gate only. No library mutation gate is held and no target, backup or
+            // journal is written; the expensive extraction/ZIP/metadata work runs outside the
+            // library gate.
+            staging = await StageRestorePartsAsync(
                 mergedChapterPath,
                 originalParts,
                 normalizedOutputDirectory,
-                cancellationToken,
+                prepareArchiveReplacementAsync,
+                cancellationToken
+            );
+
+            if (restoreGuard is null)
+            {
+                List<FoundChapter> legacyRestored = await PublishStagedRestorePartsAsync(
+                    staging,
+                    restoreGuard: null,
+                    activeLibraryBatch: null,
+                    restoreLibraryRoots,
+                    initialOriginals: null,
+                    onPartPublishedAsync,
+                    prepareArchiveReplacementAsync,
+                    cancellationToken
+                );
+                logger.LogInformation(
+                    "Restored {PartCount} chapter parts from {MergedFile}",
+                    originalParts.Count,
+                    Path.GetFileName(mergedChapterPath)
+                );
+                return legacyRestored;
+            }
+
+            // Phase B (publish): acquire the library gate with no chapter gate held (canonical
+            // order library gate -> chapter gate -> permit), then revalidate every staged input,
+            // target and protected-original snapshot under the gates before marking the mutation
+            // and publishing the staged parts.
+            if (heldLibraryBatch is null)
+            {
+                ownedLibrarySession = await LibraryMutationSession.TryAcquireAsync(
+                    restoreLibraryRoots,
+                    restoreGuard.ProtectedOriginals,
+                    ct =>
+                        ChapterMergeLibraryMutation.LoadFreshUnderHeldGateAsync(
+                            restoreGuard.ProtectedOriginals,
+                            restoreLibraryRoots,
+                            async reloadCt =>
+                                restoreGuard.ReloadProtectedOriginals is null
+                                    ? null
+                                    : await restoreGuard.ReloadProtectedOriginals(reloadCt),
+                            "restore chapter parts",
+                            logger,
+                            ct
+                        ),
+                    logger,
+                    cancellationToken
+                );
+                if (ownedLibrarySession is null)
+                {
+                    throw new InvalidOperationException(
+                        $"Refusing to restore chapter parts into '{normalizedOutputDirectory}': no complete fresh original archive index is available under the library mutation gate (the original archive index is incomplete, stale or pre-epoch). No files were changed."
+                    );
+                }
+
+                activeLibraryBatch = ownedLibrarySession.Batch;
+                restoreOriginals = ownedLibrarySession.Index;
+            }
+
+            List<FoundChapter> restored = await PublishStagedRestorePartsAsync(
+                staging,
                 restoreGuard,
                 activeLibraryBatch,
-                restoreOriginals,
                 restoreLibraryRoots,
+                restoreOriginals,
                 onPartPublishedAsync,
-                prepareArchiveReplacementAsync
+                prepareArchiveReplacementAsync,
+                cancellationToken
             );
+            logger.LogInformation(
+                "Restored {PartCount} chapter parts from {MergedFile}",
+                originalParts.Count,
+                Path.GetFileName(mergedChapterPath)
+            );
+            return restored;
         }
-        finally
+        catch (Exception ex)
         {
             if (activeLibraryBatch?.MutationStarted == true)
             {
                 restoreGuard?.ProtectedOriginals?.Invalidate();
                 restoreOriginals?.Invalidate();
+            }
+
+            logger.LogError(
+                ex,
+                "Failed to restore chapter parts from {MergedFile}. Cleaning up temporary files.",
+                Path.GetFileName(mergedChapterPath)
+            );
+            throw;
+        }
+        finally
+        {
+            if (staging is not null)
+            {
+                foreach (RestorePartPlan part in staging.Parts)
+                {
+                    TryDeleteStagingTemp(part.TempPath);
+                }
             }
 
             if (ownedLibrarySession is not null)
@@ -1962,437 +2020,869 @@ public partial class ChapterPartMerger(
         }
     }
 
-    private async Task<List<FoundChapter>> RestoreChapterPartsLoopAsync(
+    private async Task<RestoreStaging> StageRestorePartsAsync(
         string mergedChapterPath,
         List<OriginalChapterPart> originalParts,
         string normalizedOutputDirectory,
-        CancellationToken cancellationToken,
+        Func<
+            RestoredChapterPartPublication,
+            string,
+            CancellationToken,
+            Task
+        >? prepareArchiveReplacementAsync,
+        CancellationToken cancellationToken
+    )
+    {
+        var plans = new List<RestorePartPlan>(originalParts.Count);
+        for (int index = 0; index < originalParts.Count; index++)
+        {
+            OriginalChapterPart originalPart = originalParts[index];
+            if (
+                !ChapterArchivePath.TryResolveForMutation(
+                    normalizedOutputDirectory,
+                    originalPart.FileName,
+                    out string partPath,
+                    out string partPathError
+                )
+            )
+            {
+                throw new InvalidOperationException(
+                    $"Refusing to restore chapter part '{originalPart.FileName}': {partPathError}. No files were changed."
+                );
+            }
+
+            bool replacesMergedArchive =
+                prepareArchiveReplacementAsync is not null
+                && ArchiveFileSafety.IsProvenSameEntry(partPath, mergedChapterPath);
+            string stagedPartPath = TempSiblingPath.For(partPath, "restore");
+            plans.Add(
+                new RestorePartPlan
+                {
+                    OriginalPart = originalPart,
+                    OriginalIndex = index,
+                    FinalPath = partPath,
+                    TempPath = stagedPartPath,
+                    ReplacesMergedArchive = replacesMergedArchive,
+                }
+            );
+        }
+
+        string[] chapterWritePaths = plans
+            .SelectMany(plan => new[] { plan.FinalPath, plan.TempPath })
+            .ToArray();
+        using IDisposable chapterGate = await ChapterArchiveWriteGate.AcquireUncoveredAsync(
+            chapterWritePaths,
+            cancellationToken
+        );
+        using IDisposable chapterPermit = ArchiveMutationPermit.CreateScope(chapterWritePaths);
+
+        var createdTempPaths = new List<string>(plans.Count);
+        try
+        {
+            foreach (RestorePartPlan plan in plans)
+            {
+                if (PathEntryExists(plan.FinalPath))
+                {
+                    if (
+                        !plan.ReplacesMergedArchive
+                        || PathEntryIsSymlink(plan.FinalPath)
+                        || !File.Exists(plan.FinalPath)
+                    )
+                    {
+                        throw new IOException(
+                            $"Refusing to restore chapter part '{plan.FinalPath}': the path already exists and will not be overwritten."
+                        );
+                    }
+                }
+
+                if (PathEntryExists(plan.TempPath))
+                {
+                    throw new IOException(
+                        $"Refusing to restore chapter part '{plan.FinalPath}': the staging path '{plan.TempPath}' already exists."
+                    );
+                }
+            }
+
+            VerifyRestorePathIdentities(plans, mergedChapterPath);
+
+            RestoreSourceSnapshot mergedSnapshot = await CaptureRestoreSourceSnapshotAsync(
+                mergedChapterPath,
+                cancellationToken
+            );
+            foreach (RestorePartPlan plan in plans)
+            {
+                plan.TargetPreState = await CaptureRestoreTargetSnapshotAsync(
+                    plan,
+                    cancellationToken
+                );
+            }
+
+            ZipArchive? mergedArchive = await ZipFile.OpenReadAsync(
+                mergedChapterPath,
+                cancellationToken
+            );
+            try
+            {
+                foreach (RestorePartPlan plan in plans)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    createdTempPaths.Add(plan.TempPath);
+                    await BuildRestoredPartArchiveAsync(
+                        mergedArchive,
+                        plan,
+                        mergedChapterPath,
+                        cancellationToken
+                    );
+                    await VerifyBuiltRestoredPartArchiveAsync(plan, cancellationToken);
+                }
+            }
+            finally
+            {
+                if (mergedArchive is not null)
+                {
+                    await mergedArchive.DisposeAsync();
+                }
+            }
+
+            await VerifyRestoreSourceSnapshotUnchangedAsync(
+                mergedChapterPath,
+                mergedSnapshot,
+                "after staging copy",
+                cancellationToken
+            );
+            await VerifyRestoreTargetPreStatesAsync(plans, "after staging copy", cancellationToken);
+
+            var hookParts = plans
+                .Select(plan => new RestoreStagingPart(
+                    plan.OriginalPart.FileName,
+                    plan.FinalPath,
+                    plan.TempPath,
+                    plan.ReplacesMergedArchive
+                ))
+                .ToList();
+            AfterRestoreStagingHookForTest.Value?.Invoke(
+                new RestoreStagingContext(mergedChapterPath, hookParts)
+            );
+            cancellationToken.ThrowIfCancellationRequested();
+
+            return new RestoreStaging
+            {
+                NormalizedOutputDirectory = normalizedOutputDirectory,
+                MergedChapterPath = mergedChapterPath,
+                MergedSnapshot = mergedSnapshot,
+                Parts = plans,
+            };
+        }
+        catch
+        {
+            foreach (string tempPath in createdTempPaths)
+            {
+                TryDeleteStagingTemp(tempPath);
+            }
+
+            throw;
+        }
+    }
+
+    private async Task BuildRestoredPartArchiveAsync(
+        ZipArchive mergedArchive,
+        RestorePartPlan plan,
+        string mergedChapterPath,
+        CancellationToken cancellationToken
+    )
+    {
+        OriginalChapterPart originalPart = plan.OriginalPart;
+
+        // Create the individual part CBZ in the staging temp.
+        await using (
+            ZipArchive partArchive = await ZipFile.OpenAsync(
+                plan.TempPath,
+                ZipArchiveMode.Create,
+                cancellationToken
+            )
+        )
+        {
+            // Extract pages for this part
+            for (int i = originalPart.StartPageIndex; i <= originalPart.EndPageIndex; i++)
+            {
+                ZipArchiveEntry? mergedEntry = FindPageByIndex(mergedArchive, i);
+
+                if (mergedEntry != null)
+                {
+                    // Restore original page name if available (backward compatibility for legacy records)
+                    string originalPageName;
+                    int pageIndexWithinPart = i - originalPart.StartPageIndex;
+
+                    if (
+                        originalPart.PageNames != null
+                        && pageIndexWithinPart >= 0
+                        && pageIndexWithinPart < originalPart.PageNames.Count
+                    )
+                    {
+                        // Use original page name from stored metadata
+                        originalPageName = originalPart.PageNames[pageIndexWithinPart];
+                        logger.LogDebug(
+                            "Using stored original page name: {PageName} for page index {PageIndex}",
+                            originalPageName,
+                            i
+                        );
+                    }
+                    else
+                    {
+                        // Fallback for legacy records without PageNames or incomplete data
+                        originalPageName =
+                            $"{pageIndexWithinPart:D4}{Path.GetExtension(mergedEntry.Name)}";
+                        logger.LogDebug(
+                            "Using generated page name: {PageName} for page index {PageIndex} (legacy compatibility)",
+                            originalPageName,
+                            i
+                        );
+                    }
+
+                    ZipArchiveEntry partEntry = partArchive.CreateEntry(originalPageName);
+                    await using (
+                        Stream mergedStream = await mergedEntry.OpenAsync(cancellationToken)
+                    )
+                    await using (Stream partStream = await partEntry.OpenAsync(cancellationToken))
+                    {
+                        await mergedStream.CopyToAsync(partStream, cancellationToken);
+                    }
+                }
+                else
+                {
+                    logger.LogWarning(
+                        "Could not find page at index {PageIndex} in merged archive {MergedFile}",
+                        i,
+                        Path.GetFileName(mergedChapterPath)
+                    );
+                }
+            }
+
+            // Create ComicInfo.xml with original content if available, otherwise use metadata
+            if (!string.IsNullOrEmpty(originalPart.OriginalComicInfoXml))
+            {
+                // Use the complete original ComicInfo.xml content for full metadata preservation
+                ZipArchiveEntry comicInfoEntry = partArchive.CreateEntry("ComicInfo.xml");
+                await using (
+                    Stream comicInfoStream = await comicInfoEntry.OpenAsync(cancellationToken)
+                )
+                await using (var writer = new StreamWriter(comicInfoStream))
+                {
+                    await writer.WriteAsync(originalPart.OriginalComicInfoXml);
+                }
+
+                logger.LogDebug(
+                    "Restored original ComicInfo.xml for {FileName} ({Length} characters)",
+                    originalPart.FileName,
+                    originalPart.OriginalComicInfoXml.Length
+                );
+            }
+            else
+            {
+                // Fallback to generating ComicInfo.xml from basic metadata (backward compatibility)
+                await metadataHandling.WriteComicInfoAsync(partArchive, originalPart.Metadata);
+                logger.LogDebug(
+                    "Generated ComicInfo.xml from basic metadata for {FileName} (legacy compatibility)",
+                    originalPart.FileName
+                );
+            }
+        }
+    }
+
+    private async Task VerifyBuiltRestoredPartArchiveAsync(
+        RestorePartPlan plan,
+        CancellationToken cancellationToken
+    )
+    {
+        if (!File.Exists(plan.TempPath) || PathEntryIsSymlink(plan.TempPath))
+        {
+            throw new IOException(
+                $"Refusing to publish restored chapter part '{plan.FinalPath}': the staged archive '{plan.TempPath}' is missing or is a symbolic link."
+            );
+        }
+
+        // Verify the staged archive is a complete readable ZIP before publishing.
+        try
+        {
+            await using ZipArchive stagedCheck = await ZipFile.OpenReadAsync(
+                plan.TempPath,
+                cancellationToken
+            );
+            _ = stagedCheck.Entries.Count;
+        }
+        catch (Exception ex) when (ex is InvalidDataException or IOException)
+        {
+            throw new IOException(
+                $"Refusing to publish restored chapter part '{plan.FinalPath}': the staged archive '{plan.TempPath}' is not readable: {ex.Message}",
+                ex
+            );
+        }
+
+        plan.StagedContentHash = await ContentHash.ComputeSha256HexAsync(
+            plan.TempPath,
+            cancellationToken
+        );
+        plan.StagedPageNames = await ReadImagePageNamesAsync(plan.TempPath, cancellationToken);
+    }
+
+    private async Task<RestoreSourceSnapshot> CaptureRestoreSourceSnapshotAsync(
+        string mergedChapterPath,
+        CancellationToken cancellationToken
+    )
+    {
+        if (!File.Exists(mergedChapterPath))
+        {
+            throw new InvalidOperationException(
+                $"Refusing to restore chapter parts from '{mergedChapterPath}': the merged archive is missing or not a regular file. No files were changed."
+            );
+        }
+
+        bool isSymbolicLink = PathEntryIsSymlink(mergedChapterPath);
+        string contentHash = await ContentHash.ComputeSha256HexAsync(
+            mergedChapterPath,
+            cancellationToken
+        );
+        IReadOnlyList<string> pageNames = await ReadImagePageNamesAsync(
+            mergedChapterPath,
+            cancellationToken
+        );
+        return new RestoreSourceSnapshot(mergedChapterPath, contentHash, pageNames, isSymbolicLink);
+    }
+
+    private async Task<RestoreTargetSnapshot> CaptureRestoreTargetSnapshotAsync(
+        RestorePartPlan plan,
+        CancellationToken cancellationToken
+    )
+    {
+        string finalPath = plan.FinalPath;
+        bool exists = PathEntryExists(finalPath);
+        if (plan.ReplacesMergedArchive)
+        {
+            bool isSymbolicLink = exists && PathEntryIsSymlink(finalPath);
+            bool isRegularFile = exists && !isSymbolicLink && File.Exists(finalPath);
+            if (!isRegularFile)
+            {
+                throw new IOException(
+                    $"Refusing to restore chapter part '{finalPath}': the path already exists and is not a regular non-symlink file that can be replaced in place."
+                );
+            }
+
+            string contentHash = await ContentHash.ComputeSha256HexAsync(
+                finalPath,
+                cancellationToken
+            );
+            return new RestoreTargetSnapshot(
+                true,
+                IsSymbolicLink: isSymbolicLink,
+                IsRegularFile: isRegularFile,
+                ContentHash: contentHash
+            );
+        }
+
+        return new RestoreTargetSnapshot(
+            exists,
+            IsSymbolicLink: false,
+            IsRegularFile: false,
+            ContentHash: null
+        );
+    }
+
+    private async Task VerifyRestoreSourceSnapshotUnchangedAsync(
+        string mergedChapterPath,
+        RestoreSourceSnapshot snapshot,
+        string stage,
+        CancellationToken cancellationToken
+    )
+    {
+        if (!File.Exists(mergedChapterPath))
+        {
+            throw new InvalidOperationException(
+                $"Refusing to restore chapter parts from '{mergedChapterPath}': the merged archive is missing or not a regular file ({stage}: changed after staging). No files were changed."
+            );
+        }
+
+        if (PathEntryIsSymlink(mergedChapterPath) != snapshot.IsSymbolicLink)
+        {
+            throw new InvalidOperationException(
+                $"Refusing to restore chapter parts from '{mergedChapterPath}': the merged archive changed after staging ({stage}: symbolic link state changed). No files were changed."
+            );
+        }
+
+        string actualHash = await ContentHash.ComputeSha256HexAsync(
+            mergedChapterPath,
+            cancellationToken
+        );
+        if (!ContentHash.Matches(snapshot.ContentHash, actualHash))
+        {
+            throw new InvalidOperationException(
+                $"Refusing to restore chapter parts from '{mergedChapterPath}': the merged archive changed after staging ({stage}: expected hash {snapshot.ContentHash}, actual {actualHash}). No files were changed."
+            );
+        }
+
+        IReadOnlyList<string> actualPages = await ReadImagePageNamesAsync(
+            mergedChapterPath,
+            cancellationToken
+        );
+        if (!actualPages.SequenceEqual(snapshot.PageNames, StringComparer.Ordinal))
+        {
+            throw new InvalidOperationException(
+                $"Refusing to restore chapter parts from '{mergedChapterPath}': the merged archive pages changed after staging ({stage}: expected [{string.Join(", ", snapshot.PageNames)}], actual [{string.Join(", ", actualPages)}]). No files were changed."
+            );
+        }
+    }
+
+    private async Task VerifyRestoreTargetPreStatesAsync(
+        IReadOnlyList<RestorePartPlan> plans,
+        string stage,
+        CancellationToken cancellationToken
+    )
+    {
+        foreach (RestorePartPlan plan in plans)
+        {
+            RestoreTargetSnapshot preState = plan.TargetPreState;
+            if (!plan.ReplacesMergedArchive)
+            {
+                if (preState.Exists || PathEntryExists(plan.FinalPath))
+                {
+                    throw new IOException(
+                        $"Refusing to restore chapter part '{plan.FinalPath}': the path already exists and will not be overwritten ({stage}: changed after staging)."
+                    );
+                }
+
+                continue;
+            }
+
+            if (
+                !File.Exists(plan.FinalPath)
+                || PathEntryIsSymlink(plan.FinalPath)
+                || !preState.Exists
+                || preState.IsSymbolicLink
+                || !preState.IsRegularFile
+            )
+            {
+                throw new IOException(
+                    $"Refusing to restore chapter part '{plan.FinalPath}': the base-in-place destination changed after staging ({stage}: missing, not a regular file or symbolic link state changed)."
+                );
+            }
+
+            string actualHash = await ContentHash.ComputeSha256HexAsync(
+                plan.FinalPath,
+                cancellationToken
+            );
+            if (!ContentHash.Matches(preState.ContentHash, actualHash))
+            {
+                throw new IOException(
+                    $"Refusing to restore chapter part '{plan.FinalPath}': the base-in-place destination changed after staging ({stage}: expected hash {preState.ContentHash ?? "none"}, actual {actualHash})."
+                );
+            }
+        }
+    }
+
+    private async Task VerifyStagedRestorePartAsync(
+        RestorePartPlan plan,
+        string stage,
+        CancellationToken cancellationToken
+    )
+    {
+        if (!File.Exists(plan.TempPath) || PathEntryIsSymlink(plan.TempPath))
+        {
+            throw new InvalidOperationException(
+                $"Refusing to publish restored chapter part '{plan.FinalPath}': the staged archive '{plan.TempPath}' is missing or is a symbolic link ({stage}). No files were changed."
+            );
+        }
+
+        string actualHash = await ContentHash.ComputeSha256HexAsync(
+            plan.TempPath,
+            cancellationToken
+        );
+        if (!ContentHash.Matches(plan.StagedContentHash, actualHash))
+        {
+            throw new InvalidOperationException(
+                $"Refusing to publish restored chapter part '{plan.FinalPath}': the staged archive changed after staging ({stage}: expected hash {plan.StagedContentHash}, actual {actualHash}). No files were changed."
+            );
+        }
+
+        IReadOnlyList<string> actualPages = await ReadImagePageNamesAsync(
+            plan.TempPath,
+            cancellationToken
+        );
+        if (!actualPages.SequenceEqual(plan.StagedPageNames, StringComparer.Ordinal))
+        {
+            throw new InvalidOperationException(
+                $"Refusing to publish restored chapter part '{plan.FinalPath}': the staged archive pages changed after staging ({stage}: expected [{string.Join(", ", plan.StagedPageNames)}], actual [{string.Join(", ", actualPages)}]). No files were changed."
+            );
+        }
+    }
+
+    private static void VerifyRestorePathIdentities(
+        IReadOnlyList<RestorePartPlan> plans,
+        string mergedChapterPath
+    )
+    {
+        for (int i = 0; i < plans.Count; i++)
+        {
+            RestorePartPlan plan = plans[i];
+            if (
+                ArchiveFileSafety.ClassifyPathIdentity(plan.FinalPath, plan.TempPath)
+                != PathIdentity.Different
+            )
+            {
+                throw new InvalidOperationException(
+                    $"Refusing to restore chapter part '{plan.FinalPath}': the destination and its staging temp could not be proven distinct. No files were changed."
+                );
+            }
+
+            PathIdentity finalAgainstMerged = ArchiveFileSafety.ClassifyPathIdentity(
+                plan.FinalPath,
+                mergedChapterPath
+            );
+            if (
+                plan.ReplacesMergedArchive
+                    ? finalAgainstMerged != PathIdentity.Same
+                    : finalAgainstMerged != PathIdentity.Different
+            )
+            {
+                throw new InvalidOperationException(
+                    $"Refusing to restore chapter part '{plan.FinalPath}': the destination could not be proven distinct from the merged archive '{mergedChapterPath}' (or identical when an in-place replacement was expected). No files were changed."
+                );
+            }
+
+            if (
+                ArchiveFileSafety.ClassifyPathIdentity(plan.TempPath, mergedChapterPath)
+                != PathIdentity.Different
+            )
+            {
+                throw new InvalidOperationException(
+                    $"Refusing to restore chapter part '{plan.FinalPath}': the staging temp '{plan.TempPath}' could not be proven distinct from the merged archive '{mergedChapterPath}'. No files were changed."
+                );
+            }
+
+            for (int j = i + 1; j < plans.Count; j++)
+            {
+                RestorePartPlan other = plans[j];
+                if (
+                    ArchiveFileSafety.ClassifyPathIdentity(plan.FinalPath, other.FinalPath)
+                    != PathIdentity.Different
+                )
+                {
+                    throw new InvalidOperationException(
+                        $"Refusing to restore chapter parts: destinations '{plan.FinalPath}' and '{other.FinalPath}' could not be proven distinct. No files were changed."
+                    );
+                }
+
+                if (
+                    ArchiveFileSafety.ClassifyPathIdentity(plan.TempPath, other.TempPath)
+                    != PathIdentity.Different
+                )
+                {
+                    throw new InvalidOperationException(
+                        $"Refusing to restore chapter parts: staging temps '{plan.TempPath}' and '{other.TempPath}' could not be proven distinct. No files were changed."
+                    );
+                }
+
+                if (
+                    ArchiveFileSafety.ClassifyPathIdentity(plan.TempPath, other.FinalPath)
+                        != PathIdentity.Different
+                    || ArchiveFileSafety.ClassifyPathIdentity(plan.FinalPath, other.TempPath)
+                        != PathIdentity.Different
+                )
+                {
+                    throw new InvalidOperationException(
+                        $"Refusing to restore chapter part '{plan.FinalPath}': a staging temp could not be proven distinct from another part's destination. No files were changed."
+                    );
+                }
+            }
+        }
+    }
+
+    private static List<RestorePartPlan> OrderRestorePartsForPublish(
+        IReadOnlyList<RestorePartPlan> parts,
+        bool hasArchiveReplacementCallback
+    )
+    {
+        if (!hasArchiveReplacementCallback)
+        {
+            return parts.ToList();
+        }
+
+        // A base-in-place merge's base part has the merged archive's own filename. Restore every
+        // other part first so the merged archive is fully read out before its path is replaced by
+        // the restored base part.
+        return
+        [
+            .. parts.Where(part => !part.ReplacesMergedArchive),
+            .. parts.Where(part => part.ReplacesMergedArchive),
+        ];
+    }
+
+    private async Task<List<FoundChapter>> PublishStagedRestorePartsAsync(
+        RestoreStaging staging,
         MergePublishGuard? restoreGuard,
         LibraryMutationBatch? activeLibraryBatch,
-        OriginalArchiveIndex? restoreOriginals,
         string?[] restoreLibraryRoots,
+        OriginalArchiveIndex? initialOriginals,
         Func<RestoredChapterPartPublication, CancellationToken, Task>? onPartPublishedAsync,
         Func<
             RestoredChapterPartPublication,
             string,
             CancellationToken,
             Task
-        >? prepareArchiveReplacementAsync
+        >? prepareArchiveReplacementAsync,
+        CancellationToken cancellationToken
     )
     {
-        var restoredChapters = new List<(int Index, FoundChapter Chapter)>();
-        var publishedParts = new List<(string Path, string Hash)>();
-        List<(OriginalChapterPart Part, int Index)> processingOrder = originalParts
-            .Select((part, index) => (Part: part, Index: index))
-            .ToList();
-        if (prepareArchiveReplacementAsync is not null)
-        {
-            // A base-in-place merge's base part has the merged archive's own filename. Restore
-            // every other part first so the merged archive is read out completely and closed
-            // before its path is replaced by the restored base part.
-            processingOrder =
-            [
-                .. processingOrder.Where(item =>
-                    !IsPartAtMergedArchivePath(
-                        normalizedOutputDirectory,
-                        item.Part.FileName,
-                        mergedChapterPath
-                    )
-                ),
-                .. processingOrder.Where(item =>
-                    IsPartAtMergedArchivePath(
-                        normalizedOutputDirectory,
-                        item.Part.FileName,
-                        mergedChapterPath
-                    )
-                ),
-            ];
-        }
+        List<RestorePartPlan> processingOrder = OrderRestorePartsForPublish(
+            staging.Parts,
+            prepareArchiveReplacementAsync is not null
+        );
+        string[] chapterWritePaths = staging
+            .Parts.SelectMany(part => new[] { part.FinalPath, part.TempPath })
+            .ToArray();
+        using IDisposable chapterGate = await ChapterArchiveWriteGate.AcquireUncoveredAsync(
+            chapterWritePaths,
+            cancellationToken
+        );
+        using IDisposable chapterPermit = ArchiveMutationPermit.CreateScope(chapterWritePaths);
 
+        OriginalArchiveIndex? restoreOriginals = initialOriginals;
         try
         {
-            ZipArchive? openArchive = await ZipFile.OpenReadAsync(
-                mergedChapterPath,
-                cancellationToken
-            );
-            try
+            if (restoreGuard is not null)
             {
-                foreach ((OriginalChapterPart originalPart, int originalIndex) in processingOrder)
+                foreach (RestorePartPlan part in staging.Parts)
                 {
-                    ZipArchive mergedArchive = openArchive!;
-                    if (
-                        !ChapterArchivePath.TryResolveForMutation(
-                            normalizedOutputDirectory,
-                            originalPart.FileName,
-                            out string partPath,
-                            out string partPathError
-                        )
-                    )
-                    {
-                        throw new InvalidOperationException(
-                            $"Refusing to restore chapter part '{originalPart.FileName}': {partPathError}. No files were changed."
-                        );
-                    }
-
-                    // Build the restored part in a sibling staging temp and publish it exclusively;
-                    // the live path is never opened for writing, so an existing part is preserved and
-                    // a failure cannot leave a truncated/partial live archive. The staging temp name is
-                    // fixed before the gate so the gate covers both paths, while the stale-temp sweep
-                    // (a destructive write in the library directory) happens only after the chapter gate
-                    // is held and the library mutation batch is marked. A base-in-place merge's base
-                    // part has the merged archive's own filename, and a revert holds that path's gate
-                    // (covered by the active permit) for the whole restore: only paths the current
-                    // permit does not cover are acquired, so the restore cannot wait on its own gate
-                    // while still serialising against every unrelated writer.
-                    bool replacesMergedArchive =
-                        prepareArchiveReplacementAsync is not null
-                        && ArchiveFileSafety.IsProvenSameEntry(partPath, mergedChapterPath);
-                    string stagedPartPath = TempSiblingPath.For(partPath, "restore");
-
-                    using IDisposable gate = await ChapterArchiveWriteGate.AcquireUncoveredAsync(
-                        [partPath, stagedPartPath],
+                    restoreOriginals = await EnsureRestoreOriginalsFreshAsync(
+                        restoreOriginals,
+                        restoreGuard,
+                        restoreLibraryRoots,
+                        activeLibraryBatch,
+                        part.FinalPath,
                         cancellationToken
                     );
-                    using IDisposable permit = ArchiveMutationPermit.CreateScope([
-                        partPath,
-                        stagedPartPath,
-                    ]);
 
-                    if (PathEntryExists(partPath))
+                    ArchiveDecision lockedRestoreDecision = restoreOriginals.Evaluate(
+                        part.FinalPath,
+                        restoreGuard.OwnerChapterId,
+                        restoreGuard.OperationTargetsOwnOriginal,
+                        logger
+                    );
+                    if (lockedRestoreDecision.Action != ArchiveMutationDecision.Proceed)
                     {
-                        if (
-                            !replacesMergedArchive
-                            || PathEntryIsSymlink(partPath)
-                            || !File.Exists(partPath)
-                        )
-                        {
-                            throw new IOException(
-                                $"Refusing to restore chapter part '{partPath}': the path already exists and will not be overwritten."
-                            );
-                        }
-                    }
-
-                    if (PathEntryExists(stagedPartPath))
-                    {
-                        throw new IOException(
-                            $"Refusing to restore chapter part '{partPath}': the staging path '{stagedPartPath}' already exists."
+                        throw new InvalidOperationException(
+                            $"Refusing to restore chapter part '{part.FinalPath}': {lockedRestoreDecision.Reason}. No files were changed."
                         );
                     }
+                }
+            }
 
-                    if (restoreGuard is not null)
-                    {
-                        if (
-                            restoreOriginals is null
-                            || !ChapterMergeLibraryMutation.IsVersionedAndCurrentCovering(
-                                restoreOriginals,
-                                restoreLibraryRoots,
-                                activeLibraryBatch
-                            )
-                        )
-                        {
-                            restoreOriginals = restoreGuard.ReloadProtectedOriginals is null
-                                ? null
-                                : await restoreGuard.ReloadProtectedOriginals(cancellationToken);
-                        }
+            VerifyRestorePathIdentities(staging.Parts, staging.MergedChapterPath);
+            await VerifyRestoreSourceSnapshotUnchangedAsync(
+                staging.MergedChapterPath,
+                staging.MergedSnapshot,
+                "publish",
+                cancellationToken
+            );
+            await VerifyRestoreTargetPreStatesAsync(staging.Parts, "publish", cancellationToken);
+            foreach (RestorePartPlan part in staging.Parts)
+            {
+                await VerifyStagedRestorePartAsync(part, "publish", cancellationToken);
+            }
 
-                        if (
-                            restoreOriginals is null
-                            || !ChapterMergeLibraryMutation.IsVersionedAndCurrentCovering(
-                                restoreOriginals,
-                                restoreLibraryRoots,
-                                activeLibraryBatch
-                            )
-                        )
-                        {
-                            throw new InvalidOperationException(
-                                $"Refusing to restore chapter part '{partPath}': the original archive index is incomplete, stale or pre-epoch. No files were changed."
-                            );
-                        }
+            cancellationToken.ThrowIfCancellationRequested();
 
-                        ArchiveDecision lockedRestoreDecision = restoreOriginals!.Evaluate(
-                            partPath,
-                            restoreGuard.OwnerChapterId,
-                            restoreGuard.OperationTargetsOwnOriginal,
+            // Everything below (stale-temp sweep, callbacks, exclusive publishes) is a destructive
+            // library write, so the held library batch must be marked first.
+            activeLibraryBatch?.MarkMutationStarting();
+
+            var restoredChapters = new List<(int Index, FoundChapter Chapter)>();
+            var publishedParts = new List<(string Path, string Hash)>();
+            try
+            {
+                foreach (RestorePartPlan part in processingOrder)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    using AtomicFileReplacement replacement =
+                        AtomicFileReplacement.BeginWithTempPath(
+                            part.FinalPath,
+                            part.TempPath,
                             logger
                         );
-                        if (lockedRestoreDecision.Action != ArchiveMutationDecision.Proceed)
+
+                    if (part.ReplacesMergedArchive)
+                    {
+                        if (prepareArchiveReplacementAsync is null)
                         {
                             throw new InvalidOperationException(
-                                $"Refusing to restore chapter part '{partPath}': {lockedRestoreDecision.Reason}. No files were changed."
+                                $"Refusing to publish restored chapter part '{part.FinalPath}': no archive replacement callback is available. No files were changed."
                             );
                         }
-                    }
 
-                    // Everything below (stale-temp sweep, staged write, exclusive publish) is a
-                    // destructive library write for this part, so the held batch must be marked first.
-                    activeLibraryBatch?.MarkMutationStarting();
-                    using AtomicFileReplacement replacement =
-                        AtomicFileReplacement.BeginWithTempPath(partPath, stagedPartPath, logger);
-
-                    // Create the individual part CBZ in the staging temp.
-                    await using (
-                        ZipArchive partArchive = await ZipFile.OpenAsync(
-                            stagedPartPath,
-                            ZipArchiveMode.Create,
-                            cancellationToken
-                        )
-                    )
-                    {
-                        // Extract pages for this part
-                        for (
-                            int i = originalPart.StartPageIndex;
-                            i <= originalPart.EndPageIndex;
-                            i++
-                        )
-                        {
-                            ZipArchiveEntry? mergedEntry = FindPageByIndex(mergedArchive, i);
-
-                            if (mergedEntry != null)
-                            {
-                                // Restore original page name if available (backward compatibility for legacy records)
-                                string originalPageName;
-                                int pageIndexWithinPart = i - originalPart.StartPageIndex;
-
-                                if (
-                                    originalPart.PageNames != null
-                                    && pageIndexWithinPart >= 0
-                                    && pageIndexWithinPart < originalPart.PageNames.Count
-                                )
-                                {
-                                    // Use original page name from stored metadata
-                                    originalPageName = originalPart.PageNames[pageIndexWithinPart];
-                                    logger.LogDebug(
-                                        "Using stored original page name: {PageName} for page index {PageIndex}",
-                                        originalPageName,
-                                        i
-                                    );
-                                }
-                                else
-                                {
-                                    // Fallback for legacy records without PageNames or incomplete data
-                                    originalPageName =
-                                        $"{pageIndexWithinPart:D4}{Path.GetExtension(mergedEntry.Name)}";
-                                    logger.LogDebug(
-                                        "Using generated page name: {PageName} for page index {PageIndex} (legacy compatibility)",
-                                        originalPageName,
-                                        i
-                                    );
-                                }
-
-                                ZipArchiveEntry partEntry = partArchive.CreateEntry(
-                                    originalPageName
-                                );
-                                await using (
-                                    Stream mergedStream = await mergedEntry.OpenAsync(
-                                        cancellationToken
-                                    )
-                                )
-                                await using (
-                                    Stream partStream = await partEntry.OpenAsync(cancellationToken)
-                                )
-                                {
-                                    await mergedStream.CopyToAsync(partStream, cancellationToken);
-                                }
-                            }
-                            else
-                            {
-                                logger.LogWarning(
-                                    "Could not find page at index {PageIndex} in merged archive {MergedFile}",
-                                    i,
-                                    Path.GetFileName(mergedChapterPath)
-                                );
-                            }
-                        }
-
-                        // Create ComicInfo.xml with original content if available, otherwise use metadata
-                        if (!string.IsNullOrEmpty(originalPart.OriginalComicInfoXml))
-                        {
-                            // Use the complete original ComicInfo.xml content for full metadata preservation
-                            ZipArchiveEntry comicInfoEntry = partArchive.CreateEntry(
-                                "ComicInfo.xml"
-                            );
-                            await using (
-                                Stream comicInfoStream = await comicInfoEntry.OpenAsync(
-                                    cancellationToken
-                                )
-                            )
-                            await using (var writer = new StreamWriter(comicInfoStream))
-                            {
-                                await writer.WriteAsync(originalPart.OriginalComicInfoXml);
-                            }
-
-                            logger.LogDebug(
-                                "Restored original ComicInfo.xml for {FileName} ({Length} characters)",
-                                originalPart.FileName,
-                                originalPart.OriginalComicInfoXml.Length
-                            );
-                        }
-                        else
-                        {
-                            // Fallback to generating ComicInfo.xml from basic metadata (backward compatibility)
-                            await metadataHandling.WriteComicInfoAsync(
-                                partArchive,
-                                originalPart.Metadata
-                            );
-                            logger.LogDebug(
-                                "Generated ComicInfo.xml from basic metadata for {FileName} (legacy compatibility)",
-                                originalPart.FileName
-                            );
-                        }
-                    }
-
-                    // Verify the staged archive is a complete readable ZIP before publishing.
-                    try
-                    {
-                        await using ZipArchive stagedCheck = await ZipFile.OpenReadAsync(
-                            stagedPartPath,
-                            cancellationToken
-                        );
-                        _ = stagedCheck.Entries.Count;
-                    }
-                    catch (Exception ex) when (ex is InvalidDataException or IOException)
-                    {
-                        throw new IOException(
-                            $"Refusing to publish restored chapter part '{partPath}': the staged archive '{stagedPartPath}' is not readable: {ex.Message}",
-                            ex
-                        );
-                    }
-
-                    string? stagedHash = null;
-                    if (replacesMergedArchive)
-                    {
-                        // Record the restored part hash and move the consumed merged archive to its
-                        // backup before the archive path is replaced. The archive is fully read and
-                        // closed here so no platform refuses the backup move and no later part needs it.
-                        stagedHash = await ContentHash.ComputeSha256HexAsync(
-                            stagedPartPath,
-                            cancellationToken
-                        );
-                        await openArchive!.DisposeAsync();
-                        openArchive = null;
-                        await prepareArchiveReplacementAsync!(
+                        // The merged archive is fully read and closed after phase A staging, so no
+                        // platform refuses the backup move and no later part needs it.
+                        await prepareArchiveReplacementAsync(
                             new RestoredChapterPartPublication(
-                                originalPart.FileName,
-                                partPath,
-                                stagedHash
+                                part.OriginalPart.FileName,
+                                part.FinalPath,
+                                part.StagedContentHash
                             ),
-                            stagedPartPath,
+                            part.TempPath,
                             cancellationToken
                         );
 
-                        if (PathEntryExists(partPath))
+                        if (PathEntryExists(part.FinalPath))
                         {
                             throw new IOException(
-                                $"Refusing to publish restored chapter part '{partPath}': the merged archive path still exists after the replacement backup was prepared."
+                                $"Refusing to publish restored chapter part '{part.FinalPath}': the merged archive path still exists after the replacement backup was prepared."
                             );
                         }
                     }
 
                     // Exclusive publish: fails if anything appeared at the destination.
                     replacement.CommitExclusive();
+                    part.Published = true;
 
-                    if (!File.Exists(partPath) || PathEntryExists(stagedPartPath))
+                    if (!File.Exists(part.FinalPath) || PathEntryExists(part.TempPath))
                     {
                         throw new IOException(
-                            $"Publishing restored chapter part '{partPath}' could not be verified (target exists: {File.Exists(partPath)}, staging temp remains: {PathEntryExists(stagedPartPath)})."
+                            $"Publishing restored chapter part '{part.FinalPath}' could not be verified (target exists: {File.Exists(part.FinalPath)}, staging temp remains: {PathEntryExists(part.TempPath)})."
                         );
                     }
 
                     restoredChapters.Add(
                         (
-                            originalIndex,
+                            part.OriginalIndex,
                             new FoundChapter(
-                                originalPart.FileName,
-                                Path.GetRelativePath(normalizedOutputDirectory, partPath),
+                                part.OriginalPart.FileName,
+                                Path.GetRelativePath(
+                                    staging.NormalizedOutputDirectory,
+                                    part.FinalPath
+                                ),
                                 ChapterStorageType.Cbz,
-                                originalPart.Metadata
+                                part.OriginalPart.Metadata
                             )
                         )
                     );
-                    string publishedHash = stagedHash
-                        ?? await ContentHash.ComputeSha256HexAsync(partPath, cancellationToken);
-                    publishedParts.Add((partPath, publishedHash));
-                    if (onPartPublishedAsync is not null && !replacesMergedArchive)
+                    publishedParts.Add((part.FinalPath, part.StagedContentHash));
+                    if (onPartPublishedAsync is not null && !part.ReplacesMergedArchive)
                     {
-                        // An in-place replacement part is recorded through the replacement callback
-                        // (the journal's target post-hash), not as an ordinary restored part: its path
-                        // is the merged archive's, which rollback handles through the backup.
+                        // An in-place replacement part is recorded through the replacement
+                        // callback (the journal's target post-hash), not as an ordinary restored
+                        // part: its path is the merged archive's, which rollback handles through
+                        // the backup.
                         await onPartPublishedAsync(
                             new RestoredChapterPartPublication(
-                                originalPart.FileName,
-                                partPath,
-                                publishedHash
+                                part.OriginalPart.FileName,
+                                part.FinalPath,
+                                part.StagedContentHash
                             ),
                             cancellationToken
                         );
                     }
                 }
-            }
-            finally
-            {
-                if (openArchive is not null)
-                {
-                    await openArchive.DisposeAsync();
-                }
-            }
-        }
-        catch
-        {
-            for (int i = publishedParts.Count - 1; i >= 0; i--)
-            {
-                (string publishedPath, string publishedHash) = publishedParts[i];
-                try
+
+                foreach ((string publishedPath, _) in publishedParts)
                 {
                     if (!File.Exists(publishedPath))
                     {
-                        continue;
+                        throw new IOException(
+                            $"Publishing restored chapter part '{publishedPath}' could not be verified: the target is missing."
+                        );
                     }
+                }
 
-                    string currentHash = await ContentHash.ComputeSha256HexAsync(
-                        publishedPath,
-                        CancellationToken.None
-                    );
-                    if (
-                        string.Equals(currentHash, publishedHash, StringComparison.Ordinal)
-                        && new FileInfo(publishedPath).LinkTarget is null
-                    )
-                    {
-                        File.Delete(publishedPath);
-                    }
-                }
-                catch (Exception rollbackEx)
-                {
-                    logger.LogWarning(
-                        rollbackEx,
-                        "Could not remove restored chapter part {PartPath} after a failed restore; it remains for recovery.",
-                        publishedPath
-                    );
-                }
+                return restoredChapters
+                    .OrderBy(item => item.Index)
+                    .Select(item => item.Chapter)
+                    .ToList();
             }
+            catch
+            {
+                for (int i = publishedParts.Count - 1; i >= 0; i--)
+                {
+                    (string publishedPath, string publishedHash) = publishedParts[i];
+                    try
+                    {
+                        if (!File.Exists(publishedPath))
+                        {
+                            continue;
+                        }
 
-            throw;
+                        string currentHash = await ContentHash.ComputeSha256HexAsync(
+                            publishedPath,
+                            CancellationToken.None
+                        );
+                        if (
+                            string.Equals(currentHash, publishedHash, StringComparison.Ordinal)
+                            && new FileInfo(publishedPath).LinkTarget is null
+                        )
+                        {
+                            File.Delete(publishedPath);
+                        }
+                    }
+                    catch (Exception rollbackEx)
+                    {
+                        logger.LogWarning(
+                            rollbackEx,
+                            "Could not remove restored chapter part {PartPath} after a failed restore; it remains for recovery.",
+                            publishedPath
+                        );
+                    }
+                }
+
+                throw;
+            }
         }
-
-        logger.LogInformation(
-            "Restored {PartCount} chapter parts from {MergedFile}",
-            originalParts.Count,
-            Path.GetFileName(mergedChapterPath)
-        );
-
-        return restoredChapters.OrderBy(item => item.Index).Select(item => item.Chapter).ToList();
+        finally
+        {
+            if (activeLibraryBatch?.MutationStarted == true)
+            {
+                restoreGuard?.ProtectedOriginals?.Invalidate();
+                restoreOriginals?.Invalidate();
+                initialOriginals?.Invalidate();
+            }
+        }
     }
 
-    private static bool IsPartAtMergedArchivePath(
-        string normalizedOutputDirectory,
-        string fileName,
-        string mergedChapterPath
-    ) =>
-        ChapterArchivePath.TryResolveForMutation(
-            normalizedOutputDirectory,
-            fileName,
-            out string candidatePath,
-            out _
-        ) && ArchiveFileSafety.IsProvenSameEntry(candidatePath, mergedChapterPath);
+    private async Task<OriginalArchiveIndex> EnsureRestoreOriginalsFreshAsync(
+        OriginalArchiveIndex? candidate,
+        MergePublishGuard restoreGuard,
+        string?[] restoreLibraryRoots,
+        LibraryMutationBatch? activeLibraryBatch,
+        string partPath,
+        CancellationToken cancellationToken
+    )
+    {
+        OriginalArchiveIndex? originals = candidate;
+        if (
+            originals is null
+            || !ChapterMergeLibraryMutation.IsVersionedAndCurrentCovering(
+                originals,
+                restoreLibraryRoots,
+                activeLibraryBatch
+            )
+        )
+        {
+            originals = restoreGuard.ReloadProtectedOriginals is null
+                ? null
+                : await restoreGuard.ReloadProtectedOriginals(cancellationToken);
+        }
+
+        if (
+            originals is null
+            || !ChapterMergeLibraryMutation.IsVersionedAndCurrentCovering(
+                originals,
+                restoreLibraryRoots,
+                activeLibraryBatch
+            )
+        )
+        {
+            throw new InvalidOperationException(
+                $"Refusing to restore chapter part '{partPath}': no complete fresh original archive index is available under the library mutation gate (the original archive index is incomplete, stale or pre-epoch). No files were changed."
+            );
+        }
+
+        return originals;
+    }
 
     private static bool PathEntryIsSymlink(string path)
     {

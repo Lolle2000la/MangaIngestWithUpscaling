@@ -793,6 +793,31 @@ public sealed class OriginalArchiveIndex
     }
 
     /// <summary>
+    /// Internal overload building the index from a preloaded library graph together with the
+    /// mutation stamp captured before that graph was read, so the graph rows and the version
+    /// baseline cannot diverge across a concurrent publication. Callers must verify the supplied
+    /// stamp is still current after the build and fail closed when it advanced.
+    /// </summary>
+    internal static Task<OriginalArchiveIndex> LoadForLibraryAsync(
+        ApplicationDbContext dbContext,
+        Library library,
+        IReadOnlyList<Manga> preloadedLibraryMangas,
+        LibraryMutationStamp suppliedMutationStamp,
+        CancellationToken cancellationToken
+    )
+    {
+        ArgumentNullException.ThrowIfNull(preloadedLibraryMangas);
+        ArgumentNullException.ThrowIfNull(suppliedMutationStamp);
+        return LoadForLibraryCoreAsync(
+            dbContext,
+            library,
+            preloadedLibraryMangas,
+            cancellationToken,
+            suppliedMutationStamp
+        );
+    }
+
+    /// <summary>
     ///     Same result and failure semantics as <see cref="LoadForLibraryAsync" />, but all EF
     ///     queries run on the caller's synchronization context/thread and only the pure CPU-heavy
     ///     index construction (entry path building and physical-path resolution) runs off-circuit
@@ -848,11 +873,35 @@ public sealed class OriginalArchiveIndex
         }
     }
 
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<
+        ApplicationDbContext,
+        Action
+    > AfterMutationStampCapturedHooks = new();
+
+    /// <summary>
+    ///     Test-only hook invoked after a direct library index load captures its mutation stamp and
+    ///     before it queries the database, so a test can deterministically publish a mutation inside
+    ///     that window without perturbing other database contexts. Pass null to clear it.
+    /// </summary>
+    internal static void SetAfterMutationStampCapturedHookForTests(
+        ApplicationDbContext dbContext,
+        Action? hook
+    )
+    {
+        ArgumentNullException.ThrowIfNull(dbContext);
+        AfterMutationStampCapturedHooks.Remove(dbContext);
+        if (hook is not null)
+        {
+            AfterMutationStampCapturedHooks.Add(dbContext, hook);
+        }
+    }
+
     private static async Task<OriginalArchiveIndex> LoadForLibraryCoreAsync(
         ApplicationDbContext dbContext,
         Library library,
         IReadOnlyList<Manga>? preloadedLibraryMangas,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        LibraryMutationStamp? suppliedMutationStamp = null
     )
     {
         OriginalArchiveIndex? invalidInput = ValidateLoadInputs(
@@ -866,7 +915,18 @@ public sealed class OriginalArchiveIndex
         }
 
         LibraryRootSet libraryRoots = LibraryRootSet.Create([notRoot, library.UpscaledLibraryPath]);
-        LibraryMutationStamp mutationStamp = LibraryMutationCoordinator.CaptureStamp(libraryRoots);
+        LibraryMutationStamp mutationStamp = suppliedMutationStamp
+            ?? LibraryMutationCoordinator.CaptureStamp(libraryRoots);
+        if (
+            suppliedMutationStamp is null
+            && AfterMutationStampCapturedHooks.TryGetValue(
+                dbContext,
+                out Action? afterStampCapturedHook
+            )
+        )
+        {
+            afterStampCapturedHook();
+        }
         (LoadedLibraryArchiveData? data, OriginalArchiveIndex? incomplete) =
             await LoadLibraryArchiveDataAsync(
                 dbContext,

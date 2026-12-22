@@ -400,8 +400,19 @@ public class ChapterMergeJournalTests : IDisposable
         Directory.CreateDirectory(nonEmptyDir);
         string keptPath = Path.Combine(nonEmptyDir, "keep.txt");
         File.WriteAllText(keptPath, "keep");
+        string preExistingDir = Path.Combine(_root, "PreExistingEmpty");
+        Directory.CreateDirectory(preExistingDir);
         string outsideDir = Directory.CreateTempSubdirectory("merge-journal-outside-").FullName;
         string outsideName = Path.GetFileName(outsideDir);
+        string? symlinkPath = null;
+        string symlinkTarget = Path.Combine(_root, "SymlinkTarget");
+        if (!OperatingSystem.IsWindows())
+        {
+            Directory.CreateDirectory(symlinkTarget);
+            symlinkPath = Path.Combine(_root, "SymlinkDir");
+            Directory.CreateSymbolicLink(symlinkPath, symlinkTarget);
+        }
+
         try
         {
             string journalPath = ChapterMergeJournal.GetJournalPath(targetPath, "opcreateddirs");
@@ -412,15 +423,25 @@ public class ChapterMergeJournalTests : IDisposable
                 preHash: null,
                 postHash: Hash("new-merged")
             );
-            record.CreatedDirectories =
-            [
+            var recordedDirectories = new List<string>
+            {
                 _root,
+                Path.GetDirectoryName(_root)!,
                 createdSeriesDir,
                 nestedDir,
                 nonEmptyDir,
                 outsideDir,
                 Path.Combine(_root, "..", outsideName),
-            ];
+                string.Empty,
+                "relative-created-dir",
+                Path.Combine(_root, "invalid\0path"),
+            };
+            if (symlinkPath is not null)
+            {
+                recordedDirectories.Add(symlinkPath);
+            }
+
+            record.CreatedDirectories = recordedDirectories;
             await ChapterMergeJournal.WriteAsync(journalPath, record, ct);
 
             ChapterMergeRecoveryResult result = await ChapterMergeJournalRecovery.RecoverAsync(
@@ -436,9 +457,18 @@ public class ChapterMergeJournalTests : IDisposable
             Assert.False(Directory.Exists(createdSeriesDir));
             Assert.True(Directory.Exists(nonEmptyDir));
             Assert.Equal("keep", await File.ReadAllTextAsync(keptPath, ct));
+            Assert.True(Directory.Exists(preExistingDir));
             Assert.True(Directory.Exists(outsideDir));
             Assert.True(Directory.Exists(_root));
+            Assert.True(Directory.Exists(Path.GetDirectoryName(_root)!));
             Assert.True(Directory.Exists(_seriesDir));
+            if (symlinkPath is not null)
+            {
+                Assert.True(new DirectoryInfo(symlinkPath).LinkTarget is not null);
+                Assert.True(Directory.Exists(symlinkPath));
+                Assert.True(Directory.Exists(symlinkTarget));
+            }
+
             Assert.False(File.Exists(journalPath));
         }
         finally
@@ -448,6 +478,190 @@ public class ChapterMergeJournalTests : IDisposable
                 Directory.Delete(outsideDir, recursive: true);
             }
         }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task ReadAsync_Schema2MergeJournalWithoutCreatedDirectories_RollsBackSafely()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string legacyDir = Path.Combine(_root, "Legacy Series");
+        Directory.CreateDirectory(legacyDir);
+        string targetPath = Path.Combine(legacyDir, "Chapter 1.cbz");
+        string targetHash = WriteContent(targetPath, "published-legacy");
+        string preExistingDir = Path.Combine(_root, "PreExisting");
+        Directory.CreateDirectory(preExistingDir);
+        string journalPath = ChapterMergeJournal.GetJournalPath(targetPath, "schema2legacy");
+        string json = $$"""
+            {
+              "SchemaVersion": 2,
+              "OperationId": "schema2legacy",
+              "Kind": "Merge",
+              "LibraryId": 1,
+              "MangaId": 2,
+              "LibraryRoot": "{{_root.Replace("\\", "\\\\")}}",
+              "TargetFullPath": "{{targetPath.Replace("\\", "\\\\")}}",
+              "TargetRelativePath": "{{Path.GetRelativePath(_root, targetPath).Replace(
+                "\\",
+                "\\\\"
+            )}}",
+              "TargetPreExisted": false,
+              "TargetPostHash": "{{targetHash}}",
+              "ExpectedPageCount": 2,
+              "ExpectedPageNames": ["0000.jpg", "0001.jpg"],
+              "Phase": "Published"
+            }
+            """;
+        await File.WriteAllTextAsync(journalPath, json, ct);
+
+        ChapterMergeJournalReadResult read = await ChapterMergeJournal.ReadAsync(journalPath, ct);
+
+        Assert.Equal(ChapterMergeJournalReadStatus.Valid, read.Status);
+        Assert.NotNull(read.Record);
+        Assert.Null(read.Record!.CreatedDirectories);
+
+        ChapterMergeRecoveryResult result = await ChapterMergeJournalRecovery.RecoverAsync(
+            journalPath,
+            (_, _) => Task.FromResult(ChapterMergeDbCommitState.NotCommitted),
+            cancellationToken: ct,
+            mutationGuard: CreateTestGuard()
+        );
+
+        Assert.Equal(ChapterMergeRecoveryOutcome.RolledBack, result.Outcome);
+        Assert.False(File.Exists(targetPath));
+        Assert.False(File.Exists(journalPath));
+        // An old journal without CreatedDirectories must be a cleanup no-op: no heuristic removal
+        // of the now-empty directory that held the target/journal, and pre-existing dirs stay.
+        Assert.True(Directory.Exists(legacyDir));
+        Assert.True(Directory.Exists(preExistingDir));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RecoverAsync_CrashAfterTargetDeletedBeforeJournalRemoval_RetryRemovesJournalAndCreatedDirectories()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string createdParent = Path.Combine(_root, "Created Series");
+        string createdDir = Path.Combine(createdParent, "Nested");
+        Directory.CreateDirectory(createdDir);
+        string targetPath = Path.Combine(createdDir, "Chapter 1.cbz");
+        string targetHash = WriteContent(targetPath, "new-merged");
+        string journalPath = ChapterMergeJournal.GetJournalPath(targetPath, "deletedtarget");
+        ChapterMergeJournalRecord record = Record(
+            "deletedtarget",
+            targetPath,
+            targetPreExisted: false,
+            preHash: null,
+            postHash: targetHash
+        );
+        record.CreatedDirectories = [createdParent, createdDir];
+        await ChapterMergeJournal.WriteAsync(journalPath, record, ct);
+
+        using (
+            ChapterMergeJournal.BeginJournalMutationBeforeFilesystemChangeHookForTest(() =>
+                throw new IOException("injected crash before journal removal")
+            )
+        )
+        {
+            ChapterMergeRecoveryResult first = await ChapterMergeJournalRecovery.RecoverAsync(
+                journalPath,
+                (_, _) => Task.FromResult(ChapterMergeDbCommitState.NotCommitted),
+                cancellationToken: ct,
+                mutationGuard: CreateTestGuard()
+            );
+
+            Assert.Equal(ChapterMergeRecoveryOutcome.NeedsAttention, first.Outcome);
+        }
+
+        Assert.False(File.Exists(targetPath));
+        Assert.True(File.Exists(journalPath));
+        Assert.True(Directory.Exists(createdDir));
+        Assert.True(Directory.Exists(createdParent));
+
+        ChapterMergeRecoveryResult second = await ChapterMergeJournalRecovery.RecoverAsync(
+            journalPath,
+            (_, _) => Task.FromResult(ChapterMergeDbCommitState.NotCommitted),
+            cancellationToken: ct,
+            mutationGuard: CreateTestGuard()
+        );
+
+        Assert.Equal(ChapterMergeRecoveryOutcome.RolledBack, second.Outcome);
+        Assert.False(File.Exists(journalPath));
+        Assert.False(Directory.Exists(createdDir));
+        Assert.False(Directory.Exists(createdParent));
+        Assert.True(Directory.Exists(_root));
+    }
+
+    [Theory]
+    [InlineData("aacreator", "zzsibling")]
+    [InlineData("zzcreator", "aasibling")]
+    [Trait("Category", "Unit")]
+    public async Task RecoverRootsAsync_SiblingJournalsSharingCreatedDirectory_CleanDirectoryAfterAllRollBack(
+        string creatorOperationId,
+        string siblingOperationId
+    )
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string createdParent = Path.Combine(_root, "Shared Series");
+        string createdDir = Path.Combine(createdParent, "Nested");
+        Directory.CreateDirectory(createdDir);
+        string preExistingDir = Path.Combine(_root, "PreExisting");
+        Directory.CreateDirectory(preExistingDir);
+        string creatorTarget = Path.Combine(createdDir, "Chapter 1.cbz");
+        string siblingTarget = Path.Combine(createdDir, "Chapter 2.cbz");
+        string creatorHash = WriteContent(creatorTarget, "creator-target");
+        string siblingHash = WriteContent(siblingTarget, "sibling-target");
+        string creatorJournal = ChapterMergeJournal.GetJournalPath(
+            creatorTarget,
+            creatorOperationId
+        );
+        string siblingJournal = ChapterMergeJournal.GetJournalPath(
+            siblingTarget,
+            siblingOperationId
+        );
+
+        ChapterMergeJournalRecord creatorRecord = Record(
+            creatorOperationId,
+            creatorTarget,
+            targetPreExisted: false,
+            preHash: null,
+            postHash: creatorHash
+        );
+        creatorRecord.CreatedDirectories = [createdParent, createdDir];
+        ChapterMergeJournalRecord siblingRecord = Record(
+            siblingOperationId,
+            siblingTarget,
+            targetPreExisted: false,
+            preHash: null,
+            postHash: siblingHash
+        );
+        Assert.Null(siblingRecord.CreatedDirectories);
+        await ChapterMergeJournal.WriteAsync(creatorJournal, creatorRecord, ct);
+        await ChapterMergeJournal.WriteAsync(siblingJournal, siblingRecord, ct);
+
+        ChapterMergePendingRecoverySummary summary =
+            await ChapterMergePendingRecovery.RecoverRootsAsync(
+                [_root],
+                (_, _) => Task.FromResult(ChapterMergeDbCommitState.NotCommitted),
+                heldBatch: null,
+                NullLogger.Instance,
+                ct,
+                mutationGuard: CreateTestGuard()
+            );
+
+        Assert.False(summary.NeedsAttention, summary.ConflictReason);
+        Assert.Equal(2, summary.Results.Count);
+        Assert.All(summary.Results, recovery =>
+            Assert.Equal(ChapterMergeRecoveryOutcome.RolledBack, recovery.Outcome)
+        );
+        Assert.False(File.Exists(creatorTarget));
+        Assert.False(File.Exists(siblingTarget));
+        Assert.False(File.Exists(creatorJournal));
+        Assert.False(File.Exists(siblingJournal));
+        Assert.False(Directory.Exists(createdDir));
+        Assert.False(Directory.Exists(createdParent));
+        Assert.True(Directory.Exists(preExistingDir));
+        Assert.True(Directory.Exists(_root));
     }
 
     [Fact]

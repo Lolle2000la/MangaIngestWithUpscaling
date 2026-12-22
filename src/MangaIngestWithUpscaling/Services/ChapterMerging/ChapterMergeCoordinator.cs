@@ -1657,11 +1657,19 @@ public class ChapterMergeCoordinator(
             await using LibraryMutationSession? session =
                 await LibraryMutationSession.TryAcquireAsync(
                     roots,
-                    snapshot: null,
+                    snapshot: index,
                     freshOriginalsLoader: ct =>
-                        OriginalArchiveIndex.LoadForLibraryAsync(dbContext, library, ct),
+                        ChapterMergeLibraryMutation.LoadFreshUnderHeldGateAsync(
+                            index,
+                            roots,
+                            reloadCt => ReloadProtectedOriginalsAsync(library, operation, reloadCt),
+                            operation,
+                            logger,
+                            ct
+                        ),
                     logger,
-                    cancellationToken
+                    cancellationToken,
+                    reuseValidatedSnapshot: true
                 );
             if (session is null)
             {
@@ -1716,7 +1724,8 @@ public class ChapterMergeCoordinator(
                     ct
                 ),
             logger,
-            cancellationToken
+            cancellationToken,
+            reuseValidatedSnapshot: true
         );
     }
 
@@ -6043,6 +6052,23 @@ public class ChapterMergeCoordinator(
                 );
             }
 
+            // Sibling plans in one batch can share a destination directory that only the first
+            // staging plan created (for example two new merge targets in the same missing series
+            // directory). Record the union of staging-created directories in every plan's journal
+            // and staged cleanup before publishing, so whichever sibling rolls back last removes
+            // the now-empty directory instead of leaving it behind because only its creator knew.
+            List<string> sharedCreatedDirectories =
+                ChapterMergeStagingDirectories.MergeTrackedDirectories(
+                    stagedWrites.SelectMany(stagedWrite => stagedWrite.Staged.CreatedDirectories)
+                );
+            if (sharedCreatedDirectories.Count > 0)
+            {
+                foreach (StagedPlanWrite stagedWrite in stagedWrites)
+                {
+                    stagedWrite.Staged.MergeCreatedDirectories(sharedCreatedDirectories);
+                }
+            }
+
             // Phase B (publish): acquire the library mutation gate with no chapter gate held
             // (canonical order library gate -> chapter gate -> permit) and publish each staged
             // plan after the under-gate revalidation of the protected-original snapshot and every
@@ -6133,6 +6159,7 @@ public class ChapterMergeCoordinator(
             catch (Exception ex)
             {
                 allCommitted = true;
+                var rollbackRecoveries = new List<ChapterMergeRecoveryResult>();
                 foreach ((_, ChapterMergeWriteResult writeResult) in written)
                 {
                     ChapterMergeRecoveryResult recovery =
@@ -6150,6 +6177,7 @@ public class ChapterMergeCoordinator(
                     {
                         case ChapterMergeRecoveryOutcome.RolledBack:
                             allCommitted = false;
+                            rollbackRecoveries.Add(recovery);
                             break;
                         case ChapterMergeRecoveryOutcome.RolledForward:
                             // Only a resolution whose witness confirms the commit is treated as
@@ -6181,6 +6209,17 @@ public class ChapterMergeCoordinator(
                             );
                             break;
                     }
+                }
+
+                // Batch-wide created-directory cleanup after every sibling journal in this save
+                // failure has been recovered: the creator may have rolled back first while a
+                // sibling still held the last target or journal in the shared new directory.
+                foreach (ChapterMergeRecoveryResult recovery in rollbackRecoveries)
+                {
+                    ChapterMergeJournalRecovery.CleanupRecordedCreatedEmptyDirectories(
+                        recovery.JournalRead.Record,
+                        logger
+                    );
                 }
 
                 if (!allCommitted || unresolvedCommit)
@@ -6316,8 +6355,25 @@ public class ChapterMergeCoordinator(
                 dbContext.ChangeTracker.Clear();
             }
 
+            // Release the temps of plans that were staged but never published (the publish loop
+            // aborted before reaching them, or their own PublishAsync did not own them yet) before
+            // rollback recovery runs, so another plan's staging temp cannot mask an empty
+            // staging-created directory when the rollback cleanup checks emptiness.
+            var publishedJournalPaths = new HashSet<string>(
+                written.Select(entry => entry.Result.JournalPath),
+                StringComparer.Ordinal
+            );
+            foreach (StagedPlanWrite stagedWrite in stagedWrites)
+            {
+                if (!publishedJournalPaths.Contains(stagedWrite.Staged.JournalPath))
+                {
+                    stagedWrite.Staged.Dispose();
+                }
+            }
+
             if (written.Count > 0)
             {
+                var rollbackRecoveries = new List<ChapterMergeRecoveryResult>();
                 foreach ((_, ChapterMergeWriteResult writeResult) in written)
                 {
                     if (witnessHandledJournals.Contains(writeResult.JournalPath))
@@ -6351,7 +6407,11 @@ public class ChapterMergeCoordinator(
                                 HandleRecoveryPostCommitActionsAsync,
                                 recoveryMutationGuard
                             );
-                        if (recovery.Outcome == ChapterMergeRecoveryOutcome.NeedsAttention)
+                        if (recovery.Outcome == ChapterMergeRecoveryOutcome.RolledBack)
+                        {
+                            rollbackRecoveries.Add(recovery);
+                        }
+                        else if (recovery.Outcome == ChapterMergeRecoveryOutcome.NeedsAttention)
                         {
                             logger.LogError(
                                 "Merge cleanup for journal {JournalPath} needs attention: {Reason}",
@@ -6368,6 +6428,17 @@ public class ChapterMergeCoordinator(
                             writeResult.JournalPath
                         );
                     }
+                }
+
+                // Batch-wide created-directory cleanup after every sibling journal rollback so the
+                // last rollback removes a shared new directory even when an earlier sibling (or a
+                // journal without its own recorded directories) was the one that created it.
+                foreach (ChapterMergeRecoveryResult recovery in rollbackRecoveries)
+                {
+                    ChapterMergeJournalRecovery.CleanupRecordedCreatedEmptyDirectories(
+                        recovery.JournalRead.Record,
+                        logger
+                    );
                 }
             }
 
@@ -6805,6 +6876,7 @@ public class ChapterMergeCoordinator(
     )
     {
         var conflicts = new List<string>();
+        var rollbackRecoveries = new List<ChapterMergeRecoveryResult>();
         ChapterMergeRecoveryMutationGuard mutationGuard =
             ChapterMergeRecoveryMutationGuard.CreateForLibrary(
                 dbContext!,
@@ -6826,7 +6898,11 @@ public class ChapterMergeCoordinator(
                         HandleRecoveryPostCommitActionsAsync,
                         mutationGuard
                     );
-                if (recovery.Outcome == ChapterMergeRecoveryOutcome.NeedsAttention)
+                if (recovery.Outcome == ChapterMergeRecoveryOutcome.RolledBack)
+                {
+                    rollbackRecoveries.Add(recovery);
+                }
+                else if (recovery.Outcome == ChapterMergeRecoveryOutcome.NeedsAttention)
                 {
                     logger.LogError(
                         "Pending merge journal {JournalPath} needs attention: {Reason}",
@@ -6849,6 +6925,18 @@ public class ChapterMergeCoordinator(
                 );
                 conflicts.Add($"{journal}: {ex.Message}");
             }
+        }
+
+        // After every pending journal in this batch has been recovered/deleted, retry cleanup of
+        // the recorded created directories: a sibling (possibly an old journal without recorded
+        // directories) that deleted the last target/journal may have uncovered an empty directory
+        // owned by an earlier journal's record.
+        foreach (ChapterMergeRecoveryResult recovery in rollbackRecoveries)
+        {
+            ChapterMergeJournalRecovery.CleanupRecordedCreatedEmptyDirectories(
+                recovery.JournalRead.Record,
+                logger
+            );
         }
 
         return conflicts.Count > 0 ? string.Join("; ", conflicts) : null;

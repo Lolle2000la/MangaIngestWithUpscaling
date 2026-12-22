@@ -1,4 +1,5 @@
 using System.IO.Compression;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using MangaIngestWithUpscaling.Data;
@@ -1107,13 +1108,29 @@ public partial class IngestProcessor(
                         );
                         FoundChapter? convertedFromFolder = null;
                         IngestSourceMutationOutcome conversionOutcome =
-                            await MutateIngestSourceUnderLibraryGateAsync(
+                            await StageAndPublishIngestSourceAsync(
                                 library,
                                 folderConvertedPath,
                                 $"convert folder chapter '{renamedChapter.FileName}' to CBZ",
                                 ownerChapterId: 0,
                                 originalIsNewlyPlaced: true,
-                                markBeforeMutation: true,
+                                async stageCt =>
+                                {
+                                    StagedCbzRewrite? stagedConversion =
+                                        cbzConverter.TryStageConvertToCbz(
+                                            originalChapter,
+                                            pci.IngestRootPath,
+                                            stageCt
+                                        );
+                                    return stagedConversion is null
+                                        ? null
+                                        : new StagedIngestSourceWrite(
+                                            stagedConversion.Changed,
+                                            stagedConversion.TempPath,
+                                            stagedConversion.Publish,
+                                            stagedConversion.Dispose
+                                        );
+                                },
                                 _ =>
                                 {
                                     convertedFromFolder = cbzConverter.ConvertToCbz(
@@ -1131,8 +1148,16 @@ public partial class IngestProcessor(
                         }
 
                         convertedChapter = convertedFromFolder
-                            ?? throw new InvalidOperationException(
-                                "The folder-to-CBZ conversion did not produce a chapter."
+                            ?? (
+                                originalChapter with
+                                {
+                                    StorageType = ChapterStorageType.Cbz,
+                                    RelativePath = Path.GetRelativePath(
+                                        pci.IngestRootPath,
+                                        folderConvertedPath
+                                    ),
+                                    FileName = Path.GetFileName(folderConvertedPath),
+                                }
                             );
                     }
                     else
@@ -1176,13 +1201,29 @@ public partial class IngestProcessor(
                             desiredMeta
                         );
                         IngestSourceMutationOutcome metadataOutcome =
-                            await MutateIngestSourceUnderLibraryGateAsync(
+                            await StageAndPublishIngestSourceAsync(
                                 library,
                                 convertedChapterPath,
                                 $"write metadata for ingest chapter '{renamedChapter.FileName}'",
                                 ownerChapterId: 0,
                                 originalIsNewlyPlaced: true,
-                                markBeforeMutation: true,
+                                async stageCt =>
+                                {
+                                    StagedComicInfoWrite? stagedWrite =
+                                        await metadataHandling.TryStageComicInfoWriteAsync(
+                                            convertedChapterPath,
+                                            desiredMeta,
+                                            stageCt
+                                        );
+                                    return stagedWrite is null
+                                        ? null
+                                        : new StagedIngestSourceWrite(
+                                            changed: true,
+                                            stagedWrite.TempPath,
+                                            stagedWrite.Publish,
+                                            stagedWrite.Dispose
+                                        );
+                                },
                                 async _ =>
                                 {
                                     await metadataHandling.WriteComicInfoAsync(
@@ -1206,27 +1247,58 @@ public partial class IngestProcessor(
                         bool needsExtensionFix = ArchiveNeedsImageExtensionFix(
                             convertedChapterPath
                         );
-                        IngestSourceMutationOutcome extensionFixOutcome =
-                            await MutateIngestSourceUnderLibraryGateAsync(
-                                library,
-                                convertedChapterPath,
-                                $"fix image extensions for ingest chapter '{renamedChapter.FileName}'",
-                                ownerChapterId: 0,
-                                originalIsNewlyPlaced: true,
-                                markBeforeMutation: needsExtensionFix,
-                                _ =>
-                                    Task.FromResult(
-                                        cbzConverter.FixImageExtensionsInCbz(convertedChapterPath)
-                                    ),
-                                originalsWorkspace,
-                                cancellationToken
-                            );
-                        if (extensionFixOutcome == IngestSourceMutationOutcome.Changed)
+                        if (needsExtensionFix)
                         {
-                            logger.LogInformation(
-                                "Fixed image extensions in CBZ file: {Path}",
-                                convertedChapterPath
-                            );
+                            IngestSourceMutationOutcome extensionFixOutcome =
+                                await StageAndPublishIngestSourceAsync(
+                                    library,
+                                    convertedChapterPath,
+                                    $"fix image extensions for ingest chapter '{renamedChapter.FileName}'",
+                                    ownerChapterId: 0,
+                                    originalIsNewlyPlaced: true,
+                                    stageCt =>
+                                    {
+                                        StagedCbzRewrite? stagedFix =
+                                            cbzConverter.TryStageImageExtensionFix(
+                                                convertedChapterPath,
+                                                stageCt
+                                            );
+                                        return Task.FromResult<StagedIngestSourceWrite?>(
+                                            stagedFix is null
+                                                ? null
+                                                : new StagedIngestSourceWrite(
+                                                    stagedFix.Changed,
+                                                    stagedFix.TempPath,
+                                                    stagedFix.Publish,
+                                                    stagedFix.Dispose
+                                                )
+                                        );
+                                    },
+                                    _ =>
+                                        Task.FromResult(
+                                            cbzConverter.FixImageExtensionsInCbz(
+                                                convertedChapterPath
+                                            )
+                                        ),
+                                    originalsWorkspace,
+                                    cancellationToken
+                                );
+                            if (extensionFixOutcome == IngestSourceMutationOutcome.Changed)
+                            {
+                                logger.LogInformation(
+                                    "Fixed image extensions in CBZ file: {Path}",
+                                    convertedChapterPath
+                                );
+                            }
+                            else if (extensionFixOutcome == IngestSourceMutationOutcome.Refused)
+                            {
+                                logger.LogError(
+                                    "Refusing ingest chapter {FileName}: the image-extension rewrite of {Path} was refused and the source was preserved.",
+                                    renamedChapter.FileName,
+                                    convertedChapterPath
+                                );
+                                continue;
+                            }
                         }
                     }
                     catch (Exception ex)
@@ -1638,6 +1710,7 @@ public partial class IngestProcessor(
             await DeletePendingIngestPartFilesAsync(
                 pendingIngestPartDeletions,
                 library,
+                originalsWorkspace,
                 cancellationToken
             );
         }
@@ -1709,7 +1782,7 @@ public partial class IngestProcessor(
         }
     }
 
-    private sealed record PendingIngestPartDeletion(
+    internal sealed record PendingIngestPartDeletion(
         string IngestRootPath,
         string RelativePath,
         string FileName
@@ -1799,11 +1872,15 @@ public partial class IngestProcessor(
     ///     Deletes the ingest input parts consumed by a merge, after the database save succeeded. Each
     ///     delete is validated under its own ingest root against a freshly reloaded protected-original
     ///     index, so an internal symlink resolving to any recorded library original is refused and
-    ///     preserved. Failures are logged and leave the part recoverable.
+    ///     preserved. Failures are logged and leave the part recoverable. Uses a dedicated
+    ///     pending-deletion workspace slot keyed by the union of configured library roots and pending
+    ///     ingest roots, so normal configured-root sweep sessions keep their own slot and settle
+    ///     cleanly.
     /// </summary>
-    private async Task DeletePendingIngestPartFilesAsync(
+    internal async Task DeletePendingIngestPartFilesAsync(
         List<PendingIngestPartDeletion> pendingDeletions,
         Library library,
+        LibraryIndexWorkspace originalsWorkspace,
         CancellationToken cancellationToken
     )
     {
@@ -1818,11 +1895,17 @@ public partial class IngestProcessor(
             .Where(root => !string.IsNullOrWhiteSpace(root))
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToArray();
+        LibraryRootSet rootsRootSet = LibraryRootSet.Create(roots);
+        FreshOriginalArchiveIndexLoader loader = originalsWorkspace.CreateFreshLoaderAdapter(
+            OperationPendingDeletionOriginalsSlot,
+            rootsRootSet,
+            ct => LoadOriginalIndexCoveringRootsAsync(library, roots, ct)
+        );
 
         LibraryMutationSession? session = await LibraryMutationSession.TryAcquireAsync(
             roots,
             snapshot: null,
-            freshOriginalsLoader: ct => LoadOriginalIndexCoveringRootsAsync(library, roots, ct),
+            freshOriginalsLoader: loader,
             logger,
             cancellationToken
         );
@@ -1880,6 +1963,24 @@ public partial class IngestProcessor(
                         decision.Reason
                     );
                 }
+            }
+        }
+
+        if (session.Batch.MutationVersionPublished)
+        {
+            bool settled = await originalsWorkspace.SettleAsync(
+                OperationPendingDeletionOriginalsSlot,
+                rootsRootSet,
+                applyDelta: null,
+                heldBatch: null,
+                cancellationToken
+            );
+            if (!settled)
+            {
+                originalsWorkspace.Drop(OperationPendingDeletionOriginalsSlot);
+                logger.LogWarning(
+                    "The pending ingest-part deletion workspace snapshot could not be settled after deleting consumed ingest part files; the next acquisition will reload the original archive index."
+                );
             }
         }
     }
@@ -2288,13 +2389,29 @@ public partial class IngestProcessor(
                     finalDesiredMetadata
                 );
                 IngestSourceMutationOutcome metadataOutcome =
-                    await MutateIngestSourceUnderLibraryGateAsync(
+                    await StageAndPublishIngestSourceAsync(
                         library,
                         cbzPath,
                         $"write metadata for upscaled ingest chapter '{renamedUpscaled.FileName}'",
                         ownerChapterId: nonUpscaledChapter.Id,
                         originalIsNewlyPlaced: true,
-                        markBeforeMutation: true,
+                        async stageCt =>
+                        {
+                            StagedComicInfoWrite? stagedWrite =
+                                await metadataHandling.TryStageComicInfoWriteAsync(
+                                    cbzPath,
+                                    finalDesiredMetadata,
+                                    stageCt
+                                );
+                            return stagedWrite is null
+                                ? null
+                                : new StagedIngestSourceWrite(
+                                    changed: true,
+                                    stagedWrite.TempPath,
+                                    stagedWrite.Publish,
+                                    stagedWrite.Dispose
+                                );
+                        },
                         async _ =>
                         {
                             await metadataHandling.WriteComicInfoAsync(
@@ -2316,28 +2433,45 @@ public partial class IngestProcessor(
             try
             {
                 bool needsExtensionFix = ArchiveNeedsImageExtensionFix(cbzPath);
-                IngestSourceMutationOutcome extensionFixOutcome =
-                    await MutateIngestSourceUnderLibraryGateAsync(
-                        library,
-                        cbzPath,
-                        $"fix image extensions for upscaled ingest chapter '{renamedUpscaled.FileName}'",
-                        ownerChapterId: nonUpscaledChapter.Id,
-                        originalIsNewlyPlaced: true,
-                        markBeforeMutation: needsExtensionFix,
-                        _ => Task.FromResult(cbzConverter.FixImageExtensionsInCbz(cbzPath)),
-                        originalsWorkspace,
-                        cancellationToken
-                    );
-                if (extensionFixOutcome == IngestSourceMutationOutcome.Changed)
+                if (needsExtensionFix)
                 {
-                    logger.LogInformation(
-                        "Fixed image extensions in upscaled CBZ file: {Path}",
-                        cbzPath
-                    );
-                }
-                else if (extensionFixOutcome == IngestSourceMutationOutcome.Refused)
-                {
-                    return null;
+                    IngestSourceMutationOutcome extensionFixOutcome =
+                        await StageAndPublishIngestSourceAsync(
+                            library,
+                            cbzPath,
+                            $"fix image extensions for upscaled ingest chapter '{renamedUpscaled.FileName}'",
+                            ownerChapterId: nonUpscaledChapter.Id,
+                            originalIsNewlyPlaced: true,
+                            stageCt =>
+                            {
+                                StagedCbzRewrite? stagedFix =
+                                    cbzConverter.TryStageImageExtensionFix(cbzPath, stageCt);
+                                return Task.FromResult<StagedIngestSourceWrite?>(
+                                    stagedFix is null
+                                        ? null
+                                        : new StagedIngestSourceWrite(
+                                            stagedFix.Changed,
+                                            stagedFix.TempPath,
+                                            stagedFix.Publish,
+                                            stagedFix.Dispose
+                                        )
+                                );
+                            },
+                            _ => Task.FromResult(cbzConverter.FixImageExtensionsInCbz(cbzPath)),
+                            originalsWorkspace,
+                            cancellationToken
+                        );
+                    if (extensionFixOutcome == IngestSourceMutationOutcome.Changed)
+                    {
+                        logger.LogInformation(
+                            "Fixed image extensions in upscaled CBZ file: {Path}",
+                            cbzPath
+                        );
+                    }
+                    else if (extensionFixOutcome == IngestSourceMutationOutcome.Refused)
+                    {
+                        return null;
+                    }
                 }
             }
             catch (Exception ex)
@@ -3621,22 +3755,130 @@ public partial class IngestProcessor(
         Changed,
     }
 
+    internal enum IngestSourceStagingOutcome
+    {
+        Staged,
+        NoChange,
+    }
+
+    /// <summary>Context delivered to the test hook at the end of source-preparation staging.</summary>
+    internal sealed record IngestSourceStagingContext(
+        string Operation,
+        string CandidatePath,
+        string? StagedTempPath,
+        int OwnerChapterId,
+        IngestSourceStagingOutcome Outcome
+    )
+    {
+        public bool Changed => Outcome == IngestSourceStagingOutcome.Staged;
+    }
+
+    private static readonly AsyncLocal<Action<IngestSourceStagingContext>?> AfterStagingHookForTest =
+        new();
+
+    /// <summary>
+    ///     Test-only hook fired at the end of the source-preparation staging phase, while the
+    ///     target's chapter write gate (and permit) are held and before any library mutation gate
+    ///     is acquired. Tests use it to observe the gate state and to swap or cancel the target
+    ///     between staging and publishing.
+    /// </summary>
+    internal static IDisposable BeginAfterStagingHookForTest(
+        Action<IngestSourceStagingContext> hook
+    )
+    {
+        ArgumentNullException.ThrowIfNull(hook);
+        Action<IngestSourceStagingContext>? previous = AfterStagingHookForTest.Value;
+        AfterStagingHookForTest.Value = hook;
+        return new AfterStagingHookScope(previous);
+    }
+
+    private sealed class AfterStagingHookScope(Action<IngestSourceStagingContext>? previous)
+        : IDisposable
+    {
+        public void Dispose() => AfterStagingHookForTest.Value = previous;
+    }
+
+    private readonly record struct IngestSourceProbeState(
+        bool EntryPresent,
+        bool FileReadable,
+        long Length,
+        DateTime LastWriteTimeUtc,
+        DateTime CreationTimeUtc,
+        string Fingerprint
+    );
+
+    /// <summary>
+    ///     Wraps a staged ingest source rewrite built by a converter or metadata service so its
+    ///     publish/cleanup runs under the caller's final chapter gate and library session.
+    /// </summary>
+    private sealed class StagedIngestSourceWrite : IDisposable
+    {
+        private readonly Action _publish;
+        private readonly Action _dispose;
+        private bool _published;
+        private bool _disposed;
+
+        public StagedIngestSourceWrite(
+            bool changed,
+            string? tempPath,
+            Action publish,
+            Action dispose
+        )
+        {
+            Changed = changed;
+            TempPath = tempPath;
+            _publish = publish;
+            _dispose = dispose;
+        }
+
+        public bool Changed { get; }
+
+        public string? TempPath { get; }
+
+        public void Publish()
+        {
+            if (!Changed || _published)
+            {
+                return;
+            }
+
+            _publish();
+            _published = true;
+        }
+
+        public void Dispose()
+        {
+            if (_disposed || _published)
+            {
+                return;
+            }
+
+            _disposed = true;
+            _dispose();
+        }
+    }
+
     /// <summary>
     ///     Runs a source-preparation rewrite (folder conversion, metadata write or extension fix) on
-    ///     an ingest file. When the target lies strictly under a configured library root (an ingest
-    ///     root nested inside the library tree), the write runs under a library mutation session with
-    ///     a fresh validated versioned original archive index, holding the canonical
-    ///     library-session -> chapter-gate -> permit order and publishing the mutation version on
-    ///     session disposal. An ingest file outside every configured library root remains ungated.
+    ///     an ingest file using staging: when the target lies strictly under a configured library
+    ///     root (an ingest root nested inside the library tree), the expensive staging work runs
+    ///     under the chapter gate/permit only, then the library mutation session is acquired,
+    ///     the chapter gate/permit is reacquired, and protected-original evaluation, target
+    ///     re-probe, mutation marking and the short atomic publish happen under both. The mutation
+    ///     version is published on session disposal and the workspace snapshot settled. An ingest
+    ///     file outside every configured library root remains direct and ungated. Returns Refused
+    ///     without publishing anything (and after disposing any staged temp) when the library
+    ///     session cannot be acquired, the protected-original evaluation refuses, or the target
+    ///     changed between staging and publishing.
     /// </summary>
-    private async Task<IngestSourceMutationOutcome> MutateIngestSourceUnderLibraryGateAsync(
+    private async Task<IngestSourceMutationOutcome> StageAndPublishIngestSourceAsync(
         Library library,
         string candidatePath,
         string operation,
         int ownerChapterId,
         bool originalIsNewlyPlaced,
-        bool markBeforeMutation,
-        Func<CancellationToken, Task<bool>> mutation,
+        Func<CancellationToken, Task<StagedIngestSourceWrite?>> stageAsync,
+        Func<CancellationToken, Task<bool>> fallbackAsync,
         LibraryIndexWorkspace originalsWorkspace,
         CancellationToken cancellationToken
     )
@@ -3649,71 +3891,327 @@ public partial class IngestProcessor(
             );
         if (owningRoot is null)
         {
-            return await mutation(cancellationToken)
+            return await fallbackAsync(cancellationToken)
                 ? IngestSourceMutationOutcome.Changed
                 : IngestSourceMutationOutcome.NoChange;
         }
 
-        OperationLibraryMutationSession? session = await AcquireLibraryMutationSessionAsync(
-            library,
-            operation,
-            originalsWorkspace,
-            cancellationToken
-        );
-        if (session is null)
+        cancellationToken.ThrowIfCancellationRequested();
+        StagedIngestSourceWrite? staged = null;
+        IngestSourceProbeState preState = default;
+        bool fallbackInline = false;
+        try
         {
-            logger.LogError(
-                "Refusing ingest source preparation for {Operation} at {Path} inside library root '{Root}': a current complete versioned original archive index could not be loaded under the library mutation gate. The file was preserved unchanged.",
-                operation,
-                candidatePath,
-                owningRoot
-            );
-            return IngestSourceMutationOutcome.Refused;
-        }
+            // Phase A: chapter gate/permit only. The expensive copy/extract/repack runs here with
+            // no library mutation gate held, and the gate is acquired before any temp is created.
+            using (
+                IDisposable chapterGate = await ChapterArchiveWriteGate.AcquireAsync(
+                    [candidatePath],
+                    cancellationToken
+                )
+            )
+            using (IDisposable permit = ArchiveMutationPermit.CreateScope([candidatePath]))
+            {
+                preState = CaptureIngestSourceProbe(fileSystem, candidatePath);
+                staged = await stageAsync(cancellationToken);
+                if (staged is null)
+                {
+                    fallbackInline = true;
+                }
+                else
+                {
+                    if (
+                        staged.Changed
+                        && !TryVerifyStagedIngestSource(staged.TempPath, out string verifyFailure)
+                    )
+                    {
+                        throw new InvalidOperationException(
+                            $"The staged ingest source rewrite for {operation} at '{candidatePath}' could not be verified: {verifyFailure}."
+                        );
+                    }
 
-        await using (session)
-        {
-            using IDisposable chapterGate = await ChapterArchiveWriteGate.AcquireAsync(
-                [candidatePath],
+                    IngestSourceStagingOutcome outcome = staged.Changed
+                        ? IngestSourceStagingOutcome.Staged
+                        : IngestSourceStagingOutcome.NoChange;
+                    AfterStagingHookForTest.Value?.Invoke(
+                        new IngestSourceStagingContext(
+                            operation,
+                            candidatePath,
+                            staged.TempPath,
+                            ownerChapterId,
+                            outcome
+                        )
+                    );
+                    cancellationToken.ThrowIfCancellationRequested();
+
+                    if (!staged.Changed)
+                    {
+                        return IngestSourceMutationOutcome.NoChange;
+                    }
+                }
+            }
+
+            // Phase B: the chapter scopes are released before the library gate is acquired.
+            OperationLibraryMutationSession? session = await AcquireLibraryMutationSessionAsync(
+                library,
+                operation,
+                originalsWorkspace,
                 cancellationToken
             );
-            using IDisposable permit = ArchiveMutationPermit.CreateScope([candidatePath]);
-
-            ArchiveDecision decision = session.Index.Evaluate(
-                candidatePath,
-                ownerChapterId,
-                operationTargetsOwnOriginal: !originalIsNewlyPlaced,
-                logger
-            );
-            if (decision.Action != ArchiveMutationDecision.Proceed)
+            if (session is null)
             {
                 logger.LogError(
-                    "Refusing ingest source preparation for {Operation} at {Path}: {Reason}. The file was preserved unchanged.",
+                    "Refusing ingest source preparation for {Operation} at {Path} inside library root '{Root}': a current complete versioned original archive index could not be loaded under the library mutation gate. The file was preserved unchanged.",
                     operation,
                     candidatePath,
-                    decision.Reason
+                    owningRoot
                 );
                 return IngestSourceMutationOutcome.Refused;
             }
 
-            bool marked = false;
-            if (markBeforeMutation)
+            await using (session)
             {
-                session.MarkMutationStarting();
-                marked = true;
+                // Phase C: reacquire the chapter gate/permit under the library gate and keep the
+                // library hold short: evaluate, re-probe, mark, publish, release chapter scopes,
+                // then let session disposal publish/settle under the library gate.
+                using (
+                    IDisposable chapterGate = await ChapterArchiveWriteGate.AcquireAsync(
+                        [candidatePath],
+                        cancellationToken
+                    )
+                )
+                using (IDisposable permit = ArchiveMutationPermit.CreateScope([candidatePath]))
+                {
+                    ArchiveDecision decision = session.Index.Evaluate(
+                        candidatePath,
+                        ownerChapterId,
+                        operationTargetsOwnOriginal: !originalIsNewlyPlaced,
+                        logger
+                    );
+                    if (decision.Action != ArchiveMutationDecision.Proceed)
+                    {
+                        logger.LogError(
+                            "Refusing ingest source preparation for {Operation} at {Path}: {Reason}. The file was preserved unchanged.",
+                            operation,
+                            candidatePath,
+                            decision.Reason
+                        );
+                        return IngestSourceMutationOutcome.Refused;
+                    }
+
+                    if (fallbackInline || staged is null)
+                    {
+                        session.MarkMutationStarting();
+                        bool changed = await fallbackAsync(cancellationToken);
+                        return changed
+                            ? IngestSourceMutationOutcome.Changed
+                            : IngestSourceMutationOutcome.NoChange;
+                    }
+
+                    IngestSourceProbeState publishState = CaptureIngestSourceProbe(
+                        fileSystem,
+                        candidatePath
+                    );
+                    if (publishState != preState)
+                    {
+                        logger.LogError(
+                            "Refusing ingest source preparation for {Operation} at {Path}: the archive changed between staging and publishing. The staged rewrite was discarded and the file was preserved unchanged.",
+                            operation,
+                            candidatePath
+                        );
+                        return IngestSourceMutationOutcome.Refused;
+                    }
+
+                    session.MarkMutationStarting();
+                    staged.Publish();
+                    if (!TryReadIngestFileProbe(candidatePath, out _, out _, out _, out _))
+                    {
+                        logger.LogWarning(
+                            "Published ingest source rewrite for {Operation} at {Path} but could not read the archive back to confirm the write.",
+                            operation,
+                            candidatePath
+                        );
+                    }
+
+                    return IngestSourceMutationOutcome.Changed;
+                }
+            }
+        }
+        finally
+        {
+            // Unpublished or failed staged rewrites leave no orphan sibling temp behind.
+            staged?.Dispose();
+        }
+    }
+
+    private static bool TryVerifyStagedIngestSource(string? tempPath, out string reason)
+    {
+        if (string.IsNullOrWhiteSpace(tempPath))
+        {
+            reason = "the staged rewrite returned no temporary archive path";
+            return false;
+        }
+
+        if (!File.Exists(tempPath))
+        {
+            reason = $"the staged temporary archive '{tempPath}' does not exist";
+            return false;
+        }
+
+        try
+        {
+            using ZipArchive archive = ZipFile.OpenRead(tempPath);
+        }
+        catch (Exception ex)
+        {
+            reason =
+                $"the staged temporary archive '{tempPath}' is not a readable archive: {ex.Message}";
+            return false;
+        }
+
+        if (!TryReadIngestFileProbe(tempPath, out _, out _, out _, out _))
+        {
+            reason = $"the staged temporary archive '{tempPath}' could not be probed";
+            return false;
+        }
+
+        reason = string.Empty;
+        return true;
+    }
+
+    private static IngestSourceProbeState CaptureIngestSourceProbe(
+        IFileSystem fileSystem,
+        string path
+    )
+    {
+        bool entryPresent;
+        try
+        {
+            entryPresent = PathEntryExists(path) || FileSystemEntryExists(fileSystem, path);
+        }
+        catch
+        {
+            entryPresent = true;
+        }
+
+        if (!entryPresent)
+        {
+            return new IngestSourceProbeState(false, false, 0, default, default, string.Empty);
+        }
+
+        if (
+            File.Exists(path)
+            && TryReadIngestFileProbe(
+                path,
+                out long length,
+                out DateTime lastWriteTimeUtc,
+                out DateTime creationTimeUtc,
+                out string fingerprint
+            )
+        )
+        {
+            return new IngestSourceProbeState(
+                true,
+                true,
+                length,
+                lastWriteTimeUtc,
+                creationTimeUtc,
+                fingerprint
+            );
+        }
+
+        DateTime entryLastWriteTimeUtc = default;
+        DateTime entryCreationTimeUtc = default;
+        try
+        {
+            if (Directory.Exists(path))
+            {
+                var directoryInfo = new DirectoryInfo(path);
+                entryLastWriteTimeUtc = directoryInfo.LastWriteTimeUtc;
+                entryCreationTimeUtc = directoryInfo.CreationTimeUtc;
+            }
+            else if (File.Exists(path))
+            {
+                var fileInfo = new FileInfo(path);
+                entryLastWriteTimeUtc = fileInfo.LastWriteTimeUtc;
+                entryCreationTimeUtc = fileInfo.CreationTimeUtc;
+            }
+        }
+        catch
+        {
+            // Presence alone is still compared; inspection failure stays a distinct unreadable state.
+        }
+
+        return new IngestSourceProbeState(
+            true,
+            false,
+            0,
+            entryLastWriteTimeUtc,
+            entryCreationTimeUtc,
+            string.Empty
+        );
+    }
+
+    private static bool TryReadIngestFileProbe(
+        string path,
+        out long length,
+        out DateTime lastWriteTimeUtc,
+        out DateTime creationTimeUtc,
+        out string fingerprint
+    )
+    {
+        length = 0;
+        lastWriteTimeUtc = default;
+        creationTimeUtc = default;
+        fingerprint = string.Empty;
+        try
+        {
+            if (Directory.Exists(path))
+            {
+                return false;
             }
 
-            bool changed = await mutation(cancellationToken);
-            if (changed && !marked)
+            var info = new FileInfo(path);
+            using FileStream stream = new(
+                path,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete,
+                bufferSize: 4096,
+                FileOptions.SequentialScan
+            );
+            long streamLength = stream.Length;
+            int sampleLength = (int)Math.Min(streamLength, 8192);
+            byte[] sample = new byte[sampleLength];
+            if (sampleLength > 0)
             {
-                // A converter that reports a change without an ahead-of-time preflight still holds
-                // the session; marking here publishes its version while the gate is still held.
-                session.MarkMutationStarting();
+                int headLength = Math.Min(sampleLength, 4096);
+                stream.ReadAtLeast(
+                    sample.AsSpan(0, headLength),
+                    headLength,
+                    throwOnEndOfStream: false
+                );
+                int tailLength = sampleLength - headLength;
+                if (tailLength > 0)
+                {
+                    stream.Seek(streamLength - tailLength, SeekOrigin.Begin);
+                    stream.ReadAtLeast(
+                        sample.AsSpan(headLength, tailLength),
+                        tailLength,
+                        throwOnEndOfStream: false
+                    );
+                }
             }
 
-            return changed
-                ? IngestSourceMutationOutcome.Changed
-                : IngestSourceMutationOutcome.NoChange;
+            length = streamLength;
+            lastWriteTimeUtc = info.LastWriteTimeUtc;
+            creationTimeUtc = info.CreationTimeUtc;
+            fingerprint = Convert.ToHexString(SHA256.HashData(sample));
+            return true;
+        }
+        catch
+        {
+            return false;
         }
     }
 
@@ -3776,6 +4274,15 @@ public partial class IngestProcessor(
 
     /// <summary>Workspace slot key for the sweep's validated library original archive snapshot.</summary>
     private const string OperationOriginalsSlot = "ingest-library-originals";
+
+    /// <summary>
+    ///     Workspace slot key for pending ingest-part deletion batches, whose captured roots are the
+    ///     union of the configured library roots and the pending ingest roots. Kept separate from
+    ///     <see cref="OperationOriginalsSlot" /> so a configured-root sweep session never tries to
+    ///     settle a union-root snapshot under a narrower batch.
+    /// </summary>
+    private const string OperationPendingDeletionOriginalsSlot =
+        "ingest-pending-deletion-originals";
 
     /// <summary>
     ///     Acquires a library mutation session for every configured root of <paramref name="library" />

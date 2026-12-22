@@ -1,9 +1,12 @@
 # Library Index, Scan & Gate Architecture
 
 Status of the library-index/scan simplification line (Phase 1–4a plus the deferred-consolidation
-waves: unified scan/epoch views, batched integrity snapshots, delta-based `WithEntries` retirement,
-staged split/repair/merge/revert/metadata packing, and operation-workspace reuse across upscaled
-merge, rename/title apply, image-filter and ingest-sweep flows). Claims are pinned by code or tests.
+waves: unified scan/epoch views, batched integrity snapshots with an atomic conditional row-update
+guard, delta-based `WithEntries` retirement, staged split/repair/merge/revert/metadata/classic
+restore/ingest source-preparation packing, created-directory cleanup across every rollback/recovery
+path and sibling/old journals, operation-workspace reuse across upscaled merge, rename/title apply,
+image-filter, ingest-sweep and pending ingest-part deletion, opt-in validated-snapshot session
+reuse, and coherent scan stamp capture/retry). Claims are pinned by code or tests.
 
 ## Path resolution: build-scoped memoization
 
@@ -77,11 +80,28 @@ operation):
   a supplied protected snapshot that still validates under the held gate is reused (zero DB
   loads); stale/incomplete/uncovered snapshots fall through to the fresh loader (fail-closed).
   `ResolveMutationIndexAsync` also skips its fresh load when the supplied snapshot validates.
-- **Rename task opt-in**: `RenameUpscaledChaptersSeriesTask` passes
-  `LibraryMutationSession.TryAcquireAsync(reuseValidatedSnapshot: true)`, so its pre-flight
-  snapshot that validates under the held gate is reused without invoking the loader; a stale,
-  incomplete, unversioned or uncovered snapshot still reloads through the supplied loader. The
-  opt-in is per call (other callers default to always invoking their loader, see Residuals).
+- **Rename task and validated-snapshot opt-in**: `LibraryMutationSession.TryAcquireAsync(
+  reuseValidatedSnapshot: true)` and the synchronous `Acquire(..., reuseValidatedSnapshot: true)`
+  short-circuit to the supplied snapshot only when it still validates under the held gate
+  (complete, non-stale, version-current and root-covering) *and* its captured
+  `MutationStamp.RootSet` exactly equals the required root set; a snapshot captured for a wider or
+  different root set reloads through the supplied loader (so configuration changes such as a
+  cleared library root keep fail-closed loader semantics), as do stale, incomplete, unversioned or
+  uncovered snapshots. `RenameUpscaledChaptersSeriesTask`, the `UpscaleTask`
+  publish path, `UpscaledChapterFileHelper.ReconcileCommittedUpscaledOutputAsync` (no-held-batch
+  path), `ChapterProcessingService`'s no-held move path with a supplied snapshot, and
+  `ChapterMergeCoordinator` (`EnsureFreshProtectedOriginalsAsync` and
+  `TryAcquireMergeMutationSessionAsync`) opt in; other callers default to always invoking their
+  loader (see Residuals).
+- **Workspace loader adapters**: `LibraryIndexWorkspace.CreateFreshLoaderAdapter` routes a session
+  or boundary fresh loader through the validated slot (zero DB load when the stored snapshot
+  still validates under the held gate, otherwise a fail-closed fresh reload), and callers settle
+  the slot against the expected +1 publication. Besides the title/apply, ingest and image-filter
+  flows it now backs `MangaLibraryMover` target-directory ensure and empty source-directory
+  cleanup, `MangaMerger` empty-directory cleanup, and
+  `IngestProcessor.DeletePendingIngestPartFilesAsync` (which unions the library's configured
+  roots with the pending deletions' ingest roots and reuses/settles a dedicated pending-deletion
+  slot keyed by that union root set instead of a direct per-batch `LoadForLibraryAsync`).
 - **Image-filter batch**: `ApplyImageFiltersTask` shares one operation-scoped
   `LibraryIndexWorkspace` + slot across the batch; each chapter still owns its own batch, mark and
   single version publication, reuses the settled snapshot under its held gate and settles the
@@ -91,13 +111,16 @@ operation):
   sweep; every configured-root session routes through a wrapper whose acquisition reuses the
   settled snapshot under the held gate (fresh loader when empty or stale) and whose disposal
   publishes the marked version while the gate is still held, then settles against that exact +1
-  publication. The shared snapshot covers the steps within a work unit (placement, source prep,
-  upscaled staging, duplicate cleanup, pageless rejection, directory ensure, recovery moves), but
-  it is not one load for the whole sweep: the slot is dropped after each committed per-series
-  (work-unit) chapter-graph save (`IngestProcessor.cs:1635`), so subsequent series/work units and
-  the post-loop empty-directory cleanup (`IngestProcessor.cs:1703`) load through the fresh loader
-  instead of the pre-save snapshot. An unexpected version advance or failed settlement drops the
-  slot and the next acquisition reloads fail-closed.
+  publication. The shared snapshot covers the steps within a work unit (placement, staged source
+  prep, upscaled staging, duplicate cleanup, pageless rejection, directory ensure, recovery
+  moves), but it is not one load for the whole sweep: the slot is dropped after each committed
+  per-series (work-unit) chapter-graph save, so subsequent series/work units and the post-loop
+  empty-directory cleanup load through the fresh loader instead of the pre-save snapshot. The
+  pending ingest-part deletion batch (`DeletePendingIngestPartFilesAsync`) routes through the same
+  workspace over the union of configured library roots and pending ingest roots, reusing and
+  settling a dedicated pending-deletion workspace slot keyed by that union root set so normal
+  configured-root sessions keep their own slot and settle cleanly. An unexpected version advance
+  or failed settlement drops the slot and the next acquisition reloads fail-closed.
 - **Repair**: repair flows reuse their pre-flight protected-original index for the merge session
   instead of a second full load (re-validate under the gate; reload fresh when stale).
 - **Merge/revert**: revert drops/appends chapter entries through delta helpers only — the retired
@@ -125,15 +148,22 @@ operation):
   when it is first built, and re-resolves the baseline's entry paths against the current
   filesystem under the held epoch load (the one intentional `WithEntries` call — no DB re-query)
   so a filesystem change that did not advance the mutation version cannot leave guards on stale
-  physical identities. The cached library graph, per-series titles and candidate-ownership title
-  snapshots are stamped with the mutation versions they were built under; whenever a cached
-  baseline is rejected because the mutation version advanced — or a populated source cache's
-  captured versions no longer match, including before the first baseline exists — the load drops
-  those three source caches and rebuilds the index from a fresh direct graph/title query (no
-  preloaded graph, stamp captured before the graph query) so pre-mutation canonical titles can
-  never be stamped current; same-data reuse keeps the cached graph. The cached baseline is
-  invalidated only on a real load failure or version/coverage mismatch, never when the epoch
-  loads the same data.
+  physical identities. The cached baseline is invalidated only on a real load failure or
+  version/coverage mismatch, never when the epoch loads the same data.
+- **Coherent freshness and stamp capture**: `LibraryScanCache.LoadOriginalArchiveIndexAsync`
+  captures one baseline mutation stamp before judging any source cache; a populated library graph,
+  owned-series-title or candidate-ownership snapshot whose captured versions no longer match that
+  baseline — or a forced refresh after a source cache was dropped — drops all three and rebuilds
+  directly from a fresh graph/title query. Otherwise the library graph is read together with the
+  stamp captured before that graph query (`GetLibraryGraphWithStampAsync`), and the index is built
+  with that supplied stamp rather than recapturing a stamp after the graph read, so pre-mutation
+  canonical titles can never be paired with a newer baseline; same-data reuse keeps the cached
+  graph. A post-build current-version check (`RejectBuiltIndexIfMutationAdvanced`) drops the
+  source caches and marks the index stale when the paired stamp advanced while the index was
+  being built. `CachedOriginalArchiveIndex` refuses to publish a load whose stamp advanced or
+  whose generation was invalidated while it ran, retries with a source refresh bounded by
+  `MaxReloadAttempts` (3), and on exhaustion returns the stale-marked index so callers fail
+  closed instead of trusting old titles.
 - **Probe-free journal cache**: `LibraryScanCache` resolves each root's gate keys once per scan and
   reuses the cached journal enumeration only while the root's published mutation version is
   unchanged. No journal lookup re-probes gate keys (`GetMutationVersions` is absent from the scan
@@ -144,15 +174,21 @@ operation):
   single `OpenReadAsync`. Its page predicate and ComicInfo parse are the shared
   `MetadataHandlingService` helpers (`IsChapterPageEntry`, `ReadComicInfoMetadata`), so integrity
   and metadata readers cannot drift apart (`LibraryArchiveInspectorTests` pins the parity).
-- **Batched chapter snapshots + row-validation refusal**: both integrity scan entry points
-  preload the chapter graph as immutable `AsNoTracking` snapshots in bounded 128-id batches
+- **Batched chapter snapshots + atomic conditional row update**: both integrity scan entry
+  points preload the chapter graph as immutable `AsNoTracking` snapshots in bounded 128-id batches
   instead of a tracked load per chapter. Each parallel worker keeps its own fresh context, used
-  only for its own queries and validated writes; before persisting a row mutation the worker
-  re-loads the row fresh (detaching any previously tracked copy) and checks it against the guard
-  (`ChapterRowGuard`). The guard validates against the last committed state — it starts at the
-  preload snapshot and advances to the values this worker committed via `Commit(chapter)` — so a
-  row changed after preload or between persists is preserved and the refusal fails closed through
-  the existing epoch-poison/error path.
+  only for its own queries and validated writes; before persisting a row mutation its tracked
+  copy is detached and `PersistChapterMutationsAsync` issues one conditional `ExecuteUpdateAsync`
+  predicate over `Id`/`MangaId`/`FileName`/`RelativePath`/`IsUpscaled`/`UpscalerProfileId`
+  matching the guard (`ChapterRowGuard`)'s last committed state, with a no-op validation when no
+  guarded field changes; `ModifiedAt` is not a guard field and is set only on a successful write
+  unless timestamp updates are skipped (`SkipTimestampUpdates`). A zero-row update
+  or missing validated row fails closed through the existing epoch-poison/error path (the log
+  distinguishes a removed row from a changed one), so a concurrent writer changing the row after
+  preload or between persists is never overwritten. The guard validates against the last
+  committed state — it starts at the preload snapshot and advances to the values this worker
+  committed via `Commit(chapter)` — so later writes by the same worker still validate against the
+  state they last saw.
 - **Bounded recognition parallelism**: `ChapterInIngestRecognitionService` defaults to
   `min(CPU count, 8)`; the degree is constructor-configurable.
 
@@ -196,17 +232,53 @@ operation):
   pending-journal recovery. Under the gates it revalidates snapshot, targets and sources, then
   marks, writes the journal, backs up and publishes; failures roll the journal back and dispose
   unpublished staged temps (publish failure preserves the journal for recovery). The prepared
-  journal record also records staging-created destination directories; after recovery deletes a
-  rolled-back published target it removes those directories only when still empty (deepest-first,
-  non-recursive, strictly under the journal's library roots), so a rollback does not leave an
-  unversioned empty series/destination directory behind while a successful publish keeps it.
+  journal record also records staging-created destination directories; cleanup runs after every
+  rollback recovery (see the created-directory cleanup bullet below).
 - **Classic `ChapterPartMerger.MergeChapterPartsAsync` staging**: with a `MergePublishGuard` the
   merged archive is packed into a private sibling temp under the chapter path gate only, then
   validated and published under its own library session (no library gate without a guard).
   Source/target swap or a target appearing during staging fails closed with zero
-  target/journal/backup/DB/version change; failure or cancellation reclaims the staging temp. The
-  `RestoreChapterPartsAsync` restore path is intentionally left at base — inline under its
-  caller-held batch (or owned session), no staging outside the library gate.
+  target/journal/backup/DB/version change; failure or cancellation reclaims the staging temp.
+- **Classic restore staging (`ChapterPartMerger.RestoreChapterPartsAsync`)**: Phase A acquires
+  the chapter gate/permit only, builds every restored part archive into a sibling temp, snapshots
+  the merged archive (symlink/hash/pages) and each target's pre-state, fires the after-staging
+  hook, then releases the chapter scopes. Phase B acquires the library session with no chapter
+  gate held, re-acquires the chapter gate/permit, revalidates the merged snapshot, target
+  pre-states, staged facts and protected originals, marks once, and publishes ordinary restored
+  parts then the base-in-place replacement last (through the replacement callback). A pre-publish
+  swap/refusal leaves targets and version unchanged; rollback on publish failure removes only
+  verified published parts and staging temps are cleaned in `finally`; the owned session publishes
+  its version on disposal. The legacy no-guard path stages all parts then publishes them under
+  the chapter gate only (no library session, no version publication).
+- **Ingest source-preparation staging**: when the target archive lies strictly inside a configured
+  library root, `IngestProcessor.StageAndPublishIngestSourceAsync` routes folder→CBZ conversion,
+  normal/upscaled metadata writes (`TryStageComicInfoWriteAsync`) and normal/upscaled image
+  extension fixes through staging under the chapter gate/permit only: it captures a target probe
+  pre-state, builds a verified sibling-temp rewrite (hook after staging), and returns `NoChange`
+  without acquiring the library session when the staged helper reports no change. Phase B
+  acquires the library session, re-acquires the chapter gate/permit, evaluates the
+  protected-original index, re-probes the target, and refuses fail-closed ("changed between
+  staging and publishing") if it moved before marking, publishing and reading back; the staged
+  temp is disposed on every refusal/cancellation path and the session/workspace publishes and
+  settles exactly one version per changed preparation. Normal placement, upscaled
+  publish/duplicate cleanup/recovery, pageless rejection, directory ensure/empty-dir cleanup and
+  the inside-library upscaled image-filter staging remain under their existing held sessions.
+- **Created-directory cleanup (all rollback paths)**: the journaled writer, revert staging and
+  classic merge staging record destination directories they actually created (the journaled writer
+  filters them to its allowed library roots; the other callers rely on existing roots and the
+  helper's volume-root/symlink rejection); the coordinator propagates the union of
+  staging-created directories
+  to every sibling staged write/journal before publish. Cleanup runs after journal removal on every rollback
+  recovery, including pre-publish/cancel failures and a `NeedsAttention` pre-publish manual
+  journal delete when no publish started; a crash between target deletion and journal removal is
+  cleaned on retry, and the coordinator disposes unpublished staged temp writes before rollback
+  recovery so their temps cannot mask an empty directory. Batch/offline recovery retains the
+  rolled-back records and runs the shared cleanup after every sibling journal has recovered; the
+  revert and classic staging callers reuse the same helper (without allowed-root filtering, relying
+  on the existing recorded roots). Removal is empty-only, non-recursive, deepest-first and rejects
+  relative/invalid/volume roots, symlinks and pre-existing non-empty directories; journal cleanup
+  filters to the journal's recorded library roots, and old schema-2 journals without
+  `CreatedDirectories` are a safe no-op.
 - **Revert restored-part staging**: `ChapterMergeRevertService` packs every restored part archive
   into private sibling temps under the chapter write gate only before acquiring the library
   session. Under-gate validation proves staged facts, protected originals and output snapshots
@@ -228,12 +300,28 @@ library-gate hold for throughput (merge/revert copies and ZIP writes would other
 every mutator). Conflict safety comes from under-gate revalidation before any journal, backup or
 target write: fingerprints/hashes, page sets, source/target snapshots and protected originals are
 rechecked under the reacquired gate and a mismatch fails closed — nothing is written and no
-version is bumped. The fingerprint samples head+tail (≤ 8 KiB) plus length and timestamps, so a
-same-length, same-timestamp mid-file change could slip through; a full hash is not required for
-cooperative in-process flows. The planning session is released before packing, so another mutator
-can interleave and its version advance is refused by the under-gate validation. The classic
-`ChapterPartMerger` restore path remains on its caller-held protocol (or own session) and is
-outside this tradeoff.
+version is bumped. Two archive-integrity mechanisms are used, with different blind spots:
+
+- **Sampled probe (metadata staging, split apply, repair merge, ingest source preparation)**:
+  `ArchiveMutationBoundary.TryProbeReadableArchive`, `SplitApplicationService.TryProbeSourceArchive`,
+  `RepairService.TryProbeRepairTarget` and `IngestProcessor.CaptureIngestSourceProbe` /
+  `TryReadIngestFileProbe` compare file length, last-write/creation timestamps and the SHA-256 of
+  a head+tail sample (first 4 KiB and last 4 KiB, ≤ 8 KiB total). The contract is cooperative
+  in-process mutation detection: a cooperative writer, scan or mutation must change the length, a
+  timestamp or bytes within the sampled head/tail. A same-length, same-timestamp change confined
+  to the middle of the file outside the sampled head/tail can go undetected in these flows; no
+  full-file hash is computed for them or claimed.
+- **Full-file SHA-256 content hashes (journaled merge, revert, classic merge/restore, recovery
+  guard and post-commit recovery)**: these flows compute full-file SHA-256 hashes
+  (`ContentHash.ComputeSha256HexAsync`) plus page/symlink/structural facts for sources, targets and
+  staged/consumed archives, so they do not share the sampled mid-file blind spot. A full hash is
+  still not a cryptographic integrity/authenticity guarantee and not adversarial tamper detection,
+  and cross-process advances remain outside the mutation-version stamp model.
+
+The planning session is released before packing, so another mutator can interleave and its version
+advance is refused by the under-gate validation. Classic `ChapterPartMerger` merge and restore flows
+stage under the chapter gate only and revalidate under their own library session before publish
+(the legacy no-guard path has no library session or version publication).
 
 ## Invariants preserved
 
@@ -250,46 +338,59 @@ outside this tradeoff.
 
 ## Residuals / deferred
 
-- **Classic restore path packing protocol**: `ChapterPartMerger.RestoreChapterPartsAsync` still
-  packs inline under the caller-held library batch (or own owned session); moving it outside the
-  gate is deferred.
-- **IngestProcessor expensive source-prep writes**: workspace reuse removed repeated index loads,
-  but source-prep writes (folder → CBZ, metadata rewrite, extension fix) and the other ingest
-  mutations still run under the library gate and version per step; staging them is deferred.
-- **Direct loader paths**: classic (non-planner) `ChapterMergeCoordinator` merge entry points and
-  its conditional reload helpers still call `OriginalArchiveIndex.LoadForLibraryAsync` directly;
-  `IngestProcessor.DeletePendingIngestPartFilesAsync` acquires with `snapshot: null` (fresh load
-  per pending-deletion batch); `ChapterProcessingService` move validation still uses the classic
-  full `LoadOriginalIndex`.
-- **Other `TryAcquireAsync` callers opt out**: `reuseValidatedSnapshot` defaults to `false` and
-  their loaders still run; only `RenameUpscaledChaptersSeriesTask` opts in, while
-  `UpscaledChapterFileHelper`/`MangaMerger` reuse through validated-snapshot wrappers/workspace
-  slots.
+- **Ingest residual**: normal placement, upscaled publish/duplicate cleanup/recovery, pageless
+  rejection, directory ensure/empty-dir cleanup, and the inside-library upscaled image-filter
+  staging remain under their existing held library sessions; only source-preparation writes
+  (folder→CBZ, normal/upscaled metadata, extension fix) and pending ingest-part-file deletion
+  were migrated to staging/workspace reuse.
+- **Classic legacy branches**: the non-guarded `ChapterMergeCoordinator` classic entry
+  points/conditional reloads and the legacy unguarded `IngestProcessor` ingest-merge branch remain
+  production-dead compatibility paths (DI always registers the guarded `ChapterPartMerger`); the
+  classic coordinator entry loads stay outside production. `EnsureFreshProtectedOriginalsAsync`
+  and the conditional reload helpers are hardened (validated under-gate snapshot reuse with
+  fail-closed fresh reloads).
+- **Initial/preflight `snapshot: null` sessions with no reusable snapshot**: `MangaMetadataChanger`,
+  `SplitApplicationService` and `ChapterDeletion` still perform one fresh load per operation;
+  forced-fresh recovery loaders (`PendingRecovery`, `RecoveryMutationGuard`, journal acquisition)
+  remain fresh by design.
+- **Opt-in reuse root-set exactness**: reused snapshots from the opt-in paths must have been
+  captured for exactly the caller's required root set; a wider/different-root snapshot (for
+  example after a library root was cleared) is treated as invalid and reloaded fail-closed.
+- **Other `TryAcquireAsync` callers opt out**: `UpscalingDistributionService.Pages`,
+  `DistributedUpscaleTaskProcessor` and `RepairUpscaleTask` have no `reuseValidatedSnapshot`
+  opt-out; `RepairUpscaleTask` reuses through the conditional `RepairService` loader, and the
+  `Pages` multi-step API stages and publishes multiple versions, so per-request workspace
+  settlement is deferred.
 - **MangaMerger metadata-ensure observability**: settlement exists (a rewrite settles the source
   root — and the target slot for a same-library merge — under one batch; failed ensures expect no
   publication; deviation fails closed and logs a warning); no deeper publication-level
   observability beyond that settle warning.
-- **Sampled fingerprint, not full-file**: staged-publish / under-gate revalidation (metadata
-  staging, split apply, repair merge, journaled merge, revert, classic merge) hashes head+tail
-  (≤ 8 KiB) plus length and timestamps; a same-length, same-timestamp mid-file change could slip
-  through. A full hash is deliberately not required.
-- **`UpscaledChapterFileHelper` Recover/Reconcile path**: `ReconcileCommittedUpscaledOutputAsync`
-  and its recovery callers still load/reload originals through the supplied loader rather than an
-  operation workspace snapshot; unchanged.
-- **Row-guard reload → UPDATE race**: the guarded integrity persist re-loads the row fresh and
-  validates it before saving, but there is no database concurrency token between that fresh reload
-  and the `UPDATE`. A concurrent writer that changes the row inside that single persist step
-  remains outside the guard and can be overwritten; a concurrency token or conditional update is
-  deferred.
-- **Created-directory rollback cleanup scope**: journal-recorded created-directory cleanup after a
-  rollback is best-effort and only removes empty directories strictly under the journal's library
-  roots; non-empty directories (for example a concurrent writer's file) and pre-existing
-  directories are preserved. Journals written before `CreatedDirectories` existed contain no
-  directory list, so offline rollback from an older journal cannot clean empty staging-created
-  directories. Revert staging cleanup is likewise non-recursive and empty-only. Within one
-  coordinator batch, only the operation whose staging actually created a shared series directory
-  records it; if that journal rolls back before a sibling journal's target in the same directory
-  is deleted, the now-empty directory can remain until the last target is gone.
+- **Sampled probe vs full-file hash boundary**: the staged-publish / under-gate revalidation probe
+  for metadata staging, split apply, repair merge and ingest source preparation
+  (`ArchiveMutationBoundary.TryProbeReadableArchive`, `SplitApplicationService.TryProbeSourceArchive`,
+  `RepairService.TryProbeRepairTarget`, `IngestProcessor.CaptureIngestSourceProbe` /
+  `TryReadIngestFileProbe`) compares file length, last-write/creation timestamps and the SHA-256 of a
+  head+tail sample (first 4 KiB and last 4 KiB, ≤ 8 KiB total); no full-file hash is computed for
+  those flows or claimed for them. It is cooperative in-process mutation detection only, and a
+  same-length, same-timestamp mid-file change outside the sampled head/tail can go undetected there.
+  Journaled merge, revert, classic merge/restore and the recovery guard/post-commit recovery instead
+  compute full-file SHA-256 content hashes (`ContentHash.ComputeSha256HexAsync`) plus
+  page/symlink/structural facts for sources, targets and staged/consumed archives, so they do not
+  share that sampled mid-file blind spot. Neither mechanism is a cryptographic integrity/authenticity
+  guarantee or adversarial tamper detection, and cross-process advances remain outside the
+  mutation-version stamp model.
+- **Created-directory cleanup residuals**: old journals written before `CreatedDirectories` existed
+  carry no directory list and cannot clean staging-created directories. The creator's recorded list
+  is lost if its own journal was removed before a sibling rollback or an offline recovery pass
+  (sibling propagation covers the in-process batch; an old journal alone is a no-op). A crafted
+  legacy journal's pre-existing empty directories are not distinguishable from staging-created
+  ones. Cleanup is empty-only, non-recursive, deepest-first and (for journal cleanup) strictly
+  under the recorded library roots; the revert and classic `ChapterPartMerger` staging callers of
+  the shared helper do not pass allowed roots (root/ancestor protection relies on the existing
+  roots; the helper still rejects relative/invalid/volume roots and symlinks).
+- **Cross-process mutation-version advances**: advances from another process remain outside the
+  in-memory coordinator generation model (existing design assumption); scan stamp coherence and
+  retry cover same-process publishers.
 - **PG/CI notes**: guard tests are provider-independent (pure source reads); CI runs the
   dual-provider passes (SQLite + PostgreSQL via Testcontainers), so a change passing locally on
   SQLite can still fail the PostgreSQL passes. Any local PostgreSQL run is a separate validation

@@ -1039,23 +1039,67 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
         CancellationToken cancellationToken
     )
     {
-        if (refreshMutationChangedSources || HasStaleLibrarySourceCache(library.Id))
+        // Capture one baseline stamp before judging source-cache freshness. Comparing every
+        // populated source cache against the same baseline removes the check-then-recapture
+        // window where a publication between validation and index build could pair old graph
+        // rows with a newly captured stamp.
+        LibraryMutationStamp baselineStamp = CaptureLibraryMutationStamp(library);
+        if (refreshMutationChangedSources || HasStaleLibrarySourceCache(library.Id, baselineStamp))
         {
             InvalidateLibrarySourceCachesForMutationVersionChange();
-            return await OriginalArchiveIndex.LoadForLibraryAsync(
+            OriginalArchiveIndex direct = await OriginalArchiveIndex.LoadForLibraryAsync(
                 context,
                 library,
                 cancellationToken
             );
+            return RejectBuiltIndexIfMutationAdvanced(direct);
         }
 
-        List<Manga> libraryMangas = await GetLibraryGraphAsync(context, library, cancellationToken);
-        return await OriginalArchiveIndex.LoadForLibraryAsync(
+        (List<Manga> libraryMangas, LibraryMutationStamp graphStamp) =
+            await GetLibraryGraphWithStampAsync(context, library, cancellationToken);
+        if (AfterGraphAcquiredBeforeIndexBuild is { } hook)
+        {
+            await hook();
+        }
+
+        OriginalArchiveIndex built = await OriginalArchiveIndex.LoadForLibraryAsync(
             context,
             library,
             libraryMangas,
+            graphStamp,
             cancellationToken
         );
+        return RejectBuiltIndexIfMutationAdvanced(built);
+    }
+
+    /// <summary>
+    ///     Test-only hook invoked after source-cache freshness validation and graph acquisition,
+    ///     immediately before the index is built from that graph. Null in production.
+    /// </summary>
+    internal Func<Task>? AfterGraphAcquiredBeforeIndexBuild { get; set; }
+
+    /// <summary>
+    ///     Fails closed when the mutation stamp paired with an index no longer matches the
+    ///     coordinator's current generations: drops the source caches derived from the stale
+    ///     graph and marks the index stale so it is never returned as fresh. The cache retries
+    ///     with a source refresh; direct callers see a stale index and refuse to mutate.
+    /// </summary>
+    private OriginalArchiveIndex RejectBuiltIndexIfMutationAdvanced(OriginalArchiveIndex index)
+    {
+        bool stampVersionChanged = false;
+        if (index.MutationStamp.IsVersioned)
+        {
+            index.MutationStamp.GetCurrentRefusal(out stampVersionChanged);
+        }
+
+        index.GetMutationStaleReason(out bool indexVersionChanged);
+        if (stampVersionChanged || indexVersionChanged)
+        {
+            InvalidateLibrarySourceCachesForMutationVersionChange();
+            index.Invalidate();
+        }
+
+        return index;
     }
 
     /// <summary>
@@ -1064,13 +1108,16 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
     /// coordinator has since advanced (or has no verifiable stamp). An absent entry is not stale:
     /// the caller then populates it from the current database state.
     /// </summary>
-    private bool HasStaleLibrarySourceCache(int libraryId)
+    private bool HasStaleLibrarySourceCache(int libraryId, LibraryMutationStamp baselineStamp)
     {
         if (_libraryGraphs.TryGetValue(libraryId, out LibraryGraphEntry? graph))
         {
             lock (graph.Sync)
             {
-                if (graph.Value is not null && !IsSourceCacheStampCurrent(graph.Stamp))
+                if (
+                    graph.Value is not null
+                    && !IsSourceCacheStampCurrentForBaseline(graph.Stamp, baselineStamp)
+                )
                 {
                     return true;
                 }
@@ -1086,7 +1133,10 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
         {
             lock (ownership.Sync)
             {
-                if (ownership.Value is not null && !IsSourceCacheStampCurrent(ownership.Stamp))
+                if (
+                    ownership.Value is not null
+                    && !IsSourceCacheStampCurrentForBaseline(ownership.Stamp, baselineStamp)
+                )
                 {
                     return true;
                 }
@@ -1101,7 +1151,7 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
                 if (
                     owned.Value is not null
                     && owned.LibraryId == libraryId
-                    && !IsSourceCacheStampCurrent(owned.Stamp)
+                    && !IsSourceCacheStampCurrentForBaseline(owned.Stamp, baselineStamp)
                 )
                 {
                     return true;
@@ -1110,6 +1160,47 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
         }
 
         return false;
+    }
+
+    /// <summary>
+    ///     True when a source-cache entry's captured stamp matches the coherent baseline stamp
+    ///     captured before validation. An empty baseline (no valid library roots) only matches an
+    ///     empty entry stamp; an unversioned or mismatched stamp is stale.
+    /// </summary>
+    private static bool IsSourceCacheStampCurrentForBaseline(
+        LibraryMutationStamp? stamp,
+        LibraryMutationStamp baselineStamp
+    )
+    {
+        if (stamp is null)
+        {
+            return false;
+        }
+
+        if (baselineStamp.IsEmpty)
+        {
+            return stamp.IsEmpty;
+        }
+
+        if (!baselineStamp.IsVersioned || !stamp.IsVersioned)
+        {
+            return false;
+        }
+
+        if (stamp.Generations.Count != baselineStamp.Generations.Count)
+        {
+            return false;
+        }
+
+        foreach (KeyValuePair<string, long> pair in baselineStamp.Generations)
+        {
+            if (!stamp.Generations.TryGetValue(pair.Key, out long value) || value != pair.Value)
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private readonly ConcurrentDictionary<int, MutationEpochEntry> _mutationEpochs = new();
