@@ -2,6 +2,7 @@ using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.ImageFiltering;
+using MangaIngestWithUpscaling.Shared.Helpers;
 using Microsoft.EntityFrameworkCore;
 
 namespace MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
@@ -11,6 +12,15 @@ namespace MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 /// </summary>
 public class ApplyImageFiltersTask : BaseTask
 {
+    /// <summary>
+    /// Workspace slot key for the operation-scoped original archive snapshot reused across every
+    /// chapter of this task run.
+    /// </summary>
+    private const string OriginalsWorkspaceSlot = "apply-image-filters-originals";
+
+    /// <summary>Upper bound on concurrent chapter filter workers.</summary>
+    internal const int MaxChapterConcurrency = 8;
+
     public int LibraryId { get; set; }
     public string LibraryName { get; set; } = string.Empty;
 
@@ -92,8 +102,15 @@ public class ApplyImageFiltersTask : BaseTask
         string?[] originalLibraryRoots = [library.NotUpscaledLibraryPath];
         string?[] upscaledLibraryRoots = [library.UpscaledLibraryPath];
         FilteredImage[] libraryFilters = library.FilteredImages.ToArray();
+        var originalsWorkspace = new LibraryIndexWorkspace();
+        LibraryRootSet originalsRoots = LibraryRootSet.Create(libraryRoots);
 
-        await Parallel.ForEachAsync(chapters, cancellationToken, async (chapter, token) =>
+        ParallelOptions parallelOptions = new()
+        {
+            CancellationToken = cancellationToken,
+            MaxDegreeOfParallelism = ResolveChapterConcurrency(Environment.ProcessorCount),
+        };
+        await Parallel.ForEachAsync(chapters, parallelOptions, async (chapter, token) =>
         {
             try
             {
@@ -114,7 +131,10 @@ public class ApplyImageFiltersTask : BaseTask
                 // The mutation scope routes each destructive rewrite through the library mutation
                 // gate and validates a fresh complete versioned original archive index under that
                 // gate. Sessions take the shared library gate per chapter, so parallel chapter
-                // workers serialize without holding the gate across the read-only scan pass.
+                // workers serialize without holding the gate across the read-only scan pass. The
+                // operation workspace reuses one settled snapshot per library across chapters:
+                // each chapter still acquires its own batch, marks and publishes exactly one
+                // mutation version.
                 if (File.Exists(originalPath))
                 {
                     var mutationScope = new ImageFilterLibraryMutationScope
@@ -128,6 +148,9 @@ public class ApplyImageFiltersTask : BaseTask
                                 library,
                                 loaderToken
                             ),
+                        OriginalsWorkspace = originalsWorkspace,
+                        OriginalsWorkspaceSlot = OriginalsWorkspaceSlot,
+                        OriginalsWorkspaceRoots = originalsRoots,
                         OwnerChapterId = chapter.Id,
                     };
                     var result = await imageFilterService.ApplyFiltersToChapterAsync(
@@ -214,4 +237,12 @@ public class ApplyImageFiltersTask : BaseTask
         // Progress.StatusMessage =
         //     $"Completed: {processedChapters}/{totalChapters} chapters | Filtered images total: {filteredImages}";
     }
+
+    /// <summary>
+    /// Bounds the number of concurrent chapter filter workers: the library gate serializes the
+    /// destructive rewrites regardless, so extra workers beyond a small fixed bound only add
+    /// parallel archive-scan pressure.
+    /// </summary>
+    internal static int ResolveChapterConcurrency(int processorCount) =>
+        Math.Clamp(processorCount, 1, MaxChapterConcurrency);
 }

@@ -203,6 +203,50 @@ public class ApplyImageFiltersTaskMutationGateTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
+    public async Task ProcessAsync_WithMultipleChapters_LoadsLibraryIndexOnceAndVersionsEachChapter()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        LibraryFixture fixture = await SeedLibraryAsync(
+            "workspace-load-count",
+            chapterCount: 4,
+            upscaled: true
+        );
+        string root = fixture.Library.NotUpscaledLibraryPath;
+        string upscaledRoot = fixture.Library.UpscaledLibraryPath!;
+        long before = MutationGateTestSupport.Version(root);
+        long beforeUpscaled = MutationGateTestSupport.Version(upscaledRoot);
+        var loadCounter = new IndexLoadCountingInterceptor();
+        await using ServiceProvider provider = BuildProvider(commandInterceptor: loadCounter);
+
+        await CreateTask(fixture.Library)
+            .ProcessAsync(provider, ct)
+            .WaitAsync(TimeSpan.FromSeconds(30), ct);
+
+        foreach (ChapterArchive archive in fixture.Archives)
+        {
+            Assert.Equal([archive.KeepOriginalEntry], ReadEntryNames(archive.OriginalPath));
+            Assert.Equal([archive.KeepUpscaledEntry!], ReadEntryNames(archive.UpscaledPath!));
+        }
+
+        // One full library index load for the whole batch, independent of the chapter count:
+        // every chapter reuses the settled operation workspace snapshot. The per-chapter code
+        // loaded the whole library index once per chapter (4 loads here).
+        Assert.Equal(1, loadCounter.Count);
+        // Per-chapter publication semantics are preserved: each chapter owns a batch that marks
+        // and publishes exactly one mutation version for both configured roots.
+        Assert.Equal(before + fixture.Archives.Count, MutationGateTestSupport.Version(root));
+        Assert.Equal(
+            beforeUpscaled + fixture.Archives.Count,
+            MutationGateTestSupport.Version(upscaledRoot)
+        );
+        Assert.False(LibraryArchiveMutationGate.IsTracked(root));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(upscaledRoot));
+        AssertNoTempSiblings(root);
+        AssertNoTempSiblings(upscaledRoot);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
     public async Task ProcessAsync_WhenPublishFailsAfterMark_PublishesVersionAndPreservesArchive()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
@@ -263,7 +307,8 @@ public class ApplyImageFiltersTaskMutationGateTests : IAsyncDisposable
     private ServiceProvider BuildProvider(
         MutationGateTestSupport.LibraryVersionBumpInterceptor? interceptor = null,
         ObservedCommandInterceptor? observed = null,
-        IFileSystem? fileSystem = null
+        IFileSystem? fileSystem = null,
+        Microsoft.EntityFrameworkCore.Diagnostics.DbCommandInterceptor? commandInterceptor = null
     )
     {
         var services = new ServiceCollection();
@@ -279,6 +324,11 @@ public class ApplyImageFiltersTaskMutationGateTests : IAsyncDisposable
             if (observed is not null)
             {
                 options.AddInterceptors(observed);
+            }
+
+            if (commandInterceptor is not null)
+            {
+                options.AddInterceptors(commandInterceptor);
             }
         });
         services.AddSingleton<IFileSystem>(fileSystem ?? new GenericFileSystem());
@@ -449,6 +499,54 @@ public class ApplyImageFiltersTaskMutationGateTests : IAsyncDisposable
         public void ApplyPermissions(string path) => _inner.ApplyPermissions(path);
 
         public bool FileExists(string path) => _inner.FileExists(path);
+    }
+
+    /// <summary>
+    ///     Counts full library original-archive index loads. The loader is the only SELECT in this
+    ///     flow that reads the library's manga alternative titles (part of the title-graph load).
+    /// </summary>
+    private sealed class IndexLoadCountingInterceptor
+        : Microsoft.EntityFrameworkCore.Diagnostics.DbCommandInterceptor
+    {
+        private int _count;
+
+        public int Count => Volatile.Read(ref _count);
+
+        public override ValueTask<System.Data.Common.DbDataReader> ReaderExecutedAsync(
+            System.Data.Common.DbCommand command,
+            Microsoft.EntityFrameworkCore.Diagnostics.CommandExecutedEventData eventData,
+            System.Data.Common.DbDataReader result,
+            CancellationToken cancellationToken = default
+        )
+        {
+            CountIndexLoad(command);
+            return ValueTask.FromResult(result);
+        }
+
+        public override System.Data.Common.DbDataReader ReaderExecuted(
+            System.Data.Common.DbCommand command,
+            Microsoft.EntityFrameworkCore.Diagnostics.CommandExecutedEventData eventData,
+            System.Data.Common.DbDataReader result
+        )
+        {
+            CountIndexLoad(command);
+            return result;
+        }
+
+        private void CountIndexLoad(System.Data.Common.DbCommand command)
+        {
+            string text = command.CommandText;
+            if (
+                text.AsSpan().TrimStart().StartsWith("SELECT", StringComparison.OrdinalIgnoreCase)
+                && text.Contains(
+                    "FROM \"MangaAlternativeTitles\"",
+                    StringComparison.OrdinalIgnoreCase
+                )
+            )
+            {
+                Interlocked.Increment(ref _count);
+            }
+        }
     }
 
     private sealed class ObservedCommandInterceptor

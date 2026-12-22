@@ -244,8 +244,8 @@ public class SplitApplicationMutationGateTests : IAsyncDisposable
                     return;
                 }
 
-                // Staging and the commit move run under the held library gate, before any
-                // publication or release.
+                // The commit move runs under the held library gate, before any publication or
+                // release; staging ran earlier under the chapter gate only.
                 referencesDuringCommit = LibraryArchiveMutationGate.ReferencesFor(root);
                 versionDuringCommit = MutationGateTestSupport.Version(root);
             },
@@ -346,7 +346,15 @@ public class SplitApplicationMutationGateTests : IAsyncDisposable
         // Only the interceptor's epoch bump; the refused apply must not publish another version.
         Assert.Equal(before + 1, MutationGateTestSupport.Version(root));
         Assert.Equal(originalBefore, File.ReadAllBytes(fixture.OriginalPath));
-        AssertFalseSplitApplied(splitApplier);
+        // Staging runs before the index load can refuse, so the split work is wasted but the
+        // archive, the version and the gate state are untouched.
+        splitApplier
+            .Received(1)
+            .ApplySplitsToImage(
+                Arg.Any<string>(),
+                Arg.Any<List<DetectedSplit>>(),
+                Arg.Any<string>()
+            );
         Assert.False(LibraryArchiveMutationGate.IsTracked(root));
         AssertNoTempSiblings(fixture.Library.NotUpscaledLibraryPath);
     }
@@ -447,7 +455,15 @@ public class SplitApplicationMutationGateTests : IAsyncDisposable
         Assert.Contains("original archive", error.Message, StringComparison.OrdinalIgnoreCase);
         Assert.Equal(before, MutationGateTestSupport.Version(root));
         Assert.Equal(originalBefore, File.ReadAllBytes(fixture.OriginalPath));
-        AssertFalseSplitApplied(splitApplier);
+        // Staging runs before the protected-original evaluation can refuse, so the split work is
+        // wasted but the archive, the version and the gate state are untouched.
+        splitApplier
+            .Received(1)
+            .ApplySplitsToImage(
+                Arg.Any<string>(),
+                Arg.Any<List<DetectedSplit>>(),
+                Arg.Any<string>()
+            );
         Assert.False(LibraryArchiveMutationGate.IsTracked(root));
         AssertNoTempSiblings(fixture.Library.NotUpscaledLibraryPath);
     }
@@ -480,12 +496,155 @@ public class SplitApplicationMutationGateTests : IAsyncDisposable
 
         Assert.Equal(before, MutationGateTestSupport.Version(root));
         Assert.Equal(originalBefore, File.ReadAllBytes(fixture.OriginalPath));
-        AssertFalseSplitApplied(splitApplier);
+        splitApplier.DidNotReceiveWithAnyArgs().ApplySplitsToImage(default!, default!, default!);
         Assert.False(LibraryArchiveMutationGate.IsTracked(root));
         AssertNoTempSiblings(fixture.Library.NotUpscaledLibraryPath);
         await coordinator
             .Received(1)
             .OnSplitsAppliedAsync(fixture.Chapter.Id, 1, Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ApplySplitsAsync_StagesPackingWithoutHoldingLibraryGate_AndPublishesUnderIt()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        ChapterFixture fixture = await SeedScenarioAsync(
+            _dbContext,
+            "staging-gate-order",
+            upscaled: false
+        );
+        string root = fixture.Library.NotUpscaledLibraryPath;
+        long before = MutationGateTestSupport.Version(root);
+
+        int referencesDuringPack = -1;
+        int referencesDuringCommit = -1;
+        long versionDuringCommit = -1;
+        ISplitApplier splitApplier = CreateSplitApplier(() =>
+            referencesDuringPack = LibraryArchiveMutationGate.ReferencesFor(root)
+        );
+        var fileSystem = new HookedFileSystem
+        {
+            BeforeMove = (_, destination, _) =>
+            {
+                if (!PathsAreEqual(destination, fixture.OriginalPath))
+                {
+                    return;
+                }
+
+                // The commit runs under the held library gate, before any publication.
+                referencesDuringCommit = LibraryArchiveMutationGate.ReferencesFor(root);
+                versionDuringCommit = MutationGateTestSupport.Version(root);
+            },
+        };
+        SplitApplicationService service = CreateService(
+            _dbContext,
+            fileSystem,
+            Substitute.For<ISplitProcessingCoordinator>(),
+            splitApplier,
+            Substitute.For<ITaskQueue>()
+        );
+
+        await service.ApplySplitsAsync(fixture.Chapter.Id, 1, ct);
+
+        // The extract/split/repack staging ran with the library gate unheld...
+        Assert.Equal(0, referencesDuringPack);
+        // ...while the commit still ran under the held gate before the version was published.
+        Assert.True(referencesDuringCommit >= 1);
+        Assert.Equal(before, versionDuringCommit);
+        Assert.Equal(
+            ["page1_part1.png", "page1_part2.png", "page2.png"],
+            ReadEntryNames(fixture.OriginalPath)
+        );
+        Assert.Equal(before + 1, MutationGateTestSupport.Version(root));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(root));
+        AssertNoTempSiblings(fixture.Library.NotUpscaledLibraryPath);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ApplySplitsAsync_WhenSourceChangesDuringStaging_RefusesWithoutPublishOrBump()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        ChapterFixture fixture = await SeedScenarioAsync(
+            _dbContext,
+            "staging-swap",
+            upscaled: false
+        );
+        string root = fixture.Library.NotUpscaledLibraryPath;
+        long before = MutationGateTestSupport.Version(root);
+
+        // Rewrite the source mid-staging with same-length, different-content bytes so the sampled
+        // fingerprint (not just the length) has to catch the change.
+        long originalLength = new FileInfo(fixture.OriginalPath).Length;
+        byte[] rewrittenSource = Enumerable.Repeat((byte)0xEE, (int)originalLength).ToArray();
+        ISplitApplier splitApplier = CreateSplitApplier(() =>
+            File.WriteAllBytes(fixture.OriginalPath, rewrittenSource)
+        );
+        SplitApplicationService service = CreateService(
+            _dbContext,
+            new GenericFileSystem(),
+            Substitute.For<ISplitProcessingCoordinator>(),
+            splitApplier,
+            Substitute.For<ITaskQueue>()
+        );
+
+        InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            service.ApplySplitsAsync(fixture.Chapter.Id, 1, ct)
+        );
+
+        Assert.Contains("changed between staging and publishing", error.Message);
+        // Refused: no version bump, the externally rewritten source is not overwritten and no
+        // staged temp is left behind.
+        Assert.Equal(before, MutationGateTestSupport.Version(root));
+        Assert.Equal(rewrittenSource, File.ReadAllBytes(fixture.OriginalPath));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(root));
+        AssertNoTempSiblings(fixture.Library.NotUpscaledLibraryPath);
+        // The staging itself ran (wasted work on refusal) before the publish recheck refused.
+        splitApplier
+            .Received(1)
+            .ApplySplitsToImage(
+                Arg.Any<string>(),
+                Arg.Any<List<DetectedSplit>>(),
+                Arg.Any<string>()
+            );
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ApplySplitsAsync_WhenCancelledDuringStaging_ReclaimsTempWithoutPublishOrBump()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        ChapterFixture fixture = await SeedScenarioAsync(
+            _dbContext,
+            "staging-cancel",
+            upscaled: false
+        );
+        string root = fixture.Library.NotUpscaledLibraryPath;
+        long before = MutationGateTestSupport.Version(root);
+        byte[] originalBefore = File.ReadAllBytes(fixture.OriginalPath);
+
+        using CancellationTokenSource cancellation =
+            CancellationTokenSource.CreateLinkedTokenSource(ct);
+        ISplitApplier splitApplier = CreateSplitApplier(cancellation.Cancel);
+        SplitApplicationService service = CreateService(
+            _dbContext,
+            new GenericFileSystem(),
+            Substitute.For<ISplitProcessingCoordinator>(),
+            splitApplier,
+            Substitute.For<ITaskQueue>()
+        );
+
+        await Assert.ThrowsAsync<OperationCanceledException>(() =>
+            service.ApplySplitsAsync(fixture.Chapter.Id, 1, cancellation.Token)
+        );
+
+        // Cancelled mid-packing: nothing was marked or published, the archive is untouched and no
+        // temp (private root or sibling) is left behind.
+        Assert.Equal(before, MutationGateTestSupport.Version(root));
+        Assert.Equal(originalBefore, File.ReadAllBytes(fixture.OriginalPath));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(root));
+        AssertNoTempSiblings(fixture.Library.NotUpscaledLibraryPath);
     }
 
     private ApplicationDbContext CreateObservedContext(HookedDbCommandInterceptor interceptor)
@@ -514,7 +673,7 @@ public class SplitApplicationMutationGateTests : IAsyncDisposable
             Substitute.For<IStringLocalizer<SplitApplicationService>>()
         );
 
-    private static ISplitApplier CreateSplitApplier()
+    private static ISplitApplier CreateSplitApplier(Action? onSplit = null)
     {
         var splitApplier = Substitute.For<ISplitApplier>();
         splitApplier
@@ -525,6 +684,7 @@ public class SplitApplicationMutationGateTests : IAsyncDisposable
             )
             .Returns(callInfo =>
             {
+                onSplit?.Invoke();
                 string outputDir = callInfo.ArgAt<string>(2);
                 string part1 = Path.Combine(outputDir, "page1_part1.png");
                 string part2 = Path.Combine(outputDir, "page1_part2.png");
@@ -534,9 +694,6 @@ public class SplitApplicationMutationGateTests : IAsyncDisposable
             });
         return splitApplier;
     }
-
-    private static void AssertFalseSplitApplied(ISplitApplier splitApplier) =>
-        splitApplier.DidNotReceiveWithAnyArgs().ApplySplitsToImage(default!, default!, default!);
 
     private async Task<ChapterFixture> SeedScenarioAsync(
         ApplicationDbContext db,

@@ -8,9 +8,10 @@ namespace MangaIngestWithUpscaling.Tests.Architecture;
 /// the journal/root scan caches stay probe-free (they read the coordinator's generations
 /// instead of re-resolving gate keys), path-resolution memoization stays build-scoped
 /// (no static/global <see cref="PathResolutionContext"/> cache), the upscaled chapter helper
-/// keeps its clone-swap instead of falling back to full entry rebuilds, and the integrity
+/// keeps its clone-swap instead of falling back to full entry rebuilds, the integrity
 /// scan keeps one shared per-root <c>LibraryDirectoryIndex</c> instead of duplicate
-/// filename-map views.
+/// filename-map views, and production <c>WithEntries</c> whole-set rebuilds stay confined
+/// to the enumerated structural call sites.
 /// </summary>
 public class LibraryIndexAndGateArchitectureGuardTests
 {
@@ -22,6 +23,48 @@ public class LibraryIndexAndGateArchitectureGuardTests
         "src/MangaIngestWithUpscaling.Shared/Helpers/PhysicalPathResolver.cs";
     private const string UpscaledChapterFileHelperRelativePath =
         "src/MangaIngestWithUpscaling/Services/MetadataHandling/UpscaledChapterFileHelper.cs";
+    private const string ArchiveInspectorRelativePath =
+        "src/MangaIngestWithUpscaling/Services/LibraryIntegrity/LibraryArchiveInspector.cs";
+    private const string SplitApplicationRelativePath =
+        "src/MangaIngestWithUpscaling/Services/Analysis/SplitApplicationService.cs";
+    private const string RepairServiceRelativePath =
+        "src/MangaIngestWithUpscaling/Services/RepairServices/RepairService.cs";
+
+    /// <summary>
+    ///     Production directories scanned for <c>WithEntries</c> call sites. Tests are not
+    ///     production code and keep using the rebuild helper freely.
+    /// </summary>
+    private static readonly string[] ProductionScanDirectories = ["src", "tools"];
+
+    /// <summary>
+    ///     The only production call sites allowed to rebuild a whole <c>OriginalArchiveIndex</c>
+    ///     entry set with <c>WithEntries</c>. Every other production flow must drop, fold or
+    ///     re-stamp its entries through the delta helpers, a clone/composite or a fail-closed
+    ///     drop/reload, because a whole-set rebuild re-resolves and re-indexes the library.
+    ///     Adding a call site here is a deliberate architectural decision that must be justified
+    ///     in the code comment and in docs/LIBRARY_INDEX_SCAN_AND_GATE_ARCHITECTURE.md.
+    /// </summary>
+    private static readonly (
+        string RelativePath,
+        int ExpectedCallSites
+    )[] AllowedWithEntriesCallSites =
+    [
+        (
+            // Same-library structural source seed (union of two growing entry lists) and the
+            // fresh-snapshot loader (committed post-move entry list replacing the DB-derived set
+            // wholesale) — both documented at the call site as intentional whole-set rebuilds.
+            "src/MangaIngestWithUpscaling/Services/MangaManagement/MangaMerger.cs",
+            2
+        ),
+        (
+            // Structural full re-resolution of the cached baseline's entries under the held
+            // epoch load (symlink-alias safety): no per-chapter delta can re-resolve every
+            // physical identity, and this runs once per epoch load — not per chapter — with no
+            // DB re-query.
+            ScanCacheRelativePath,
+            1
+        ),
+    ];
 
     /// <summary>
     /// The scan-wide journal/root caches resolve each root's gate keys once and then compare
@@ -194,6 +237,197 @@ public class LibraryIndexAndGateArchitectureGuardTests
             "LibraryScanCache must declare its single shared per-root filename map as "
                 + "ConcurrentDictionary<string, LibraryDirectoryIndex> _rootFilenameIndexes"
         );
+    }
+
+    /// <summary>
+    ///     Production <c>WithEntries</c> whole-set rebuilds are confined to the enumerated
+    ///     structural call sites: every other production flow migrates its entries through the
+    ///     delta helpers, a clone/composite or a fail-closed drop/reload. A new call site (or a
+    ///     new call inside an allowed file) fails here until it is added to the allowlist with a
+    ///     documented rationale, which keeps the library-index consolidation from regressing.
+    /// </summary>
+    [Fact]
+    public void ProductionWithEntriesCallSites_MatchTheAllowedList()
+    {
+        string repositoryRoot = FindRepositoryRoot();
+        var actual = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (string scanDirectory in ProductionScanDirectories)
+        {
+            string fullScanDirectory = Path.Combine(repositoryRoot, scanDirectory);
+            if (!Directory.Exists(fullScanDirectory))
+            {
+                continue;
+            }
+
+            foreach (
+                string file in Directory.EnumerateFiles(
+                    fullScanDirectory,
+                    "*.cs",
+                    SearchOption.AllDirectories
+                )
+            )
+            {
+                int count = CountOccurrences(File.ReadAllText(file), ".WithEntries(");
+                if (count > 0)
+                {
+                    string relativePath = Path.GetRelativePath(repositoryRoot, file)
+                        .Replace('\\', '/');
+                    actual[relativePath] = count;
+                }
+            }
+        }
+
+        foreach ((string relativePath, int expectedCallSites) in AllowedWithEntriesCallSites)
+        {
+            Assert.True(
+                actual.TryGetValue(relativePath, out int observedCallSites),
+                $"allowed WithEntries call site {relativePath} no longer calls WithEntries; "
+                    + "remove it from the allowlist"
+            );
+            Assert.True(
+                expectedCallSites == observedCallSites,
+                $"WithEntries call sites in {relativePath} changed from {expectedCallSites} to "
+                    + $"{observedCallSites}; a new whole-set rebuild must be justified at the call "
+                    + "site and added to the allowlist deliberately"
+            );
+        }
+
+        foreach ((string relativePath, int observedCallSites) in actual)
+        {
+            Assert.True(
+                Array.Exists(AllowedWithEntriesCallSites, allowed =>
+                    allowed.RelativePath == relativePath
+                ),
+                $"{relativePath} calls WithEntries {observedCallSites} time(s) but is not on the "
+                    + "allowed whole-set-rebuild list; migrate it to a delta helper, a "
+                    + "clone/composite or a fail-closed drop/reload instead of rebuilding the "
+                    + "whole entry set"
+            );
+        }
+    }
+
+    /// <summary>
+    ///     <see cref="LibraryArchiveInspector" /> must answer its page-set and ComicInfo questions
+    ///     through the shared <c>MetadataHandlingService</c> rules (page predicate and ComicInfo
+    ///     parse) instead of keeping a private copy: the integrity answer and the metadata readers
+    ///     must not drift apart. It also keeps the single-open behavior: one
+    ///     <c>ZipFile.OpenReadAsync</c> call per inspection.
+    /// </summary>
+    [Fact]
+    public void LibraryArchiveInspector_UsesSharedMetadataRulesAndSingleOpen()
+    {
+        string repositoryRoot = FindRepositoryRoot();
+        string text = ReadSource(repositoryRoot, ArchiveInspectorRelativePath);
+
+        Assert.Contains(
+            "MetadataHandlingService.IsChapterPageEntry(",
+            text,
+            StringComparison.Ordinal
+        );
+        Assert.Contains(
+            "MetadataHandlingService.ReadComicInfoMetadata(",
+            text,
+            StringComparison.Ordinal
+        );
+        Assert.False(
+            text.Contains("IsSupportedImageExtension(", StringComparison.Ordinal),
+            "LibraryArchiveInspector must classify pages through the shared "
+                + "MetadataHandlingService.IsChapterPageEntry helper, not its own extension check."
+        );
+        Assert.False(
+            text.Contains(".Root.Element(", StringComparison.Ordinal),
+            "LibraryArchiveInspector must not keep a private ComicInfo XML parse: it must call "
+                + "MetadataHandlingService.ReadComicInfoMetadata so its metadata answer cannot drift."
+        );
+        Assert.Equal(1, CountOccurrences(text, "ZipFile.OpenReadAsync("));
+    }
+
+    /// <summary>
+    ///     The integrity scan's mutation epoch derives its original-archive view from the scan
+    ///     cache's cached baseline instead of building a second full index per library scan. A
+    ///     direct <c>OriginalArchiveIndex.FromEntries</c> in the scan cache would reintroduce the
+    ///     second build; the behavioral pins live in
+    ///     <c>LibraryScanCacheEpochViewTests</c> (one index build per scan, cached baseline kept
+    ///     across an epoch load/reload).
+    /// </summary>
+    [Fact]
+    public void LibraryScanCache_EpochIndexDerivesFromTheSharedBaseline()
+    {
+        string repositoryRoot = FindRepositoryRoot();
+        string text = ReadSource(repositoryRoot, ScanCacheRelativePath);
+
+        Assert.Contains("CachedOriginalArchiveIndex", text, StringComparison.Ordinal);
+        Assert.False(
+            text.Contains("OriginalArchiveIndex.FromEntries(", StringComparison.Ordinal),
+            "LibraryScanCache must derive the epoch's original-archive view from the scan-cached "
+                + "baseline (one DB build per library scan), not build its own index with FromEntries."
+        );
+    }
+
+    /// <summary>
+    ///     <see cref="SplitApplicationService" /> and <see cref="RepairService" /> stage their
+    ///     expensive temp work under the chapter gate only and acquire the library session
+    ///     afterwards (lock order library -> chapter -> permit, no chapter gate held while waiting
+    ///     for the library gate). Both must fail closed when the source/destination changed between
+    ///     staging and publishing.
+    /// </summary>
+    [Fact]
+    public void SplitAndRepair_StageOutsideTheLibraryGateAndFailClosedOnStalePublish()
+    {
+        string repositoryRoot = FindRepositoryRoot();
+
+        foreach (
+            string relativePath in new[] { SplitApplicationRelativePath, RepairServiceRelativePath }
+        )
+        {
+            string text = ReadSource(repositoryRoot, relativePath);
+
+            int stageRepack = text.IndexOf(
+                "ZipFile.CreateFromDirectory(",
+                StringComparison.Ordinal
+            );
+            int stagingTemp = text.IndexOf(".TempPath)", StringComparison.Ordinal);
+            int sessionAcquire = Math.Max(
+                text.IndexOf("LibraryMutationSession.TryAcquireAsync(", StringComparison.Ordinal),
+                text.IndexOf("LibraryMutationSession.Acquire(", StringComparison.Ordinal)
+            );
+
+            Assert.True(
+                stageRepack >= 0,
+                $"{relativePath} no longer stages its replacement archive into a sibling temp"
+            );
+            Assert.True(
+                sessionAcquire >= 0,
+                $"{relativePath} no longer acquires the library mutation session"
+            );
+            Assert.True(
+                stageRepack < sessionAcquire,
+                $"{relativePath} must build its staged temp archive before acquiring the library "
+                    + "mutation session (the library gate must not be held while staging)"
+            );
+            Assert.True(
+                stagingTemp > stageRepack,
+                $"{relativePath} must stage into a replacement .TempPath"
+            );
+            Assert.Contains(
+                "changed between staging and publishing",
+                text,
+                StringComparison.Ordinal
+            );
+        }
+    }
+
+    private static int CountOccurrences(string text, string value)
+    {
+        int count = 0;
+        int index = 0;
+        while ((index = text.IndexOf(value, index, StringComparison.Ordinal)) >= 0)
+        {
+            count++;
+            index += value.Length;
+        }
+
+        return count;
     }
 
     private static string ReadSource(string repositoryRoot, string relativePath)

@@ -2232,6 +2232,154 @@ public class OriginalArchiveIndexTests
 
     [Fact]
     [Trait("Category", "Unit")]
+    public void RepeatedEmptyChapterDeltas_MatchWholeSetRemovalFilterAcrossChapters()
+    {
+        string root = Path.Combine(
+            Path.GetTempPath(),
+            "original-index-multi-remove-" + Guid.NewGuid().ToString("N")
+        );
+        Chapter chapter = CreateChapter(root, chapterId: 5, mangaId: 4, title: "Series");
+        OriginalArchiveIndex index = OriginalArchiveIndex.FromSingleChapter(chapter);
+        Assert.True(index.IsComplete, index.FailureReason);
+
+        string oldRow = Path.Combine(root, "Old", "Ch.cbz");
+        string canonical = Path.Combine(root, ChapterArchivePath.Relative("Series", "Ch.cbz"));
+        string chapter6Path = Path.Combine(root, "Six", "Ch.cbz");
+        string chapter7Path = Path.Combine(root, "Seven", "Ch.cbz");
+        OriginalArchiveIndex? withSix = index.TryAddChapterPaths(6, [chapter6Path]);
+        Assert.NotNull(withSix);
+        OriginalArchiveIndex? withSeven = withSix!.TryAddChapterPaths(7, [chapter7Path]);
+        Assert.NotNull(withSeven);
+        Assert.Equal(
+            [
+                new OriginalArchiveEntry(5, oldRow),
+                new OriginalArchiveEntry(5, canonical),
+                new OriginalArchiveEntry(6, chapter6Path),
+                new OriginalArchiveEntry(7, chapter7Path),
+            ],
+            withSeven!.Entries
+        );
+
+        // The recovery guard and the revert service drop whole chapters with a repeated
+        // per-chapter empty replacement. It must match the legacy whole-set removal filter
+        // entry-for-entry, including for an id the index does not know (a no-op in both
+        // transforms), while keeping the stamp and avoiding every filesystem probe.
+        int[] removedChapterIds = [5, 6, 99];
+        OriginalArchiveIndex removedByFilter = withSeven.WithEntries(
+            withSeven.Entries.Where(entry => !removedChapterIds.Contains(entry.ChapterId))
+        );
+        OriginalArchiveIndex? removedByDelta = withSeven;
+        foreach (int removedChapterId in removedChapterIds)
+        {
+            removedByDelta = removedByDelta?.TryReplaceChapterEntries(removedChapterId, []);
+            Assert.NotNull(removedByDelta);
+        }
+
+        Assert.Equal(removedByFilter.Entries, removedByDelta!.Entries);
+        Assert.Equal([new OriginalArchiveEntry(7, chapter7Path)], removedByDelta.Entries);
+        Assert.Equal(0, removedByDelta.ResolvedEntryPathCallCount);
+        Assert.True(removedByFilter.ResolvedEntryPathCallCount > 0);
+        Assert.Equal(withSeven.LibraryMutationVersions, removedByDelta.LibraryMutationVersions);
+        Assert.True(removedByDelta.IsComplete, removedByDelta.FailureReason);
+        Assert.False(removedByDelta.IsStale);
+
+        // Evaluation parity: a dropped chapter's paths no longer match, the kept chapter's
+        // path still matches its own entry, on both transforms.
+        Assert.Equal(
+            OriginalAliasStatus.NoMatch,
+            removedByDelta.FindSameOrAliasPath(oldRow, excludedChapterId: null).Status
+        );
+        Assert.Equal(
+            removedByFilter.FindSameOrAliasPath(chapter6Path, excludedChapterId: null).Status,
+            removedByDelta.FindSameOrAliasPath(chapter6Path, excludedChapterId: null).Status
+        );
+        OriginalAliasResult keptMatch = removedByDelta.FindSameOrAliasPath(
+            chapter7Path,
+            excludedChapterId: null
+        );
+        Assert.Equal(OriginalAliasStatus.Match, keptMatch.Status);
+        Assert.Equal(7, keptMatch.MatchedEntry!.ChapterId);
+
+        // An unusable snapshot refuses the delta loop instead of silently rebuilding: the
+        // production call sites turn that refusal into a fail-closed refuse/abort.
+        OriginalArchiveIndex unusable = withSeven.WithEntries(withSeven.Entries);
+        unusable.Invalidate();
+        OriginalArchiveIndex? refusedDelta = unusable.TryReplaceChapterEntries(5, []);
+        Assert.Null(refusedDelta);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void PerChapterAddDeltas_MatchWholeSetConcatFoldForMovedEntries()
+    {
+        string root = Path.Combine(
+            Path.GetTempPath(),
+            "original-index-move-fold-" + Guid.NewGuid().ToString("N")
+        );
+        Chapter chapter = CreateChapter(root, chapterId: 5, mangaId: 4, title: "Series");
+        OriginalArchiveIndex reloaded = OriginalArchiveIndex.FromSingleChapter(chapter);
+        Assert.True(reloaded.IsComplete, reloaded.FailureReason);
+
+        // The mover's rollback loader folds the chapter targets moved so far into the reloaded
+        // target index. The moved entries belong to chapters absent from the reloaded index;
+        // the per-chapter delta fold must match the legacy whole-set concat rebuild.
+        OriginalArchiveEntry[] movedSoFar =
+        [
+            new OriginalArchiveEntry(42, Path.Combine(root, "Moved", "A.cbz")),
+            new OriginalArchiveEntry(43, Path.Combine(root, "Moved", "B.cbz")),
+        ];
+        OriginalArchiveIndex foldedByRebuild = reloaded.WithEntries(
+            reloaded.Entries.Concat(movedSoFar)
+        );
+        OriginalArchiveIndex? foldedByDelta = reloaded;
+        foreach (OriginalArchiveEntry moved in movedSoFar)
+        {
+            foldedByDelta = foldedByDelta?.TryAddChapterPaths(moved.ChapterId, [moved.Path]);
+            Assert.NotNull(foldedByDelta);
+        }
+
+        Assert.Equal(foldedByRebuild.Entries, foldedByDelta!.Entries);
+        Assert.Equal(
+            [
+                new OriginalArchiveEntry(5, Path.Combine(root, "Old", "Ch.cbz")),
+                new OriginalArchiveEntry(
+                    5,
+                    Path.Combine(root, ChapterArchivePath.Relative("Series", "Ch.cbz"))
+                ),
+                new OriginalArchiveEntry(42, Path.Combine(root, "Moved", "A.cbz")),
+                new OriginalArchiveEntry(43, Path.Combine(root, "Moved", "B.cbz")),
+            ],
+            foldedByDelta.Entries
+        );
+        // Each fold resolves only the newly added path and the kept entries reuse the
+        // snapshot's resolved data (the reported count is per delta call), while the whole-set
+        // rebuild re-resolves every entry.
+        Assert.Equal(1, foldedByDelta.ResolvedEntryPathCallCount);
+        Assert.Equal(
+            reloaded.Entries.Count + movedSoFar.Length,
+            foldedByRebuild.ResolvedEntryPathCallCount
+        );
+        Assert.Equal(reloaded.LibraryMutationVersions, foldedByDelta.LibraryMutationVersions);
+        Assert.True(foldedByDelta.IsComplete, foldedByDelta.FailureReason);
+        Assert.False(foldedByDelta.IsStale);
+
+        // The fold makes the moved targets visible exactly like the rebuild did.
+        OriginalAliasResult movedMatch = foldedByDelta.FindSameOrAliasPath(
+            Path.Combine(root, "Moved", "A.cbz"),
+            excludedChapterId: null
+        );
+        Assert.Equal(OriginalAliasStatus.Match, movedMatch.Status);
+        Assert.Equal(42, movedMatch.MatchedEntry!.ChapterId);
+        Assert.Equal(
+            OriginalAliasStatus.NoMatch,
+            reloaded
+                .FindSameOrAliasPath(Path.Combine(root, "Moved", "A.cbz"), excludedChapterId: null)
+                .Status
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public void VersionStaleSnapshot_AllEvaluatorsAndDeltaHelpersRefuseAndInvalidateFreshSucceeds()
     {
         string root = Path.Combine(

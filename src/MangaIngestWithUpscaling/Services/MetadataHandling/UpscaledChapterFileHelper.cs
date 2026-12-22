@@ -2090,10 +2090,19 @@ public static class UpscaledChapterFileHelper
             );
         }
 
+        // The loader below runs while the session's held library gate is held. A supplied
+        // protected snapshot that still validates against the current gate versions (complete,
+        // non-stale, version-current and root-covering) is exactly as current as a fresh load, so
+        // the session reuses it instead of rebuilding the whole library index per chapter; a
+        // stale, incomplete, unversioned, uncovered or invalid supplied snapshot falls through to
+        // the fresh loader (fail-closed reuse).
+        FreshOriginalArchiveIndexLoader? reusingLoader = freshOriginalsLoader is null
+            ? null
+            : BuildReusingFreshLoader(protectedOriginals, libraryRoots, freshOriginalsLoader);
         LibraryMutationSession? session = await LibraryMutationSession.TryAcquireAsync(
             libraryRoots,
             protectedOriginals,
-            freshOriginalsLoader,
+            reusingLoader,
             logger,
             cancellationToken
         );
@@ -2131,6 +2140,31 @@ public static class UpscaledChapterFileHelper
             knownBatch,
             out reason
         );
+
+    /// <summary>
+    ///     Wraps <paramref name="freshOriginalsLoader" /> so a caller-supplied protected snapshot
+    ///     is reused (zero database loads) whenever it still validates against the current gate
+    ///     versions and covers <paramref name="libraryRoots" />, and only otherwise is the full
+    ///     library index reloaded. The wrapper runs under the caller's held library mutation gate,
+    ///     so a stale snapshot is detected rather than trusted.
+    /// </summary>
+    private static FreshOriginalArchiveIndexLoader BuildReusingFreshLoader(
+        OriginalArchiveIndex? suppliedSnapshot,
+        IReadOnlyCollection<string> libraryRoots,
+        FreshOriginalArchiveIndexLoader freshOriginalsLoader
+    ) =>
+        async cancellationToken =>
+        {
+            if (
+                suppliedSnapshot is not null
+                && IsUsableVersionedIndex(suppliedSnapshot, libraryRoots, out _)
+            )
+            {
+                return suppliedSnapshot;
+            }
+
+            return await freshOriginalsLoader(cancellationToken).ConfigureAwait(false);
+        };
 
     private static void InvalidateMutationIndexes(
         OriginalArchiveIndex? evaluationIndex,

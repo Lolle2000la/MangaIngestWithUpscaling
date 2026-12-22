@@ -25,6 +25,7 @@ using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using MangaIngestWithUpscaling.Testing;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.ChangeTracking;
 using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Options;
 
@@ -305,6 +306,14 @@ public partial class LibraryIntegrityChecker(
             .Where(c => c.Manga!.Library!.Id == library.Id)
             .Select(c => c.Id)
             .ToListAsync(ct);
+        // Preload immutable chapter-graph snapshots in bounded id batches so the parallel
+        // workers never issue one tracked chapter load each. Each worker still creates a fresh
+        // context for its writes and required queries and validates the live row against its
+        // snapshot before writing; no tracked context is shared between workers.
+        Dictionary<int, Chapter> chapterSnapshots = await LoadChapterSnapshotsByIdsAsync(
+            chapterIds,
+            ct
+        );
         int anyChange = mergeRecoveryChanged || legacyPartialsChanged ? 1 : 0;
 
         var parallelOptions = new ParallelOptions
@@ -315,7 +324,8 @@ public partial class LibraryIntegrityChecker(
 
         await Parallel.ForEachAsync(chapterIds, parallelOptions, async (chapterId, token) =>
         {
-            bool changed = await ProcessChapterByIdAsync(chapterId, token, scanCache);
+            chapterSnapshots.TryGetValue(chapterId, out Chapter? chapterSnapshot);
+            bool changed = await ProcessChapterByIdAsync(chapterSnapshot, token, scanCache);
             if (changed)
             {
                 Interlocked.Exchange(ref anyChange, 1);
@@ -467,6 +477,14 @@ public partial class LibraryIntegrityChecker(
             .Where(c => c.MangaId == manga.Id)
             .Select(c => c.Id)
             .ToListAsync(ct);
+        // Preload immutable chapter-graph snapshots in bounded id batches so the parallel
+        // workers never issue one tracked chapter load each. Each worker still creates a fresh
+        // context for its writes and required queries and validates the live row against its
+        // snapshot before writing; no tracked context is shared between workers.
+        Dictionary<int, Chapter> chapterSnapshots = await LoadChapterSnapshotsByIdsAsync(
+            chapterIds,
+            ct
+        );
         int anyChange = mergeRecoveryChanged ? 1 : 0;
         var parallelOptions = new ParallelOptions
         {
@@ -476,7 +494,8 @@ public partial class LibraryIntegrityChecker(
 
         await Parallel.ForEachAsync(chapterIds, parallelOptions, async (chapterId, token) =>
         {
-            bool changed = await ProcessChapterByIdAsync(chapterId, token, scanCache);
+            chapterSnapshots.TryGetValue(chapterId, out Chapter? chapterSnapshot);
+            bool changed = await ProcessChapterByIdAsync(chapterSnapshot, token, scanCache);
             if (changed)
             {
                 Interlocked.Exchange(ref anyChange, 1);
@@ -3249,7 +3268,8 @@ public partial class LibraryIntegrityChecker(
                         chapter.Manga,
                         logger,
                         cancellationToken,
-                        scanCache
+                        scanCache,
+                        library: library
                     )
                     : Array.Empty<string>();
 
@@ -3726,7 +3746,8 @@ public partial class LibraryIntegrityChecker(
         Chapter chapter,
         CancellationToken? cancellationToken = null,
         LibraryScanCache? scanCache = null,
-        ChapterArchiveInspectionSlot? inspectionSlot = null
+        ChapterArchiveInspectionSlot? inspectionSlot = null,
+        ChapterRowGuard? rowGuard = null
     )
     {
         CancellationToken ct = cancellationToken ?? CancellationToken.None;
@@ -3736,7 +3757,8 @@ public partial class LibraryIntegrityChecker(
             chapter.Manga,
             logger,
             ct,
-            scanCache
+            scanCache,
+            library: library
         );
 
         var (originalOutcome, originalChanged) = await ReconcileChapterOriginalFileAsync(
@@ -3751,7 +3773,8 @@ public partial class LibraryIntegrityChecker(
             uniqueFileNameMatch: false,
             associationConfident: true,
             scanCache,
-            ct
+            ct,
+            rowGuard
         );
 
         if (originalOutcome == OriginalFileOutcome.Ambiguous)
@@ -4053,7 +4076,8 @@ public partial class LibraryIntegrityChecker(
         bool uniqueFileNameMatch,
         bool associationConfident,
         LibraryScanCache? scanCache,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        ChapterRowGuard? rowGuard = null
     )
     {
         string notRoot = library.NotUpscaledLibraryPath;
@@ -4842,7 +4866,12 @@ public partial class LibraryIntegrityChecker(
                 rowEpoch.Batch.MarkMutationStarting();
                 try
                 {
-                    await context.SaveChangesAsync(cancellationToken);
+                    await PersistChapterMutationsAsync(
+                        context,
+                        chapter,
+                        rowGuard,
+                        cancellationToken
+                    );
                 }
                 catch
                 {
@@ -5255,7 +5284,8 @@ public partial class LibraryIntegrityChecker(
         Chapter chapter,
         CancellationToken? cancellationToken = null,
         LibraryScanCache? scanCache = null,
-        ArchiveInspection? originalInspection = null
+        ArchiveInspection? originalInspection = null,
+        ChapterRowGuard? rowGuard = null
     )
     {
         CancellationToken ct = cancellationToken ?? CancellationToken.None;
@@ -5265,7 +5295,14 @@ public partial class LibraryIntegrityChecker(
             : library.UpscaledLibraryPath;
         IReadOnlyCollection<string> mangaTitles =
             library != null
-                ? await GetOwnedSeriesTitlesAsync(context, chapter.Manga!, logger, ct, scanCache)
+                ? await GetOwnedSeriesTitlesAsync(
+                    context,
+                    chapter.Manga!,
+                    logger,
+                    ct,
+                    scanCache,
+                    library: library
+                )
                 : [chapter.Manga?.PrimaryTitle ?? string.Empty];
         string canonicalRelative =
             library != null
@@ -5292,7 +5329,8 @@ public partial class LibraryIntegrityChecker(
                             canonicalPath!,
                             mangaTitles,
                             scanCache,
-                            ct
+                            ct,
+                            rowGuard
                         );
                     if (alternateOutcome == AlternateUpscaleOutcome.Relocated)
                     {
@@ -5342,7 +5380,8 @@ public partial class LibraryIntegrityChecker(
                 chapter,
                 canonicalRelative,
                 scanCache,
-                ct
+                ct,
+                rowGuard
             );
 
             return await CheckUpscaledArchiveValidity(
@@ -5350,7 +5389,8 @@ public partial class LibraryIntegrityChecker(
                 chapter,
                 ct,
                 scanCache,
-                originalInspection
+                originalInspection,
+                rowGuard
             );
         }
         else
@@ -5363,14 +5403,16 @@ public partial class LibraryIntegrityChecker(
                     chapter,
                     canonicalRelative,
                     scanCache,
-                    ct
+                    ct,
+                    rowGuard
                 );
                 return await CheckUpscaledArchiveValidity(
                     context,
                     chapter,
                     ct,
                     scanCache,
-                    originalInspection
+                    originalInspection,
+                    rowGuard
                 );
             }
 
@@ -5383,7 +5425,8 @@ public partial class LibraryIntegrityChecker(
                     canonicalPath!,
                     mangaTitles,
                     scanCache,
-                    ct
+                    ct,
+                    rowGuard
                 );
                 if (alternateOutcome == AlternateUpscaleOutcome.Relocated)
                 {
@@ -5421,7 +5464,7 @@ public partial class LibraryIntegrityChecker(
                 chapter.Manga?.PrimaryTitle
             );
             chapter.IsUpscaled = false;
-            await context.SaveChangesAsync(ct);
+            await PersistChapterMutationsAsync(context, chapter, rowGuard, ct);
             return IntegrityCheckResult.Missing;
         }
     }
@@ -5442,7 +5485,8 @@ public partial class LibraryIntegrityChecker(
         Chapter chapter,
         string canonicalRelative,
         LibraryScanCache? scanCache,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        ChapterRowGuard? rowGuard = null
     )
     {
         if (
@@ -5565,7 +5609,7 @@ public partial class LibraryIntegrityChecker(
             rebindEpoch.Batch.MarkMutationStarting();
             try
             {
-                await context.SaveChangesAsync(cancellationToken);
+                await PersistChapterMutationsAsync(context, chapter, rowGuard, cancellationToken);
             }
             catch
             {
@@ -5598,7 +5642,8 @@ public partial class LibraryIntegrityChecker(
         string canonicalPath,
         IReadOnlyCollection<string> mangaTitles,
         LibraryScanCache? scanCache,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        ChapterRowGuard? rowGuard = null
     )
     {
         string? upscaledRoot = chapter.Manga.Library.UpscaledLibraryPath;
@@ -6003,7 +6048,7 @@ public partial class LibraryIntegrityChecker(
             rowEpoch.Batch.MarkMutationStarting();
             try
             {
-                await context.SaveChangesAsync(cancellationToken);
+                await PersistChapterMutationsAsync(context, chapter, rowGuard, cancellationToken);
             }
             catch
             {
@@ -6064,7 +6109,8 @@ public partial class LibraryIntegrityChecker(
         Chapter chapter,
         CancellationToken? cancellationToken = null,
         LibraryScanCache? scanCache = null,
-        ArchiveInspection? originalInspection = null
+        ArchiveInspection? originalInspection = null,
+        ChapterRowGuard? rowGuard = null
     )
     {
         try
@@ -6078,7 +6124,12 @@ public partial class LibraryIntegrityChecker(
                     chapter.Manga.PrimaryTitle
                 );
                 chapter.IsUpscaled = false;
-                await context.SaveChangesAsync(cancellationToken ?? CancellationToken.None);
+                await PersistChapterMutationsAsync(
+                    context,
+                    chapter,
+                    rowGuard,
+                    cancellationToken ?? CancellationToken.None
+                );
                 return IntegrityCheckResult.Missing;
             }
 
@@ -6093,7 +6144,12 @@ public partial class LibraryIntegrityChecker(
                         chapter.Manga.PrimaryTitle
                     );
                     chapter.IsUpscaled = false;
-                    await context.SaveChangesAsync(cancellationToken ?? CancellationToken.None);
+                    await PersistChapterMutationsAsync(
+                        context,
+                        chapter,
+                        rowGuard,
+                        cancellationToken ?? CancellationToken.None
+                    );
                     return IntegrityCheckResult.Missing;
                 }
 
@@ -6275,7 +6331,12 @@ public partial class LibraryIntegrityChecker(
                     chapter.Manga?.PrimaryTitle
                 );
                 chapter.IsUpscaled = true;
-                await context.SaveChangesAsync(cancellationToken ?? CancellationToken.None);
+                await PersistChapterMutationsAsync(
+                    context,
+                    chapter,
+                    rowGuard,
+                    cancellationToken ?? CancellationToken.None
+                );
                 return IntegrityCheckResult.Corrected;
             }
             else
@@ -6446,7 +6507,12 @@ public partial class LibraryIntegrityChecker(
                     if (!chapter.IsUpscaled)
                     {
                         chapter.IsUpscaled = true;
-                        await context.SaveChangesAsync(cancellationToken ?? CancellationToken.None);
+                        await PersistChapterMutationsAsync(
+                            context,
+                            chapter,
+                            rowGuard,
+                            cancellationToken ?? CancellationToken.None
+                        );
                         return IntegrityCheckResult.Corrected;
                     }
 
@@ -6540,7 +6606,12 @@ public partial class LibraryIntegrityChecker(
                 if (chapter.IsUpscaled)
                 {
                     chapter.IsUpscaled = false;
-                    await context.SaveChangesAsync(cancellationToken ?? CancellationToken.None);
+                    await PersistChapterMutationsAsync(
+                        context,
+                        chapter,
+                        rowGuard,
+                        cancellationToken ?? CancellationToken.None
+                    );
                 }
 
                 return IntegrityCheckResult.Invalid;
@@ -6575,31 +6646,47 @@ public partial class LibraryIntegrityChecker(
             cancellationToken
         );
 
-        // Load the chapter with minimal required relationships for logging and repair decisions
-        var chapter = await context
-            .Chapters.Include(c => c.Manga)
-                .ThenInclude(m => m.Library)
-                    .ThenInclude(l => l.UpscalerProfile)
-            .Include(c => c.Manga)
-                .ThenInclude(m => m.UpscalerProfilePreference)
-            .Include(c => c.UpscalerProfile)
+        // Load the chapter graph as a detached snapshot (same includes as the batch preload) so
+        // the checks and the validated write path share one shape.
+        Chapter? chapterSnapshot = await WithIntegrityChapterGraph(context.Chapters.AsNoTracking())
             .FirstOrDefaultAsync(c => c.Id == chapterId, cancellationToken);
 
-        if (chapter == null)
+        return await ProcessChapterByIdAsync(chapterSnapshot, cancellationToken, scanCache);
+    }
+
+    // Process a single chapter from its preloaded snapshot. The snapshot graph is owned by this
+    // worker and is never tracked; the fresh per-worker context serves only the checks' required
+    // queries and the validated writes, and a tracked DbContext is never shared between parallel
+    // workers. Before any mutation is persisted the live row is re-loaded and validated against
+    // the pristine snapshot state, so a concurrent change is never overwritten.
+    internal async Task<bool> ProcessChapterByIdAsync(
+        Chapter? chapterSnapshot,
+        CancellationToken cancellationToken,
+        LibraryScanCache? scanCache = null
+    )
+    {
+        if (chapterSnapshot == null)
         {
             // Nothing to do; treat as no changes
             return false;
         }
+
+        await using ApplicationDbContext context = await dbContextFactory.CreateDbContextAsync(
+            cancellationToken
+        );
+
+        ChapterRowGuard rowGuard = ChapterRowGuard.Capture(chapterSnapshot);
 
         try
         {
             var chapterInspections = new ChapterArchiveInspectionSlot();
             IntegrityCheckResult origIntegrity = await CheckOriginalIntegrity(
                 context,
-                chapter,
+                chapterSnapshot,
                 cancellationToken,
                 scanCache,
-                chapterInspections
+                chapterInspections,
+                rowGuard
             );
             var upscaledIntegrity = IntegrityCheckResult.Ok;
             if (
@@ -6610,15 +6697,18 @@ public partial class LibraryIntegrityChecker(
             {
                 upscaledIntegrity = await CheckUpscaledIntegrity(
                     context,
-                    chapter,
+                    chapterSnapshot,
                     cancellationToken,
                     scanCache,
-                    chapterInspections.Original
+                    chapterInspections.Original,
+                    rowGuard
                 );
             }
 
-            return origIntegrity != IntegrityCheckResult.Ok
-                || upscaledIntegrity != IntegrityCheckResult.Ok;
+            return (
+                origIntegrity != IntegrityCheckResult.Ok
+                || upscaledIntegrity != IntegrityCheckResult.Ok
+            );
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -6629,9 +6719,160 @@ public partial class LibraryIntegrityChecker(
             logger.LogError(
                 ex,
                 "An error occurred while checking integrity of chapter {chapterId}.",
-                chapterId
+                chapterSnapshot.Id
             );
             return true; // conservative: treat as needing attention
+        }
+    }
+
+    /// <summary>Number of chapter ids loaded per snapshot batch during an integrity scan.</summary>
+    private const int ChapterSnapshotBatchSize = 128;
+
+    /// <summary>
+    /// Applies the chapter graph includes that the per-chapter integrity load used, so preloaded
+    /// snapshots and single-chapter loads expose identical data to the checks.
+    /// </summary>
+    private static IQueryable<Chapter> WithIntegrityChapterGraph(IQueryable<Chapter> query) =>
+        query
+            .Include(c => c.Manga)
+                .ThenInclude(m => m.Library)
+                    .ThenInclude(l => l.UpscalerProfile)
+            .Include(c => c.Manga)
+                .ThenInclude(m => m.UpscalerProfilePreference)
+            .Include(c => c.UpscalerProfile);
+
+    /// <summary>
+    /// Preloads the chapter graphs for <paramref name="chapterIds" /> as detached AsNoTracking
+    /// snapshots in bounded id batches. Each snapshot is owned by one parallel worker, which
+    /// reads from it and validates the live row against it before writing.
+    /// </summary>
+    private async Task<Dictionary<int, Chapter>> LoadChapterSnapshotsByIdsAsync(
+        List<int> chapterIds,
+        CancellationToken cancellationToken
+    )
+    {
+        Dictionary<int, Chapter> snapshots = new(chapterIds.Count);
+        for (
+            int batchStart = 0;
+            batchStart < chapterIds.Count;
+            batchStart += ChapterSnapshotBatchSize
+        )
+        {
+            List<int> idBatch = chapterIds.GetRange(
+                batchStart,
+                Math.Min(ChapterSnapshotBatchSize, chapterIds.Count - batchStart)
+            );
+            List<Chapter> batch = await WithIntegrityChapterGraph(dbContext.Chapters.AsNoTracking())
+                .Where(c => idBatch.Contains(c.Id))
+                .ToListAsync(cancellationToken);
+            foreach (Chapter snapshot in batch)
+            {
+                snapshots[snapshot.Id] = snapshot;
+            }
+        }
+
+        return snapshots;
+    }
+
+    /// <summary>
+    /// Persists the chapter-row mutations a snapshot-mode worker accumulated on its detached
+    /// graph. The fresh per-worker context is used only here and for the checks' required
+    /// queries: the row is re-loaded fresh for every persist, validated against the guard
+    /// advanced by this worker's last committed write and only then written, so a concurrent
+    /// change between persists is never overwritten. A null guard means the chapter is
+    /// tracked by the caller's context (single-chapter scan paths), which keeps the plain save.
+    /// </summary>
+    internal async Task PersistChapterMutationsAsync(
+        ApplicationDbContext context,
+        Chapter chapter,
+        ChapterRowGuard? rowGuard,
+        CancellationToken cancellationToken
+    )
+    {
+        if (rowGuard is null)
+        {
+            await context.SaveChangesAsync(cancellationToken);
+            return;
+        }
+
+        // Drop any previously tracked copy of this row first: EF identity resolution would
+        // otherwise return that stale instance on a later persist and the guard would compare
+        // against this worker's own last save instead of the live database row.
+        foreach (
+            EntityEntry<Chapter> tracked in context
+                .ChangeTracker.Entries<Chapter>()
+                .Where(entry => entry.Entity.Id == chapter.Id)
+                .ToList()
+        )
+        {
+            tracked.State = EntityState.Detached;
+        }
+
+        Chapter? row = await context.Chapters.FirstOrDefaultAsync(
+            c => c.Id == chapter.Id,
+            cancellationToken
+        );
+        if (row == null)
+        {
+            string removed =
+                $"Refusing to persist integrity changes for chapter {chapter.Id}: the row was removed after the scan snapshot was loaded.";
+            logger.LogWarning("{Message}", removed);
+            throw new InvalidOperationException(removed);
+        }
+
+        if (!rowGuard.Matches(row))
+        {
+            string changed =
+                $"Refusing to persist integrity changes for chapter {chapter.Id}: the row changed since the scan snapshot was loaded (current RelativePath '{row.RelativePath}').";
+            logger.LogWarning("{Message}", changed);
+            throw new InvalidOperationException(changed);
+        }
+
+        row.RelativePath = chapter.RelativePath;
+        row.IsUpscaled = chapter.IsUpscaled;
+        row.UpscalerProfileId = chapter.UpscalerProfileId;
+        await context.SaveChangesAsync(cancellationToken);
+        rowGuard.Commit(chapter);
+    }
+
+    /// <summary>
+    /// Pristine scalar state of one chapter row, captured from its AsNoTracking scan snapshot
+    /// before any integrity check runs. A snapshot-mode worker validates the live row against
+    /// this state before persisting its mutations, so a concurrent change is never overwritten;
+    /// after a successful write the guard advances to the values this worker committed, so later
+    /// writes by the same worker still validate against the state they last saw.
+    /// </summary>
+    internal sealed class ChapterRowGuard
+    {
+        private readonly int _mangaId;
+        private readonly string _fileName;
+        private string _relativePath;
+        private bool _isUpscaled;
+        private int? _upscalerProfileId;
+
+        private ChapterRowGuard(Chapter chapter)
+        {
+            _mangaId = chapter.MangaId;
+            _fileName = chapter.FileName;
+            _relativePath = chapter.RelativePath;
+            _isUpscaled = chapter.IsUpscaled;
+            _upscalerProfileId = chapter.UpscalerProfileId;
+        }
+
+        public static ChapterRowGuard Capture(Chapter chapter) => new(chapter);
+
+        public bool Matches(Chapter row) =>
+            row.MangaId == _mangaId
+            && string.Equals(row.FileName, _fileName, StringComparison.Ordinal)
+            && string.Equals(row.RelativePath, _relativePath, StringComparison.Ordinal)
+            && row.IsUpscaled == _isUpscaled
+            && row.UpscalerProfileId == _upscalerProfileId;
+
+        public void Commit(Chapter mutated)
+        {
+            _relativePath = mutated.RelativePath;
+            _isUpscaled = mutated.IsUpscaled;
+            _upscalerProfileId = mutated.UpscalerProfileId;
         }
     }
 
@@ -6935,7 +7176,8 @@ public partial class LibraryIntegrityChecker(
         ILogger logger,
         CancellationToken cancellationToken,
         LibraryScanCache? scanCache,
-        string? expectedTitle = null
+        string? expectedTitle = null,
+        Library? library = null
     )
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -6947,7 +7189,8 @@ public partial class LibraryIntegrityChecker(
                 context,
                 manga,
                 logger,
-                cancellationToken
+                cancellationToken,
+                library
             );
             if (!string.IsNullOrWhiteSpace(expectedTitle))
             {

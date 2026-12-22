@@ -1673,13 +1673,16 @@ public class ChapterMergeRevertServiceTests : IAsyncDisposable
                 TestContext.Current.CancellationToken
             );
 
-            // The parts are restored beside the merged archive the row points at.
+            // The parts are staged into a private sibling directory beside the merged archive
+            // the row points at; publishing stays deferred until the under-gate validation.
             await _mockChapterPartMerger
                 .Received(1)
                 .RestoreChapterPartsAsync(
                     mergedPath,
                     Arg.Any<List<OriginalChapterPart>>(),
-                    Path.Combine(root, title),
+                    Arg.Is<string>(directory =>
+                        Path.GetDirectoryName(directory) == Path.Combine(root, title)
+                    ),
                     Arg.Any<CancellationToken>()
                 );
         }
@@ -3619,24 +3622,15 @@ public class ChapterMergeRevertCornerCaseTests : IAsyncDisposable
             .Returns(ci =>
             {
                 string sourcePath = (string)ci.Args()[0]!;
+                string stagingDirectory = (string)ci.Args()[2]!;
                 if (string.Equals(sourcePath, mergedChapterPath, StringComparison.Ordinal))
                 {
-                    // Regular restore returns both parts to create Chapter entities
-                    return new List<FoundChapter>
-                    {
-                        new(
-                            "Chapter 5.1.cbz",
-                            "Chapter 5.1.cbz",
-                            ChapterStorageType.Cbz,
-                            testMetadata
-                        ),
-                        new(
-                            "Chapter 5.2.cbz",
-                            "Chapter 5.2.cbz",
-                            ChapterStorageType.Cbz,
-                            testMetadata2
-                        ),
-                    };
+                    // Regular restore returns both materialized parts to create Chapter entities
+                    return MaterializeRestoredParts(
+                        stagingDirectory,
+                        ("Chapter 5.1.cbz", testMetadata),
+                        ("Chapter 5.2.cbz", testMetadata2)
+                    );
                 }
 
                 if (string.Equals(sourcePath, upscaledMergedPath, StringComparison.Ordinal))
@@ -3780,43 +3774,24 @@ public class ChapterMergeRevertCornerCaseTests : IAsyncDisposable
             .Returns(ci =>
             {
                 string sourcePath = (string)ci.Args()[0]!;
+                string stagingDirectory = (string)ci.Args()[2]!;
                 if (string.Equals(sourcePath, upscaledMergedPath, StringComparison.Ordinal))
                 {
                     // Upscaled restore from merged upscaled file: return only two parts (simulate partial)
-                    return new List<FoundChapter>
-                    {
-                        new(
-                            "Chapter 6.1.cbz",
-                            "Chapter 6.1.cbz",
-                            ChapterStorageType.Cbz,
-                            testMetadata
-                        ),
-                        new(
-                            "Chapter 6.2.cbz",
-                            "Chapter 6.2.cbz",
-                            ChapterStorageType.Cbz,
-                            testMetadata2
-                        ),
-                    };
+                    return MaterializeRestoredParts(
+                        stagingDirectory,
+                        ("Chapter 6.1.cbz", testMetadata),
+                        ("Chapter 6.2.cbz", testMetadata2)
+                    );
                 }
 
                 // Regular restore from merged regular file: return all parts to create all Chapter entities
-                return new List<FoundChapter>
-                {
-                    new("Chapter 6.1.cbz", "Chapter 6.1.cbz", ChapterStorageType.Cbz, testMetadata),
-                    new(
-                        "Chapter 6.2.cbz",
-                        "Chapter 6.2.cbz",
-                        ChapterStorageType.Cbz,
-                        testMetadata2
-                    ),
-                    new(
-                        "Chapter 6.3.cbz",
-                        "Chapter 6.3.cbz",
-                        ChapterStorageType.Cbz,
-                        testMetadata3
-                    ),
-                };
+                return MaterializeRestoredParts(
+                    stagingDirectory,
+                    ("Chapter 6.1.cbz", testMetadata),
+                    ("Chapter 6.2.cbz", testMetadata2),
+                    ("Chapter 6.3.cbz", testMetadata3)
+                );
             });
 
         // Act
@@ -3946,14 +3921,15 @@ public class ChapterMergeRevertCornerCaseTests : IAsyncDisposable
             .Returns(ci =>
             {
                 string sourcePath = (string)ci.Args()[0]!;
+                string stagingDirectory = (string)ci.Args()[2]!;
                 if (string.Equals(sourcePath, mergedChapterPath, StringComparison.Ordinal))
                 {
-                    return new List<FoundChapter>
-                    {
-                        new("Chapter 7.1.cbz", "Chapter 7.1.cbz", ChapterStorageType.Cbz, md1),
-                        new("Chapter 7.2.cbz", "Chapter 7.2.cbz", ChapterStorageType.Cbz, md2),
-                        new("Chapter 7.3.cbz", "Chapter 7.3.cbz", ChapterStorageType.Cbz, md3),
-                    };
+                    return MaterializeRestoredParts(
+                        stagingDirectory,
+                        ("Chapter 7.1.cbz", md1),
+                        ("Chapter 7.2.cbz", md2),
+                        ("Chapter 7.3.cbz", md3)
+                    );
                 }
 
                 if (string.Equals(sourcePath, upscaledMergedPath, StringComparison.Ordinal))
@@ -4144,12 +4120,12 @@ public class ChapterMergeRevertCornerCaseTests : IAsyncDisposable
                 Arg.Any<string>(),
                 Arg.Any<CancellationToken>()
             )
-            .Returns(
-                new List<FoundChapter>
-                {
-                    new("Chapter 9.1.cbz", "Chapter 9.1.cbz", ChapterStorageType.Cbz, md1),
-                    new("Chapter 9.2.cbz", "Chapter 9.2.cbz", ChapterStorageType.Cbz, md2),
-                }
+            .Returns(ci =>
+                MaterializeRestoredParts(
+                    (string)ci.Args()[2]!,
+                    ("Chapter 9.1.cbz", md1),
+                    ("Chapter 9.2.cbz", md2)
+                )
             );
 
         // Act
@@ -4261,12 +4237,12 @@ public class ChapterMergeRevertCornerCaseTests : IAsyncDisposable
                 Arg.Any<string>(),
                 Arg.Any<CancellationToken>()
             )
-            .Returns(
-                new List<FoundChapter>
-                {
-                    new("Chapter 10.1.cbz", "Chapter 10.1.cbz", ChapterStorageType.Cbz, md1),
-                    new("Chapter 10.2.cbz", "Chapter 10.2.cbz", ChapterStorageType.Cbz, md2),
-                }
+            .Returns(ci =>
+                MaterializeRestoredParts(
+                    (string)ci.Args()[2]!,
+                    ("Chapter 10.1.cbz", md1),
+                    ("Chapter 10.2.cbz", md2)
+                )
             );
 
         // Act: First run should succeed
@@ -4391,13 +4367,14 @@ public class ChapterMergeRevertCornerCaseTests : IAsyncDisposable
             .Returns(ci =>
             {
                 string sourcePath = (string)ci.Args()[0]!;
+                string stagingDirectory = (string)ci.Args()[2]!;
                 if (string.Equals(sourcePath, mergedChapterPath, StringComparison.Ordinal))
                 {
-                    return new List<FoundChapter>
-                    {
-                        new("Chapter 11.1.cbz", "Chapter 11.1.cbz", ChapterStorageType.Cbz, md1),
-                        new("Chapter 11.2.cbz", "Chapter 11.2.cbz", ChapterStorageType.Cbz, md2),
-                    };
+                    return MaterializeRestoredParts(
+                        stagingDirectory,
+                        ("Chapter 11.1.cbz", md1),
+                        ("Chapter 11.2.cbz", md2)
+                    );
                 }
 
                 return new List<FoundChapter>();
@@ -4533,12 +4510,12 @@ public class ChapterMergeRevertCornerCaseTests : IAsyncDisposable
                 Arg.Any<string>(),
                 Arg.Any<CancellationToken>()
             )
-            .Returns(
-                new List<FoundChapter>
-                {
-                    new("Chapter 20.1.cbz", "Chapter 20.1.cbz", ChapterStorageType.Cbz, md1),
-                    new("Chapter 20.2.cbz", "Chapter 20.2.cbz", ChapterStorageType.Cbz, md2),
-                }
+            .Returns(ci =>
+                MaterializeRestoredParts(
+                    (string)ci.Args()[2]!,
+                    ("Chapter 20.1.cbz", md1),
+                    ("Chapter 20.2.cbz", md2)
+                )
             );
 
         // Act
@@ -4687,13 +4664,14 @@ public class ChapterMergeRevertCornerCaseTests : IAsyncDisposable
             .Returns(ci =>
             {
                 string src = (string)ci.Args()[0]!;
+                string stagingDirectory = (string)ci.Args()[2]!;
                 if (string.Equals(src, mergedChapterPath, StringComparison.Ordinal))
                 {
-                    return new List<FoundChapter>
-                    {
-                        new("Chapter 12.1.cbz", "Chapter 12.1.cbz", ChapterStorageType.Cbz, md1),
-                        new("Chapter 12.2.cbz", "Chapter 12.2.cbz", ChapterStorageType.Cbz, md2),
-                    };
+                    return MaterializeRestoredParts(
+                        stagingDirectory,
+                        ("Chapter 12.1.cbz", md1),
+                        ("Chapter 12.2.cbz", md2)
+                    );
                 }
 
                 return new List<FoundChapter>();
@@ -4728,6 +4706,22 @@ public class ChapterMergeRevertCornerCaseTests : IAsyncDisposable
         await taskQueue
             .DidNotReceive()
             .EnqueueAsync(Arg.Is<UpscaleTask>(t => t.ChapterId == partB2.Id));
+    }
+
+    private List<FoundChapter> MaterializeRestoredParts(
+        string stagingDirectory,
+        params (string FileName, ExtractedMetadata Metadata)[] parts
+    )
+    {
+        Directory.CreateDirectory(stagingDirectory);
+        var restored = new List<FoundChapter>(parts.Length);
+        foreach ((string fileName, ExtractedMetadata metadata) in parts)
+        {
+            CreateTestCbzFile(stagingDirectory, fileName, 1);
+            restored.Add(new FoundChapter(fileName, fileName, ChapterStorageType.Cbz, metadata));
+        }
+
+        return restored;
     }
 
     private Library CreateTestLibrary()

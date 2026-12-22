@@ -894,7 +894,9 @@ public class ArchiveMutationBoundaryMetadataTests : IDisposable
             "the published target's readback must run under the library gate"
         );
         Assert.Equal(0, observer.InlineWrites);
-        Assert.True(MutationGateTestSupport.Version([_tempDir]) > versionBefore);
+        // Exactly one publication for the one committed metadata rewrite: not merely "some"
+        // advance, which a double publish or an unrelated stray bump would also satisfy.
+        Assert.Equal(versionBefore + 1, MutationGateTestSupport.Version([_tempDir]));
         ComicInfoReadResult read = await _metadata.ReadComicInfoAsync(path);
         Assert.True(read.HasComicInfo);
         Assert.Equal("New Series", read.Metadata.Series);
@@ -977,8 +979,181 @@ public class ArchiveMutationBoundaryMetadataTests : IDisposable
         Assert.Empty(Directory.GetFiles(Path.GetDirectoryName(path)!, "*.tmp"));
     }
 
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task EnsureSeriesMetadataAsync_WithOwnedBatchAndFreshLoader_PublicationBetweenStagingAndPublish_ReloadsUnderGateAndFailsClosed()
+    {
+        // Phase C reload proof: a committed publication landing between staging and publish
+        // advances the library version, so the under-gate revalidation must see the stale
+        // baseline, reload it through the fresh loader under the held gate, and still fail
+        // closed on the target that changed underneath — without clobbering it, marking or
+        // publishing a second version.
+        string path = CreateCbz(
+            "StaleReload/Chapter 5.cbz",
+            new ExtractedMetadata("Old Series", "Chapter 5", "5")
+        );
+        byte[] before = await File.ReadAllBytesAsync(path, TestContext.Current.CancellationToken);
+        long versionBefore = MutationGateTestSupport.Version([_tempDir]);
+        int loaderCalls = 0;
+        FreshOriginalArchiveIndexLoader loader = _ =>
+        {
+            // A fresh snapshot per call: an invalidated instance is never reused across phases.
+            loaderCalls++;
+            return Task.FromResult(
+                OriginalArchiveIndex.FromEntries([], isComplete: true, libraryRoots: [_tempDir])
+            );
+        };
+        var service = new PublishingBetweenStagingService(_metadata, path, _tempDir);
+
+        MetadataEnsureResult result = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
+            service,
+            NullLogger.Instance,
+            path,
+            "New Series",
+            TestContext.Current.CancellationToken,
+            freshOriginalsLoader: loader,
+            libraryRoots: [_tempDir]
+        );
+
+        Assert.Equal(MetadataEnsureStatus.Failed, result.Status);
+        Assert.False(result.IsSatisfied);
+        Assert.Contains(
+            "changed between staging and publishing",
+            result.Reason,
+            StringComparison.Ordinal
+        );
+        // Phase A load + the under-gate reload the version change triggered: a boundary that
+        // revalidated the stale baseline instead of reloading would call the loader once.
+        Assert.Equal(2, loaderCalls);
+        // Only the hooked publication advanced the version: the refused operation marked
+        // nothing, so it published nothing on top of it.
+        Assert.Equal(versionBefore + 1, MutationGateTestSupport.Version([_tempDir]));
+        // The staged "New Series" rewrite never reached the target: the external append
+        // survived byte for byte beneath it, so the stale staged copy did not clobber the
+        // changed target.
+        byte[] after = await File.ReadAllBytesAsync(path, TestContext.Current.CancellationToken);
+        Assert.Equal(before.Length + "external-writer"u8.Length, after.Length);
+        Assert.Equal(before, after[..before.Length]);
+        Assert.Contains(
+            "external-writer",
+            await File.ReadAllTextAsync(path, TestContext.Current.CancellationToken)
+        );
+        Assert.Empty(Directory.GetFiles(Path.GetDirectoryName(path)!, "*.tmp"));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task EnsureSeriesMetadataAsync_WithLooseComicInfoXmlPath_UpdatesInPlaceAndPublishesExactlyOneVersion()
+    {
+        // A loose ComicInfo.xml is a supported metadata path but never stages (the real service
+        // returns null for it): the boundary must write it inline under the library gate,
+        // confirm it by readback and publish exactly one version for the rewrite.
+        string loosePath = Path.Combine(_tempDir, "LooseSeries", "ComicInfo.xml");
+        Directory.CreateDirectory(Path.GetDirectoryName(loosePath)!);
+        await File.WriteAllTextAsync(
+            loosePath,
+            """
+            <?xml version="1.0" encoding="utf-8"?>
+            <ComicInfo>
+                <Series>Old Series</Series>
+                <Title>Chapter 5</Title>
+                <Number>5</Number>
+            </ComicInfo>
+            """,
+            TestContext.Current.CancellationToken
+        );
+        long versionBefore = MutationGateTestSupport.Version([_tempDir]);
+
+        MetadataEnsureResult result = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
+            _metadata,
+            NullLogger.Instance,
+            loosePath,
+            "New Series",
+            TestContext.Current.CancellationToken,
+            protectedOriginals: CreateVersionedIndex(),
+            libraryRoots: [_tempDir]
+        );
+
+        Assert.Equal(MetadataEnsureStatus.Updated, result.Status);
+        Assert.True(result.IsSatisfied);
+        string text = await File.ReadAllTextAsync(loosePath, TestContext.Current.CancellationToken);
+        Assert.Contains("New Series", text);
+        Assert.Contains("Chapter 5", text);
+        Assert.Equal(versionBefore + 1, MutationGateTestSupport.Version([_tempDir]));
+        Assert.Empty(Directory.GetFiles(Path.GetDirectoryName(loosePath)!, "*.tmp"));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task EnsureSeriesMetadataAsync_WithNestedComicInfoEntry_WritesRootEntryAndLeavesNestedUntouched()
+    {
+        // ComicInfo.xml nested under a folder is invisible to the root-only entry lookup: the
+        // boundary reads empty metadata, overrides the series and stages a root entry, leaving
+        // the nested file exactly as it was.
+        string path = CreateCbzWithEntries(
+            "NestedSeries/Chapter 5.cbz",
+            ("001.jpg", [0xFF, 0xD8, 0xFF, 0xE0]),
+            (
+                "Meta/ComicInfo.xml",
+                Encoding.UTF8.GetBytes(
+                    "<ComicInfo><Series>Old Series</Series><Title>Chapter 5</Title><Number>5</Number></ComicInfo>"
+                )
+            )
+        );
+        long versionBefore = MutationGateTestSupport.Version([_tempDir]);
+
+        MetadataEnsureResult result = await ArchiveMutationBoundary.EnsureSeriesMetadataAsync(
+            _metadata,
+            NullLogger.Instance,
+            path,
+            "New Series",
+            TestContext.Current.CancellationToken,
+            protectedOriginals: CreateVersionedIndex(),
+            libraryRoots: [_tempDir]
+        );
+
+        Assert.Equal(MetadataEnsureStatus.Updated, result.Status);
+        Assert.True(result.IsSatisfied);
+        ComicInfoReadResult read = await _metadata.ReadComicInfoAsync(path);
+        Assert.True(read.HasComicInfo);
+        Assert.Equal("New Series", read.Metadata.Series);
+        using (ZipArchive archive = ZipFile.OpenRead(path))
+        {
+            Assert.NotNull(archive.GetEntry("ComicInfo.xml"));
+            ZipArchiveEntry? nestedEntry = archive.GetEntry("Meta/ComicInfo.xml");
+            Assert.NotNull(nestedEntry);
+            using Stream nestedStream = nestedEntry.Open();
+            Assert.Contains(
+                "Old Series",
+                new StreamReader(nestedStream).ReadToEnd(),
+                StringComparison.Ordinal
+            );
+        }
+
+        Assert.Equal(versionBefore + 1, MutationGateTestSupport.Version([_tempDir]));
+        Assert.Empty(Directory.GetFiles(Path.GetDirectoryName(path)!, "*.tmp"));
+    }
+
     private OriginalArchiveIndex CreateVersionedIndex() =>
         OriginalArchiveIndex.FromEntries([], libraryRoots: [_tempDir]);
+
+    private string CreateCbzWithEntries(
+        string relativePath,
+        params (string Name, byte[] Content)[] entries
+    )
+    {
+        string path = Path.Combine(_tempDir, relativePath);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        using FileStream stream = new(path, FileMode.CreateNew, FileAccess.Write);
+        using var archive = new ZipArchive(stream, ZipArchiveMode.Create);
+        foreach ((string name, byte[] content) in entries)
+        {
+            using Stream entryStream = archive.CreateEntry(name).Open();
+            entryStream.Write(content);
+        }
+
+        return path;
+    }
 
     private string CreateCbz(string relativePath, ExtractedMetadata metadata)
     {
@@ -1214,6 +1389,72 @@ public class ArchiveMutationBoundaryMetadataTests : IDisposable
                 metadata,
                 cancellationToken
             );
+            await File.AppendAllTextAsync(
+                targetPath,
+                "external-writer",
+                TestContext.Current.CancellationToken
+            );
+            return staged;
+        }
+
+        public Task<bool> PagesEqualAsync(string? file1, string? file2) =>
+            inner.PagesEqualAsync(file1, file2);
+
+        public Task<PageDifferenceResult> AnalyzePageDifferencesAsync(
+            string? originalFile,
+            string? upscaledFile
+        ) => inner.AnalyzePageDifferencesAsync(originalFile, upscaledFile);
+    }
+
+    /// <summary>
+    ///     Stages through the real service and then commits a publication-like library mutation
+    ///     against the same root (holding its batch only for the call), simulating another writer's
+    ///     epoch landing between staging and publish. That advances the published version, so the
+    ///     boundary's under-gate revalidation must detect the stale baseline and reload it.
+    /// </summary>
+    private sealed class PublishingBetweenStagingService(
+        MetadataHandlingService inner,
+        string targetPath,
+        string libraryRoot
+    ) : IMetadataHandlingService
+    {
+        public Task<ExtractedMetadata> GetSeriesAndTitleFromComicInfoAsync(string file) =>
+            inner.GetSeriesAndTitleFromComicInfoAsync(file);
+
+        public Task<ComicInfoReadResult> ReadComicInfoAsync(string file) =>
+            inner.ReadComicInfoAsync(file);
+
+        public Task WriteComicInfoAsync(string file, ExtractedMetadata metadata) =>
+            inner.WriteComicInfoAsync(file, metadata);
+
+        public Task WriteComicInfoAsync(ZipArchive archive, ExtractedMetadata metadata) =>
+            inner.WriteComicInfoAsync(archive, metadata);
+
+        public async Task<StagedComicInfoWrite?> TryStageComicInfoWriteAsync(
+            string file,
+            ExtractedMetadata metadata,
+            CancellationToken cancellationToken = default
+        )
+        {
+            StagedComicInfoWrite? staged = await inner.TryStageComicInfoWriteAsync(
+                file,
+                metadata,
+                cancellationToken
+            );
+            // The publish half targets the read after staging: stage a file, advance the root's
+            // published version through a real batch, and let the boundary's next step observe it.
+            using (
+                LibraryMutationBatch batch = await LibraryArchiveMutationGate.AcquireBatchAsync(
+                    [libraryRoot],
+                    cancellationToken
+                )
+            )
+            {
+                batch.MarkMutationStarting();
+                batch.PublishMutationVersion();
+            }
+
+            // And the target itself changed underneath: the boundary must fail closed.
             await File.AppendAllTextAsync(
                 targetPath,
                 "external-writer",

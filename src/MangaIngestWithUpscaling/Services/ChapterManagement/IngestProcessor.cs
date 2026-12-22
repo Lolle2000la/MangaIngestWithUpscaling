@@ -163,6 +163,13 @@ public partial class IngestProcessor(
         var processedChapterKeys =
             new HashSet<(string Series, string RelativePath, bool IsUpscaled)>();
 
+        // Operation-scoped validated snapshot reuse: every library mutation session this sweep
+        // acquires reuses (and settles) one snapshot per library instead of reloading the full
+        // original archive index per chapter and per source-preparation step. The workspace is
+        // explicitly passed down and dropped after a committed chapter-graph save so a snapshot
+        // captured before the save is never served for the changed rows.
+        var originalsWorkspace = new LibraryIndexWorkspace();
+
         foreach (string ingestPath in ingestPaths)
         {
             if (!Directory.Exists(ingestPath))
@@ -437,6 +444,7 @@ public partial class IngestProcessor(
                                     library,
                                     mergeSeriesDirectory,
                                     "merge output directory",
+                                    originalsWorkspace,
                                     cancellationToken
                                 )
                             )
@@ -1053,6 +1061,7 @@ public partial class IngestProcessor(
                         pci.IngestRootPath,
                         pci.UpscalerProfile,
                         upscalerProfileCache,
+                        originalsWorkspace,
                         cancellationToken
                     );
                     if (foundMatch != null)
@@ -1113,6 +1122,7 @@ public partial class IngestProcessor(
                                     );
                                     return Task.FromResult(true);
                                 },
+                                originalsWorkspace,
                                 cancellationToken
                             );
                         if (conversionOutcome == IngestSourceMutationOutcome.Refused)
@@ -1181,6 +1191,7 @@ public partial class IngestProcessor(
                                     );
                                     return true;
                                 },
+                                originalsWorkspace,
                                 cancellationToken
                             );
                         if (metadataOutcome == IngestSourceMutationOutcome.Refused)
@@ -1207,6 +1218,7 @@ public partial class IngestProcessor(
                                     Task.FromResult(
                                         cbzConverter.FixImageExtensionsInCbz(convertedChapterPath)
                                     ),
+                                originalsWorkspace,
                                 cancellationToken
                             );
                         if (extensionFixOutcome == IngestSourceMutationOutcome.Changed)
@@ -1260,6 +1272,7 @@ public partial class IngestProcessor(
                         await RejectPagelessArchiveAsync(
                             convertedChapterPath,
                             library,
+                            originalsWorkspace,
                             cancellationToken
                         );
                         continue;
@@ -1301,11 +1314,13 @@ public partial class IngestProcessor(
                     }
                 }
 
-                LibraryMutationSession? placementSession = await AcquireLibraryMutationSessionAsync(
-                    library,
-                    $"place original chapter '{renamedChapter.FileName}'",
-                    cancellationToken
-                );
+                OperationLibraryMutationSession? placementSession =
+                    await AcquireLibraryMutationSessionAsync(
+                        library,
+                        $"place original chapter '{renamedChapter.FileName}'",
+                        originalsWorkspace,
+                        cancellationToken
+                    );
                 if (placementSession is null)
                 {
                     logger.LogError(
@@ -1614,6 +1629,11 @@ public partial class IngestProcessor(
                 cancellationToken
             );
 
+            // The save committed new/changed chapter rows (and published their version), so a
+            // snapshot captured before it is not a valid view of the library any more: drop the
+            // slot instead of serving it; the next acquisition reloads fail-closed.
+            originalsWorkspace.Drop(OperationOriginalsSlot);
+
             // Only after the database changes persist may the merged ingest input parts be deleted.
             await DeletePendingIngestPartFilesAsync(
                 pendingIngestPartDeletions,
@@ -1680,7 +1700,12 @@ public partial class IngestProcessor(
         // Clean the ingest path of all empty directories recursively
         foreach (string ingestPath in ingestPaths)
         {
-            await DeleteEmptyIngestSubfoldersAsync(library, ingestPath, cancellationToken);
+            await DeleteEmptyIngestSubfoldersAsync(
+                library,
+                ingestPath,
+                originalsWorkspace,
+                cancellationToken
+            );
         }
     }
 
@@ -1913,6 +1938,7 @@ public partial class IngestProcessor(
     private async Task RejectPagelessArchiveAsync(
         string archivePath,
         Library library,
+        LibraryIndexWorkspace originalsWorkspace,
         CancellationToken cancellationToken
     )
     {
@@ -1932,9 +1958,10 @@ public partial class IngestProcessor(
                 return;
             }
 
-            LibraryMutationSession? session = await AcquireLibraryMutationSessionAsync(
+            OperationLibraryMutationSession? session = await AcquireLibraryMutationSessionAsync(
                 library,
                 $"reject pageless archive '{archivePath}'",
+                originalsWorkspace,
                 cancellationToken
             );
             if (session is null)
@@ -2121,6 +2148,7 @@ public partial class IngestProcessor(
         string ingestRootPath,
         UpscalerProfileJsonDto? upscalerProfileDto,
         Dictionary<UpscalerProfileJsonDto, UpscalerProfile> upscalerProfileCache,
+        LibraryIndexWorkspace originalsWorkspace,
         CancellationToken cancellationToken
     )
     {
@@ -2275,6 +2303,7 @@ public partial class IngestProcessor(
                             );
                             return true;
                         },
+                        originalsWorkspace,
                         cancellationToken
                     );
                 if (metadataOutcome == IngestSourceMutationOutcome.Refused)
@@ -2296,6 +2325,7 @@ public partial class IngestProcessor(
                         originalIsNewlyPlaced: true,
                         markBeforeMutation: needsExtensionFix,
                         _ => Task.FromResult(cbzConverter.FixImageExtensionsInCbz(cbzPath)),
+                        originalsWorkspace,
                         cancellationToken
                     );
                 if (extensionFixOutcome == IngestSourceMutationOutcome.Changed)
@@ -2352,10 +2382,11 @@ public partial class IngestProcessor(
                     }
                     else
                     {
-                        LibraryMutationSession? filterSession =
+                        OperationLibraryMutationSession? filterSession =
                             await AcquireLibraryMutationSessionAsync(
                                 library,
                                 $"filter ingest upscaled chapter '{renamedUpscaled.FileName}'",
+                                originalsWorkspace,
                                 cancellationToken
                             );
                         if (filterSession is null)
@@ -2526,11 +2557,13 @@ public partial class IngestProcessor(
             // which acquires its own library gate; holding a batch across it would deadlock.
             OriginalArchiveIndex? stagingIndex = null;
             bool stagedEntryPresent;
-            LibraryMutationSession? stagingSession = await AcquireLibraryMutationSessionAsync(
-                library,
-                $"stage ingest upscaled chapter '{renamedUpscaled.FileName}'",
-                cancellationToken
-            );
+            OperationLibraryMutationSession? stagingSession =
+                await AcquireLibraryMutationSessionAsync(
+                    library,
+                    $"stage ingest upscaled chapter '{renamedUpscaled.FileName}'",
+                    originalsWorkspace,
+                    cancellationToken
+                );
             if (stagingSession is null)
             {
                 logger.LogError(
@@ -2619,6 +2652,7 @@ public partial class IngestProcessor(
                     stagedPath,
                     cbzPath,
                     null,
+                    originalsWorkspace,
                     CancellationToken.None
                 );
                 return null;
@@ -2632,6 +2666,15 @@ public partial class IngestProcessor(
                 stagedPath
             );
 
+            LibraryRootSet stagingLibraryRoots = LibraryRootSet.Create(
+                LibraryMutationValidation.ConfiguredRoots(library)
+            );
+            FreshOriginalArchiveIndexLoader publishOriginalsLoader =
+                originalsWorkspace.CreateFreshLoaderAdapter(
+                    OperationOriginalsSlot,
+                    stagingLibraryRoots,
+                    ct => OriginalArchiveIndex.LoadForLibraryAsync(dbContext, library, ct)
+                );
             ArchivePublishRequest publishRequest = new(
                 stagedPath,
                 upscaleTargetPath,
@@ -2644,8 +2687,7 @@ public partial class IngestProcessor(
                             $"an existing target '{existingTarget}' was found while publishing ingest upscaled chapter '{originalUpscaled.FileName}'; preserving the existing target and staging the new output durably"
                         )
                     ),
-                FreshOriginalsLoader: ct =>
-                    OriginalArchiveIndex.LoadForLibraryAsync(dbContext, library, ct)
+                FreshOriginalsLoader: publishOriginalsLoader
             );
 
             UpscaledFileReconciliationResult publishResult =
@@ -2655,6 +2697,29 @@ public partial class IngestProcessor(
                     logger,
                     cancellationToken
                 );
+
+            if (publishResult.Status == UpscaledReconciliationStatus.Success)
+            {
+                // The publish boundary published +1 for the upscaled root. Settle the workspace
+                // snapshot against that exact publication so the following duplicate-cleanup
+                // session reuses it instead of reloading the library index. A failed settle drops
+                // the slot (next acquisition reloads fresh fail-closed).
+                bool settled = await originalsWorkspace.SettleAsync(
+                    OperationOriginalsSlot,
+                    LibraryRootSet.Create([library.UpscaledLibraryPath]),
+                    null,
+                    heldBatch: null,
+                    cancellationToken
+                );
+                if (!settled)
+                {
+                    logger.LogWarning(
+                        "Could not settle the ingest workspace snapshot after publishing upscaled chapter {FileName} to {TargetPath}; the next acquisition will reload the original archive index.",
+                        renamedUpscaled.FileName,
+                        upscaleTargetPath
+                    );
+                }
+            }
 
             bool targetPresent =
                 PathEntryExists(upscaleTargetPath)
@@ -2681,6 +2746,7 @@ public partial class IngestProcessor(
                     sourceDuplicateSnapshot,
                     renamedUpscaled.FileName,
                     ingestRootPath,
+                    originalsWorkspace,
                     cancellationToken
                 );
 
@@ -2727,6 +2793,7 @@ public partial class IngestProcessor(
                 stagedPath,
                 cbzPath,
                 upscaleTargetPath,
+                originalsWorkspace,
                 CancellationToken.None
             );
             return null;
@@ -2740,6 +2807,7 @@ public partial class IngestProcessor(
                     stagedPath,
                     cbzPath,
                     upscaleTargetPath,
+                    originalsWorkspace,
                     CancellationToken.None
                 );
             }
@@ -2761,6 +2829,7 @@ public partial class IngestProcessor(
                     stagedPath,
                     cbzPath,
                     upscaleTargetPath,
+                    originalsWorkspace,
                     CancellationToken.None
                 );
             }
@@ -2801,7 +2870,7 @@ public partial class IngestProcessor(
     /// directory entries, and byte-identical. Any other state (including a non-identical or
     /// symlinked source) returns null and is never treated as disposable.
     /// </summary>
-    private static SourceDuplicateSnapshot? CaptureSourceDuplicateSnapshot(
+    internal static SourceDuplicateSnapshot? CaptureSourceDuplicateSnapshot(
         string sourcePath,
         string stagedPath
     )
@@ -2842,7 +2911,7 @@ public partial class IngestProcessor(
     /// original archive index and the owning library root, and the boundary marks/versions the
     /// verified quarantine-delete protocol.
     /// </summary>
-    private async Task RemoveVerifiedDuplicateIngestSourceAsync(
+    internal async Task RemoveVerifiedDuplicateIngestSourceAsync(
         Library library,
         string sourcePath,
         string targetPath,
@@ -2850,6 +2919,7 @@ public partial class IngestProcessor(
         SourceDuplicateSnapshot? snapshot,
         string chapterFileName,
         string ingestRootPath,
+        LibraryIndexWorkspace originalsWorkspace,
         CancellationToken cancellationToken
     )
     {
@@ -2921,21 +2991,31 @@ public partial class IngestProcessor(
             }
 
             string?[] libraryRoots = LibraryMutationValidation.ConfiguredRoots(library);
+            LibraryRootSet libraryRootSet = LibraryRootSet.Create(libraryRoots);
             string?[] sessionRoots = libraryRoots
                 .Concat([owningIngestRoot])
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToArray();
-            LibraryMutationSession? session = await LibraryMutationSession.TryAcquireAsync(
-                sessionRoots,
-                snapshot: null,
+            OperationLibraryMutationSession? session = await AcquireLibraryMutationSessionAsync(
+                library,
+                $"clean verified duplicate ingest source '{sourcePath}'",
+                originalsWorkspace,
+                cancellationToken,
+                sessionRoots: sessionRoots,
                 freshOriginalsLoader: async ct =>
                 {
-                    OriginalArchiveIndex libraryIndex = await OriginalArchiveIndex
-                        .LoadForLibraryAsync(dbContext, library, ct)
+                    OriginalArchiveIndex? libraryIndex = await originalsWorkspace
+                        .GetOrLoadAsync(
+                            OperationOriginalsSlot,
+                            libraryRootSet,
+                            token =>
+                                OriginalArchiveIndex.LoadForLibraryAsync(dbContext, library, token),
+                            ct
+                        )
                         .ConfigureAwait(false);
-                    if (!libraryIndex.IsComplete)
+                    if (libraryIndex is null || !libraryIndex.IsComplete)
                     {
-                        return libraryIndex;
+                        return libraryIndex!;
                     }
 
                     OriginalArchiveIndex ingestRootIndex = OriginalArchiveIndex.FromEntries(
@@ -2948,9 +3028,7 @@ public partial class IngestProcessor(
                         ingestRootIndex,
                         [owningIngestRoot]
                     );
-                },
-                logger,
-                cancellationToken
+                }
             );
             if (session is null)
             {
@@ -3161,6 +3239,7 @@ public partial class IngestProcessor(
         string stagedPath,
         string sourcePath,
         string targetPath,
+        LibraryIndexWorkspace originalsWorkspace,
         CancellationToken cancellationToken
     )
     {
@@ -3189,6 +3268,7 @@ public partial class IngestProcessor(
                 stagedPath,
                 sourcePath,
                 targetPath,
+                originalsWorkspace,
                 cancellationToken
             );
             return;
@@ -3201,6 +3281,7 @@ public partial class IngestProcessor(
                 stagedPath,
                 sourcePath,
                 targetPath,
+                originalsWorkspace,
                 cancellationToken
             );
             return;
@@ -3217,6 +3298,7 @@ public partial class IngestProcessor(
                 recoveryPath,
                 sourcePath,
                 targetPath,
+                originalsWorkspace,
                 cancellationToken
             );
             if (!PathEntryEquals(recoveryPath, stagedPath))
@@ -3226,6 +3308,7 @@ public partial class IngestProcessor(
                     stagedPath,
                     sourcePath,
                     targetPath,
+                    originalsWorkspace,
                     cancellationToken
                 );
             }
@@ -3240,6 +3323,7 @@ public partial class IngestProcessor(
                 stagedPath,
                 sourcePath,
                 targetPath,
+                originalsWorkspace,
                 cancellationToken
             );
         }
@@ -3256,6 +3340,7 @@ public partial class IngestProcessor(
         string? stagedPath,
         string sourcePath,
         string? targetPath,
+        LibraryIndexWorkspace originalsWorkspace,
         CancellationToken cancellationToken
     )
     {
@@ -3324,6 +3409,7 @@ public partial class IngestProcessor(
                 stagedPath,
                 durableStagedPath,
                 overwrite: false,
+                originalsWorkspace,
                 cancellationToken
             );
             if (!moved)
@@ -3377,6 +3463,7 @@ public partial class IngestProcessor(
         string? stagedPath,
         string sourcePath,
         string? targetPath,
+        LibraryIndexWorkspace originalsWorkspace,
         CancellationToken cancellationToken
     )
     {
@@ -3387,6 +3474,7 @@ public partial class IngestProcessor(
                 stagedPath,
                 sourcePath,
                 targetPath,
+                originalsWorkspace,
                 cancellationToken
             );
             return;
@@ -3414,6 +3502,7 @@ public partial class IngestProcessor(
                 stagedPath,
                 sourcePath,
                 targetPath,
+                originalsWorkspace,
                 cancellationToken
             );
             return;
@@ -3426,6 +3515,7 @@ public partial class IngestProcessor(
                 stagedPath,
                 sourcePath,
                 overwrite: false,
+                originalsWorkspace,
                 cancellationToken
             );
             if (!moved)
@@ -3459,6 +3549,7 @@ public partial class IngestProcessor(
                     stagedPath,
                     sourcePath,
                     targetPath,
+                    originalsWorkspace,
                     cancellationToken
                 );
                 return;
@@ -3495,7 +3586,7 @@ public partial class IngestProcessor(
         }
     }
 
-    private sealed record SourceDuplicateSnapshot(
+    internal sealed record SourceDuplicateSnapshot(
         long Length,
         DateTime LastWriteTimeUtc,
         DateTime CreationTimeUtc
@@ -3546,6 +3637,7 @@ public partial class IngestProcessor(
         bool originalIsNewlyPlaced,
         bool markBeforeMutation,
         Func<CancellationToken, Task<bool>> mutation,
+        LibraryIndexWorkspace originalsWorkspace,
         CancellationToken cancellationToken
     )
     {
@@ -3562,9 +3654,10 @@ public partial class IngestProcessor(
                 : IngestSourceMutationOutcome.NoChange;
         }
 
-        LibraryMutationSession? session = await AcquireLibraryMutationSessionAsync(
+        OperationLibraryMutationSession? session = await AcquireLibraryMutationSessionAsync(
             library,
             operation,
+            originalsWorkspace,
             cancellationToken
         );
         if (session is null)
@@ -3681,23 +3774,39 @@ public partial class IngestProcessor(
         }
     }
 
+    /// <summary>Workspace slot key for the sweep's validated library original archive snapshot.</summary>
+    private const string OperationOriginalsSlot = "ingest-library-originals";
+
     /// <summary>
     ///     Acquires a library mutation session for every configured root of <paramref name="library" />
-    ///     and loads/validates a fresh complete versioned original archive index under that held gate.
-    ///     Returns null (after releasing the gate without bumping any version) on failure.
+    ///     (or <paramref name="sessionRoots" /> when supplied) and validates a complete versioned
+    ///     original archive index under that held gate, reusing the operation workspace snapshot
+    ///     when it is still current (fail-closed reload when stale, refusal when no valid snapshot
+    ///     can be obtained). Returns null (after releasing the gate without bumping any version) on
+    ///     failure. The returned wrapper publishes the marked mutation version while the gate is
+    ///     still held and settles the workspace snapshot against that exact +1 publication before
+    ///     releasing the gate.
     /// </summary>
-    private async Task<LibraryMutationSession?> AcquireLibraryMutationSessionAsync(
+    private async Task<OperationLibraryMutationSession?> AcquireLibraryMutationSessionAsync(
         Library library,
         string operation,
-        CancellationToken cancellationToken
+        LibraryIndexWorkspace workspace,
+        CancellationToken cancellationToken,
+        string?[]? sessionRoots = null,
+        FreshOriginalArchiveIndexLoader? freshOriginalsLoader = null
     )
     {
-        string?[] roots = LibraryMutationValidation.ConfiguredRoots(library);
+        string?[] configuredRoots = LibraryMutationValidation.ConfiguredRoots(library);
+        string?[] roots = sessionRoots ?? configuredRoots;
+        LibraryRootSet publishedRoots = LibraryRootSet.Create(configuredRoots);
+        FreshOriginalArchiveIndexLoader loader = freshOriginalsLoader
+            ?? workspace.CreateFreshLoaderAdapter(OperationOriginalsSlot, publishedRoots, ct =>
+                OriginalArchiveIndex.LoadForLibraryAsync(dbContext, library, ct)
+            );
         LibraryMutationSession? session = await LibraryMutationSession.TryAcquireAsync(
             roots,
             snapshot: null,
-            freshOriginalsLoader: ct =>
-                OriginalArchiveIndex.LoadForLibraryAsync(dbContext, library, ct),
+            freshOriginalsLoader: loader,
             logger,
             cancellationToken
         );
@@ -3707,9 +3816,91 @@ public partial class IngestProcessor(
                 "Could not acquire a validated library mutation session for {Operation}; the library roots are unchanged.",
                 operation
             );
+            return null;
         }
 
-        return session;
+        return new OperationLibraryMutationSession(session, workspace, publishedRoots, logger);
+    }
+
+    /// <summary>
+    ///     Wraps a <see cref="LibraryMutationSession" /> acquired for one step of the ingest sweep
+    ///     so its disposal publishes the marked mutation version while the library gate is still held
+    ///     and then settles the operation workspace snapshot against that exact publication. When the
+    ///     step never marked a mutation, disposal only releases the gate and the workspace slot stays
+    ///     current. A failed settlement drops the slot; the next acquisition reloads fresh.
+    /// </summary>
+    private sealed class OperationLibraryMutationSession : IAsyncDisposable, IDisposable
+    {
+        private readonly LibraryMutationSession _session;
+        private readonly LibraryIndexWorkspace _workspace;
+        private readonly LibraryRootSet _publishedRoots;
+        private readonly ILogger _logger;
+        private bool _disposed;
+
+        public OperationLibraryMutationSession(
+            LibraryMutationSession session,
+            LibraryIndexWorkspace workspace,
+            LibraryRootSet publishedRoots,
+            ILogger logger
+        )
+        {
+            _session = session;
+            _workspace = workspace;
+            _publishedRoots = publishedRoots;
+            _logger = logger;
+        }
+
+        public LibraryMutationBatch Batch => _session.Batch;
+
+        public OriginalArchiveIndex Index => _session.Index;
+
+        public IReadOnlyCollection<string?> LibraryRoots => _session.LibraryRoots;
+
+        public void MarkMutationStarting() => _session.MarkMutationStarting();
+
+        public async ValueTask DisposeAsync()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            try
+            {
+                if (_session.Batch.MutationStarted && !_session.Batch.MutationVersionPublished)
+                {
+                    _session.PublishMutationVersion();
+                }
+
+                if (_session.Batch.MutationVersionPublished)
+                {
+                    // Settlement runs under the still-held batch: the only allowed advance is the
+                    // +1 publication this session just made. Any deviation drops the slot.
+                    bool settled = await _workspace
+                        .SettleAsync(
+                            OperationOriginalsSlot,
+                            _publishedRoots,
+                            null,
+                            _session.Batch,
+                            CancellationToken.None
+                        )
+                        .ConfigureAwait(false);
+                    if (!settled)
+                    {
+                        _logger.LogWarning(
+                            "The ingest operation workspace snapshot could not be settled after publishing a library mutation; the next acquisition will reload the original archive index."
+                        );
+                    }
+                }
+            }
+            finally
+            {
+                _session.Dispose();
+            }
+        }
+
+        public void Dispose() => DisposeAsync().AsTask().GetAwaiter().GetResult();
     }
 
     /// <summary>
@@ -3767,6 +3958,7 @@ public partial class IngestProcessor(
         Library library,
         string directoryPath,
         string description,
+        LibraryIndexWorkspace originalsWorkspace,
         CancellationToken cancellationToken
     )
     {
@@ -3790,9 +3982,10 @@ public partial class IngestProcessor(
             return false;
         }
 
-        LibraryMutationSession? session = await AcquireLibraryMutationSessionAsync(
+        OperationLibraryMutationSession? session = await AcquireLibraryMutationSessionAsync(
             library,
             $"create {description} '{directoryPath}'",
+            originalsWorkspace,
             cancellationToken
         );
         if (session is null)
@@ -3831,12 +4024,14 @@ public partial class IngestProcessor(
         string sourcePath,
         string targetPath,
         bool overwrite,
+        LibraryIndexWorkspace originalsWorkspace,
         CancellationToken cancellationToken
     )
     {
-        LibraryMutationSession? session = await AcquireLibraryMutationSessionAsync(
+        OperationLibraryMutationSession? session = await AcquireLibraryMutationSessionAsync(
             library,
             $"recover ingest archive file '{sourcePath}' -> '{targetPath}'",
+            originalsWorkspace,
             cancellationToken
         );
         if (session is null)
@@ -3884,6 +4079,7 @@ public partial class IngestProcessor(
     private async Task DeleteEmptyIngestSubfoldersAsync(
         Library library,
         string ingestPath,
+        LibraryIndexWorkspace originalsWorkspace,
         CancellationToken cancellationToken
     )
     {
@@ -3924,9 +4120,10 @@ public partial class IngestProcessor(
             return;
         }
 
-        LibraryMutationSession? session = await AcquireLibraryMutationSessionAsync(
+        OperationLibraryMutationSession? session = await AcquireLibraryMutationSessionAsync(
             library,
             $"clean empty ingest subfolders under '{ingestPath}'",
+            originalsWorkspace,
             cancellationToken
         );
         if (session is null)

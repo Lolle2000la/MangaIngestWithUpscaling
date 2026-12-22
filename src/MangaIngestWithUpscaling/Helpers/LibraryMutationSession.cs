@@ -55,15 +55,23 @@ public sealed class LibraryMutationSession : IDisposable, IAsyncDisposable
 
     /// <summary>
     ///     Asynchronously acquires the library mutation batch for <paramref name="libraryRoots" />
-    ///     and validates a fresh complete versioned index under that held gate. Returns null (and
-    ///     releases the gate without bumping any version) when acquisition or validation fails closed.
+    ///     and validates a fresh complete versioned index under that held gate. When
+    ///     <paramref name="reuseValidatedSnapshot" /> is set, a supplied <paramref name="snapshot" />
+    ///     that already validates under the held gate (complete, non-stale, version-current and
+    ///     root-covering) is reused without invoking <paramref name="freshOriginalsLoader" />, while
+    ///     an invalid snapshot reloads through the loader when one is supplied. Without that opt-in
+    ///     the supplied loader is always invoked, so callers whose loader also re-reads library
+    ///     configuration (for example a cleared root) keep their fail-closed reload semantics.
+    ///     Returns null (and releases the gate without bumping any version) when acquisition or
+    ///     validation fails closed.
     /// </summary>
     public static async Task<LibraryMutationSession?> TryAcquireAsync(
         IEnumerable<string?> libraryRoots,
         OriginalArchiveIndex? snapshot,
         FreshOriginalArchiveIndexLoader? freshOriginalsLoader,
         ILogger? logger = null,
-        CancellationToken cancellationToken = default
+        CancellationToken cancellationToken = default,
+        bool reuseValidatedSnapshot = false
     )
     {
         ArgumentNullException.ThrowIfNull(libraryRoots);
@@ -78,7 +86,8 @@ public sealed class LibraryMutationSession : IDisposable, IAsyncDisposable
                 snapshot,
                 freshOriginalsLoader,
                 effectiveLogger,
-                cancellationToken
+                cancellationToken,
+                reuseValidatedSnapshot
             )
             .ConfigureAwait(false);
     }
@@ -255,9 +264,23 @@ public sealed class LibraryMutationSession : IDisposable, IAsyncDisposable
         OriginalArchiveIndex? snapshot,
         FreshOriginalArchiveIndexLoader? freshOriginalsLoader,
         ILogger logger,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        bool reuseValidatedSnapshot
     )
     {
+        // Opt-in reuse: a supplied snapshot that already validates under the held gate (complete,
+        // non-stale, version-current and root-covering) is as current as a fresh load, so reuse it
+        // instead of invoking the loader. A stale, incomplete, unversioned, uncovered or otherwise
+        // invalid snapshot falls through to the supplied loader so the reload stays fail-closed.
+        if (
+            reuseValidatedSnapshot
+            && snapshot is not null
+            && LibraryMutationValidation.TryValidateVersionedSnapshot(snapshot, roots, batch, out _)
+        )
+        {
+            return new LibraryMutationSession(batch, snapshot, roots);
+        }
+
         OriginalArchiveIndex? index = snapshot;
         if (freshOriginalsLoader is not null)
         {

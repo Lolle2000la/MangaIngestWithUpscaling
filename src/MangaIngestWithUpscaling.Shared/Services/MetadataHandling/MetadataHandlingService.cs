@@ -66,6 +66,34 @@ public class MetadataHandlingService(
     public static bool IsSupportedMetadataPath(string? path) =>
         IsArchivePath(path) || IsComicInfoXmlPath(path);
 
+    /// <summary>
+    ///     True when a ZIP entry is a chapter page: its entry name carries a supported image
+    ///     extension. This is the single page predicate shared by the archive readers and the
+    ///     integrity inspector, so their page-set answers cannot drift apart.
+    /// </summary>
+    public static bool IsChapterPageEntry(ZipArchiveEntry entry) =>
+        ImageConstants.IsSupportedImageExtension(Path.GetExtension(entry.FullName));
+
+    /// <summary>
+    ///     Parses a ComicInfo XML document into the series/title/number triple. This is the single
+    ///     ComicInfo parsing rule shared by the archive/loose readers and the integrity inspector:
+    ///     a null root or missing elements answer empty strings, never nulls.
+    /// </summary>
+    public static ExtractedMetadata ReadComicInfoMetadata(XDocument document)
+    {
+        ArgumentNullException.ThrowIfNull(document);
+        if (document.Root == null)
+        {
+            return EmptyMetadata;
+        }
+
+        return new ExtractedMetadata(
+            document.Root.Element("Series")?.Value ?? string.Empty,
+            document.Root.Element("Title")?.Value ?? string.Empty,
+            document.Root.Element("Number")?.Value ?? string.Empty
+        );
+    }
+
     public async Task<ExtractedMetadata> GetSeriesAndTitleFromComicInfoAsync(string file) =>
         (await ReadComicInfoAsync(file)).Metadata;
 
@@ -87,29 +115,15 @@ public class MetadataHandlingService(
             }
 
             await using Stream stream = await comicInfoEntry.OpenAsync();
-            return new ComicInfoReadResult(true, ReadMetadata(XDocument.Load(stream)));
+            return new ComicInfoReadResult(true, ReadComicInfoMetadata(XDocument.Load(stream)));
         }
 
         if (IsComicInfoXmlPath(file))
         {
-            return new ComicInfoReadResult(true, ReadMetadata(XDocument.Load(file)));
+            return new ComicInfoReadResult(true, ReadComicInfoMetadata(XDocument.Load(file)));
         }
 
         return new ComicInfoReadResult(false, EmptyMetadata);
-    }
-
-    private static ExtractedMetadata ReadMetadata(XDocument document)
-    {
-        if (document.Root == null)
-        {
-            return EmptyMetadata;
-        }
-
-        return new ExtractedMetadata(
-            document.Root.Element("Series")?.Value ?? string.Empty,
-            document.Root.Element("Title")?.Value ?? string.Empty,
-            document.Root.Element("Number")?.Value ?? string.Empty
-        );
     }
 
     /// <inheritdoc/>
@@ -130,11 +144,7 @@ public class MetadataHandlingService(
             {
                 await using ZipArchive archive1 = await ZipFile.OpenReadAsync(file1);
                 files1 = archive1
-                    .Entries.Where(e =>
-                        ImageConstants.IsSupportedImageExtension(
-                            Path.GetExtension(e.FullName).ToLowerInvariant()
-                        )
-                    )
+                    .Entries.Where(e => IsChapterPageEntry(e))
                     .Select(e => Path.GetFileNameWithoutExtension(e.FullName)) // upscaled images can have different formats
                     .OrderBy(e => e)
                     .ToList();
@@ -145,11 +155,7 @@ public class MetadataHandlingService(
             {
                 await using ZipArchive archive2 = await ZipFile.OpenReadAsync(file2);
                 files2 = archive2
-                    .Entries.Where(e =>
-                        ImageConstants.IsSupportedImageExtension(
-                            Path.GetExtension(e.FullName).ToLowerInvariant()
-                        )
-                    )
+                    .Entries.Where(e => IsChapterPageEntry(e))
                     .Select(e => Path.GetFileNameWithoutExtension(e.FullName))
                     .OrderBy(e => e)
                     .ToList();
@@ -216,11 +222,7 @@ public class MetadataHandlingService(
             {
                 await using ZipArchive originalArchive = await ZipFile.OpenReadAsync(originalFile);
                 originalPages = originalArchive
-                    .Entries.Where(e =>
-                        ImageConstants.IsSupportedImageExtension(
-                            Path.GetExtension(e.FullName).ToLowerInvariant()
-                        )
-                    )
+                    .Entries.Where(e => IsChapterPageEntry(e))
                     .Select(e => Path.GetFileNameWithoutExtension(e.FullName))
                     .OrderBy(e => e)
                     .ToList();
@@ -231,11 +233,7 @@ public class MetadataHandlingService(
             {
                 await using ZipArchive upscaledArchive = await ZipFile.OpenReadAsync(upscaledFile);
                 upscaledPages = upscaledArchive
-                    .Entries.Where(e =>
-                        ImageConstants.IsSupportedImageExtension(
-                            Path.GetExtension(e.FullName).ToLowerInvariant()
-                        )
-                    )
+                    .Entries.Where(e => IsChapterPageEntry(e))
                     .Select(e => Path.GetFileNameWithoutExtension(e.FullName))
                     .OrderBy(e => e)
                     .ToList();

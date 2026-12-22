@@ -1789,6 +1789,258 @@ public class ChapterMergeFixRoundTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
+    public async Task IngestMerge_MissingDestinationDirectories_SaveFailure_RollsBackTargetAndRemovesCreatedDirectory()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string ingestRoot = Path.Combine(_root, "ingest");
+        Directory.CreateDirectory(ingestRoot);
+        Library library;
+        Manga manga;
+        await using (ApplicationDbContext setup = await _database.CreateContextAsync(ct))
+        {
+            library = new Library
+            {
+                Name = "Library",
+                NotUpscaledLibraryPath = _notUpscaledRoot,
+                MergeChapterParts = true,
+                StripDetectionMode = StripDetectionMode.None,
+                IngestPaths = [new LibraryIngestPath { Path = ingestRoot, SortOrder = 0 }],
+            };
+            manga = new Manga
+            {
+                PrimaryTitle = "New Series",
+                Library = library,
+                MergeChapterParts = true,
+            };
+            setup.Libraries.Add(library);
+            setup.MangaSeries.Add(manga);
+            await setup.SaveChangesAsync(ct);
+        }
+
+        string ingestSeriesDir = Path.Combine(ingestRoot, "New Series");
+        Directory.CreateDirectory(ingestSeriesDir);
+        string part1 = Path.Combine(ingestSeriesDir, "Chapter 20.1.cbz");
+        string part2 = Path.Combine(ingestSeriesDir, "Chapter 20.2.cbz");
+        string part3 = Path.Combine(ingestSeriesDir, "Chapter 21.cbz");
+        CreateCbz(
+            part1,
+            [("0001.png", Encoding.UTF8.GetBytes("p1"))],
+            "<ComicInfo><Series>New Series</Series><Number>20.1</Number></ComicInfo>"
+        );
+        CreateCbz(
+            part2,
+            [("0002.png", Encoding.UTF8.GetBytes("p2"))],
+            "<ComicInfo><Series>New Series</Series><Number>20.2</Number></ComicInfo>"
+        );
+        CreateCbz(
+            part3,
+            [("0003.png", Encoding.UTF8.GetBytes("p3"))],
+            "<ComicInfo><Series>New Series</Series><Number>21</Number></ComicInfo>"
+        );
+        byte[] part1Before = await File.ReadAllBytesAsync(part1, ct);
+        byte[] part2Before = await File.ReadAllBytesAsync(part2, ct);
+        byte[] part3Before = await File.ReadAllBytesAsync(part3, ct);
+        string seriesDir = Path.Combine(_notUpscaledRoot, "New Series");
+        string targetPath = Path.Combine(seriesDir, "Chapter 20.cbz");
+        string preExistingDir = Path.Combine(_notUpscaledRoot, "Existing Series");
+        Directory.CreateDirectory(preExistingDir);
+        string preExistingFile = Path.Combine(preExistingDir, "keep.txt");
+        await File.WriteAllTextAsync(preExistingFile, "pre-existing", ct);
+
+        ChapterMergeJournalRecord? capturedRecord = null;
+        await using (var context = new CapturingThrowingSaveContext(CreateOptions(), async () =>
+            {
+                string journal = Assert.Single(
+                    ChapterMergeJournal.EnumerateJournalFiles(_notUpscaledRoot)
+                );
+                ChapterMergeJournalReadResult read = await ChapterMergeJournal.ReadAsync(
+                    journal,
+                    ct
+                );
+                Assert.Equal(ChapterMergeJournalReadStatus.Valid, read.Status);
+                capturedRecord = read.Record;
+            }))
+        {
+            ChapterMergeCoordinator coordinator = CreateCoordinator(context);
+            Library loadedLibrary = await context
+                .Libraries.Include(l => l.IngestPaths)
+                .Include(l => l.FilterRules)
+                .Include(l => l.RenameRules)
+                .SingleAsync(l => l.Id == library.Id, ct);
+            Manga loadedManga = await context
+                .MangaSeries.Include(m => m.Library)
+                .Include(m => m.Chapters)
+                .SingleAsync(m => m.Id == manga.Id, ct);
+
+            ChapterMergeIngestMergeResult result = await coordinator.MergeIngestedChapterPartsAsync(
+                loadedLibrary,
+                loadedManga,
+                [
+                    new ChapterMergeIngestCandidate(
+                        "Chapter 20.1.cbz",
+                        Path.Combine("New Series", "Chapter 20.1.cbz"),
+                        part1,
+                        "20.1",
+                        new ExtractedMetadata("New Series", "Chapter 20.1", "20.1")
+                    ),
+                    new ChapterMergeIngestCandidate(
+                        "Chapter 20.2.cbz",
+                        Path.Combine("New Series", "Chapter 20.2.cbz"),
+                        part2,
+                        "20.2",
+                        new ExtractedMetadata("New Series", "Chapter 20.2", "20.2")
+                    ),
+                    new ChapterMergeIngestCandidate(
+                        "Chapter 21.cbz",
+                        Path.Combine("New Series", "Chapter 21.cbz"),
+                        part3,
+                        "21",
+                        new ExtractedMetadata("New Series", "Chapter 21", "21")
+                    ),
+                ],
+                [ingestRoot],
+                ct
+            );
+
+            Assert.True(
+                result.ExecutionAttempted,
+                $"Merges={result.Merges.Count}; Handled={string.Join(",", result.HandledSourcePaths)}; Conflicts={string.Join(" | ", result.Conflicts.Select(c => $"{c.Kind}:{c.Reason}"))}"
+            );
+            Assert.Empty(result.Merges);
+        }
+
+        Assert.NotNull(capturedRecord);
+        Assert.NotNull(capturedRecord!.CreatedDirectories);
+        Assert.Contains(
+            Path.GetFullPath(seriesDir),
+            capturedRecord.CreatedDirectories!.Select(Path.GetFullPath)
+        );
+        Assert.False(File.Exists(targetPath));
+        Assert.False(Directory.Exists(seriesDir));
+        Assert.True(Directory.Exists(preExistingDir));
+        Assert.Equal("pre-existing", await File.ReadAllTextAsync(preExistingFile, ct));
+        Assert.Equal(part1Before, await File.ReadAllBytesAsync(part1, ct));
+        Assert.Equal(part2Before, await File.ReadAllBytesAsync(part2, ct));
+        Assert.Equal(part3Before, await File.ReadAllBytesAsync(part3, ct));
+        Assert.Empty(ChapterMergeJournal.EnumerateJournalFiles(_notUpscaledRoot));
+        Assert.True(Directory.Exists(_notUpscaledRoot));
+        Assert.True(Directory.Exists(ingestRoot));
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Assert.Equal(0, await verify.Chapters.CountAsync(c => c.MangaId == manga.Id, ct));
+        Assert.False(
+            await verify.MergedChapterInfos.AnyAsync(m => m.Chapter.MangaId == manga.Id, ct)
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task IngestMerge_MissingDestinationDirectories_SuccessfulPublish_KeepsCreatedDirectory()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string ingestRoot = Path.Combine(_root, "ingest");
+        Directory.CreateDirectory(ingestRoot);
+        Library library;
+        Manga manga;
+        await using (ApplicationDbContext setup = await _database.CreateContextAsync(ct))
+        {
+            library = new Library
+            {
+                Name = "Library",
+                NotUpscaledLibraryPath = _notUpscaledRoot,
+                MergeChapterParts = true,
+                StripDetectionMode = StripDetectionMode.None,
+                IngestPaths = [new LibraryIngestPath { Path = ingestRoot, SortOrder = 0 }],
+            };
+            manga = new Manga
+            {
+                PrimaryTitle = "New Series",
+                Library = library,
+                MergeChapterParts = true,
+            };
+            setup.Libraries.Add(library);
+            setup.MangaSeries.Add(manga);
+            await setup.SaveChangesAsync(ct);
+        }
+
+        string ingestSeriesDir = Path.Combine(ingestRoot, "New Series");
+        Directory.CreateDirectory(ingestSeriesDir);
+        string part1 = Path.Combine(ingestSeriesDir, "Chapter 20.1.cbz");
+        string part2 = Path.Combine(ingestSeriesDir, "Chapter 20.2.cbz");
+        string part3 = Path.Combine(ingestSeriesDir, "Chapter 21.cbz");
+        CreateCbz(
+            part1,
+            [("0001.png", Encoding.UTF8.GetBytes("p1"))],
+            "<ComicInfo><Series>New Series</Series><Number>20.1</Number></ComicInfo>"
+        );
+        CreateCbz(
+            part2,
+            [("0002.png", Encoding.UTF8.GetBytes("p2"))],
+            "<ComicInfo><Series>New Series</Series><Number>20.2</Number></ComicInfo>"
+        );
+        CreateCbz(
+            part3,
+            [("0003.png", Encoding.UTF8.GetBytes("p3"))],
+            "<ComicInfo><Series>New Series</Series><Number>21</Number></ComicInfo>"
+        );
+        string seriesDir = Path.Combine(_notUpscaledRoot, "New Series");
+        string targetPath = Path.Combine(seriesDir, "Chapter 20.cbz");
+
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        ChapterMergeCoordinator coordinator = CreateCoordinator(db);
+        Library loadedLibrary = await db
+            .Libraries.Include(l => l.IngestPaths)
+            .Include(l => l.FilterRules)
+            .Include(l => l.RenameRules)
+            .SingleAsync(l => l.Id == library.Id, ct);
+        Manga loadedManga = await db
+            .MangaSeries.Include(m => m.Library)
+            .Include(m => m.Chapters)
+            .SingleAsync(m => m.Id == manga.Id, ct);
+
+        ChapterMergeIngestMergeResult result = await coordinator.MergeIngestedChapterPartsAsync(
+            loadedLibrary,
+            loadedManga,
+            [
+                new ChapterMergeIngestCandidate(
+                    "Chapter 20.1.cbz",
+                    Path.Combine("New Series", "Chapter 20.1.cbz"),
+                    part1,
+                    "20.1",
+                    new ExtractedMetadata("New Series", "Chapter 20.1", "20.1")
+                ),
+                new ChapterMergeIngestCandidate(
+                    "Chapter 20.2.cbz",
+                    Path.Combine("New Series", "Chapter 20.2.cbz"),
+                    part2,
+                    "20.2",
+                    new ExtractedMetadata("New Series", "Chapter 20.2", "20.2")
+                ),
+                new ChapterMergeIngestCandidate(
+                    "Chapter 21.cbz",
+                    Path.Combine("New Series", "Chapter 21.cbz"),
+                    part3,
+                    "21",
+                    new ExtractedMetadata("New Series", "Chapter 21", "21")
+                ),
+            ],
+            [ingestRoot],
+            ct
+        );
+
+        Assert.True(
+            result.ExecutionAttempted,
+            $"Merges={result.Merges.Count}; Handled={string.Join(",", result.HandledSourcePaths)}; Conflicts={string.Join(" | ", result.Conflicts.Select(c => $"{c.Kind}:{c.Reason}"))}"
+        );
+        Assert.Single(result.Merges);
+        Assert.True(File.Exists(targetPath));
+        Assert.True(Directory.Exists(seriesDir));
+        Assert.Empty(ChapterMergeJournal.EnumerateJournalFiles(_notUpscaledRoot));
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Assert.True(await verify.Chapters.AnyAsync(c => c.MangaId == manga.Id, ct));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
     public async Task Revert_SaveThrowsWithUnknownWitness_LeavesRestoredPartsJournalAndMergedArchive()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;

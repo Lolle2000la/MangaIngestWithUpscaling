@@ -120,6 +120,20 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
         return sum;
     }
 
+    private static LibraryMutationStamp CaptureLibraryMutationStamp(Library library) =>
+        LibraryMutationCoordinator.CaptureStamp(
+            LibraryRootSet.Create([library.NotUpscaledLibraryPath, library.UpscaledLibraryPath])
+        );
+
+    /// <summary>
+    /// True when a source cache entry stamped by <see cref="CaptureLibraryMutationStamp" /> is
+    /// still usable for the coordinator's current mutation versions. An empty stamp means the
+    /// library has no valid roots (so no version can advance); a missing or unversioned stamp
+    /// cannot be proven current and is treated as stale.
+    /// </summary>
+    private static bool IsSourceCacheStampCurrent(LibraryMutationStamp? stamp) =>
+        stamp is not null && (stamp.IsEmpty || stamp.GetCurrentRefusal(out _) is null);
+
     public bool HasJournalFilesUnderAnyRoot(IEnumerable<string?> roots)
     {
         foreach (string? root in roots)
@@ -190,7 +204,7 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
         );
         lock (entry.Sync)
         {
-            if (entry.Value is { } cached)
+            if (entry.Value is { } cached && IsSourceCacheStampCurrent(entry.Stamp))
             {
                 return cached;
             }
@@ -201,20 +215,25 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
         {
             lock (entry.Sync)
             {
-                if (entry.Value is { } cached)
+                if (entry.Value is { } cached && IsSourceCacheStampCurrent(entry.Stamp))
                 {
                     return cached;
                 }
             }
 
-            List<Manga> mangas = await GetLibraryGraphAsync(context, library, cancellationToken);
+            (List<Manga> mangas, LibraryMutationStamp stamp) = await GetLibraryGraphWithStampAsync(
+                context,
+                library,
+                cancellationToken
+            );
             LibraryIntegrityChecker.CandidateOwnershipTitleSnapshot snapshot =
                 BuildCandidateOwnershipTitleSnapshot(mangas);
             counters.IncrementOwnershipSnapshotBuild();
             lock (entry.Sync)
             {
-                entry.Value ??= snapshot;
-                return entry.Value;
+                entry.Value = snapshot;
+                entry.Stamp = stamp;
+                return snapshot;
             }
         }
         finally
@@ -306,20 +325,37 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
         ApplicationDbContext context,
         Library library,
         CancellationToken cancellationToken
+    ) => (await GetLibraryGraphWithStampAsync(context, library, cancellationToken)).Mangas;
+
+    /// <summary>
+    /// Returns the cached library manga graph together with the mutation stamp captured before
+    /// the graph query that produced it. A cached graph whose stamp no longer matches the
+    /// coordinator's current mutation versions is reloaded so callers cannot derive fresh
+    /// titles/ownership from a pre-mutation graph.
+    /// </summary>
+    private async Task<(
+        List<Manga> Mangas,
+        LibraryMutationStamp Stamp
+    )> GetLibraryGraphWithStampAsync(
+        ApplicationDbContext context,
+        Library library,
+        CancellationToken cancellationToken
     )
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (library.Id == 0)
         {
-            return await LoadLibraryGraphAsync(context, library, cancellationToken);
+            LibraryMutationStamp uncachedStamp = CaptureLibraryMutationStamp(library);
+            List<Manga> uncached = await LoadLibraryGraphAsync(context, library, cancellationToken);
+            return (uncached, uncachedStamp);
         }
 
         LibraryGraphEntry entry = _libraryGraphs.GetOrAdd(library.Id, static _ => new());
         lock (entry.Sync)
         {
-            if (entry.Value is { } cached)
+            if (entry.Value is { } cached && IsSourceCacheStampCurrent(entry.Stamp))
             {
-                return cached;
+                return (cached, entry.Stamp!);
             }
         }
 
@@ -328,17 +364,19 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
         {
             lock (entry.Sync)
             {
-                if (entry.Value is { } cached)
+                if (entry.Value is { } cached && IsSourceCacheStampCurrent(entry.Stamp))
                 {
-                    return cached;
+                    return (cached, entry.Stamp!);
                 }
             }
 
+            LibraryMutationStamp stamp = CaptureLibraryMutationStamp(library);
             List<Manga> loaded = await LoadLibraryGraphAsync(context, library, cancellationToken);
             lock (entry.Sync)
             {
-                entry.Value ??= loaded;
-                return entry.Value;
+                entry.Value = loaded;
+                entry.Stamp = stamp;
+                return (loaded, stamp);
             }
         }
         finally
@@ -362,7 +400,8 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
         ApplicationDbContext? context,
         Manga manga,
         ILogger logger,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        Library? library = null
     )
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -375,7 +414,10 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
         OwnedSeriesTitlesEntry entry = _ownedSeriesTitles.GetOrAdd(mangaId, static _ => new());
         lock (entry.Sync)
         {
-            if (entry.Value is { } cached)
+            if (
+                entry.Value is { } cached
+                && (library is null || IsSourceCacheStampCurrent(entry.Stamp))
+            )
             {
                 HashSet<string> copy = new(cached, StringComparer.Ordinal);
                 AddLoadedSeriesTitles(manga, copy);
@@ -388,13 +430,21 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
         {
             lock (entry.Sync)
             {
-                if (entry.Value is { } cached)
+                if (
+                    entry.Value is { } cached
+                    && (library is null || IsSourceCacheStampCurrent(entry.Stamp))
+                )
                 {
                     HashSet<string> copy = new(cached, StringComparer.Ordinal);
                     AddLoadedSeriesTitles(manga, copy);
                     return copy;
                 }
             }
+
+            LibraryMutationStamp? stamp = library is null
+                ? null
+                : CaptureLibraryMutationStamp(library);
+            int libraryId = library?.Id ?? manga.LibraryId;
 
             HashSet<string> titles = CollectLoadedSeriesTitles(manga);
             try
@@ -429,7 +479,9 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
 
             lock (entry.Sync)
             {
-                entry.Value ??= new HashSet<string>(titles, StringComparer.Ordinal);
+                entry.Value = new HashSet<string>(titles, StringComparer.Ordinal);
+                entry.LibraryId = libraryId;
+                entry.Stamp = stamp;
                 HashSet<string> copy = new(entry.Value, StringComparer.Ordinal);
                 AddLoadedSeriesTitles(manga, copy);
                 return copy;
@@ -862,6 +914,7 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
         public readonly object Sync = new();
         public readonly SemaphoreSlim Gate = new(1, 1);
         public List<Manga>? Value;
+        public LibraryMutationStamp? Stamp;
     }
 
     private sealed class OwnedSeriesTitlesEntry
@@ -869,6 +922,8 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
         public readonly object Sync = new();
         public readonly SemaphoreSlim Gate = new(1, 1);
         public HashSet<string>? Value;
+        public int LibraryId;
+        public LibraryMutationStamp? Stamp;
     }
 
     private sealed class RootGuardEntry
@@ -893,6 +948,7 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
         public readonly object Sync = new();
         public readonly SemaphoreSlim Gate = new(1, 1);
         public LibraryIntegrityChecker.CandidateOwnershipTitleSnapshot? Value;
+        public LibraryMutationStamp? Stamp;
     }
 
     private readonly record struct RootGuardKey(
@@ -955,22 +1011,105 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
             static _ => new CachedOriginalArchiveIndex()
         );
         return await cached.GetAsync(
-            async token =>
-            {
-                List<Manga> libraryMangas = await scanCache.GetLibraryGraphAsync(
+            (token, refreshMutationChangedSources) =>
+                scanCache.LoadOriginalArchiveIndexAsync(
                     context,
                     library,
+                    refreshMutationChangedSources,
                     token
-                );
-                return await OriginalArchiveIndex.LoadForLibraryAsync(
-                    context,
-                    library,
-                    libraryMangas,
-                    token
-                );
-            },
+                ),
             cancellationToken
         );
+    }
+
+    /// <summary>
+    /// Builds the library's original archive index for a cache-backed load. A version-stale
+    /// reload clears the cached library graph, per-series titles and candidate-ownership
+    /// snapshots and queries the library graph directly so the rebuilt index derives its titles
+    /// from the rows the new mutation version covers. The same check applies to source caches
+    /// populated before any baseline existed: a populated source cache whose captured mutation
+    /// stamp no longer matches the coordinator's current versions is refreshed the same way, so a
+    /// first baseline load cannot capture a new stamp over a pre-mutation graph. Same-data loads
+    /// keep sharing the current cached graph.
+    /// </summary>
+    private async Task<OriginalArchiveIndex> LoadOriginalArchiveIndexAsync(
+        ApplicationDbContext context,
+        Library library,
+        bool refreshMutationChangedSources,
+        CancellationToken cancellationToken
+    )
+    {
+        if (refreshMutationChangedSources || HasStaleLibrarySourceCache(library.Id))
+        {
+            InvalidateLibrarySourceCachesForMutationVersionChange();
+            return await OriginalArchiveIndex.LoadForLibraryAsync(
+                context,
+                library,
+                cancellationToken
+            );
+        }
+
+        List<Manga> libraryMangas = await GetLibraryGraphAsync(context, library, cancellationToken);
+        return await OriginalArchiveIndex.LoadForLibraryAsync(
+            context,
+            library,
+            libraryMangas,
+            cancellationToken
+        );
+    }
+
+    /// <summary>
+    /// True when a populated library graph, owned series titles or candidate-ownership snapshot
+    /// entry for <paramref name="libraryId" /> was stamped under a mutation version the
+    /// coordinator has since advanced (or has no verifiable stamp). An absent entry is not stale:
+    /// the caller then populates it from the current database state.
+    /// </summary>
+    private bool HasStaleLibrarySourceCache(int libraryId)
+    {
+        if (_libraryGraphs.TryGetValue(libraryId, out LibraryGraphEntry? graph))
+        {
+            lock (graph.Sync)
+            {
+                if (graph.Value is not null && !IsSourceCacheStampCurrent(graph.Stamp))
+                {
+                    return true;
+                }
+            }
+        }
+
+        if (
+            _candidateOwnershipSnapshots.TryGetValue(
+                libraryId,
+                out CandidateOwnershipSnapshotEntry? ownership
+            )
+        )
+        {
+            lock (ownership.Sync)
+            {
+                if (ownership.Value is not null && !IsSourceCacheStampCurrent(ownership.Stamp))
+                {
+                    return true;
+                }
+            }
+        }
+
+        foreach (KeyValuePair<int, OwnedSeriesTitlesEntry> pair in _ownedSeriesTitles)
+        {
+            OwnedSeriesTitlesEntry owned = pair.Value;
+            lock (owned.Sync)
+            {
+                if (
+                    owned.Value is not null
+                    && owned.LibraryId == libraryId
+                    && !IsSourceCacheStampCurrent(owned.Stamp)
+                )
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     private readonly ConcurrentDictionary<int, MutationEpochEntry> _mutationEpochs = new();
@@ -1016,8 +1155,11 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
 
     /// <summary>
     /// Marks every cached original index stale and drops the candidate-ownership title
-    /// snapshot cache. Called when a destructive mutation epoch is created so no cached
-    /// authorization survives across the epoch boundary.
+    /// snapshot cache. Called when a mutation epoch load really fails or its shared baseline
+    /// cannot be validated, so no cached authorization survives a state the epoch could not
+    /// adopt. The unified epoch load itself reuses this cache's baseline (see
+    /// <see cref="LibraryMutationCommitEpoch" />) and deliberately does NOT invalidate it when
+    /// the epoch derives from the same data.
     /// </summary>
     /// <remarks>
     /// Shared root directory indexes are deliberately not invalidated here. Guarded mutations
@@ -1036,6 +1178,19 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
         }
 
         InvalidateJournalFilesCache();
+        InvalidateLibrarySourceCachesForMutationVersionChange();
+    }
+
+    /// <summary>
+    /// Drops the scan cache's library graph, per-series title and candidate-ownership title
+    /// snapshots so they are reloaded from the database. Called when a cached original archive
+    /// baseline is reloaded after a mutation version change and on real epoch invalidation; never
+    /// for a same-data reuse of a current baseline.
+    /// </summary>
+    private void InvalidateLibrarySourceCachesForMutationVersionChange()
+    {
+        _libraryGraphs.Clear();
+        _ownedSeriesTitles.Clear();
         _candidateOwnershipSnapshots.Clear();
     }
 
@@ -1187,9 +1342,13 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
     }
 
     /// <summary>
-    /// Cached library-wide mutation epoch snapshot: one fresh complete original archive index,
-    /// row path inventory and lazy complete per-root filename maps that receive the same
-    /// move/delete/create deltas as the filesystem mutations. When the epoch is cache-backed its
+    /// Cached library-wide mutation epoch snapshot: one fresh complete original archive index
+    /// (derived from the scan cache's <see cref="CachedOriginalArchiveIndex" /> when the cache
+    /// backs this epoch, so one database build per library backs both views; the epoch then
+    /// re-resolves the baseline's entry paths against the current filesystem with no DB re-query,
+    /// keeping its guards honest across filesystem changes that did not advance the mutation
+    /// version), row path inventory and lazy complete per-root filename maps that receive the
+    /// same move/delete/create deltas as the filesystem mutations. When the epoch is cache-backed its
     /// per-root maps are the scan cache's shared <see cref="LibraryDirectoryIndex" /> instances, so
     /// one enumeration per root backs both views and a single delta application updates both. The
     /// library mutation gate is NOT held between mutation batches; each mutation operation acquires
@@ -1385,7 +1544,8 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
                     context,
                     library,
                     counters,
-                    cancellationToken
+                    cancellationToken,
+                    effectiveRoots
                 );
             if (loaded is null || rowPaths is null)
             {
@@ -1413,19 +1573,54 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
             ApplicationDbContext context,
             Library library,
             IntegrityCounters counters,
-            CancellationToken cancellationToken
+            CancellationToken cancellationToken,
+            LibraryRootSet? requiredRoots = null
         )
         {
-            cache?.InvalidateCachesForMutationEpoch();
             counters.IncrementEpochIndexLoad();
+
+            // Unified scan-cache/epoch view: with a cache the epoch derives from the library's
+            // CachedOriginalArchiveIndex instead of building a second full index, so one DB
+            // build per library backs both views. The cached baseline is reused when it still
+            // validates under the held gate and is loaded through the scan-cached library graph
+            // when it must be rebuilt. The epoch then re-resolves the baseline's entry paths
+            // against the current filesystem (no DB re-query; stamp, not-root and titles are
+            // shared) before guarding any mutation, because the baseline resolved them at build
+            // time and a filesystem change that did not advance the mutation version — an
+            // original archive replaced by a symlink mid-scan, say — would otherwise leave those
+            // resolved paths stale and the guard could authorize a delete onto a live target.
+            // The cached baseline is only invalidated on a real load failure or version/coverage
+            // mismatch, never when the epoch loads the same data.
+            bool sharedCacheLoad = cache is not null && library.Id != 0;
             OriginalArchiveIndex loaded;
             try
             {
-                loaded = await OriginalArchiveIndex.LoadForLibraryAsync(
-                    context,
-                    library,
-                    cancellationToken
-                );
+                if (sharedCacheLoad)
+                {
+                    CachedOriginalArchiveIndex cached = cache!.OriginalIndexes.GetOrAdd(
+                        library.Id,
+                        static _ => new CachedOriginalArchiveIndex()
+                    );
+                    LibraryScanCache refreshCache = cache!;
+                    loaded = await cached.GetAsync(
+                        (token, refreshMutationChangedSources) =>
+                            refreshCache.LoadOriginalArchiveIndexAsync(
+                                context,
+                                library,
+                                refreshMutationChangedSources,
+                                token
+                            ),
+                        cancellationToken
+                    );
+                }
+                else
+                {
+                    loaded = await OriginalArchiveIndex.LoadForLibraryAsync(
+                        context,
+                        library,
+                        cancellationToken
+                    );
+                }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -1433,11 +1628,13 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
             }
             catch (Exception ex)
             {
+                cache?.InvalidateCachesForMutationEpoch();
                 return (null, null, $"could not load a fresh original archive index: {ex.Message}");
             }
 
             if (loaded is null)
             {
+                cache?.InvalidateCachesForMutationEpoch();
                 return (null, null, "the fresh original archive index was null");
             }
 
@@ -1447,7 +1644,40 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
                     ? "the fresh original archive index is already stale"
                     : $"the fresh original archive index is incomplete ({loaded.FailureReason ?? "unknown load failure"})";
                 loaded.Invalidate();
+                cache?.InvalidateCachesForMutationEpoch();
                 return (null, null, reason);
+            }
+
+            if (sharedCacheLoad)
+            {
+                if (
+                    requiredRoots is not null
+                    && !LibraryMutationValidation.TryValidateVersionedSnapshot(
+                        loaded,
+                        requiredRoots,
+                        out string? validationReason
+                    )
+                )
+                {
+                    // A real version/coverage mismatch: coordinate invalidation so no cached
+                    // authorization survives across the epoch boundary, and fail closed.
+                    loaded.Invalidate();
+                    cache!.InvalidateCachesForMutationEpoch();
+                    return (
+                        null,
+                        null,
+                        $"the shared original archive index could not be validated for the mutation epoch ({validationReason})"
+                    );
+                }
+
+                // Re-resolve the baseline's entry paths against the current filesystem. The
+                // cached baseline resolved them when it was built, so a filesystem change that
+                // did not advance the mutation version would leave those resolved paths stale
+                // and the epoch's guards could authorize a mutation onto a stale physical
+                // identity. WithEntries rebuilds a distinct instance — the epoch's deltas and
+                // invalidations never touch the cached baseline — sharing the stamp, not-root
+                // and titles, with no database re-query, so one DB build still backs both views.
+                loaded = loaded.WithEntries(loaded.Entries);
             }
 
             RowPathInventory rowPaths;
@@ -1476,9 +1706,9 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
         /// <summary>
         /// Called with the library mutation gate held: verifies this snapshot is still current
         /// for every covered root (not stale, complete, captured versions still match and cover
-        /// the roots) and reloads a fresh index/row inventory and clears derived maps when
-        /// another writer advanced the versions. Returns false (and poisons the epoch) when a
-        /// fresh complete load cannot be produced; fail closed.
+        /// the roots) and reloads a fresh index/row inventory and invalidates the derived root
+        /// maps when another writer advanced the versions. Returns false (and poisons the epoch)
+        /// when a fresh complete load cannot be produced; fail closed.
         /// </summary>
         internal async Task<bool> EnsureCurrentUnderHeldBatchAsync(
             ApplicationDbContext context,
@@ -1510,7 +1740,8 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
                         context,
                         _library,
                         _counters,
-                        cancellationToken
+                        cancellationToken,
+                        _libraryRoots
                     );
                 lock (_sync)
                 {
@@ -2549,7 +2780,22 @@ internal sealed class LibraryScanCache(IntegrityCounters? counters = null)
             {
                 foreach (LibraryDirectoryIndex state in _rootMaps.Values)
                 {
-                    state.Reset();
+                    if (_cache is null)
+                    {
+                        // A transient epoch owns its directory indexes: drop their built data
+                        // with it, exactly like Dispose does.
+                        state.Reset();
+                    }
+                    else
+                    {
+                        // A cache-backed epoch shares the scan cache's per-root indexes, whose
+                        // documented semantics keep them alive across epoch lifecycle events
+                        // (see Dispose). Never Reset a shared map: that would silently clear
+                        // its dirty state and force a full re-enumeration. Invalidate marks it
+                        // dirty so the next access rebuilds it fail-closed while any existing
+                        // dirty state is preserved.
+                        state.Invalidate();
+                    }
                 }
             }
         }

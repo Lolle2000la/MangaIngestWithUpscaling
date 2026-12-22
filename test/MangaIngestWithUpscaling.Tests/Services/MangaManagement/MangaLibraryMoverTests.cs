@@ -1253,6 +1253,157 @@ public class MangaLibraryMoverTests : IAsyncDisposable
         }
     }
 
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ReloadTargetOriginalsWithMovedEntriesAsync_FoldsMovedEntriesWithPerChapterDeltas()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Library sourceLibrary = CreateTestLibrary("Fold Source");
+        Library targetLibrary = CreateTestLibrary("Fold Target");
+        Manga sourceManga = CreateTestManga(sourceLibrary, "Source Manga");
+        Chapter sourceChapter = CreateTestChapter(sourceManga, "chapter1.cbz");
+        sourceManga.Chapters.Add(sourceChapter);
+        Manga targetManga = CreateTestManga(targetLibrary, "Target Manga");
+        Chapter targetChapter = CreateTestChapter(targetManga, "target-chapter.cbz");
+        targetManga.Chapters.Add(targetChapter);
+
+        await _dbContext.Libraries.AddRangeAsync([sourceLibrary, targetLibrary], ct);
+        await _dbContext.MangaSeries.AddRangeAsync([sourceManga, targetManga], ct);
+        await _dbContext.SaveChangesAsync(ct);
+
+        // The committed move already put the chapter's file at its target path; the database
+        // rows still point at the source library until the final save, so the reload must fold
+        // the moved entry in for the boundary to see it.
+        string targetPath = Path.Combine(
+            targetLibrary.NotUpscaledLibraryPath!,
+            ChapterArchivePath.Relative("Source Manga", sourceChapter.FileName)
+        );
+        Directory.CreateDirectory(Path.GetDirectoryName(targetPath)!);
+        await File.WriteAllTextAsync(targetPath, "moved-content", ct);
+
+        OriginalArchiveIndex freshTarget = await OriginalArchiveIndex.LoadForLibraryAsync(
+            _dbContext,
+            targetLibrary,
+            ct
+        );
+        Assert.True(freshTarget.IsComplete, freshTarget.FailureReason);
+        Assert.DoesNotContain(freshTarget.Entries, entry => entry.ChapterId == sourceChapter.Id);
+
+        OriginalArchiveIndex folded =
+            await _libraryMover.ReloadTargetOriginalsWithMovedEntriesAsync(
+                targetLibrary,
+                [new OriginalArchiveEntry(sourceChapter.Id, targetPath)],
+                ct
+            );
+
+        Assert.True(folded.IsComplete, folded.FailureReason);
+        Assert.False(folded.IsStale);
+        Assert.Null(folded.GetMutationStaleReason());
+        // The fold appends exactly the moved entry after the reloaded target entries and
+        // resolves only the moved path (the delta's per-call resolution count); the kept
+        // entries reuse the reloaded snapshot's resolved data.
+        Assert.Equal(freshTarget.Entries.Count + 1, folded.Entries.Count);
+        Assert.Equal(new OriginalArchiveEntry(sourceChapter.Id, targetPath), folded.Entries[^1]);
+        Assert.Equal(1, folded.ResolvedEntryPathCallCount);
+        Assert.Equal(freshTarget.LibraryMutationVersions, folded.LibraryMutationVersions);
+
+        // The fold's purpose: the moved target becomes visible exactly like the committed
+        // filesystem truth, while the plain reload does not know about it.
+        OriginalAliasResult movedMatch = folded.FindSameOrAliasPath(
+            targetPath,
+            excludedChapterId: null
+        );
+        Assert.Equal(OriginalAliasStatus.Match, movedMatch.Status);
+        Assert.Equal(sourceChapter.Id, movedMatch.MatchedEntry!.ChapterId);
+        Assert.Equal(
+            OriginalAliasStatus.NoMatch,
+            freshTarget.FindSameOrAliasPath(targetPath, excludedChapterId: null).Status
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ReloadTargetOriginalsWithMovedEntriesAsync_WhenNothingMoved_ReturnsReloadUnchanged()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Library targetLibrary = CreateTestLibrary("FoldEmpty Target");
+        Manga targetManga = CreateTestManga(targetLibrary, "Target Manga");
+        Chapter targetChapter = CreateTestChapter(targetManga, "target-chapter.cbz");
+        targetManga.Chapters.Add(targetChapter);
+        await _dbContext.Libraries.AddAsync(targetLibrary, ct);
+        await _dbContext.MangaSeries.AddAsync(targetManga, ct);
+        await _dbContext.SaveChangesAsync(ct);
+
+        OriginalArchiveIndex freshTarget = await OriginalArchiveIndex.LoadForLibraryAsync(
+            _dbContext,
+            targetLibrary,
+            ct
+        );
+        OriginalArchiveIndex result =
+            await _libraryMover.ReloadTargetOriginalsWithMovedEntriesAsync(targetLibrary, [], ct);
+
+        // No moved entries: the reload is returned unchanged, without any fold or invalidation.
+        Assert.True(result.IsComplete, result.FailureReason);
+        Assert.False(result.IsStale);
+        Assert.Equal(freshTarget.Entries, result.Entries);
+        Assert.Equal(freshTarget.ResolvedEntryPathCallCount, result.ResolvedEntryPathCallCount);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ReloadTargetOriginalsWithMovedEntriesAsync_WhenMovedPathUnresolvable_FailsClosedWithInvalidatedSnapshot()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Library targetLibrary = CreateTestLibrary("FoldBroken Target");
+        Manga targetManga = CreateTestManga(targetLibrary, "Target Manga");
+        Chapter targetChapter = CreateTestChapter(targetManga, "target-chapter.cbz");
+        targetManga.Chapters.Add(targetChapter);
+        await _dbContext.Libraries.AddAsync(targetLibrary, ct);
+        await _dbContext.MangaSeries.AddAsync(targetManga, ct);
+        await _dbContext.SaveChangesAsync(ct);
+
+        string brokenLink = Path.Combine(targetLibrary.NotUpscaledLibraryPath!, "broken-link.cbz");
+        string missingTarget = Path.Combine(
+            targetLibrary.NotUpscaledLibraryPath!,
+            "missing-target.cbz"
+        );
+        try
+        {
+            File.CreateSymbolicLink(brokenLink, missingTarget);
+        }
+        catch (Exception ex)
+            when (ex
+                    is IOException
+                        or UnauthorizedAccessException
+                        or PlatformNotSupportedException
+                        or System.Security.SecurityException
+            )
+        {
+            Assert.Skip("Symbolic links are not supported in this environment.");
+        }
+
+        try
+        {
+            // A moved path that can no longer be resolved makes the delta fold refuse. The
+            // production loader must fail closed: the returned snapshot is invalidated so the
+            // workspace/boundary validation refuses instead of guarding without the moved entry.
+            OriginalArchiveIndex result =
+                await _libraryMover.ReloadTargetOriginalsWithMovedEntriesAsync(
+                    targetLibrary,
+                    [new OriginalArchiveEntry(targetChapter.Id, brokenLink)],
+                    ct
+                );
+
+            Assert.True(result.IsStale);
+            Assert.NotNull(result.GetMutationStaleReason());
+        }
+        finally
+        {
+            // File.Delete removes the symlink itself even though its target is missing.
+            File.Delete(brokenLink);
+        }
+    }
+
     private static bool PathsEqual(string first, string second) =>
         string.Equals(
             Path.GetFullPath(first),

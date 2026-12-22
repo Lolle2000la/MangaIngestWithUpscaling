@@ -157,6 +157,15 @@ public sealed class ChapterMergeJournalRecord
     public ChapterMergeJournalUpscaledFiles? Upscaled { get; set; }
     public ChapterMergeJournalRevertFiles? Revert { get; set; }
     public ChapterMergeJournalPostCommitActions? PostCommit { get; set; }
+
+    /// <summary>
+    ///     Destination directories created by staging before publish (shallowest first). Additive and
+    ///     nullable so journals written before this field remain readable (treated as no recorded
+    ///     directories). Recovery removes these only when they are still empty after a published
+    ///     target was deleted on rollback; a successful publish keeps them because they hold the target.
+    /// </summary>
+    public List<string>? CreatedDirectories { get; set; }
+
     public ChapterMergeJournalPhase Phase { get; set; } = ChapterMergeJournalPhase.Prepared;
     public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
     public DateTime UpdatedAtUtc { get; set; } = DateTime.UtcNow;

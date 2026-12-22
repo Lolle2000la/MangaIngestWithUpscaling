@@ -93,6 +93,205 @@ public class LibraryMutationSessionTests : IDisposable
 
     [Fact]
     [Trait("Category", "Unit")]
+    public async Task TryAcquireAsync_WithValidSuppliedSnapshot_ReusesSnapshotWithoutInvokingLoader()
+    {
+        string root = Path.Combine(_tempDir, "session-reuse-valid");
+        Directory.CreateDirectory(root);
+        Chapter chapter = CreateChapter(root);
+        OriginalArchiveIndex snapshot = OriginalArchiveIndex.FromSingleChapter(chapter, root);
+        int loaderCalls = 0;
+
+        LibraryMutationSession? session = await LibraryMutationSession.TryAcquireAsync(
+            [root],
+            snapshot,
+            freshOriginalsLoader: _ =>
+            {
+                Interlocked.Increment(ref loaderCalls);
+                return Task.FromResult(
+                    OriginalArchiveIndex.FromEntries(
+                        [
+                            new OriginalArchiveEntry(
+                                chapter.Id,
+                                Path.Combine(root, "Series", "Other.cbz")
+                            ),
+                        ],
+                        libraryRoots: [root]
+                    )
+                );
+            },
+            NullLogger.Instance,
+            TestContext.Current.CancellationToken,
+            reuseValidatedSnapshot: true
+        );
+
+        Assert.NotNull(session);
+        Assert.Equal(0, loaderCalls);
+        Assert.Same(snapshot, session!.Index);
+        Assert.True(LibraryArchiveMutationGate.IsTracked(root));
+        await session.DisposeAsync();
+        Assert.False(LibraryArchiveMutationGate.IsTracked(root));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task TryAcquireAsync_WithStaleSuppliedSnapshot_ReloadsFreshSnapshotUnderHeldGate()
+    {
+        string root = Path.Combine(_tempDir, "session-reuse-stale");
+        Directory.CreateDirectory(root);
+        Chapter chapter = CreateChapter(root);
+        OriginalArchiveIndex stale = OriginalArchiveIndex.FromSingleChapter(chapter, root);
+        LibraryArchiveMutationGate.MarkLibraryMutated([root]);
+        int loaderCalls = 0;
+        OriginalArchiveIndex? reloaded = null;
+
+        LibraryMutationSession? session = await LibraryMutationSession.TryAcquireAsync(
+            [root],
+            stale,
+            freshOriginalsLoader: _ =>
+            {
+                Interlocked.Increment(ref loaderCalls);
+                Assert.True(LibraryArchiveMutationGate.IsTracked(root));
+                reloaded = OriginalArchiveIndex.FromEntries(
+                    [new OriginalArchiveEntry(chapter.Id, Path.Combine(root, "Series", "Ch1.cbz"))],
+                    libraryRoots: [root]
+                );
+                return Task.FromResult(reloaded);
+            },
+            NullLogger.Instance,
+            TestContext.Current.CancellationToken,
+            reuseValidatedSnapshot: true
+        );
+
+        Assert.NotNull(session);
+        Assert.Equal(1, loaderCalls);
+        Assert.NotNull(reloaded);
+        Assert.Same(reloaded, session!.Index);
+        Assert.Null(session.Index.GetMutationStaleReason());
+        await session.DisposeAsync();
+        Assert.False(LibraryArchiveMutationGate.IsTracked(root));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task TryAcquireAsync_WithUncoveredSuppliedSnapshot_ReloadsCoveringSnapshotThroughLoader()
+    {
+        string rootA = Path.Combine(_tempDir, "session-reuse-uncovered-a");
+        string rootB = Path.Combine(_tempDir, "session-reuse-uncovered-b");
+        Directory.CreateDirectory(rootA);
+        Directory.CreateDirectory(rootB);
+        Chapter chapter = CreateChapter(rootA);
+        OriginalArchiveIndex partialCoverage = OriginalArchiveIndex.FromEntries(
+            [new OriginalArchiveEntry(chapter.Id, Path.Combine(rootA, "Series", "Ch1.cbz"))],
+            libraryRoots: [rootA]
+        );
+        int loaderCalls = 0;
+        OriginalArchiveIndex? reloaded = null;
+
+        LibraryMutationSession? session = await LibraryMutationSession.TryAcquireAsync(
+            [rootA, rootB],
+            partialCoverage,
+            freshOriginalsLoader: _ =>
+            {
+                Interlocked.Increment(ref loaderCalls);
+                Assert.True(LibraryArchiveMutationGate.IsTracked(rootA));
+                Assert.True(LibraryArchiveMutationGate.IsTracked(rootB));
+                reloaded = OriginalArchiveIndex.FromEntries(
+                    [
+                        new OriginalArchiveEntry(
+                            chapter.Id,
+                            Path.Combine(rootA, "Series", "Ch1.cbz")
+                        ),
+                    ],
+                    libraryRoots: [rootA, rootB]
+                );
+                return Task.FromResult(reloaded);
+            },
+            NullLogger.Instance,
+            TestContext.Current.CancellationToken,
+            reuseValidatedSnapshot: true
+        );
+
+        Assert.NotNull(session);
+        Assert.Equal(1, loaderCalls);
+        Assert.NotNull(reloaded);
+        Assert.Same(reloaded, session!.Index);
+        Assert.Null(
+            LibraryMutationValidation.ValidateVersionedSnapshot(session.Index, [rootA, rootB])
+        );
+        await session.DisposeAsync();
+        Assert.False(LibraryArchiveMutationGate.IsTracked(rootA));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(rootB));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task TryAcquireAsync_WhenSnapshotFailsAndLoaderReturnsInvalidSnapshot_FailsClosedAndReleasesGate()
+    {
+        string root = Path.Combine(_tempDir, "session-reuse-reload-invalid");
+        Directory.CreateDirectory(root);
+        Chapter chapter = CreateChapter(root);
+        OriginalArchiveIndex stale = OriginalArchiveIndex.FromSingleChapter(chapter, root);
+        LibraryArchiveMutationGate.MarkLibraryMutated([root]);
+
+        LibraryMutationSession? session = await LibraryMutationSession.TryAcquireAsync(
+            [root],
+            stale,
+            freshOriginalsLoader: _ =>
+                Task.FromResult(
+                    OriginalArchiveIndex.FromEntries([
+                        new OriginalArchiveEntry(
+                            chapter.Id,
+                            Path.Combine(root, "Series", "Ch1.cbz")
+                        ),
+                    ])
+                ),
+            NullLogger.Instance,
+            TestContext.Current.CancellationToken,
+            reuseValidatedSnapshot: true
+        );
+
+        Assert.Null(session);
+        Assert.False(LibraryArchiveMutationGate.IsTracked(root));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task TryAcquireAsync_WithoutReuseOptIn_InvokesLoaderEvenWhenSuppliedSnapshotIsValid()
+    {
+        string root = Path.Combine(_tempDir, "session-reuse-opt-in-required");
+        Directory.CreateDirectory(root);
+        Chapter chapter = CreateChapter(root);
+        OriginalArchiveIndex supplied = OriginalArchiveIndex.FromSingleChapter(chapter, root);
+        int loaderCalls = 0;
+        OriginalArchiveIndex? loaded = null;
+
+        LibraryMutationSession? session = await LibraryMutationSession.TryAcquireAsync(
+            [root],
+            supplied,
+            freshOriginalsLoader: _ =>
+            {
+                Interlocked.Increment(ref loaderCalls);
+                loaded = OriginalArchiveIndex.FromEntries(
+                    [new OriginalArchiveEntry(chapter.Id, Path.Combine(root, "Series", "Ch1.cbz"))],
+                    libraryRoots: [root]
+                );
+                return Task.FromResult(loaded);
+            },
+            NullLogger.Instance,
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.NotNull(session);
+        Assert.Equal(1, loaderCalls);
+        Assert.NotNull(loaded);
+        Assert.Same(loaded, session!.Index);
+        Assert.NotSame(supplied, session.Index);
+        await session.DisposeAsync();
+        Assert.False(LibraryArchiveMutationGate.IsTracked(root));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public async Task TryAcquireAsync_FailsClosedOnStaleUnversionedAndIncompleteSnapshots()
     {
         string root = Path.Combine(_tempDir, "session-reject");

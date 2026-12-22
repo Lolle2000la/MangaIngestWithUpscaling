@@ -50,7 +50,8 @@ public class MangaMetadataChanger(
         Chapter chapter,
         string newTitle,
         string origChapterPath,
-        OriginalArchiveIndex? protectedOriginals = null
+        OriginalArchiveIndex? protectedOriginals = null,
+        LibraryMutationBatch? heldLibraryBatch = null
     )
     {
         if (chapter.Manga == null || chapter.Manga.Library == null)
@@ -256,6 +257,7 @@ public class MangaMetadataChanger(
                 ownedSeriesTitles,
                 protectedOriginals,
                 sourceLibraryRootOverride: sourceLibraryRoot,
+                heldLibraryBatch: heldLibraryBatch,
                 freshOriginalsLoader: freshOriginalLoader
             );
         // Only a satisfied result whose final path is the verified expected target may move the row.
@@ -305,12 +307,31 @@ public class MangaMetadataChanger(
                     .Concat(BuildLibraryRoots(resolvedSourceLibrary.Library))
                     .Distinct(StringComparer.OrdinalIgnoreCase)
                     .ToArray();
-            await LibraryGraphMutationVersioning.SaveGraphChangesAsync(
-                dbContext,
-                graphRoots,
-                ct => dbContext.SaveChangesAsync(ct),
-                CancellationToken.None
-            );
+            Func<CancellationToken, Task> saveGraph = ct => dbContext.SaveChangesAsync(ct);
+            if (heldLibraryBatch is null)
+            {
+                await LibraryGraphMutationVersioning.SaveGraphChangesAsync(
+                    dbContext,
+                    graphRoots,
+                    saveGraph,
+                    CancellationToken.None
+                );
+            }
+            else
+            {
+                // The caller owns the gate and publication: a fresh batch here would deadlock
+                // against the held one. The save commits under that gate; marking the batch after
+                // the save (like the non-held overload's explicit publish) makes the caller's
+                // single publication cover the row update while a failed save publishes nothing.
+                await LibraryGraphMutationVersioning.SaveGraphChangesAsync(
+                    dbContext,
+                    graphRoots,
+                    heldLibraryBatch,
+                    saveGraph,
+                    CancellationToken.None
+                );
+                heldLibraryBatch.MarkMutationStarting();
+            }
         }
 
         if (needsIntegrityRecovery)

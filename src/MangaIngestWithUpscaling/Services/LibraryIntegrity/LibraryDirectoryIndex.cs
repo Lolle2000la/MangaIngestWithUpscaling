@@ -216,7 +216,11 @@ internal sealed class LibraryDirectoryIndex
     }
 
     /// <summary>
-    ///     Drops the built data and forces the next ensure to enumerate afresh (epoch reload/poison).
+    ///     Drops the built data, clears the dirty state and forces the next ensure to enumerate
+    ///     afresh. Only for a transient (cache-less) epoch's private index on its reload/poison:
+    ///     a shared cache-backed index must never be Reset there, because that would silently
+    ///     clear a dirty state marked by an unguarded write; such indexes are Invalidate()d
+    ///     instead.
     /// </summary>
     public void Reset()
     {
