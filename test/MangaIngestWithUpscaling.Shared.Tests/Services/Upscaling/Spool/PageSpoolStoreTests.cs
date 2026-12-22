@@ -79,6 +79,74 @@ public class PageSpoolStoreTests
     }
 
     [Fact]
+    public void OpenOrAdopt_AttemptSealedBetweenStateReadAndProbe_CreatesFreshAttempt()
+    {
+        using var env = new SpoolTestEnvironment();
+        PageSpoolOpenRequest request = SpoolTestEnvironment.Request();
+        PageSpoolAttempt sealedAttempt = env.Store.OpenOrAdopt(request);
+
+        // Close the attempt in the exact window between the scan's STATE read (which saw Active)
+        // and its probe acquiring the attempt lock: Close writes Published before releasing the
+        // lock, so the probe now succeeds on an attempt that was just sealed.
+        PageSpoolStore challenger = env.NewStore();
+        bool closedInWindow = false;
+        challenger.BeforeAttemptProbeForTests = directory =>
+        {
+            if (string.Equals(directory, sealedAttempt.Directory, StringComparison.Ordinal))
+            {
+                env.Store.CloseAttempt(sealedAttempt, PageSpoolState.Published);
+                closedInWindow = true;
+            }
+        };
+
+        PageSpoolAttempt opened = challenger.OpenOrAdopt(request);
+
+        Assert.True(closedInWindow);
+        Assert.False(opened.Adopted);
+        Assert.NotEqual(sealedAttempt.Directory, opened.Directory);
+        Assert.Equal(PageSpoolState.Active, opened.State);
+        Assert.Equal(
+            "Published",
+            File.ReadAllText(Path.Combine(sealedAttempt.Directory, "STATE")).Trim()
+        );
+        Assert.Equal("Active", File.ReadAllText(Path.Combine(opened.Directory, "STATE")).Trim());
+    }
+
+    [Fact]
+    public void OpenOrAdopt_AttemptBecomesTerminalAfterCandidateProbe_SkipsAndCreatesFreshAttempt()
+    {
+        using var env = new SpoolTestEnvironment();
+        PageSpoolOpenRequest request = SpoolTestEnvironment.Request();
+
+        // An unlocked Active attempt a crashed owner left behind: the scan probes it as a candidate.
+        string taskDir = Path.Combine(env.SpoolDirectory, "k-task-1");
+        string attemptDir = Path.Combine(taskDir, "attempt-1");
+        Directory.CreateDirectory(Path.Combine(attemptDir, "pages"));
+        WriteManifest(attemptDir, schemaVersion: 1);
+        File.WriteAllText(Path.Combine(attemptDir, "STATE"), "Active");
+
+        // Seal it after the probe released the lock, in the window before adoption acquires it.
+        bool terminalInAdoptWindow = false;
+        env.Store.BeforeAdoptAttemptLockForTests = directory =>
+        {
+            if (string.Equals(directory, attemptDir, StringComparison.Ordinal))
+            {
+                File.WriteAllText(Path.Combine(attemptDir, "STATE"), "Published");
+                terminalInAdoptWindow = true;
+            }
+        };
+
+        PageSpoolAttempt opened = env.Store.OpenOrAdopt(request);
+
+        Assert.True(terminalInAdoptWindow);
+        Assert.False(opened.Adopted);
+        Assert.NotEqual(attemptDir, opened.Directory);
+        Assert.Equal(PageSpoolState.Active, opened.State);
+        Assert.Equal("Published", File.ReadAllText(Path.Combine(attemptDir, "STATE")).Trim());
+        Assert.Equal("Active", File.ReadAllText(Path.Combine(opened.Directory, "STATE")).Trim());
+    }
+
+    [Fact]
     public void ShutdownGracefully_PreservesDirectoryInterruptsStateAndLetsANewStoreAdopt()
     {
         using var env = new SpoolTestEnvironment();

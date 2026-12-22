@@ -128,12 +128,7 @@ public sealed class PageSpoolStore
                     }
 
                     PageSpoolState state = ReadState(attemptDir);
-                    if (
-                        state
-                        is PageSpoolState.Abandoned
-                            or PageSpoolState.Published
-                            or PageSpoolState.Quarantined
-                    )
+                    if (IsTerminalAdoptionState(state))
                     {
                         continue;
                     }
@@ -148,6 +143,7 @@ public sealed class PageSpoolStore
                     // contention instead of creating a competing attempt beside it. But the lock may
                     // be this very store's — a concurrent open on the same instance can register the
                     // attempt between the pre-scan check and here, so re-check the held set first.
+                    BeforeAttemptProbeForTests?.Invoke(attemptDir);
                     PageSpoolAttemptLock? probe = PageSpoolAttemptLock.TryAcquire(attemptDir);
                     if (probe is null)
                     {
@@ -171,25 +167,58 @@ public sealed class PageSpoolStore
                         }
                     }
 
-                    probe.Dispose();
+                    // An owner that closed the attempt writes STATE (Published/Abandoned/Quarantined)
+                    // before releasing its lock, so a close that raced the ReadState above can only be
+                    // observed now. Re-read while holding the probe: the attempt must not be adopted
+                    // (and its terminal state overwritten with Active) once it was sealed.
+                    bool adoptable;
+                    try
+                    {
+                        adoptable = !IsTerminalAdoptionState(ReadState(attemptDir));
+                    }
+                    finally
+                    {
+                        probe.Dispose();
+                    }
+
+                    if (!adoptable)
+                    {
+                        continue;
+                    }
+
                     candidates.Add((attemptDir, manifest));
                 }
             }
 
             if (candidates.Count > 0)
             {
-                // Prefer the newest matching attempt; older matches are superseded.
+                // Prefer the newest matching attempt; older matches are superseded once one is
+                // actually adopted. An attempt that went terminal between the probe and here is
+                // skipped rather than revived, so the next candidate is tried.
                 var ordered = candidates
                     .OrderByDescending(c => c.Manifest.CreatedUtc)
                     .ThenByDescending(c => c.Directory, StringComparer.Ordinal)
                     .ToList();
 
-                for (int i = 1; i < ordered.Count; i++)
+                for (int i = 0; i < ordered.Count; i++)
                 {
-                    MarkAbandonedIfUnlocked(ordered[i].Directory);
-                }
+                    PageSpoolAttempt? adopted = AdoptAttempt(
+                        ordered[i].Directory,
+                        ordered[i].Manifest,
+                        request
+                    );
+                    if (adopted is null)
+                    {
+                        continue;
+                    }
 
-                return AdoptAttempt(ordered[0].Directory, ordered[0].Manifest, request);
+                    for (int j = i + 1; j < ordered.Count; j++)
+                    {
+                        MarkAbandonedIfUnlocked(ordered[j].Directory);
+                    }
+
+                    return adopted;
+                }
             }
 
             // No matching attempt: create the fresh one under the same root lock, so a concurrent
@@ -910,15 +939,25 @@ public sealed class PageSpoolStore
         return null;
     }
 
-    private PageSpoolAttempt AdoptAttempt(
+    private PageSpoolAttempt? AdoptAttempt(
         string attemptDir,
         PageSpoolManifest manifest,
         PageSpoolOpenRequest request
     )
     {
+        BeforeAdoptAttemptLockForTests?.Invoke(attemptDir);
         PageSpoolAttemptLock attemptLock = PageSpoolAttemptLock.Acquire(attemptDir);
         try
         {
+            // Re-check the state under the lock: an owner that sealed/abandoned the attempt may
+            // have written its terminal STATE after this candidate was probed. Reviving it here
+            // would wrap a closed attempt and overwrite the terminal state with Active.
+            if (IsTerminalAdoptionState(ReadState(attemptDir)))
+            {
+                attemptLock.Dispose();
+                return null;
+            }
+
             PageSpoolJournalValidation validation = PageSpoolJournal
                 .LoadAndValidateAsync(attemptDir, manifest, request.MaxTaskBytes)
                 .GetAwaiter()
@@ -1078,6 +1117,14 @@ public sealed class PageSpoolStore
 
         try
         {
+            // Closing an attempt writes its terminal state before releasing the lock, so a state
+            // observed under the probe is authoritative: do not overwrite Published/Quarantined
+            // with Abandoned when the caller's earlier read raced that close.
+            if (IsTerminalAdoptionState(ReadState(attemptDir)))
+            {
+                return;
+            }
+
             PageSpoolFileIo.WriteAllTextAtomic(
                 Path.Combine(attemptDir, "STATE"),
                 PageSpoolState.Abandoned.ToString()
@@ -1092,6 +1139,9 @@ public sealed class PageSpoolStore
             probe.Dispose();
         }
     }
+
+    private static bool IsTerminalAdoptionState(PageSpoolState state) =>
+        state is PageSpoolState.Abandoned or PageSpoolState.Published or PageSpoolState.Quarantined;
 
     private static (PageSpoolManifest? Manifest, bool NewerSchema) ReadManifest(string attemptDir)
     {
@@ -1253,6 +1303,19 @@ public sealed class PageSpoolStore
     ///     Null outside tests: production never blocks a rename.
     /// </summary>
     internal Func<string, bool>? RenameForDeletionBlockerForTests { get; set; }
+
+    /// <summary>
+    ///     Test seam: invoked for a candidate attempt after its initial STATE read and before the
+    ///     probe acquires its lock, so a test can close the attempt in that window and prove a
+    ///     concurrent seal is never adopted. Null outside tests.
+    /// </summary>
+    internal Action<string>? BeforeAttemptProbeForTests { get; set; }
+
+    /// <summary>
+    ///     Test seam: invoked just before adoption acquires the candidate lock, so a test can make
+    ///     the attempt terminal between candidate selection and adoption. Null outside tests.
+    /// </summary>
+    internal Action<string>? BeforeAdoptAttemptLockForTests { get; set; }
 
     private bool TryRenameForDeletion(string directory, List<string> renamed)
     {
