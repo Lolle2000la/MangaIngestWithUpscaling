@@ -603,4 +603,111 @@ public class UpscalerConfigValidatorTests
             validator.Validate(null, new UpscalerConfig { MaxCachedSessions = 0 })
         );
     }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("16 GiB")]
+    [InlineData("0")]
+    [InlineData("512MiB")]
+    [InlineData("1024")]
+    [InlineData("1.5 GiB")]
+    public void AcceptsUnsetAndValidSpoolSoftLimitSizes(string? value) =>
+        Assert.Empty(new UpscalerConfig { SpoolSoftLimitBytes = value }.FindInvalidSizeSettings());
+
+    [Theory]
+    [InlineData("16 GiBX")]
+    [InlineData("lots of room")]
+    [InlineData("-1 GiB")]
+    public void RejectsUnparseableSpoolSoftLimitSizes(string value)
+    {
+        List<string> invalid = new UpscalerConfig { SpoolSoftLimitBytes = value }
+            .FindInvalidSizeSettings()
+            .ToList();
+
+        Assert.Single(invalid);
+        Assert.Contains(
+            $"Upscaler:SpoolSoftLimitBytes = \"{value}\"",
+            invalid[0],
+            StringComparison.Ordinal
+        );
+        Assert.Contains("expected a byte count or a size", invalid[0], StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ResolvedSpoolSoftLimitBytes_DefaultsParsesAndDisables()
+    {
+        // Unset falls back to the 16 GiB default; "0" means soft-limit cleanup is disabled;
+        // an unparseable value (which the validator rejects at boot) also falls back rather than
+        // silently meaning something else at the point of use.
+        Assert.Equal(
+            UpscalerConfig.DefaultSpoolSoftLimitBytes,
+            new UpscalerConfig().ResolvedSpoolSoftLimitBytes
+        );
+        Assert.Equal(16L * 1024 * 1024 * 1024, UpscalerConfig.DefaultSpoolSoftLimitBytes);
+        Assert.Equal(
+            0,
+            new UpscalerConfig { SpoolSoftLimitBytes = "0" }.ResolvedSpoolSoftLimitBytes
+        );
+        Assert.Equal(
+            512L * 1024 * 1024,
+            new UpscalerConfig { SpoolSoftLimitBytes = "512MiB" }.ResolvedSpoolSoftLimitBytes
+        );
+        Assert.Equal(
+            UpscalerConfig.DefaultSpoolSoftLimitBytes,
+            new UpscalerConfig { SpoolSoftLimitBytes = "garbage" }.ResolvedSpoolSoftLimitBytes
+        );
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(12)]
+    [InlineData(256)]
+    public void AcceptsPageLookaheadInRange(int value) =>
+        Assert.Empty(new UpscalerConfig { PageLookahead = value }.FindInvalidPageSettings());
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    [InlineData(257)]
+    [InlineData(int.MaxValue)]
+    public void RejectsOutOfRangePageLookahead(int value)
+    {
+        List<string> invalid = new UpscalerConfig { PageLookahead = value }
+            .FindInvalidPageSettings()
+            .ToList();
+
+        Assert.Single(invalid);
+        Assert.Contains("Upscaler:PageLookahead", invalid[0], StringComparison.Ordinal);
+        Assert.Contains("expected 1-256", invalid[0], StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void PagePipelineDefaults()
+    {
+        var config = new UpscalerConfig();
+
+        Assert.Equal(12, config.PageLookahead);
+        Assert.True(config.PageGrouping);
+        Assert.False(config.PreloadSessions);
+        Assert.Equal("16 GiB", config.SpoolSoftLimitBytes);
+    }
+
+    [Fact]
+    public void ValidateResult_FailsForAnOutOfRangePageLookahead()
+    {
+        var validator = new UpscalerConfigValidator();
+
+        ValidateOptionsResult result = validator.Validate(
+            null,
+            new UpscalerConfig { PageLookahead = 0 }
+        );
+
+        Assert.True(result.Failed);
+        Assert.Contains("Upscaler:PageLookahead", result.FailureMessage, StringComparison.Ordinal);
+        Assert.Equal(
+            ValidateOptionsResult.Success,
+            validator.Validate(null, new UpscalerConfig { PageLookahead = 12 })
+        );
+    }
 }

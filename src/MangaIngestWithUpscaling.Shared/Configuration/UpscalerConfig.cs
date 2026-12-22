@@ -354,6 +354,57 @@ public record UpscalerConfig
             : ArchiveSizeLimits.DefaultMaxArchiveBytes;
 
     /// <summary>
+    ///     Soft upper bound on the bytes the whole page spool holds at once, as a byte count or a
+    ///     size string (<c>16 GiB</c>, <c>512 MiB</c>). When the spool grows past it, a sweep
+    ///     evicts idle attempts oldest-touch first down to 80% of the limit; while every remaining
+    ///     attempt is active, new work is refused rather than evicting it. Set to <c>0</c> to
+    ///     disable soft-limit cleanup entirely. Defaults to
+    ///     <see cref="DefaultSpoolSoftLimitBytes"/>.
+    /// </summary>
+    public string? SpoolSoftLimitBytes { get; set; } = "16 GiB";
+
+    /// <summary>
+    ///     The default soft spool limit (16 GiB) used when <see cref="SpoolSoftLimitBytes"/> is
+    ///     unset or unparseable.
+    /// </summary>
+    public const long DefaultSpoolSoftLimitBytes = 16L * 1024 * 1024 * 1024;
+
+    /// <summary>
+    ///     Gets the parsed soft spool limit. Unset or unparseable falls back to
+    ///     <see cref="DefaultSpoolSoftLimitBytes"/>; 0 means soft-limit cleanup is disabled.
+    /// </summary>
+    public long ResolvedSpoolSoftLimitBytes =>
+        ByteSize.TryParse(SpoolSoftLimitBytes, out ByteSize parsed)
+            ? parsed.Bytes
+            : DefaultSpoolSoftLimitBytes;
+
+    /// <summary>
+    ///     How many pages ahead of the current one the streaming paths may prepare. Must be within
+    ///     1..<see cref="MaxPageLookaheadSupported"/>; anything else fails startup in
+    ///     <see cref="UpscalerConfigValidator"/>.
+    /// </summary>
+    public int PageLookahead { get; set; } = 12;
+
+    /// <summary>
+    ///     The largest <see cref="PageLookahead"/> the validator accepts.
+    /// </summary>
+    public const int MaxPageLookaheadSupported = 256;
+
+    /// <summary>
+    ///     When enabled (the default), pages whose upscaling plan keys match are executed
+    ///     contiguously so they can share one session; low-confidence pages stay singletons.
+    /// </summary>
+    public bool PageGrouping { get; set; } = true;
+
+    /// <summary>
+    ///     When enabled, upscaling sessions for the planned page group are preloaded before the
+    ///     page that needs them, hiding session-rebuild cost behind the previous page's work.
+    ///     Disabled by default: preloading holds device memory for sessions the chapter may never
+    ///     reach.
+    /// </summary>
+    public bool PreloadSessions { get; set; } = false;
+
+    /// <summary>
     /// How long a worker waits for a page manifest. The manifest normally returns immediately, but
     /// when a chapter is already fully spooled the server assembles the CBZ before answering, which
     /// can exceed a short deadline for a large chapter on slow storage — the worker would then

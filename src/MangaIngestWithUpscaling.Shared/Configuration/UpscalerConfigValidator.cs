@@ -23,6 +23,7 @@ public static class UpscalerConfigSizeValidation
                     config.VramExclusiveThresholdBytes
                 ),
                 (nameof(UpscalerConfig.MaxSpoolBytesPerTask), config.MaxSpoolBytesPerTask),
+                (nameof(UpscalerConfig.SpoolSoftLimitBytes), config.SpoolSoftLimitBytes),
             }
         )
         {
@@ -107,9 +108,27 @@ public sealed class UpscalerConfigValidator : IValidateOptions<UpscalerConfig>
         invalid.AddRange(options.FindInvalidGpuBackendSettings());
         invalid.AddRange(options.FindInvalidAvifEncoderSettings());
         invalid.AddRange(options.FindInvalidSessionCacheSettings());
+        invalid.AddRange(options.FindInvalidPageSettings());
         return invalid.Count == 0
             ? ValidateOptionsResult.Success
             : ValidateOptionsResult.Fail(invalid);
+    }
+}
+
+/// <summary>
+/// The page-pipeline half of <see cref="UpscalerConfigValidator"/>. The lookahead bound is
+/// checked here because a zero or negative lookahead would make the streaming paths spin or
+/// refuse to prepare anything, and an unbounded one would let a single task pin a large slice of
+/// device memory — both are clearer as a boot failure than as runtime weirdness.
+/// </summary>
+public static class UpscalerConfigPageValidation
+{
+    public static IEnumerable<string> FindInvalidPageSettings(this UpscalerConfig config)
+    {
+        if (config.PageLookahead is < 1 or > UpscalerConfig.MaxPageLookaheadSupported)
+        {
+            yield return $"{UpscalerConfig.Position}:{nameof(UpscalerConfig.PageLookahead)} = {config.PageLookahead}: expected 1-{UpscalerConfig.MaxPageLookaheadSupported} pages ahead of the current page";
+        }
     }
 }
 
