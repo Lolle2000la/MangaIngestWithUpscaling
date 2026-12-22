@@ -1,3 +1,4 @@
+using System.Reflection;
 using MangaIngestWithUpscaling.Shared.Configuration;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Services.Inference;
@@ -293,6 +294,13 @@ public class OnnxUpscaleEngineMultiSessionCacheTests : IDisposable
         // …and the probes' temporary sessions were built: one dtype probe and one usability probe
         // on page 1; page 2 hits both caches and builds nothing.
         Assert.Equal(2, factory.UncachedSessions.Count);
+        // …and they did not leak: each probe disposes its temporary session when it returns
+        // (the engine's using), so none stays resident beside the variants afterwards.  ORT's
+        // InferenceSession exposes no public disposal state, so the flag its Dispose() sets is
+        // read reflectively; a future ORT renaming it fails this loudly, not vacuously.
+        Assert.All(factory.UncachedSessions, session =>
+            Assert.True(IsDisposed(session), "the probe leaked its temporary session")
+        );
         // The page itself ran on the variant cache alone, and the second page reused it.
         Assert.Equal(1, factory.VariantSessionCount);
         Assert.Equal(2, factory.Acquisitions.Count);
@@ -437,6 +445,30 @@ public class OnnxUpscaleEngineMultiSessionCacheTests : IDisposable
         using var probe = new InferenceSession(modelPath);
         return probe.InputMetadata.TryGetValue("input", out var meta)
             && meta.ElementType == typeof(Float16);
+    }
+
+    /// <summary>
+    /// Whether an <see cref="InferenceSession"/> has been disposed.  ORT exposes no public
+    /// disposal state, and the engine disposes the probes' temporary sessions itself rather
+    /// than through the factory, so the test reads the private flag ORT's own <c>Dispose()</c>
+    /// sets.  A future ORT that renames the field fails the calling test loudly instead of
+    /// passing vacuously.
+    /// </summary>
+    private static bool IsDisposed(InferenceSession session)
+    {
+        FieldInfo? field = typeof(InferenceSession).GetField(
+            "_disposed",
+            BindingFlags.NonPublic | BindingFlags.Instance
+        );
+        if (field is null)
+        {
+            throw new InvalidOperationException(
+                "InferenceSession._disposed was not found: the pinned Microsoft.ML.OnnxRuntime "
+                    + "version no longer matches this check."
+            );
+        }
+
+        return (bool)field.GetValue(session)!;
     }
 
     /// <summary>

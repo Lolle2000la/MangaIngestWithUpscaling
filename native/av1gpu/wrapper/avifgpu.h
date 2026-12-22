@@ -36,9 +36,13 @@
  * should disable the GPU path); AVIFGPU_ERR_NONFINITE maps to
  * NonFiniteModelOutputException; AVIFGPU_ERR_ENCODE is a deterministic
  * av1gpu config/encode failure (the caller may fall back, e.g. to NetVips on
- * the downloaded page RGB).  Any error in add_tile/finish_encode marks the
- * accumulator failed: later calls return AVIFGPU_ERR_INVALID until destroy
- * (download_rgb stays available when the page itself is fully blended).
+ * the downloaded page RGB).  Any error in add_tile marks the accumulator
+ * failed: later calls return AVIFGPU_ERR_INVALID until destroy.  In
+ * finish_encode the argument-validation refusals (null pointers, bad
+ * quality/mono/yuv444/palette, an incomplete page) leave the accumulator
+ * usable — correct the arguments and call again — while its execution and
+ * encode errors mark it failed the same way.  (download_rgb stays available
+ * when the page itself is fully blended.)
  */
 #ifndef AVIFGPU_H
 #define AVIFGPU_H

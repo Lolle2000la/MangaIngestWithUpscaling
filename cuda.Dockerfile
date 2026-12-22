@@ -1,7 +1,10 @@
 ARG BASE_IMAGE=nvidia/cuda:13.5.0-cudnn-runtime-ubuntu24.04
 # The devel image builds libavifgpu.so (native/av1gpu); only the shared library
 # reaches the final image.  AV1GPU_CUDA_ARCHITECTURES is the CUDA architecture
-# list for that build (the NAS/RTX-5070-Ti-generation default: Ada = 89);
+# list for that build; the default 89 targets the NAS's Ada GPU (RTX 2000 Ada).
+# Other GPUs need an explicit --build-arg AV1GPU_CUDA_ARCHITECTURES=<arch>
+# (e.g. Blackwell RTX 50 series = 120): without a matching kernel image
+# avifgpu_probe returns UNSUPPORTED and the app falls back to NetVips.
 # AV1GPU_BUILD_JOBS caps its parallelism (k_recon's units peak at ~18 GB RSS).
 ARG CUDA_DEVEL_IMAGE=nvidia/cuda:13.5.1-devel-ubuntu24.04
 ARG AV1GPU_CUDA_ARCHITECTURES=89
