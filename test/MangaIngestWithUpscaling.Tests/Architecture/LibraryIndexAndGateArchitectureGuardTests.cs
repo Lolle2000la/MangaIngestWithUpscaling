@@ -50,6 +50,14 @@ public class LibraryIndexAndGateArchitectureGuardTests
             "src/MangaIngestWithUpscaling/Services/MangaManagement/MangaMerger.cs",
             2
         ),
+        (
+            // Structural full re-resolution of the cached baseline's entries under the held
+            // epoch load (symlink-alias safety): no per-chapter delta can re-resolve every
+            // physical identity, and this runs once per epoch load — not per chapter — with no
+            // DB re-query.
+            ScanCacheRelativePath,
+            1
+        ),
     ];
 
     /// <summary>
