@@ -627,10 +627,16 @@ public class MangasRenameTests : BunitContext
             TimeSpan.FromSeconds(10)
         );
 
-        Manga trackedManga = _dbContext.MangaSeries.Local.Single(m => m.Id == 1);
-        Assert.Equal("Old Title", trackedManga.PrimaryTitle);
-        Assert.False(trackedManga.ShouldUpscale);
-        Assert.False(_dbContext.ChangeTracker.HasChanges());
+        component.WaitForAssertion(
+            () =>
+            {
+                Manga trackedManga = _dbContext.MangaSeries.Local.Single(m => m.Id == 1);
+                Assert.Equal("Old Title", trackedManga.PrimaryTitle);
+                Assert.False(trackedManga.ShouldUpscale);
+                Assert.False(_dbContext.ChangeTracker.HasChanges());
+            },
+            TimeSpan.FromSeconds(10)
+        );
 
         await using ApplicationDbContext verify = _testDb.CreateContext();
         Manga persisted = await verify.MangaSeries.AsNoTracking().SingleAsync(m => m.Id == 1, ct);
@@ -1568,6 +1574,292 @@ public class MangasRenameTests : BunitContext
             .Chapters.AsNoTracking()
             .SingleAsync(c => c.Id == 1, CancellationToken.None);
         Assert.Equal("Old Title/Chapter 1.cbz", persistedChapter.RelativePath);
+    }
+
+    [Fact]
+    public async Task Mangas_RowRename_SuccessfulCommitDuringSameRowReEditKeepsCommittedScalars()
+    {
+        await SeedMangaAsync(shouldUpscale: false);
+        await SeedSecondMangaAsync();
+
+        var promptStarted = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var promptRelease = new TaskCompletionSource<RenameResult?>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        _metadataChanger
+            .ResolveTitleCollisionAsync(
+                Arg.Any<int>(),
+                Arg.Any<string>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(call =>
+            {
+                promptStarted.TrySetResult(true);
+                return promptRelease.Task;
+            });
+        _metadataChanger
+            .ChangeMangaTitle(
+                Arg.Any<Manga>(),
+                Arg.Any<string>(),
+                Arg.Any<bool>(),
+                Arg.Any<CancellationToken>(),
+                Arg.Any<IProgress<MangaRenameProgress>>()
+            )
+            .Returns(call =>
+            {
+                Manga manga = call.ArgAt<Manga>(0);
+                string newTitle = call.ArgAt<string>(1);
+                manga.PrimaryTitle = newTitle;
+                return Task.FromResult(RenameResult.Ok);
+            });
+
+        CancellationToken ct = Xunit.TestContext.Current.CancellationToken;
+        IRenderedComponent<Mangas> component = RenderMangas();
+        try
+        {
+            await BeginRenameAsync(component, "New Title", toggleShouldUpscaleTo: true);
+            await promptStarted.Task.WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+            // Start a replacement edit on the same row while the first commit awaits the
+            // collision prompt, then let the first commit finish its title transaction and save.
+            await OpenRowEditorAsync(component, "New Title");
+            promptRelease.TrySetResult(null);
+
+            component.WaitForAssertion(
+                () =>
+                {
+                    _metadataChanger
+                        .Received(1)
+                        .ChangeMangaTitle(
+                            Arg.Any<Manga>(),
+                            "New Title",
+                            Arg.Any<bool>(),
+                            Arg.Any<CancellationToken>(),
+                            Arg.Any<IProgress<MangaRenameProgress>>()
+                        );
+                    Manga tracked = _dbContext.MangaSeries.Local.Single(m => m.Id == 1);
+                    Assert.Equal("New Title", tracked.PrimaryTitle);
+                    Assert.True(tracked.ShouldUpscale);
+                    Assert.False(
+                        _dbContext.Entry(tracked).Property(m => m.PrimaryTitle).IsModified
+                    );
+                    Assert.False(
+                        _dbContext.Entry(tracked).Property(m => m.ShouldUpscale).IsModified
+                    );
+                    Assert.False(_dbContext.ChangeTracker.HasChanges());
+                },
+                TimeSpan.FromSeconds(10)
+            );
+
+            // Cancelling the replacement editor must not restore the pre-commit baseline.
+            MethodInfo restoreOnCancel = typeof(Mangas).GetMethod(
+                "RestoreOnCancel",
+                BindingFlags.Instance | BindingFlags.NonPublic
+            )!;
+            Manga trackedForCancel = _dbContext.MangaSeries.Local.Single(m => m.Id == 1);
+            await component.InvokeAsync(() =>
+                restoreOnCancel.Invoke(component.Instance, new object[] { trackedForCancel })
+            );
+
+            component.WaitForAssertion(
+                () =>
+                {
+                    Assert.Empty(
+                        (System.Collections.ICollection)GetPrivateField(
+                            component.Instance,
+                            "_pendingRowRestores"
+                        )
+                    );
+                    Manga tracked = _dbContext.MangaSeries.Local.Single(m => m.Id == 1);
+                    Assert.Equal("New Title", tracked.PrimaryTitle);
+                    Assert.True(tracked.ShouldUpscale);
+                    Assert.False(_dbContext.ChangeTracker.HasChanges());
+                    using ApplicationDbContext verify = _testDb.CreateContext();
+                    Manga persisted = verify.MangaSeries.AsNoTracking().Single(m => m.Id == 1);
+                    Assert.Equal("New Title", persisted.PrimaryTitle);
+                    Assert.True(persisted.ShouldUpscale);
+                },
+                TimeSpan.FromSeconds(10)
+            );
+        }
+        finally
+        {
+            promptRelease.TrySetResult(null);
+        }
+    }
+
+    [Fact]
+    public async Task Mangas_RowRename_PreflightFailureAfterReplacementCommitted_DoesNotRevertReplacementSave()
+    {
+        await SeedMangaAsync(shouldUpscale: false);
+        await SeedSecondMangaAsync();
+
+        var promptStarted = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var promptRelease = new TaskCompletionSource<RenameResult?>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        _metadataChanger
+            .ResolveTitleCollisionAsync(
+                Arg.Any<int>(),
+                Arg.Any<string>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(call =>
+            {
+                promptStarted.TrySetResult(true);
+                return promptRelease.Task;
+            });
+
+        CancellationToken ct = Xunit.TestContext.Current.CancellationToken;
+        IRenderedComponent<Mangas> component = RenderMangas();
+        try
+        {
+            await BeginRenameAsync(component, "New Title", toggleShouldUpscaleTo: true);
+            await promptStarted.Task.WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+            // Replacement editor opens on the same row during the first commit's prompt. It
+            // saves through its own commit before the stale preflight fails.
+            await OpenRowEditorAsync(component, "New Title");
+            IRenderedComponent<MudTextField<string>> titleField = component
+                .FindComponents<MudTextField<string>>()
+                .Last();
+            await component.InvokeAsync(() =>
+                titleField.Instance.ValueChanged.InvokeAsync("Old Title")
+            );
+            IRenderedComponent<MudCheckBox<bool?>> shouldUpscaleField = component
+                .FindComponents<MudCheckBox<bool?>>()
+                .Last();
+            await component.InvokeAsync(() =>
+                shouldUpscaleField.Instance.ValueChanged.InvokeAsync(true)
+            );
+            IElement? commitButton = component
+                .FindAll("button")
+                .FirstOrDefault(b => b.GetAttribute("aria-label")?.Contains("Commit edit") == true);
+            Assert.NotNull(commitButton);
+            await component.InvokeAsync(() => commitButton!.Click(new MouseEventArgs()));
+
+            component.WaitForAssertion(
+                () =>
+                {
+                    using ApplicationDbContext verify = _testDb.CreateContext();
+                    Manga persisted = verify.MangaSeries.AsNoTracking().Single(m => m.Id == 1);
+                    Assert.Equal("Old Title", persisted.PrimaryTitle);
+                    Assert.True(persisted.ShouldUpscale);
+                    Assert.False((bool)GetPrivateField(component.Instance, "_isProcessing"));
+                },
+                TimeSpan.FromSeconds(10)
+            );
+
+            promptRelease.TrySetException(new InvalidOperationException("preflight boom"));
+
+            component.WaitForAssertion(
+                () =>
+                {
+                    _snackbar.Received(1).Add("Error: preflight boom", Severity.Error);
+                    Manga tracked = _dbContext.MangaSeries.Local.Single(m => m.Id == 1);
+                    Assert.Equal("Old Title", tracked.PrimaryTitle);
+                    Assert.True(tracked.ShouldUpscale);
+                    Assert.False(
+                        _dbContext.Entry(tracked).Property(m => m.PrimaryTitle).IsModified
+                    );
+                    Assert.False(
+                        _dbContext.Entry(tracked).Property(m => m.ShouldUpscale).IsModified
+                    );
+                    Assert.False(_dbContext.ChangeTracker.HasChanges());
+                },
+                TimeSpan.FromSeconds(10)
+            );
+        }
+        finally
+        {
+            if (!promptRelease.Task.IsCompleted)
+            {
+                promptRelease.TrySetException(
+                    new InvalidOperationException("test teardown preflight failure")
+                );
+            }
+        }
+
+        await using ApplicationDbContext verify = _testDb.CreateContext();
+        Manga persistedRow = await verify
+            .MangaSeries.AsNoTracking()
+            .SingleAsync(m => m.Id == 1, CancellationToken.None);
+        Assert.Equal("Old Title", persistedRow.PrimaryTitle);
+        Assert.True(persistedRow.ShouldUpscale);
+    }
+
+    [Fact]
+    public async Task Mangas_RowRename_PreCommitFailureAfterExternalAltTitleDelete_DropsDetachedGhost()
+    {
+        await SeedMangaAsync(shouldUpscale: false);
+        _dbContext.MangaAlternativeTitles.AddRange(
+            new MangaAlternativeTitle { MangaId = 1, Title = "Old Title" },
+            new MangaAlternativeTitle { MangaId = 1, Title = "Existing Alt" }
+        );
+        await _dbContext.SaveChangesAsync(CancellationToken.None);
+        _dbContext.ChangeTracker.Clear();
+
+        CancellationToken ct = Xunit.TestContext.Current.CancellationToken;
+        Manga tracked = await _dbContext
+            .MangaSeries.Include(m => m.OtherTitles)
+            .SingleAsync(m => m.Id == 1, ct);
+        MangaAlternativeTitle ghost = tracked.OtherTitles.Single(t => t.Title == "Old Title");
+
+        async Task<RenameResult?> DeleteAltTitleThenFailAsync()
+        {
+            await Task.Run(async () =>
+            {
+                await using ApplicationDbContext backend = _testDb.CreateContext();
+                MangaAlternativeTitle row = await backend.MangaAlternativeTitles.SingleAsync(
+                    t => t.MangaId == 1 && t.Title == "Old Title",
+                    CancellationToken.None
+                );
+                backend.MangaAlternativeTitles.Remove(row);
+                await backend.SaveChangesAsync(CancellationToken.None);
+            });
+            throw new InvalidOperationException("preflight boom");
+        }
+
+        _metadataChanger
+            .ResolveTitleCollisionAsync(
+                Arg.Any<int>(),
+                Arg.Any<string>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(_ => DeleteAltTitleThenFailAsync());
+
+        IRenderedComponent<Mangas> component = RenderMangas();
+        await BeginRenameAsync(component, "New Title", toggleShouldUpscaleTo: true);
+
+        component.WaitForAssertion(
+            () =>
+            {
+                _snackbar.Received(1).Add("Error: preflight boom", Severity.Error);
+                Assert.Equal("Old Title", tracked.PrimaryTitle);
+                Assert.False(tracked.ShouldUpscale);
+                Assert.DoesNotContain(tracked.OtherTitles, t => ReferenceEquals(t, ghost));
+                Assert.DoesNotContain(tracked.OtherTitles, t => t.Title == "Old Title");
+                Assert.Contains(tracked.OtherTitles, t => t.Title == "Existing Alt");
+                Assert.Equal(EntityState.Detached, _dbContext.Entry(ghost).State);
+                Assert.False(_dbContext.ChangeTracker.HasChanges());
+            },
+            TimeSpan.FromSeconds(10)
+        );
+
+        // ChangePrimaryTitle checks OtherTitles for the old title before adding it as an
+        // alternative; a leftover detached ghost must not suppress the real addition.
+        tracked.ChangePrimaryTitle("New Title", true);
+
+        Assert.Equal("New Title", tracked.PrimaryTitle);
+        Assert.Contains(tracked.OtherTitles, t =>
+            t.Title == "Old Title" && !ReferenceEquals(t, ghost)
+        );
+        Assert.Contains(tracked.OtherTitles, t => t.Title == "Existing Alt");
+        Assert.DoesNotContain(tracked.OtherTitles, t => ReferenceEquals(t, ghost));
     }
 
     private static async Task<(Task Holder, TaskCompletionSource<bool> Release)> HoldGateAsync(

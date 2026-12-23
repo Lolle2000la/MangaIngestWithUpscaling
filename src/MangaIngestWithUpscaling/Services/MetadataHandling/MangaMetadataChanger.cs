@@ -436,7 +436,8 @@ public class MangaMetadataChanger(
 
                 chapter.RelativePath = targetRelativePath;
                 chapter.ModifiedAt = committedModifiedAt;
-                MarkTrackedPropertiesClean(
+                TrackedEntityState.MarkPropertiesClean(
+                    dbContext,
                     chapter,
                     nameof(Chapter.RelativePath),
                     nameof(Chapter.ModifiedAt)
@@ -4011,7 +4012,8 @@ public class MangaMetadataChanger(
     {
         chapter.RelativePath = relativePath;
         chapter.ModifiedAt = modifiedAt;
-        MarkTrackedPropertiesClean(
+        TrackedEntityState.MarkPropertiesClean(
+            dbContext,
             chapter,
             nameof(Chapter.RelativePath),
             nameof(Chapter.ModifiedAt)
@@ -4392,7 +4394,7 @@ public class MangaMetadataChanger(
             manga
                 .OtherTitles.Select(t => new TrackedAlternativeTitleSnapshot(
                     t,
-                    TryGetTrackedEntityState(dbContext, t)
+                    TrackedEntityState.GetState(dbContext, t)
                 ))
                 .ToList(),
             renameOperations
@@ -4437,7 +4439,7 @@ public class MangaMetadataChanger(
                 )
             )
             {
-                TrySetTrackedEntityState(dbContext, current, EntityState.Detached);
+                TrackedEntityState.SetState(dbContext, current, EntityState.Detached);
             }
         }
 
@@ -4445,7 +4447,7 @@ public class MangaMetadataChanger(
         foreach (TrackedAlternativeTitleSnapshot captured in snapshot.AlternativeTitles)
         {
             manga.OtherTitles.Add(captured.Title);
-            TrySetTrackedEntityState(dbContext, captured.Title, captured.State);
+            TrackedEntityState.SetState(dbContext, captured.Title, captured.State);
         }
 
         RestoreTrackedEntitySnapshot(manga, snapshot.Manga);
@@ -4463,7 +4465,7 @@ public class MangaMetadataChanger(
         {
             if (entry.State != EntityState.Detached)
             {
-                TrySetTrackedEntityState(dbContext, entity, EntityState.Detached);
+                TrackedEntityState.SetState(dbContext, entity, EntityState.Detached);
             }
 
             return;
@@ -4494,38 +4496,6 @@ public class MangaMetadataChanger(
             propertyEntry.OriginalValue = property.OriginalValue;
             propertyEntry.CurrentValue = property.CurrentValue;
             propertyEntry.IsModified = property.IsModified;
-        }
-    }
-
-    private static EntityState TryGetTrackedEntityState(
-        ApplicationDbContext dbContext,
-        object entity
-    )
-    {
-        try
-        {
-            return dbContext.Entry(entity).State;
-        }
-        catch (InvalidOperationException)
-        {
-            // The entity is not tracked by this context; there is no tracker state to restore.
-            return EntityState.Detached;
-        }
-    }
-
-    private static void TrySetTrackedEntityState(
-        ApplicationDbContext dbContext,
-        object entity,
-        EntityState state
-    )
-    {
-        try
-        {
-            dbContext.Entry(entity).State = state;
-        }
-        catch (InvalidOperationException)
-        {
-            // The entity left the tracker meanwhile; there is nothing to restore.
         }
     }
 
@@ -5476,7 +5446,12 @@ public class MangaMetadataChanger(
 
             manga.PrimaryTitle = freshManga.PrimaryTitle;
             manga.ModifiedAt = freshManga.ModifiedAt;
-            MarkTrackedPropertiesClean(manga, nameof(Manga.PrimaryTitle), nameof(Manga.ModifiedAt));
+            TrackedEntityState.MarkPropertiesClean(
+                dbContext,
+                manga,
+                nameof(Manga.PrimaryTitle),
+                nameof(Manga.ModifiedAt)
+            );
 
             var committedChaptersById = freshManga.Chapters.ToDictionary(c => c.Id);
             var operationChapterIds = new HashSet<int>();
@@ -5752,8 +5727,9 @@ public class MangaMetadataChanger(
 
     private void MarkRenameCallerGraphClean(Manga manga, Chapter chapter)
     {
-        MarkTrackedPropertiesClean(manga, nameof(Manga.PrimaryTitle));
-        MarkTrackedPropertiesClean(
+        TrackedEntityState.MarkPropertiesClean(dbContext, manga, nameof(Manga.PrimaryTitle));
+        TrackedEntityState.MarkPropertiesClean(
+            dbContext,
             chapter,
             nameof(Chapter.FileName),
             nameof(Chapter.RelativePath),
@@ -5761,58 +5737,5 @@ public class MangaMetadataChanger(
             nameof(Chapter.UpscalerProfileId),
             nameof(Chapter.ModifiedAt)
         );
-    }
-
-    /// <summary>
-    ///     Marks only the committed properties as clean (OriginalValue = CurrentValue, IsModified =
-    ///     false) while leaving unrelated pending edits on the caller's tracked entity intact.
-    /// </summary>
-    private void MarkTrackedPropertiesClean(object entity, params string[] propertyNames)
-    {
-        if (propertyNames.Length == 0)
-        {
-            return;
-        }
-
-        var entry = dbContext.Entry(entity);
-        if (entry.State is EntityState.Detached or EntityState.Added or EntityState.Deleted)
-        {
-            return;
-        }
-
-        var names = new HashSet<string>(propertyNames, StringComparer.Ordinal);
-        bool otherModified = false;
-        foreach (var property in entry.Properties)
-        {
-            if (names.Contains(property.Metadata.Name))
-            {
-                continue;
-            }
-
-            if (property.IsModified)
-            {
-                otherModified = true;
-                break;
-            }
-        }
-
-        foreach (string name in propertyNames)
-        {
-            var property = entry.Property(name);
-            if (property.Metadata.IsKey())
-            {
-                // Key properties are never marked modified; touching them can break identity.
-                property.IsModified = false;
-                continue;
-            }
-
-            property.OriginalValue = property.CurrentValue;
-            property.IsModified = false;
-        }
-
-        if (entry.State == EntityState.Modified && !otherModified)
-        {
-            entry.State = EntityState.Unchanged;
-        }
     }
 }

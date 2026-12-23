@@ -121,7 +121,7 @@ internal static class AlternativeTitleTrackerReconciler
                 )
             )
             {
-                TrySetTrackedEntityState(dbContext, conflicting.Entity, EntityState.Detached);
+                TrackedEntityState.SetState(dbContext, conflicting.Entity, EntityState.Detached);
             }
 
             if (instance is null)
@@ -158,7 +158,7 @@ internal static class AlternativeTitleTrackerReconciler
                 instanceEntry.State = EntityState.Unchanged;
             }
 
-            MarkTrackedPropertiesClean(
+            TrackedEntityState.MarkPropertiesClean(
                 dbContext,
                 instance,
                 nameof(MangaAlternativeTitle.Title),
@@ -184,16 +184,16 @@ internal static class AlternativeTitleTrackerReconciler
             if (committedTitles.ContainsKey(existing.Title))
             {
                 // A conflicting tracked row for a committed title that could not represent it.
-                TrySetTrackedEntityState(dbContext, existing, EntityState.Detached);
+                TrackedEntityState.SetState(dbContext, existing, EntityState.Detached);
                 continue;
             }
 
-            EntityState state = TryGetTrackedEntityState(dbContext, existing);
+            EntityState state = TrackedEntityState.GetState(dbContext, existing);
             if (state is EntityState.Unchanged or EntityState.Modified or EntityState.Deleted)
             {
                 // An existing persisted row removed from the committed graph: detach it so it is
                 // not saved as a stale deletion. Pending Added/Detached drafts are preserved.
-                TrySetTrackedEntityState(dbContext, existing, EntityState.Detached);
+                TrackedEntityState.SetState(dbContext, existing, EntityState.Detached);
                 continue;
             }
 
@@ -224,7 +224,7 @@ internal static class AlternativeTitleTrackerReconciler
 
             if (entry.Entity.MangaId == mangaId || ReferenceEquals(entry.Entity.Manga, manga))
             {
-                TrySetTrackedEntityState(dbContext, entry.Entity, EntityState.Detached);
+                TrackedEntityState.SetState(dbContext, entry.Entity, EntityState.Detached);
             }
         }
 
@@ -324,7 +324,8 @@ internal static class AlternativeTitleTrackerReconciler
             if (!exists)
             {
                 retained.Remove(entity);
-                TrySetTrackedEntityState(dbContext, entity, EntityState.Detached);
+                manga.OtherTitles.Remove(entity);
+                TrackedEntityState.SetState(dbContext, entity, EntityState.Detached);
             }
         }
 
@@ -382,7 +383,11 @@ internal static class AlternativeTitleTrackerReconciler
         var finalTitles = new List<MangaAlternativeTitle>();
         foreach (MangaAlternativeTitle entity in manga.OtherTitles)
         {
-            if (TryGetTrackedEntityState(dbContext, entity) == EntityState.Deleted)
+            EntityState state = TrackedEntityState.GetState(dbContext, entity);
+            if (
+                state == EntityState.Deleted
+                || (state == EntityState.Detached && !retained.Contains(entity))
+            )
             {
                 continue;
             }
@@ -396,7 +401,7 @@ internal static class AlternativeTitleTrackerReconciler
         foreach (MangaAlternativeTitle entity in retained)
         {
             if (
-                TryGetTrackedEntityState(dbContext, entity) == EntityState.Deleted
+                TrackedEntityState.GetState(dbContext, entity) == EntityState.Deleted
                 || finalTitles.Contains(entity)
             )
             {
@@ -422,89 +427,6 @@ internal static class AlternativeTitleTrackerReconciler
         catch (InvalidOperationException)
         {
             return false;
-        }
-    }
-
-    private static EntityState TryGetTrackedEntityState(
-        ApplicationDbContext dbContext,
-        object entity
-    )
-    {
-        try
-        {
-            return dbContext.Entry(entity).State;
-        }
-        catch (InvalidOperationException)
-        {
-            return EntityState.Detached;
-        }
-    }
-
-    private static void TrySetTrackedEntityState(
-        ApplicationDbContext dbContext,
-        object entity,
-        EntityState state
-    )
-    {
-        try
-        {
-            dbContext.Entry(entity).State = state;
-        }
-        catch (InvalidOperationException)
-        {
-            // The entity left the tracker meanwhile; there is nothing to restore.
-        }
-    }
-
-    private static void MarkTrackedPropertiesClean(
-        ApplicationDbContext dbContext,
-        object entity,
-        params string[] propertyNames
-    )
-    {
-        if (propertyNames.Length == 0)
-        {
-            return;
-        }
-
-        EntityEntry entry = dbContext.Entry(entity);
-        if (entry.State is EntityState.Detached or EntityState.Added or EntityState.Deleted)
-        {
-            return;
-        }
-
-        var names = new HashSet<string>(propertyNames, StringComparer.Ordinal);
-        bool otherModified = false;
-        foreach (PropertyEntry property in entry.Properties)
-        {
-            if (names.Contains(property.Metadata.Name))
-            {
-                continue;
-            }
-
-            if (property.IsModified)
-            {
-                otherModified = true;
-                break;
-            }
-        }
-
-        foreach (string name in propertyNames)
-        {
-            PropertyEntry property = entry.Property(name);
-            if (property.Metadata.IsKey())
-            {
-                property.IsModified = false;
-                continue;
-            }
-
-            property.OriginalValue = property.CurrentValue;
-            property.IsModified = false;
-        }
-
-        if (entry.State == EntityState.Modified && !otherModified)
-        {
-            entry.State = EntityState.Unchanged;
         }
     }
 }

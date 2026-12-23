@@ -188,6 +188,7 @@
     private readonly object _rowEditLock = new();
     private readonly Dictionary<int, RowEditSession> _rowEdits = new();
     private readonly Dictionary<int, List<RowEditSession>> _pendingRowRestores = new();
+    private readonly Dictionary<int, RowCommitState> _rowCommits = new();
 
     private sealed class RowEditSession
     {
@@ -201,6 +202,18 @@
         // The values the editor showed when this session opened. Used to tell which fields the
         // user changed in this session when an earlier queued operation reconciles underneath it.
         public required Manga EditStart { get; set; }
+
+        // Row commit version at which Snapshot/EditStart were last synchronized with the persisted
+        // row. Properties committed at a later version are persisted truth and must not be reverted
+        // to this session's pre-edit snapshot.
+        public int BaselineVersion { get; set; }
+    }
+
+    private sealed class RowCommitState
+    {
+        public int Version;
+        public int FullSaveVersion;
+        public Dictionary<string, int> PropertyVersions { get; } = new(StringComparer.Ordinal);
     }
 
     private CompositeDisposable disposables = new();
@@ -565,6 +578,71 @@
         }
     }
 
+    private RowCommitState GetOrAddRowCommitStateLocked(int mangaId)
+    {
+        if (!_rowCommits.TryGetValue(mangaId, out RowCommitState? state))
+        {
+            state = new RowCommitState();
+            _rowCommits[mangaId] = state;
+        }
+
+        return state;
+    }
+
+    private int GetRowCommitVersionLocked(int mangaId) =>
+        _rowCommits.TryGetValue(mangaId, out RowCommitState? state) ? state.Version : 0;
+
+    private int RecordRowTitleCommitLocked(int mangaId)
+    {
+        RowCommitState state = GetOrAddRowCommitStateLocked(mangaId);
+        state.Version++;
+        state.PropertyVersions[nameof(Manga.PrimaryTitle)] = state.Version;
+        state.PropertyVersions[nameof(Manga.ModifiedAt)] = state.Version;
+        return state.Version;
+    }
+
+    private int RecordRowFullSaveLocked(int mangaId)
+    {
+        RowCommitState state = GetOrAddRowCommitStateLocked(mangaId);
+        state.Version++;
+        state.FullSaveVersion = state.Version;
+        return state.Version;
+    }
+
+    private bool WasPropertyCommittedSinceLocked(
+        int mangaId,
+        string propertyName,
+        int baselineVersion
+    )
+    {
+        if (!_rowCommits.TryGetValue(mangaId, out RowCommitState? state))
+        {
+            return false;
+        }
+
+        return state.FullSaveVersion > baselineVersion
+            || (
+                state.PropertyVersions.TryGetValue(propertyName, out int version)
+                && version > baselineVersion
+            );
+    }
+
+    private void RecordRowTitleCommit(int mangaId)
+    {
+        lock (_rowEditLock)
+        {
+            RecordRowTitleCommitLocked(mangaId);
+        }
+    }
+
+    private void RecordRowFullSave(int mangaId)
+    {
+        lock (_rowEditLock)
+        {
+            RecordRowFullSaveLocked(mangaId);
+        }
+    }
+
     private void RemoveRowEditSession(RowEditSession? session)
     {
         if (session is null)
@@ -614,6 +692,7 @@
         lock (_rowEditLock)
         {
             Manga baseline = source.Clone();
+            int baselineVersion = GetRowCommitVersionLocked(source.Id);
             if (
                 _pendingRowRestores.TryGetValue(
                     source.Id,
@@ -626,12 +705,14 @@
                 // cancelled edit's values, so the clean baseline is the earliest queued restore,
                 // not the current entity state.
                 baseline = pending[0].Snapshot.Clone();
+                baselineVersion = pending[0].BaselineVersion;
             }
             else if (_rowEdits.TryGetValue(source.Id, out RowEditSession? existing))
             {
                 // Coalesce over an existing active session instead of losing its pre-edit
                 // baseline; its commit/cancel handler keeps its own session reference.
                 baseline = existing.Snapshot.Clone();
+                baselineVersion = existing.BaselineVersion;
             }
 
             _rowEdits[source.Id] = new RowEditSession
@@ -639,6 +720,7 @@
                 Manga = source,
                 Snapshot = baseline,
                 EditStart = source.Clone(),
+                BaselineVersion = baselineVersion,
             };
         }
     }
@@ -717,6 +799,7 @@
             // Re-read under the lock: a new editor can open between the check above and the
             // mutation, and this restore must never apply its snapshot over that newer session.
             newerSession = GetNewerActiveRowEditSession(session);
+            int currentCommitVersion = GetRowCommitVersionLocked(manga.Id);
 
             // Undo the row edit's field mutations from the pre-edit snapshot, preserving any
             // pending changes those fields already carried before the row edit began. Used where
@@ -733,10 +816,29 @@
                 object? preEditValue = property.Metadata.PropertyInfo.GetValue(
                     session.Snapshot
                 );
+                bool committedSinceBaseline = WasPropertyCommittedSinceLocked(
+                    manga.Id,
+                    property.Metadata.Name,
+                    session.BaselineVersion
+                );
+                object? restoredBaseline = committedSinceBaseline
+                    ? property.OriginalValue
+                    : preEditValue;
                 if (newerSession is null)
                 {
-                    property.CurrentValue = preEditValue;
-                    property.IsModified = !Equals(preEditValue, property.OriginalValue);
+                    if (committedSinceBaseline)
+                    {
+                        // A commit on this row happened while this session was stale; keep the
+                        // newer persisted/committed value instead of restoring the old snapshot.
+                        property.IsModified = !Equals(
+                            property.CurrentValue,
+                            property.OriginalValue
+                        );
+                        continue;
+                    }
+
+                    property.CurrentValue = restoredBaseline;
+                    property.IsModified = !Equals(restoredBaseline, property.OriginalValue);
                     continue;
                 }
 
@@ -747,14 +849,25 @@
                 );
                 object? currentValue = property.CurrentValue;
                 bool editedInNewerSession = !Equals(currentValue, editStartValue);
-                object? reconciledValue = editedInNewerSession ? currentValue : preEditValue;
+                object? reconciledValue = editedInNewerSession ? currentValue : restoredBaseline;
                 property.CurrentValue = reconciledValue;
                 property.IsModified = !Equals(reconciledValue, property.OriginalValue);
-                property.Metadata.PropertyInfo.SetValue(newerSession.Snapshot, preEditValue);
+                property.Metadata.PropertyInfo.SetValue(
+                    newerSession.Snapshot,
+                    restoredBaseline
+                );
                 if (!editedInNewerSession)
                 {
-                    property.Metadata.PropertyInfo.SetValue(newerSession.EditStart, preEditValue);
+                    property.Metadata.PropertyInfo.SetValue(
+                        newerSession.EditStart,
+                        restoredBaseline
+                    );
                 }
+            }
+
+            if (newerSession is not null)
+            {
+                newerSession.BaselineVersion = currentCommitVersion;
             }
 
             MarkUnchangedIfClean(entry);
@@ -809,6 +922,9 @@
                 && !ReferenceEquals(current, session)
                 ? current
                 : null;
+            int currentCommitVersion = titleTransactionCommitted
+                ? RecordRowTitleCommitLocked(manga.Id)
+                : GetRowCommitVersionLocked(manga.Id);
 
             foreach (PropertyEntry property in entry.Properties)
             {
@@ -826,12 +942,22 @@
                     property.Metadata.Name
                     is nameof(Manga.PrimaryTitle)
                         or nameof(Manga.ModifiedAt);
-                object? restoredBaseline =
-                    titleOwned && titleTransactionCommitted
-                        ? persistedValue
-                        : hadPreEditPendingChange
-                            ? snapshotValue
-                            : persistedValue;
+                // A commit after this session's baseline (this session's own successful save or
+                // a newer session's commit) already persisted the property; the post-save
+                // OriginalValue no longer reflects the pre-edit baseline, so persisted truth wins
+                // over the stale snapshot for committed fields.
+                bool committedSinceBaseline =
+                    WasPropertyCommittedSinceLocked(
+                        manga.Id,
+                        property.Metadata.Name,
+                        session.BaselineVersion
+                    )
+                    || (titleOwned && titleTransactionCommitted);
+                object? restoredBaseline = committedSinceBaseline
+                    ? persistedValue
+                    : hadPreEditPendingChange
+                        ? snapshotValue
+                        : persistedValue;
 
                 if (newerSession is null)
                 {
@@ -848,7 +974,23 @@
                     newerSession.EditStart
                 );
                 object? activeCurrentValue = property.CurrentValue;
-                bool editedInNewerSession = !Equals(activeCurrentValue, editStartValue);
+                bool editedInNewerSession;
+                if (committedSinceBaseline)
+                {
+                    // The property was persisted by this commit (or a newer one). Compare
+                    // against the persisted value rather than the stale EditStart so the
+                    // commit's own value (and a managed timestamp's storage precision) is not
+                    // mistaken for a pending edit in the newer session.
+                    bool isManagedTimestamp =
+                        property.Metadata.Name
+                        is nameof(Manga.CreatedAt) or nameof(Manga.ModifiedAt);
+                    editedInNewerSession =
+                        !isManagedTimestamp && !Equals(activeCurrentValue, persistedValue);
+                }
+                else
+                {
+                    editedInNewerSession = !Equals(activeCurrentValue, editStartValue);
+                }
                 object? reconciledValue = editedInNewerSession
                     ? activeCurrentValue
                     : restoredBaseline;
@@ -863,6 +1005,12 @@
                     newerSession.EditStart,
                     editedInNewerSession ? editStartValue : restoredBaseline
                 );
+            }
+
+            session.BaselineVersion = currentCommitVersion;
+            if (newerSession is not null)
+            {
+                newerSession.BaselineVersion = currentCommitVersion;
             }
 
             MarkUnchangedIfClean(entry);
@@ -1158,6 +1306,7 @@
                     {
                         case RenameResult.Ok:
                             committedTitle = newTitle;
+                            RecordRowTitleCommit(manga.Id);
                             Snackbar.Add(
                                 string.Format(
                                     Loc["Rename_Success"],
@@ -1215,6 +1364,7 @@
             try
             {
                 await DbContext.SaveChangesAsync();
+                RecordRowFullSave(manga.Id);
             }
             catch (Exception e)
             {
