@@ -136,9 +136,11 @@
       Include="Microsoft.AspNetCore.Authentication.OpenIdConnect"
       Version="10.0.16"
     />
-    <!-- The 10.0.16 parents still pull this transitively at a vulnerable patch version; pin it to
-         10.0.16 so the NuGet audit stays clean under /warnaserror. -->
-    <PackageReference Include="Microsoft.Bcl.Cryptography" Version="10.0.16" />
+    <!-- Microsoft.IdentityModel.Tokens (via OpenIdConnect) declares Microsoft.Bcl.Cryptography
+         >= 10.0.2, and NuGet picks the lowest satisfying version, which carries CVE-2026-128145
+         (patched in 10.0.16 and 11.0.1); pin the patched 11.0.1 line so the NuGet audit stays
+         clean under /warnaserror. -->
+    <PackageReference Include="Microsoft.Bcl.Cryptography" Version="11.0.1" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\MangaIngestWithUpscaling.Shared\MangaIngestWithUpscaling.Shared.csproj" />
