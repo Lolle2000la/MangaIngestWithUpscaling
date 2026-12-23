@@ -617,28 +617,52 @@ public class DistributedUpscaleTaskProcessor(
 
                         // Protect every recorded original archive in the library too: an internal
                         // symlink under the upscaled root can resolve another chapter's original.
-                        OriginalArchiveIndex protectedOriginals =
-                            await OriginalArchiveIndex.LoadForLibraryAsync(
-                                dbContext,
-                                chapter.Manga!.Library,
-                                linkedCts.Token
-                            );
+                        // Load and evaluate under the held library mutation gate so a completed
+                        // library-wide mutation cannot advance the version between stamp capture and
+                        // evaluation; the read-only session is disposed right after evaluation.
+                        OriginalArchiveIndex? protectedOriginals = null;
+                        ArchiveDecision sourceProtection;
+                        ArchiveDecision targetProtection;
                         string handoffUpscaledPath = chapter.UpscaledFullPath ?? string.Empty;
-                        ArchiveDecision sourceProtection = protectedOriginals.Evaluate(
-                            chapter.NotUpscaledFullPath,
-                            chapter.Id,
-                            operationTargetsOwnOriginal: true,
-                            logger
-                        );
-                        ArchiveDecision targetProtection =
-                            sourceProtection.Action == ArchiveMutationDecision.Proceed
-                                ? protectedOriginals.Evaluate(
-                                    handoffUpscaledPath,
-                                    chapter.Id,
-                                    operationTargetsOwnOriginal: false,
-                                    logger
+                        await using (
+                            LibraryMutationSession? protectionSession =
+                                await OriginalArchiveProtectionPreflight.TryAcquireAsync(
+                                    dbContext,
+                                    chapter.Manga!.Library,
+                                    logger,
+                                    linkedCts.Token
                                 )
-                                : sourceProtection;
+                        )
+                        {
+                            if (protectionSession is null)
+                            {
+                                sourceProtection = new ArchiveDecision(
+                                    ArchiveMutationDecision.Refuse,
+                                    OriginalArchiveProtectionPreflight.SessionUnavailableRefusalReason
+                                );
+                                targetProtection = sourceProtection;
+                            }
+                            else
+                            {
+                                protectedOriginals = protectionSession.Index;
+                                sourceProtection = protectedOriginals.Evaluate(
+                                    chapter.NotUpscaledFullPath,
+                                    chapter.Id,
+                                    operationTargetsOwnOriginal: true,
+                                    logger
+                                );
+                                targetProtection =
+                                    sourceProtection.Action == ArchiveMutationDecision.Proceed
+                                        ? protectedOriginals.Evaluate(
+                                            handoffUpscaledPath,
+                                            chapter.Id,
+                                            operationTargetsOwnOriginal: false,
+                                            logger
+                                        )
+                                        : sourceProtection;
+                            }
+                        }
+
                         if (
                             sourceProtection.Action != ArchiveMutationDecision.Proceed
                             || targetProtection.Action != ArchiveMutationDecision.Proceed
@@ -733,7 +757,9 @@ public class DistributedUpscaleTaskProcessor(
                                         logger,
                                         linkedCts.Token
                                     );
-                                (bool targetVerified, string? targetFailureReason) =
+                                bool targetVerified;
+                                string? targetFailureReason;
+                                (targetVerified, targetFailureReason) =
                                     await UpscaledChapterFileHelper.TryVerifyAdoptableTargetAsync(
                                         verificationFileSystem,
                                         metadataHandling,
@@ -744,8 +770,38 @@ public class DistributedUpscaleTaskProcessor(
                                         chapter.Manga?.PrimaryTitle ?? string.Empty,
                                         ownedSeriesTitles,
                                         linkedCts.Token,
-                                        protectedOriginals
+                                        targetProtectionEvaluator: async ct =>
+                                        {
+                                            await using (
+                                                LibraryMutationSession? verifySession =
+                                                    await OriginalArchiveProtectionPreflight.TryAcquireAsync(
+                                                        dbContext,
+                                                        chapter.Manga!.Library,
+                                                        logger,
+                                                        ct,
+                                                        protectedOriginals,
+                                                        reuseValidatedSnapshot: true
+                                                    )
+                                            )
+                                            {
+                                                if (verifySession is null)
+                                                {
+                                                    return new ArchiveDecision(
+                                                        ArchiveMutationDecision.Refuse,
+                                                        OriginalArchiveProtectionPreflight.SessionUnavailableRefusalReason
+                                                    );
+                                                }
+
+                                                return verifySession.Index.Evaluate(
+                                                    chapter.UpscaledFullPath,
+                                                    chapter.Id,
+                                                    operationTargetsOwnOriginal: false,
+                                                    logger
+                                                );
+                                            }
+                                        }
                                     );
+
                                 if (!targetVerified)
                                 {
                                     logger.LogWarning(
@@ -1309,27 +1365,51 @@ public class DistributedUpscaleTaskProcessor(
                 return RepairCompletionOutcome.Failed;
             }
 
-            OriginalArchiveIndex protectedOriginals =
-                await OriginalArchiveIndex.LoadForLibraryAsync(
-                    dbContext,
-                    chapter.Manga!.Library,
-                    serviceStoppingToken
-                );
-            ArchiveDecision completionSourceProtection = protectedOriginals.Evaluate(
-                originalPath,
-                chapter.Id,
-                operationTargetsOwnOriginal: true,
-                logger
-            );
-            ArchiveDecision completionTargetProtection =
-                completionSourceProtection.Action == ArchiveMutationDecision.Proceed
-                    ? protectedOriginals.Evaluate(
-                        upscaledPath,
-                        chapter.Id,
-                        operationTargetsOwnOriginal: false,
-                        logger
+            // Load and evaluate the protection index under the held library mutation gate so a
+            // completed mutation cannot stale it between capture and evaluation; the read-only
+            // session is disposed before merge analysis and MergeRepairResults.
+            OriginalArchiveIndex? protectedOriginals = null;
+            ArchiveDecision completionSourceProtection;
+            ArchiveDecision completionTargetProtection;
+            await using (
+                LibraryMutationSession? protectionSession =
+                    await OriginalArchiveProtectionPreflight.TryAcquireAsync(
+                        dbContext,
+                        chapter.Manga!.Library,
+                        logger,
+                        serviceStoppingToken
                     )
-                    : completionSourceProtection;
+            )
+            {
+                if (protectionSession is null)
+                {
+                    completionSourceProtection = new ArchiveDecision(
+                        ArchiveMutationDecision.Refuse,
+                        OriginalArchiveProtectionPreflight.SessionUnavailableRefusalReason
+                    );
+                    completionTargetProtection = completionSourceProtection;
+                }
+                else
+                {
+                    protectedOriginals = protectionSession.Index;
+                    completionSourceProtection = protectedOriginals.Evaluate(
+                        originalPath,
+                        chapter.Id,
+                        operationTargetsOwnOriginal: true,
+                        logger
+                    );
+                    completionTargetProtection =
+                        completionSourceProtection.Action == ArchiveMutationDecision.Proceed
+                            ? protectedOriginals.Evaluate(
+                                upscaledPath,
+                                chapter.Id,
+                                operationTargetsOwnOriginal: false,
+                                logger
+                            )
+                            : completionSourceProtection;
+                }
+            }
+
             if (
                 completionSourceProtection.Action != ArchiveMutationDecision.Proceed
                 || completionTargetProtection.Action != ArchiveMutationDecision.Proceed
@@ -1431,7 +1511,7 @@ public class DistributedUpscaleTaskProcessor(
                     repairContext,
                     upscaledPath,
                     logger,
-                    protectedOriginals,
+                    protectedOriginals!,
                     chapter.Id,
                     libraryRoots,
                     () =>
@@ -1800,27 +1880,51 @@ public class DistributedUpscaleTaskProcessor(
                 return RepairPreparationOutcome.Terminal;
             }
 
-            OriginalArchiveIndex protectedOriginals =
-                await OriginalArchiveIndex.LoadForLibraryAsync(
-                    dbContext,
-                    chapter.Manga!.Library,
-                    cancellationToken
-                );
-            ArchiveDecision preparationSourceProtection = protectedOriginals.Evaluate(
-                currentStoragePath,
-                chapter.Id,
-                operationTargetsOwnOriginal: true,
-                logger
-            );
-            ArchiveDecision preparationTargetProtection =
-                preparationSourceProtection.Action == ArchiveMutationDecision.Proceed
-                    ? protectedOriginals.Evaluate(
-                        upscaleTargetPath,
-                        chapter.Id,
-                        operationTargetsOwnOriginal: false,
-                        logger
+            // Load and evaluate the protection index under the held library mutation gate so a
+            // completed mutation cannot stale it between capture and evaluation; the read-only
+            // session is disposed before page analysis and MergeRepairResults.
+            OriginalArchiveIndex? protectedOriginals = null;
+            ArchiveDecision preparationSourceProtection;
+            ArchiveDecision preparationTargetProtection;
+            await using (
+                LibraryMutationSession? protectionSession =
+                    await OriginalArchiveProtectionPreflight.TryAcquireAsync(
+                        dbContext,
+                        chapter.Manga!.Library,
+                        logger,
+                        cancellationToken
                     )
-                    : preparationSourceProtection;
+            )
+            {
+                if (protectionSession is null)
+                {
+                    preparationSourceProtection = new ArchiveDecision(
+                        ArchiveMutationDecision.Refuse,
+                        OriginalArchiveProtectionPreflight.SessionUnavailableRefusalReason
+                    );
+                    preparationTargetProtection = preparationSourceProtection;
+                }
+                else
+                {
+                    protectedOriginals = protectionSession.Index;
+                    preparationSourceProtection = protectedOriginals.Evaluate(
+                        currentStoragePath,
+                        chapter.Id,
+                        operationTargetsOwnOriginal: true,
+                        logger
+                    );
+                    preparationTargetProtection =
+                        preparationSourceProtection.Action == ArchiveMutationDecision.Proceed
+                            ? protectedOriginals.Evaluate(
+                                upscaleTargetPath,
+                                chapter.Id,
+                                operationTargetsOwnOriginal: false,
+                                logger
+                            )
+                            : preparationSourceProtection;
+                }
+            }
+
             if (
                 preparationSourceProtection.Action != ArchiveMutationDecision.Proceed
                 || preparationTargetProtection.Action != ArchiveMutationDecision.Proceed
@@ -1990,7 +2094,7 @@ public class DistributedUpscaleTaskProcessor(
                     repairContext,
                     upscaleTargetPath,
                     logger,
-                    protectedOriginals,
+                    protectedOriginals!,
                     chapter.Id,
                     libraryRoots,
                     () =>

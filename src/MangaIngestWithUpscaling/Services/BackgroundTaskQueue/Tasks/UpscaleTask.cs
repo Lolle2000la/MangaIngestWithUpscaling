@@ -142,26 +142,52 @@ public class UpscaleTask : BaseTask, IChapterTask
             throw new InvalidOperationException(message);
         }
 
-        OriginalArchiveIndex protectedOriginals = await OriginalArchiveIndex.LoadForLibraryAsync(
-            dbContext,
-            chapter.Manga.Library,
-            cancellationToken
-        );
-        ArchiveDecision sourceProtection = protectedOriginals.Evaluate(
-            currentStoragePath,
-            chapter.Id,
-            operationTargetsOwnOriginal: true,
-            logger
-        );
-        ArchiveDecision targetProtection =
-            sourceProtection.Action == ArchiveMutationDecision.Proceed
-                ? protectedOriginals.Evaluate(
-                    upscaleTargetPath,
-                    chapter.Id,
-                    operationTargetsOwnOriginal: false,
-                    logger
+        // Load and evaluate the preflight protection index under the held library mutation gate so a
+        // completed mutation cannot stale it between capture and evaluation; the read-only session is
+        // disposed before preprocessing or inference, and later publish/snapshot sessions reload the
+        // index when it has gone stale meanwhile.
+        OriginalArchiveIndex? protectedOriginals = null;
+        ArchiveDecision sourceProtection;
+        ArchiveDecision targetProtection;
+        await using (
+            LibraryMutationSession? protectionSession =
+                await OriginalArchiveProtectionPreflight.TryAcquireAsync(
+                    dbContext,
+                    chapter.Manga.Library,
+                    logger,
+                    cancellationToken
                 )
-                : sourceProtection;
+        )
+        {
+            if (protectionSession is null)
+            {
+                sourceProtection = new ArchiveDecision(
+                    ArchiveMutationDecision.Refuse,
+                    OriginalArchiveProtectionPreflight.SessionUnavailableRefusalReason
+                );
+                targetProtection = sourceProtection;
+            }
+            else
+            {
+                protectedOriginals = protectionSession.Index;
+                sourceProtection = protectedOriginals.Evaluate(
+                    currentStoragePath,
+                    chapter.Id,
+                    operationTargetsOwnOriginal: true,
+                    logger
+                );
+                targetProtection =
+                    sourceProtection.Action == ArchiveMutationDecision.Proceed
+                        ? protectedOriginals.Evaluate(
+                            upscaleTargetPath,
+                            chapter.Id,
+                            operationTargetsOwnOriginal: false,
+                            logger
+                        )
+                        : sourceProtection;
+            }
+        }
+
         if (
             sourceProtection.Action != ArchiveMutationDecision.Proceed
             || targetProtection.Action != ArchiveMutationDecision.Proceed
@@ -278,7 +304,7 @@ public class UpscaleTask : BaseTask, IChapterTask
                     chapter.Manga.PrimaryTitle,
                     ownedSeriesTitles,
                     cancellationToken,
-                    protectedOriginals,
+                    protectedOriginals!,
                     currentStoragePath
                 );
             if (existingVerified && UpdateIfProfileNew)
@@ -338,7 +364,7 @@ public class UpscaleTask : BaseTask, IChapterTask
                     dbContext,
                     chapter,
                     originalLibrary,
-                    protectedOriginals,
+                    protectedOriginals!,
                     sourceSnapshotPath,
                     logger,
                     cancellationToken
@@ -355,7 +381,7 @@ public class UpscaleTask : BaseTask, IChapterTask
                     dbContext,
                     chapter,
                     originalLibrary,
-                    protectedOriginals,
+                    protectedOriginals!,
                     privateInput.SourceFingerprint,
                     logger,
                     cancellationToken
@@ -371,7 +397,7 @@ public class UpscaleTask : BaseTask, IChapterTask
                         dbContext,
                         chapter,
                         originalLibrary,
-                        protectedOriginals,
+                        protectedOriginals!,
                         sourceSnapshotPath,
                         logger,
                         cancellationToken
@@ -391,7 +417,7 @@ public class UpscaleTask : BaseTask, IChapterTask
                     dbContext,
                     chapter,
                     originalLibrary,
-                    protectedOriginals,
+                    protectedOriginals!,
                     sourceSnapshotPath,
                     logger,
                     cancellationToken
@@ -485,7 +511,7 @@ public class UpscaleTask : BaseTask, IChapterTask
                 chapter,
                 upscalerProfile,
                 originalLibrary,
-                protectedOriginals,
+                protectedOriginals!,
                 upscaleTargetPath,
                 runStagingPath,
                 runPrivateArtifacts,
