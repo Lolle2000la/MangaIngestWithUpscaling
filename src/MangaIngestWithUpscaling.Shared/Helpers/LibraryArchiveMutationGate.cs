@@ -38,7 +38,11 @@ public sealed class LibraryArchiveMutationLease : IDisposable, IAsyncDisposable
 /// <summary>
 ///     Serialises mutations that can change the set of original archives under a library root
 ///     against other in-process writers that can change the same root's graph, such as an integrity
-///     sweep reloading an epoch index.
+///     sweep reloading an epoch index. Exclusive <see cref="AcquireAsync" /> / <see cref="Acquire" />
+///     / <see cref="TryAcquire" /> acquisitions are writers; <see cref="AcquireReadAsync" /> holds a
+///     shared read lease that multiple readers may hold concurrently while blocking writers. A
+///     writer queued behind active readers is not starved: readers that arrive after it wait behind
+///     it, and readers already queued ahead of a writer are granted as a batch.
 /// </summary>
 /// <remarks>
 ///     <para>
@@ -77,6 +81,25 @@ public static class LibraryArchiveMutationGate
         LibraryRootSet rootSet = LibraryRootSet.Create(libraryRoots);
         return await LibraryMutationCoordinator
             .AcquireAsync(rootSet, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>
+    ///     Waits for shared read use of every valid library root in <paramref name="libraryRoots" />.
+    ///     Multiple read leases may hold the same root concurrently; an exclusive writer waits for
+    ///     every reader and a reader that arrives after a writer has queued waits behind that writer.
+    ///     Gate keys are deduplicated and acquired in case-insensitive sorted order; on cancellation
+    ///     or failure every already-acquired key is released in reverse before the exception
+    ///     propagates.
+    /// </summary>
+    public static async Task<LibraryArchiveMutationLease> AcquireReadAsync(
+        IEnumerable<string?> libraryRoots,
+        CancellationToken cancellationToken = default
+    )
+    {
+        LibraryRootSet rootSet = LibraryRootSet.Create(libraryRoots);
+        return await LibraryMutationCoordinator
+            .AcquireReadAsync(rootSet, cancellationToken)
             .ConfigureAwait(false);
     }
 

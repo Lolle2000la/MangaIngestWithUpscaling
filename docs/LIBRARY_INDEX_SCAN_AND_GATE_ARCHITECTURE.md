@@ -310,6 +310,51 @@ operation):
   target, DB row or version change, and cancellation/faults reclaim the staged temps. Created
   staging directories are tracked and removed only when still empty (non-recursive), so a
   partial/concurrent file in a created directory is preserved.
+- **Read-only protection preflight (shared read lease, optimistic load)**: read-only callers
+  (`UpscaleTask`, `RepairUpscaleTask`, `DistributedUpscaleTaskProcessor` handoff/repair
+  completion/preparation, `UpscalingDistributionService.Pages` assembly, and the planning
+  preflight of `MangaLibraryMover` and `MangaMerger`) load and evaluate the original-archive
+  index outside any library gate through `OriginalArchiveProtectionPreflight.EvaluateAsync` /
+  `EvaluateManyAsync`, then hold only a brief shared read lease
+  (`LibraryArchiveMutationGate.AcquireReadAsync`) to revalidate every loaded index against the
+  current mutation stamp before accepting it. `MangaLibraryMover` and `MangaMerger` no longer
+  hold an exclusive planning batch across index loads or evaluation: both reload their tracked
+  manga/chapter/library rows, path resolution, root validation and filesystem existence probes
+  on each attempt, and `MangaMerger` attributes a multi-library failure per library (a failed
+  primary library refuses the merge; a failed source library skips only that source's mangas
+  and retries for the remaining libraries, preserving files and rows). A publication during the
+  load, refresh or evaluation advances the stamp and triggers a bounded (`MaxLoadAttempts = 3`)
+  retry; each attempt reloads the tracked chapter/manga/library rows from the database through the
+  shared `OriginalArchiveProtectionPreflight.ReloadChapterGraphAsync` helper, which follows the
+  refreshed `Chapter.MangaId` and `Manga.LibraryId` foreign keys, refreshes the current Manga and
+  Library navigations (and alternative titles) without leaving tracked rows Modified, and
+  recomputes paths, root/identity checks and protection decisions from the refreshed rows so a
+  rename, merge or library move that completed while waiting behind a writer cannot leave stale
+  caller paths or library roots. Resolve callbacks reload the chapter/manga/library rows in two
+  phases on every attempt: before the index load and again after the index load/pre-validation
+  (before evaluation), so a mutation committed between the first refresh and the index stamp
+  capture cannot leave tracked rows stale while the loaded index/stamp already observes it.
+  Evaluate callbacks use the second-phase refreshed rows. A second resolve returning null fails
+  closed as unavailable; a changed library id or configured-root set invalidates the index(es)
+  and retries bounded, failing closed with the canonical stale reason on exhaustion (the
+  multi-library form additionally requires the same distinct library id set and the same
+  configured-root set per id). Post-validation also reloads every tracked library and verifies
+  its configured roots still equal the root set used to load and validate the index; a root-set
+  edit (which need not publish a mutation version) invalidates the index and retries bounded,
+  failing closed with the canonical stale reason on exhaustion. `MangaLibraryMover` also re-runs
+  its source/target/library root alias-equality validation inside the retryable preflight
+  evaluation (structured refusal, logged once by the outer flow), so a root edit made while a
+  preflight retry is in flight cannot let the move proceed with equal/aliased roots.
+  Post-validation is cancelled cleanly if the read lease is
+  queued behind a writer and the token is cancelled; cancellation removes the queued waiter and
+  releases its gate references. A cancellation observed while finalizing a page-streamed chapter
+  is treated as a retryable transient failure (spool kept, task not failed) rather than a terminal
+  task failure.
+  On exhaustion the canonical `LibraryMutationStamp.StaleLibraryMutationReason` (not a generic
+  unavailable reason, and also mapped from an index invalidated by an in-callback evaluation)
+  propagates to caller decisions, logs and exceptions. Readers share each gate key
+  concurrently, writers remain exclusive, and a writer queued behind active readers prevents
+  later readers from overtaking it (readers queued ahead of a writer are granted as a batch).
 - **Hardening tests**: shared `MetadataHandlingService` page/ComicInfo parsing used by
   `LibraryArchiveInspector` with parity tests; exact +1 version assertions; Phase C stale-reload
   (publication hooked between staging and publish → fresh loader reload under gate, fail closed);
@@ -447,7 +492,8 @@ stage under the chapter gate only and revalidate under their own library session
   post-merge `ApplyMangaTitleToUpscaledAsync` performs its own load because the merge published a
   version and invalidated the snapshot (the pre-merge snapshot is unsafe);
   `DistributedUpscaleTaskProcessor` `GetTask` handoff (~620) and preparation (~1803) preflight
-  loads are required; DTP/RepairUpscaleTask post-merge metadata reuse is unsafe.
+  loads are required and run opportunistically outside the library gate (see the read-only
+  protection preflight bullet above); DTP/RepairUpscaleTask post-merge metadata reuse is unsafe.
 - **MangaMerger metadata-ensure observability**: settlement exists (a rewrite settles the source
   root — and the target slot for a same-library merge — under one batch; failed ensures expect no
   publication; deviation fails closed and logs a warning); no deeper publication-level

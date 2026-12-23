@@ -91,68 +91,59 @@ public class RepairUpscaleTask : BaseTask, IChapterTask
             );
         }
 
-        if (chapter.UpscaledFullPath == null)
-        {
-            throw new InvalidOperationException(
-                localizer[
-                    "Error_UpscaledLibraryPathNotSet",
-                    chapter.Manga?.Library?.Name ?? "Unknown",
-                    chapter.Manga?.Library?.Id ?? -1
-                ]
+        // A rename, merge or library move can commit while the preflight waits for the mutation
+        // gate. The preflight reloads the tracked chapter graph on each attempt and recomputes
+        // paths, root/identity checks and protection decisions from those refreshed rows; the
+        // refreshed values below are what the rest of the repair uses.
+        OriginalArchivePreflightEvaluation<RepairPreflightResult> evaluation =
+            await OriginalArchiveProtectionPreflight.EvaluateAsync(
+                dbContext,
+                token =>
+                    OriginalArchiveProtectionPreflight.ReloadChapterGraphAsync(
+                        dbContext,
+                        chapter,
+                        token
+                    ),
+                logger,
+                EvaluatePreflightAsync,
+                cancellationToken
             );
+
+        if (!evaluation.Succeeded || evaluation.Index is null)
+        {
+            string refusalReason = evaluation.RefusalReason
+                ?? OriginalArchiveProtectionPreflight.SessionUnavailableRefusalReason;
+            string message =
+                $"Refusing to repair chapter \"{chapter.FileName}\" of {chapter.Manga!.PrimaryTitle}: original archive protection refused the source or upscaled path: {refusalReason}. No files were modified.";
+            logger.LogError(message);
+            throw new InvalidOperationException(message);
         }
 
-        string upscaleTargetPath = chapter.UpscaledFullPath;
-        string currentStoragePath = chapter.NotUpscaledFullPath;
+        RepairPreflightResult preflight = evaluation.Value;
+        OriginalArchiveIndex protectedOriginals = evaluation.Index;
+        string upscaleTargetPath = preflight.UpscaleTargetPath;
+        string currentStoragePath = preflight.CurrentStoragePath;
+        ArchiveDecision sourceProtection = preflight.SourceProtection;
+        ArchiveDecision targetProtection = preflight.TargetProtection;
 
-        ArchiveDecision rootDecision = await ArchiveFileSafety.EvaluateLibraryRootAliasesAsync(
-            chapter.Manga?.Library?.NotUpscaledLibraryPath,
-            chapter.Manga?.Library?.UpscaledLibraryPath,
-            logger,
-            cancellationToken
-        );
-        if (rootDecision.Action != ArchiveMutationDecision.Proceed)
+        if (preflight.RootDecision.Action != ArchiveMutationDecision.Proceed)
         {
             string message =
-                $"Refusing to repair chapter \"{chapter.FileName}\" of {chapter.Manga!.PrimaryTitle}: {rootDecision.Reason}. No files were modified.";
+                $"Refusing to repair chapter \"{chapter.FileName}\" of {chapter.Manga!.PrimaryTitle}: {preflight.RootDecision.Reason}. No files were modified.";
             logger.LogError(message);
             throw new InvalidOperationException(message);
         }
 
         // A symlinked directory/file inside a distinct upscaled root can still make the target
         // resolve to the original archive; refuse before analysis or repair can touch either path.
-        PathIdentity chapterIdentity = ArchiveFileSafety.ClassifyPathIdentity(
-            currentStoragePath,
-            upscaleTargetPath
-        );
-        if (chapterIdentity != PathIdentity.Different)
+        if (preflight.ChapterIdentity != PathIdentity.Different)
         {
             string message =
-                $"Refusing to repair chapter \"{chapter.FileName}\" of {chapter.Manga!.PrimaryTitle}: the upscaled path '{upscaleTargetPath}' is not verified as physically distinct from the original archive '{currentStoragePath}' ({chapterIdentity}). No files were modified.";
+                $"Refusing to repair chapter \"{chapter.FileName}\" of {chapter.Manga!.PrimaryTitle}: the upscaled path '{upscaleTargetPath}' is not verified as physically distinct from the original archive '{currentStoragePath}' ({preflight.ChapterIdentity}). No files were modified.";
             logger.LogError(message);
             throw new InvalidOperationException(message);
         }
 
-        OriginalArchiveIndex protectedOriginals = await OriginalArchiveIndex.LoadForLibraryAsync(
-            dbContext,
-            chapter.Manga!.Library,
-            cancellationToken
-        );
-        ArchiveDecision sourceProtection = protectedOriginals.Evaluate(
-            currentStoragePath,
-            chapter.Id,
-            operationTargetsOwnOriginal: true,
-            logger
-        );
-        ArchiveDecision targetProtection =
-            sourceProtection.Action == ArchiveMutationDecision.Proceed
-                ? protectedOriginals.Evaluate(
-                    upscaleTargetPath,
-                    chapter.Id,
-                    operationTargetsOwnOriginal: false,
-                    logger
-                )
-                : sourceProtection;
         if (
             sourceProtection.Action != ArchiveMutationDecision.Proceed
             || targetProtection.Action != ArchiveMutationDecision.Proceed
@@ -166,6 +157,82 @@ public class RepairUpscaleTask : BaseTask, IChapterTask
                 $"Refusing to repair chapter \"{chapter.FileName}\" of {chapter.Manga!.PrimaryTitle}: original archive protection refused the source or upscaled path: {refusalReason}. No files were modified.";
             logger.LogError(message);
             throw new InvalidOperationException(message);
+        }
+
+        async Task<RepairPreflightResult> EvaluatePreflightAsync(
+            OriginalArchiveIndex index,
+            Library refreshedLibrary,
+            CancellationToken token
+        )
+        {
+            token.ThrowIfCancellationRequested();
+            Library currentLibrary = chapter.Manga?.Library ?? refreshedLibrary;
+            string? currentTargetPath = chapter.UpscaledFullPath;
+            if (currentTargetPath is null)
+            {
+                throw new InvalidOperationException(
+                    localizer[
+                        "Error_UpscaledLibraryPathNotSet",
+                        currentLibrary.Name ?? "Unknown",
+                        currentLibrary.Id
+                    ]
+                );
+            }
+
+            string currentSourcePath = chapter.NotUpscaledFullPath;
+            ArchiveDecision rootDecision = await ArchiveFileSafety.EvaluateLibraryRootAliasesAsync(
+                currentLibrary.NotUpscaledLibraryPath,
+                currentLibrary.UpscaledLibraryPath,
+                logger,
+                token
+            );
+            PathIdentity chapterIdentity = ArchiveFileSafety.ClassifyPathIdentity(
+                currentSourcePath,
+                currentTargetPath
+            );
+            ArchiveDecision sourceDecision;
+            ArchiveDecision targetDecision;
+            if (
+                rootDecision.Action != ArchiveMutationDecision.Proceed
+                || chapterIdentity != PathIdentity.Different
+            )
+            {
+                sourceDecision = new ArchiveDecision(
+                    ArchiveMutationDecision.Refuse,
+                    rootDecision.Action != ArchiveMutationDecision.Proceed
+                        ? rootDecision.Reason
+                        : "source and target paths are not verified as physically distinct"
+                );
+                targetDecision = sourceDecision;
+            }
+            else
+            {
+                sourceDecision = index.Evaluate(
+                    currentSourcePath,
+                    chapter.Id,
+                    operationTargetsOwnOriginal: true,
+                    logger
+                );
+                targetDecision =
+                    sourceDecision.Action == ArchiveMutationDecision.Proceed
+                        ? index.Evaluate(
+                            currentTargetPath,
+                            chapter.Id,
+                            operationTargetsOwnOriginal: false,
+                            logger
+                        )
+                        : sourceDecision;
+            }
+
+            return new RepairPreflightResult(
+                currentLibrary,
+                currentSourcePath,
+                currentTargetPath,
+                rootDecision,
+                chapterIdentity,
+                sourceDecision,
+                targetDecision
+            );
         }
 
         if (!File.Exists(currentStoragePath))
@@ -241,7 +308,7 @@ public class RepairUpscaleTask : BaseTask, IChapterTask
                 differences,
                 logger,
                 cancellationToken,
-                protectedOriginals,
+                protectedOriginals!,
                 chapter.Id,
                 libraryRoots,
                 freshOriginalsLoader
@@ -263,9 +330,12 @@ public class RepairUpscaleTask : BaseTask, IChapterTask
             throw;
         }
 
-        // Reload chapter and manga from db in case title changed
-        await dbContext.Entry(chapter).ReloadAsync();
-        await dbContext.Entry(chapter.Manga).ReloadAsync();
+        // Reload chapter, manga and library from db in case the row, title or library changed.
+        await OriginalArchiveProtectionPreflight.ReloadChapterGraphAsync(
+            dbContext,
+            chapter,
+            cancellationToken
+        );
 
         // Apply any title changes
         try
@@ -307,6 +377,16 @@ public class RepairUpscaleTask : BaseTask, IChapterTask
             }
         }
     }
+
+    private sealed record RepairPreflightResult(
+        Library OriginalLibrary,
+        string CurrentStoragePath,
+        string UpscaleTargetPath,
+        ArchiveDecision RootDecision,
+        PathIdentity ChapterIdentity,
+        ArchiveDecision SourceProtection,
+        ArchiveDecision TargetProtection
+    );
 
     private async Task PerformRepair(
         IUpscaler upscaler,

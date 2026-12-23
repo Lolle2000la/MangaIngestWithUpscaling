@@ -2,12 +2,15 @@
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
+using MangaIngestWithUpscaling.Services.ChapterMerging;
 using MangaIngestWithUpscaling.Services.Integrations;
 using MangaIngestWithUpscaling.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace MangaIngestWithUpscaling.Services.MangaManagement;
 
@@ -48,161 +51,251 @@ public class MangaMerger(
             return;
         }
 
-        // A merge moves originals and rewrites metadata; equal/aliased/unavailable roots on the
-        // target library would let a move/delete write through the other root. Refuse before any
-        // database changes.
-        if (
-            !await TryValidateLibraryRootsAsync(
-                primary.Library,
-                primary.Id,
-                primary.PrimaryTitle,
-                "target",
-                cancellationToken
-            )
-        )
-        {
-            return;
-        }
+        List<Manga> sourceCandidates = mergedInto.ToList();
+        List<Manga> activeSourceMangas = [];
+        List<int> missingSourceMangas = [];
+        MergePreflightPlan? mergePlan = null;
+        OriginalArchivePreflightEvaluation<MergePreflightPlan> evaluation;
 
-        OriginalArchiveIndex primaryOriginals = await OriginalArchiveIndex.LoadForLibraryAsync(
-            dbContext,
-            primary.Library,
-            cancellationToken
-        );
-        if (!primaryOriginals.IsComplete || primaryOriginals.IsStale)
+        // The merge preflight loads every involved library's original archive index optimistically
+        // outside any library gate, re-reading the current manga/library/chapter rows and
+        // re-running root validation, path resolution, existence probes and protection evaluations
+        // on every bounded retry attempt, then briefly revalidates all indexes under one shared
+        // read lease inside the helper. No exclusive planning batch is held across index loads or
+        // evaluation; writers serialize only against the brief post-validation and the later merge
+        // commit batch.
+        while (true)
         {
+            evaluation = await OriginalArchiveProtectionPreflight.EvaluateManyAsync(
+                dbContext,
+                async token =>
+                {
+                    var libraries = new List<Library>();
+                    var seenLibraryIds = new HashSet<int>();
+                    var refreshedLibraries = new Dictionary<int, Library>();
+                    var resolvedSources = new List<Manga>();
+                    var resolvedMissingSources = new List<int>();
+
+                    bool primaryExists = await ReloadMangaForPlanningAsync(
+                        dbContext,
+                        primary,
+                        refreshedLibraries,
+                        token
+                    );
+                    if (!primaryExists || primary.Library is null)
+                    {
+                        activeSourceMangas = resolvedSources;
+                        missingSourceMangas = resolvedMissingSources;
+                        return Array.Empty<Library>();
+                    }
+
+                    libraries.Add(primary.Library);
+                    seenLibraryIds.Add(primary.Library.Id);
+
+                    foreach (Manga source in sourceCandidates)
+                    {
+                        bool sourceExists = await ReloadMangaForPlanningAsync(
+                            dbContext,
+                            source,
+                            refreshedLibraries,
+                            token
+                        );
+                        if (!sourceExists)
+                        {
+                            resolvedMissingSources.Add(source.Id);
+                            continue;
+                        }
+
+                        resolvedSources.Add(source);
+                        if (source.Library is not null && seenLibraryIds.Add(source.Library.Id))
+                        {
+                            libraries.Add(source.Library);
+                        }
+                    }
+
+                    activeSourceMangas = resolvedSources;
+                    missingSourceMangas = resolvedMissingSources;
+                    return libraries;
+                },
+                logger,
+                (indexes, token) =>
+                    EvaluateMergePreflightAsync(primary, activeSourceMangas, indexes, token),
+                cancellationToken
+            );
+
+            if (evaluation.Succeeded && evaluation.Value is not null)
+            {
+                mergePlan = evaluation.Value;
+                break;
+            }
+
+            // A failed primary (or unattributable) index refuses the whole merge; a failure limited
+            // to a source library skips only the sources in that library and retries for the rest.
+            int? primaryLibraryId = primary.Library?.Id;
+            bool primaryFailed =
+                primaryLibraryId is int failedPrimaryId
+                && evaluation.FailedLibraries.ContainsKey(failedPrimaryId);
+            HashSet<int> failedSourceLibraryIds = evaluation
+                .FailedLibraries.Keys.Where(id => id != primaryLibraryId)
+                .ToHashSet();
+            List<Manga> filteredCandidateSources = sourceCandidates
+                .Where(source =>
+                    source.Library is null || !failedSourceLibraryIds.Contains(source.Library.Id)
+                )
+                .ToList();
+            bool skippedAnySource = filteredCandidateSources.Count < sourceCandidates.Count;
+            if (!primaryFailed && skippedAnySource && evaluation.FailedLibraries.Count > 0)
+            {
+                foreach (
+                    Manga skipped in sourceCandidates.Where(source =>
+                        source.Library is not null
+                        && evaluation.FailedLibraries.ContainsKey(source.Library.Id)
+                    )
+                )
+                {
+                    string sourceReason = evaluation.FailedLibraries[skipped.Library!.Id];
+                    logger.LogError(
+                        "Refusing to merge source manga {MangaId} ({PrimaryTitle}): the source library original archive index is incomplete ({Reason}). Skipping this source and leaving its files untouched.",
+                        skipped.Id,
+                        skipped.PrimaryTitle,
+                        sourceReason
+                    );
+                }
+
+                sourceCandidates = filteredCandidateSources;
+                continue;
+            }
+
+            string refusalReason = evaluation.RefusalReason
+                ?? OriginalArchiveProtectionPreflight.SessionUnavailableRefusalReason;
             logger.LogError(
                 "Refusing to merge into manga {MangaId} ({PrimaryTitle}): the target library original archive index is incomplete ({Reason}). No files or database rows were changed.",
                 primary.Id,
                 primary.PrimaryTitle,
-                primaryOriginals.FailureReason
+                refusalReason
             );
             return;
         }
 
+        foreach (int missingMangaId in missingSourceMangas)
+        {
+            logger.LogError(
+                "Refusing to merge source manga {MangaId}: the manga row no longer exists. Skipping this source and leaving its files untouched.",
+                missingMangaId
+            );
+        }
+
+        if (mergePlan.PrimaryRootFailure is not null)
+        {
+            LogMergePlanningRefusal(mergePlan.PrimaryRootFailure);
+            return;
+        }
+
+        Library primaryLibrary = mergePlan.PrimaryLibrary!;
+        if (
+            !evaluation.Indexes.TryGetValue(
+                primaryLibrary.Id,
+                out OriginalArchiveIndex? resolvedPrimaryOriginals
+            )
+        )
+        {
+            string refusalReason = evaluation.RefusalReason
+                ?? OriginalArchiveProtectionPreflight.SessionUnavailableRefusalReason;
+            logger.LogError(
+                "Refusing to merge into manga {MangaId} ({PrimaryTitle}): the target library original archive index is incomplete ({Reason}). No files or database rows were changed.",
+                primary.Id,
+                primary.PrimaryTitle,
+                refusalReason
+            );
+            return;
+        }
+
+        OriginalArchiveIndex primaryOriginals = resolvedPrimaryOriginals!;
+        List<SourceMergePlan> sourcePlans = mergePlan.SourcePlans;
         // Snapshot the pre-transaction entries for protection checks after the rows move. The
         // transaction commits the chapters' new primary-library relative paths before files move,
         // so reloading rows then would neither prove old source paths nor allow canonical targets;
         // each successfully moved target is appended so later moves never overwrite it.
         var primaryEntrySnapshot = primaryOriginals.Entries.ToList();
 
-        // Step 1: Check if all files can be moved and collect the operation plan
+        // Step 1 continued: process refusals/skips and read metadata for approved chapter moves
+        // from the optimistic preflight plan, then collect the merge operations.
         var mergeOperations = new List<MergeOperation>();
         var mangasToRemove = new List<Manga>();
-
-        foreach (var manga in mergedInto)
+        foreach (var sourcePlan in sourcePlans)
         {
-            if (!dbContext.Entry(manga).Reference(m => m.Library).IsLoaded)
-                await dbContext.Entry(manga).Reference(m => m.Library).LoadAsync(cancellationToken);
-            if (!dbContext.Entry(manga).Collection(m => m.Chapters).IsLoaded)
-                await dbContext
-                    .Entry(manga)
-                    .Collection(m => m.Chapters)
-                    .LoadAsync(cancellationToken);
-            if (!dbContext.Entry(manga).Collection(m => m.OtherTitles).IsLoaded)
-                await dbContext
-                    .Entry(manga)
-                    .Collection(m => m.OtherTitles)
-                    .LoadAsync(cancellationToken);
-
-            if (manga.Library == null)
+            if (sourcePlan.SkipManga)
             {
-                // Existing behavior: chapters log and are skipped when the library is missing.
-            }
-            else
-            {
-                if (
-                    !await TryValidateLibraryRootsAsync(
-                        manga.Library,
-                        manga.Id,
-                        manga.PrimaryTitle,
-                        "source",
-                        cancellationToken
-                    )
-                )
+                if (sourcePlan.Failure is not null)
                 {
-                    continue;
+                    LogMergePlanningRefusal(sourcePlan.Failure);
                 }
 
-                bool sameLibraryAsPrimary =
-                    ReferenceEquals(manga.Library, primary.Library)
-                    || (manga.Library.Id != 0 && manga.Library.Id == primary.Library.Id);
-                if (
-                    !sameLibraryAsPrimary
-                    && !await AreCrossLibraryRootsProvenDistinctAsync(
-                        manga.Library,
-                        primary.Library,
-                        manga,
-                        cancellationToken
-                    )
-                )
-                {
-                    continue;
-                }
+                continue;
             }
 
-            bool usesPrimaryLibrary =
-                manga.Library != null
-                && (
-                    ReferenceEquals(manga.Library, primary.Library)
-                    || (manga.Library.Id != 0 && manga.Library.Id == primary.Library.Id)
-                );
-            OriginalArchiveIndex sourceOriginals = primaryOriginals;
-            if (!usesPrimaryLibrary && manga.Library != null)
-            {
-                sourceOriginals = await OriginalArchiveIndex.LoadForLibraryAsync(
-                    dbContext,
-                    manga.Library,
-                    cancellationToken
-                );
-                if (!sourceOriginals.IsComplete || sourceOriginals.IsStale)
-                {
-                    logger.LogError(
-                        "Refusing to merge source manga {MangaId} ({PrimaryTitle}): the source library original archive index is incomplete ({Reason}). Skipping this source and leaving its files untouched.",
-                        manga.Id,
-                        manga.PrimaryTitle,
-                        sourceOriginals.FailureReason
-                    );
-                    continue;
-                }
-            }
+            Manga manga = sourcePlan.Manga;
 
-            var chaptersToMove = new List<ChapterMoveOperation>();
-            var canMoveAllChapters = true;
-
-            foreach (var chapter in manga.Chapters)
+            if (sourcePlan.NoLibrary)
             {
-                if (manga.Library == null)
+                foreach (var chapter in manga.Chapters)
                 {
                     logger.LogWarning(
                         "Manga {MangaId} does not have a library associated. Skipping chapter {ChapterFileName}.",
                         manga.Id,
                         chapter.FileName
                     );
-                    canMoveAllChapters = false;
-                    continue;
                 }
 
-                if (
-                    !ChapterArchivePath.TryResolveForMutation(
-                        chapter,
-                        manga.Library.NotUpscaledLibraryPath,
-                        out string chapterPath,
-                        out string sourcePathError
-                    )
-                )
+                if (manga.Chapters.Count == 0)
+                {
+                    mangasToRemove.Add(manga);
+                    mergeOperations.Add(
+                        new MergeOperation
+                        {
+                            SourceManga = manga,
+                            ChapterMoves = [],
+                            TitlesToTransfer = GetTitlesToTransfer(manga, primary),
+                            SourceOriginals = primaryOriginals.Clone(),
+                            TargetOriginals = primaryOriginals.Clone(),
+                            SourceEntries = primaryOriginals.Entries.ToList(),
+                            TargetEntries = primaryEntrySnapshot,
+                            SourceNotUpscaledRoot = null,
+                        }
+                    );
+                }
+                else
+                {
+                    logger.LogWarning(
+                        "Cannot move all chapters for manga {MangaId} ({PrimaryTitle}). Manga will not be merged.",
+                        manga.Id,
+                        manga.PrimaryTitle
+                    );
+                }
+
+                continue;
+            }
+
+            OriginalArchiveIndex sourceOriginals = sourcePlan.SourceOriginals!;
+            var chaptersToMove = new List<ChapterMoveOperation>();
+            var canMoveAllChapters = true;
+
+            foreach (var chapterPlan in sourcePlan.Chapters)
+            {
+                Chapter chapter = chapterPlan.Chapter;
+                if (chapterPlan.PreSkip == ChapterPreSkipKind.SourcePathUnresolved)
                 {
                     logger.LogError(
                         "Refusing to move chapter {fileName} from {MangaId}: {Error}. Skipping this source and leaving its files untouched.",
                         chapter.FileName,
                         manga.Id,
-                        sourcePathError
+                        chapterPlan.SourcePathError
                     );
                     canMoveAllChapters = false;
                     continue;
                 }
 
-                if (!File.Exists(chapterPath))
+                if (chapterPlan.PreSkip == ChapterPreSkipKind.SourceMissing)
                 {
                     logger.LogWarning(
                         "Chapter {fileName} does not exist in {LibraryId} for {MangaId}. Therefore skipping.",
@@ -214,15 +307,8 @@ public class MangaMerger(
                     continue;
                 }
 
-                // The source must be this chapter's own original and distinct from every other
-                // chapter's original (an internal symlink pointing at another chapter's original
-                // is refused).
-                ArchiveDecision sourceDecision = sourceOriginals.Evaluate(
-                    chapterPath,
-                    chapter.Id,
-                    operationTargetsOwnOriginal: true,
-                    logger
-                );
+                string chapterPath = chapterPlan.SourcePath!;
+                ArchiveDecision sourceDecision = chapterPlan.SourceDecision!.Value;
                 if (sourceDecision.Action != ArchiveMutationDecision.Proceed)
                 {
                     logger.LogWarning(
@@ -235,43 +321,19 @@ public class MangaMerger(
                     continue;
                 }
 
-                string targetRelativePath = ChapterArchivePath.Relative(
-                    primary.PrimaryTitle!,
-                    chapter.FileName
-                );
-                if (
-                    !ChapterArchivePath.TryResolveForMutation(
-                        primary.Library!.NotUpscaledLibraryPath,
-                        targetRelativePath,
-                        out string targetPath,
-                        out string targetPathError
-                    )
-                )
+                if (chapterPlan.TargetPath is not string targetPath)
                 {
                     logger.LogError(
                         "Refusing to move chapter {fileName} into the target library: {Error}. Skipping this source and leaving its files untouched.",
                         chapter.FileName,
-                        targetPathError
+                        chapterPlan.TargetPathError
                     );
                     canMoveAllChapters = false;
                     continue;
                 }
 
-                // The target must not alias any existing chapter original in either library; a
-                // protected conflict skips the source before the database transaction so no row is
-                // left aimed at a missing target.
-                ArchiveDecision targetPrimaryDecision = primaryOriginals.Evaluate(
-                    targetPath,
-                    chapter.Id,
-                    operationTargetsOwnOriginal: false,
-                    logger
-                );
-                ArchiveDecision targetSourceDecision = sourceOriginals.Evaluate(
-                    targetPath,
-                    chapter.Id,
-                    operationTargetsOwnOriginal: false,
-                    logger
-                );
+                ArchiveDecision targetPrimaryDecision = chapterPlan.TargetPrimaryDecision!.Value;
+                ArchiveDecision targetSourceDecision = chapterPlan.TargetSourceDecision!.Value;
                 if (
                     targetPrimaryDecision.Action != ArchiveMutationDecision.Proceed
                     || targetSourceDecision.Action != ArchiveMutationDecision.Proceed
@@ -291,7 +353,7 @@ public class MangaMerger(
                     continue;
                 }
 
-                if (File.Exists(targetPath))
+                if (chapterPlan.TargetExists)
                 {
                     logger.LogWarning(
                         "Chapter {fileName} already exists in the target path {targetPath}. Skipping.",
@@ -362,8 +424,8 @@ public class MangaMerger(
                         SourceManga = manga,
                         ChapterMoves = chaptersToMove,
                         TitlesToTransfer = GetTitlesToTransfer(manga, primary),
-                        SourceOriginals = sourceOriginals,
-                        TargetOriginals = primaryOriginals,
+                        SourceOriginals = sourceOriginals.Clone(),
+                        TargetOriginals = primaryOriginals.Clone(),
                         SourceEntries = sourceOriginals.Entries.ToList(),
                         TargetEntries = primaryEntrySnapshot,
                         SourceNotUpscaledRoot = manga.Library?.NotUpscaledLibraryPath,
@@ -385,8 +447,8 @@ public class MangaMerger(
                         SourceManga = manga,
                         ChapterMoves = [],
                         TitlesToTransfer = GetTitlesToTransfer(manga, primary),
-                        SourceOriginals = sourceOriginals,
-                        TargetOriginals = primaryOriginals,
+                        SourceOriginals = sourceOriginals.Clone(),
+                        TargetOriginals = primaryOriginals.Clone(),
                         SourceEntries = sourceOriginals.Entries.ToList(),
                         TargetEntries = primaryEntrySnapshot,
                         SourceNotUpscaledRoot = manga.Library?.NotUpscaledLibraryPath,
@@ -536,6 +598,11 @@ public class MangaMerger(
 
         foreach (var operation in mergeOperations)
         {
+            OnOperationStarting?.Invoke(
+                operation.SourceManga.Id,
+                operation.SourceOriginals,
+                operation.TargetOriginals
+            );
             Library? sourceLibrary = operation.SourceManga.Library;
             Library targetLibrary = primary.Library!;
             string sourceRoot = operation.SourceNotUpscaledRoot ?? string.Empty;
@@ -894,7 +961,7 @@ public class MangaMerger(
         // Clean up empty subdirectories in all affected library paths, each under its library's
         // mutation session with a fresh versioned index.
         foreach (
-            Library uniqueLibrary in mergedInto
+            Library uniqueLibrary in sourceCandidates
                 .Select(m => m.Library)
                 .Where(library => library is not null)
                 .Distinct()
@@ -912,6 +979,16 @@ public class MangaMerger(
             );
         }
     }
+
+    /// <summary>Test seam invoked once per planned merge operation before its file work starts.</summary>
+    internal Action<
+        int,
+        OriginalArchiveIndex,
+        OriginalArchiveIndex
+    >? OnOperationStarting { get; set; }
+
+    private static bool SameLibraryIdentity(Library first, Library second) =>
+        ReferenceEquals(first, second) || (first.Id != 0 && first.Id == second.Id);
 
     private static bool AreSameLibrary(Library? sourceLibrary, Library targetLibrary)
     {
@@ -1689,106 +1766,6 @@ public class MangaMerger(
         );
     }
 
-    private async Task<bool> TryValidateLibraryRootsAsync(
-        Library library,
-        int mangaId,
-        string? mangaTitle,
-        string role,
-        CancellationToken cancellationToken
-    )
-    {
-        if (!string.IsNullOrWhiteSpace(library.UpscaledLibraryPath))
-        {
-            ArchiveDecision decision = await ArchiveFileSafety.EvaluateLibraryRootAliasesAsync(
-                library.NotUpscaledLibraryPath,
-                library.UpscaledLibraryPath,
-                logger,
-                cancellationToken
-            );
-            if (decision.Action != ArchiveMutationDecision.Proceed)
-            {
-                logger.LogError(
-                    "Refusing to merge {Role} manga {MangaId} ({Title}): library {LibraryId} has equal, aliased or unavailable roots: {Reason}. No files or database rows were changed.",
-                    role,
-                    mangaId,
-                    mangaTitle,
-                    library.Id,
-                    decision.Reason
-                );
-                return false;
-            }
-
-            return true;
-        }
-
-        if (
-            string.IsNullOrWhiteSpace(library.NotUpscaledLibraryPath)
-            || !Directory.Exists(library.NotUpscaledLibraryPath)
-        )
-        {
-            logger.LogError(
-                "Refusing to merge {Role} manga {MangaId} ({Title}): library {LibraryId} not-upscaled root '{Root}' is not configured or unavailable. No files or database rows were changed.",
-                role,
-                mangaId,
-                mangaTitle,
-                library.Id,
-                library.NotUpscaledLibraryPath
-            );
-            return false;
-        }
-
-        return true;
-    }
-
-    private async Task<bool> AreCrossLibraryRootsProvenDistinctAsync(
-        Library sourceLibrary,
-        Library targetLibrary,
-        Manga sourceManga,
-        CancellationToken cancellationToken
-    )
-    {
-        var sourceRoots = new List<string> { sourceLibrary.NotUpscaledLibraryPath };
-        if (!string.IsNullOrWhiteSpace(sourceLibrary.UpscaledLibraryPath))
-        {
-            sourceRoots.Add(sourceLibrary.UpscaledLibraryPath);
-        }
-
-        var targetRoots = new List<string> { targetLibrary.NotUpscaledLibraryPath };
-        if (!string.IsNullOrWhiteSpace(targetLibrary.UpscaledLibraryPath))
-        {
-            targetRoots.Add(targetLibrary.UpscaledLibraryPath);
-        }
-
-        foreach (string sourceRoot in sourceRoots)
-        {
-            foreach (string targetRoot in targetRoots)
-            {
-                ArchiveDecision decision = await ArchiveFileSafety.EvaluateLibraryRootAliasesAsync(
-                    sourceRoot,
-                    targetRoot,
-                    logger,
-                    cancellationToken
-                );
-                if (decision.Action != ArchiveMutationDecision.Proceed)
-                {
-                    logger.LogError(
-                        "Refusing to merge source manga {MangaId} ({PrimaryTitle}): source library {SourceLibraryId} and target library {TargetLibraryId} roots alias or are unavailable ('{SourceRoot}' vs '{TargetRoot}'): {Reason}. Skipping this source and leaving its files untouched.",
-                        sourceManga.Id,
-                        sourceManga.PrimaryTitle,
-                        sourceLibrary.Id,
-                        targetLibrary.Id,
-                        sourceRoot,
-                        targetRoot,
-                        decision.Reason
-                    );
-                    return false;
-                }
-            }
-        }
-
-        return true;
-    }
-
     private List<string> GetTitlesToTransfer(Manga sourceManga, Manga targetManga)
     {
         // Use a HashSet to avoid dupes
@@ -1827,6 +1804,598 @@ public class MangaMerger(
         }
 
         return titlesToTransfer.ToList();
+    }
+
+    private async Task<MergePreflightPlan> EvaluateMergePreflightAsync(
+        Manga primary,
+        IReadOnlyList<Manga> activeSourceMangas,
+        IReadOnlyDictionary<int, OriginalArchiveIndex> indexes,
+        CancellationToken cancellationToken
+    )
+    {
+        var sourcePlans = new List<SourceMergePlan>();
+        Library? primaryLibrary = primary.Library;
+        if (primaryLibrary is null)
+        {
+            return new MergePreflightPlan(
+                sourcePlans,
+                null,
+                new MergePlanningRefusal(
+                    MergePlanningRefusalKind.TargetRootUnavailable,
+                    primary.Id,
+                    primary.PrimaryTitle,
+                    primary.LibraryId,
+                    0,
+                    null,
+                    null,
+                    null
+                )
+            );
+        }
+
+        LibraryRootEvaluation primaryRoots = await EvaluateLibraryRootsAsync(
+            primaryLibrary,
+            cancellationToken
+        );
+        if (!primaryRoots.Succeeded)
+        {
+            return new MergePreflightPlan(
+                sourcePlans,
+                primaryLibrary,
+                new MergePlanningRefusal(
+                    primaryRoots.Aliased
+                        ? MergePlanningRefusalKind.TargetRootAliased
+                        : MergePlanningRefusalKind.TargetRootUnavailable,
+                    primary.Id,
+                    primary.PrimaryTitle,
+                    primaryLibrary.Id,
+                    0,
+                    primaryLibrary.NotUpscaledLibraryPath,
+                    null,
+                    primaryRoots.Reason
+                )
+            );
+        }
+
+        if (!indexes.TryGetValue(primaryLibrary.Id, out OriginalArchiveIndex? primaryOriginals))
+        {
+            return new MergePreflightPlan(
+                sourcePlans,
+                primaryLibrary,
+                new MergePlanningRefusal(
+                    MergePlanningRefusalKind.TargetRootUnavailable,
+                    primary.Id,
+                    primary.PrimaryTitle,
+                    primaryLibrary.Id,
+                    0,
+                    primaryLibrary.NotUpscaledLibraryPath,
+                    null,
+                    "the target library original archive index is unavailable"
+                )
+            );
+        }
+
+        foreach (Manga manga in activeSourceMangas)
+        {
+            var sourcePlan = new SourceMergePlan { Manga = manga };
+            sourcePlans.Add(sourcePlan);
+
+            if (manga.Library == null)
+            {
+                sourcePlan.NoLibrary = true;
+                continue;
+            }
+
+            LibraryRootEvaluation sourceRoots = await EvaluateLibraryRootsAsync(
+                manga.Library,
+                cancellationToken
+            );
+            if (!sourceRoots.Succeeded)
+            {
+                sourcePlan.SkipManga = true;
+                sourcePlan.Failure = new MergePlanningRefusal(
+                    sourceRoots.Aliased
+                        ? MergePlanningRefusalKind.SourceRootAliased
+                        : MergePlanningRefusalKind.SourceRootUnavailable,
+                    manga.Id,
+                    manga.PrimaryTitle,
+                    manga.Library.Id,
+                    0,
+                    manga.Library.NotUpscaledLibraryPath,
+                    null,
+                    sourceRoots.Reason
+                );
+                continue;
+            }
+
+            bool sameLibraryAsPrimary =
+                ReferenceEquals(manga.Library, primaryLibrary)
+                || (manga.Library.Id != 0 && manga.Library.Id == primaryLibrary.Id);
+            if (!sameLibraryAsPrimary)
+            {
+                CrossLibraryRootEvaluation crossRoots = await EvaluateCrossLibraryRootsAsync(
+                    manga.Library,
+                    primaryLibrary,
+                    cancellationToken
+                );
+                if (!crossRoots.Succeeded)
+                {
+                    sourcePlan.SkipManga = true;
+                    sourcePlan.Failure = new MergePlanningRefusal(
+                        MergePlanningRefusalKind.SourceCrossLibraryRootsAliased,
+                        manga.Id,
+                        manga.PrimaryTitle,
+                        manga.Library.Id,
+                        primaryLibrary.Id,
+                        crossRoots.SourceRoot,
+                        crossRoots.TargetRoot,
+                        crossRoots.Reason
+                    );
+                    continue;
+                }
+            }
+
+            foreach (var chapter in manga.Chapters)
+            {
+                var chapterPlan = new SourceChapterPlan { Chapter = chapter };
+                if (
+                    !ChapterArchivePath.TryResolveForMutation(
+                        chapter,
+                        manga.Library.NotUpscaledLibraryPath,
+                        out string chapterPath,
+                        out string sourcePathError
+                    )
+                )
+                {
+                    chapterPlan.PreSkip = ChapterPreSkipKind.SourcePathUnresolved;
+                    chapterPlan.SourcePathError = sourcePathError;
+                    sourcePlan.Chapters.Add(chapterPlan);
+                    continue;
+                }
+
+                chapterPlan.SourcePath = chapterPath;
+                if (!File.Exists(chapterPath))
+                {
+                    chapterPlan.PreSkip = ChapterPreSkipKind.SourceMissing;
+                    sourcePlan.Chapters.Add(chapterPlan);
+                    continue;
+                }
+
+                string targetRelativePath = ChapterArchivePath.Relative(
+                    primary.PrimaryTitle!,
+                    chapter.FileName
+                );
+                if (
+                    !ChapterArchivePath.TryResolveForMutation(
+                        primaryLibrary.NotUpscaledLibraryPath,
+                        targetRelativePath,
+                        out string targetPath,
+                        out string targetPathError
+                    )
+                )
+                {
+                    chapterPlan.TargetPathError = targetPathError;
+                }
+                else
+                {
+                    chapterPlan.TargetPath = targetPath;
+                    chapterPlan.TargetExists = File.Exists(targetPath);
+                }
+
+                sourcePlan.Chapters.Add(chapterPlan);
+            }
+
+            OriginalArchiveIndex sourceOriginals = sameLibraryAsPrimary
+                ? primaryOriginals
+                : indexes[manga.Library.Id];
+            sourcePlan.SourceOriginals = sourceOriginals;
+            foreach (var chapterPlan in sourcePlan.Chapters)
+            {
+                if (chapterPlan.PreSkip != ChapterPreSkipKind.None)
+                {
+                    continue;
+                }
+
+                string chapterPath = chapterPlan.SourcePath!;
+                ArchiveDecision sourceDecision = sourceOriginals.Evaluate(
+                    chapterPath,
+                    chapterPlan.Chapter.Id,
+                    operationTargetsOwnOriginal: true,
+                    NullLogger.Instance
+                );
+                chapterPlan.SourceDecision = sourceDecision;
+                if (
+                    sourceDecision.Action == ArchiveMutationDecision.Proceed
+                    && chapterPlan.TargetPath is string targetPath
+                )
+                {
+                    chapterPlan.TargetPrimaryDecision = primaryOriginals.Evaluate(
+                        targetPath,
+                        chapterPlan.Chapter.Id,
+                        operationTargetsOwnOriginal: false,
+                        NullLogger.Instance
+                    );
+                    chapterPlan.TargetSourceDecision = sourceOriginals.Evaluate(
+                        targetPath,
+                        chapterPlan.Chapter.Id,
+                        operationTargetsOwnOriginal: false,
+                        NullLogger.Instance
+                    );
+                }
+            }
+        }
+
+        return new MergePreflightPlan(sourcePlans, primaryLibrary, null);
+    }
+
+    private void LogMergePlanningRefusal(MergePlanningRefusal refusal)
+    {
+        string role = refusal.Kind
+            is MergePlanningRefusalKind.TargetRootAliased
+                or MergePlanningRefusalKind.TargetRootUnavailable
+            ? "target"
+            : "source";
+        switch (refusal.Kind)
+        {
+            case MergePlanningRefusalKind.TargetRootAliased:
+            case MergePlanningRefusalKind.SourceRootAliased:
+                logger.LogError(
+                    "Refusing to merge {Role} manga {MangaId} ({Title}): library {LibraryId} has equal, aliased or unavailable roots: {Reason}. No files or database rows were changed.",
+                    role,
+                    refusal.MangaId,
+                    refusal.MangaTitle,
+                    refusal.LibraryId,
+                    refusal.Reason
+                );
+                break;
+            case MergePlanningRefusalKind.TargetRootUnavailable:
+            case MergePlanningRefusalKind.SourceRootUnavailable:
+                logger.LogError(
+                    "Refusing to merge {Role} manga {MangaId} ({Title}): library {LibraryId} not-upscaled root '{Root}' is not configured or unavailable. No files or database rows were changed.",
+                    role,
+                    refusal.MangaId,
+                    refusal.MangaTitle,
+                    refusal.LibraryId,
+                    refusal.Root
+                );
+                break;
+            case MergePlanningRefusalKind.SourceCrossLibraryRootsAliased:
+                logger.LogError(
+                    "Refusing to merge source manga {MangaId} ({PrimaryTitle}): source library {SourceLibraryId} and target library {TargetLibraryId} roots alias or are unavailable ('{SourceRoot}' vs '{TargetRoot}'): {Reason}. Skipping this source and leaving its files untouched.",
+                    refusal.MangaId,
+                    refusal.MangaTitle,
+                    refusal.LibraryId,
+                    refusal.OtherLibraryId,
+                    refusal.Root,
+                    refusal.OtherRoot,
+                    refusal.Reason
+                );
+                break;
+        }
+    }
+
+    private static async Task<LibraryRootEvaluation> EvaluateLibraryRootsAsync(
+        Library library,
+        CancellationToken cancellationToken
+    )
+    {
+        if (!string.IsNullOrWhiteSpace(library.UpscaledLibraryPath))
+        {
+            ArchiveDecision decision = await ArchiveFileSafety.EvaluateLibraryRootAliasesAsync(
+                library.NotUpscaledLibraryPath,
+                library.UpscaledLibraryPath,
+                NullLogger.Instance,
+                cancellationToken
+            );
+            return decision.Action != ArchiveMutationDecision.Proceed
+                ? new LibraryRootEvaluation(false, true, decision.Reason)
+                : new LibraryRootEvaluation(true, false, null);
+        }
+
+        if (
+            string.IsNullOrWhiteSpace(library.NotUpscaledLibraryPath)
+            || !Directory.Exists(library.NotUpscaledLibraryPath)
+        )
+        {
+            return new LibraryRootEvaluation(false, false, null);
+        }
+
+        return new LibraryRootEvaluation(true, false, null);
+    }
+
+    private static async Task<CrossLibraryRootEvaluation> EvaluateCrossLibraryRootsAsync(
+        Library sourceLibrary,
+        Library targetLibrary,
+        CancellationToken cancellationToken
+    )
+    {
+        var sourceRoots = new List<string> { sourceLibrary.NotUpscaledLibraryPath };
+        if (!string.IsNullOrWhiteSpace(sourceLibrary.UpscaledLibraryPath))
+        {
+            sourceRoots.Add(sourceLibrary.UpscaledLibraryPath);
+        }
+
+        var targetRoots = new List<string> { targetLibrary.NotUpscaledLibraryPath };
+        if (!string.IsNullOrWhiteSpace(targetLibrary.UpscaledLibraryPath))
+        {
+            targetRoots.Add(targetLibrary.UpscaledLibraryPath);
+        }
+
+        foreach (string sourceRoot in sourceRoots)
+        {
+            foreach (string targetRoot in targetRoots)
+            {
+                ArchiveDecision decision = await ArchiveFileSafety.EvaluateLibraryRootAliasesAsync(
+                    sourceRoot,
+                    targetRoot,
+                    NullLogger.Instance,
+                    cancellationToken
+                );
+                if (decision.Action != ArchiveMutationDecision.Proceed)
+                {
+                    return new CrossLibraryRootEvaluation(
+                        false,
+                        sourceRoot,
+                        targetRoot,
+                        decision.Reason
+                    );
+                }
+            }
+        }
+
+        return new CrossLibraryRootEvaluation(true, null, null, null);
+    }
+
+    private static async Task<bool> ReloadMangaForPlanningAsync(
+        ApplicationDbContext dbContext,
+        Manga manga,
+        Dictionary<int, Library> refreshedLibraries,
+        CancellationToken cancellationToken
+    )
+    {
+        await using ApplicationDbContext? freshContext =
+            ChapterMergePendingRecovery.TryCreateFreshDbContext(dbContext);
+        ApplicationDbContext queryContext = freshContext ?? dbContext;
+        Manga? fresh = await queryContext
+            .MangaSeries.AsNoTracking()
+            .Include(m => m.Library)
+            .Include(m => m.Chapters)
+            .Include(m => m.OtherTitles)
+            .FirstOrDefaultAsync(m => m.Id == manga.Id, cancellationToken);
+        if (fresh is null)
+        {
+            return false;
+        }
+
+        if (dbContext.Entry(manga).State == EntityState.Detached)
+        {
+            dbContext.MangaSeries.Attach(manga);
+        }
+
+        dbContext.Entry(manga).CurrentValues.SetValues(fresh);
+
+        Library? library = null;
+        if (fresh.Library is not null)
+        {
+            library = ResolveTrackedLibrary(dbContext, fresh.Library, refreshedLibraries);
+        }
+
+        manga.Library = library!;
+        RefreshChaptersCollection(dbContext, manga, fresh.Chapters);
+        RefreshOtherTitlesCollection(dbContext, manga, fresh.OtherTitles);
+        return true;
+    }
+
+    private static Library ResolveTrackedLibrary(
+        ApplicationDbContext dbContext,
+        Library freshLibrary,
+        Dictionary<int, Library> refreshedLibraries
+    )
+    {
+        if (refreshedLibraries.TryGetValue(freshLibrary.Id, out Library? alreadyRefreshed))
+        {
+            return alreadyRefreshed;
+        }
+
+        Library? tracked = dbContext
+            .ChangeTracker.Entries<Library>()
+            .Select(entry => entry.Entity)
+            .FirstOrDefault(library => library.Id == freshLibrary.Id);
+        if (tracked is null)
+        {
+            tracked = new Library { Id = freshLibrary.Id };
+            dbContext.Libraries.Attach(tracked);
+        }
+        else if (dbContext.Entry(tracked).State == EntityState.Detached)
+        {
+            dbContext.Libraries.Attach(tracked);
+        }
+
+        dbContext.Entry(tracked).CurrentValues.SetValues(freshLibrary);
+        refreshedLibraries[freshLibrary.Id] = tracked;
+        return tracked;
+    }
+
+    private static void RefreshChaptersCollection(
+        ApplicationDbContext dbContext,
+        Manga manga,
+        IReadOnlyList<Chapter> freshChapters
+    )
+    {
+        var trackedById = new Dictionary<int, Chapter>();
+        foreach (
+            var entry in dbContext
+                .ChangeTracker.Entries<Chapter>()
+                .Where(entry => entry.State is EntityState.Unchanged or EntityState.Modified)
+        )
+        {
+            trackedById[entry.Entity.Id] = entry.Entity;
+        }
+
+        var desired = new List<Chapter>(freshChapters.Count);
+        foreach (Chapter fresh in freshChapters)
+        {
+            if (!trackedById.TryGetValue(fresh.Id, out Chapter? tracked))
+            {
+                tracked = new Chapter { Id = fresh.Id, Manga = manga };
+                dbContext.Chapters.Attach(tracked);
+                trackedById[fresh.Id] = tracked;
+            }
+            else if (dbContext.Entry(tracked).State == EntityState.Detached)
+            {
+                dbContext.Chapters.Attach(tracked);
+            }
+
+            dbContext.Entry(tracked).CurrentValues.SetValues(fresh);
+            tracked.Manga = manga;
+            desired.Add(tracked);
+        }
+
+        var desiredIds = desired.Select(chapter => chapter.Id).ToHashSet();
+        foreach (Chapter existing in manga.Chapters.ToList())
+        {
+            if (desiredIds.Contains(existing.Id))
+            {
+                continue;
+            }
+
+            if (dbContext.Entry(existing).State != EntityState.Detached)
+            {
+                dbContext.Entry(existing).State = EntityState.Detached;
+            }
+
+            manga.Chapters.Remove(existing);
+        }
+
+        foreach (Chapter chapter in desired)
+        {
+            if (!manga.Chapters.Contains(chapter))
+            {
+                manga.Chapters.Add(chapter);
+            }
+        }
+    }
+
+    private static void RefreshOtherTitlesCollection(
+        ApplicationDbContext dbContext,
+        Manga manga,
+        IReadOnlyList<MangaAlternativeTitle> freshTitles
+    )
+    {
+        var desiredByTitle = new Dictionary<string, MangaAlternativeTitle>(StringComparer.Ordinal);
+        foreach (MangaAlternativeTitle fresh in freshTitles)
+        {
+            MangaAlternativeTitle? tracked = manga.OtherTitles.FirstOrDefault(title =>
+                string.Equals(title.Title, fresh.Title, StringComparison.Ordinal)
+            );
+            if (tracked is null)
+            {
+                tracked = new MangaAlternativeTitle
+                {
+                    Title = fresh.Title,
+                    Manga = manga,
+                    MangaId = manga.Id,
+                    CreatedAt = fresh.CreatedAt,
+                };
+                dbContext.MangaAlternativeTitles.Attach(tracked);
+            }
+            else
+            {
+                tracked.Manga = manga;
+                tracked.MangaId = manga.Id;
+            }
+
+            desiredByTitle[fresh.Title] = tracked;
+        }
+
+        foreach (MangaAlternativeTitle existing in manga.OtherTitles.ToList())
+        {
+            if (desiredByTitle.ContainsKey(existing.Title))
+            {
+                continue;
+            }
+
+            if (dbContext.Entry(existing).State != EntityState.Detached)
+            {
+                dbContext.Entry(existing).State = EntityState.Detached;
+            }
+
+            manga.OtherTitles.Remove(existing);
+        }
+
+        foreach (MangaAlternativeTitle title in desiredByTitle.Values)
+        {
+            if (!manga.OtherTitles.Contains(title))
+            {
+                manga.OtherTitles.Add(title);
+            }
+        }
+    }
+
+    private sealed record LibraryRootEvaluation(bool Succeeded, bool Aliased, string? Reason);
+
+    private sealed record CrossLibraryRootEvaluation(
+        bool Succeeded,
+        string? SourceRoot,
+        string? TargetRoot,
+        string? Reason
+    );
+
+    private enum MergePlanningRefusalKind
+    {
+        TargetRootAliased,
+        TargetRootUnavailable,
+        SourceRootAliased,
+        SourceRootUnavailable,
+        SourceCrossLibraryRootsAliased,
+    }
+
+    private sealed record MergePlanningRefusal(
+        MergePlanningRefusalKind Kind,
+        int MangaId,
+        string? MangaTitle,
+        int LibraryId,
+        int OtherLibraryId,
+        string? Root,
+        string? OtherRoot,
+        string? Reason
+    );
+
+    private sealed record MergePreflightPlan(
+        List<SourceMergePlan> SourcePlans,
+        Library? PrimaryLibrary,
+        MergePlanningRefusal? PrimaryRootFailure
+    );
+
+    private enum ChapterPreSkipKind
+    {
+        None,
+        SourcePathUnresolved,
+        SourceMissing,
+    }
+
+    private sealed class SourceMergePlan
+    {
+        public required Manga Manga { get; init; }
+        public bool SkipManga { get; set; }
+        public bool NoLibrary { get; set; }
+        public MergePlanningRefusal? Failure { get; set; }
+        public OriginalArchiveIndex? SourceOriginals { get; set; }
+        public List<SourceChapterPlan> Chapters { get; } = [];
+    }
+
+    private sealed class SourceChapterPlan
+    {
+        public required Chapter Chapter { get; init; }
+        public ChapterPreSkipKind PreSkip { get; set; }
+        public string? SourcePath { get; set; }
+        public string? SourcePathError { get; set; }
+        public string? TargetPath { get; set; }
+        public string? TargetPathError { get; set; }
+        public bool TargetExists { get; set; }
+        public ArchiveDecision? SourceDecision { get; set; }
+        public ArchiveDecision? TargetPrimaryDecision { get; set; }
+        public ArchiveDecision? TargetSourceDecision { get; set; }
     }
 
     private class MergeOperation

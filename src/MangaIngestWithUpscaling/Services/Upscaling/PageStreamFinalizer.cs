@@ -26,7 +26,10 @@ public enum PageStreamFinalizeStatus
     /// <summary>The finalize threw a recoverable <see cref="PageStreamRestartException"/>; restart.</summary>
     Restart,
 
-    /// <summary>The finalize hit a local storage failure; keep the spool and let the worker retry.</summary>
+    /// <summary>
+    /// The finalize hit a local storage failure or was cancelled; keep the spool and let the
+    /// worker retry.
+    /// </summary>
     TransientFailure,
 
     /// <summary>The finalize genuinely failed and the task was marked failed.</summary>
@@ -53,6 +56,7 @@ public sealed record PageStreamFinalizeOutcome(
 public sealed record PageStreamFinalizeTexts(
     string RestartLog,
     string TransientLog,
+    string CancellationLog,
     string TerminalLog,
     string TerminalTaskFailurePrefix
 )
@@ -60,6 +64,7 @@ public sealed record PageStreamFinalizeTexts(
     public static readonly PageStreamFinalizeTexts ManifestFinalize = new(
         "Restarting an already-complete page stream for task {TaskId}.",
         "Finalizing task {TaskId} hit a storage failure; the worker must retry.",
+        "Finalizing task {TaskId} was cancelled; keeping the spool for a retry.",
         "Failed to finalize an already-complete page stream for task {TaskId}.",
         "Finalizing the chapter failed: "
     );
@@ -67,6 +72,7 @@ public sealed record PageStreamFinalizeTexts(
     public static readonly PageStreamFinalizeTexts UpscaleAssembly = new(
         "Assembly of task {TaskId} must restart.",
         "Assembly of task {TaskId} hit a storage failure; keeping the spool for a retry.",
+        "Assembly of task {TaskId} was cancelled; keeping the spool for a retry.",
         "Failed to assemble upscaled chapter for task {TaskId}",
         "Assembling the chapter failed: "
     );
@@ -74,6 +80,7 @@ public sealed record PageStreamFinalizeTexts(
     public static readonly PageStreamFinalizeTexts DetectionFinalize = new(
         "Detection finalize for task {TaskId} must restart.",
         "Finalizing detection for task {TaskId} hit a storage failure; keeping the spool for a retry.",
+        "Finalizing detection for task {TaskId} was cancelled; keeping the spool for a retry.",
         "Failed to process page-streamed detection results for task {TaskId}",
         "Finalizing detection failed: "
     );
@@ -179,6 +186,19 @@ public sealed class PageStreamFinalizer(IPageSpoolStore spool, ILogger logger)
                 ex.Message
             );
         }
+        catch (Exception ex) when (IsCancellation(ex))
+        {
+            // Cancellation (an aborted worker stream or a shut-down request) is retryable: the
+            // spool and its pages are kept so the worker can resume or retry the chapter. It must
+            // not mark the task failed or drop the already-upscaled pages.
+            logger.LogWarning(ex, texts.CancellationLog, session.TaskId);
+            return new PageStreamFinalizeOutcome(
+                PageStreamFinalizeStatus.TransientFailure,
+                session,
+                false,
+                ex.Message
+            );
+        }
         catch (Exception ex)
         {
             if (IsTransientStorageFailure(ex))
@@ -225,4 +245,12 @@ public sealed class PageStreamFinalizer(IPageSpoolStore spool, ILogger logger)
         ExceptionChain.Contains(ex, current =>
             current is IOException or UnauthorizedAccessException
         );
+
+    /// <summary>
+    ///     True when <paramref name="ex" /> — or something it wraps — is an
+    ///     <see cref="OperationCanceledException" />: the request was cancelled while finalizing, so
+    ///     the caller may retry and the spool must be kept instead of failing the task terminally.
+    /// </summary>
+    internal static bool IsCancellation(Exception ex) =>
+        ExceptionChain.Contains(ex, current => current is OperationCanceledException);
 }

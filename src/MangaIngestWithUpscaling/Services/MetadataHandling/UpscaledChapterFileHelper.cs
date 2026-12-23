@@ -1376,7 +1376,8 @@ public static class UpscaledChapterFileHelper
         CancellationToken cancellationToken,
         OriginalArchiveIndex? protectedOriginals = null,
         string? originalArchivePathOverride = null,
-        bool suppressFailureWarning = false
+        bool suppressFailureWarning = false,
+        Func<CancellationToken, Task<ArchiveDecision>>? targetProtectionEvaluator = null
     )
     {
         string? failureReason = null;
@@ -1459,7 +1460,20 @@ public static class UpscaledChapterFileHelper
                 return (false, failureReason);
             }
 
-            if (protectedOriginals is not null)
+            if (targetProtectionEvaluator is not null)
+            {
+                ArchiveDecision evaluatedDecision = await targetProtectionEvaluator(
+                    cancellationToken
+                );
+                if (evaluatedDecision.Action != ArchiveMutationDecision.Proceed)
+                {
+                    Refuse(
+                        $"the target is not verified as distinct from every protected original archive: {evaluatedDecision.Reason}"
+                    );
+                    return (false, failureReason);
+                }
+            }
+            else if (protectedOriginals is not null)
             {
                 ArchiveDecision targetOriginalsDecision = protectedOriginals.Evaluate(
                     targetPath,
