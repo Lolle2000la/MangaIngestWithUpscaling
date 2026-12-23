@@ -218,6 +218,10 @@ local and synchronous.
   `ServerData`) and render from the result. `MudSelect` dropdowns are the usual offender.
 - Never run a synchronous EF query from a property read in markup (e.g.
   `UserManager.Users.Any()`); compute it in an async lifecycle method instead.
+- Never render a child editor that queries or mutates data while the parent's async load is still in
+  flight on the circuit-scoped `ApplicationDbContext`; gate the child behind a loading state until
+  the load completes, and pass loaded reference data (e.g. upscaler profiles) as parameters (or use
+  a short-lived context instead of the scoped one).
 
 ## Logging schema
 

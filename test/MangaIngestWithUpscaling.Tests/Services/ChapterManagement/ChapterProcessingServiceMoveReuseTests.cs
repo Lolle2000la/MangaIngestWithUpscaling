@@ -44,9 +44,7 @@ public class ChapterProcessingServiceMoveReuseTests : IAsyncDisposable
         OriginalArchiveIndex preflight = MutationGateTestSupport.VersionedIndex([], roots);
         long before = MutationGateTestSupport.Version(library.UpscaledLibraryPath);
         var interceptor = new IndexLoadCountInterceptor();
-        await using ApplicationDbContext intercepted =
-            MutationGateTestSupport.CreateContextWithInterceptor(_database, interceptor);
-        ChapterProcessingService service = CreateService(intercepted);
+        ChapterProcessingService service = CreateService(db, interceptor);
 
         await Task.Run(
                 () =>
@@ -83,9 +81,7 @@ public class ChapterProcessingServiceMoveReuseTests : IAsyncDisposable
         LibraryArchiveMutationGate.MarkLibraryMutated(roots);
         long beforeMove = MutationGateTestSupport.Version(library.UpscaledLibraryPath);
         var interceptor = new IndexLoadCountInterceptor();
-        await using ApplicationDbContext intercepted =
-            MutationGateTestSupport.CreateContextWithInterceptor(_database, interceptor);
-        ChapterProcessingService service = CreateService(intercepted);
+        ChapterProcessingService service = CreateService(db, interceptor);
 
         await Task.Run(
                 () =>
@@ -122,9 +118,7 @@ public class ChapterProcessingServiceMoveReuseTests : IAsyncDisposable
         var interceptor = new IndexLoadCountInterceptor(() =>
             LibraryArchiveMutationGate.MarkLibraryMutated(roots)
         );
-        await using ApplicationDbContext intercepted =
-            MutationGateTestSupport.CreateContextWithInterceptor(_database, interceptor);
-        ChapterProcessingService service = CreateService(intercepted);
+        ChapterProcessingService service = CreateService(db, interceptor);
 
         InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
             Task.Run(
@@ -177,13 +171,19 @@ public class ChapterProcessingServiceMoveReuseTests : IAsyncDisposable
         return sourcePath;
     }
 
-    private static ChapterProcessingService CreateService(ApplicationDbContext db) =>
+    private ChapterProcessingService CreateService(
+        ApplicationDbContext db,
+        IInterceptor? interceptor = null
+    ) =>
         new(
             db,
             Substitute.For<IUpscalerJsonHandlingService>(),
             new GenericFileSystem(),
             Substitute.For<IStringLocalizer<ChapterProcessingService>>(),
-            NullLogger<ChapterProcessingService>.Instance
+            NullLogger<ChapterProcessingService>.Instance,
+            interceptor is null
+                ? new TestDbContextFactory(_database)
+                : new TestDbContextFactory(_database, interceptor)
         );
 
     private sealed class IndexLoadCountInterceptor(Action? onFirstQueryReturned = null)

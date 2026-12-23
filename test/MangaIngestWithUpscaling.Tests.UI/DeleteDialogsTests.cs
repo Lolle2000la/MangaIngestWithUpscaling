@@ -4,8 +4,11 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using MangaIngestWithUpscaling.Components.MangaManagement;
+using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
+using MangaIngestWithUpscaling.Tests.Infrastructure;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Localization;
@@ -21,9 +24,13 @@ public class DeleteDialogsTests : BunitContext
     private readonly IChapterDeletion _deletion = Substitute.For<IChapterDeletion>();
     private readonly ISnackbar _snackbar = Substitute.For<ISnackbar>();
     private readonly RecordingLogger<DeleteMangasDialog> _mangasLogger = new();
+    private readonly TestDatabaseHelper.TestDbContext _testDb;
+    private readonly ApplicationDbContext _dbContext;
 
     public DeleteDialogsTests()
     {
+        _testDb = TestDatabaseHelper.CreateDatabase();
+        _dbContext = _testDb.Context;
         Services.AddMudServices();
         Services.RemoveAll<IDialogService>();
         Services.AddScoped<IDialogService, DialogService>();
@@ -33,6 +40,7 @@ public class DeleteDialogsTests : BunitContext
         Services.AddSingleton<ILogger<DeleteMangasDialog>>(_mangasLogger);
         Services.AddSingleton(typeof(IStringLocalizer<>), typeof(MockStringLocalizer<>));
         Services.AddSingleton(_deletion);
+        Services.AddSingleton(_dbContext);
         JSInterop.Mode = JSRuntimeMode.Loose;
         JSInterop.SetupVoid("mudPopover.initialize").SetVoidResult();
         JSInterop.SetupVoid("mudKeyInterceptor.connect").SetVoidResult();
@@ -411,6 +419,340 @@ public class DeleteDialogsTests : BunitContext
             && entry.Message
                 == "Failed to delete upscaled file /test/upscaled/chapter2.cbz for chapter 2 (deletion failed): access denied"
         );
+    }
+
+    [Fact]
+    public async Task DeleteMangasDialog_Submit_WhenMangaRowAlreadyAbsentAndFilesPreserved_ReportsOnlyFilePreservation()
+    {
+        Library library = CreateLibrary();
+        Manga manga = CreateManga(library);
+        const string reason =
+            "the manga and chapter rows no longer exist; the archive was preserved because it cannot be attributed to a live chapter row";
+        _deletion
+            .DeleteMangaAsync(
+                Arg.Any<Manga>(),
+                Arg.Any<bool>(),
+                Arg.Any<bool>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(
+                Task.FromResult(
+                    new MangaDeletionResult(
+                        manga.Id,
+                        true,
+                        new[]
+                        {
+                            new ChapterDeletionResult(
+                                5,
+                                true,
+                                new[]
+                                {
+                                    new ChapterFileDeletionResult(
+                                        ChapterDeletionFileKind.Normal,
+                                        null,
+                                        ChapterFileDeletionStatus.PreservedRefused,
+                                        reason
+                                    ),
+                                }
+                            ),
+                        }
+                    )
+                )
+            );
+        IRenderedComponent<MudDialogProvider> provider = Render<MudDialogProvider>();
+        IDialogService dialogs = Services.GetRequiredService<IDialogService>();
+        IDialogReference dialog = await dialogs.ShowAsync<DeleteMangasDialog>(
+            null,
+            new DialogParameters<DeleteMangasDialog> { { x => x.Mangas, new[] { manga } } }
+        );
+        provider.WaitForAssertion(() =>
+            Assert.Equal(2, provider.FindComponents<MudCheckBox<bool>>().Count)
+        );
+
+        await ClickDeleteAsync(provider);
+
+        DialogResult? result = await dialog.Result.WaitAsync(
+            TimeSpan.FromSeconds(5),
+            CancellationToken.None
+        );
+        Assert.NotNull(result);
+        Assert.False(result.Canceled);
+        Assert.False(Assert.IsType<bool>(result.Data));
+        Assert.Empty(provider.FindAll("button"));
+        _snackbar
+            .Received(1)
+            .Add(
+                $"Error: the original file of chapter 5 was not deleted (preserved because deletion was refused): {reason}",
+                Severity.Error
+            );
+        _snackbar
+            .DidNotReceive()
+            .Add(
+                Arg.Is<string>(message => message.Contains("failed to delete manga 1")),
+                Arg.Any<Severity>(),
+                Arg.Any<Action<SnackbarOptions>?>()
+            );
+        _snackbar
+            .DidNotReceive()
+            .Add(
+                Arg.Is<string>(message => message.Contains("the chapter row was not removed")),
+                Arg.Any<Severity>(),
+                Arg.Any<Action<SnackbarOptions>?>()
+            );
+        Assert.Contains(_mangasLogger.Entries, entry =>
+            entry.Level == LogLevel.Error
+            && entry.Message
+                == $"Failed to delete original file (null) for chapter 5 (preserved because deletion was refused): {reason}"
+        );
+        Assert.DoesNotContain(_mangasLogger.Entries, entry =>
+            entry.Level == LogLevel.Error && entry.Message.StartsWith("Failed to delete manga 1")
+        );
+    }
+
+    [Fact]
+    public async Task DeleteMangasDialog_Submit_WhenMangaRowRemoved_ReconcilesTrackedGraph()
+    {
+        Library library = new()
+        {
+            Name = "Tracked Library",
+            NotUpscaledLibraryPath = "/test/library",
+            UpscaledLibraryPath = "/test/upscaled",
+        };
+        Manga manga = new() { PrimaryTitle = "Tracked Manga", Library = library };
+        Chapter chapter = new()
+        {
+            FileName = "chapter1.cbz",
+            RelativePath = "Tracked Manga/chapter1.cbz",
+            Manga = manga,
+            IsUpscaled = false,
+        };
+        manga.Chapters.Add(chapter);
+        library.MangaSeries.Add(manga);
+        _dbContext.Libraries.Add(library);
+        await _dbContext.SaveChangesAsync(Xunit.TestContext.Current.CancellationToken);
+        int libraryId = library.Id;
+        int mangaId = manga.Id;
+        int chapterId = chapter.Id;
+        Assert.Equal(EntityState.Unchanged, _dbContext.Entry(manga).State);
+        Assert.Equal(EntityState.Unchanged, _dbContext.Entry(chapter).State);
+        Assert.False(_dbContext.ChangeTracker.HasChanges());
+
+        _deletion
+            .DeleteMangaAsync(
+                Arg.Any<Manga>(),
+                Arg.Any<bool>(),
+                Arg.Any<bool>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(
+                Task.FromResult(
+                    new MangaDeletionResult(
+                        mangaId,
+                        true,
+                        new[]
+                        {
+                            new ChapterDeletionResult(
+                                chapterId,
+                                true,
+                                Array.Empty<ChapterFileDeletionResult>()
+                            ),
+                        }
+                    )
+                )
+            );
+        IRenderedComponent<MudDialogProvider> provider = Render<MudDialogProvider>();
+        IDialogService dialogs = Services.GetRequiredService<IDialogService>();
+        IDialogReference dialog = await dialogs.ShowAsync<DeleteMangasDialog>(
+            null,
+            new DialogParameters<DeleteMangasDialog> { { x => x.Mangas, new[] { manga } } }
+        );
+        provider.WaitForAssertion(() =>
+            Assert.Equal(2, provider.FindComponents<MudCheckBox<bool>>().Count)
+        );
+
+        await ClickDeleteAsync(provider);
+
+        DialogResult? result = await dialog.Result.WaitAsync(
+            TimeSpan.FromSeconds(5),
+            CancellationToken.None
+        );
+        Assert.NotNull(result);
+        Assert.True(Assert.IsType<bool>(result.Data));
+
+        // The service deleted the rows on a fresh context; the circuit's tracked graph must drop
+        // them without EF fixup corrupting the deleted entities' keys/navigations.
+        Assert.Equal(EntityState.Detached, _dbContext.Entry(chapter).State);
+        Assert.Equal(EntityState.Detached, _dbContext.Entry(manga).State);
+        Assert.DoesNotContain(chapter, manga.Chapters);
+        Assert.DoesNotContain(manga, library.MangaSeries);
+        Assert.Equal(mangaId, chapter.MangaId);
+        Assert.Same(manga, chapter.Manga);
+        Assert.Equal(libraryId, manga.LibraryId);
+        Assert.Same(library, manga.Library);
+        Assert.False(_dbContext.ChangeTracker.HasChanges());
+    }
+
+    [Fact]
+    public async Task DeleteMangasDialog_Submit_WhenChapterFilesPreservedButRowsRemoved_StillReconcilesTrackedGraph()
+    {
+        Library library = new()
+        {
+            Name = "Tracked Library",
+            NotUpscaledLibraryPath = "/test/library",
+            UpscaledLibraryPath = "/test/upscaled",
+        };
+        Manga manga = new() { PrimaryTitle = "Tracked Manga", Library = library };
+        Chapter chapter = new()
+        {
+            FileName = "chapter1.cbz",
+            RelativePath = "Tracked Manga/chapter1.cbz",
+            Manga = manga,
+            IsUpscaled = false,
+        };
+        manga.Chapters.Add(chapter);
+        library.MangaSeries.Add(manga);
+        _dbContext.Libraries.Add(library);
+        await _dbContext.SaveChangesAsync(Xunit.TestContext.Current.CancellationToken);
+        int mangaId = manga.Id;
+        int chapterId = chapter.Id;
+
+        _deletion
+            .DeleteMangaAsync(
+                Arg.Any<Manga>(),
+                Arg.Any<bool>(),
+                Arg.Any<bool>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(
+                Task.FromResult(
+                    new MangaDeletionResult(
+                        mangaId,
+                        true,
+                        new[]
+                        {
+                            new ChapterDeletionResult(
+                                chapterId,
+                                true,
+                                new[]
+                                {
+                                    new ChapterFileDeletionResult(
+                                        ChapterDeletionFileKind.Normal,
+                                        "/test/library/chapter1.cbz",
+                                        ChapterFileDeletionStatus.PreservedRefused,
+                                        "refused"
+                                    ),
+                                }
+                            ),
+                        }
+                    )
+                )
+            );
+        IRenderedComponent<MudDialogProvider> provider = Render<MudDialogProvider>();
+        IDialogService dialogs = Services.GetRequiredService<IDialogService>();
+        IDialogReference dialog = await dialogs.ShowAsync<DeleteMangasDialog>(
+            null,
+            new DialogParameters<DeleteMangasDialog> { { x => x.Mangas, new[] { manga } } }
+        );
+        provider.WaitForAssertion(() =>
+            Assert.Equal(2, provider.FindComponents<MudCheckBox<bool>>().Count)
+        );
+
+        await ClickDeleteAsync(provider);
+
+        DialogResult? result = await dialog.Result.WaitAsync(
+            TimeSpan.FromSeconds(5),
+            CancellationToken.None
+        );
+        Assert.NotNull(result);
+        Assert.False(Assert.IsType<bool>(result.Data));
+
+        Assert.Equal(EntityState.Detached, _dbContext.Entry(chapter).State);
+        Assert.Equal(EntityState.Detached, _dbContext.Entry(manga).State);
+        Assert.DoesNotContain(chapter, manga.Chapters);
+        Assert.DoesNotContain(manga, library.MangaSeries);
+        Assert.False(_dbContext.ChangeTracker.HasChanges());
+    }
+
+    [Fact]
+    public async Task DeleteMangasDialog_Submit_WhenRowRemovalFails_LeavesTrackedGraphIntact()
+    {
+        Library library = new()
+        {
+            Name = "Tracked Library",
+            NotUpscaledLibraryPath = "/test/library",
+            UpscaledLibraryPath = "/test/upscaled",
+        };
+        Manga manga = new() { PrimaryTitle = "Tracked Manga", Library = library };
+        Chapter chapter = new()
+        {
+            FileName = "chapter1.cbz",
+            RelativePath = "Tracked Manga/chapter1.cbz",
+            Manga = manga,
+            IsUpscaled = false,
+        };
+        manga.Chapters.Add(chapter);
+        library.MangaSeries.Add(manga);
+        _dbContext.Libraries.Add(library);
+        await _dbContext.SaveChangesAsync(Xunit.TestContext.Current.CancellationToken);
+
+        _deletion
+            .DeleteMangaAsync(
+                Arg.Any<Manga>(),
+                Arg.Any<bool>(),
+                Arg.Any<bool>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(
+                Task.FromResult(
+                    new MangaDeletionResult(
+                        manga.Id,
+                        false,
+                        Array.Empty<ChapterDeletionResult>(),
+                        "database save failed"
+                    )
+                )
+            );
+        IRenderedComponent<MudDialogProvider> provider = Render<MudDialogProvider>();
+        IDialogService dialogs = Services.GetRequiredService<IDialogService>();
+        IDialogReference dialog = await dialogs.ShowAsync<DeleteMangasDialog>(
+            null,
+            new DialogParameters<DeleteMangasDialog> { { x => x.Mangas, new[] { manga } } }
+        );
+        provider.WaitForAssertion(() =>
+            Assert.Equal(2, provider.FindComponents<MudCheckBox<bool>>().Count)
+        );
+
+        await ClickDeleteAsync(provider);
+
+        DialogResult? result = await dialog.Result.WaitAsync(
+            TimeSpan.FromSeconds(5),
+            CancellationToken.None
+        );
+        Assert.NotNull(result);
+        Assert.False(Assert.IsType<bool>(result.Data));
+
+        // The row was not removed, so the tracked graph must be left untouched.
+        Assert.Equal(EntityState.Unchanged, _dbContext.Entry(chapter).State);
+        Assert.Equal(EntityState.Unchanged, _dbContext.Entry(manga).State);
+        Assert.Contains(chapter, manga.Chapters);
+        Assert.Contains(manga, library.MangaSeries);
+        Assert.False(_dbContext.ChangeTracker.HasChanges());
+    }
+
+    protected override async ValueTask DisposeAsyncCore()
+    {
+        // Run the whole teardown on the thread pool: bUnit's service-provider disposal (which
+        // disposes the shared ApplicationDbContext) and the database drop both resume async
+        // continuations, and resuming them on the renderer's synchronization context can deadlock.
+        await Task.Run(DisposeCoreAsync).ConfigureAwait(false);
+    }
+
+    private async Task DisposeCoreAsync()
+    {
+        await base.DisposeAsyncCore().ConfigureAwait(false);
+
+        TestDatabaseHelper.TestDbContext testDb = _testDb;
+        await testDb.DisposeAsync().ConfigureAwait(false);
     }
 
     private static Task ClickDeleteAsync(IRenderedComponent<MudDialogProvider> provider) =>

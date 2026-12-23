@@ -1,5 +1,6 @@
 @page "/libraries/edit/{LibraryId:int}"
 @using MangaIngestWithUpscaling.Data.LibraryManagement
+@using MangaIngestWithUpscaling.Shared.Data.LibraryManagement
 
 @inject ApplicationDbContext DbContext
 @inject NavigationManager NavigationManager
@@ -18,12 +19,30 @@
         </MudStack>
     </MudCardHeader>
     <MudCardContent>
-        <EditLibraryForm @bind-Library="Library" @bind-IsValid="IsValid" />
+        @if (_loading)
+        {
+            <MudStack AlignItems="AlignItems.Center" Spacing="4">
+                <MudProgressCircular Indeterminate="true" Color="Color.Primary" />
+                <MudText Typo="Typo.body1">@Loc["Loading"]</MudText>
+            </MudStack>
+        }
+        else if (Library is null)
+        {
+            <MudStack Spacing="4">
+                <MudAlert Severity="Severity.Warning" Variant="Variant.Text">@Loc["NotFound"]</MudAlert>
+                <MudButton Href="/libraries" Variant="Variant.Outlined" Color="Color.Primary"
+                    StartIcon="@Icons.Material.Filled.ArrowBack">@Loc["BackToLibraries"]</MudButton>
+            </MudStack>
+        }
+        else
+        {
+            <EditLibraryForm @bind-Library="Library" @bind-IsValid="IsValid" UpscalerProfiles="upscalerProfiles" />
+        }
     </MudCardContent>
     <MudCardActions>
         <MudSpacer />
         <MudButton StartIcon="@Icons.Material.Filled.Save" Variant="Variant.Filled" Color="Color.Primary"
-            Disabled="!IsValid" OnClick="OnSaveLibrary">@Loc["SaveButton"]</MudButton>
+            Disabled="@(!IsValid || _loading || Library is null)" OnClick="OnSaveLibrary">@Loc["SaveButton"]</MudButton>
     </MudCardActions>
 </MudCard>
 
@@ -32,38 +51,44 @@
     [Parameter]
     public int? LibraryId { get; set; }
 
-    public Library? Library { get; set; } = new Library
-    {
-        Name = "",
-        UpscalerProfileId = null,
-    };
+    public Library? Library { get; set; }
 
     public bool IsValid { get; set; } = false;
 
+    private bool _loading = true;
+    private List<UpscalerProfile> upscalerProfiles = new();
+
     protected override async Task OnInitializedAsync()
     {
-        if (LibraryId.HasValue)
+        // The form and its children must not render until this page has finished loading: they read
+        // and mutate the tracked Library graph, and a child query while the load below is in flight
+        // would fail on the circuit-scoped DbContext ("a second operation was started").
+        if (!LibraryId.HasValue)
         {
-            Library = await DbContext.Libraries
+            _loading = false;
+            return;
+        }
+
+        Library = await DbContext.Libraries
             .Include(l => l.IngestPaths)
             .Include(l => l.MangaSeries)
             .Include(l => l.FilterRules)
             .Include(l => l.RenameRules)
-            .FirstOrDefaultAsync(l => l.Id == LibraryId);
-            if (Library == null)
-            {
-                NavigationManager.NavigateTo("/libraries");
-            }
-        }
-        else
+            .FirstOrDefaultAsync(l => l.Id == LibraryId.Value);
+
+        if (Library is null)
         {
-            NavigationManager.NavigateTo("/libraries");
+            _loading = false;
+            return;
         }
+
+        upscalerProfiles = await DbContext.UpscalerProfiles.AsNoTracking().ToListAsync();
+        _loading = false;
     }
 
     private async Task OnSaveLibrary()
     {
-        if (Library == null) return;
+        if (Library == null || _loading) return;
 
         await DbContext.SaveChangesAsync();
         NavigationManager.NavigateTo("/libraries");

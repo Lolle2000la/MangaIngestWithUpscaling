@@ -17,7 +17,7 @@
             <MudTh>@Loc["Header_Replacement"]</MudTh>
             <MudTh>
                 <MudIconButton Icon="@Icons.Material.Filled.Add"
-                    OnClick="async () => { Library.RenameRules.Add(new()); await RulesChanged.InvokeAsync(); }" />
+                    OnClick="async () => { Library.RenameRules.Add(new LibraryRenameRule { Library = Library }); await RulesChanged.InvokeAsync(); }" />
             </MudTh>
         </HeaderContent>
         <RowTemplate>

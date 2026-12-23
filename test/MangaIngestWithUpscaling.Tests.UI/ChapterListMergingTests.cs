@@ -1028,6 +1028,9 @@ public class ChapterListMergingTests : BunitContext
         try
         {
             (Manga manga, Library library, List<Chapter> chapters) = await CreateTestDataAsync();
+            // Deleting the chapter also removes it from Manga.Chapters, which shares this test's
+            // `chapters` list, so remember the id before the click.
+            int deletedChapterId = chapters[0].Id;
             string notUpscaledRoot = Path.Combine(tempRoot, "not");
             string upscaledRoot = Path.Combine(tempRoot, "up");
             Directory.CreateDirectory(notUpscaledRoot);
@@ -1093,7 +1096,7 @@ public class ChapterListMergingTests : BunitContext
                 _subChapterDeletion
                     .Received(1)
                     .DeleteChapterAsync(
-                        Arg.Is<Chapter>(c => c.Id == chapters[0].Id),
+                        Arg.Is<Chapter>(c => c.Id == deletedChapterId),
                         true,
                         true,
                         Arg.Any<CancellationToken>()
@@ -1269,6 +1272,95 @@ public class ChapterListMergingTests : BunitContext
                     Arg.Is<Chapter>(c => c.Id == chapters[0].Id && !c.IsUpscaled),
                     Arg.Any<CancellationToken>()
                 )
+        );
+        _subSnackbar
+            .DidNotReceive()
+            .Add(Arg.Any<string>(), Arg.Any<Severity>(), Arg.Any<Action<SnackbarOptions>?>());
+    }
+
+    [Fact]
+    public async Task ChapterList_DeleteUpscaledButton_WhenFlagCleared_UpdatesRowWithoutLeavingTrackedChanges()
+    {
+        (Manga manga, Library library, List<Chapter> chapters) = await CreateTestDataAsync();
+        chapters[0].IsUpscaled = true;
+        await _dbContext.SaveChangesAsync(CancellationToken.None);
+        _subMergeCoordinator
+            .GetPossibleMergeActionsAsync(
+                Arg.Any<List<Chapter>>(),
+                Arg.Any<bool>(),
+                CancellationToken.None
+            )
+            .Returns(new MergeActionInfo());
+        _subDialogService
+            .ShowMessageBoxAsync(
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<string>()
+            )
+            .Returns(Task.FromResult<bool?>(true));
+        _subChapterDeletion
+            .DeleteUpscaledFileAsync(Arg.Any<Chapter>(), Arg.Any<CancellationToken>())
+            .Returns(call =>
+                Task.FromResult(
+                    new UpscaledFileDeletionResult(
+                        ((Chapter)call[0]).Id,
+                        "/test/upscaled/Chapter 1.1.cbz",
+                        ChapterFileDeletionStatus.Deleted,
+                        true,
+                        null
+                    )
+                )
+            );
+
+        IRenderedComponent<ChapterList> component = RenderComponentWithProviders<ChapterList>(
+            parameters => parameters.Add(p => p.Manga, manga)
+        );
+        component.WaitForAssertion(() =>
+            Assert.Contains(component.FindAll("tr"), row =>
+                row.TextContent.Contains("Chapter 1.1.cbz")
+            )
+        );
+        Assert.Contains(
+            component
+                .FindAll("tr")
+                .First(tr => tr.TextContent.Contains("Chapter 1.1.cbz"))
+                .QuerySelectorAll("button"),
+            button => button.GetAttribute("title") == "Delete upscaled"
+        );
+
+        await component.InvokeAsync(() =>
+            component
+                .FindAll("tr")
+                .First(tr => tr.TextContent.Contains("Chapter 1.1.cbz"))
+                .QuerySelectorAll("button")
+                .First(button => button.GetAttribute("title") == "Delete upscaled")
+                .Click(new MouseEventArgs())
+        );
+
+        component.WaitForAssertion(() =>
+            _subChapterDeletion
+                .Received(1)
+                .DeleteUpscaledFileAsync(
+                    Arg.Is<Chapter>(c => c.Id == chapters[0].Id),
+                    Arg.Any<CancellationToken>()
+                )
+        );
+        // The service saved the clear on its own context; the renderer-owned row is updated and
+        // accepted as unchanged so a later SaveChanges cannot write back a stale update.
+        Assert.False(chapters[0].IsUpscaled);
+        Assert.Equal(EntityState.Unchanged, _dbContext.Entry(chapters[0]).State);
+        Assert.False(_dbContext.Entry(chapters[0]).Property(c => c.IsUpscaled).IsModified);
+        Assert.False(_dbContext.ChangeTracker.HasChanges());
+        component.WaitForAssertion(() =>
+            Assert.DoesNotContain(
+                component
+                    .FindAll("tr")
+                    .First(tr => tr.TextContent.Contains("Chapter 1.1.cbz"))
+                    .QuerySelectorAll("button"),
+                button => button.GetAttribute("title") == "Delete upscaled"
+            )
         );
         _subSnackbar
             .DidNotReceive()
@@ -1569,6 +1661,118 @@ public class ChapterListMergingTests : BunitContext
     }
 
     [Fact]
+    public async Task ChapterList_DeleteChapter_WhenRowRemoved_ReconcilesRendererGraphAndDetachesRow()
+    {
+        (Manga manga, Library library, List<Chapter> chapters) = await CreateTestDataAsync();
+        Chapter deletedChapter = chapters[0];
+        Assert.Contains(deletedChapter, manga.Chapters);
+        Assert.Equal(EntityState.Unchanged, _dbContext.Entry(deletedChapter).State);
+        _subMergeCoordinator
+            .GetPossibleMergeActionsAsync(
+                Arg.Any<List<Chapter>>(),
+                Arg.Any<bool>(),
+                CancellationToken.None
+            )
+            .Returns(new MergeActionInfo());
+        _subDialogService
+            .ShowMessageBoxAsync(
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<string>()
+            )
+            .Returns(Task.FromResult<bool?>(true));
+        _subChapterDeletion
+            .DeleteChapterAsync(
+                Arg.Any<Chapter>(),
+                Arg.Any<bool>(),
+                Arg.Any<bool>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(call =>
+                Task.FromResult(
+                    new ChapterDeletionResult(
+                        ((Chapter)call[0]).Id,
+                        true,
+                        Array.Empty<ChapterFileDeletionResult>()
+                    )
+                )
+            );
+
+        IRenderedComponent<ChapterList> component = RenderComponentWithProviders<ChapterList>(
+            parameters => parameters.Add(p => p.Manga, manga)
+        );
+        component.WaitForAssertion(() =>
+            Assert.Contains(component.FindAll("tr"), row =>
+                row.TextContent.Contains("Chapter 1.1.cbz")
+            )
+        );
+
+        // Select the row that will be deleted so the selection reconciliation is observable.
+        IReadOnlyList<IRenderedComponent<MudCheckBox<bool>>> checkboxes = component.FindComponents<
+            MudCheckBox<bool>
+        >();
+        Assert.Equal(3, checkboxes.Count);
+        await component.InvokeAsync(async () =>
+            await checkboxes[0].Instance.ValueChanged.InvokeAsync(true)
+        );
+        component.WaitForAssertion(() =>
+            Assert.False(
+                component
+                    .FindAll("button")
+                    .First(b => b.TextContent.Contains("Delete Selected"))
+                    .HasAttribute("disabled")
+            )
+        );
+
+        await component.InvokeAsync(() =>
+            component
+                .FindAll("tr")
+                .First(tr => tr.TextContent.Contains("Chapter 1.1.cbz"))
+                .QuerySelectorAll("button")
+                .First(b => b.GetAttribute("title") == "Delete chapter")
+                .Click(new MouseEventArgs())
+        );
+
+        // The deletion service removes the row on its own context, so the renderer-owned graph
+        // must drop its reference to the chapter (both the navigation collection and the tracked
+        // entry) rather than only removing the row from the table. Detaching before mutating the
+        // collection keeps EF from zeroing the deleted chapter's FK and nulling its navigation.
+        component.WaitForAssertion(() =>
+        {
+            Assert.Contains(component.FindAll("tr"), row =>
+                row.TextContent.Contains("Chapter 1.2.cbz")
+            );
+            Assert.DoesNotContain(component.FindAll("tr"), row =>
+                row.TextContent.Contains("Chapter 1.1.cbz")
+            );
+            Assert.DoesNotContain(deletedChapter, manga.Chapters);
+            Assert.Equal(EntityState.Detached, _dbContext.Entry(deletedChapter).State);
+            Assert.Same(manga, deletedChapter.Manga);
+            Assert.Equal(manga.Id, deletedChapter.MangaId);
+            Assert.False(_dbContext.ChangeTracker.HasChanges());
+            // The deleted row was the only selection, so the selection-driven actions must now
+            // be disabled instead of acting on a detached, deleted chapter.
+            Assert.True(
+                component
+                    .FindAll("button")
+                    .First(b => b.TextContent.Contains("Delete Selected"))
+                    .HasAttribute("disabled")
+            );
+            Assert.True(
+                component
+                    .FindAll("button")
+                    .First(b => b.TextContent.Contains("Upscale Selected"))
+                    .HasAttribute("disabled")
+            );
+        });
+        _subSnackbar
+            .DidNotReceive()
+            .Add(Arg.Any<string>(), Severity.Error, Arg.Any<Action<SnackbarOptions>?>());
+    }
+
+    [Fact]
     public async Task ChapterList_DeleteChapter_WhenUpscaledFileFailed_ReportsDetailedLocalizedError()
     {
         (Manga manga, Library library, List<Chapter> chapters) = await CreateTestDataAsync();
@@ -1720,6 +1924,8 @@ public class ChapterListMergingTests : BunitContext
         Assert.Contains(component.FindAll("tr"), row =>
             row.TextContent.Contains("Chapter 1.1.cbz")
         );
+        Assert.Contains(chapters[0], manga.Chapters);
+        Assert.NotEqual(EntityState.Detached, _dbContext.Entry(chapters[0]).State);
     }
 
     [Fact]

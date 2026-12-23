@@ -17,6 +17,7 @@
 @using MangaIngestWithUpscaling.Shared.Services.Analysis
 @using MangaIngestWithUpscaling.Data.Analysis
 @using Microsoft.EntityFrameworkCore
+@using Microsoft.EntityFrameworkCore.ChangeTracking
 @using Microsoft.Extensions.Localization
 @using MangaIngestWithUpscaling.Shared.Helpers
 @using Humanizer
@@ -689,9 +690,32 @@
                 chapters.Remove(chapterItem);
             }
 
+            ReconcileDeletedChapter(chapter);
+
             // Invalidate merge possibilities cache since chapters changed
             InvalidateMergePossibilitiesCache();
         }
+    }
+
+    /// <summary>
+    ///     The deletion service removes the row on its own short-lived context, so the
+    ///     renderer-owned graph still holds the deleted chapter. Detach the chapter entry first so
+    ///     EF change detection cannot treat the still-tracked chapter as an orphan of the required
+    ///     <see cref="Manga.Chapters" /> relationship (which would zero its FK and null its
+    ///     navigation), then drop it from <see cref="Manga.Chapters" /> so a later
+    ///     <see cref="LoadChapters" /> cannot enumerate the deleted row back into the table, and
+    ///     drop it from the selection so toolbar actions cannot reference the deleted row.
+    /// </summary>
+    private void ReconcileDeletedChapter(Chapter chapter)
+    {
+        EntityEntry<Chapter> entry = DbContext.Entry(chapter);
+        if (entry.State != EntityState.Detached)
+        {
+            entry.State = EntityState.Detached;
+        }
+
+        Manga.Chapters?.Remove(chapter);
+        selectedChapters.RemoveWhere(ci => ReferenceEquals(ci.Chapter, chapter));
     }
 
     private Task UpscaleChapter(Chapter chapter) => _dbGate.RunAsync(() => UpscaleChapterCore(chapter));
@@ -763,6 +787,39 @@
         }
 
         DeleteFailureReporter.ReportUpscaledFileFailure(SharedLoc, Logger, Snackbar, chapter, result);
+
+        if (result.IsUpscaledCleared)
+        {
+            MirrorUpscaledFlagCleared(chapter);
+        }
+    }
+
+    /// <summary>
+    ///     The deletion service loads and saves the chapter on its own short-lived context, so a
+    ///     cleared <see cref="Chapter.IsUpscaled" /> must be reflected on the renderer-owned row.
+    ///     The current value is accepted as this context's original value as well, so a row that
+    ///     was tracked here is not left Modified and written back later.
+    /// </summary>
+    private void MirrorUpscaledFlagCleared(Chapter chapter)
+    {
+        if (!chapter.IsUpscaled)
+        {
+            return;
+        }
+
+        chapter.IsUpscaled = false;
+        EntityEntry<Chapter> entry = DbContext.Entry(chapter);
+        if (entry.State == EntityState.Detached)
+        {
+            return;
+        }
+
+        entry.Property(c => c.IsUpscaled).OriginalValue = false;
+        entry.Property(c => c.IsUpscaled).IsModified = false;
+        if (entry.State == EntityState.Modified && entry.Properties.All(p => !p.IsModified))
+        {
+            entry.State = EntityState.Unchanged;
+        }
     }
 
     private async Task<bool> RenameChapterFile(
