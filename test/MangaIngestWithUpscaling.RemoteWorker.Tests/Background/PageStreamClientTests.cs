@@ -5,7 +5,6 @@ using Google.Protobuf;
 using Grpc.Core;
 using MangaIngestWithUpscaling.Api.Upscaling;
 using MangaIngestWithUpscaling.RemoteWorker.Background;
-using MangaIngestWithUpscaling.RemoteWorker.Configuration;
 using MangaIngestWithUpscaling.Shared.Configuration;
 using MangaIngestWithUpscaling.Shared.Constants;
 using MangaIngestWithUpscaling.Shared.Data.Analysis;
@@ -14,6 +13,7 @@ using MangaIngestWithUpscaling.Shared.Services.ImageProcessing;
 using MangaIngestWithUpscaling.Shared.Services.Inference;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -30,6 +30,7 @@ namespace MangaIngestWithUpscaling.RemoteWorker.Tests.Background;
 /// generated client) and a fake local worker, so the fetch/upload/resume wiring is exercised
 /// without a real server, database or upscaler.
 /// </summary>
+[Collection("ServerCapabilitiesState")]
 public class PageStreamClientTests
 {
     private static readonly UpscalerProfile Profile = new()
@@ -141,7 +142,7 @@ public class PageStreamClientTests
             {
                 PreprocessingJson = JsonSerializer.Serialize(
                     new ImagePreprocessingOptions { MaxDimension = 1234 },
-                    WorkerJsonContext.Default.ImagePreprocessingOptions
+                    SharedJsonContext.Default.ImagePreprocessingOptions
                 ),
             };
             var client = server.CreateClient();
@@ -156,11 +157,114 @@ public class PageStreamClientTests
 
             await resize
                 .Received(server.Pages.Count)
-                .PreprocessImageInPlaceAsync(
+                .PreprocessImageInPlaceWithMetadataAsync(
                     Arg.Any<string>(),
                     Arg.Is<ImagePreprocessingOptions>(o => o.MaxDimension == 1234),
                     Arg.Any<CancellationToken>()
                 );
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RunAsync_RoundTripsFullServerPreprocessingOptions()
+    {
+        // The server serializes through SharedJsonContext and the worker deserializes through the
+        // same source-generated contract; conversions and smart downscale must survive intact.
+        string directory = Directory.CreateTempSubdirectory("page_stream_preprocess_full").FullName;
+        try
+        {
+            string source = CreateSourceCbz(directory);
+            string destination = Path.Combine(directory, "out.cbz");
+            var options = new ImagePreprocessingOptions
+            {
+                MaxDimension = 1234,
+                EnableSmartDownscale = true,
+                SmartDownscaleThreshold = 22.5,
+                SmartDownscaleFactor = 0.5,
+                FormatConversionRules =
+                [
+                    new ImageFormatConversionRule
+                    {
+                        FromFormat = ".png",
+                        ToFormat = ".webp",
+                        Quality = 88,
+                    },
+                ],
+            };
+            var server = new FakePageServer(source, destination)
+            {
+                PreprocessingJson = JsonSerializer.Serialize(
+                    options,
+                    SharedJsonContext.Default.ImagePreprocessingOptions
+                ),
+            };
+            var client = server.CreateClient();
+            var resize = Substitute.For<IImageResizeService>();
+            var sut = CreateClient(
+                new FakeWorkerClient(),
+                CreateScopeFactory(resize),
+                new UpscalerConfig { ImageFormatConversionRules = [] }
+            );
+
+            await sut.RunAsync(client, 1, Profile, TestContext.Current.CancellationToken);
+
+            await resize
+                .Received(server.Pages.Count)
+                .PreprocessImageInPlaceWithMetadataAsync(
+                    Arg.Any<string>(),
+                    Arg.Is<ImagePreprocessingOptions>(o =>
+                        o.MaxDimension == 1234
+                        && o.EnableSmartDownscale
+                        && o.SmartDownscaleThreshold == 22.5
+                        && o.SmartDownscaleFactor == 0.5
+                        && o.FormatConversionRules.Count == 1
+                        && o.FormatConversionRules[0].FromFormat == ".png"
+                        && o.FormatConversionRules[0].ToFormat == ".webp"
+                        && o.FormatConversionRules[0].Quality == 88
+                    ),
+                    Arg.Any<CancellationToken>()
+                );
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RunAsync_MalformedPreprocessingJson_FailsInsteadOfUsingWorkerConfig()
+    {
+        // A non-empty payload that cannot be parsed must not silently fall back to the worker's own
+        // preprocessing: the server hashed its options into the chapter identity, so preprocessing
+        // under different options would produce pages it did not describe.
+        string directory = Directory.CreateTempSubdirectory("page_stream_preprocess_bad").FullName;
+        try
+        {
+            string source = CreateSourceCbz(directory);
+            string destination = Path.Combine(directory, "out.cbz");
+            var server = new FakePageServer(source, destination)
+            {
+                PreprocessingJson = "{ not valid json",
+            };
+            var client = server.CreateClient();
+            var resize = Substitute.For<IImageResizeService>();
+            var sut = CreateClient(
+                new FakeWorkerClient(),
+                CreateScopeFactory(resize),
+                new UpscalerConfig { ImageFormatConversionRules = [] }
+            );
+
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                sut.RunAsync(client, 1, Profile, TestContext.Current.CancellationToken)
+            );
+
+            Assert.Empty(resize.ReceivedCalls());
         }
         finally
         {
@@ -319,8 +423,11 @@ public class PageStreamClientTests
             await Assert.ThrowsAnyAsync<Exception>(() =>
                 sut.RunAsync(client, 1, Profile, CancellationToken.None)
             );
-            Assert.Equal(new[] { 0 }, server.RequestedPages);
+            // The whole lookahead window (the default of 12 covers both pages) is prefetched before
+            // the first page is handed to the worker, so page 1 was fetched but not uploaded.
+            Assert.Equal(new[] { 0, 1 }, server.RequestedPages);
             Assert.Contains(0, server.Completed);
+            Assert.DoesNotContain(1, server.Completed);
             Assert.False(File.Exists(destination));
 
             // Second run: only the missing page is fetched and the chapter is assembled.
@@ -652,7 +759,13 @@ public class PageStreamClientTests
             var server = new FakePageServer(source, destination) { HoldFetchAfterFirstPage = true };
             server.RestartUploadForPage.Add(0);
             var client = server.CreateClient();
-            var sut = CreateClient(new FakeWorkerClient());
+            // Lookahead 1 keeps the lazy single stream: page 0 is yielded (and uploaded) before the
+            // server holds the stream, which is the in-flight read the cancellation has to hit. A
+            // larger window would prefetch the whole window before page 0 can be uploaded.
+            var sut = CreateClient(
+                new FakeWorkerClient(),
+                config: new UpscalerConfig { ImageFormatConversionRules = [], PageLookahead = 1 }
+            );
 
             var error = await Assert.ThrowsAsync<PageStreamRestartException>(() =>
                 sut.RunAsync(client, 1, Profile, TestContext.Current.CancellationToken)
@@ -1191,6 +1304,40 @@ public class PageStreamClientTests
         public string Detector => EngineIdentityValue;
     }
 
+    /// <summary>
+    /// Implements only the legacy preprocessing method: the interface's default metadata overload
+    /// forwards to it and reports no metadata, so the client must fall back to a header read.
+    /// </summary>
+    private sealed class LegacyMetadataNullResizeService : IImageResizeService
+    {
+        public Task<TempResizedCbz> CreateResizedTempCbzAsync(
+            string inputCbzPath,
+            int maxDimension,
+            CancellationToken cancellationToken
+        ) => throw new NotSupportedException();
+
+        public Task<TempResizedCbz> CreatePreprocessedTempCbzAsync(
+            string inputCbzPath,
+            ImagePreprocessingOptions options,
+            CancellationToken cancellationToken
+        ) => throw new NotSupportedException();
+
+        public void CleanupTempFile(string tempFilePath) { }
+
+        public Task<long> GetMaxPixelCountFromCbzAsync(
+            string cbzPath,
+            CancellationToken cancellationToken
+        ) => Task.FromResult(0L);
+
+        public Task<string> PreprocessImageInPlaceAsync(
+            string imagePath,
+            ImagePreprocessingOptions options,
+            CancellationToken cancellationToken
+        ) => Task.FromResult(imagePath);
+
+        public void VerifyReady() { }
+    }
+
     [Fact]
     [Trait("Category", "Unit")]
     public async Task RunAsync_PreprocessesFetchedPagesWhenEnabled()
@@ -1215,7 +1362,7 @@ public class PageStreamClientTests
             // path, which preprocesses the archive before upscaling.
             await resize
                 .Received(2)
-                .PreprocessImageInPlaceAsync(
+                .PreprocessImageInPlaceWithMetadataAsync(
                     Arg.Any<string>(),
                     Arg.Any<ImagePreprocessingOptions>(),
                     Arg.Any<CancellationToken>()
@@ -1231,11 +1378,12 @@ public class PageStreamClientTests
     [Trait("Category", "Unit")]
     public async Task RunAsync_WhenPreprocessingConvertsTheFormat_UsesTheConvertedPathForThePage()
     {
-        // Regression: PreprocessImageInPlaceAsync returns the path of the preprocessed page, and when
-        // a format conversion changes the extension it moves the converted file next to the original
-        // under the CONVERTED name and deletes the original. FetchPagesAsync used to discard that
-        // return value and yield the original path, so with a conversion in effect (the default
-        // PNG -> JPG rules) the engine was handed a path to a file preprocessing had already deleted.
+        // Regression: PreprocessImageInPlaceWithMetadataAsync returns the path of the preprocessed
+        // page, and when a format conversion changes the extension it moves the converted file next
+        // to the original under the CONVERTED name and deletes the original. FetchPagesAsync used
+        // to discard that return value and yield the original path, so with a conversion in effect
+        // (the default PNG -> JPG rules) the engine was handed a path to a file preprocessing had
+        // already deleted.
         // Every converted page failed with FileNotFoundException and the chapter could never stream.
         string directory = Directory.CreateTempSubdirectory("page_stream_conversion").FullName;
         try
@@ -1260,7 +1408,7 @@ public class PageStreamClientTests
             byte[] jpegBytes = [0xFF, 0xD8, 0xFF, 0xE0, 0x10, 0x20, 0x30];
             var resize = Substitute.For<IImageResizeService>();
             resize
-                .PreprocessImageInPlaceAsync(
+                .PreprocessImageInPlaceWithMetadataAsync(
                     Arg.Any<string>(),
                     Arg.Any<ImagePreprocessingOptions>(),
                     Arg.Any<CancellationToken>()
@@ -1275,7 +1423,7 @@ public class PageStreamClientTests
                     );
                     if (rule is null)
                     {
-                        return Task.FromResult(input);
+                        return Task.FromResult(new PreprocessedImageResult(input, null));
                     }
 
                     string converted = Path.Combine(
@@ -1285,7 +1433,7 @@ public class PageStreamClientTests
                     );
                     File.WriteAllBytes(converted, jpegBytes);
                     File.Delete(input);
-                    return Task.FromResult(converted);
+                    return Task.FromResult(new PreprocessedImageResult(converted, null));
                 });
 
             var sut = CreateClient(worker, CreateScopeFactory(resize), new UpscalerConfig());
@@ -1339,7 +1487,7 @@ public class PageStreamClientTests
             // delete the original, and report the converted path.
             var resize = Substitute.For<IImageResizeService>();
             resize
-                .PreprocessImageInPlaceAsync(
+                .PreprocessImageInPlaceWithMetadataAsync(
                     Arg.Any<string>(),
                     Arg.Any<ImagePreprocessingOptions>(),
                     Arg.Any<CancellationToken>()
@@ -1350,7 +1498,7 @@ public class PageStreamClientTests
                     string converted = Path.ChangeExtension(input, ".jpg");
                     File.WriteAllBytes(converted, [0xFF, 0xD8, 0xFF]);
                     File.Delete(input);
-                    return Task.FromResult(converted);
+                    return Task.FromResult(new PreprocessedImageResult(converted, null));
                 });
 
             var existenceAfterDone = new List<(string Path, bool Exists)>();
@@ -1441,6 +1589,972 @@ public class PageStreamClientTests
             await sut.RunAsync(client, 1, Profile, TestContext.Current.CancellationToken);
 
             Assert.Null(worker.LastTimeout);
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RunAsync_WithLookahead_FetchesMissingPagesInBoundedWindows()
+    {
+        string directory = Directory.CreateTempSubdirectory("page_stream_windows").FullName;
+        try
+        {
+            string source = CreateManyPageSourceCbz(directory, pageCount: 5);
+            string destination = Path.Combine(directory, "out.cbz");
+            var server = new FakePageServer(source, destination);
+            var client = server.CreateClient();
+            var worker = new FakeWorkerClient();
+            var sut = CreateClient(
+                worker,
+                config: new UpscalerConfig { ImageFormatConversionRules = [], PageLookahead = 2 }
+            );
+
+            await sut.RunAsync(client, 1, Profile, TestContext.Current.CancellationToken);
+
+            Assert.Equal(3, server.PageRequests.Count);
+            Assert.Equal(new[] { 0, 1 }, server.PageRequests[0]);
+            Assert.Equal(new[] { 2, 3 }, server.PageRequests[1]);
+            Assert.Equal(new[] { 4 }, server.PageRequests[2]);
+            Assert.Equal(new[] { 0, 1, 2, 3, 4 }, worker.SeenPages.Select(p => p.Index));
+            Assert.Equal(new[] { 0, 1, 2, 3, 4 }, server.Uploaded.Keys.Order());
+            Assert.True(File.Exists(destination));
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RunAsync_WithLookaheadAfterAResume_FetchesOnlyMissingPagesInWindows()
+    {
+        string directory = Directory.CreateTempSubdirectory("page_stream_resume_windows").FullName;
+        try
+        {
+            string source = CreateManyPageSourceCbz(directory, pageCount: 5);
+            string destination = Path.Combine(directory, "out.cbz");
+            var server = new FakePageServer(source, destination);
+            server.Completed.Add(0);
+            server.Completed.Add(1);
+            var client = server.CreateClient();
+            var worker = new FakeWorkerClient();
+            var sut = CreateClient(
+                worker,
+                config: new UpscalerConfig { ImageFormatConversionRules = [], PageLookahead = 2 }
+            );
+
+            await sut.RunAsync(client, 1, Profile, TestContext.Current.CancellationToken);
+
+            Assert.Equal(2, server.PageRequests.Count);
+            Assert.Equal(new[] { 2, 3 }, server.PageRequests[0]);
+            Assert.Equal(new[] { 4 }, server.PageRequests[1]);
+            Assert.Equal(new[] { 2, 3, 4 }, worker.SeenPages.Select(p => p.Index));
+            Assert.Equal(new[] { 2, 3, 4 }, server.Uploaded.Keys.Order());
+            Assert.True(File.Exists(destination));
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RunAsync_WithGroupingEnabled_ReordersPagesWithinEachWindowByMetadata()
+    {
+        string directory = Directory.CreateTempSubdirectory("page_stream_grouping").FullName;
+        try
+        {
+            // Five grayscale PNG pages: 0/2/3 share a 100x100 shape, 1 and 4 share 200x200. With a
+            // window of 4 the first window plans as [0,2,3,1]; page 4 shares page 1's key but is in
+            // the next window, so it is not pulled back across the window boundary. The processing
+            // service is the legacy interface implementation, whose metadata overload reports null,
+            // so this also pins the header-only fallback.
+            string source = CreateGrayscalePagesCbz(
+                directory,
+                (100, 100),
+                (200, 200),
+                (100, 100),
+                (100, 100),
+                (200, 200)
+            );
+            string destination = Path.Combine(directory, "out.cbz");
+            var server = new FakePageServer(source, destination);
+            var client = server.CreateClient();
+            var worker = new FakeWorkerClient();
+            var sut = CreateClient(
+                worker,
+                CreateScopeFactory(new LegacyMetadataNullResizeService()),
+                config: new UpscalerConfig { ImageFormatConversionRules = [], PageLookahead = 4 }
+            );
+
+            await sut.RunAsync(client, 1, Profile, TestContext.Current.CancellationToken);
+
+            Assert.Equal(2, server.PageRequests.Count);
+            Assert.Equal(new[] { 0, 1, 2, 3 }, server.PageRequests[0]);
+            Assert.Equal(new[] { 4 }, server.PageRequests[1]);
+            Assert.Equal(new[] { 0, 2, 3, 1, 4 }, worker.SeenPages.Select(p => p.Index));
+            Assert.Equal(5, server.Uploaded.Count);
+            Assert.True(File.Exists(destination));
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RunAsync_WithLegacyServer_KeepsSequentialStreamAndEmptyAttemptId()
+    {
+        string directory = Directory.CreateTempSubdirectory("page_stream_legacy_server").FullName;
+        try
+        {
+            // The same shape mix grouping would reorder with lookahead 3: page 1 is a different
+            // shape, so a durable server would plan [0,2,1,3]. An old server that advertises no
+            // durable spool/attempt id must keep the legacy single sequential stream in manifest
+            // order and send an empty attempt id.
+            string source = CreateGrayscalePagesCbz(
+                directory,
+                (100, 100),
+                (200, 200),
+                (100, 100),
+                (100, 100)
+            );
+            string destination = Path.Combine(directory, "out.cbz");
+            var server = new FakePageServer(source, destination)
+            {
+                DurableSpool = false,
+                AttemptId = string.Empty,
+            };
+            var client = server.CreateClient();
+            var worker = new FakeWorkerClient();
+            var sut = CreateClient(
+                worker,
+                config: new UpscalerConfig
+                {
+                    ImageFormatConversionRules = [],
+                    PageGrouping = true,
+                    PageLookahead = 3,
+                }
+            );
+
+            await sut.RunAsync(client, 1, Profile, TestContext.Current.CancellationToken);
+
+            Assert.Single(server.PageRequests);
+            Assert.Equal(new[] { 0, 1, 2, 3 }, server.PageRequests[0]);
+            Assert.Equal(new[] { 0, 1, 2, 3 }, worker.SeenPages.Select(p => p.Index));
+            Assert.Equal(4, server.Uploaded.Count);
+            Assert.NotEmpty(server.UploadChunkAttemptIds);
+            Assert.All(server.UploadChunkAttemptIds, value => Assert.Equal(string.Empty, value));
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RunAsync_WithNegotiatedDurableSpoolCapability_UsesWindowedGrouping()
+    {
+        string directory = Directory.CreateTempSubdirectory("page_stream_capability").FullName;
+        try
+        {
+            // Manifest flag stays false (as if an older manifest shape), but the CheckConnection
+            // negotiation advertised DurableSpool. The negotiated capability is what lets the
+            // worker use windowed grouping without the manifest flag.
+            ServerCapabilities.Reset();
+            try
+            {
+                ServerCapabilities.Negotiate((int)UpscalingCapabilities.DurableSpool);
+
+                string source = CreateGrayscalePagesCbz(
+                    directory,
+                    (100, 100),
+                    (200, 200),
+                    (100, 100),
+                    (100, 100)
+                );
+                string destination = Path.Combine(directory, "out.cbz");
+                var server = new FakePageServer(source, destination)
+                {
+                    DurableSpool = false,
+                    AttemptId = "attempt-negotiated",
+                };
+                var client = server.CreateClient();
+                var worker = new FakeWorkerClient();
+                var sut = CreateClient(
+                    worker,
+                    config: new UpscalerConfig
+                    {
+                        ImageFormatConversionRules = [],
+                        PageGrouping = true,
+                        PageLookahead = 3,
+                    }
+                );
+
+                await sut.RunAsync(client, 1, Profile, TestContext.Current.CancellationToken);
+
+                Assert.Equal(2, server.PageRequests.Count);
+                Assert.Equal(new[] { 0, 1, 2 }, server.PageRequests[0]);
+                Assert.Equal(new[] { 3 }, server.PageRequests[1]);
+                Assert.Equal(new[] { 0, 2, 1, 3 }, worker.SeenPages.Select(p => p.Index));
+                Assert.Equal(4, server.Uploaded.Count);
+                Assert.All(server.UploadChunkAttemptIds, value =>
+                    Assert.Equal("attempt-negotiated", value)
+                );
+            }
+            finally
+            {
+                ServerCapabilities.Reset();
+            }
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RunAsync_WithSessionMetrics_WhenBudgetAlreadyExhausted_FailsTerminallyBeforeFetching()
+    {
+        string directory = Directory
+            .CreateTempSubdirectory("page_stream_metrics_exhausted")
+            .FullName;
+        try
+        {
+            ServerCapabilities.Reset();
+            try
+            {
+                ServerCapabilities.Negotiate((int)UpscalingCapabilities.SessionMetrics);
+                string source = CreateSourceCbz(directory);
+                string destination = Path.Combine(directory, "out.cbz");
+                var server = new FakePageServer(source, destination)
+                {
+                    SpoolCommittedBytes = 10,
+                    SpoolMaxTaskBytes = 10,
+                };
+                var client = server.CreateClient();
+                var worker = new FakeWorkerClient();
+                var sut = CreateClient(worker);
+
+                InvalidOperationException error =
+                    await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                        sut.RunAsync(client, 1, Profile, TestContext.Current.CancellationToken)
+                    );
+
+                Assert.Contains("per-task budget", error.Message);
+                Assert.Equal(
+                    PageStreamDisposition.Terminal,
+                    RemoteTaskProcessor.ClassifyStreamingDisposition(error)
+                );
+                Assert.Empty(server.RequestedPages);
+                Assert.Equal(0, worker.ProcessedPages);
+                Assert.Empty(server.Uploaded);
+            }
+            finally
+            {
+                ServerCapabilities.Reset();
+            }
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RunAsync_WithSessionMetrics_StopsBeforeUploadingAPageThatWouldExceedTheBudget()
+    {
+        string directory = Directory.CreateTempSubdirectory("page_stream_metrics_page").FullName;
+        try
+        {
+            ServerCapabilities.Reset();
+            try
+            {
+                ServerCapabilities.Negotiate((int)UpscalingCapabilities.SessionMetrics);
+                string source = CreateSourceCbz(directory);
+                string destination = Path.Combine(directory, "out.cbz");
+                // Each fake "upscaled" page is 3 bytes; a 4-byte budget accepts page 0 and must stop
+                // page 1 before its bytes are sent.
+                var server = new FakePageServer(source, destination)
+                {
+                    SpoolCommittedBytes = 0,
+                    SpoolMaxTaskBytes = 4,
+                };
+                var client = server.CreateClient();
+                var sut = CreateClient(new FakeWorkerClient());
+
+                InvalidOperationException error =
+                    await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                        sut.RunAsync(client, 1, Profile, TestContext.Current.CancellationToken)
+                    );
+
+                Assert.Contains("per-task budget", error.Message);
+                Assert.Equal(
+                    PageStreamDisposition.Terminal,
+                    RemoteTaskProcessor.ClassifyStreamingDisposition(error)
+                );
+                Assert.Equal(new[] { 0 }, server.Uploaded.Keys.Order());
+                Assert.Contains(0, server.Completed);
+                Assert.DoesNotContain(1, server.Completed);
+                Assert.False(File.Exists(destination));
+            }
+            finally
+            {
+                ServerCapabilities.Reset();
+            }
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RunAsync_WithSessionMetrics_ResumedCommittedBytesCountTowardsBudget()
+    {
+        string directory = Directory.CreateTempSubdirectory("page_stream_metrics_resume").FullName;
+        try
+        {
+            ServerCapabilities.Reset();
+            try
+            {
+                ServerCapabilities.Negotiate((int)UpscalingCapabilities.SessionMetrics);
+                string source = CreateSourceCbz(directory);
+                string destination = Path.Combine(directory, "out.cbz");
+                // Page 0 was adopted by this manifest for 3 bytes; adding the 3-byte page 1 to a
+                // 5-byte budget would exceed it, so the worker must fail before uploading page 1.
+                var server = new FakePageServer(source, destination)
+                {
+                    SpoolCommittedBytes = 3,
+                    SpoolMaxTaskBytes = 5,
+                };
+                server.Completed.Add(0);
+                var client = server.CreateClient();
+                var sut = CreateClient(new FakeWorkerClient());
+
+                InvalidOperationException error =
+                    await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                        sut.RunAsync(client, 1, Profile, TestContext.Current.CancellationToken)
+                    );
+
+                Assert.Contains("5-byte per-task budget", error.Message);
+                Assert.Equal(new[] { 1 }, server.RequestedPages);
+                Assert.Empty(server.Uploaded);
+            }
+            finally
+            {
+                ServerCapabilities.Reset();
+            }
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RunAsync_WithSessionMetrics_ExactBudgetRemainingIsAllowed()
+    {
+        string directory = Directory.CreateTempSubdirectory("page_stream_metrics_exact").FullName;
+        try
+        {
+            ServerCapabilities.Reset();
+            try
+            {
+                ServerCapabilities.Negotiate((int)UpscalingCapabilities.SessionMetrics);
+                string source = CreateSourceCbz(directory);
+                string destination = Path.Combine(directory, "out.cbz");
+                // 2 committed + the 3-byte remaining page is exactly the 5-byte budget, which the
+                // server accepts (strict-greater check), so the worker must upload it.
+                var server = new FakePageServer(source, destination)
+                {
+                    SpoolCommittedBytes = 2,
+                    SpoolMaxTaskBytes = 5,
+                };
+                server.Completed.Add(0);
+                var client = server.CreateClient();
+                var sut = CreateClient(new FakeWorkerClient());
+
+                await sut.RunAsync(client, 1, Profile, TestContext.Current.CancellationToken);
+
+                Assert.Equal(new[] { 1 }, server.RequestedPages);
+                Assert.Equal(new[] { 1 }, server.Uploaded.Keys.Order());
+                Assert.True(File.Exists(destination));
+            }
+            finally
+            {
+                ServerCapabilities.Reset();
+            }
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RunAsync_WithoutSessionMetricsCapability_IgnoresManifestMetrics()
+    {
+        string directory = Directory.CreateTempSubdirectory("page_stream_metrics_legacy").FullName;
+        try
+        {
+            // A server that did not negotiate SessionMetrics may still populate the fields (a future
+            // partial rollout); a legacy worker must ignore them rather than changing its behaviour.
+            ServerCapabilities.Reset();
+            string source = CreateSourceCbz(directory);
+            string destination = Path.Combine(directory, "out.cbz");
+            var server = new FakePageServer(source, destination)
+            {
+                SpoolCommittedBytes = 10,
+                SpoolMaxTaskBytes = 10,
+            };
+            var client = server.CreateClient();
+            var sut = CreateClient(new FakeWorkerClient());
+
+            await sut.RunAsync(client, 1, Profile, TestContext.Current.CancellationToken);
+
+            Assert.Equal(new[] { 0, 1 }, server.RequestedPages);
+            Assert.Equal(new[] { 0, 1 }, server.Uploaded.Keys.Order());
+            Assert.True(File.Exists(destination));
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Theory]
+    [InlineData(null, null)]
+    [InlineData(0L, null)]
+    [InlineData(0L, 0L)]
+    [Trait("Category", "Unit")]
+    public async Task RunAsync_WithSessionMetricsNegotiatedButFieldsAbsentOrInvalid_KeepsLegacyBehaviour(
+        long? committedBytes,
+        long? maxTaskBytes
+    )
+    {
+        string directory = Directory.CreateTempSubdirectory("page_stream_metrics_absent").FullName;
+        try
+        {
+            ServerCapabilities.Reset();
+            try
+            {
+                ServerCapabilities.Negotiate((int)UpscalingCapabilities.SessionMetrics);
+                string source = CreateSourceCbz(directory);
+                string destination = Path.Combine(directory, "out.cbz");
+                var server = new FakePageServer(source, destination)
+                {
+                    SpoolCommittedBytes = committedBytes,
+                    SpoolMaxTaskBytes = maxTaskBytes,
+                };
+                var client = server.CreateClient();
+                var sut = CreateClient(new FakeWorkerClient());
+
+                await sut.RunAsync(client, 1, Profile, TestContext.Current.CancellationToken);
+
+                Assert.Equal(new[] { 0, 1 }, server.RequestedPages);
+                Assert.Equal(new[] { 0, 1 }, server.Uploaded.Keys.Order());
+                Assert.True(File.Exists(destination));
+            }
+            finally
+            {
+                ServerCapabilities.Reset();
+            }
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task RunAsync_WithPreprocessingMetadata_GroupsColourAndGrayscalePages()
+    {
+        string directory = Directory
+            .CreateTempSubdirectory("page_stream_preprocess_group")
+            .FullName;
+        try
+        {
+            // Pages 0/2 are colour, 1/3 are grayscale, all the same shape. Preprocessing decodes
+            // each page anyway, so its metadata tells the planner which pages are grayscale and
+            // colour; it must group them as [0,2,1,3] instead of leaving the colour pages as
+            // low-confidence singletons. Default conversion (PNG -> JPG) and smart downscale are
+            // enabled; the final converted path must be the one handed to the engine.
+            string source = CreateColourAndGrayscalePagesCbz(
+                directory,
+                isGrayscale: [false, true, false, true]
+            );
+            string destination = Path.Combine(directory, "out.cbz");
+            var server = new FakePageServer(source, destination);
+            var client = server.CreateClient();
+            var worker = new FakeWorkerClient();
+            var resize = new ImageResizeService(
+                NullLogger<ImageResizeService>.Instance,
+                Substitute.For<IStringLocalizer<ImageResizeService>>()
+            );
+            var sut = CreateClient(
+                worker,
+                CreateScopeFactory(resize),
+                new UpscalerConfig { PageLookahead = 4 }
+            );
+
+            await sut.RunAsync(client, 1, Profile, TestContext.Current.CancellationToken);
+
+            Assert.Equal(new[] { 0, 2, 1, 3 }, worker.SeenPages.Select(p => p.Index));
+            Assert.All(worker.SeenPages, page => Assert.EndsWith(".jpg", page.Path));
+            Assert.Equal(4, server.Uploaded.Count);
+            Assert.True(File.Exists(destination));
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RunAsync_WithoutPreprocessing_HeaderFallbackKeepsColourPagesAsSingletons()
+    {
+        string directory = Directory.CreateTempSubdirectory("page_stream_header_fallback").FullName;
+        try
+        {
+            // With preprocessing disabled there is no metadata; the header-only fallback only
+            // trusts a definitive grayscale header (the single-band pages). The colour headers are
+            // unknown/low-confidence singletons, so the planner stays at [0,1,3,2], not [0,2,1,3].
+            string source = CreateColourAndGrayscalePagesCbz(
+                directory,
+                isGrayscale: [false, true, false, true]
+            );
+            string destination = Path.Combine(directory, "out.cbz");
+            var server = new FakePageServer(source, destination);
+            var client = server.CreateClient();
+            var worker = new FakeWorkerClient();
+            var resize = Substitute.For<IImageResizeService>();
+            var sut = CreateClient(
+                worker,
+                CreateScopeFactory(resize),
+                new UpscalerConfig
+                {
+                    ImageFormatConversionRules = [],
+                    EnableSmartDownscale = false,
+                    PageLookahead = 4,
+                }
+            );
+
+            await sut.RunAsync(client, 1, Profile, TestContext.Current.CancellationToken);
+
+            Assert.Equal(new[] { 0, 1, 3, 2 }, worker.SeenPages.Select(p => p.Index));
+            Assert.All(worker.SeenPages, page => Assert.EndsWith(".png", page.Path));
+            await resize
+                .DidNotReceiveWithAnyArgs()
+                .PreprocessImageInPlaceWithMetadataAsync(
+                    default!,
+                    default!,
+                    TestContext.Current.CancellationToken
+                );
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Theory]
+    [InlineData(false, 4)]
+    [InlineData(true, 1)]
+    [Trait("Category", "Unit")]
+    public async Task RunAsync_WithGroupingDisabledOrLookaheadOne_KeepsSingleSequentialStream(
+        bool pageGrouping,
+        int pageLookahead
+    )
+    {
+        string directory = Directory.CreateTempSubdirectory("page_stream_no_grouping").FullName;
+        try
+        {
+            // The same shape mix the grouping test reorders: if grouping or windowing applied, the
+            // order would be [0,2,3,1]. Both the grouping-off flag and a lookahead of 1 must keep
+            // the legacy single GetPages stream in manifest order.
+            string source = CreateGrayscalePagesCbz(
+                directory,
+                (100, 100),
+                (200, 200),
+                (100, 100),
+                (100, 100)
+            );
+            string destination = Path.Combine(directory, "out.cbz");
+            var server = new FakePageServer(source, destination);
+            var client = server.CreateClient();
+            var worker = new FakeWorkerClient();
+            var sut = CreateClient(
+                worker,
+                config: new UpscalerConfig
+                {
+                    ImageFormatConversionRules = [],
+                    PageGrouping = pageGrouping,
+                    PageLookahead = pageLookahead,
+                }
+            );
+
+            await sut.RunAsync(client, 1, Profile, TestContext.Current.CancellationToken);
+
+            Assert.Single(server.PageRequests);
+            Assert.Equal(new[] { 0, 1, 2, 3 }, server.PageRequests[0]);
+            Assert.Equal(new[] { 0, 1, 2, 3 }, worker.SeenPages.Select(p => p.Index));
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RunAsync_WithUnknownPageMetadata_KeepsOriginalOrder()
+    {
+        string directory = Directory.CreateTempSubdirectory("page_stream_low_confidence").FullName;
+        try
+        {
+            // The fetched bytes are not decodable images, so the header read fails and every page is
+            // low confidence: the planner must keep the manifest order rather than grouping them.
+            string source = CreateManyPageSourceCbz(directory, pageCount: 4);
+            string destination = Path.Combine(directory, "out.cbz");
+            var server = new FakePageServer(source, destination);
+            var client = server.CreateClient();
+            var worker = new FakeWorkerClient();
+            var sut = CreateClient(
+                worker,
+                config: new UpscalerConfig { ImageFormatConversionRules = [], PageLookahead = 4 }
+            );
+
+            await sut.RunAsync(client, 1, Profile, TestContext.Current.CancellationToken);
+
+            Assert.Single(server.PageRequests);
+            Assert.Equal(new[] { 0, 1, 2, 3 }, server.PageRequests[0]);
+            Assert.Equal(new[] { 0, 1, 2, 3 }, worker.SeenPages.Select(p => p.Index));
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RunAsync_WithFormatConversionAcrossWindows_DeletesConvertedPagesWhenDone()
+    {
+        string directory = Directory
+            .CreateTempSubdirectory("page_stream_conversion_windows")
+            .FullName;
+        try
+        {
+            string source = Path.Combine(directory, "source.cbz");
+            using (ZipArchive zip = ZipFile.Open(source, ZipArchiveMode.Create))
+            {
+                for (int i = 1; i <= 5; i++)
+                {
+                    WriteEntry(zip, $"{i:D3}.png", new byte[] { 1, 2, 3 });
+                }
+            }
+
+            string destination = Path.Combine(directory, "out.cbz");
+            var server = new FakePageServer(source, destination);
+            var client = server.CreateClient();
+
+            var resize = Substitute.For<IImageResizeService>();
+            resize
+                .PreprocessImageInPlaceWithMetadataAsync(
+                    Arg.Any<string>(),
+                    Arg.Any<ImagePreprocessingOptions>(),
+                    Arg.Any<CancellationToken>()
+                )
+                .Returns(ci =>
+                {
+                    string input = ci.ArgAt<string>(0);
+                    string converted = Path.ChangeExtension(input, ".jpg");
+                    File.WriteAllBytes(converted, [0xFF, 0xD8, 0xFF]);
+                    File.Delete(input);
+                    return Task.FromResult(new PreprocessedImageResult(converted, null));
+                });
+
+            var existenceAfterDone = new List<(string Path, bool Exists)>();
+            var worker = new FakeWorkerClient
+            {
+                AfterPageDone = page => existenceAfterDone.Add((page.Path, File.Exists(page.Path))),
+            };
+            var sut = CreateClient(
+                worker,
+                CreateScopeFactory(resize),
+                new UpscalerConfig { PageLookahead = 2 }
+            );
+
+            await sut.RunAsync(client, 1, Profile, TestContext.Current.CancellationToken);
+
+            Assert.Equal(3, server.PageRequests.Count);
+            Assert.Equal(new[] { 0, 1 }, server.PageRequests[0]);
+            Assert.Equal(new[] { 2, 3 }, server.PageRequests[1]);
+            Assert.Equal(new[] { 4 }, server.PageRequests[2]);
+            Assert.Equal(5, existenceAfterDone.Count);
+            Assert.All(existenceAfterDone, entry =>
+            {
+                Assert.EndsWith(".jpg", entry.Path);
+                Assert.False(
+                    entry.Exists,
+                    "The converted page must be deleted once its page is reported done, across every window."
+                );
+            });
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RunAsync_WhenAPageFailsInAnEarlyWindow_StopsFurtherWindowsAndCleansWorkDirectory()
+    {
+        string directory = Directory.CreateTempSubdirectory("page_stream_window_fail").FullName;
+        try
+        {
+            string source = CreateManyPageSourceCbz(directory, pageCount: 6);
+            string destination = Path.Combine(directory, "out.cbz");
+            var server = new FakePageServer(source, destination);
+            var client = server.CreateClient();
+            var worker = new FakeWorkerClient
+            {
+                DropAfterPages = 1,
+                DropException = new IOException("simulated crash"),
+            };
+            var sut = CreateClient(
+                worker,
+                config: new UpscalerConfig { ImageFormatConversionRules = [], PageLookahead = 2 }
+            );
+
+            await Assert.ThrowsAsync<IOException>(() =>
+                sut.RunAsync(client, 1, Profile, TestContext.Current.CancellationToken)
+            );
+
+            // Only the first window was fetched; the windows after the failed page were never scheduled.
+            Assert.Single(server.PageRequests);
+            Assert.Equal(new[] { 0, 1 }, server.PageRequests[0]);
+
+            ChapterPage first = Assert.Single(worker.SeenPages);
+            string sourceDirectory = Path.GetDirectoryName(first.Path)!;
+            Assert.False(
+                Directory.Exists(Path.GetDirectoryName(sourceDirectory)),
+                "The fetched-but-unprocessed page of the aborted window must be cleaned up with the work directory."
+            );
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RunAsync_WhenCancelledInAnEarlyWindow_StopsFurtherWindowsAndCleansWorkDirectory()
+    {
+        string directory = Directory.CreateTempSubdirectory("page_stream_window_cancel").FullName;
+        try
+        {
+            string source = CreateManyPageSourceCbz(directory, pageCount: 6);
+            string destination = Path.Combine(directory, "out.cbz");
+            var server = new FakePageServer(source, destination);
+            var client = server.CreateClient();
+            using var cts = new CancellationTokenSource();
+            var worker = new FakeWorkerClient { AfterPageDone = _ => cts.Cancel() };
+            var sut = CreateClient(
+                worker,
+                config: new UpscalerConfig { ImageFormatConversionRules = [], PageLookahead = 2 }
+            );
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                sut.RunAsync(client, 1, Profile, cts.Token)
+            );
+
+            Assert.True(worker.Canceled);
+            Assert.Single(server.PageRequests);
+            Assert.Equal(new[] { 0, 1 }, server.PageRequests[0]);
+
+            ChapterPage first = worker.SeenPages[0];
+            string sourceDirectory = Path.GetDirectoryName(first.Path)!;
+            Assert.False(
+                Directory.Exists(Path.GetDirectoryName(sourceDirectory)),
+                "The fetched-but-unprocessed page of the cancelled window must be cleaned up with the work directory."
+            );
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Theory]
+    [InlineData("attempt-42")]
+    [InlineData("")]
+    [Trait("Category", "Unit")]
+    public async Task RunAsync_EchoesTheManifestAttemptIdOnEveryUploadChunk(string attemptId)
+    {
+        string directory = Directory.CreateTempSubdirectory("page_stream_attempt").FullName;
+        try
+        {
+            string source = CreateManyPageSourceCbz(directory, pageCount: 5);
+            string destination = Path.Combine(directory, "out.cbz");
+            var server = new FakePageServer(source, destination) { AttemptId = attemptId };
+            var client = server.CreateClient();
+            var sut = CreateClient(
+                new FakeWorkerClient(),
+                config: new UpscalerConfig { ImageFormatConversionRules = [], PageLookahead = 2 }
+            );
+
+            await sut.RunAsync(client, 1, Profile, TestContext.Current.CancellationToken);
+
+            Assert.Equal(5, server.Uploaded.Count);
+            Assert.NotEmpty(server.UploadChunkAttemptIds);
+            // Every chunk of every upload (data and terminating) echoes the manifest's attempt id;
+            // an empty id is the legacy shape an old server sends.
+            Assert.All(server.UploadChunkAttemptIds, value => Assert.Equal(attemptId, value));
+            Assert.True(
+                server.UploadChunkAttemptIds.Count > server.Uploaded.Count,
+                "Expected both data and terminating chunks to be checked."
+            );
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Theory]
+    [InlineData("detect-attempt-7")]
+    [InlineData("")]
+    [Trait("Category", "Unit")]
+    public async Task RunDetectionAsync_EchoesTheManifestAttemptIdOnEveryDetectionUpload(
+        string attemptId
+    )
+    {
+        string directory = Directory.CreateTempSubdirectory("page_detect_attempt").FullName;
+        try
+        {
+            string source = CreateManyPageSourceCbz(directory, pageCount: 2);
+            string destination = Path.Combine(directory, "out.cbz");
+            var server = new FakePageServer(source, destination)
+            {
+                ManifestTaskType = TaskType.SplitDetection,
+                AttemptId = attemptId,
+            };
+            var client = server.CreateClient();
+            var detection = Substitute.For<ISplitDetectionService>();
+            detection
+                .DetectSplitsAsync(
+                    Arg.Any<string>(),
+                    Arg.Any<IProgress<UpscaleProgress>?>(),
+                    Arg.Any<CancellationToken>()
+                )
+                .Returns(ci => new List<SplitDetectionResult>
+                {
+                    new() { ImagePath = ci.Arg<string>(), Count = 0 },
+                });
+            var sut = CreateClient(new FakeWorkerClient(), CreateDetectionScopeFactory(detection));
+
+            await sut.RunDetectionAsync(client, 1, TestContext.Current.CancellationToken);
+
+            Assert.Equal(2, server.DetectionAttemptIds.Count);
+            Assert.All(server.DetectionAttemptIds, value => Assert.Equal(attemptId, value));
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RunAsync_WhenTheServerRejectsAStaleAttempt_RestartsTheChapter()
+    {
+        string directory = Directory.CreateTempSubdirectory("page_stream_stale_attempt").FullName;
+        try
+        {
+            string source = CreateManyPageSourceCbz(directory, pageCount: 3);
+            string destination = Path.Combine(directory, "out.cbz");
+            var server = new FakePageServer(source, destination)
+            {
+                AttemptId = "attempt-new",
+                ExpectedUploadAttemptId = "attempt-old",
+            };
+            var client = server.CreateClient();
+            var sut = CreateClient(new FakeWorkerClient());
+
+            var error = await Assert.ThrowsAsync<PageStreamRestartException>(() =>
+                sut.RunAsync(client, 1, Profile, TestContext.Current.CancellationToken)
+            );
+
+            Assert.Contains("stale attempt", error.Message);
+            Assert.Empty(server.Uploaded);
+            Assert.Equal(
+                PageStreamDisposition.Retry,
+                RemoteTaskProcessor.ClassifyStreamingDisposition(error)
+            );
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RunDetectionAsync_WhenTheServerRejectsAStaleAttempt_RestartsTheChapter()
+    {
+        string directory = Directory.CreateTempSubdirectory("page_detect_stale_attempt").FullName;
+        try
+        {
+            string source = CreateManyPageSourceCbz(directory, pageCount: 2);
+            string destination = Path.Combine(directory, "out.cbz");
+            var server = new FakePageServer(source, destination)
+            {
+                ManifestTaskType = TaskType.SplitDetection,
+                AttemptId = "attempt-new",
+                ExpectedDetectionAttemptId = "attempt-old",
+            };
+            var client = server.CreateClient();
+            var detection = Substitute.For<ISplitDetectionService>();
+            detection
+                .DetectSplitsAsync(
+                    Arg.Any<string>(),
+                    Arg.Any<IProgress<UpscaleProgress>?>(),
+                    Arg.Any<CancellationToken>()
+                )
+                .Returns(ci => new List<SplitDetectionResult>
+                {
+                    new() { ImagePath = ci.Arg<string>(), Count = 0 },
+                });
+            var sut = CreateClient(new FakeWorkerClient(), CreateDetectionScopeFactory(detection));
+
+            var error = await Assert.ThrowsAsync<PageStreamRestartException>(() =>
+                sut.RunDetectionAsync(client, 1, TestContext.Current.CancellationToken)
+            );
+
+            Assert.Contains("stale attempt", error.Message);
+            Assert.Equal(
+                PageStreamDisposition.Retry,
+                RemoteTaskProcessor.ClassifyStreamingDisposition(error)
+            );
         }
         finally
         {
@@ -1540,6 +2654,87 @@ public class PageStreamClientTests
         return path;
     }
 
+    private static string CreateGrayscalePagesCbz(
+        string directory,
+        params (int Width, int Height)[] pages
+    )
+    {
+        string path = Path.Combine(directory, "source.cbz");
+        using ZipArchive zip = ZipFile.Open(path, ZipArchiveMode.Create);
+        for (int i = 0; i < pages.Length; i++)
+        {
+            (int width, int height) = pages[i];
+            byte[] pixels = new byte[width * height];
+            Array.Fill(pixels, (byte)128);
+            // A one-band PNG reads back with one band / Bw interpretation, which is the cheap
+            // definitive grayscale signal the worker's header-only metadata read relies on.
+            using NetVips.Image image = NetVips.Image.NewFromMemory(
+                pixels,
+                width,
+                height,
+                1,
+                NetVips.Enums.BandFormat.Uchar
+            );
+            WriteEntry(zip, $"{i + 1:D3}.png", image.PngsaveBuffer());
+        }
+
+        return path;
+    }
+
+    private static string CreateColourAndGrayscalePagesCbz(
+        string directory,
+        params bool[] isGrayscale
+    )
+    {
+        const int width = 64;
+        const int height = 96;
+        string path = Path.Combine(directory, "source.cbz");
+        using ZipArchive zip = ZipFile.Open(path, ZipArchiveMode.Create);
+        for (int i = 0; i < isGrayscale.Length; i++)
+        {
+            bool gray = isGrayscale[i];
+            int bands = gray ? 1 : 3;
+            byte[] pixels = new byte[width * height * bands];
+            for (int y = 0; y < height; y++)
+            {
+                for (int x = 0; x < width; x++)
+                {
+                    bool light = (x + y) % 2 == 0;
+                    int offset = (y * width + x) * bands;
+                    if (gray)
+                    {
+                        pixels[offset] = light ? (byte)240 : (byte)10;
+                    }
+                    else if (light)
+                    {
+                        // A saturated red tile and a blue tile keep the colour PNG three-band and
+                        // not grayscale by pixel equality.
+                        pixels[offset] = 240;
+                        pixels[offset + 1] = 20;
+                        pixels[offset + 2] = 20;
+                    }
+                    else
+                    {
+                        pixels[offset] = 20;
+                        pixels[offset + 1] = 20;
+                        pixels[offset + 2] = 240;
+                    }
+                }
+            }
+
+            using NetVips.Image image = NetVips.Image.NewFromMemory(
+                pixels,
+                width,
+                height,
+                bands,
+                NetVips.Enums.BandFormat.Uchar
+            );
+            WriteEntry(zip, $"{i + 1:D3}.png", image.PngsaveBuffer());
+        }
+
+        return path;
+    }
+
     private static void WriteEntry(ZipArchive zip, string name, byte[] data)
     {
         ZipArchiveEntry entry = zip.CreateEntry(name);
@@ -1596,6 +2791,44 @@ public class PageStreamClientTests
         public List<PageDescriptor> Pages { get; } = new();
         public HashSet<int> Completed { get; } = new();
         public List<int> RequestedPages { get; } = new();
+
+        /// <summary>
+        /// The page indexes of each <c>GetPages</c> request, in request order, so a test can assert
+        /// the client's windowing instead of only the union of requested pages.
+        /// </summary>
+        public List<List<int>> PageRequests { get; } = new();
+
+        /// <summary>The attempt id the manifest reports; empty is the legacy (pre-attempt) shape.</summary>
+        public string AttemptId { get; set; } = "attempt-1";
+
+        /// <summary>
+        /// Capability-gated spool metrics to advertise in the manifest. Null leaves the proto
+        /// optional field unset, modelling an older server or a partial manifest.
+        /// </summary>
+        public long? SpoolCommittedBytes { get; set; }
+        public long? SpoolMaxTaskBytes { get; set; }
+
+        /// <summary>
+        /// Whether the manifest advertises a durable spool. Defaults to a new server; tests that
+        /// model an old server set this false together with an empty <see cref="AttemptId" />.
+        /// </summary>
+        public bool DurableSpool { get; set; } = true;
+
+        /// <summary>The attempt id carried by every <c>UploadPageChunk</c> the client sent, in order.</summary>
+        public List<string> UploadChunkAttemptIds { get; } = new();
+
+        /// <summary>The attempt id carried by every detection upload the client sent, in order.</summary>
+        public List<string> DetectionAttemptIds { get; } = new();
+
+        /// <summary>
+        /// When set, an upload whose attempt id differs is rejected non-terminally as a stale
+        /// attempt, reproducing a chapter that was reset or re-manifested after this manifest.
+        /// </summary>
+        public string? ExpectedUploadAttemptId { get; set; }
+
+        /// <summary>Same stale-attempt rejection for detection uploads.</summary>
+        public string? ExpectedDetectionAttemptId { get; set; }
+
         public HashSet<int> OmitFromFetch { get; } = new();
         public HashSet<int> FailUploadForPage { get; } = new();
         public HashSet<int> RestartUploadForPage { get; } = new();
@@ -1709,7 +2942,24 @@ public class PageStreamClientTests
                 )
                 .Returns(ci =>
                 {
-                    Completed.Add(ci.Arg<UploadPageDetectionRequest>().PageIndex);
+                    UploadPageDetectionRequest request = ci.Arg<UploadPageDetectionRequest>();
+                    DetectionAttemptIds.Add(request.AttemptId);
+                    if (
+                        ExpectedDetectionAttemptId is string expected
+                        && request.AttemptId != expected
+                    )
+                    {
+                        return Unary(
+                            new UploadDetectionResultResponse
+                            {
+                                Success = false,
+                                Message = "stale attempt",
+                                Terminal = false,
+                            }
+                        );
+                    }
+
+                    Completed.Add(request.PageIndex);
                     return Unary(new UploadDetectionResultResponse { Success = true });
                 });
             client
@@ -1738,6 +2988,8 @@ public class PageStreamClientTests
                 Complete = Completed.Count >= Pages.Count,
                 PreprocessingJson = PreprocessingJson,
                 MaxPagePixels = MaxPagePixels,
+                AttemptId = AttemptId,
+                DurableSpool = DurableSpool,
             };
             // The real server omits the descriptors when it reports the chapter as already
             // complete; allow tests to reproduce that shape.
@@ -1746,11 +2998,22 @@ public class PageStreamClientTests
                 response.Pages.AddRange(Pages);
             }
             response.CompletedPages.AddRange(Completed);
+            if (SpoolCommittedBytes is long committed)
+            {
+                response.SpoolCommittedBytes = committed;
+            }
+
+            if (SpoolMaxTaskBytes is long max)
+            {
+                response.SpoolMaxTaskBytes = max;
+            }
+
             return response;
         }
 
         private IEnumerable<PageChunk> GetChunks(GetPagesRequest request)
         {
+            PageRequests.Add(request.PageIndexes.ToList());
             using ZipArchive zip = ZipFile.OpenRead(_sourcePath);
             Dictionary<string, ZipArchiveEntry> entries = zip.Entries.ToDictionary(e => e.FullName);
 
@@ -1882,7 +3145,21 @@ public class PageStreamClientTests
 
                 int pageIndex = chunks[0].PageIndex;
                 UploadEngineIdentities.Add(chunks[0].EngineIdentity);
+                UploadChunkAttemptIds.AddRange(chunks.Select(c => c.AttemptId));
                 OnUploadPage?.Invoke(pageIndex);
+                if (ExpectedUploadAttemptId is string expected && chunks[0].AttemptId != expected)
+                {
+                    response.TrySetResult(
+                        new UploadPageResponse
+                        {
+                            Success = false,
+                            Message = "stale attempt",
+                            Terminal = false,
+                        }
+                    );
+                    return;
+                }
+
                 if (FailUploadForPage.Contains(pageIndex))
                 {
                     response.TrySetResult(

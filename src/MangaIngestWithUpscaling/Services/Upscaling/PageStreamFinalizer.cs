@@ -1,5 +1,6 @@
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
+using MangaIngestWithUpscaling.Shared.Services.Upscaling.Spool;
 
 namespace MangaIngestWithUpscaling.Services.Upscaling;
 
@@ -101,12 +102,18 @@ public sealed class PageStreamFinalizer(IPageSpoolStore spool, ILogger logger)
     /// Runs the ladder for one session. A stale identity, a finalized session and a restart are
     /// non-terminal; a genuine failure is terminal (and marks the task failed); another worker owning
     /// the finalize is reported as success.
+    /// <para>
+    /// <paramref name="dropSpool" /> is called with the terminal <see cref="PageSpoolState" /> the
+    /// attempt should be sealed under (<see cref="PageSpoolState.Published" /> on success,
+    /// <see cref="PageSpoolState.Abandoned" /> on a reset-spool restart or a terminal failure); the
+    /// attempt directory itself is left for the spool sweep to reclaim.
+    /// </para>
     /// </summary>
     public async Task<PageStreamFinalizeOutcome> FinalizeAsync(
         PageStreamSession session,
         string identity,
         Func<Task> finalizeAsync,
-        Action<PageStreamSession> dropSpool,
+        Action<PageStreamSession, PageSpoolState> dropSpool,
         Func<int, string, Task> markTaskFailedAsync,
         PageStreamFinalizeTexts texts
     )
@@ -163,8 +170,8 @@ public sealed class PageStreamFinalizer(IPageSpoolStore spool, ILogger logger)
         {
             await finalizeAsync();
             // Drop the session while it is still marked assembling, so a concurrent manifest cannot
-            // replace it between EndAssembly and the detach and have its fresh session detached.
-            dropSpool(session);
+            // replace it between EndAssembly and the seal and have its fresh session sealed.
+            dropSpool(session, PageSpoolState.Published);
         }
         catch (PageStreamRestartException ex)
         {
@@ -172,7 +179,7 @@ public sealed class PageStreamFinalizer(IPageSpoolStore spool, ILogger logger)
             logger.LogWarning(ex, texts.RestartLog, session.TaskId);
             if (ex.ResetSpool)
             {
-                dropSpool(session);
+                dropSpool(session, PageSpoolState.Abandoned);
             }
             else
             {
@@ -213,9 +220,11 @@ public sealed class PageStreamFinalizer(IPageSpoolStore spool, ILogger logger)
             }
 
             // Do not report success: the worker would return cleanly and the task would linger in
-            // Processing. Mark it failed so it is retried or surfaced, and tell the worker.
+            // Processing. Mark it failed so it is retried or surfaced, seal the attempt Abandoned and
+            // tell the worker.
             logger.LogError(ex, texts.TerminalLog, session.TaskId);
             await markTaskFailedAsync(session.TaskId, texts.TerminalTaskFailurePrefix + ex.Message);
+            dropSpool(session, PageSpoolState.Abandoned);
             return new PageStreamFinalizeOutcome(
                 PageStreamFinalizeStatus.TerminalFailure,
                 session,

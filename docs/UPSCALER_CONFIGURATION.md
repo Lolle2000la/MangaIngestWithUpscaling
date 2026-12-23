@@ -86,15 +86,34 @@ The environment variable for each setting follows the ASP.NET Core convention:
 | Setting | ENV variable | Default | Description |
 |---|---|---|---|
 | `PreferredGpuBackend` | `Ingest_Upscaler__PreferredGpuBackend` | `Auto` | Which GPU execution provider to use. See [values](#preferredgpubackend-values). |
+| `CudaPreferNhwc` | `Ingest_Upscaler__CudaPreferNhwc` | `true` | On the CUDA backend, passes `prefer_nhwc` to the CUDA execution provider (`1` when true, `0` when false — always explicit). The default NHWC cuDNN kernels measured ~24–26% lower wall time and ~30% lower peak VRAM (15.0→10.5–10.9 GiB) on an RTX 5070 Ti. This is a real numerical change: decoded pixels differ slightly from `prefer_nhwc=0` (measured PSNR 47.35 dB, MSE 1.196, max abs difference 76; output dimensions/format are unchanged). Set to `false` only if exact prior numerics are required. Other backends ignore it; the resolved value is part of the engine identity and the device-memory calibration fingerprint, so switching re-spools and re-calibrates. See [CUDA NHWC preference](#cuda-nhwc-preference). |
 | `SelectedDeviceIndex` | `Ingest_Upscaler__SelectedDeviceIndex` | `1` | Device index: `0` selects CPU, `1` is the first GPU, `2` the second, and so on. The index is resolved against the *Vulkan* device list for the memory budget and against the execution provider's own list for inference, which agree on a single-GPU host; see the known limitation in [Upscaling Memory Model](UPSCALING_MEMORY_MODEL.md). |
 | `UseFp16` | `Ingest_Upscaler__UseFp16` | *(auto)* | Use half-precision (FP16) inference. Defaults to auto-detecting hardware capabilities (enabled on modern GPUs, disabled on CPU or unsupported hardware). Set to `true` or `false` to override. It decides which precision copy the engine *runs*, not only which copies are downloaded: with it switched off, an installed fp32 copy is preferred over the fp16 one (and the engine identity records that precision, so two workers cannot disagree about it). With `Auto`/`true` on the WebGPU provider, the fp32 copies of the models are downloaded alongside the fp16 ones as a fallback for the architectures WebGPU cannot run in fp16 — see [GPU Backend Configuration](GPU_BACKEND_CONFIGURATION.md#black-pages). |
 | `UseCPU` | `Ingest_Upscaler__UseCPU` | `false` | Force CPU inference even when a GPU is available. |
 | `TileSize` | `Ingest_Upscaler__TileSize` | `0` | Tile size in pixels for ONNX inference. `0` = plan the grid from the model's activation footprint and the VRAM budget (default — see [Upscaling Memory Model](UPSCALING_MEMORY_MODEL.md)); `> 0` = manual maximum tile size, which must be at least `64` px because the blend region alone needs `32` px and the grid can shrink the tiles below the bound; `-1` = force single pass (no tiling). |
+| `MaxCachedSessions` | `Ingest_Upscaler__MaxCachedSessions` | `0` | Maximum number of upscale sessions the cache keeps resident, keyed by (model, padded tile shape); the detector's and calibrator's sessions live in a separate namespace and are not counted. `0` = automatic: `3` on CUDA, `1` on every other resolved backend. An explicit `1`–`8` is honoured on CUDA and clamped to `1` elsewhere; anything outside `0`–`8` fails startup validation. Every resident session holds its own arena, so the cache trades device memory for fewer session rebuilds when pages alternate shape or model. Eviction is least-recently-used, skips leased entries, and consults advisory next-use hints when present (no upcoming use first, then the farthest next-use, LRU tiebreak); hints are cleared and the hint epoch bumped on cache invalidation/release, backend demotion, capacity change and disposal. Out-of-memory descent and the chapter boundary release everything regardless. |
+| `PreloadSessions` | `Ingest_Upscaler__PreloadSessions` | `false` | Optional best-effort preloading of an upcoming upscale session from the engine's observed next-use hints, hiding session rebuilds behind the previous page's work. Only active on CUDA with an effective `MaxCachedSessions` above `1`; one preload runs at a time, builds outside the cache lock and never delays a foreground acquire. It only uses a free or evictable unhinted slot (never evicts hinted or leased sessions) and is skipped when measured VRAM slack is unknown or insufficient. Cancellable; a preload failure never fails inference. |
 | `MemoryBudgetBytes` | `Ingest_Upscaler__MemoryBudgetBytes` | *(unset)* | VRAM memory budget for tile estimation, as a byte count or a size string (`4GiB`, `12288MiB`, `4294967296`). Unset means auto-detect free VRAM (default); a value that cannot be parsed fails startup. |
 | `VramUtilizationFraction` | `Ingest_Upscaler__VramUtilizationFraction` | *(unset)* | Fraction of free VRAM to budget when auto-detecting. Unset (or exactly `0`) means adaptive (~97% headless, ~95% with a desktop attached); a positive value must be at least `0.1` (the computed budget is clamped to that floor, so a smaller fraction is rejected at startup rather than applied as `0.1`). Set `1.0` on a dedicated host. Used for the tile budget *and* the memory benchmark, so it also caps what the benchmark may allocate. |
 | `VramSafetyMarginBytes` | `Ingest_Upscaler__VramSafetyMarginBytes` | *(unset)* | Safety margin subtracted from free VRAM, as a byte count or a size string (`512MiB`, `1.5 GiB`). Unset means automatic (256 MiB headless, 1.5–3.0 GiB with a desktop attached). A value that cannot be parsed fails startup. |
 | `VramExclusiveThresholdBytes` | `Ingest_Upscaler__VramExclusiveThresholdBytes` | `350 MiB` | Usage at or below which the card is treated as quasi-exclusive (minimal 256 MiB reserve), as a byte count or a size string (`700MiB`, `1 GiB`). Raise it when another process reliably shares the GPU but stays bounded — e.g. a video transcoder holding 700 MiB: at `1GiB` the budget again treats the card as exclusive. A value that cannot be parsed fails startup, like the other size settings; the default applies only while the setting is unset. See [Upscaling Memory Model](UPSCALING_MEMORY_MODEL.md). |
 | `RecalibrateDeviceMemory` | `Ingest_Upscaler__RecalibrateDeviceMemory` | `false` | Force the one-off per-device memory benchmark to run again on the next upscale. Normally unnecessary: the benchmark runs automatically the first time a device is seen and is cached in `device-memory-profile.json` next to the models. See [Upscaling Memory Model](UPSCALING_MEMORY_MODEL.md#6-per-model-calibration-per-device). |
+| `AvifEncoder` | `Ingest_Upscaler__AvifEncoder` | `Auto` | Which encoder writes the AVIF file. See [AVIF encoder](#avif-encoder). Set by name — a numeric value that names no encoder fails startup. |
+| `AvifGpuChroma` | `Ingest_Upscaler__AvifGpuChroma` | `Auto` | Chroma subsampling the GPU AVIF encoder writes for a colour page: `Auto`/`Yuv444` = 4:4:4, `Yuv420` = 4:2:0. Grayscale pages are always encoded mono (YUV400). Set by name. |
+
+#### AVIF encoder
+
+Only AVIF pages are affected; every other format uses the libvips writer regardless of these settings.
+
+| `AvifEncoder` value | Behaviour |
+|---|---|
+| `Auto` (default) | GPU encoder (`av1gpu`) for AVIF pages when the page resolves to the CUDA backend, the native library probes OK on that device, and the page fits the encoder's limits (65536 px per side, 35,651,584 output pixels); otherwise the NetVips/libvips writer. |
+| `NetVips` | Always encodes on the CPU (libvips/AV1); never touches the GPU encoder. |
+| `Av1Gpu` | Asks for the GPU encoder; when it cannot be used (not CUDA, probe failure, page too large), logs one warning and falls back to NetVips so pages keep being produced. |
+
+The GPU path accumulates every tile's inference output in device memory and encodes the page on the GPU inside the inference lease; a setup failure before the first tile retries the whole page on the CPU tiler, an encode failure after a complete page re-encodes the downloaded RGB with NetVips, an out-of-memory joins the existing halve-and-retry descent, and a CUDA fault from the encoder disables the GPU path for the rest of the process (pages fall back to NetVips; the session itself is not condemned — an encoder failure is never read as a model fault). While the GPU path is active, ~1280 MiB of the page's memory budget is reserved for the accumulator. The native library (`libavifgpu`, built from `native/av1gpu/`) is optional: a host without it simply never qualifies for the GPU path.
+
+Both `AvifEncoder` and `AvifGpuChroma` are hashed into `EngineIdentity.ForUpscaler` as configured values (they are worker-local settings not sent in the job request, and they change the encoded bytes), so changing either invalidates existing spools and two workers *configured* differently do not share a chapter. The hash is conservative: it applies across every output format and encoder path (changing these settings for a WebP/PNG/JPG job or a NetVips worker also invalidates its spool). The runtime resolution of `Auto` is not separately hashed — a worker without the native `libavifgpu` library, a page that exceeds the encoder's size limits, or a worker after the sticky CUDA encoder fault can fall back to NetVips per page under the same configured identity (a config-level limitation like the auto tile plan).
 
 #### `PreferredGpuBackend` values
 
@@ -107,6 +126,25 @@ The environment variable for each setting follows the ASP.NET Core convention:
 | `OpenVINO` | Intel — OpenVINO execution provider |
 | `MIGraphX` | AMD — MIGraphX execution provider |
 | `CPU` | CPU-only fallback |
+
+#### CUDA NHWC preference
+
+`CudaPreferNhwc` (default `true`) configures the CUDA execution provider with `prefer_nhwc=1`,
+letting cuDNN run its convolution kernels in NHWC layout; `false` passes `prefer_nhwc=0` (the
+cuDNN default) so the previous numerics are reproduced exactly. Passing the option explicitly in
+both directions keeps a session's numerics and memory footprint independent of the cuDNN default.
+
+Measured on an RTX 5070 Ti with the FP16 upscaler: ~24–26% lower wall time (355→269 s and
+168→128 s) and ~30% lower peak VRAM (15.0→10.5–10.9 GiB), stable across the two workloads.
+Outputs remain structurally valid (same dimensions, format and page count), but decoded pixels
+are **not** bit-identical to `prefer_nhwc=0`: measured PSNR 47.35 dB, MSE 1.196, max abs
+difference 76 against an identical control. Disable the setting only if exact prior numerics are
+required.
+
+The resolved boolean is hashed into both the engine identity and the device-memory calibration
+fingerprint, so switching between `true` and `false` invalidates existing chapter spools and
+re-runs device-memory calibration (observed peaks and per-model profiles are not reused across
+values), and two workers configured with different values never share a chapter.
 
 ### Storage settings
 
@@ -213,14 +251,17 @@ supported formats and use-case examples.
 |---|---|---|---|
 | `RemoteOnly` | `Ingest_Upscaler__RemoteOnly` | `false` | Disable local upscaling entirely; all tasks are forwarded to remote workers. Also suppresses local model downloading. |
 
-### Page-streaming settings
+### Page-streaming and spool settings
 
-These apply to the streamed remote-worker path (see [Page Streaming](PAGE_STREAMING_KNOWN_LIMITATIONS.md)).
+These apply to the spool used by the streamed remote-worker path and the local whole-CBZ path; `PageGrouping` applies to both and `PageLookahead` applies only to the streamed worker lookahead (see [Page Streaming](PAGE_STREAMING_KNOWN_LIMITATIONS.md)).
 
 | Setting | ENV variable | Default | Description |
 |---|---|---|---|
-| `SpoolDirectory` | `Ingest_Upscaler__SpoolDirectory` | *(system temp)* | App-owned directory the page spool is written under. The app creates `<pid>-<guid>` roots and sweeps only those, so do not point it at a directory with unrelated data. Set it to a path on a real disk when `/tmp` is a RAM-backed tmpfs. |
-| `MaxSpoolBytesPerTask` | `Ingest_Upscaler__MaxSpoolBytesPerTask` | `8 GiB` | Upper bound on the bytes spooled for one streamed task, as a byte count or a size string. There is no process-wide cap. Note that `"0"` parses to 0 and then falls back to the 8 GiB default. |
+| `SpoolDirectory` | `Ingest_Upscaler__SpoolDirectory` | *(temp)* | App-owned directory the semi-durable page spool is written under, shared by the server page spool and the local whole-CBZ path. Layout is `<sanitizedTaskKey>/attempt-<utcTicks>-<guid>/{manifest.json,STATE,journal.jsonl,attempt.lock,pages/page_*.bin}` plus a root `.page-spool.lock`; task directories use a `k-` prefix for safe literal keys and an `h-`-prefixed SHA-256 for unsafe keys so they never collide with reserved names or each other. Creating a fresh attempt prunes unlocked terminal attempts (`Abandoned`/`Published`/`Quarantined`) for that task key beyond 8 retained (newest kept; up to 16 oldest excess per open, preselected and measured outside the root lock, renamed and byte-accounted atomically under it, deleted recursively outside it; non-terminal, locked and non-attempt entries untouched), bounding directory growth under repeated identity churn. The default is `{temp}/mangaingestwithupscaling/page_spool`. The app creates and sweeps only its own task/attempt directories, so do not point it at a directory with unrelated data. Total size is bounded by `SpoolSoftLimitBytes`. Set it to a path on a real disk when `/tmp` is a RAM-backed tmpfs. |
+| `MaxSpoolBytesPerTask` | `Ingest_Upscaler__MaxSpoolBytesPerTask` | `8 GiB` | Hard per-task ceiling on spooled bytes (server streamed task and local whole-CBZ), as a byte count or a size string. An unparseable value fails startup. Note that `"0"` parses to 0 and then falls back to the 8 GiB default. The process-wide ceiling is the soft limit in `SpoolSoftLimitBytes`. |
+| `SpoolSoftLimitBytes` | `Ingest_Upscaler__SpoolSoftLimitBytes` | `16 GiB` | Soft process-wide ceiling on the bytes the whole page spool holds at once, as a byte count or a size string. When exceeded, a sweep evicts idle attempts (`Interrupted`/`Committed`/`Published`/`Abandoned`) oldest-touched first down to 80% of the limit; active locked attempts are never evicted, and one unrenamable candidate does not stop later evictions. If every remaining attempt is active and the spool is still over target, a warning is logged and new attempts are refused (the server returns gRPC `Unavailable`). `0` disables soft-limit cleanup. An unparseable value fails startup. |
+| `PageLookahead` | `Ingest_Upscaler__PageLookahead` | `12` | Maximum pages ahead the streamed remote worker fetches and preprocesses as one grouping window; ignored by the local whole-CBZ planner, which plans the entire chapter in one plan. Must be within `1`–`256`; anything else fails startup. `1` disables worker windowing (the worker keeps the legacy single `GetPages` stream in manifest order). |
+| `PageGrouping` | `Ingest_Upscaler__PageGrouping` | `true` | When enabled, pages whose provisional plan keys match (grayscale/mode, dimensions, scale, format/backend/precision, model hint) execute contiguously so they can share one session; low-confidence pages stay singletons and the output keeps the original page order and names. `false` keeps the legacy sequential execution order. |
 | `ManifestTimeout` | `Ingest_Upscaler__ManifestTimeout` | `00:10:00` | How long a worker waits for a page manifest. Raise it when a large chapter on slow storage has to be assembled server-side before the manifest is answered. |
 
 ---

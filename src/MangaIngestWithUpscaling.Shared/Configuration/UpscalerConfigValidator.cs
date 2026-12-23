@@ -23,6 +23,7 @@ public static class UpscalerConfigSizeValidation
                     config.VramExclusiveThresholdBytes
                 ),
                 (nameof(UpscalerConfig.MaxSpoolBytesPerTask), config.MaxSpoolBytesPerTask),
+                (nameof(UpscalerConfig.SpoolSoftLimitBytes), config.SpoolSoftLimitBytes),
             }
         )
         {
@@ -105,9 +106,46 @@ public sealed class UpscalerConfigValidator : IValidateOptions<UpscalerConfig>
         invalid.AddRange(options.FindInvalidPreprocessingSettings());
         invalid.AddRange(options.FindInvalidArchitecturePreference());
         invalid.AddRange(options.FindInvalidGpuBackendSettings());
+        invalid.AddRange(options.FindInvalidAvifEncoderSettings());
+        invalid.AddRange(options.FindInvalidSessionCacheSettings());
+        invalid.AddRange(options.FindInvalidPageSettings());
         return invalid.Count == 0
             ? ValidateOptionsResult.Success
             : ValidateOptionsResult.Fail(invalid);
+    }
+}
+
+/// <summary>
+/// The page-pipeline half of <see cref="UpscalerConfigValidator"/>. The lookahead bound is
+/// checked here because a zero or negative lookahead would make the streaming paths spin or
+/// refuse to prepare anything, and an unbounded one would let a single task pin a large slice of
+/// device memory — both are clearer as a boot failure than as runtime weirdness.
+/// </summary>
+public static class UpscalerConfigPageValidation
+{
+    public static IEnumerable<string> FindInvalidPageSettings(this UpscalerConfig config)
+    {
+        if (config.PageLookahead is < 1 or > UpscalerConfig.MaxPageLookaheadSupported)
+        {
+            yield return $"{UpscalerConfig.Position}:{nameof(UpscalerConfig.PageLookahead)} = {config.PageLookahead}: expected 1-{UpscalerConfig.MaxPageLookaheadSupported} pages ahead of the current page";
+        }
+    }
+}
+
+/// <summary>
+/// The session-cache half of <see cref="UpscalerConfigValidator"/>. The capacity is clamped
+/// silently on non-CUDA backends and bounded by the factory on CUDA, so an out-of-range value
+/// would otherwise be applied as something other than what was configured — the same trade-off
+/// the VRAM utilization fraction makes.
+/// </summary>
+public static class UpscalerConfigSessionCacheValidation
+{
+    public static IEnumerable<string> FindInvalidSessionCacheSettings(this UpscalerConfig config)
+    {
+        if (config.MaxCachedSessions is < 0 or > UpscalerConfig.MaxCachedSessionsSupported)
+        {
+            yield return $"{UpscalerConfig.Position}:{nameof(UpscalerConfig.MaxCachedSessions)} = {config.MaxCachedSessions}: expected 0 (automatic) or 1-{UpscalerConfig.MaxCachedSessionsSupported}";
+        }
     }
 }
 
@@ -124,6 +162,29 @@ public static class UpscalerConfigBackendValidation
         if (!Enum.IsDefined(config.PreferredGpuBackend))
         {
             yield return $"{UpscalerConfig.Position}:{nameof(UpscalerConfig.PreferredGpuBackend)} = {(int)config.PreferredGpuBackend}: not a defined backend. Set it by name — Auto, CPU, CUDA, DirectML, OpenVINO, MIGraphX or WebGPU — not by number";
+        }
+    }
+}
+
+/// <summary>
+/// The AVIF-encoder half of <see cref="UpscalerConfigValidator"/>. A numeric value binds to an undefined
+/// enum member without an error, and the encoder would then silently pick a branch no operator asked for
+/// (an undefined <see cref="AvifEncoder"/> reads as neither NetVips nor a usable Av1Gpu). The same trade
+/// the GPU-backend check makes — an undefined value fails the boot here instead of being applied as
+/// something other than what was configured.
+/// </summary>
+public static class UpscalerConfigAvifEncoderValidation
+{
+    public static IEnumerable<string> FindInvalidAvifEncoderSettings(this UpscalerConfig config)
+    {
+        if (!Enum.IsDefined(config.AvifEncoder))
+        {
+            yield return $"{UpscalerConfig.Position}:{nameof(UpscalerConfig.AvifEncoder)} = {(int)config.AvifEncoder}: not a defined encoder. Set it by name — Auto, NetVips or Av1Gpu — not by number";
+        }
+
+        if (!Enum.IsDefined(config.AvifGpuChroma))
+        {
+            yield return $"{UpscalerConfig.Position}:{nameof(UpscalerConfig.AvifGpuChroma)} = {(int)config.AvifGpuChroma}: not a defined chroma. Set it by name — Auto, Yuv420 or Yuv444 — not by number";
         }
     }
 }

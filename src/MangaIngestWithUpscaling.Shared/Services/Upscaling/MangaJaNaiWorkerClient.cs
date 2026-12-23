@@ -78,15 +78,31 @@ public class MangaJaNaiWorkerClient(
                 }
                 string outCbz = Path.Combine(request.OutputFolder, filename);
 
-                await upscaleEngine.UpscaleCbzAsync(
-                    request.InputPath,
-                    outCbz,
-                    scale,
-                    request.Format,
-                    request.Quality,
-                    resetProgress,
-                    effectiveToken
-                );
+                if (request.SpoolContext is null)
+                {
+                    await upscaleEngine.UpscaleCbzAsync(
+                        request.InputPath,
+                        outCbz,
+                        scale,
+                        request.Format,
+                        request.Quality,
+                        resetProgress,
+                        effectiveToken
+                    );
+                }
+                else
+                {
+                    await upscaleEngine.UpscaleCbzAsync(
+                        request.InputPath,
+                        outCbz,
+                        scale,
+                        request.Format,
+                        request.Quality,
+                        resetProgress,
+                        request.SpoolContext,
+                        effectiveToken
+                    );
+                }
 
                 files.Add(new UpscaleJobFile(request.InputPath, outCbz, UpscaleJobStatus.Success));
             }

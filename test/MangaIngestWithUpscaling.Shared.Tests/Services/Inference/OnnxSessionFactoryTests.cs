@@ -41,6 +41,89 @@ public class OnnxSessionFactoryTests : IDisposable
     /// </summary>
     private string ModelPath() => TinyOnnxModel.WriteIdentity(_dir);
 
+    [Theory]
+    [InlineData(true, "1")]
+    [InlineData(false, "0")]
+    public void BuildCudaProviderOptions_PassesResolvedPreferNhwcExplicitly(
+        bool preferNhwc,
+        string expected
+    )
+    {
+        // The CUDA provider options must be explicit in both directions so sessions and the provider
+        // probes built from them are deterministic instead of depending on the cuDNN default, and the
+        // arena/device options must stay alongside it.
+        Dictionary<string, string> options = OnnxSessionFactory.BuildCudaProviderOptions(
+            new UpscalerConfig { CudaPreferNhwc = preferNhwc },
+            2
+        );
+
+        Assert.Equal("2", options["device_id"]);
+        Assert.Equal("kSameAsRequested", options["arena_extend_strategy"]);
+        Assert.Equal(expected, options["prefer_nhwc"]);
+    }
+
+    [Fact]
+    public void BuildCudaProviderOptions_DefaultPrefersNhwc()
+    {
+        Dictionary<string, string> options = OnnxSessionFactory.BuildCudaProviderOptions(
+            new UpscalerConfig(),
+            0
+        );
+
+        Assert.Equal("1", options["prefer_nhwc"]);
+    }
+
+    [Theory]
+    [InlineData(true, "1")]
+    [InlineData(false, "0")]
+    public void TryConfigureCuda_AppliesResolvedPreferNhwcThroughProviderConfiguration(
+        bool preferNhwc,
+        string expected
+    )
+    {
+        // Exercises TryConfigureCuda itself (the path every detector/upscaler session takes), not
+        // only the options builder: if the method stopped building its provider options from the
+        // resolved config, the options handed to the CUDA provider would lose prefer_nhwc. This
+        // needs no CUDA device because the seam fires before the provider is appended.
+        var config = Options.Create(new UpscalerConfig { CudaPreferNhwc = preferNhwc });
+        using var factory = new OnnxSessionFactory(config, NullLogger<OnnxSessionFactory>.Instance);
+        Dictionary<string, string>? observed = null;
+        factory.CudaProviderOptionsForTests = options =>
+            observed = new Dictionary<string, string>(options);
+
+        FieldInfo cudaAvailable = typeof(OnnxSessionFactory).GetField(
+            "_cudaAvailable",
+            BindingFlags.Static | BindingFlags.NonPublic
+        )
+            ?? throw new InvalidOperationException(
+                "OnnxSessionFactory._cudaAvailable was not found; the test probe needs updating."
+            );
+        object? previous = cudaAvailable.GetValue(null);
+        // The static latch may have been set false by another test's probe on this no-GPU host.
+        cudaAvailable.SetValue(null, null);
+        try
+        {
+            using var sessionOptions = new SessionOptions();
+            MethodInfo method = typeof(OnnxSessionFactory).GetMethod(
+                "TryConfigureCuda",
+                BindingFlags.Instance | BindingFlags.NonPublic
+            )
+                ?? throw new InvalidOperationException(
+                    "OnnxSessionFactory.TryConfigureCuda was not found; the test probe needs updating."
+                );
+            _ = method.Invoke(factory, [sessionOptions, 3, "probe"]);
+        }
+        finally
+        {
+            cudaAvailable.SetValue(null, previous);
+        }
+
+        Assert.NotNull(observed);
+        Assert.Equal("3", observed!["device_id"]);
+        Assert.Equal("kSameAsRequested", observed["arena_extend_strategy"]);
+        Assert.Equal(expected, observed["prefer_nhwc"]);
+    }
+
     [Fact]
     [Trait("Category", "Unit")]
     public void CreateSession_WithMissingFile_ThrowsFileNotFoundException()
@@ -552,4 +635,448 @@ public class OnnxSessionFactoryTests : IDisposable
                 "OnnxSessionFactory.DrainRetired was not found; the disposal probe needs updating."
             )
         ).Invoke(factory, null);
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public void AcquireSession_ReusesTheSameSessionAcrossVariants_WhenCapacityAllows()
+    {
+        // A/B/A across variants with capacity 3: the third acquisition of A's variant reuses the
+        // session the first one built — same instance, not created — instead of rebuilding. The
+        // capacity comes from the test seam because the host this must pass on has no CUDA device.
+        string modelPath = ModelPath();
+        var config = Options.Create(new UpscalerConfig { UseCPU = true });
+        using var factory = new OnnxSessionFactory(config, NullLogger<OnnxSessionFactory>.Instance);
+        factory.CapacityResolverOverride = _ => 3;
+
+        SessionLease? first = null;
+        SessionLease? second = null;
+        SessionLease? third = null;
+        try
+        {
+            first = factory.AcquireSession(modelPath, "v1");
+            second = factory.AcquireSession(modelPath, "v2");
+            Assert.True(first.Created);
+            Assert.True(second.Created);
+            Assert.NotSame(first.Session, second.Session);
+
+            InferenceSession sessionA = first.Session;
+            first.Dispose();
+            second.Dispose();
+
+            third = factory.AcquireSession(modelPath, "v1");
+            Assert.Same(sessionA, third.Session);
+            Assert.False(third.Created);
+        }
+        finally
+        {
+            first?.Dispose();
+            second?.Dispose();
+            third?.Dispose();
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public void AcquireSession_DetectorNamespaceDoesNotShareTheUpscalersSession()
+    {
+        // The same model file asked for through the default namespace (the detector's) and through
+        // the upscale namespace must be two entries: the detector's session must not silently
+        // become the upscaler's, and an upscale eviction must not thrash the detector's.
+        string modelPath = ModelPath();
+        var config = Options.Create(new UpscalerConfig { UseCPU = true });
+        using var factory = new OnnxSessionFactory(config, NullLogger<OnnxSessionFactory>.Instance);
+        factory.CapacityResolverOverride = _ => 3;
+
+        InferenceSession detectorSession = factory.GetOrCreateSession(modelPath);
+        using SessionLease upscale = factory.AcquireSession(modelPath, "v1");
+
+        Assert.NotSame(detectorSession, upscale.Session);
+        Assert.Same(detectorSession, factory.GetOrCreateSession(modelPath));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task AcquireSession_EvictsTheLeastRecentlyUsedIdleEntryAtCapacity()
+    {
+        // Capacity 2 with A leased and B idle: C's acquisition must skip the leased A (a session
+        // a caller is running on is not eviction material) and evict the idle B instead.
+        string modelPath = ModelPath();
+        var config = Options.Create(new UpscalerConfig { UseCPU = true });
+        using var factory = new OnnxSessionFactory(config, NullLogger<OnnxSessionFactory>.Instance);
+        factory.CapacityResolverOverride = _ => 2;
+
+        SessionLease? a = null;
+        SessionLease? b = null;
+        SessionLease? c = null;
+        try
+        {
+            a = factory.AcquireSession(modelPath, "v1");
+            b = factory.AcquireSession(modelPath, "v2");
+            InferenceSession sessionA = a.Session;
+            InferenceSession sessionB = b.Session;
+            b.Dispose();
+            b = null;
+
+            c = factory.AcquireSession(modelPath, "v3");
+
+            // The eviction of B is deferred to the drain, and the drain takes the write lock —
+            // which waits for every read scope, including the leases A and C still hold. End
+            // them before waiting, or the wait outlives the drain that would satisfy it.
+            a.Dispose();
+            a = null;
+            c.Dispose();
+            c = null;
+
+            Assert.True(
+                await WaitUntilDisposedAsync(sessionB, TestContext.Current.CancellationToken),
+                "the idle entry was not evicted while the leased one was kept"
+            );
+            Assert.False(IsDisposed(sessionA));
+
+            // A stayed resident across the eviction: re-acquiring its variant reuses it.
+            using SessionLease aAgain = factory.AcquireSession(modelPath, "v1");
+            Assert.Same(sessionA, aAgain.Session);
+            Assert.False(aAgain.Created);
+        }
+        finally
+        {
+            a?.Dispose();
+            b?.Dispose();
+            c?.Dispose();
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task AcquireSession_EvictsTheLeastRecentlyUsedVariantFirst()
+    {
+        // Recency, not insertion order: v1 is acquired, then v2, both released, v1 touched again,
+        // and v3's acquisition must evict v2 (the least recently used) and keep v1. A FIFO cache
+        // would evict v1 instead, and the reuse assertion below would then build a fresh session.
+        string modelPath = ModelPath();
+        var config = Options.Create(new UpscalerConfig { UseCPU = true });
+        using var factory = new OnnxSessionFactory(config, NullLogger<OnnxSessionFactory>.Instance);
+        factory.CapacityResolverOverride = _ => 2;
+
+        SessionLease? a = null;
+        SessionLease? b = null;
+        SessionLease? c = null;
+        try
+        {
+            a = factory.AcquireSession(modelPath, "v1");
+            b = factory.AcquireSession(modelPath, "v2");
+            InferenceSession sessionA = a.Session;
+            InferenceSession sessionB = b.Session;
+            a.Dispose();
+            a = null;
+            b.Dispose();
+            b = null;
+
+            // The touch: v1 moves to the most-recently-used end without changing residency.
+            using (SessionLease touch = factory.AcquireSession(modelPath, "v1"))
+            {
+                Assert.Same(sessionA, touch.Session);
+            }
+
+            c = factory.AcquireSession(modelPath, "v3");
+
+            // C's lease still holds a scope, and the drain that disposes the evicted v2 waits for
+            // every scope — end it before waiting, or the wait outlives the drain.
+            c.Dispose();
+            c = null;
+
+            Assert.True(
+                await WaitUntilDisposedAsync(sessionB, TestContext.Current.CancellationToken),
+                "the least recently used variant was not evicted"
+            );
+            Assert.False(IsDisposed(sessionA));
+
+            // v1 survived the eviction: re-acquiring it reuses the resident session.
+            a = factory.AcquireSession(modelPath, "v1");
+            Assert.Same(sessionA, a.Session);
+            Assert.False(a.Created);
+        }
+        finally
+        {
+            a?.Dispose();
+            b?.Dispose();
+            c?.Dispose();
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task AcquireSession_ExceedsCapacityTemporarilyWhenEveryEntryIsLeased()
+    {
+        // Three leased entries at capacity 2: nothing in use is disposed and nothing blocks —
+        // the cache runs over capacity until a lease is released, and the release trims the idle
+        // excess back down.
+        string modelPath = ModelPath();
+        var config = Options.Create(new UpscalerConfig { UseCPU = true });
+        using var factory = new OnnxSessionFactory(config, NullLogger<OnnxSessionFactory>.Instance);
+        factory.CapacityResolverOverride = _ => 2;
+
+        SessionLease? a = null;
+        SessionLease? b = null;
+        SessionLease? c = null;
+        try
+        {
+            a = factory.AcquireSession(modelPath, "v1");
+            b = factory.AcquireSession(modelPath, "v2");
+            c = factory.AcquireSession(modelPath, "v3");
+
+            // The resident report is keyed by (model full path, variant): the engine accounts
+            // every model's figures separately, so a variant-only report — or one that dropped
+            // the model path — would let two models' sessions collide in its books.
+            Assert.Equivalent(
+                new[]
+                {
+                    (Path.GetFullPath(modelPath), "v1"),
+                    (Path.GetFullPath(modelPath), "v2"),
+                    (Path.GetFullPath(modelPath), "v3"),
+                },
+                factory.GetResidentUpscaleSessionVariants()
+            );
+            Assert.False(IsDisposed(a.Session));
+            Assert.False(IsDisposed(b.Session));
+            Assert.False(IsDisposed(c.Session));
+
+            // Releasing A's lease trims the over-capacity cache: A is now the oldest idle entry.
+            // The trim is synchronous (the entry leaves the cache inside the release); only the
+            // disposal is deferred to the drain, which waits for every scope — so B's and C's
+            // leases end before the wait below, or the wait outlives the drain.
+            InferenceSession sessionA = a.Session;
+            InferenceSession sessionB = b.Session;
+            InferenceSession sessionC = c.Session;
+            a.Dispose();
+            a = null;
+
+            Assert.Equal(2, factory.GetResidentUpscaleSessionVariants().Count);
+            Assert.False(IsDisposed(sessionB));
+            Assert.False(IsDisposed(sessionC));
+
+            b.Dispose();
+            b = null;
+            c.Dispose();
+            c = null;
+
+            Assert.True(
+                await WaitUntilDisposedAsync(sessionA, TestContext.Current.CancellationToken),
+                "the released lease did not trim the over-capacity cache"
+            );
+            Assert.False(IsDisposed(sessionB));
+            Assert.False(IsDisposed(sessionC));
+        }
+        finally
+        {
+            a?.Dispose();
+            b?.Dispose();
+            c?.Dispose();
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task SessionLease_ProtectsTheSessionUntilItIsDisposed()
+    {
+        // Invalidation retires a leased entry, but the disposal waits for the lease's scope: the
+        // session stays runnable until the lease ends, and disposing the lease twice is harmless.
+        string modelPath = ModelPath();
+        var config = Options.Create(new UpscalerConfig { UseCPU = true });
+        using var factory = new OnnxSessionFactory(config, NullLogger<OnnxSessionFactory>.Instance);
+
+        SessionLease? lease = null;
+        try
+        {
+            lease = factory.AcquireSession(modelPath);
+            InferenceSession session = lease.Session;
+
+            factory.InvalidateSession(modelPath);
+
+            Assert.False(
+                IsDisposed(session),
+                "the invalidated session was disposed while its lease was still held"
+            );
+
+            lease.Dispose();
+            lease.Dispose(); // Idempotent: the second dispose must not exit the scope twice.
+            lease = null;
+
+            Assert.True(
+                await WaitUntilDisposedAsync(session, TestContext.Current.CancellationToken),
+                "the retired session was never disposed after its lease ended"
+            );
+        }
+        finally
+        {
+            lease?.Dispose();
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task InvalidateSession_RetiresEveryVariantAndNamespaceOfAModel()
+    {
+        // A model fault says something about the file, not about one shape's session: the
+        // invalidation must retire the default-namespace entry and every variant entry of the
+        // model, and the next acquisition must build again.
+        string modelPath = ModelPath();
+        var config = Options.Create(new UpscalerConfig { UseCPU = true });
+        using var factory = new OnnxSessionFactory(config, NullLogger<OnnxSessionFactory>.Instance);
+        factory.CapacityResolverOverride = _ => 3;
+
+        InferenceSession detectorSession = factory.GetOrCreateSession(modelPath);
+        SessionLease? v1 = null;
+        SessionLease? v2 = null;
+        SessionLease? fresh = null;
+        try
+        {
+            v1 = factory.AcquireSession(modelPath, "v1");
+            v2 = factory.AcquireSession(modelPath, "v2");
+            InferenceSession sessionV1 = v1.Session;
+
+            factory.InvalidateSession(modelPath);
+
+            Assert.Empty(factory.GetResidentUpscaleSessionVariants());
+
+            // The retired sessions are still held by the leases' scopes, so the drain cannot
+            // dispose them until the leases end — that deferral is the protection contract
+            // (pinned by SessionLease_ProtectsTheSessionUntilItIsDisposed); ending the leases
+            // here is what lets the wait below observe the disposal.
+            v1.Dispose();
+            v1 = null;
+            v2.Dispose();
+            v2 = null;
+
+            Assert.True(
+                await WaitUntilDisposedAsync(sessionV1, TestContext.Current.CancellationToken),
+                "a variant entry survived the model invalidation"
+            );
+            Assert.True(
+                await WaitUntilDisposedAsync(
+                    detectorSession,
+                    TestContext.Current.CancellationToken
+                ),
+                "the default-namespace entry survived the model invalidation"
+            );
+
+            fresh = factory.AcquireSession(modelPath, "v1");
+            Assert.NotSame(sessionV1, fresh.Session);
+            Assert.True(fresh.Created);
+        }
+        finally
+        {
+            v1?.Dispose();
+            v2?.Dispose();
+            fresh?.Dispose();
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public void ReleaseCachedSessions_FlushesEveryNamespaceSynchronously()
+    {
+        // The synchronous flush is the OOM/chapter-boundary contract: every namespace's sessions
+        // are gone before it returns, not retired for a background drain.
+        string modelPath = ModelPath();
+        var config = Options.Create(new UpscalerConfig { UseCPU = true });
+        using var factory = new OnnxSessionFactory(config, NullLogger<OnnxSessionFactory>.Instance);
+        factory.CapacityResolverOverride = _ => 3;
+
+        InferenceSession detectorSession = factory.GetOrCreateSession(modelPath);
+        InferenceSession variantSession;
+        using (SessionLease lease = factory.AcquireSession(modelPath, "v1"))
+        {
+            variantSession = lease.Session;
+
+            // The contract is that the caller holds no scope, so the lease ends before the flush.
+            Assert.False(IsDisposed(detectorSession));
+            Assert.False(IsDisposed(variantSession));
+        }
+
+        factory.ReleaseCachedSessions();
+
+        Assert.True(
+            IsDisposed(detectorSession),
+            "the default namespace survived the synchronous flush"
+        );
+        Assert.True(
+            IsDisposed(variantSession),
+            "the upscale namespace survived the synchronous flush"
+        );
+        Assert.NotSame(detectorSession, factory.GetOrCreateSession(modelPath));
+
+        using SessionLease rebuilt = factory.AcquireSession(modelPath, "v1");
+        Assert.True(rebuilt.Created);
+        Assert.NotSame(variantSession, rebuilt.Session);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task DefaultNamespace_KeepsOneSessionWhateverTheUpscaleCapacity()
+    {
+        // The detector's namespace is capacity 1 no matter what the upscaler's capacity says: a
+        // second default-namespace model evicts the first, exactly as before multi-session caching.
+        string first = TinyOnnxModel.WriteNearestUpscaler(_dir, 2, fileName: "first.onnx");
+        string second = TinyOnnxModel.WriteNearestUpscaler(_dir, 3, fileName: "second.onnx");
+        var config = Options.Create(new UpscalerConfig { UseCPU = true, MaxCachedSessions = 8 });
+        using var factory = new OnnxSessionFactory(config, NullLogger<OnnxSessionFactory>.Instance);
+        // Simulates the CUDA-class capacity the config asks for: the upscale namespace would keep
+        // eight sessions, and the default namespace must still keep only its own one.
+        factory.CapacityResolverOverride = _ => 8;
+
+        InferenceSession firstSession = factory.GetOrCreateSession(first);
+        InferenceSession secondSession = factory.GetOrCreateSession(second);
+
+        Assert.NotSame(firstSession, secondSession);
+        Assert.True(
+            await WaitUntilDisposedAsync(firstSession, TestContext.Current.CancellationToken),
+            "the default namespace kept more than one session"
+        );
+    }
+
+    [Theory]
+    [InlineData(0, GpuBackend.CUDA, 3)]
+    [InlineData(1, GpuBackend.CUDA, 1)]
+    [InlineData(5, GpuBackend.CUDA, 5)]
+    [InlineData(8, GpuBackend.CUDA, 8)]
+    [InlineData(99, GpuBackend.CUDA, 8)] // Options.Create bypasses the validator; clamp anyway
+    [InlineData(0, GpuBackend.WebGPU, 1)]
+    [InlineData(5, GpuBackend.WebGPU, 1)]
+    [InlineData(0, GpuBackend.DirectML, 1)]
+    [InlineData(0, GpuBackend.CPU, 1)]
+    [InlineData(5, GpuBackend.CPU, 1)]
+    public void ResolveSessionCacheCapacity_AutoIsThreeOnCudaAndOneElsewhere(
+        int configured,
+        GpuBackend backend,
+        int expected
+    ) =>
+        Assert.Equal(expected, OnnxSessionFactory.ResolveSessionCacheCapacity(configured, backend));
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void GetEffectiveSessionCapacity_ClampsOnNonCudaAndHonoursTheSeam()
+    {
+        var config = Options.Create(new UpscalerConfig { UseCPU = true, MaxCachedSessions = 8 });
+        using var factory = new OnnxSessionFactory(config, NullLogger<OnnxSessionFactory>.Instance);
+
+        // CPU resolves regardless of the explicit 8: one session.
+        Assert.Equal(1, factory.GetEffectiveSessionCapacity());
+
+        factory.CapacityResolverOverride = _ => 3;
+        Assert.Equal(3, factory.GetEffectiveSessionCapacity());
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void SessionKey_VariantsDifferByDtypeBackendShapeAndScale()
+    {
+        string variant = SessionKey.ForUpscale(GpuBackend.CUDA, true, 512, 512, 4);
+
+        Assert.Equal(variant, SessionKey.ForUpscale(GpuBackend.CUDA, true, 512, 512, 4));
+        Assert.NotEqual(variant, SessionKey.ForUpscale(GpuBackend.CUDA, false, 512, 512, 4)); // dtype
+        Assert.NotEqual(variant, SessionKey.ForUpscale(GpuBackend.WebGPU, true, 512, 512, 4)); // backend
+        Assert.NotEqual(variant, SessionKey.ForUpscale(GpuBackend.CUDA, true, 576, 512, 4)); // shape
+        Assert.NotEqual(variant, SessionKey.ForUpscale(GpuBackend.CUDA, true, 512, 512, 2)); // scale
+    }
 }

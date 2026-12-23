@@ -68,6 +68,24 @@ public class UpscalerConfigValidatorTests
     }
 
     [Fact]
+    public void CudaPreferNhwc_DefaultsToTrueAndBothValuesValidate()
+    {
+        // A bool needs no range validation, but the default is part of the contract: enabled by
+        // default for the measured speed/VRAM win, and explicitly disabling it is valid.
+        var validator = new UpscalerConfigValidator();
+
+        Assert.True(new UpscalerConfig().CudaPreferNhwc);
+        Assert.Equal(
+            ValidateOptionsResult.Success,
+            validator.Validate(null, new UpscalerConfig { CudaPreferNhwc = true })
+        );
+        Assert.Equal(
+            ValidateOptionsResult.Success,
+            validator.Validate(null, new UpscalerConfig { CudaPreferNhwc = false })
+        );
+    }
+
+    [Fact]
     public void ValidateResult_SucceedsForValidAndUnsetSettings()
     {
         var validator = new UpscalerConfigValidator();
@@ -479,4 +497,235 @@ public class UpscalerConfigValidatorTests
         Assert.Empty(
             new UpscalerConfig { PreferredGpuBackend = backend }.FindInvalidGpuBackendSettings()
         );
+
+    [Theory]
+    [InlineData(7)]
+    [InlineData(-1)]
+    [InlineData(int.MaxValue)]
+    public void RejectsAnUndefinedAvifEncoder(int value)
+    {
+        // The same trade the GPU-backend check makes: a numeric value binds to an undefined enum
+        // member without an error, and the encoder would then silently pick a branch no operator
+        // asked for (an undefined AvifEncoder reads as neither NetVips nor a usable Av1Gpu).
+        var config = new UpscalerConfig { AvifEncoder = (AvifEncoder)value };
+
+        List<string> invalid = config.FindInvalidAvifEncoderSettings().ToList();
+
+        Assert.Single(invalid);
+        Assert.Contains("Upscaler:AvifEncoder", invalid[0], StringComparison.Ordinal);
+        Assert.Contains("not a defined encoder", invalid[0], StringComparison.Ordinal);
+        Assert.Contains("by name", invalid[0], StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(7)]
+    [InlineData(-1)]
+    public void RejectsAnUndefinedAvifChroma(int value)
+    {
+        var config = new UpscalerConfig { AvifGpuChroma = (AvifGpuChroma)value };
+
+        List<string> invalid = config.FindInvalidAvifEncoderSettings().ToList();
+
+        Assert.Single(invalid);
+        Assert.Contains("Upscaler:AvifGpuChroma", invalid[0], StringComparison.Ordinal);
+        Assert.Contains("not a defined chroma", invalid[0], StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(AvifEncoder.Auto)]
+    [InlineData(AvifEncoder.NetVips)]
+    [InlineData(AvifEncoder.Av1Gpu)]
+    [InlineData(AvifGpuChroma.Auto)]
+    [InlineData(AvifGpuChroma.Yuv420)]
+    [InlineData(AvifGpuChroma.Yuv444)]
+    public void AcceptsEveryDefinedAvifSetting(object value)
+    {
+        var config = value is AvifEncoder encoder
+            ? new UpscalerConfig { AvifEncoder = encoder }
+            : new UpscalerConfig { AvifGpuChroma = (AvifGpuChroma)value };
+
+        Assert.Empty(config.FindInvalidAvifEncoderSettings());
+    }
+
+    [Fact]
+    public void Validator_ReportsAnInvalidAvifEncoderWithTheOtherSettings()
+    {
+        // The validator aggregates every half, so an invalid encoder must not hide behind (or be
+        // hidden by) the other settings — the boot reports them all at once.
+        var validator = new UpscalerConfigValidator();
+        var config = new UpscalerConfig
+        {
+            AvifEncoder = (AvifEncoder)99,
+            SmartDownscaleFactor = 0.0,
+        };
+
+        ValidateOptionsResult result = validator.Validate(null, config);
+
+        Assert.True(result.Failed);
+        Assert.Contains("Upscaler:AvifEncoder", result.FailureMessage, StringComparison.Ordinal);
+        Assert.Contains(
+            "Upscaler:SmartDownscaleFactor",
+            result.FailureMessage,
+            StringComparison.Ordinal
+        );
+    }
+
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(9)]
+    [InlineData(int.MinValue)]
+    [InlineData(int.MaxValue)]
+    public void RejectsAnOutOfRangeMaxCachedSessions(int value)
+    {
+        // The factory clamps an explicit value to 1 on non-CUDA backends and bounds it on CUDA,
+        // so an out-of-range value would be applied as something other than what was configured —
+        // the same trade-off the VRAM utilization fraction makes. Fail the boot instead.
+        List<string> invalid = new UpscalerConfig { MaxCachedSessions = value }
+            .FindInvalidSessionCacheSettings()
+            .ToList();
+
+        Assert.Single(invalid);
+        Assert.Contains("Upscaler:MaxCachedSessions", invalid[0], StringComparison.Ordinal);
+        Assert.Contains("expected 0 (automatic) or 1-8", invalid[0], StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(0)] // automatic: 3 on CUDA, 1 elsewhere
+    [InlineData(1)]
+    [InlineData(8)]
+    public void AcceptsMaxCachedSessionsInRange(int value) =>
+        Assert.Empty(
+            new UpscalerConfig { MaxCachedSessions = value }.FindInvalidSessionCacheSettings()
+        );
+
+    [Fact]
+    public void ValidateResult_FailsForAnOutOfRangeMaxCachedSessions()
+    {
+        // The wiring half: the range check must be part of Validate's aggregation, not just a
+        // helper nobody calls — an unset or in-range configuration must still pass.
+        var validator = new UpscalerConfigValidator();
+
+        ValidateOptionsResult result = validator.Validate(
+            null,
+            new UpscalerConfig { MaxCachedSessions = 9 }
+        );
+
+        Assert.True(result.Failed);
+        Assert.Contains(
+            "Upscaler:MaxCachedSessions",
+            result.FailureMessage,
+            StringComparison.Ordinal
+        );
+        Assert.Equal(
+            ValidateOptionsResult.Success,
+            validator.Validate(null, new UpscalerConfig { MaxCachedSessions = 0 })
+        );
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("16 GiB")]
+    [InlineData("0")]
+    [InlineData("512MiB")]
+    [InlineData("1024")]
+    [InlineData("1.5 GiB")]
+    public void AcceptsUnsetAndValidSpoolSoftLimitSizes(string? value) =>
+        Assert.Empty(new UpscalerConfig { SpoolSoftLimitBytes = value }.FindInvalidSizeSettings());
+
+    [Theory]
+    [InlineData("16 GiBX")]
+    [InlineData("lots of room")]
+    [InlineData("-1 GiB")]
+    public void RejectsUnparseableSpoolSoftLimitSizes(string value)
+    {
+        List<string> invalid = new UpscalerConfig { SpoolSoftLimitBytes = value }
+            .FindInvalidSizeSettings()
+            .ToList();
+
+        Assert.Single(invalid);
+        Assert.Contains(
+            $"Upscaler:SpoolSoftLimitBytes = \"{value}\"",
+            invalid[0],
+            StringComparison.Ordinal
+        );
+        Assert.Contains("expected a byte count or a size", invalid[0], StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ResolvedSpoolSoftLimitBytes_DefaultsParsesAndDisables()
+    {
+        // Unset falls back to the 16 GiB default; "0" means soft-limit cleanup is disabled;
+        // an unparseable value (which the validator rejects at boot) also falls back rather than
+        // silently meaning something else at the point of use.
+        Assert.Equal(
+            UpscalerConfig.DefaultSpoolSoftLimitBytes,
+            new UpscalerConfig().ResolvedSpoolSoftLimitBytes
+        );
+        Assert.Equal(16L * 1024 * 1024 * 1024, UpscalerConfig.DefaultSpoolSoftLimitBytes);
+        Assert.Equal(
+            0,
+            new UpscalerConfig { SpoolSoftLimitBytes = "0" }.ResolvedSpoolSoftLimitBytes
+        );
+        Assert.Equal(
+            512L * 1024 * 1024,
+            new UpscalerConfig { SpoolSoftLimitBytes = "512MiB" }.ResolvedSpoolSoftLimitBytes
+        );
+        Assert.Equal(
+            UpscalerConfig.DefaultSpoolSoftLimitBytes,
+            new UpscalerConfig { SpoolSoftLimitBytes = "garbage" }.ResolvedSpoolSoftLimitBytes
+        );
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(12)]
+    [InlineData(256)]
+    public void AcceptsPageLookaheadInRange(int value) =>
+        Assert.Empty(new UpscalerConfig { PageLookahead = value }.FindInvalidPageSettings());
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    [InlineData(257)]
+    [InlineData(int.MaxValue)]
+    public void RejectsOutOfRangePageLookahead(int value)
+    {
+        List<string> invalid = new UpscalerConfig { PageLookahead = value }
+            .FindInvalidPageSettings()
+            .ToList();
+
+        Assert.Single(invalid);
+        Assert.Contains("Upscaler:PageLookahead", invalid[0], StringComparison.Ordinal);
+        Assert.Contains("expected 1-256", invalid[0], StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void PagePipelineDefaults()
+    {
+        var config = new UpscalerConfig();
+
+        Assert.Equal(12, config.PageLookahead);
+        Assert.True(config.PageGrouping);
+        Assert.False(config.PreloadSessions);
+        Assert.Equal("16 GiB", config.SpoolSoftLimitBytes);
+    }
+
+    [Fact]
+    public void ValidateResult_FailsForAnOutOfRangePageLookahead()
+    {
+        var validator = new UpscalerConfigValidator();
+
+        ValidateOptionsResult result = validator.Validate(
+            null,
+            new UpscalerConfig { PageLookahead = 0 }
+        );
+
+        Assert.True(result.Failed);
+        Assert.Contains("Upscaler:PageLookahead", result.FailureMessage, StringComparison.Ordinal);
+        Assert.Equal(
+            ValidateOptionsResult.Success,
+            validator.Validate(null, new UpscalerConfig { PageLookahead = 12 })
+        );
+    }
 }

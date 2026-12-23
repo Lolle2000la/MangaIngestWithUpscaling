@@ -2,6 +2,7 @@ using System.IO.Compression;
 using System.Net;
 using System.Security.Cryptography;
 using MangaIngestWithUpscaling.Shared.Configuration;
+using MangaIngestWithUpscaling.Shared.Constants;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.ImageProcessing;
@@ -24,7 +25,7 @@ public class MangaJaNaiUpscaler(
     IUpscalerJsonHandlingService upscalerJsonHandlingService,
     IImageResizeService imageResizeService,
     IStringLocalizer<MangaJaNaiUpscaler> localizer
-) : IUpscaler
+) : IUpscaler, ISpoolContextUpscaler
 {
     internal record ModelPackage(
         string ZipUrl,
@@ -476,14 +477,38 @@ public class MangaJaNaiUpscaler(
     )
     {
         // Delegate to the overload without emitting progress
-        await Upscale(inputPath, outputPath, profile, progress: null!, cancellationToken);
+        await Upscale(
+            inputPath,
+            outputPath,
+            profile,
+            (IProgress<UpscaleProgress>?)null,
+            (PageUpscaleSpoolContext?)null,
+            cancellationToken
+        );
     }
+
+    public Task Upscale(
+        string inputPath,
+        string outputPath,
+        UpscalerProfile profile,
+        IProgress<UpscaleProgress>? progress,
+        CancellationToken cancellationToken
+    ) =>
+        Upscale(
+            inputPath,
+            outputPath,
+            profile,
+            progress,
+            (PageUpscaleSpoolContext?)null,
+            cancellationToken
+        );
 
     public async Task Upscale(
         string inputPath,
         string outputPath,
         UpscalerProfile profile,
         IProgress<UpscaleProgress>? progress,
+        PageUpscaleSpoolContext? spoolContext,
         CancellationToken cancellationToken
     )
     {
@@ -497,6 +522,7 @@ public class MangaJaNaiUpscaler(
             outputPath,
             profile,
             progress,
+            spoolContext,
             cancellationToken
         );
     }
@@ -543,11 +569,28 @@ public class MangaJaNaiUpscaler(
         return new TempPreprocessedInput(temp);
     }
 
+    public Task UpscalePreprocessedAsync(
+        IPreprocessedInput preprocessed,
+        string outputPath,
+        UpscalerProfile profile,
+        IProgress<UpscaleProgress>? progress,
+        CancellationToken cancellationToken
+    ) =>
+        UpscalePreprocessedAsync(
+            preprocessed,
+            outputPath,
+            profile,
+            progress,
+            (PageUpscaleSpoolContext?)null,
+            cancellationToken
+        );
+
     public async Task UpscalePreprocessedAsync(
         IPreprocessedInput preprocessed,
         string outputPath,
         UpscalerProfile profile,
         IProgress<UpscaleProgress>? progress,
+        PageUpscaleSpoolContext? spoolContext,
         CancellationToken cancellationToken
     )
     {
@@ -594,6 +637,8 @@ public class MangaJaNaiUpscaler(
             outputFilename,
             profile,
             progress,
+            spoolContext,
+            preprocessed.PageMetadata,
             cancellationToken
         );
     }
@@ -612,6 +657,9 @@ public class MangaJaNaiUpscaler(
     {
         public string InputPath => temp.FilePath;
 
+        public IReadOnlyDictionary<string, PreprocessedPageMetadata>? PageMetadata =>
+            temp.PageMetadata;
+
         public void Dispose() => temp.Dispose();
     }
 
@@ -622,6 +670,8 @@ public class MangaJaNaiUpscaler(
         string outputFilename,
         UpscalerProfile profile,
         IProgress<UpscaleProgress>? progress,
+        PageUpscaleSpoolContext? spoolContext,
+        IReadOnlyDictionary<string, PreprocessedPageMetadata>? pageMetadata,
         CancellationToken cancellationToken
     )
     {
@@ -641,11 +691,16 @@ public class MangaJaNaiUpscaler(
             Format = profile.CompressionFormat,
             Scale = profile.ScalingFactor,
             Quality = profile.Quality,
+            SpoolContext = MergePageMetadata(spoolContext, pageMetadata),
         };
 
         try
         {
-            TimeSpan scaledTimeout = await ComputeScaledTimeoutAsync(inputPath, cancellationToken);
+            TimeSpan scaledTimeout = await ComputeScaledTimeoutAsync(
+                inputPath,
+                pageMetadata,
+                cancellationToken
+            );
 
             await workerClient.RunJobAsync(request, progress, cancellationToken, scaledTimeout);
 
@@ -678,6 +733,49 @@ public class MangaJaNaiUpscaler(
     }
 
     /// <summary>
+    ///     Attaches the preprocessing metadata to the spool context the engine reads. Preprocessed
+    ///     metadata wins over caller-supplied entries for the same page; a caller-supplied context is
+    ///     otherwise kept as-is (the same instance when there is nothing to attach, so existing
+    ///     identity/context tests keep observing the exact object they passed).
+    /// </summary>
+    private static PageUpscaleSpoolContext? MergePageMetadata(
+        PageUpscaleSpoolContext? spoolContext,
+        IReadOnlyDictionary<string, PreprocessedPageMetadata>? pageMetadata
+    )
+    {
+        if (pageMetadata is null || pageMetadata.Count == 0)
+        {
+            return spoolContext;
+        }
+
+        if (spoolContext is null)
+        {
+            // Empty keys make the engine derive its path-keyed fallback identity, exactly as it does
+            // for a context-free call.
+            return new PageUpscaleSpoolContext("", "", PageMetadata: pageMetadata);
+        }
+
+        if (spoolContext.PageMetadata is null || spoolContext.PageMetadata.Count == 0)
+        {
+            return spoolContext with { PageMetadata = pageMetadata };
+        }
+
+        var merged = new Dictionary<string, PreprocessedPageMetadata>(
+            spoolContext.PageMetadata,
+            StringComparer.Ordinal
+        );
+        foreach (KeyValuePair<string, PreprocessedPageMetadata> pair in pageMetadata)
+        {
+            merged[PreprocessedPageMetadata.NormalizeEntryName(pair.Key)] = pair.Value;
+        }
+
+        return spoolContext with
+        {
+            PageMetadata = merged,
+        };
+    }
+
+    /// <summary>
     /// Calculates the upscale timeout scaled by the size of the largest image in the CBZ.
     /// Used by both streaming and non-streaming execution paths.
     /// The base <see cref="UpscalerConfig.UpscaleTimeout"/> is treated as the per-million-pixel
@@ -686,13 +784,15 @@ public class MangaJaNaiUpscaler(
     /// </summary>
     private async Task<TimeSpan> ComputeScaledTimeoutAsync(
         string cbzPath,
+        IReadOnlyDictionary<string, PreprocessedPageMetadata>? pageMetadata,
         CancellationToken cancellationToken
     )
     {
-        long maxPixels = await imageResizeService.GetMaxPixelCountFromCbzAsync(
-            cbzPath,
-            cancellationToken
-        );
+        // Preprocessing already decoded every page, so its metadata carries the largest pixel count
+        // without a second decode. Only trust it when it covers every image entry in the archive with
+        // confident dimensions; otherwise fall back to the header-read scan.
+        long maxPixels = TryGetMaxPixelCountFromMetadata(cbzPath, pageMetadata, cancellationToken)
+            ?? await imageResizeService.GetMaxPixelCountFromCbzAsync(cbzPath, cancellationToken);
 
         if (maxPixels <= 0)
             return sharedConfig.Value.UpscaleTimeout;
@@ -717,6 +817,74 @@ public class MangaJaNaiUpscaler(
         );
 
         return scaledTimeout;
+    }
+
+    /// <summary>
+    /// Computes the largest page's pixel count from preprocessing metadata, or null when the
+    /// metadata does not confidently cover every supported image entry in <paramref name="cbzPath"/>
+    /// (so the caller falls back to the header scan).
+    /// </summary>
+    private static long? TryGetMaxPixelCountFromMetadata(
+        string cbzPath,
+        IReadOnlyDictionary<string, PreprocessedPageMetadata>? pageMetadata,
+        CancellationToken cancellationToken
+    )
+    {
+        if (pageMetadata is null || pageMetadata.Count == 0)
+        {
+            return null;
+        }
+
+        // Normalize the keys once so lookups match the archive's zip entry names.
+        var byEntry = new Dictionary<string, PreprocessedPageMetadata>(StringComparer.Ordinal);
+        foreach (KeyValuePair<string, PreprocessedPageMetadata> pair in pageMetadata)
+        {
+            byEntry[PreprocessedPageMetadata.NormalizeEntryName(pair.Key)] = pair.Value;
+        }
+
+        try
+        {
+            using ZipArchive archive = ZipFile.OpenRead(cbzPath);
+            long maxPixels = 0;
+            int imageEntries = 0;
+            foreach (ZipArchiveEntry entry in archive.Entries)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (string.IsNullOrEmpty(entry.Name))
+                {
+                    continue;
+                }
+
+                if (!ImageConstants.IsSupportedImageExtension(Path.GetExtension(entry.Name)))
+                {
+                    continue;
+                }
+
+                imageEntries++;
+                if (
+                    !byEntry.TryGetValue(
+                        PreprocessedPageMetadata.NormalizeEntryName(entry.FullName),
+                        out PreprocessedPageMetadata? metadata
+                    )
+                    || metadata is null
+                    || !metadata.HasConfidence
+                    || metadata.IsGrayscale is null
+                    || metadata.Width <= 0
+                    || metadata.Height <= 0
+                )
+                {
+                    return null;
+                }
+
+                maxPixels = Math.Max(maxPixels, metadata.PixelCount);
+            }
+
+            return imageEntries > 0 && maxPixels > 0 ? maxPixels : null;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return null;
+        }
     }
 
     /// <summary>

@@ -1,0 +1,20 @@
+--- a/encoder/src/pipeline.cpp
++++ b/encoder/src/pipeline.cpp
+@@ -289,12 +289,11 @@
+         GPCK(gp_vb_lut_row(vbLuts_, cfg_.qindex, cfg_.vbStrength, 8, 0));
+         GPCK(cudaDeviceSynchronize());
+     }
+-    // keep freed stream-ordered allocations cached between batches
+-    cudaMemPool_t pool;
+-    if (cudaDeviceGetDefaultMemPool(&pool, 0) == cudaSuccess) {
+-        uint64_t thr = UINT64_MAX;
+-        cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &thr);
+-    }
++    // avifgpu patch: do NOT raise the default mempool's release threshold here.  Upstream set it to
++    // UINT64_MAX on hardcoded device 0 at every GpEncoder::init: unbounded caching of freed
++    // stream-ordered memory, on a device the caller may not even be using, re-raised after any trim.
++    // The libavifgpu wrapper leaves the driver default in place and trims the current device's pool
++    // explicitly where it needs to (accumulator destroy, encode failure / OOM).
+     return 0;
+ }
+ 

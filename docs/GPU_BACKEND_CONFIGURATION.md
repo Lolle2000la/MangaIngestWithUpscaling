@@ -98,6 +98,25 @@ Environment variable:
 export Ingest_Upscaler__UseCPU=false
 ```
 
+### `CudaPreferNhwc`
+
+Controls the `prefer_nhwc` option passed to the CUDA execution provider:
+
+- `true` *(default)*: `prefer_nhwc=1` — cuDNN convolution kernels run in NHWC layout; measured ~24–26% lower wall time and ~30% lower peak VRAM (15.0→10.5–10.9 GiB) on an RTX 5070 Ti with the FP16 upscaler.
+- `false`: `prefer_nhwc=0` — the cuDNN NCHW default, preserving exact prior numerics.
+
+This is a real numerical change from cuDNN's NHWC kernels, not only a speed-up: outputs are
+structurally valid (same dimensions, format and page count) but decoded pixels differ slightly
+from `prefer_nhwc=0` — measured PSNR 47.35 dB, MSE 1.196, max abs difference 76 against an
+identical control. Set it to `false` only if exact prior numerics are required. Only the CUDA
+backend is affected; the resolved value is part of the engine identity and the device-memory
+calibration fingerprint, so switching re-spools chapters and re-calibrates device memory.
+
+Environment variable:
+```bash
+export Ingest_Upscaler__CudaPreferNhwc=true
+```
+
 ---
 
 ## Docker Compose Examples

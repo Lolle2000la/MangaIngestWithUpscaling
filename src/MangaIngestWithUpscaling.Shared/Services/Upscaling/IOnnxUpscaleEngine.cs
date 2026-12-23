@@ -37,4 +37,30 @@ public interface IOnnxUpscaleEngine
         IProgress<UpscaleProgress>? progress,
         CancellationToken cancellationToken
     );
+
+    /// <summary>
+    /// Upscales <paramref name="inputCbzPath"/> into a CBZ at <paramref name="outputCbzPath"/>
+    /// while keeping encoded pages in a semi-durable spool attempt addressed by
+    /// <paramref name="spoolContext"/>. A default implementation forwards to the context-free
+    /// overload so existing implementations (and test fakes) remain valid.
+    /// </summary>
+    Task UpscaleCbzAsync(
+        string inputCbzPath,
+        string outputCbzPath,
+        int scale,
+        CompressionFormat format,
+        int? quality,
+        IProgress<UpscaleProgress>? progress,
+        PageUpscaleSpoolContext? spoolContext,
+        CancellationToken cancellationToken
+    ) =>
+        UpscaleCbzAsync(
+            inputCbzPath,
+            outputCbzPath,
+            scale,
+            format,
+            quality,
+            progress,
+            cancellationToken
+        );
 }

@@ -35,13 +35,19 @@ public static class EngineIdentity
     /// without bumping this. It exists for a future change that keeps the build version and the
     /// backend the same — and then it is the only thing that can separate them.
     /// </para>
+    /// <para>
+    /// Version 2 changed tile padding to per-axis neighbour-only overlap, which changes the
+    /// inferred tensor shape and the blend/edge context, so a chapter spooled under version 1
+    /// cannot be mixed with pages produced by version 2.
+    /// </para>
     /// </summary>
-    public const int CurrentEngineVersion = 1;
+    public const int CurrentEngineVersion = 2;
 
     /// <summary>
     /// Identity of the upscaler: the effective compute mode (CPU vs GPU) and accelerator backend, the
-    /// engine code version, the app build, and the model files under
-    /// <see cref="UpscalerConfig.ModelsDirectory"/>. Preprocessing is deliberately excluded: the
+    /// engine code version, the app build, the model files under
+    /// <see cref="UpscalerConfig.ModelsDirectory"/>, and the AVIF encoder and GPU chroma settings.
+    /// Preprocessing is deliberately excluded: the
     /// server owns it and folds the effective options into the content identity instead, so the worker
     /// hashes only what it controls. The specific GPU index is deliberately excluded so a hand-off
     /// between two GPUs of the same backend keeps the spool; that assumes the same models produce the
@@ -94,6 +100,34 @@ public static class EngineIdentity
             // are configured Auto. The GPU index itself is not hashed, so a same-backend hand-off
             // keeps the spool.
             .Append(resolvedBackend ?? config.PreferredGpuBackend)
+            .Append('|')
+            // The CUDA provider's NHWC preference changes both the decoded pixels (measured PSNR
+            // ~47 dB against prefer_nhwc=0) and the memory footprint, so two workers configured
+            // differently must not blend a chapter's pages under one identity. The resolved boolean
+            // is hashed explicitly for every backend (non-CUDA providers ignore the option, but
+            // hashing it unconditionally keeps the material deterministic for any config).
+            .Append("prefer_nhwc=")
+            .Append(config.CudaPreferNhwc ? 1 : 0)
+            .Append('|')
+            // The AVIF encoder path (NetVips on CPU vs the GPU av1gpu encoder) and the GPU chroma
+            // subsampling both change the encoded AVIF bytes, so two workers configured differently
+            // must not share an identity and mix a chapter's pages. They are worker-local settings
+            // that do not travel in the job request, so the job cannot tell the server they differ;
+            // hashing them here (for every backend, so the material stays deterministic) is what
+            // separates the two workers' spools.
+            //
+            // These are the *configured* values, not the resolved encoder. AvifEncoder.Auto chooses
+            // at runtime per worker/page (CUDA backend + native libavifgpu availability + page-size
+            // limits + the sticky CUDA fault), so two Auto workers with different native availability
+            // can still differ under one identity, and a per-page fallback to NetVips is not captured
+            // by this config-level identity — the same category of documented limitation as the
+            // auto-derived tile plan. Hashing is deliberately unconditional across every backend and
+            // output format (conservative over-invalidation: changing these settings for a
+            // Webp/Png/Jpg job or a NetVips worker still invalidates its spool), accepted for safety
+            // and simplicity.
+            .Append(config.AvifEncoder)
+            .Append('|')
+            .Append(config.AvifGpuChroma)
             .Append('|')
             // The architecture preference order, because it decides *which weights run* for a page
             // (OnnxUpscaleEngine.SelectModelCandidates): two workers with the same models directory
@@ -150,6 +184,11 @@ public static class EngineIdentity
     /// detector file but run it differently would otherwise report under one identity and have their
     /// findings blended into a single chapter.
     /// </para>
+    /// <para>
+    /// The encoder settings (<see cref="UpscalerConfig.AvifEncoder"/> and
+    /// <see cref="UpscalerConfig.AvifGpuChroma"/>) are deliberately excluded: the detector only
+    /// locates page breaks and does not encode an AVIF, so they cannot change its output.
+    /// </para>
     /// </summary>
     /// <param name="modelsDirectory">
     /// Directory the detector file is resolved under; the configured models directory in production.
@@ -163,10 +202,18 @@ public static class EngineIdentity
     /// <param name="runtimeVersion">
     /// Overrides <see cref="RuntimeVersion"/>; intended for tests. Production callers omit it.
     /// </param>
+    /// <param name="cudaPreferNhwc">
+    /// The resolved <see cref="UpscalerConfig.CudaPreferNhwc"/> the detector session is configured
+    /// with (detector sessions go through <c>OnnxSessionFactory.TryConfigureCuda</c> too). The option
+    /// changes the provider's decoded pixels and memory footprint, so two CUDA workers that differ
+    /// only in it must not share a detector identity. Defaults to the <see cref="UpscalerConfig"/>
+    /// default; production callers pass the configured value.
+    /// </param>
     public static string ForDetector(
         string? modelsDirectory = null,
         GpuBackend? resolvedBackend = null,
-        string? runtimeVersion = null
+        string? runtimeVersion = null,
+        bool cudaPreferNhwc = true
     )
     {
         var material = new StringBuilder("detector|");
@@ -174,6 +221,10 @@ public static class EngineIdentity
         // The execution provider the detector runs on, exactly as ForUpscaler hashes the upscaler's:
         // a CUDA/WebGPU/CPU hand-off must re-detect rather than blend peaks from two providers.
         material.Append(resolvedBackend?.ToString() ?? "unresolved").Append('|');
+        // The resolved CUDA NHWC preference is part of the detector session's configuration too, so
+        // it is hashed unconditionally like ForUpscaler's (non-CUDA providers ignore it, but hashing
+        // it in every case keeps the material deterministic for any config).
+        material.Append("prefer_nhwc=").Append(cudaPreferNhwc ? 1 : 0).Append('|');
         material.Append(BuildVersion()).Append('|');
         material.Append(runtimeVersion ?? RuntimeVersion()).Append('|');
         string modelPath = SplitDetectionLayout.ResolveModelPath(modelsDirectory);

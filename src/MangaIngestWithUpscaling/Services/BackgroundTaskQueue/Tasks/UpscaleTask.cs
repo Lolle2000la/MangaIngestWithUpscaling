@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.Analysis;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
@@ -12,6 +13,7 @@ using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.Analysis;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
+using MangaIngestWithUpscaling.Shared.Services.ImageProcessing;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using Microsoft.EntityFrameworkCore;
@@ -402,6 +404,8 @@ public class UpscaleTask : BaseTask, IChapterTask
         {
             string upscalerInputPath = currentStoragePath;
             IPreprocessedInput? inferenceInput = preprocessed;
+            bool createdSourceSnapshot = false;
+            SourceArchiveFingerprint? prefetchedSourceFingerprint = null;
             if (preprocessed is null)
             {
                 upscalerInputPath = await CreatePrivateSourceSnapshotAsync(
@@ -413,9 +417,11 @@ public class UpscaleTask : BaseTask, IChapterTask
                     logger,
                     cancellationToken
                 );
+                createdSourceSnapshot = true;
             }
             else if (preprocessed is IPrivatePreprocessedInput privateInput)
             {
+                prefetchedSourceFingerprint = privateInput.SourceFingerprint;
                 // The private input already owns its bytes, but the prefetch ran before this task
                 // consumed it: a rename or library change may have moved the chapter in the
                 // meantime, or a concurrent rewrite may have replaced the source. Re-validate the
@@ -446,6 +452,7 @@ public class UpscaleTask : BaseTask, IChapterTask
                         logger,
                         cancellationToken
                     );
+                    createdSourceSnapshot = true;
                     inferenceInput = null;
                 }
             }
@@ -466,7 +473,63 @@ public class UpscaleTask : BaseTask, IChapterTask
                     logger,
                     cancellationToken
                 );
+                createdSourceSnapshot = true;
                 inferenceInput = null;
+            }
+
+            // The spool identity is stable across retries even though the private snapshot and
+            // run-staging paths are GUID-named per run. The source fingerprint is the full SHA-256
+            // of the raw source bytes: the private snapshot this run created when there is one,
+            // otherwise the chapter's current source path after validation (including a validated
+            // prefetch run whose raw source file still exists, so retries are comparable across
+            // prefetch and normal paths). Only when that raw source file is unavailable does it
+            // fall back to the prefetch fingerprint format
+            // "prefetch|{length}|{ContentSampleHash}".
+            ISpoolContextUpscaler? spoolAwareUpscaler = upscaler as ISpoolContextUpscaler;
+            PageUpscaleSpoolContext? spoolContext = null;
+            if (spoolAwareUpscaler is not null)
+            {
+                string? rawSourcePath =
+                    createdSourceSnapshot ? sourceSnapshotPath
+                    : File.Exists(currentStoragePath) ? currentStoragePath
+                    : null;
+                string? fingerprintSourcePath = rawSourcePath;
+                string sourceFingerprint;
+                if (rawSourcePath is not null)
+                {
+                    sourceFingerprint = await ComputeFileSha256HexAsync(
+                        rawSourcePath,
+                        cancellationToken
+                    );
+                }
+                else if (prefetchedSourceFingerprint is { } prefetchedFingerprint)
+                {
+                    sourceFingerprint =
+                        $"prefetch|{prefetchedFingerprint.Length}|{prefetchedFingerprint.ContentSampleHash}";
+                }
+                else if (File.Exists(upscalerInputPath))
+                {
+                    fingerprintSourcePath = upscalerInputPath;
+                    sourceFingerprint = await ComputeFileSha256HexAsync(
+                        upscalerInputPath,
+                        cancellationToken
+                    );
+                }
+                else
+                {
+                    throw new FileNotFoundException(
+                        $"Cannot compute a stable source fingerprint for chapter {chapter.Id}: source archive '{currentStoragePath}' is missing.",
+                        currentStoragePath
+                    );
+                }
+
+                spoolContext = new PageUpscaleSpoolContext(
+                    $"chapter-{chapter.Id}",
+                    sourceFingerprint,
+                    DestinationIdentity: upscaleTargetPath,
+                    PipelineFingerprint: null,
+                    SourcePath: fingerprintSourcePath ?? currentStoragePath
+                );
             }
 
             var reporter = new Progress<UpscaleProgress>(p =>
@@ -496,7 +559,32 @@ public class UpscaleTask : BaseTask, IChapterTask
                 // Only an actually validated private prefetched input may skip preprocessing and go
                 // straight to inference; a raw source snapshot (stale/moved prefetch fallback or a
                 // pass-through prefetch) must run the full pipeline so it is preprocessed first.
-                if (inferenceInput is not null)
+                if (spoolAwareUpscaler is not null && spoolContext is not null)
+                {
+                    if (inferenceInput is not null)
+                    {
+                        await spoolAwareUpscaler.UpscalePreprocessedAsync(
+                            inferenceInput,
+                            runStagingPath,
+                            upscalerProfile,
+                            reporter,
+                            spoolContext,
+                            cancellationToken
+                        );
+                    }
+                    else
+                    {
+                        await spoolAwareUpscaler.Upscale(
+                            upscalerInputPath,
+                            runStagingPath,
+                            upscalerProfile,
+                            reporter,
+                            spoolContext,
+                            cancellationToken
+                        );
+                    }
+                }
+                else if (inferenceInput is not null)
                 {
                     await upscaler.UpscalePreprocessedAsync(
                         inferenceInput,
@@ -2268,6 +2356,32 @@ public class UpscaleTask : BaseTask, IChapterTask
 
         public SourceArchiveFingerprint? SourceFingerprint { get; } = fingerprint;
 
+        public IReadOnlyDictionary<string, PreprocessedPageMetadata>? PageMetadata =>
+            inner.PageMetadata;
+
         public void Dispose() => inner.Dispose();
+    }
+
+    /// <summary>
+    ///     Full streaming SHA-256 of a source archive, used as the stable content component of the
+    ///     page-spool identity. The file is opened with rename/delete sharing because a concurrent
+    ///     library rename may move the source path while the run is starting.
+    /// </summary>
+    private static async Task<string> ComputeFileSha256HexAsync(
+        string path,
+        CancellationToken cancellationToken
+    )
+    {
+        await using FileStream stream = new(
+            path,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.ReadWrite | FileShare.Delete,
+            bufferSize: 81920,
+            FileOptions.Asynchronous | FileOptions.SequentialScan
+        );
+        using var sha256 = SHA256.Create();
+        byte[] hash = await sha256.ComputeHashAsync(stream, cancellationToken);
+        return Convert.ToHexStringLower(hash);
     }
 }

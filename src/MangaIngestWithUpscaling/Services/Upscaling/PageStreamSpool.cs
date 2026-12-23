@@ -2,8 +2,11 @@ using System.Collections.Concurrent;
 using System.IO.Compression;
 using MangaIngestWithUpscaling.Shared.Configuration;
 using MangaIngestWithUpscaling.Shared.Constants;
-using MangaIngestWithUpscaling.Shared.Services.FileSystem;
+using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
+using MangaIngestWithUpscaling.Shared.Services.Upscaling.Spool;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 
 namespace MangaIngestWithUpscaling.Services.Upscaling;
@@ -19,14 +22,15 @@ public enum CommitPageResult
 
     /// <summary>
     /// The page cannot be committed into this session: its content identity no longer matches the
-    /// caller's, or the spool was reset and discarded the page's temp file. The page was dropped.
+    /// caller's, or the attempt was sealed or superseded while the page was in flight. The page was
+    /// dropped.
     /// </summary>
     IdentityMismatch,
 
     /// <summary>The session's engine identity differs from the caller's; the page was dropped.</summary>
     EngineMismatch,
 
-    /// <summary>Committing the page would exceed <see cref="PageStreamSpool.MaxTaskBytes"/>.</summary>
+    /// <summary>Committing the page would exceed the per-task spool budget.</summary>
     OverBudget,
 }
 
@@ -50,21 +54,22 @@ public enum ReserveInFlightResult
 }
 
 /// <summary>
-/// Process-local spool of upscaled pages for page-streamed tasks. Pages are written atomically as
-/// they arrive and the final CBZ is assembled from the source archive plus the spooled pages, so a
+/// Spool of upscaled pages for page-streamed tasks, backed by the semi-durable
+/// <see cref="PageSpoolStore"/>. Pages are written atomically as they arrive and journalled on
+/// disk, and the final CBZ is assembled from the source archive plus the spooled pages, so a
 /// dropped connection only loses the in-flight pages and a re-dispatched task resumes at the first
 /// missing page.
 ///
-/// The spool is keyed by a content identity; a task re-dispatched with a different identity (source
-/// or profile changed) has its spool discarded so old and new bytes are never mixed.
+/// Every task's pages live in an on-disk attempt under the stable task key
+/// <c>server-{taskId}</c>, so an attempt whose identity, engine, pipeline fingerprint, source
+/// fingerprint, destination and page set all still match is adopted by the next manifest — across
+/// a server restart included — instead of re-streaming the chapter. A manifest whose content or
+/// engine identity differs gets a fresh attempt beside the old one (which is abandoned, never
+/// deleted mid-flight), and a page produced by a different engine is rejected, so pages from
+/// different engines are never mixed into one chapter.
 ///
-/// The identity covers the source file and the upscaler profile; the worker additionally supplies an
-/// opaque engine identity (its models, resolved backend and build). A manifest whose
-/// content or engine identity differs resets the spool, and a page produced by a different engine is
-/// rejected, so pages from different engines are never mixed into one chapter.
-///
-/// This is the process-local implementation of <see cref="IPageSpoolStore"/>; see that interface for
-/// the single-replica constraint a distributed store would have to remove.
+/// This is the server's <see cref="IPageSpoolStore"/> implementation; see that interface for the
+/// single-replica constraint the store's advisory locks assume.
 /// </summary>
 public sealed class PageStreamSpool : IPageSpoolStore
 {
@@ -75,48 +80,53 @@ public sealed class PageStreamSpool : IPageSpoolStore
     /// unparseable, and it matches the whole-CBZ path's fixed per-archive bound.
     /// </summary>
     public const long MaxTaskBytes = ArchiveSizeLimits.DefaultMaxArchiveBytes;
+
     private readonly ConcurrentDictionary<int, PageStreamSession> _sessions = new();
     private readonly ILogger<PageStreamSpool> _logger;
+    private readonly PageSpoolStore _store;
     private readonly long _maxTaskBytes;
 
     /// <summary>
-    ///     Paths whose sweep failure has already been logged, so the periodic sweep does not repeat the
-    ///     same warning every tick. Bounded by the number of un-deletable paths, which is expected to
-    ///     be small and stable.
+    ///     Source fingerprints per task, so a repeat manifest stats the source instead of re-hashing
+    ///     it. An entry is only reused while its path, size and write time are unchanged.
     /// </summary>
-    private readonly ConcurrentDictionary<string, byte> _warnedSweepFailures = new(
-        StringComparer.Ordinal
-    );
+    private readonly ConcurrentDictionary<int, SourceFingerprintCacheEntry> _sourceFingerprints =
+        new();
 
-    public PageStreamSpool(ILogger<PageStreamSpool> logger, IOptions<UpscalerConfig> config)
+    public PageStreamSpool(
+        ILogger<PageStreamSpool> logger,
+        IOptions<UpscalerConfig> config,
+        PageSpoolStore? store = null
+    )
     {
         _logger = logger;
+        _store = store ?? new PageSpoolStore(config, NullLogger<PageSpoolStore>.Instance);
         _maxTaskBytes =
             config.Value.ResolvedMaxSpoolBytesPerTask > 0
                 ? config.Value.ResolvedMaxSpoolBytesPerTask
                 : MaxTaskBytes;
-
-        // Unique per PageStreamSpool instance (and therefore per process): two app instances, or two
-        // test collections, on one host must not share task directories.
-        SpoolParent = string.IsNullOrWhiteSpace(config.Value.SpoolDirectory)
-            ? Path.Combine(Path.GetTempPath(), "mangaingestwithupscaling", "page_spool")
-            : Path.GetFullPath(config.Value.SpoolDirectory);
-        SpoolRoot = Path.Combine(SpoolParent, $"{Environment.ProcessId}-{Guid.NewGuid():N}");
     }
 
-    public string SpoolRoot { get; }
-
     /// <summary>
-    /// The directory this instance's root lives in, and the shared parent the crashed-root sweep
-    /// scans. Derived from the configured spool directory (not hard-coded to temp), so a configured
-    /// spool location is actually swept.
+    /// The resolved per-task hard byte budget this spool enforces on every attempt, for reporting in
+    /// a manifest's capability-gated spool metrics.
     /// </summary>
-    public string SpoolParent { get; }
+    public long EffectiveMaxTaskBytes => _maxTaskBytes;
+
+    /// <summary>The directory every spool task directory lives under.</summary>
+    public string SpoolParent => _store.SpoolParent;
 
     /// <summary>
-    /// Returns the session for a task, creating it or resetting it when the content identity or the
-    /// engine identity changed. A reset discards the spool so pages produced by different engines are
-    /// never mixed into one chapter.
+    ///     The stable spool task key for a task id. The key survives a server restart, which is what
+    ///     lets the next process adopt the task's on-disk attempt instead of re-streaming it.
+    /// </summary>
+    public static string TaskKey(int taskId) => $"server-{taskId}";
+
+    /// <summary>
+    /// Returns the session for a task, creating it or opening a fresh attempt when the identity,
+    /// engine or page set changed. Legacy shape without source descriptors: the attempt is keyed by
+    /// placeholder page descriptors, so real chapters should use
+    /// <see cref="GetOrCreateSessionAsync"/>.
     /// </summary>
     public PageStreamSession GetOrCreateSession(
         int taskId,
@@ -125,106 +135,155 @@ public sealed class PageStreamSpool : IPageSpoolStore
         int pageCount
     )
     {
-        while (true)
+        var placeholders = new List<SpoolPageDescriptor>(pageCount);
+        for (int index = 0; index < pageCount; index++)
         {
-            PageStreamSession session = _sessions.GetOrAdd(taskId, _ =>
-                NewSession(taskId, identity, engineIdentity, pageCount)
-            );
-
-            string? discardedDirectory = null;
-            lock (session.Gate)
-            {
-                if (session.Finalized)
-                {
-                    // A concurrent Remove/SweepStale finalized this instance after GetOrAdd read it:
-                    // its directory is gone, so replace it with a fresh session rather than hand back
-                    // a dead one (BeginPageWrite would otherwise recreate the deleted directory).
-                    var replacement = NewSession(taskId, identity, engineIdentity, pageCount);
-                    if (_sessions.TryUpdate(taskId, replacement, session))
-                    {
-                        return replacement;
-                    }
-
-                    continue;
-                }
-
-                if (session.Identity != identity || session.EngineIdentity != engineIdentity)
-                {
-                    if (session.Assembling)
-                    {
-                        // A finalize/assembly is in progress. Resetting now would delete the spool out
-                        // from under the finalizer, which would then commit a superseded identity's
-                        // results. Leave the session alone: the caller sees the old identity and
-                        // restarts its worker, and once assembly finishes (and removes the session) a
-                        // later manifest creates a fresh one.
-                        session.LastTouchedUtc = DateTime.UtcNow;
-                        return session;
-                    }
-
-                    _logger.LogInformation(
-                        "Page spool identity changed for task {TaskId} (content or engine); discarding {Count} spooled page(s).",
-                        taskId,
-                        session.Completed.Count
-                    );
-                    // A fresh directory per reset: the discarded session's directory is unique, so a
-                    // stale finalizer deleting it can never wipe the new session's files.
-                    discardedDirectory = session.Reset(
-                        identity,
-                        engineIdentity,
-                        pageCount,
-                        NewSessionDirectory(taskId)
-                    );
-                }
-                else
-                {
-                    session.PageCount = pageCount;
-                }
-
-                session.LastTouchedUtc = DateTime.UtcNow;
-                TouchRoot();
-            }
-
-            if (discardedDirectory is not null)
-            {
-                // Delete off the session gate: the recursive delete can be many gigabytes, and holding
-                // the gate across it would wedge every page RPC for this task behind it. The directory
-                // is unique and unreferenced, so deleting it later is safe.
-                string directory = discardedDirectory;
-                _ = Task.Run(() => DeleteDirectory(directory));
-            }
-
-            return session;
+            string name = $"page_{index:D5}.bin";
+            placeholders.Add(new SpoolPageDescriptor(index, name, name));
         }
+
+        return OpenSession(
+            taskId,
+            identity,
+            engineIdentity,
+            placeholders,
+            sourcePath: null,
+            destinationIdentity: null,
+            sourceFingerprint: string.Empty
+        );
     }
 
-    private PageStreamSession NewSession(
+    /// <summary>
+    /// Returns the session for a task, opening or adopting the on-disk attempt for its pipeline: an
+    /// existing attempt whose identity, engine, pipeline fingerprint, source fingerprint,
+    /// destination and page set all match is adopted (its committed pages survive a restart), and
+    /// anything else gets a fresh attempt beside the abandoned one. Attempts locked by another
+    /// owner raise <see cref="PageSpoolContentionException"/> and an over-limit spool raises
+    /// <see cref="PageSpoolCapacityException"/>; both are retryable and must never be answered by
+    /// deleting the competing attempt.
+    /// </summary>
+    public async Task<PageStreamSession> GetOrCreateSessionAsync(
         int taskId,
         string identity,
         string engineIdentity,
-        int pageCount
-    ) => new(taskId, identity, engineIdentity, pageCount, NewSessionDirectory(taskId));
-
-    /// <summary>
-    /// A directory unique to one session instance, so deleting a removed or swept session can never
-    /// wipe a freshly created session for the same task id.
-    /// </summary>
-    private string NewSessionDirectory(int taskId) =>
-        Path.Combine(SpoolRoot, $"{taskId}_{Guid.NewGuid():N}");
-
-    /// <summary>
-    ///     Refreshes the spool root's timestamp, which is what another instance's sweep judges liveness
-    ///     by. Session activity is tracked in memory, so without this a replica sharing the temp
-    ///     directory could take a chapter that is still streaming for idle and reclaim its pages.
-    /// </summary>
-    private void TouchRoot()
+        IReadOnlyList<SpoolPageDescriptor> pages,
+        string sourcePath,
+        string? destinationIdentity,
+        CancellationToken cancellationToken = default
+    )
     {
-        try
+        string sourceFingerprint = await GetSourceFingerprintAsync(
+            taskId,
+            sourcePath,
+            cancellationToken
+        );
+        return OpenSession(
+            taskId,
+            identity,
+            engineIdentity,
+            pages,
+            sourcePath,
+            destinationIdentity,
+            sourceFingerprint
+        );
+    }
+
+    /// <summary>
+    /// Opens (or adopts) the attempt for the request and reconciles it with the in-memory session
+    /// map. The store call happens before the session map is touched, so a rejected open (contention,
+    /// capacity, shutdown) never leaves a half-replaced session behind.
+    /// </summary>
+    private PageStreamSession OpenSession(
+        int taskId,
+        string identity,
+        string engineIdentity,
+        IReadOnlyList<SpoolPageDescriptor> pages,
+        string? sourcePath,
+        string? destinationIdentity,
+        string sourceFingerprint
+    )
+    {
+        PageSpoolOpenRequest request = new(
+            TaskKey(taskId),
+            taskId,
+            identity,
+            engineIdentity,
+            PageSpoolPipelineFingerprint.Compute(identity, engineIdentity, pages),
+            sourceFingerprint,
+            destinationIdentity,
+            [
+                .. pages.Select(p => new PageSpoolPageDescriptor(
+                    p.Index,
+                    p.SourceName,
+                    p.OutputName
+                )),
+            ],
+            _maxTaskBytes,
+            sourcePath
+        );
+
+        while (true)
         {
-            File.SetLastWriteTimeUtc(SpoolRoot, DateTime.UtcNow);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogDebug(ex, "Failed to refresh the page spool root timestamp.");
+            PageStreamSession? existing = TryGetSession(taskId);
+            if (existing is not null)
+            {
+                lock (existing.Gate)
+                {
+                    if (!existing.Finalized && existing.Assembling)
+                    {
+                        // An assembly in progress owns the attempt: resetting now would abandon the
+                        // spool out from under the finalizer, which would then commit a superseded
+                        // identity's results. Leave the session alone: the caller sees the old
+                        // identity and restarts its worker, and once assembly finishes (and the
+                        // session is sealed) a later manifest opens a fresh attempt.
+                        existing.LastTouchedUtc = DateTime.UtcNow;
+                        return existing;
+                    }
+                }
+            }
+
+            PageSpoolAttempt attempt = _store.OpenOrAdopt(request);
+
+            if (existing is not null)
+            {
+                lock (existing.Gate)
+                {
+                    if (!existing.Finalized && ReferenceEquals(existing.Attempt, attempt))
+                    {
+                        // The opened attempt is the one this session already wraps: the pipeline is
+                        // unchanged, so reuse the session instead of churning instances.
+                        existing.PageCount = pages.Count;
+                        existing.LastTouchedUtc = DateTime.UtcNow;
+                        return existing;
+                    }
+                }
+            }
+
+            PageStreamSession session = new(taskId, identity, engineIdentity, pages.Count, attempt);
+            if (existing is null)
+            {
+                if (_sessions.TryAdd(taskId, session))
+                {
+                    return session;
+                }
+
+                // Another manifest won the race to insert; re-evaluate against its session.
+                continue;
+            }
+
+            // The identity, engine or pipeline changed, or the old session was finalized under us:
+            // the store already abandoned the old attempt, so replace the session instance. Callers
+            // still holding the old one see Finalized and restart against the new attempt.
+            lock (existing.Gate)
+            {
+                existing.Finalized = true;
+                existing.LastTouchedUtc = DateTime.UtcNow;
+            }
+
+            if (_sessions.TryUpdate(taskId, session, existing))
+            {
+                return session;
+            }
         }
     }
 
@@ -240,13 +299,13 @@ public sealed class PageStreamSpool : IPageSpoolStore
     {
         lock (session.Gate)
         {
-            return session.Completed.ToArray();
+            return session.Attempt.Completed.ToArray();
         }
     }
 
     /// <summary>
     /// Writes one page atomically and records it as completed. Idempotent: re-uploading a page
-    /// replaces it.
+    /// replaces it, and re-uploading identical bytes is a no-op the store reports as a duplicate.
     /// </summary>
     public async Task WritePageAsync(
         PageStreamSession session,
@@ -267,8 +326,8 @@ public sealed class PageStreamSpool : IPageSpoolStore
         }
         catch
         {
-            // A cancelled or failed copy leaves the temp file behind, and the page was never committed,
-            // so nothing else can reach it.
+            // A cancelled or failed copy leaves the temp file behind, and the page was never
+            // committed, so nothing else can reach it.
             DeleteTempFile(temp);
             throw;
         }
@@ -277,7 +336,7 @@ public sealed class PageStreamSpool : IPageSpoolStore
     /// <summary>
     /// Opens a unique temp file for a page so a caller can stream bytes straight to disk instead of
     /// buffering the whole page in memory. The page is only recorded as done once
-    /// <see cref="CommitPage"/> moves the temp file into place.
+    /// <see cref="TryCommitPage"/> moves the temp file into place.
     /// </summary>
     public FileStream BeginPageWrite(PageStreamSession session, int pageIndex, out string tempPath)
     {
@@ -285,44 +344,44 @@ public sealed class PageStreamSpool : IPageSpoolStore
         {
             if (session.Finalized)
             {
-                // The session was detached/swept after the caller resolved it; refuse rather than
-                // recreate the deleted directory (which would leak an empty orphan dir that the
-                // parent-only sweep never reclaims).
+                // The session was sealed/swept after the caller resolved it; refuse rather than
+                // write into an attempt that is no longer this task's.
                 throw new PageStreamRestartException(
                     $"The page spool for task {session.TaskId} was finalized; restart the chapter.",
                     resetSpool: true
                 );
             }
 
-            // Build the path and open the temp file under the gate: a concurrent Reset/Detach can
-            // delete the session directory, which would otherwise turn a clean identity rejection into
-            // an unhandled DirectoryNotFoundException.
-            // Owner-only at creation: the root and the session directory both hold private page
-            // bytes, and Directory.CreateDirectory would honour the process umask (typically 022,
-            // i.e. world-readable).
-            DirectoryPermissions.CreateDirectoryRestricted(SpoolRoot, _logger);
-            DirectoryPermissions.CreateDirectoryRestricted(session.Directory, _logger);
-            string path = session.PagePath(pageIndex);
-            // Unique per write so two workers racing on the same page cannot corrupt each other's temp.
-            tempPath = $"{path}.{Guid.NewGuid():N}.tmp";
-            return new FileStream(
-                tempPath,
-                FileMode.Create,
-                FileAccess.Write,
-                FileShare.None,
-                81920,
-                FileOptions.Asynchronous
-            );
+            try
+            {
+                return _store.BeginPageWrite(session.Attempt, pageIndex, out tempPath);
+            }
+            catch (PageSpoolException ex)
+            {
+                // The attempt was closed or superseded between the manifest and this write (an
+                // identity churn, a shutdown, a replacement attempt): restart rather than surface
+                // an opaque storage error.
+                tempPath = string.Empty;
+                _logger.LogDebug(
+                    ex,
+                    "Page spool attempt for task {TaskId} is no longer active.",
+                    session.TaskId
+                );
+                throw new PageStreamRestartException(
+                    $"The spool attempt for task {session.TaskId} is no longer active; restart the chapter.",
+                    resetSpool: true
+                );
+            }
         }
     }
 
     /// <summary>
     /// Atomically moves a completed page into place and records it as done, but only while the
     /// session still holds <paramref name="expectedIdentity"/> and
-    /// <paramref name="expectedEngineIdentity"/>. A session reset by a concurrent manifest (content
-    /// or engine changed) is stale, so the page is dropped instead of being mixed into the new
-    /// chapter. The per-task byte budget is checked here, under the gate, so two concurrent uploads
-    /// cannot jointly exceed it.
+    /// <paramref name="expectedEngineIdentity"/>. A session replaced by a concurrent manifest
+    /// (content or engine changed) is stale, so the page is dropped instead of being mixed into the
+    /// new chapter. The per-task byte budget is enforced by the store against the temp file's real
+    /// bytes; <paramref name="size"/> is the caller's declared total and is advisory only.
     /// </summary>
     public CommitPageResult TryCommitPage(
         PageStreamSession session,
@@ -335,8 +394,8 @@ public sealed class PageStreamSpool : IPageSpoolStore
     {
         lock (session.Gate)
         {
-            // A removed/finalized session is terminal; committing into it would recreate the
-            // directory that Remove just deleted.
+            // A sealed/swept session is terminal; committing into it would write into an attempt
+            // that is no longer this task's.
             if (session.Finalized)
             {
                 return CommitPageResult.IdentityMismatch;
@@ -358,55 +417,75 @@ public sealed class PageStreamSpool : IPageSpoolStore
                 return CommitPageResult.EngineMismatch;
             }
 
-            // The temp file sits in the directory this session had when the page was opened, and any
-            // reset deletes that directory — including a reset that lands back on this same identity,
-            // which passes the checks above with a temp file that no longer exists. Drop such a stale
-            // page here instead of letting File.Move throw out of the commit.
+            // The temp file sits in the attempt directory the page was opened under; an attempt
+            // replaced since then may have taken that directory with it. Drop such a stale page here
+            // instead of letting the store's move throw out of the commit.
             if (!File.Exists(tempPath))
             {
                 return CommitPageResult.IdentityMismatch;
             }
 
-            // Re-uploading a page replaces its bytes; adjust by the delta so legitimate retries do
-            // not spuriously trip the per-task budget.
-            long previous = session.PageSizes.TryGetValue(pageIndex, out long prev) ? prev : 0;
-            if (session.TotalBytes - previous + size > _maxTaskBytes)
-            {
-                return CommitPageResult.OverBudget;
-            }
-
+            PageSpoolCommitResult result;
             try
             {
-                File.Move(tempPath, session.PagePath(pageIndex), overwrite: true);
+                result = _store.CommitPage(session.Attempt, pageIndex, tempPath, _maxTaskBytes);
             }
-            catch (Exception ex) when (ex is DirectoryNotFoundException or FileNotFoundException)
+            catch (Exception ex)
+                when (ex
+                        is PageSpoolException
+                            or DirectoryNotFoundException
+                            or FileNotFoundException
+                )
             {
-                // A concurrent identity reset deleted this session's directory (and the temp file in
-                // it) between the existence check above and the move; the page is stale, drop it.
+                // The attempt was closed under us (identity churn, shutdown) or its directory
+                // vanished mid-commit: the page is stale, drop it. A disk-full or other storage
+                // IOException is left to propagate as a transient failure instead of being reported
+                // as a content change the worker would retry by re-streaming.
+                _logger.LogDebug(
+                    ex,
+                    "Failed to commit page {PageIndex} for task {TaskId}.",
+                    pageIndex,
+                    session.TaskId
+                );
+                DeleteTempFile(tempPath);
                 return CommitPageResult.IdentityMismatch;
             }
 
-            session.Completed.Add(pageIndex);
-            session.PageSizes[pageIndex] = size;
-            session.TotalBytes += size - previous;
-            session.LastTouchedUtc = DateTime.UtcNow;
-            TouchRoot();
-            return CommitPageResult.Committed;
+            switch (result)
+            {
+                case PageSpoolCommitResult.Committed:
+                    session.LastTouchedUtc = DateTime.UtcNow;
+                    return CommitPageResult.Committed;
+
+                case PageSpoolCommitResult.Duplicate:
+                    // A byte-identical re-upload: the page is already durable and the store already
+                    // removed the temp (it carried no new bytes); deleting here is harmless. The
+                    // upload is idempotent.
+                    DeleteTempFile(tempPath);
+                    session.LastTouchedUtc = DateTime.UtcNow;
+                    return CommitPageResult.Committed;
+
+                case PageSpoolCommitResult.OverBudget:
+                case PageSpoolCommitResult.CapacityExceeded:
+                    // The store leaves an over-budget temp for the caller to delete.
+                    DeleteTempFile(tempPath);
+                    return CommitPageResult.OverBudget;
+
+                default:
+                    // IdentityMismatch / AttemptClosed: the page no longer belongs to this attempt.
+                    DeleteTempFile(tempPath);
+                    return CommitPageResult.IdentityMismatch;
+            }
         }
     }
 
     /// <summary>Atomically moves a completed page into place and records it as done.</summary>
     public void CommitPage(PageStreamSession session, int pageIndex, string tempPath)
     {
-        // Read the size defensively: a reset may delete the temp file between the caller creating it
-        // and this call, and reading FileInfo.Length would otherwise throw FileNotFoundException out
-        // of the public API instead of yielding TryCommitPage's clean IdentityMismatch drop.
-        long size;
-        try
-        {
-            size = new FileInfo(tempPath).Length;
-        }
-        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        // A concurrent reset/removal can take the temp file with it; treat that as the clean drop
+        // TryCommitPage would have produced rather than throwing a FileNotFound out of the public
+        // API.
+        if (!File.Exists(tempPath))
         {
             DeleteTempFile(tempPath);
             return;
@@ -417,13 +496,11 @@ public sealed class PageStreamSpool : IPageSpoolStore
             session.Identity,
             session.EngineIdentity,
             pageIndex,
-            tempPath,
-            size
+            tempPath
         );
         if (result != CommitPageResult.Committed)
         {
             DeleteTempFile(tempPath);
-
             throw new InvalidOperationException(
                 $"Failed to commit page {pageIndex} for task {session.TaskId}: {result}."
             );
@@ -439,7 +516,7 @@ public sealed class PageStreamSpool : IPageSpoolStore
         }
         catch (Exception ex)
         {
-            // The session directory may already have been reclaimed, taking the temp file with it.
+            // The attempt directory may already have been reclaimed, taking the temp file with it.
             _logger.LogDebug(ex, "Failed to delete uncommitted page temp file {Temp}.", tempPath);
         }
     }
@@ -449,7 +526,7 @@ public sealed class PageStreamSpool : IPageSpoolStore
     {
         lock (session.Gate)
         {
-            return session.TotalBytes;
+            return session.Attempt.TotalBytes;
         }
     }
 
@@ -461,33 +538,33 @@ public sealed class PageStreamSpool : IPageSpoolStore
     {
         lock (session.Gate)
         {
-            long total = 0;
-            foreach (int index in session.Completed.ToArray())
+            foreach (int index in session.Attempt.Completed.ToArray())
             {
-                if (File.Exists(session.PagePath(index)))
+                if (File.Exists(session.Attempt.PagePath(index)))
                 {
-                    total += session.PageSizes.TryGetValue(index, out long size) ? size : 0;
                     continue;
                 }
 
-                session.Completed.Remove(index);
-                session.PageSizes.Remove(index);
+                session.Attempt.Completed.Remove(index);
+                session.Attempt.PageSizes.Remove(index);
             }
 
-            session.TotalBytes = total;
+            // The attempt's own total is internal to the spool core; the public helper recomputes
+            // it from the remaining page sizes under the attempt commit gate.
+            session.Attempt.RecalculateTotalBytes();
         }
     }
 
     /// <summary>
-    /// Reserves in-flight bytes for a page that is still streaming, so many concurrent uploads
-    /// cannot each write up to <c>MaxPageBytes</c> to temp before any committed-byte check runs.
-    /// Returns <see cref="ReserveInFlightResult.OverBudget"/> when the committed total plus this
-    /// page alone exceeds <see cref="MaxTaskBytes"/> (deterministic), and
-    /// <see cref="ReserveInFlightResult.TransientlyFull"/> when only peers' in-flight reservations
-    /// push it over (retryable). A re-upload of a page that is already committed is measured against
-    /// the bytes it replaces. The returned <paramref name="generation"/> must be passed to
-    /// <see cref="ReleaseInFlight"/> so a reservation made under an identity that was since reset
-    /// cannot corrupt the new identity's accounting.
+    ///     Reserves in-flight bytes for a page that is still streaming, so many concurrent uploads
+    ///     cannot each write up to <c>MaxPageBytes</c> to temp before any committed-byte check runs.
+    ///     Returns <see cref="ReserveInFlightResult.OverBudget"/> when the committed total plus this
+    ///     page alone exceeds the per-task budget (deterministic), and
+    ///     <see cref="ReserveInFlightResult.TransientlyFull"/> when only peers' in-flight reservations
+    ///     push it over (retryable). A re-upload of a page that is already committed is measured against
+    ///     the bytes it replaces. Accounting is per session instance, so a replaced session's
+    ///     reservation is isolated from its replacement; <paramref name="generation"/> is an opaque
+    ///     compatibility token (currently zero) passed back to <see cref="ReleaseInFlight"/>.
     /// </summary>
     public ReserveInFlightResult TryReserveInFlight(
         PageStreamSession session,
@@ -498,11 +575,11 @@ public sealed class PageStreamSpool : IPageSpoolStore
     {
         lock (session.Gate)
         {
-            generation = session.Generation;
+            generation = 0;
             // A re-upload replaces the page's committed bytes, so account for the replaced page
             // rather than double-counting it against the budget.
-            long previous = session.PageSizes.TryGetValue(pageIndex, out long prev) ? prev : 0;
-            long committedAfter = session.TotalBytes - previous + bytes;
+            long previous = session.Attempt.PageSizes.GetValueOrDefault(pageIndex);
+            long committedAfter = session.Attempt.TotalBytes - previous + bytes;
             if (committedAfter > _maxTaskBytes)
             {
                 // The page does not fit the committed total even with zero in-flight reservations,
@@ -510,13 +587,12 @@ public sealed class PageStreamSpool : IPageSpoolStore
                 return ReserveInFlightResult.OverBudget;
             }
 
-            if (committedAfter + session.InFlightByGeneration.Values.Sum() > _maxTaskBytes)
+            if (committedAfter + session.InFlightBytes > _maxTaskBytes)
             {
                 return ReserveInFlightResult.TransientlyFull;
             }
 
-            session.InFlightByGeneration[generation] =
-                session.InFlightByGeneration.GetValueOrDefault(generation) + bytes;
+            session.InFlightBytes += bytes;
             return ReserveInFlightResult.Reserved;
         }
     }
@@ -526,22 +602,10 @@ public sealed class PageStreamSpool : IPageSpoolStore
     {
         lock (session.Gate)
         {
-            // A reset (identity change) already discarded the reservation; releasing it here would
-            // subtract from the new identity's in-flight accounting.
-            if (!session.InFlightByGeneration.TryGetValue(generation, out long reserved))
-            {
-                return;
-            }
-
-            long remaining = reserved - bytes;
-            if (remaining > 0)
-            {
-                session.InFlightByGeneration[generation] = remaining;
-            }
-            else
-            {
-                session.InFlightByGeneration.Remove(generation);
-            }
+            // Reservations belong to this session instance; a superseded session has its own
+            // accounting, so releasing its reservation cannot touch the replacement.
+            long remaining = session.InFlightBytes - bytes;
+            session.InFlightBytes = remaining > 0 ? remaining : 0;
         }
     }
 
@@ -549,7 +613,7 @@ public sealed class PageStreamSpool : IPageSpoolStore
     {
         lock (session.Gate)
         {
-            return session.PageCount > 0 && session.Completed.Count >= session.PageCount;
+            return session.PageCount > 0 && session.Attempt.Completed.Count >= session.PageCount;
         }
     }
 
@@ -569,8 +633,8 @@ public sealed class PageStreamSpool : IPageSpoolStore
 
     public bool TryBeginAssembly(PageStreamSession session)
     {
-        // Read the identity under the gate: reading it outside could race a Reset that changes it
-        // between the read and the check.
+        // Read the identity under the gate: reading it outside could race a replacement that
+        // changes it between the read and the check.
         lock (session.Gate)
         {
             return TryBeginAssemblyLocked(session, session.Identity);
@@ -593,8 +657,9 @@ public sealed class PageStreamSpool : IPageSpoolStore
     }
 
     /// <summary>
-    /// True once the session has been finalized (removed or swept). A caller that held the session
-    /// across a concurrent finalize must restart rather than report the discarded chapter as done.
+    /// True once the session has been finalized (replaced, sealed or swept). A caller that held the
+    /// session across a concurrent finalize must restart rather than report the discarded chapter
+    /// as done.
     /// </summary>
     public bool IsFinalized(PageStreamSession session)
     {
@@ -626,13 +691,29 @@ public sealed class PageStreamSpool : IPageSpoolStore
     )
     {
         // Hold the session gate for the whole read so a concurrent manifest that changes the
-        // identity cannot Reset (delete) the spool out from under the assembler, and re-validate the
-        // identity under the gate: TryBeginAssembly ran earlier and released the gate, so a Reset in
-        // between could otherwise mix two identities' page bytes into one archive.
+        // identity cannot replace the attempt out from under the assembler, and re-validate the
+        // identity under the gate: TryBeginAssembly ran earlier and released the gate, so a
+        // replacement in between could otherwise mix two identities' page bytes into one archive.
         lock (session.Gate)
         {
             EnsureAssemblyIdentity(session, expectedIdentity);
-            AssembleCore(session, sourcePath, pages, destinationPath);
+            PageSpoolArchiveAssembler.Assemble(
+                sourcePath,
+                [
+                    .. pages.Select(p => new PageSpoolPageDescriptor(
+                        p.Index,
+                        p.SourceName,
+                        p.OutputName
+                    )),
+                ],
+                index => session.Attempt.PagePath(index),
+                destinationPath,
+                ArchiveSizeLimits.MaxEntryBytes,
+                _maxTaskBytes,
+                // The server pre-counts the committed page total, so the assembler must not add the
+                // copied page bytes again (that would charge every page twice against the ceiling).
+                precomputedPageBytes: session.Attempt.TotalBytes
+            );
         }
     }
 
@@ -654,147 +735,6 @@ public sealed class PageStreamSpool : IPageSpoolStore
         }
     }
 
-    private void AssembleCore(
-        PageStreamSession session,
-        string sourcePath,
-        IReadOnlyList<SpoolPageDescriptor> pages,
-        string destinationPath
-    )
-    {
-        var bySource = new Dictionary<string, SpoolPageDescriptor>(StringComparer.Ordinal);
-        foreach (SpoolPageDescriptor page in pages)
-        {
-            bySource.TryAdd(page.SourceName, page);
-        }
-
-        string? destinationDirectory = Path.GetDirectoryName(destinationPath);
-        if (destinationDirectory is not null)
-        {
-            Directory.CreateDirectory(destinationDirectory);
-        }
-
-        using ZipArchive source = ZipFile.OpenRead(sourcePath);
-
-        // Guard against a source archive that changed since the descriptors were resolved (e.g. an
-        // equal-size/mtime edit): assembling a different image set would silently mix stale spooled
-        // bytes with new un-upscaled pages.
-        var archiveImages = new HashSet<string>(StringComparer.Ordinal);
-        foreach (ZipArchiveEntry entry in source.Entries)
-        {
-            if (
-                !string.IsNullOrEmpty(entry.Name)
-                && ImageConstants.IsSupportedImageExtension(Path.GetExtension(entry.FullName))
-                && ArchiveEntryNameGuard.IsSafeEntryName(entry.FullName)
-            )
-            {
-                archiveImages.Add(entry.FullName);
-            }
-        }
-
-        if (!archiveImages.SetEquals(bySource.Keys))
-        {
-            throw new PageStreamRestartException(
-                $"The source archive for task {session.TaskId} no longer matches the resolved pages; restart the chapter.",
-                resetSpool: true
-            );
-        }
-
-        using ZipArchive output = ZipFile.Open(destinationPath, ZipArchiveMode.Create);
-
-        // A malformed archive can repeat an entry name; the first occurrence wins, matching
-        // BuildPageDescriptors and GetPages, so a duplicate is skipped here instead of colliding.
-        var handledSources = new HashSet<string>(StringComparer.Ordinal);
-        var written = new HashSet<string>(StringComparer.Ordinal);
-
-        // Decompressed bytes already written to the output archive: the spooled pages' committed
-        // total (which the upload path already bounds by the same per-task budget) plus the
-        // pass-through entries copied below. Counting both against one ceiling matches the local
-        // whole-CBZ path, which bounds the archive it writes as a single total.
-        long archiveBytes = session.TotalBytes;
-
-        // Non-page entries first (ComicInfo.xml and friends) in the source's own order, then the pages
-        // in page-index order — exactly what the whole-CBZ writer does, because the two paths must
-        // agree on the archive they produce. The page order is the one the manifest assigned
-        // (natural-sorted): iterating the source archive for the pages instead would give a source
-        // whose zip order is 10.png before 2.png a different physical page order from the other path,
-        // and a reader uses the archive's physical order, so that is content, not bookkeeping.
-        foreach (ZipArchiveEntry entry in source.Entries)
-        {
-            // Skip directory entries (zip stores them with an empty name).
-            if (string.IsNullOrEmpty(entry.Name))
-            {
-                continue;
-            }
-
-            if (!handledSources.Add(entry.FullName))
-            {
-                continue;
-            }
-
-            // A page; it is written below, in index order.
-            if (bySource.ContainsKey(entry.FullName))
-            {
-                continue;
-            }
-
-            // Do not propagate a parent-traversing name into the output archive.
-            if (!ArchiveEntryNameGuard.IsSafeEntryName(entry.FullName))
-            {
-                continue;
-            }
-
-            ZipArchiveEntry outputEntry = output.CreateEntry(entry.FullName);
-            using Stream input = entry.Open();
-            using Stream target = outputEntry.Open();
-            // Bounded per entry and per archive: a crafted non-image entry must not fill the disk or
-            // blow up memory while the archive is assembled. The per-archive ceiling reuses the
-            // per-task spool budget, so the existing MaxSpoolBytesPerTask setting also bounds the
-            // pass-through bytes.
-            archiveBytes += ArchiveEntryCopier.CopyWithLimits(
-                input,
-                target,
-                ArchiveSizeLimits.MaxEntryBytes,
-                _maxTaskBytes,
-                archiveBytes,
-                entry.FullName
-            );
-        }
-
-        foreach (
-            (string sourceName, SpoolPageDescriptor page) in bySource.OrderBy(kv => kv.Value.Index)
-        )
-        {
-            // A page whose source name could escape the archive is not carried into the output; the
-            // pass-through loop above applies the same guard.
-            if (!ArchiveEntryNameGuard.IsSafeEntryName(sourceName))
-            {
-                continue;
-            }
-
-            string pagePath = session.PagePath(page.Index);
-            if (!File.Exists(pagePath))
-            {
-                throw new PageStreamRestartException(
-                    $"Spooled page {page.Index} for task {session.TaskId} is missing."
-                );
-            }
-
-            // BuildPageDescriptors disambiguates distinct sources, so this only fires if that
-            // invariant is ever broken; fail loudly rather than silently dropping a page.
-            if (!written.Add(page.OutputName))
-            {
-                throw new InvalidOperationException(
-                    $"Two pages of task {session.TaskId} resolve to the same output name '{page.OutputName}'."
-                );
-            }
-
-            ZipArchiveEntry outputEntry = output.CreateEntry(page.OutputName);
-            using Stream input = File.OpenRead(pagePath);
-            using Stream target = outputEntry.Open();
-            input.CopyTo(target);
-        }
-    }
-
     /// <summary>
     /// Builds a CBZ containing only the spooled pages, named by their output names. Used for
     /// repair, where the result is merged into the existing upscaled chapter rather than replacing
@@ -807,8 +747,8 @@ public sealed class PageStreamSpool : IPageSpoolStore
         string destinationPath
     )
     {
-        // See Assemble: keep a concurrent Reset from deleting the spool mid-read, and re-validate the
-        // identity under the gate.
+        // See Assemble: keep a concurrent replacement from deleting the spool mid-read, and
+        // re-validate the identity under the gate.
         lock (session.Gate)
         {
             EnsureAssemblyIdentity(session, expectedIdentity);
@@ -816,7 +756,7 @@ public sealed class PageStreamSpool : IPageSpoolStore
         }
     }
 
-    private void AssemblePagesOnlyCore(
+    private static void AssemblePagesOnlyCore(
         PageStreamSession session,
         IReadOnlyList<SpoolPageDescriptor> pages,
         string destinationPath
@@ -833,7 +773,7 @@ public sealed class PageStreamSpool : IPageSpoolStore
         using ZipArchive output = ZipFile.Open(destinationPath, ZipArchiveMode.Create);
         foreach (SpoolPageDescriptor page in pages)
         {
-            string pagePath = session.PagePath(page.Index);
+            string pagePath = session.Attempt.PagePath(page.Index);
             if (!File.Exists(pagePath))
             {
                 throw new PageStreamRestartException(
@@ -849,44 +789,99 @@ public sealed class PageStreamSpool : IPageSpoolStore
     }
 
     /// <summary>
-    /// Removes a session from the spool and finalizes it (cheap, in-memory), returning its directory
-    /// for the caller to delete. The recursive delete can be many gigabytes, so a caller on a hot path
-    /// should schedule <see cref="DeleteDirectory"/> rather than block on it.
+    ///     Removes a session from the spool and finalizes it (cheap, in-memory), closing its attempt
+    ///     and returning its directory for the caller to delete. The recursive delete can be many
+    ///     gigabytes, so a caller on a hot path should schedule <see cref="DeleteDirectory"/> rather
+    ///     than block on it. Prefer <see cref="SealSession"/>, which keeps the directory for the sweep.
     /// </summary>
     public string? Detach(int taskId)
     {
-        if (_sessions.TryRemove(taskId, out PageStreamSession? session))
+        PageStreamSession? session = TryGetSession(taskId);
+        if (session is null || !TryFinalizeSession(session, PageSpoolState.Abandoned))
         {
-            lock (session.Gate)
-            {
-                // Terminal under the gate: a concurrent TryBeginAssembly must not re-run assembly on
-                // a session whose directory is being deleted.
-                session.Finalized = true;
-                return session.Directory;
-            }
+            return null;
         }
 
-        return null;
+        return session.Directory;
     }
 
     /// <summary>
-    /// Detaches one specific session (compare-and-remove), so a concurrent manifest that replaced the
-    /// task's session with a fresh one is not detached by mistake. Returns the directory to delete,
-    /// or null when this instance is no longer the task's current session.
+    /// Detaches one specific session (compare-and-remove), so a concurrent manifest that replaced
+    /// the task's session with a fresh one is not detached by mistake. Returns the directory to
+    /// delete, or null when this instance is no longer the task's current session.
     /// </summary>
     public string? Detach(PageStreamSession session)
     {
-        if (_sessions.TryRemove(new KeyValuePair<int, PageStreamSession>(session.TaskId, session)))
+        if (!TryFinalizeSession(session, PageSpoolState.Abandoned))
         {
-            lock (session.Gate)
-            {
-                session.Finalized = true;
-                return session.Directory;
-            }
+            return null;
         }
 
-        return null;
+        return session.Directory;
     }
+
+    /// <summary>
+    /// Finalizes one specific session under its gate. The session is marked finalized and its held
+    /// attempt is detached from the store before the session is compare-and-removed from the map, so
+    /// a concurrent manifest either still observes the session (and, once it takes the gate, sees
+    /// <see cref="PageStreamSession.Finalized"/>) or observes none and opens through the store,
+    /// where the attempt is already detached and therefore seen as locked or terminal rather than
+    /// handed back as the held handle this finalization is about to close. When
+    /// <paramref name="closeState"/> is given, the detached attempt is closed — recording its
+    /// terminal STATE and releasing its lock — under this same gate, so a concurrent finalizer that
+    /// waits on the gate observes the closed attempt and its STATE, not a close still pending off
+    /// the gate. Returns false when another owner already finalized the session.
+    /// </summary>
+    private bool TryFinalizeSession(PageStreamSession session, PageSpoolState? closeState = null)
+    {
+        lock (session.Gate)
+        {
+            if (session.Finalized)
+            {
+                return false;
+            }
+
+            session.Finalized = true;
+            _store.DetachAttempt(session.Attempt);
+            // The attempt is detached before the session leaves the map, so a manifest that sees no
+            // session can no longer obtain the held handle. The compare-and-remove still guards
+            // against a concurrent replacement; if it no longer matches, the session is already
+            // unobservable and the caller still closes the detached attempt.
+            _sessions.TryRemove(new KeyValuePair<int, PageStreamSession>(session.TaskId, session));
+            AfterSessionRemovedForTests?.Invoke();
+            // Close while still holding the gate (after the post-removal window): a racing caller
+            // that finds the session finalized only gets the gate once the STATE write and lock
+            // release are done, so it never returns to a worker before the terminal state is on
+            // disk. Keep the attempt lock held until after the window so a manifest sees contention
+            // rather than wrapping the handle being closed.
+            if (closeState is { } state)
+            {
+                // Hook in place of the real close, under the session gate as production does, so a
+                // test can hold one finalizer inside CloseAttempt and prove a concurrent finalizer
+                // waits on the gate and observes the closed attempt/STATE rather than racing it.
+                if (CloseAttemptForTests is { } closeAttemptForTests)
+                {
+                    closeAttemptForTests(session.Attempt, state);
+                }
+                else
+                {
+                    _store.CloseAttempt(session.Attempt, state);
+                }
+            }
+
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Seals one specific session (compare-and-remove): finalizes it, records <paramref name="state"/>
+    /// in the attempt's STATE file and releases its lock — but deliberately keeps the attempt
+    /// directory on disk, where the store's sweep reclaims it (stale TTL or soft-limit LRU) or a
+    /// later process adopts it. Returns false when this instance is no longer the task's current
+    /// session, so a concurrent manifest that replaced it leaves its fresh state alone.
+    /// </summary>
+    public bool SealSession(PageStreamSession session, PageSpoolState state) =>
+        TryFinalizeSession(session, state);
 
     /// <summary>Deletes a detached session's directory. Best-effort.</summary>
     public void DeleteDirectory(string directory)
@@ -913,143 +908,174 @@ public sealed class PageStreamSpool : IPageSpoolStore
         }
     }
 
-    /// <summary>Deletes sessions idle longer than <paramref name="retention"/>.</summary>
+    /// <summary>
+    /// Interrupts sessions idle longer than <paramref name="retention"/> and reclaims stale spool
+    /// state on disk. An interrupted session's attempt directory is deliberately kept: the store's
+    /// sweep reclaims it once it is older than the retention — or sooner when the soft limit forces
+    /// an LRU eviction — so a chapter that resumes within the window still finds its pages.
+    /// </summary>
     public void SweepStale(TimeSpan retention)
     {
         DateTime cutoff = DateTime.UtcNow - retention;
-        var discarded = new List<string>();
         foreach ((int taskId, PageStreamSession session) in _sessions)
         {
-            // Check and remove atomically under the gate: a manifest/upload that refreshed
-            // LastTouchedUtc, or a finalize/reset that replaced the session, must not be swept. The
-            // compare-and-remove overload removes only this exact instance, so a newer live session is
-            // left alone.
+            bool interrupted;
             lock (session.Gate)
             {
-                if (
-                    session.LastTouchedUtc >= cutoff
-                    || session.Assembling
-                    || !_sessions.TryRemove(
-                        new KeyValuePair<int, PageStreamSession>(taskId, session)
-                    )
-                )
+                // Check, close and remove atomically under the gate: a manifest/upload that
+                // refreshed LastTouchedUtc, or a finalize/reset that replaced the session, must not
+                // be swept. The compare-and-remove overload removes only this exact instance, so a
+                // newer live session is left alone.
+                if (session.LastTouchedUtc >= cutoff || session.Assembling || session.Finalized)
                 {
                     continue;
                 }
 
-                _logger.LogInformation("Removing stale page spool for task {TaskId}.", taskId);
+                // Close the attempt before the session becomes unobservable: a caller that sees
+                // the session gone must also observe the Interrupted STATE on disk, not a still
+                // Active attempt whose close is still pending off the gate. Detaching first keeps
+                // a racing manifest from grabbing the held handle; closing here releases the
+                // attempt lock so the manifest sees it as adoptable (Interrupted) or absent rather
+                // than wrapping an attempt about to close. SweepStale already checked !Assembling
+                // under the gate, and setting Finalized stops new writes/assembly.
                 session.Finalized = true;
-                discarded.Add(session.Directory);
+                _store.DetachAttempt(session.Attempt);
+                _store.CloseAttempt(session.Attempt, PageSpoolState.Interrupted);
+                interrupted = _sessions.TryRemove(
+                    new KeyValuePair<int, PageStreamSession>(taskId, session)
+                );
+                AfterSessionRemovedForTests?.Invoke();
+            }
+
+            if (interrupted)
+            {
+                _logger.LogInformation("Interrupting idle page spool for task {TaskId}.", taskId);
             }
         }
 
-        // Delete off the gate: the recursive delete can be many gigabytes, and holding a session's gate
-        // across it would wedge that task's manifest/commit RPCs behind the sweep.
-        foreach (string directory in discarded)
-        {
-            DeleteDirectory(directory);
-        }
-
-        // Roots left by a previous process are invisible to _sessions (which is empty after a
-        // restart), so sweep the shared parent as well, skipping this process's live root.
         try
         {
-            if (Directory.Exists(SpoolParent))
-            {
-                foreach (string directory in Directory.EnumerateDirectories(SpoolParent))
-                {
-                    if (string.Equals(directory, SpoolRoot, StringComparison.Ordinal))
-                    {
-                        continue;
-                    }
-
-                    // SpoolParent is operator-settable and may be shared: reclaim only siblings the
-                    // app itself created, never an unrelated directory that happens to live there.
-                    if (!IsOwnedSpoolRootName(Path.GetFileName(directory)))
-                    {
-                        continue;
-                    }
-
-                    try
-                    {
-                        if (GetLatestWriteUtc(directory) < cutoff)
-                        {
-                            Directory.Delete(directory, recursive: true);
-                            _logger.LogInformation(
-                                "Removed stale page spool root {Directory}.",
-                                directory
-                            );
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        WarnSweepFailureOnce(
-                            directory,
-                            ex,
-                            "Failed to sweep page spool root {Path}."
-                        );
-                    }
-                }
-            }
+            _store.Sweep(retention);
         }
         catch (Exception ex)
         {
-            WarnSweepFailureOnce(SpoolParent, ex, "Failed to sweep the page spool parent {Path}.");
+            _logger.LogWarning(ex, "Page spool sweep failed.");
         }
     }
 
     /// <summary>
-    ///     Warns once per path that a periodic spool sweep could not delete it. The sweep runs on a
-    ///     timer, so a directory that cannot be deleted would otherwise repeat the same warning every
-    ///     tick; a multi-GB spool left behind is still actionable, so it is logged at Warning.
+    /// Graceful shutdown: marks every open attempt Interrupted and releases its locks so a later
+    /// process can adopt the committed pages, and finalizes this instance's sessions. No spool
+    /// directory is deleted. Idempotent at the store level; new opens raise
+    /// <see cref="PageSpoolException"/> afterwards.
     /// </summary>
-    private void WarnSweepFailureOnce(string path, Exception ex, string messageTemplate)
+    public void ShutdownGracefully()
     {
-        if (_warnedSweepFailures.TryAdd(path, 0))
+        foreach (PageStreamSession session in _sessions.Values.ToArray())
         {
-            _logger.LogWarning(ex, messageTemplate, path);
-        }
-    }
-
-    /// <summary>
-    /// Newest write time among a spool root and its immediate task directories. Page writes land in
-    /// a task subdirectory, which does not update the root's own mtime, so the root alone is a poor
-    /// liveness proxy.
-    /// </summary>
-    private static DateTime GetLatestWriteUtc(string directory)
-    {
-        DateTime latest = Directory.GetLastWriteTimeUtc(directory);
-        foreach (string sub in Directory.EnumerateDirectories(directory))
-        {
-            DateTime subTime = Directory.GetLastWriteTimeUtc(sub);
-            if (subTime > latest)
+            lock (session.Gate)
             {
-                latest = subTime;
+                session.Finalized = true;
             }
         }
 
-        return latest;
+        _sessions.Clear();
+        _store.ShutdownGracefully();
     }
 
     /// <summary>
-    /// True when <paramref name="name"/> has the shape this app gives its spool roots:
-    /// <c>{process id}-{32 hex guid}</c>. The configured spool directory is dedicated to those roots,
-    /// so the crashed-root sweep must ignore every other sibling rather than delete it.
+    /// The full SHA-256 of the source archive, cached per task while its path, size and write time
+    /// are unchanged, so a repeat manifest stats instead of re-hashing. A missing or unreadable
+    /// source degrades to an empty fingerprint: the attempt still opens (the identity guards it),
+    /// but no adoption by fingerprint is possible, and the next manifest with a readable source
+    /// re-hashes and opens the proper attempt.
     /// </summary>
-    private static bool IsOwnedSpoolRootName(string name)
+    private async Task<string> GetSourceFingerprintAsync(
+        int taskId,
+        string sourcePath,
+        CancellationToken cancellationToken
+    )
     {
-        int separator = name.IndexOf('-');
-        if (separator <= 0)
+        if (string.IsNullOrWhiteSpace(sourcePath))
         {
-            return false;
+            return string.Empty;
         }
 
-        return int.TryParse(name.AsSpan(0, separator), out _)
-            && Guid.TryParseExact(name.AsSpan(separator + 1), "N", out _);
+        try
+        {
+            FileInfo info = new(sourcePath);
+            if (!info.Exists)
+            {
+                return string.Empty;
+            }
+
+            long length = info.Length;
+            DateTime lastWriteUtc = info.LastWriteTimeUtc;
+            if (
+                _sourceFingerprints.TryGetValue(taskId, out SourceFingerprintCacheEntry cached)
+                && string.Equals(cached.SourcePath, sourcePath, StringComparison.Ordinal)
+                && cached.Length == length
+                && cached.LastWriteUtc == lastWriteUtc
+            )
+            {
+                return cached.Fingerprint;
+            }
+
+            string fingerprint = await ContentHash.ComputeSha256HexAsync(
+                sourcePath,
+                cancellationToken
+            );
+            _sourceFingerprints[taskId] = new SourceFingerprintCacheEntry(
+                sourcePath,
+                length,
+                lastWriteUtc,
+                fingerprint
+            );
+            return fingerprint;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // The source vanished or became unreadable between the manifest's existence check and
+            // here: degrade to no fingerprint rather than fail the manifest.
+            _logger.LogDebug(
+                ex,
+                "Failed to fingerprint the source archive for task {TaskId}.",
+                taskId
+            );
+            return string.Empty;
+        }
     }
+
+    /// <summary>
+    /// Test hook invoked inside the session gate immediately after a finalized/swept session is
+    /// compare-and-removed from the map. Lets a test pause at the point where a concurrent caller
+    /// can first observe the session as absent and assert the attempt was detached/closed first.
+    /// </summary>
+    internal Action? AfterSessionRemovedForTests { get; set; }
+
+    /// <summary>
+    /// Test seam invoked in place of <see cref="PageSpoolStore.CloseAttempt(PageSpoolAttempt, PageSpoolState)"/>
+    /// while the session gate is held (production leaves this null and calls the store directly).
+    /// Lets a test pause a finalizer inside the close and prove a concurrent finalizer blocks on
+    /// the gate until the terminal STATE is written and the attempt lock released.
+    /// </summary>
+    internal Action<PageSpoolAttempt, PageSpoolState>? CloseAttemptForTests { get; set; }
+
+    private readonly record struct SourceFingerprintCacheEntry(
+        string SourcePath,
+        long Length,
+        DateTime LastWriteUtc,
+        string Fingerprint
+    );
 }
 
-/// <summary>Mutable per-task spool state, guarded by <see cref="Gate"/>.</summary>
+/// <summary>
+/// Per-task spool state: the live handle on the task's spool attempt plus the in-memory budget and
+/// finalize bookkeeping, guarded by <see cref="Gate"/>. A session is immutable with respect to its
+/// attempt: an identity, engine or pipeline change replaces the session with a fresh one wrapping
+/// the new attempt, so callers still holding the old instance see <see cref="Finalized"/> and
+/// restart instead of writing into a superseded attempt.
+/// </summary>
 public sealed class PageStreamSession
 {
     public PageStreamSession(
@@ -1057,93 +1083,60 @@ public sealed class PageStreamSession
         string identity,
         string engineIdentity,
         int pageCount,
-        string directory
+        PageSpoolAttempt attempt
     )
     {
         TaskId = taskId;
         Identity = identity;
         EngineIdentity = engineIdentity;
         PageCount = pageCount;
-        Directory = directory;
+        Attempt = attempt;
     }
 
     public int TaskId { get; }
-    public string Identity { get; private set; }
+    public string Identity { get; }
 
     /// <summary>Opaque identity of the engine that produced the spooled pages.</summary>
-    public string EngineIdentity { get; private set; }
+    public string EngineIdentity { get; }
 
     public int PageCount { get; set; }
-    public string Directory { get; private set; }
-    public HashSet<int> Completed { get; } = new();
+
+    /// <summary>The on-disk attempt this session's pages live in.</summary>
+    public PageSpoolAttempt Attempt { get; }
+
+    /// <summary>The attempt's unique id, echoed by workers and validated on upload.</summary>
+    public string AttemptId => Attempt.AttemptId;
+
+    public string Directory => Attempt.Directory;
+
+    /// <summary>The indexes of the pages committed to this session so far.</summary>
+    public HashSet<int> Completed => Attempt.Completed;
+
     public Lock Gate { get; } = new();
     public DateTime LastTouchedUtc { get; set; } = DateTime.UtcNow;
 
     /// <summary>Bytes committed to this session, for the per-task spool budget.</summary>
-    public long TotalBytes { get; set; }
+    public long TotalBytes => Attempt.TotalBytes;
 
     /// <summary>
-    /// Bytes reserved by uploads that are still streaming, counted against the budget. Tracked per
-    /// generation so a reservation made under a discarded identity cannot be released against (or
-    /// leak into) the new identity's accounting.
+    ///     Bytes reserved by uploads that are still streaming, counted against the budget and
+    ///     guarded by <see cref="Gate"/>. Scoped to this session instance, so a superseded session's
+    ///     reservation can never affect the replacement's accounting.
     /// </summary>
-    public Dictionary<long, long> InFlightByGeneration { get; } = new();
-
-    /// <summary>
-    /// Bumped on every reset. A reservation or release tagged with a stale generation is ignored, so
-    /// an in-flight upload under a discarded identity cannot corrupt the new identity's accounting.
-    /// </summary>
-    public long Generation { get; private set; }
+    public long InFlightBytes { get; set; }
 
     /// <summary>Committed byte count per page index, so a re-upload replaces rather than adds.</summary>
-    public Dictionary<int, long> PageSizes { get; } = new();
+    public Dictionary<int, long> PageSizes => Attempt.PageSizes;
 
     /// <summary>Set while a caller is finalizing (assembling) this session.</summary>
     public bool Assembling { get; set; }
 
     /// <summary>
-    /// Set once the session has been removed (finalized). Blocks any further assembly, so a
-    /// concurrent upload that observed completion cannot re-run assembly on a deleted spool.
+    /// Set once the session has been replaced, sealed or swept. Blocks any further writes or
+    /// assembly, so a concurrent caller that observed this session earlier restarts instead of
+    /// working on a superseded attempt.
     /// </summary>
     public bool Finalized { get; set; }
 
-    public string PagePath(int pageIndex) => Path.Combine(Directory, $"page_{pageIndex:D5}.bin");
-
-    /// <summary>
-    /// Discards this session's spool for a new identity, returning the discarded directory so the
-    /// caller can delete it off the session gate (the recursive delete can be many gigabytes).
-    /// </summary>
-    public string? Reset(string identity, string engineIdentity, int pageCount, string directory)
-    {
-        string? discardedDirectory = Directory;
-        Identity = identity;
-        EngineIdentity = engineIdentity;
-        PageCount = pageCount;
-        Directory = directory;
-        Completed.Clear();
-        PageSizes.Clear();
-        TotalBytes = 0;
-        InFlightByGeneration.Clear();
-        Generation++;
-        // Clear a stale flag from an assembly that was interrupted before EndAssembly, or the new
-        // identity could never finalize.
-        Assembling = false;
-        Finalized = false;
-        return discardedDirectory;
-    }
-
-    public void DeleteDirectory(ILogger? logger = null)
-    {
-        try
-        {
-            if (System.IO.Directory.Exists(Directory))
-            {
-                System.IO.Directory.Delete(Directory, recursive: true);
-            }
-        }
-        catch (Exception ex)
-        {
-            logger?.LogWarning(ex, "Failed to delete page spool directory {Directory}.", Directory);
-        }
-    }
+    public string PagePath(int pageIndex) => Attempt.PagePath(pageIndex);
 }

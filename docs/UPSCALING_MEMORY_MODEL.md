@@ -73,7 +73,12 @@ a pure dataflow sweep does not model:
   session-level equivalent that used to be set here did nothing, because `AddSessionConfigEntry` does
   not feed provider options. The shrinkage key is a `RunOptions` key and is only passed where a
   `RunOptions` already exists — the detector — while the upscaler frees the whole session at the
-  chapter boundary and on a tile-shape change.)
+  chapter boundary and on a tile-shape change. The CUDA provider also receives
+  `prefer_nhwc`, controlled by `CudaPreferNhwc` and defaulting to `1`; measured on an RTX 5070 Ti
+  the NHWC kernels cut peak VRAM by ~30% (15.0→10.5–10.9 GiB) and wall time by ~24–26%, at the
+  cost of slightly different decoded pixels versus `prefer_nhwc=0` — PSNR 47.35 dB, MSE 1.196,
+  max abs difference 76. The resolved value is part of the device-memory calibration fingerprint,
+  so calibration is not reused across values. See [CUDA NHWC preference](UPSCALER_CONFIGURATION.md#cuda-nhwc-preference).)
 
 Measured against the analytic sweep, the observed footprint is a stable multiple:
 
@@ -96,16 +101,46 @@ A freshly created session reserves ~380 MB of VRAM on this card before any infer
 WebGPU EP arenas, Dawn/Vulkan driver-side allocations and pipeline caches). It is subtracted from
 the budget once, as `OnnxTiler.SessionReservationBytes` (384 MiB).
 
-### 1.4 One session at a time
+### 1.4 Bounded session cache
 
-`OnnxSessionFactory` caches exactly one model (`MaxCachedSessions = 1`), because a second resident
-model doubles `C` for no gain while consecutive chapters are the common case. The page-break
-detector shares the same factory, so on a worker that runs detection and upscaling at the same time
-the two evict each other's model: every switch pays a reload. That is a throughput cost, not a
-correctness one — `EnterInferenceScope` takes a **read** lock, so the two do run concurrently rather
-than being serialised, and the eviction is made safe by retiring the session and disposing it only
-once every scope has drained (`OnnxSessionFactory.RetireLocked` / `DrainRetired`) — and it is the
-deliberate price of keeping `C` to a single model.
+`OnnxSessionFactory` caches in two namespaces. The detector's (and the calibrator's) default
+namespace holds exactly one model (`MaxCachedSessions = 1`), because a second resident model
+doubles `C` for no gain while consecutive chapters are the common case. The upscaler's namespace
+holds sessions keyed by model and padded tile shape with the capacity `Upscaler:MaxCachedSessions`
+gives — automatic (0) is 3 on CUDA and 1 on every other resolved backend — so pages that alternate
+shapes or models reuse a resident session instead of paying a rebuild (and, on WebGPU, a GTT
+spill) on every change. Eviction is least-recently-used and skips entries a lease is held on (the
+cache is allowed to exceed capacity temporarily while every entry is leased, and trims back on
+release); the eviction is made safe by retiring the session and disposing it only once every scope
+has drained (`OnnxSessionFactory.RetireLocked` / `DrainRetired`). The multi-session cache trades
+device memory for fewer rebuilds: every resident session holds its own arena, the engine's budget
+fallback discounts the sum of the resident grids' predicted footprints where the driver has no
+per-process figure, and the out-of-memory descent and the chapter boundary release everything
+regardless of capacity. The page-break detector shares the same factory but lives in its own
+namespace, so it no longer evicts the upscaler's page sessions — the switch it still causes with
+the upscaler's probe sessions is a throughput cost, not a correctness one: `EnterInferenceScope`
+takes a **read** lock, so the two do run concurrently rather than being serialised.
+
+**Next-use hints and preload.** The engine supplies advisory upcoming-use hints
+(`SessionUseHint` with a distance where lower is sooner) to the upscaler namespace through
+`SetUpscaleSessionHints` / `ClearUpscaleSessionHints` and clears them at chapter end; hints only
+influence eviction and optional preloading, never which session a page gets. Eviction picks an
+entry with no upcoming use first, then the farthest next-use, with LRU order breaking ties, and
+never evicts a leased entry. Hints are dropped and `UpscaleSessionHintEpoch` is bumped by
+`InvalidateSession`, `InvalidateAllSessions`, `ReleaseCachedSessions`, a backend demotion, a change
+in effective upscale capacity and disposal; an ordinary hint refresh does not bump it, so an
+in-flight preload survives a plan refresh of the same key.
+
+Optional preloading is off by default (`Upscaler:PreloadSessions`). When enabled it is only active
+on CUDA with an effective upscale capacity above 1; one preload runs at a time, builds the ONNX
+session outside the cache lock, and only inserts into a free or evictable unhinted slot — it never
+evicts hinted or leased sessions. It snapshots the hint epoch and key generation and discards its
+result if either moved while building, is cancellable, and is gated by measured VRAM slack (skipped
+when the estimate is unknown or insufficient). A foreground acquire always has priority and never
+waits on a preload; a preload failure is logged at debug and never fails inference. A/B
+measurement of the preload benefit on the NAS is still pending; the feature is optional and off by
+default. The spool's `SpoolSoftLimitBytes` is a disk/temp-spool limit and has no effect on this
+VRAM budget.
 
 The detector infers one window at a time, sized to the same budget tile sizing uses: the whole page in
 a single pass when it fits, otherwise the largest window that does (a window's context rows are
@@ -192,7 +227,9 @@ Notes:
 * Tiles are inferred at **one uniform shape per page** (a multiple of 64), which keeps the driver from
   re-allocating per tile. It is derived from the grid the page actually has, *not* from the budget's
   tile side: an 800 px wide page inferred as a 1600 px tile computes every tile at twice the pixels
-  the page contains, for identical output.
+  the page contains, for identical output. Overlap is counted per axis by the neighbours a tile can
+  have: a single-column (or single-row) grid has none on that axis, a two-column (or two-row) grid
+  has at most one per tile, and three or more have an interior tile with two.
 * **The enumeration bound is a floor, not a ceiling.** The pseudo-code uses
   `floor(w / MinimumTileSize)`, matching the implementation: `ceil(w / MinimumTileSize)` columns still
   allowed the last column to shrink a tile below the floor (1125 px → 5 columns → 225 px), which is
@@ -202,20 +239,39 @@ Notes:
 
 ### 2.1 What the padding actually costs
 
-`UniformTileTensorShape` is what a page is *really* inferred at, per tile:
+`UniformTileTensorShape` is what a page is *really* inferred at, per tile. Overlap is per-axis and
+neighbour-only, with `overlap = DefaultTilePad = 16 px`:
+
+```
+horizontal overlap = columns <= 1 ? 0 : columns == 2 ? overlap : 2 * overlap
+vertical   overlap = rows    <= 1 ? 0 : rows    == 2 ? overlap : 2 * overlap
+tensor = (align64(tileWidth + horizontal overlap), align64(tileHeight + vertical overlap))
+```
 
 | page | bound | grid | tensor per tile | vs. the page |
 |---|---|---|---|---|
-| 1125x1600 | 1125 | 1x1 | 1216x1664 = 2.02 MP | +12% |
+| 1125x1600 | 1125 | 1x1 | 1152x1600 = 1.84 MP | +2% |
 | 1125x1600 | 800 | 2x2 | 640x832 = 0.53 MP x4 | +18% |
 | 1125x1600 | 704 | 2x3 | 640x576 = 0.37 MP x6 | +23% |
 | 800x5685 | 1536 | 1x4 | 832x1472 = 1.22 MP x4 | +8% |
-| 8000x200 | 286 | 28x1 | 320x256 = 0.08 MP x28 | +40% |
+| 8000x200 | 286 | 28x1 | 320x256 = 0.08 MP x28 | +43% |
 
-The first two rows are the single-pass and 2x2 case of a normal page; the third is what a square-derived
-704 px tile side used to buy. The 8000x200 row is a stitched webtoon strip, where the 16 px overlap on
-both axes is a large fraction of a 200 px tall tile — unavoidable, and irrelevant because such strips
-are not the common case.
+The first two rows are the single-pass and 2x2 case of a normal page; the single-pass row carries no
+overlap at all now — only the 64 px alignment rounds 1125 up to 1152. The third is what a
+square-derived 704 px tile side used to buy. The 800x5685 row is a single-column grid, so only the
+vertical split pays overlap, and the 8000x200 row is a stitched webtoon strip where the horizontal
+16 px overlap on both sides of the 286 px tiles (and the 200 px height aligning to 256) is a large
+fraction of the tile — unavoidable, and irrelevant because such strips are not the common case.
+
+This removes only the padding (and border context) for edges that border no neighbour; the overlap
+used to blend adjacent tiles is unchanged. The per-tile jobs still extract the same
+`DefaultTilePad = 16` px overlap on every edge that borders another tile, and the same overlap is
+passed to `TileBlender` / the AVIF GPU accumulator, so the seam blending overlap itself is unchanged.
+
+The decoded pixels at a page border are **not** guaranteed identical to the previous engine version,
+though: a tile on a page edge now runs its convolutions with a smaller border context than before, so
+its output can differ slightly. That is why `EngineIdentity.CurrentEngineVersion` was bumped from 1
+to 2: pages spooled under the old engine are not reused, and existing spools are invalidated.
 
 ### 2.2 What the budget counts, and when it is read
 
@@ -490,6 +546,7 @@ longer has to spell out `367001600`:
 | `VramSafetyMarginBytes` | `512MiB`, `1.5 GiB`, unset |
 | `VramExclusiveThresholdBytes` | `700MiB`, `1 GiB`, `350MiB`, unset |
 | `MaxSpoolBytesPerTask` | `8 GiB`, `2GiB`, `8589934592` |
+| `SpoolSoftLimitBytes` | `16 GiB`, `512MiB`, `0` (disables soft-limit cleanup) |
 
 Decimal suffixes are powers of 1000, binary ones powers of 1024 — `1GB` is 1000000000 and `1GiB` is
 1073741824. The distinction exists precisely because the arithmetic in this document is binary, so
@@ -532,8 +589,8 @@ New behaviour (same page, same models, planned grids — RX 9070 XT, WebGPU). 4x
 |---|---|---|---|
 | 8 GB | 12 x 512 | 2x3 | 640x576 |
 | 12 GB | 12 x 512 | 2x2 | 640x832 |
-| 13.4 GB | 12 x 512 | 1x3 | 1216x576 |
-| 16 GB | 12 x 512 | 1x3 | 1216x576 |
+| 13.4 GB | 12 x 512 | 1x3 | 1152x576 |
+| 16 GB | 12 x 512 | 1x3 | 1152x576 |
 
 From 12 GB the page is four tiles where the old cap used twelve, and at 13.4 GB and above it is one
 column of three. (An earlier revision of this table listed 5x7 and 4x3 rows. Five columns was never
@@ -739,7 +796,8 @@ Every page the engine builds a fresh tensor shape for measures what that shape c
 device's usage across the page, from a reading taken **after** the shape gate released the previous grid's
 session and acquired this one, to one taken after the page. The "after the release" half matters: a
 baseline read before it spans both arenas, so the figure becomes the *difference* between two grids rather
-than this one's cost. Measured on an RTX 5070 Ti, switching from 1216x576 to 1408x512 recorded 250 MB for a
+than this one's cost. Measured on an RTX 5070 Ti, switching from 1216x576 to 1408x512 (the former under the earlier
+two-sided padding; per-axis padding now gives 1152x576) recorded 250 MB for a
 shape that had cost 8418 MB minutes earlier, and the same switch recorded 1952 and 2050 MB elsewhere. The
 planner's band below rejected those, so one never reached a plan, but they were stored and logged as if
 they were measurements. That figure — the model weights if the page uploaded them, the provider's buffers
@@ -834,6 +892,54 @@ Deliberately **not** applied to the split detector: it abandons a run it conside
 (`WaitAsync` on a timeout, then `RunOptions.Terminate`), and queueing the next window behind a wedged run on
 one thread would turn that recovery into a stall. Its runs are one per image, and it has not been measured
 as the dominant term.
+
+### 6.8 Remembering a padded shape that hit memory pressure
+
+The analytic estimate (and even the per-shape measurement) is a prediction; the driver can still
+refuse an allocation at a shape the planner believed fit. Measured on an RTX 2000 Ada 16 GiB with the
+fp16 `4x_MangaJaNai_1600p_V1_ESRGAN_70k` model, 1125×1600 pages and a 14,835 MB production budget:
+the planner chose 1×2 tiles of 1125×800 (padded 1216×832, predicted 13,752 MB under the earlier
+two-sided overlap; per-axis overlap now gives 1152×832), ORT failed a
+4,144,046,336-byte Conv allocation, the engine halved to 3×3 (448×576) and the page succeeded. The
+planner had no knowledge of that failure, so the sticky plan stayed at 1×2 and the next page repeated
+the same OOM — 34 times, 69 session builds and ~148 s wasted in a 533 s chapter.
+
+The engine now keeps a bounded, process-local memory of padded tile shapes that actually failed with
+an allocation-type memory exception and the **largest** budget each failed at (keyed by model path,
+effective backend, scale, fp16 flag and padded width × height; capped at 64 entries, where overflow
+clears and restarts). Only allocation failures (`OnnxTiler.IsAllocationMemoryFailure`: OOM plus the
+allocation tokens, inner exceptions checked; device/driver-fault tokens are excluded even when the
+message also carries allocation or cascade tokens) are recorded, in both the halving catch (before the split
+is halved) and the floor catch (before the page is failed); a lost device, driver reset, illegal
+access, command-submission or DXGI device-removed fault still drives the descent via
+`IsMemoryException` but is not remembered as a shape-specific budget failure. Configuration faults,
+cancellations and non-finite output are not recorded either. Bookkeeping is best-effort: path
+normalisation falls back to the raw string and any exception is logged at debug rather than replacing
+the original memory exception or breaking planning. The engine is a singleton, so this is
+process-lifetime state — a safety net, not a persistent calibration, and it is never written to the
+profile file.
+
+A shape stays rejected at budgets at or below the failed budget plus a 5% margin
+(`FailedTileShapeBudgetMargin`, the same headroom idea as `StickyPlanBudgetTolerance`). The margin
+absorbs the small budget wobble between pages (measured under 1%) and transient pressure, while a
+shape is retried once the budget grows meaningfully (>5%); if it fails there, the stored failed
+budget rises to the new value. `PlanTileSplit` takes an optional `isTileShapeRejected(paddedWidth,
+paddedHeight)` predicate and skips a rejected whole-page or grid candidate before its fit test.
+`ReuseOrPlanTileSplit` rejects the sticky plan when its padded shape is currently blocked and replans
+with the predicate, so the next page picks the next-best affordable grid (e.g. 2×2 or 1×3) instead
+of blindly inheriting the failed plan or waiting for another descent; the replanned split becomes the
+new sticky plan. At the same budget that replanned grid stays sticky. Failed-shape entries are
+retained until cache overflow — never deleted on budget growth — so when a later page's budget has
+grown past the margin for a matching (model, backend, scale, precision) entry and the sticky plan is a
+different padded shape, `ReuseOrPlanTileSplit` clears the sticky plan and forces a fresh plan that can
+reconsider the previously failed shape; a repeat failure at the higher budget records that higher
+value and replans away again. If the budget returns to the lower value the retained entry blocks the
+failed shape again, returning the replanned fallback grid rather than retrying it. When the sticky
+plan itself already is the unblocked failed shape, it stays sticky without replanning on every page.
+A manual
+`TileSize` override bypasses this planning path, as it is explicit operator configuration. The
+failure dictionary has its own lock, taken only around the dictionary, with no planner or
+session-factory call under it; the sticky lock may take it, never the reverse.
 
 
 ## 7. Reproducing the numbers

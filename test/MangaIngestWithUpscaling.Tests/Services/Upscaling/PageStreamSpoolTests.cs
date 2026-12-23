@@ -9,13 +9,51 @@ using Xunit;
 
 namespace MangaIngestWithUpscaling.Tests.Services.Upscaling;
 
-[Collection("PageStreamSpoolSharedRoot")]
-public class PageStreamSpoolTests
+public class PageStreamSpoolTests : IDisposable
 {
-    private readonly PageStreamSpool _spool = new(
-        Substitute.For<ILogger<PageStreamSpool>>(),
-        Options.Create(new UpscalerConfig())
-    );
+    /// <summary>
+    /// The spool's task key is deterministic (<c>server-{taskId}</c>), so every test gets its own
+    /// spool parent: a shared default parent would let one test adopt — or collide on the lock of —
+    /// another test's attempt for the same task id.
+    /// </summary>
+    private readonly string _spoolDirectory = Directory
+        .CreateTempSubdirectory("page_stream_spool_tests")
+        .FullName;
+
+    private readonly PageStreamSpool _spool;
+
+    public PageStreamSpoolTests()
+    {
+        _spool = CreateSpool();
+    }
+
+    private PageStreamSpool CreateSpool(string? maxSpoolBytesPerTask = null) =>
+        new(
+            Substitute.For<ILogger<PageStreamSpool>>(),
+            Options.Create(
+                new UpscalerConfig
+                {
+                    SpoolDirectory = _spoolDirectory,
+                    MaxSpoolBytesPerTask = maxSpoolBytesPerTask,
+                }
+            )
+        );
+
+    public void Dispose()
+    {
+        _spool.ShutdownGracefully();
+        try
+        {
+            if (Directory.Exists(_spoolDirectory))
+            {
+                Directory.Delete(_spoolDirectory, recursive: true);
+            }
+        }
+        catch (IOException)
+        {
+            // Best-effort cleanup of the per-test temp directory.
+        }
+    }
 
     private static string CreateSourceCbz(string directory)
     {
@@ -50,7 +88,7 @@ public class PageStreamSpoolTests
         FileStream output = _spool.BeginPageWrite(session, 0, out string temp);
         output.Dispose();
 
-        // A concurrent manifest changes the identity, resetting the shared session in place.
+        // A concurrent manifest changes the identity, replacing the session with a new attempt.
         _spool.GetOrCreateSession(11, "new", "engine", 1);
 
         Assert.Equal(
@@ -68,9 +106,9 @@ public class PageStreamSpoolTests
         FileStream output = _spool.BeginPageWrite(session, 0, out string temp);
         output.Dispose();
 
-        // Resetting to another identity deletes the directory holding the temp file; resetting back to
-        // this identity makes the identity checks pass again, so the page must be dropped explicitly
-        // rather than letting File.Move throw out of the commit.
+        // Switching identity abandons the attempt holding the temp file; switching back creates yet
+        // another attempt. The stale session must drop the page explicitly rather than letting the
+        // commit write into an abandoned attempt.
         _spool.GetOrCreateSession(103, "identity-b", "engine", 1);
         _spool.GetOrCreateSession(103, "identity-a", "engine", 1);
 
@@ -85,27 +123,31 @@ public class PageStreamSpoolTests
     [Trait("Category", "Unit")]
     public void TryCommitPage_RejectsWhenOverBudget()
     {
-        PageStreamSession session = _spool.GetOrCreateSession(13, "identity", "engine", 2);
+        // The store measures the temp file's real bytes, so the budget is small enough that two
+        // real pages can exhaust it.
+        PageStreamSpool spool = CreateSpool(maxSpoolBytesPerTask: "100B");
+        PageStreamSession session = spool.GetOrCreateSession(13, "identity", "engine", 2);
 
-        FileStream first = _spool.BeginPageWrite(session, 0, out string firstTemp);
-        first.Dispose();
+        FileStream first = spool.BeginPageWrite(session, 0, out string firstTemp);
+        using (first)
+        {
+            first.Write(new byte[60]);
+        }
+
         Assert.Equal(
             CommitPageResult.Committed,
-            _spool.TryCommitPage(
-                session,
-                "identity",
-                "engine",
-                0,
-                firstTemp,
-                PageStreamSpool.MaxTaskBytes
-            )
+            spool.TryCommitPage(session, "identity", "engine", 0, firstTemp)
         );
 
-        FileStream second = _spool.BeginPageWrite(session, 1, out string secondTemp);
-        second.Dispose();
+        FileStream second = spool.BeginPageWrite(session, 1, out string secondTemp);
+        using (second)
+        {
+            second.Write(new byte[50]);
+        }
+
         Assert.Equal(
             CommitPageResult.OverBudget,
-            _spool.TryCommitPage(session, "identity", "engine", 1, secondTemp, 1)
+            spool.TryCommitPage(session, "identity", "engine", 1, secondTemp)
         );
     }
 
@@ -129,10 +171,13 @@ public class PageStreamSpoolTests
     {
         PageStreamSession session = _spool.GetOrCreateSession(12, "old", "engine", 1);
 
-        _spool.GetOrCreateSession(12, "new", "engine", 1);
+        PageStreamSession current = _spool.GetOrCreateSession(12, "new", "engine", 1);
 
+        Assert.NotSame(session, current);
         Assert.False(_spool.TryBeginAssembly(session, "old"));
-        Assert.True(_spool.TryBeginAssembly(session, "new"));
+        // The superseded session instance is finalized, so even the new identity cannot assemble it.
+        Assert.False(_spool.TryBeginAssembly(session, "new"));
+        Assert.True(_spool.TryBeginAssembly(current, "new"));
     }
 
     [Fact]
@@ -233,7 +278,7 @@ public class PageStreamSpoolTests
 
     [Fact]
     [Trait("Category", "Unit")]
-    public void Assemble_WritesPagesInPageOrderNotSourceArchiveOrder()
+    public async Task Assemble_WritesPagesInPageOrderNotSourceArchiveOrder()
     {
         // A reader uses the archive's physical order, and the manifest (and the whole-CBZ writer)
         // natural-sort the pages. A source whose zip order is 2 before 1 must therefore still come out
@@ -254,11 +299,23 @@ public class PageStreamSpoolTests
                 new(0, "001.jpg", "001.webp"),
                 new(1, "002.jpg", "002.webp"),
             };
-            PageStreamSession session = _spool.GetOrCreateSession(21, "identity", "engine", 1);
+            PageStreamSession session = await _spool.GetOrCreateSessionAsync(
+                21,
+                "identity",
+                "engine",
+                pages,
+                path,
+                destinationIdentity: null,
+                TestContext.Current.CancellationToken
+            );
             for (int index = 0; index < pages.Count; index++)
             {
-                using FileStream page = _spool.BeginPageWrite(session, index, out string temp);
-                page.Write([(byte)(index + 10)]);
+                FileStream page = _spool.BeginPageWrite(session, index, out string temp);
+                using (page)
+                {
+                    page.Write([(byte)(index + 10)]);
+                }
+
                 _spool.CommitPage(session, index, temp);
             }
 
@@ -335,7 +392,7 @@ public class PageStreamSpoolTests
 
     [Fact]
     [Trait("Category", "Unit")]
-    public async Task GetOrCreateSession_ResetsCompletedPagesWhenIdentityChanges()
+    public async Task GetOrCreateSession_ReplacesTheSessionWhenIdentityChanges()
     {
         PageStreamSession session = _spool.GetOrCreateSession(2, "identity-a", "engine", 2);
         await _spool.WritePageAsync(
@@ -346,15 +403,19 @@ public class PageStreamSpoolTests
         );
         Assert.Single(_spool.GetCompletedPages(session));
 
-        PageStreamSession same = _spool.GetOrCreateSession(2, "identity-b", "engine", 2);
+        PageStreamSession replaced = _spool.GetOrCreateSession(2, "identity-b", "engine", 2);
 
-        Assert.Same(session, same);
-        Assert.Empty(_spool.GetCompletedPages(session));
+        // The identity changed, so the old attempt is abandoned and a fresh session wraps a new one:
+        // the completed page must not leak into the new identity's chapter.
+        Assert.NotSame(session, replaced);
+        Assert.True(_spool.IsFinalized(session));
+        Assert.Equal("identity-b", replaced.Identity);
+        Assert.Empty(_spool.GetCompletedPages(replaced));
     }
 
     [Fact]
     [Trait("Category", "Unit")]
-    public async Task GetOrCreateSession_ResetsWhenTheEngineChanges()
+    public async Task GetOrCreateSession_ReplacesTheSessionWhenTheEngineChanges()
     {
         PageStreamSession session = _spool.GetOrCreateSession(30, "identity", "engine-a", 2);
         await _spool.WritePageAsync(
@@ -365,11 +426,13 @@ public class PageStreamSpoolTests
         );
         Assert.Single(_spool.GetCompletedPages(session));
 
-        PageStreamSession same = _spool.GetOrCreateSession(30, "identity", "engine-b", 2);
+        PageStreamSession replaced = _spool.GetOrCreateSession(30, "identity", "engine-b", 2);
 
         // A different engine must discard the spool so pages from two engines are never mixed.
-        Assert.Same(session, same);
-        Assert.Empty(_spool.GetCompletedPages(session));
+        Assert.NotSame(session, replaced);
+        Assert.True(_spool.IsFinalized(session));
+        Assert.Equal("engine-b", replaced.EngineIdentity);
+        Assert.Empty(_spool.GetCompletedPages(replaced));
     }
 
     [Fact]
@@ -399,6 +462,105 @@ public class PageStreamSpoolTests
 
     [Fact]
     [Trait("Category", "Unit")]
+    public void TryCommitPage_IsIdempotentForAByteIdenticalReupload()
+    {
+        PageStreamSession session = _spool.GetOrCreateSession(111, "identity", "engine", 1);
+        byte[] payload = { 1, 2, 3 };
+        for (int upload = 0; upload < 2; upload++)
+        {
+            FileStream page = _spool.BeginPageWrite(session, 0, out string temp);
+            using (page)
+            {
+                page.Write(payload);
+            }
+
+            // A byte-identical re-upload is reported as Committed (the store calls it Duplicate and
+            // removes the temp), so the worker's retry is a no-op, not an error.
+            Assert.Equal(
+                CommitPageResult.Committed,
+                _spool.TryCommitPage(session, "identity", "engine", 0, temp)
+            );
+        }
+
+        Assert.Equal(3, _spool.GetTotalBytes(session));
+        // The duplicate temp was removed and the bytes were not counted twice.
+        Assert.Equal(
+            new[] { "page_00000000.bin" },
+            Directory.GetFiles(session.Attempt.PagesDirectory).Select(Path.GetFileName).ToArray()
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task GetOrCreateSessionAsync_AdoptsAnInterruptedAttemptAfterRestart()
+    {
+        string directory = Directory.CreateTempSubdirectory("spool_adopt").FullName;
+        PageStreamSpool? restarted = null;
+        try
+        {
+            string source = CreateSourceCbz(directory);
+            var pages = new List<SpoolPageDescriptor>
+            {
+                new(0, "001.jpg", "001.webp"),
+                new(1, "002.jpg", "002.webp"),
+            };
+            PageStreamSession before = await _spool.GetOrCreateSessionAsync(
+                110,
+                "identity",
+                "engine",
+                pages,
+                source,
+                destinationIdentity: null,
+                TestContext.Current.CancellationToken
+            );
+            await _spool.WritePageAsync(
+                before,
+                0,
+                new MemoryStream(new byte[] { 7, 8, 9 }),
+                TestContext.Current.CancellationToken
+            );
+            Assert.Single(_spool.GetCompletedPages(before));
+
+            // Graceful shutdown releases the attempt lock and marks it Interrupted, as a server
+            // restart does; a fresh process over the same spool directory must adopt the attempt.
+            _spool.ShutdownGracefully();
+            restarted = new PageStreamSpool(
+                Substitute.For<ILogger<PageStreamSpool>>(),
+                Options.Create(new UpscalerConfig { SpoolDirectory = _spoolDirectory })
+            );
+            PageStreamSession adopted = await restarted.GetOrCreateSessionAsync(
+                110,
+                "identity",
+                "engine",
+                pages,
+                source,
+                destinationIdentity: null,
+                TestContext.Current.CancellationToken
+            );
+
+            Assert.Equal(before.AttemptId, adopted.AttemptId);
+            Assert.Equal(before.Directory, adopted.Directory);
+            Assert.Equal(new[] { 0 }, restarted.GetCompletedPages(adopted).ToArray());
+            Assert.Equal(new byte[] { 7, 8, 9 }, File.ReadAllBytes(adopted.PagePath(0)));
+
+            // The remaining page completes the adopted attempt.
+            await restarted.WritePageAsync(
+                adopted,
+                1,
+                new MemoryStream(new byte[] { 4, 5 }),
+                TestContext.Current.CancellationToken
+            );
+            Assert.True(restarted.IsComplete(adopted));
+        }
+        finally
+        {
+            restarted?.ShutdownGracefully();
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public async Task WritePageAsync_RemovesItsTempFileWhenTheCopyIsCancelled()
     {
         PageStreamSession session = _spool.GetOrCreateSession(310, "identity", "engine", 1);
@@ -415,8 +577,8 @@ public class PageStreamSpoolTests
             )
         );
 
-        // The page was never committed, so nothing may be left behind in the session directory.
-        Assert.Empty(Directory.GetFiles(session.Directory));
+        // The page was never committed, so nothing may be left behind in the pages directory.
+        Assert.Empty(Directory.GetFiles(session.Attempt.PagesDirectory));
         Assert.Empty(_spool.GetCompletedPages(session));
     }
 
@@ -435,24 +597,27 @@ public class PageStreamSpoolTests
 
     [Fact]
     [Trait("Category", "Unit")]
-    public void ReleaseInFlight_IgnoresAReservationFromAStaleGeneration()
+    public void ReleaseInFlight_IsIsolatedFromAReplacedSession()
     {
         PageStreamSession session = _spool.GetOrCreateSession(40, "identity-a", "engine", 1);
         Assert.Equal(
             ReserveInFlightResult.Reserved,
-            _spool.TryReserveInFlight(session, 0, 100, out long staleGeneration)
+            _spool.TryReserveInFlight(session, 0, 100, out long reservation)
         );
 
-        // The identity changes and resets the session (generation bumps, in-flight zeroed).
-        _spool.GetOrCreateSession(40, "identity-b", "engine", 1);
+        // The identity changes and replaces the session: the new instance starts with its own
+        // in-flight accounting.
+        PageStreamSession replaced = _spool.GetOrCreateSession(40, "identity-b", "engine", 1);
         Assert.Equal(
             ReserveInFlightResult.Reserved,
-            _spool.TryReserveInFlight(session, 0, 50, out _)
+            _spool.TryReserveInFlight(replaced, 0, 50, out _)
         );
 
-        // The stale release must not subtract from the new identity's in-flight accounting.
-        _spool.ReleaseInFlight(session, staleGeneration, 100);
-        Assert.Equal(50, session.InFlightByGeneration.Values.Single());
+        // Releasing the superseded session's reservation must not subtract from the new identity's
+        // accounting.
+        _spool.ReleaseInFlight(session, reservation, 100);
+        Assert.Equal(50, replaced.InFlightBytes);
+        Assert.Equal(0, session.InFlightBytes);
     }
 
     [Fact]
@@ -546,10 +711,7 @@ public class PageStreamSpoolTests
 
             // MaxSpoolBytesPerTask also caps the bytes copied out of pass-through entries while the
             // archive is assembled, so a small configured budget makes the cap testable.
-            var spool = new PageStreamSpool(
-                Substitute.For<ILogger<PageStreamSpool>>(),
-                Options.Create(new UpscalerConfig { MaxSpoolBytesPerTask = "1 KiB" })
-            );
+            PageStreamSpool spool = CreateSpool(maxSpoolBytesPerTask: "1 KiB");
 
             var pages = new List<SpoolPageDescriptor> { new(0, "001.jpg", "001.webp") };
             PageStreamSession session = spool.GetOrCreateSession(80, "identity", "engine", 1);
@@ -591,10 +753,7 @@ public class PageStreamSpoolTests
                 WriteEntry(zip, "ComicInfo.xml", new byte[400]);
             }
 
-            var spool = new PageStreamSpool(
-                Substitute.For<ILogger<PageStreamSpool>>(),
-                Options.Create(new UpscalerConfig { MaxSpoolBytesPerTask = "1 KiB" })
-            );
+            PageStreamSpool spool = CreateSpool(maxSpoolBytesPerTask: "1 KiB");
 
             var pages = new List<SpoolPageDescriptor> { new(0, "001.jpg", "001.webp") };
             PageStreamSession session = spool.GetOrCreateSession(82, "identity", "engine", 1);
@@ -670,7 +829,7 @@ public class PageStreamSpoolTests
 
     [Fact]
     [Trait("Category", "Unit")]
-    public void SweepStale_RemovesAnIdleSessionAndKeepsAFreshOne()
+    public void SweepStale_InterruptsAnIdleSessionAndKeepsAFreshOne()
     {
         PageStreamSession stale = _spool.GetOrCreateSession(60, "identity", "engine", 1);
         string temp;
@@ -684,12 +843,18 @@ public class PageStreamSpoolTests
         stale.LastTouchedUtc = DateTime.UtcNow - TimeSpan.FromHours(48);
 
         PageStreamSession fresh = _spool.GetOrCreateSession(61, "identity", "engine", 1);
-        Directory.CreateDirectory(fresh.Directory);
 
         _spool.SweepStale(TimeSpan.FromHours(24));
 
         Assert.Null(_spool.TryGetSession(60));
-        Assert.False(Directory.Exists(stale.Directory));
+        // Graceful interrupt, not deletion: the attempt stays on disk marked Interrupted for the
+        // store's own TTL/LRU sweep, so a chapter resumed within the retention still finds its pages.
+        Assert.True(stale.Finalized);
+        Assert.True(Directory.Exists(stale.Directory));
+        Assert.Equal(
+            "Interrupted",
+            File.ReadAllText(Path.Combine(stale.Directory, "STATE")).Trim()
+        );
         // A live session must survive the sweep.
         Assert.Same(fresh, _spool.TryGetSession(61));
         Assert.True(Directory.Exists(fresh.Directory));
@@ -699,16 +864,12 @@ public class PageStreamSpoolTests
     [Trait("Category", "Unit")]
     public async Task PageSpoolSweepService_SweepsStaleSessionsOnStartup()
     {
-        var spool = new PageStreamSpool(
-            Substitute.For<ILogger<PageStreamSpool>>(),
-            Options.Create(new UpscalerConfig())
-        );
         var cache = new PageContextCache();
-        PageStreamSession session = spool.GetOrCreateSession(70, "identity", "engine", 1);
+        PageStreamSession session = _spool.GetOrCreateSession(70, "identity", "engine", 1);
         session.LastTouchedUtc = DateTime.UtcNow - TimeSpan.FromDays(2);
 
         var service = new PageSpoolSweepService(
-            spool,
+            _spool,
             cache,
             Substitute.For<ILogger<PageSpoolSweepService>>()
         );
@@ -722,13 +883,19 @@ public class PageStreamSpoolTests
             // The startup sweep may run on the background task rather than inline; wait briefly for
             // it so the test is not order-dependent.
             DateTime deadline = DateTime.UtcNow.AddSeconds(5);
-            while (spool.TryGetSession(70) is not null && DateTime.UtcNow < deadline)
+            while (_spool.TryGetSession(70) is not null && DateTime.UtcNow < deadline)
             {
                 await Task.Delay(20, TestContext.Current.CancellationToken);
             }
 
-            Assert.Null(spool.TryGetSession(70));
-            Assert.False(Directory.Exists(session.Directory));
+            Assert.Null(_spool.TryGetSession(70));
+            // Interrupted for adoption, not deleted: a restart resumes the chapter within retention.
+            Assert.True(session.Finalized);
+            Assert.True(Directory.Exists(session.Directory));
+            Assert.Equal(
+                "Interrupted",
+                File.ReadAllText(Path.Combine(session.Directory, "STATE")).Trim()
+            );
         }
         finally
         {
@@ -754,7 +921,7 @@ public class PageStreamSpoolTests
         );
 
         // Releasing the first reservation frees the budget for the second.
-        _spool.ReleaseInFlight(session, session.Generation, PageStreamSpool.MaxTaskBytes - 1);
+        _spool.ReleaseInFlight(session, 0, PageStreamSpool.MaxTaskBytes - 1);
         Assert.Equal(
             ReserveInFlightResult.Reserved,
             _spool.TryReserveInFlight(session, 1, 2, out _)
@@ -765,10 +932,7 @@ public class PageStreamSpoolTests
     [Trait("Category", "Unit")]
     public void TryReserveInFlight_DistinguishesADeterministicOverflowFromATransientFullBudget()
     {
-        var spool = new PageStreamSpool(
-            Substitute.For<ILogger<PageStreamSpool>>(),
-            Options.Create(new UpscalerConfig { MaxSpoolBytesPerTask = "100B" })
-        );
+        PageStreamSpool spool = CreateSpool(maxSpoolBytesPerTask: "100B");
         PageStreamSession session = spool.GetOrCreateSession(63, "identity", "engine", 2);
 
         // Larger than the whole budget: no peer releasing can make it fit.
@@ -891,12 +1055,14 @@ public class PageStreamSpoolTests
         Assert.Equal("identity-a", session.Identity);
         Assert.Equal("engine-a", session.EngineIdentity);
 
-        // Once assembly ends, a reset is allowed again.
+        // Once assembly ends, the new identity may replace the session with a fresh attempt.
         _spool.EndAssembly(session);
         PageStreamSession reset = _spool.GetOrCreateSession(100, "identity-b", "engine-b", 1);
 
-        Assert.Same(session, reset);
-        Assert.Equal("identity-b", session.Identity);
+        Assert.NotSame(session, reset);
+        Assert.True(_spool.IsFinalized(session));
+        Assert.Equal("identity-b", reset.Identity);
+        Assert.Equal("engine-b", reset.EngineIdentity);
     }
 
     [Fact]
@@ -939,133 +1105,80 @@ public class PageStreamSpoolTests
 
     [Fact]
     [Trait("Category", "Unit")]
-    public void SweepStale_KeepsAnotherInstancesActiveRootAndReclaimsAnIdleOne()
+    public void SweepStale_KeepsAnotherInstancesActiveAttemptAndReclaimsAnIdleOne()
     {
-        // Session activity lives in memory, but the sweep reclaims a root by its filesystem timestamp, so
-        // a chapter that is still streaming but whose pages were written a while ago used to look idle:
-        // another instance sharing the temp directory could reclaim it mid-chapter.
-        var active = new PageStreamSpool(
-            Substitute.For<ILogger<PageStreamSpool>>(),
-            Options.Create(new UpscalerConfig())
+        // An attempt locked by a live owner is protected by its lock, not by a filesystem heartbeat,
+        // so one instance's sweep must never reclaim another instance's active chapter; an unlocked
+        // attempt older than the retention window is reclaimed.
+        var active = CreateSpool();
+        var idle = CreateSpool();
+        var sweeper = CreateSpool();
+        PageStreamSession activeSession = WriteOnePage(active, 300);
+        PageStreamSession idleSession = WriteOnePage(idle, 301);
+
+        // Graceful shutdown marks the idle attempt Interrupted and releases its lock; age it past the
+        // retention window.
+        idle.ShutdownGracefully();
+        AgeAttempt(idleSession);
+
+        sweeper.SweepStale(TimeSpan.FromHours(24));
+
+        Assert.True(
+            Directory.Exists(activeSession.Directory),
+            "An attempt locked by another live instance must survive a sweep."
         );
-        var idle = new PageStreamSpool(
-            Substitute.For<ILogger<PageStreamSpool>>(),
-            Options.Create(new UpscalerConfig())
+        Assert.False(
+            Directory.Exists(idleSession.Directory),
+            "An unlocked, interrupted attempt older than the retention window is reclaimed."
         );
-        var sweeper = new PageStreamSpool(
-            Substitute.For<ILogger<PageStreamSpool>>(),
-            Options.Create(new UpscalerConfig())
-        );
-        try
-        {
-            PageStreamSession activeSession = WriteOnePage(active, 300);
-            PageStreamSession idleSession = WriteOnePage(idle, 301);
-
-            // Nothing has changed on disk since these pages were written.
-            AgeDirectory(active.SpoolRoot);
-            AgeDirectory(activeSession.Directory);
-            AgeDirectory(idle.SpoolRoot);
-            AgeDirectory(idleSession.Directory);
-
-            // A manifest refreshes the active spool's heartbeat without touching any page.
-            active.GetOrCreateSession(300, "identity", "engine", 1);
-
-            sweeper.SweepStale(TimeSpan.FromHours(24));
-
-            Assert.True(
-                Directory.Exists(active.SpoolRoot),
-                "A spool root that is still being used must survive another instance's sweep."
-            );
-            Assert.False(
-                Directory.Exists(idle.SpoolRoot),
-                "An idle spool root is still reclaimed."
-            );
-        }
-        finally
-        {
-            active.DeleteDirectory(active.SpoolRoot);
-            sweeper.DeleteDirectory(sweeper.SpoolRoot);
-        }
     }
 
     [Fact]
     [Trait("Category", "Unit")]
-    public void SweepStale_ReclaimsCrashedRootsUnderAConfiguredSpoolDirectory()
+    public void SweepStale_ReclaimsACrashedAttemptUnderAConfiguredSpoolDirectory()
     {
-        // The crashed-root sweep must scan the configured spool directory, not a hard-coded temp path,
-        // or orphaned multi-GB roots under a custom location are never reclaimed.
-        string configured = Directory.CreateTempSubdirectory("spool_config").FullName;
-        var idle = new PageStreamSpool(
-            Substitute.For<ILogger<PageStreamSpool>>(),
-            Options.Create(new UpscalerConfig { SpoolDirectory = configured })
-        );
-        var sweeper = new PageStreamSpool(
-            Substitute.For<ILogger<PageStreamSpool>>(),
-            Options.Create(new UpscalerConfig { SpoolDirectory = configured })
-        );
-        try
-        {
-            PageStreamSession idleSession = WriteOnePage(idle, 302);
-            AgeDirectory(idle.SpoolRoot);
-            AgeDirectory(idleSession.Directory);
+        // A crash leaves the attempt lock released (the OS drops it) with STATE still Active. The
+        // sweep must treat that as an interrupted leftover and reclaim it once it is older than the
+        // retention window, under the configured spool directory rather than a hard-coded temp path.
+        var crashed = CreateSpool();
+        PageStreamSession session = WriteOnePage(crashed, 302);
+        // Simulate the process dying: release the attempt lock without writing a terminal state.
+        session.Attempt.Dispose();
+        AgeAttempt(session);
 
-            sweeper.SweepStale(TimeSpan.FromHours(24));
+        var sweeper = CreateSpool();
+        sweeper.SweepStale(TimeSpan.FromHours(24));
 
-            Assert.False(
-                Directory.Exists(idle.SpoolRoot),
-                "A crashed root under the configured spool directory must be reclaimed."
-            );
-        }
-        finally
-        {
-            sweeper.DeleteDirectory(sweeper.SpoolRoot);
-            if (Directory.Exists(configured))
-            {
-                Directory.Delete(configured, true);
-            }
-        }
+        Assert.False(Directory.Exists(session.Directory));
     }
 
     [Fact]
     [Trait("Category", "Unit")]
-    public void SweepStale_ReclaimsOnlyOwnedRootsUnderAConfiguredSpoolDirectory()
+    public void SweepStale_LeavesUnrelatedSiblingsUnderAConfiguredSpoolDirectory()
     {
-        // SpoolDirectory is operator-settable and may be shared, so the crashed-root sweep must only
-        // reclaim siblings shaped like the app's own {pid}-{guid} roots.
-        string configured = Directory.CreateTempSubdirectory("spool_owned").FullName;
-        var sweeper = new PageStreamSpool(
-            Substitute.For<ILogger<PageStreamSpool>>(),
-            Options.Create(new UpscalerConfig { SpoolDirectory = configured })
+        // SpoolDirectory is operator-settable and may be shared, so the sweep must only reclaim its
+        // own attempt directories and never an unrelated sibling.
+        string unrelated = Path.Combine(_spoolDirectory, "unrelated");
+        Directory.CreateDirectory(unrelated);
+        File.WriteAllText(Path.Combine(unrelated, "keep.txt"), "keep");
+        Directory.SetLastWriteTimeUtc(unrelated, DateTime.UtcNow - TimeSpan.FromDays(2));
+
+        var spool = CreateSpool();
+        PageStreamSession session = WriteOnePage(spool, 303);
+        spool.ShutdownGracefully();
+        AgeAttempt(session);
+
+        var sweeper = CreateSpool();
+        sweeper.SweepStale(TimeSpan.FromHours(24));
+
+        Assert.True(
+            Directory.Exists(unrelated),
+            "An unrelated sibling under a shared spool directory must not be deleted."
         );
-        string unrelated = Path.Combine(configured, "unrelated");
-        string owned = Path.Combine(configured, $"12345-{Guid.NewGuid():N}");
-        try
-        {
-            Directory.CreateDirectory(unrelated);
-            Directory.CreateDirectory(owned);
-            DateTime old = DateTime.UtcNow - TimeSpan.FromDays(2);
-            Directory.SetLastWriteTimeUtc(unrelated, old);
-            Directory.SetLastWriteTimeUtc(owned, old);
-
-            sweeper.SweepStale(TimeSpan.FromSeconds(1));
-
-            Assert.True(
-                Directory.Exists(unrelated),
-                "An unrelated sibling under a shared spool directory must not be deleted."
-            );
-            Assert.False(
-                Directory.Exists(owned),
-                "A root shaped like the app's own spool root is reclaimed."
-            );
-        }
-        finally
-        {
-            sweeper.DeleteDirectory(sweeper.SpoolRoot);
-            if (Directory.Exists(configured))
-            {
-                Directory.Delete(configured, true);
-            }
-        }
+        Assert.False(
+            Directory.Exists(session.Directory),
+            "The spool's own stale attempt is reclaimed."
+        );
     }
 
     private static PageStreamSession WriteOnePage(PageStreamSpool spool, int taskId)
@@ -1081,8 +1194,27 @@ public class PageStreamSpoolTests
         return session;
     }
 
-    private static void AgeDirectory(string directory) =>
-        Directory.SetLastWriteTimeUtc(directory, DateTime.UtcNow - TimeSpan.FromDays(2));
+    /// <summary>
+    /// Ages the files the store's sweep judges staleness by (STATE, journal, pages and the page
+    /// files) past the retention window. The attempt directory's own mtime is deliberately not
+    /// consulted by the sweep.
+    /// </summary>
+    private static void AgeAttempt(PageStreamSession session)
+    {
+        DateTime old = DateTime.UtcNow - TimeSpan.FromDays(2);
+        File.SetLastWriteTimeUtc(session.Attempt.StatePath, old);
+        if (File.Exists(session.Attempt.JournalPath))
+        {
+            File.SetLastWriteTimeUtc(session.Attempt.JournalPath, old);
+        }
+
+        foreach (string file in Directory.EnumerateFiles(session.Attempt.PagesDirectory))
+        {
+            File.SetLastWriteTimeUtc(file, old);
+        }
+
+        Directory.SetLastWriteTimeUtc(session.Attempt.PagesDirectory, old);
+    }
 
     private static byte[] ReadAll(Stream stream)
     {

@@ -30,6 +30,45 @@ public enum GpuBackend
 }
 
 /// <summary>
+///     Which encoder produces the AVIF file for an upscaled page.
+///     <para>
+///     <see cref="Auto"/> (the default) uses the GPU encoder (<see cref="Av1Gpu"/>) whenever the page
+///     resolves to the CUDA backend, the native <c>avifgpu</c> library probes OK on that device, and the
+///     page fits the encoder's limits; otherwise it falls back to <see cref="NetVips"/>. <see cref="NetVips"/>
+///     always encodes on the CPU (libvips/AV1) and never touches the GPU encoder. <see cref="Av1Gpu"/>
+///     asks for the GPU encoder and, when it cannot be used, logs one warning and falls back to
+///     <see cref="NetVips"/> so pages keep being produced.
+///     </para>
+///     <para>
+///     Only AVIF pages are ever encoded by the GPU path; every other format uses the existing libvips
+///     writer regardless of this setting.
+///     </para>
+/// </summary>
+public enum AvifEncoder
+{
+    Auto,
+    NetVips,
+    Av1Gpu,
+}
+
+/// <summary>
+///     The chroma subsampling the GPU AVIF encoder writes for a colour page.
+///     <para>
+///     <see cref="Auto"/> (the default) writes 4:4:4 for a colour page — the user prioritises line-art
+///     quality, and 4:4:4 measures +2.7-3.2 dB PSNR over 4:2:0 for +0.6-0.9% bytes — and a mono YUV400
+///     page for a grayscale source. <see cref="Yuv444"/> forces 4:4:4 colour; <see cref="Yuv420"/> forces
+///     4:2:0 colour (smaller files, softer colour edges). A grayscale page is always encoded mono
+///     (YUV400) whatever this is set to, because there is no chroma to subsample.
+///     </para>
+/// </summary>
+public enum AvifGpuChroma
+{
+    Auto,
+    Yuv420,
+    Yuv444,
+}
+
+/// <summary>
 /// The list of <see cref="ImageFormatConversionRule"/>s a <see cref="UpscalerConfig"/> carries, with
 /// a type converter that maps the empty scalar the configuration binder emits for a JSON empty array
 /// to an empty list.
@@ -94,6 +133,39 @@ public record UpscalerConfig
     public GpuBackend PreferredGpuBackend { get; set; } = GpuBackend.Auto;
 
     /// <summary>
+    ///     When true (the default), the CUDA execution provider is configured with
+    ///     <c>prefer_nhwc=1</c>, asking cuDNN to run its convolution kernels in NHWC layout;
+    ///     when false it is configured explicitly with <c>prefer_nhwc=0</c> (the cuDNN default).
+    ///     <para>
+    ///     On an RTX 5070 Ti with the FP16 upscaler this measured ~24–26% lower wall time
+    ///     (355→269 s and 168→128 s) and ~30% lower peak VRAM (15.0→10.5–10.9 GiB), stable across
+    ///     the two workloads. It is a real numerical change, not just a speed-up: cuDNN's NHWC
+    ///     kernels produce slightly different decoded pixels than the NCHW path (measured PSNR
+    ///     47.35 dB, MSE 1.196, max abs difference 76 against <c>prefer_nhwc=0</c>), while output
+    ///     structure (dimensions, format) is unchanged. Disable this only if exact prior
+    ///     numerics are required.
+    ///     </para>
+    ///     <para>
+    ///     Only affects sessions on the CUDA backend; other providers ignore it. The resolved value
+    ///     is part of both the engine identity and the device-memory calibration fingerprint, so
+    ///     spools and stored calibration from the other value are not reused.
+    ///     </para>
+    /// </summary>
+    public bool CudaPreferNhwc { get; set; } = true;
+
+    /// <summary>
+    ///     Which encoder writes the AVIF file for an upscaled page. Bound from
+    ///     <c>Upscaler:AvifEncoder</c> (or <c>Ingest_Upscaler__AvifEncoder</c>). See <see cref="AvifEncoder"/>.
+    /// </summary>
+    public AvifEncoder AvifEncoder { get; set; } = AvifEncoder.Auto;
+
+    /// <summary>
+    ///     The chroma subsampling the GPU AVIF encoder writes for a colour page. Bound from
+    ///     <c>Upscaler:AvifGpuChroma</c> (or <c>Ingest_Upscaler__AvifGpuChroma</c>). See <see cref="AvifGpuChroma"/>.
+    /// </summary>
+    public AvifGpuChroma AvifGpuChroma { get; set; } = AvifGpuChroma.Auto;
+
+    /// <summary>
     ///     When true, uses 16-bit floating point (FP16) half-precision models.
     ///     When false, uses 32-bit floating point (FP32) single-precision models.
     ///     When null (default), automatically detects whether FP16 inference is supported
@@ -130,6 +202,39 @@ public record UpscalerConfig
     ///     The automatic value is derived, not clamped: see docs/UPSCALING_MEMORY_MODEL.md.
     /// </summary>
     public int TileSize { get; set; } = 0;
+
+    /// <summary>
+    ///     Maximum number of upscale sessions the session cache keeps resident, keyed by model
+    ///     and padded tile shape (the upscaler's namespace; the detector's and calibrator's
+    ///     sessions are a separate namespace and are not counted).
+    ///     <para>
+    ///     0 (the default) is automatic: 3 on CUDA — the one backend whose per-shape buffer
+    ///     accumulation a multi-session cache turns into measured rebuild savings instead of GTT
+    ///     spills — and 1 on every other resolved backend. An explicit value in
+    ///     1..<see cref="MaxCachedSessionsSupported"/> is honoured on CUDA and clamped to 1
+    ///     elsewhere (a second resident session doubles the per-shape buffer cache's cost there
+    ///     for no measured gain). The value must be within 0..<see cref="MaxCachedSessionsSupported"/>;
+    ///     anything else fails startup in <see cref="UpscalerConfigValidator"/>.
+    ///     </para>
+    ///     <para>
+    ///     The multi-session cache trades device memory for fewer session rebuilds when pages
+    ///     alternate shapes or models: every resident session holds its own arena, and the
+    ///     engine's budget fallback discounts the sum of the resident grids' predicted footprints.
+    ///     Eviction is least-recently-used, skips entries a lease is held on, and consults the
+    ///     advisory next-use hints when present (evicting entries with no upcoming use first, then
+    ///     the farthest next-use, with LRU order breaking ties). Out-of-memory descent and the
+    ///     chapter boundary release everything regardless of the capacity. Optional preloading is
+    ///     off by default; see <see cref="PreloadSessions"/>.
+    ///     </para>
+    /// </summary>
+    public int MaxCachedSessions { get; set; } = 0;
+
+    /// <summary>
+    ///     The largest <see cref="MaxCachedSessions"/> the validator accepts. Above it the per-resident-session
+    ///     arenas stop being a bounded trade and start being a guarantee of out-of-memory descent on
+    ///     any card smaller than the sum of the grids.
+    /// </summary>
+    public const int MaxCachedSessionsSupported = 8;
 
     /// <summary>
     ///     Memory budget for automatic tile size estimation, as a byte count or a size string
@@ -249,19 +354,29 @@ public record UpscalerConfig
     public string? PreferredModelArchitectures { get; set; }
 
     /// <summary>
-    /// Dedicated, app-owned directory the page-streaming spool is written to. The app creates its own
-    /// <c>{process id}-{guid}</c> roots under it and sweeps only those, so do not point it at a
-    /// directory that holds unrelated data. Defaults to a subdirectory of the system temp directory.
-    /// Set this to a path on a real disk when <c>/tmp</c> is a RAM-backed tmpfs, so spooling large
+    /// Dedicated, app-owned directory the semi-durable page spool is written under, shared by the
+    /// server's page-streaming spool and the local whole-CBZ path. Each task gets a stable,
+    /// sanitized task-key directory (<c>k-{taskKey}</c> for safe keys, <c>h-{sha256}</c> for unsafe
+    /// ones; logical keys are <c>server-{taskId}</c> on the server and <c>chapter-{chapterId}</c> or
+    /// a path-hash fallback locally) containing <c>attempt-{utcTicks}-{guid}</c> directories with
+    /// the manifest, journal, state, lock and page files, plus a root <c>.page-spool.lock</c>. The
+    /// app creates and sweeps only its own task/attempt directories, so do not point it at a
+    /// directory that holds unrelated data. Defaults to
+    /// <c>{temp}/mangaingestwithupscaling/page_spool</c>. Total spool size is bounded by
+    /// <see cref="SpoolSoftLimitBytes"/> (which evicts idle attempts but never active locked ones);
+    /// set this to a path on a real disk when <c>/tmp</c> is a RAM-backed tmpfs, so spooling large
     /// chapters cannot exhaust memory.
     /// </summary>
     public string? SpoolDirectory { get; set; }
 
     /// <summary>
-    /// Upper bound on the bytes spooled for one streamed task, so a single chapter cannot fill the
-    /// disk. Defaults to <see cref="ArchiveSizeLimits.DefaultMaxArchiveBytes"/> (8 GiB), the same
-    /// value the whole-CBZ path applies as a fixed bound; unlike that bound, this one is
-    /// configurable. There is no process-wide cap; see
+    /// Hard upper bound on the bytes spooled for one task (the streamed server spool and the local
+    /// whole-CBZ spool), so a single chapter cannot fill the disk. Defaults to
+    /// <see cref="ArchiveSizeLimits.DefaultMaxArchiveBytes"/> (8 GiB), the same value the
+    /// whole-CBZ path applies as a fixed bound; unlike that bound, this one is configurable. A
+    /// resolved value of 0 falls back to that 8 GiB default; an unparseable configured value is
+    /// rejected at startup by <see cref="UpscalerConfigValidator"/>. The process-wide ceiling is
+    /// the soft limit in <see cref="SpoolSoftLimitBytes"/>; see
     /// <c>docs/PAGE_STREAMING_KNOWN_LIMITATIONS.md</c>.
     /// </summary>
     public string? MaxSpoolBytesPerTask { get; set; } =
@@ -271,6 +386,71 @@ public record UpscalerConfig
         ByteSize.TryParse(MaxSpoolBytesPerTask, out ByteSize parsed)
             ? parsed.Bytes
             : ArchiveSizeLimits.DefaultMaxArchiveBytes;
+
+    /// <summary>
+    ///     Soft upper bound on the bytes the whole page spool holds at once, as a byte count or a
+    ///     size string (<c>16 GiB</c>, <c>512 MiB</c>). When the spool grows past it, a sweep
+    ///     evicts idle attempts (Interrupted, Committed, Published, Abandoned) oldest-touched first
+    ///     down to 80% of the limit; active attempts (locked by another owner) are never evicted,
+    ///     and while every remaining attempt is active new work is refused rather than evicting it.
+    ///     Set to <c>0</c> to disable soft-limit cleanup entirely. Defaults to
+    ///     <see cref="DefaultSpoolSoftLimitBytes"/>.
+    /// </summary>
+    public string? SpoolSoftLimitBytes { get; set; } = "16 GiB";
+
+    /// <summary>
+    ///     The default soft spool limit (16 GiB) used when <see cref="SpoolSoftLimitBytes"/> is
+    ///     unset. A configured value that cannot be parsed is rejected at startup by
+    ///     <see cref="UpscalerConfigValidator"/> rather than silently using this default.
+    /// </summary>
+    public const long DefaultSpoolSoftLimitBytes = 16L * 1024 * 1024 * 1024;
+
+    /// <summary>
+    ///     Gets the parsed soft spool limit. Unset falls back to
+    ///     <see cref="DefaultSpoolSoftLimitBytes"/>; 0 means soft-limit cleanup is disabled. A
+    ///     configured unparseable value never reaches this property — it fails startup in
+    ///     <see cref="UpscalerConfigValidator"/>.
+    /// </summary>
+    public long ResolvedSpoolSoftLimitBytes =>
+        ByteSize.TryParse(SpoolSoftLimitBytes, out ByteSize parsed)
+            ? parsed.Bytes
+            : DefaultSpoolSoftLimitBytes;
+
+    /// <summary>
+    ///     How many pages ahead of the current one the streamed remote worker may fetch and
+    ///     preprocess as one bounded grouping window. Applies only to the worker's streaming
+    ///     lookahead; the local whole-CBZ planner ignores it and plans the entire chapter in one
+    ///     plan. 1 disables worker windowing (the worker keeps the legacy single <c>GetPages</c>
+    ///     stream in manifest order). Must be within 1..<see cref="MaxPageLookaheadSupported"/>;
+    ///     anything else fails startup in <see cref="UpscalerConfigValidator"/>.
+    /// </summary>
+    public int PageLookahead { get; set; } = 12;
+
+    /// <summary>
+    ///     The largest <see cref="PageLookahead"/> the validator accepts.
+    /// </summary>
+    public const int MaxPageLookaheadSupported = 256;
+
+    /// <summary>
+    ///     When enabled (the default), pages whose provisional upscaling plan keys match
+    ///     (grayscale/mode, dimensions, scale, output format/backend/precision, model hint) are
+    ///     executed contiguously so they can share one session; low-confidence pages stay
+    ///     singletons, and the output archive keeps the original page order and names. Disabling it
+    ///     keeps the legacy sequential execution order.
+    /// </summary>
+    public bool PageGrouping { get; set; } = true;
+
+    /// <summary>
+    ///     When enabled, an upcoming upscaling session (from the engine's observed next-use hints)
+    ///     may be preloaded before the page that needs it, hiding session-rebuild cost behind the
+    ///     previous page's work. Disabled by default: preloading holds device memory for sessions
+    ///     the chapter may never reach. Only takes effect on CUDA with an effective session
+    ///     capacity above 1; one preload runs at a time and only when a free or evictable unhinted
+    ///     slot exists, never evicting hinted or leased sessions. Gated by measured VRAM slack
+    ///     (skipped when the estimate is unknown or insufficient), cancellable, best-effort, and
+    ///     never delays a foreground acquire.
+    /// </summary>
+    public bool PreloadSessions { get; set; } = false;
 
     /// <summary>
     /// How long a worker waits for a page manifest. The manifest normally returns immediately, but

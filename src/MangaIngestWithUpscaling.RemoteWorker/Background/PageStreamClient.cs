@@ -4,14 +4,15 @@ using System.Threading.Channels;
 using Google.Protobuf;
 using Grpc.Core;
 using MangaIngestWithUpscaling.Api.Upscaling;
-using MangaIngestWithUpscaling.RemoteWorker.Configuration;
 using MangaIngestWithUpscaling.Shared.Configuration;
 using MangaIngestWithUpscaling.Shared.Data.Analysis;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Services.Analysis;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.ImageProcessing;
+using MangaIngestWithUpscaling.Shared.Services.Inference;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
+using MangaIngestWithUpscaling.Shared.Services.Upscaling.Spool;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using UpscalerProfile = MangaIngestWithUpscaling.Shared.Data.LibraryManagement.UpscalerProfile;
@@ -29,9 +30,13 @@ public sealed class PageStreamClient(
     IServiceScopeFactory scopeFactory,
     IOptions<UpscalerConfig> upscalerConfig,
     IEngineIdentityProvider engineIdentity,
-    ILogger<PageStreamClient> logger
+    ILogger<PageStreamClient> logger,
+    IOnnxSessionFactory? sessionFactory = null
 )
 {
+    /// <summary>Test seam exposing the optionally injected session factory.</summary>
+    internal IOnnxSessionFactory? SessionFactory => sessionFactory;
+
     private const int ChunkSizeBytes = 1024 * 1024;
 
     private static readonly TimeSpan PageTimeout = TimeSpan.FromMinutes(10);
@@ -88,7 +93,9 @@ public sealed class PageStreamClient(
     /// <summary>
     /// Resolves the preprocessing the server wants for a chapter. The server owns
     /// <c>MaxDimensionBeforeUpscaling</c> / format-conversion / smart-downscale, so its options win; an
-    /// older server that does not send them makes the worker fall back to its own configuration.
+    /// older server that does not send them makes the worker fall back to its own configuration. A
+    /// non-empty payload that cannot be parsed must fail the task rather than silently preprocess
+    /// under a different configuration than the server hashed into the chapter identity.
     /// </summary>
     private ImagePreprocessingOptions ResolvePreprocessing(PageManifestResponse manifest)
     {
@@ -99,20 +106,36 @@ public sealed class PageStreamClient(
 
         try
         {
-            // Deserialize through the source-generated context rather than reflection-based metadata.
-            return JsonSerializer.Deserialize(
+            // Deserialize through the shared source-generated context rather than reflection-based
+            // metadata, so server and worker use the same contract.
+            ImagePreprocessingOptions? options = JsonSerializer.Deserialize(
                 manifest.PreprocessingJson,
-                WorkerJsonContext.Default.ImagePreprocessingOptions
-            ) ?? ImagePreprocessingOptions.FromConfig(upscalerConfig.Value);
+                SharedJsonContext.Default.ImagePreprocessingOptions
+            );
+            if (options is null)
+            {
+                logger.LogError(
+                    "The server's preprocessing options for task {TaskId} were null.",
+                    manifest.TaskId
+                );
+                throw new InvalidOperationException(
+                    $"The server's preprocessing options for task {manifest.TaskId} were null."
+                );
+            }
+
+            return options;
         }
         catch (JsonException ex)
         {
-            logger.LogWarning(
+            logger.LogError(
                 ex,
-                "Could not parse the server's preprocessing options for task {TaskId}; using the worker's own configuration.",
+                "Could not parse the server's preprocessing options for task {TaskId}.",
                 manifest.TaskId
             );
-            return ImagePreprocessingOptions.FromConfig(upscalerConfig.Value);
+            throw new InvalidOperationException(
+                $"Could not parse the server's preprocessing options for task {manifest.TaskId}.",
+                ex
+            );
         }
     }
 
@@ -189,6 +212,32 @@ public sealed class PageStreamClient(
             .Pages.Where(p => !completed.Contains(p.Index))
             .Select(p => p.Index)
             .ToList();
+
+        // Capability-gated spool metrics: only a server that negotiated SessionMetrics and sent both
+        // optional fields is trusted; a legacy server (or a missing field) leaves the worker on its
+        // previous behaviour of letting the server reject an over-budget upload.
+        PageStreamSpoolMetrics? spoolMetrics = ResolveSpoolMetrics(manifest);
+        if (spoolMetrics is not null)
+        {
+            logger.LogInformation(
+                "Task {TaskId} spool metrics: {CommittedBytes}/{MaxTaskBytes} bytes committed ({RemainingBytes} bytes remaining), {ResumedPages} page(s) already spooled.",
+                taskId,
+                spoolMetrics.CommittedBytes,
+                spoolMetrics.MaxTaskBytes,
+                spoolMetrics.RemainingBytes,
+                completed.Count
+            );
+
+            if (missing.Count > 0 && spoolMetrics.IsExhausted)
+            {
+                // The spool has already reached its per-task ceiling and pages remain: every future
+                // upload is rejected terminally as over budget. Fail fast before fetching and
+                // upscaling anything the server would discard.
+                throw new InvalidOperationException(
+                    $"Task {taskId} cannot make progress: the server spool already holds {spoolMetrics.CommittedBytes} of its {spoolMetrics.MaxTaskBytes}-byte per-task budget while {missing.Count} page(s) remain; further uploads would be rejected as over budget."
+                );
+            }
+        }
 
         // Reclaim directories an earlier run left behind: a worker killed mid-chapter never reaches its
         // own cleanup, and nothing else owns these directories.
@@ -272,8 +321,10 @@ public sealed class PageStreamClient(
                 taskId,
                 manifest.TaskIdentity,
                 upscalerIdentity,
+                manifest.AttemptId,
                 uploads.Reader,
                 uploadSlots,
+                spoolMetrics,
                 uploadFailureCts.Token
             );
             _ = uploadTask.ContinueWith(
@@ -359,16 +410,18 @@ public sealed class PageStreamClient(
             {
                 Task chapterTask = workerClient.RunChapterAsync(
                     chapterRequest,
-                    FetchPagesAsync(
+                    FetchPlannedPagesAsync(
                         client,
                         taskId,
                         manifest.TaskIdentity,
+                        manifest.DurableSpool,
                         missing,
                         nameByIndex,
+                        effectiveProfile,
                         sourceDirectory,
-                        uploadFailureCts.Token,
-                        preprocessing: ResolvePreprocessing(manifest),
-                        fetchedPaths: fetchedPagePaths
+                        ResolvePreprocessing(manifest),
+                        fetchedPagePaths,
+                        uploadFailureCts.Token
                     ),
                     progressReporter.Progress,
                     OnPageDone,
@@ -608,6 +661,7 @@ public sealed class PageStreamClient(
                         ResultJson = json,
                         TaskIdentity = manifest.TaskIdentity,
                         EngineIdentity = detectorIdentity,
+                        AttemptId = manifest.AttemptId,
                     },
                     deadline: DateTime.UtcNow.Add(PageTimeout),
                     cancellationToken: stoppingToken
@@ -683,6 +737,175 @@ public sealed class PageStreamClient(
     }
 
     /// <summary>
+    /// Fetches the missing pages for the upscale path in bounded windows and yields each window's
+    /// pages in the order <see cref="PageGroupingPlanner" /> chooses, so pages that can share one
+    /// upscaling session run contiguously. With grouping disabled, a lookahead of 1, or an old server
+    /// that does not advertise durable spool support, this falls back to the original single
+    /// <c>GetPages</c> stream over every missing page, in manifest order.
+    /// </summary>
+    private async IAsyncEnumerable<ChapterPage> FetchPlannedPagesAsync(
+        UpscalingService.UpscalingServiceClient client,
+        int taskId,
+        string taskIdentity,
+        bool manifestDurableSpool,
+        IReadOnlyList<int> missingPages,
+        IReadOnlyDictionary<int, string> nameByIndex,
+        UpscalerProfile effectiveProfile,
+        string sourceDirectory,
+        ImagePreprocessingOptions preprocessing,
+        System.Collections.Concurrent.ConcurrentDictionary<int, string>? fetchedPaths,
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken
+    )
+    {
+        int lookahead = upscalerConfig.Value.PageLookahead;
+        bool groupingEnabled = upscalerConfig.Value.PageGrouping;
+        // Windowed grouping relies on the server's durable spool/attempt-bound semantics. An old
+        // server neither advertises DurableSpool nor sends a manifest attempt id, so keep the
+        // legacy single sequential stream (empty attempt id) against it.
+        bool durableServer =
+            manifestDurableSpool || ServerCapabilities.Has(UpscalingCapabilities.DurableSpool);
+        if (!groupingEnabled || lookahead <= 1 || !durableServer)
+        {
+            // Grouping off, a window of one, or a legacy server: keep the legacy single stream
+            // and manifest order, so the server reopens the source archive only once for the chapter.
+            await foreach (
+                ChapterPage page in FetchPagesAsync(
+                    client,
+                    taskId,
+                    taskIdentity,
+                    missingPages,
+                    nameByIndex,
+                    sourceDirectory,
+                    cancellationToken,
+                    preprocessing: preprocessing,
+                    fetchedPaths: fetchedPaths
+                )
+            )
+            {
+                yield return page;
+            }
+
+            yield break;
+        }
+
+        // Bounded lookahead: fetch and preprocess one window of pages at a time, then hand the
+        // window's pages to the worker in session-grouped order. The next window is only requested
+        // once the consumer pulls past the last page of this window, so at most PageLookahead fetched
+        // source pages wait on disk (OnPageDone deletes each one as it finishes) and only one
+        // GetPages stream is open at a time.
+        //
+        // The plan is per window and is not re-planned after an observed mismatch: the worker does
+        // not report an engine session key back through OnPageDone, so there is no observed key to
+        // compare against. Grouping only reorders pages within a window; the engine's own session
+        // cache still keys the next page's session correctly regardless of the planned order. Both
+        // this window plan and the local engine's whole-chapter plan go through the same shared
+        // PagePlanBuilder and PagePlanTracker, so the key/order/replan logic cannot drift.
+        PagePlanContext planContext = CreatePlanContext(
+            effectiveProfile,
+            upscalerConfig.Value,
+            sessionFactory,
+            logger
+        );
+        for (int offset = 0; offset < missingPages.Count; offset += lookahead)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            int windowCount = Math.Min(lookahead, missingPages.Count - offset);
+            var window = new List<int>(windowCount);
+            for (int i = 0; i < windowCount; i++)
+            {
+                window.Add(missingPages[offset + i]);
+            }
+
+            var pagesByIndex = new Dictionary<int, ChapterPage>(windowCount);
+            var entries = new List<PagePlanEntry>(windowCount);
+            var metadataByIndex = new System.Collections.Concurrent.ConcurrentDictionary<
+                int,
+                PreprocessedPageMetadata
+            >();
+            await foreach (
+                ChapterPage page in FetchPagesAsync(
+                    client,
+                    taskId,
+                    taskIdentity,
+                    window,
+                    nameByIndex,
+                    sourceDirectory,
+                    cancellationToken,
+                    preprocessing: preprocessing,
+                    fetchedPaths: fetchedPaths,
+                    fetchedMetadata: metadataByIndex
+                )
+            )
+            {
+                pagesByIndex[page.Index] = page;
+                metadataByIndex.TryGetValue(page.Index, out PreprocessedPageMetadata? pageMetadata);
+                entries.Add(BuildPlanEntry(page, planContext, pageMetadata));
+            }
+
+            var tracker = new PagePlanTracker<object?>(entries, groupingEnabled);
+            foreach (int pageIndex in tracker.Order)
+            {
+                if (pagesByIndex.TryGetValue(pageIndex, out ChapterPage? page))
+                {
+                    yield return page;
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    ///     Builds the shared planning context for one chapter: the profile's scale and canonical
+    ///     output extension, the resolved backend and effective precision (matching the local engine's
+    ///     <c>PagePlanContext</c>), and the provisional model-hint resolver derived from the worker's
+    ///     models directory (the same resolver the local engine uses, so equal inputs produce equal
+    ///     plan keys). When the models directory is unavailable the resolver degrades to a null hint.
+    /// </summary>
+    internal static PagePlanContext CreatePlanContext(
+        UpscalerProfile effectiveProfile,
+        UpscalerConfig cfg,
+        IOnnxSessionFactory? sessionFactory,
+        ILogger logger
+    )
+    {
+        int scale = (int)effectiveProfile.ScalingFactor;
+        GpuBackend resolvedBackend = sessionFactory?.GetEffectiveBackend()
+            ?? cfg.PreferredGpuBackend;
+        // Production injects the session factory, so the resolved backend answers the fp16 question
+        // exactly as the local engine resolves it. Without a factory (tests or a host with no
+        // session) fall back to the explicit setting only: ResolveUseFp16 would probe host GPU/Vulkan
+        // capability, which is non-deterministic and unrelated to the backend token.
+        bool useFp16 = sessionFactory is not null
+            ? cfg.ResolveUseFp16(resolvedBackend)
+            : cfg.UseFp16 ?? false;
+        return new PagePlanContext(
+            scale,
+            MangaJaNaiWorkerClient.ToExtension(effectiveProfile.CompressionFormat),
+            useFp16,
+            resolvedBackend.ToString(),
+            ProvisionalModelHintResolver.Create(
+                cfg.ResolvedModelsDirectory,
+                scale,
+                useFp16,
+                cfg.PreferredModelArchitectures,
+                logger
+            )
+        );
+    }
+
+    private PagePlanEntry BuildPlanEntry(
+        ChapterPage page,
+        PagePlanContext planContext,
+        PreprocessedPageMetadata? preprocessedMetadata = null
+    )
+    {
+        PageImageMetadata? metadata = preprocessedMetadata is not null
+            ? PagePlanBuilder.FromPreprocessed(preprocessedMetadata)
+            : PageImageHeaderReader.ReadFromPath(page.Path, logger);
+        return PagePlanBuilder.BuildEntry(page.Index, metadata, planContext);
+    }
+
+    /// <summary>
     /// Fetches all still-missing pages over one <see cref="UpscalingService.UpscalingServiceClient.GetPages"/>
     /// stream, splitting it into per-page files and yielding each page as its terminating chunk
     /// arrives. One long-lived stream keeps the server from reopening and re-enumerating the source
@@ -699,7 +922,11 @@ public sealed class PageStreamClient(
             CancellationToken cancellationToken,
         bool preprocess = true,
         ImagePreprocessingOptions? preprocessing = null,
-        System.Collections.Concurrent.ConcurrentDictionary<int, string>? fetchedPaths = null
+        System.Collections.Concurrent.ConcurrentDictionary<int, string>? fetchedPaths = null,
+        System.Collections.Concurrent.ConcurrentDictionary<
+            int,
+            PreprocessedPageMetadata
+        >? fetchedMetadata = null
     )
     {
         if (missingPages.Count == 0)
@@ -853,14 +1080,23 @@ public sealed class PageStreamClient(
                     string pagePath = currentPath;
                     if (resizeService is not null)
                     {
-                        string preprocessedPath = await resizeService.PreprocessImageInPlaceAsync(
-                            currentPath,
-                            preprocessingOptions!,
-                            cancellationToken
-                        );
-                        if (!string.IsNullOrEmpty(preprocessedPath))
+                        // Preprocessing already decoded the page, so reuse the final dimensions and
+                        // grayscale it learned rather than decoding/reading headers again. The result
+                        // path is authoritative when a format conversion renamed the page.
+                        PreprocessedImageResult? preprocessed =
+                            await resizeService.PreprocessImageInPlaceWithMetadataAsync(
+                                currentPath,
+                                preprocessingOptions!,
+                                cancellationToken
+                            );
+                        if (!string.IsNullOrEmpty(preprocessed?.Path))
                         {
-                            pagePath = preprocessedPath;
+                            pagePath = preprocessed.Path;
+                        }
+
+                        if (preprocessed?.Metadata is { } pageMetadata)
+                        {
+                            fetchedMetadata?.TryAdd(currentIndex, pageMetadata);
                         }
                     }
 
@@ -933,16 +1169,38 @@ public sealed class PageStreamClient(
         return total < cap ? total : cap;
     }
 
+    /// <summary>
+    ///     Reads the server's spool metrics when the session has negotiated
+    ///     <see cref="UpscalingCapabilities.SessionMetrics" /> and the manifest carries both optional
+    ///     fields with a positive budget. Anything else is treated as absent so legacy servers and
+    ///     older manifest shapes keep the previous behaviour.
+    /// </summary>
+    private static PageStreamSpoolMetrics? ResolveSpoolMetrics(PageManifestResponse manifest) =>
+        ServerCapabilities.Has(UpscalingCapabilities.SessionMetrics)
+        && manifest.HasSpoolCommittedBytes
+        && manifest.HasSpoolMaxTaskBytes
+        && manifest.SpoolMaxTaskBytes > 0
+            ? new PageStreamSpoolMetrics(manifest.SpoolCommittedBytes, manifest.SpoolMaxTaskBytes)
+            : null;
+
     private async Task UploadLoopAsync(
         UpscalingService.UpscalingServiceClient client,
         int taskId,
         string identity,
         string engineIdentityValue,
+        string attemptId,
         ChannelReader<PageUpload> uploads,
         SemaphoreSlim uploadSlots,
+        PageStreamSpoolMetrics? spoolMetrics,
         CancellationToken stoppingToken
     )
     {
+        // Track the committed total locally so a page that would push the task past the server's
+        // per-task budget is stopped before its bytes are sent (the server would reject it
+        // terminally anyway). A replacement page is charged against the bytes it replaces, matching
+        // the server's accounting.
+        long committedBytes = spoolMetrics?.CommittedBytes ?? 0;
+        var uploadedPageSizes = new Dictionary<int, long>();
         await foreach (PageUpload upload in uploads.ReadAllAsync(stoppingToken))
         {
             // Re-read the live engine identity at the point a page is stamped for upload. The
@@ -968,8 +1226,28 @@ public sealed class PageStreamClient(
                 );
 
             int chunkNumber = 0;
+            long pageBytes;
             await using (FileStream file = File.OpenRead(upload.Path))
             {
+                pageBytes = file.Length;
+                if (spoolMetrics is not null)
+                {
+                    long replacedBytes = uploadedPageSizes.GetValueOrDefault(upload.PageIndex);
+                    PageStreamSpoolMetrics projected = spoolMetrics with
+                    {
+                        CommittedBytes = committedBytes,
+                    };
+                    if (projected.WouldExceed(pageBytes, replacedBytes))
+                    {
+                        // Deterministic over-budget failure: the server's per-task budget cannot
+                        // admit this page, so it would reject the upload terminally. Fail with the
+                        // same terminal disposition without sending the doomed bytes.
+                        throw new InvalidOperationException(
+                            $"Uploading page {upload.PageIndex} ({pageBytes} bytes) of task {taskId} would bring the server spool to {projected.ProjectedCommittedBytes(pageBytes, replacedBytes)} bytes, exceeding its {projected.MaxTaskBytes}-byte per-task budget."
+                        );
+                    }
+                }
+
                 byte[] buffer = new byte[ChunkSizeBytes];
                 int bytesRead;
                 while (
@@ -990,6 +1268,7 @@ public sealed class PageStreamClient(
                             Chunk = ByteString.CopyFrom(buffer, 0, bytesRead),
                             ContentIdentity = identity,
                             EngineIdentity = engineIdentityValue,
+                            AttemptId = attemptId,
                         },
                         stoppingToken
                     );
@@ -1008,6 +1287,7 @@ public sealed class PageStreamClient(
                     IsLast = true,
                     ContentIdentity = identity,
                     EngineIdentity = engineIdentityValue,
+                    AttemptId = attemptId,
                 },
                 stoppingToken
             );
@@ -1029,6 +1309,13 @@ public sealed class PageStreamClient(
                 throw new InvalidOperationException(
                     $"Uploading page {upload.PageIndex} of task {taskId} failed: {response.Message}"
                 );
+            }
+
+            if (spoolMetrics is not null)
+            {
+                long replacedBytes = uploadedPageSizes.GetValueOrDefault(upload.PageIndex);
+                committedBytes = committedBytes - replacedBytes + pageBytes;
+                uploadedPageSizes[upload.PageIndex] = pageBytes;
             }
 
             if (upload.DeleteAfterUpload)

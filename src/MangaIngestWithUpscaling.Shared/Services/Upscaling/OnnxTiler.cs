@@ -775,9 +775,10 @@ public static class OnnxTiler
     /// <summary>
     /// Estimates peak device memory for upscaling a region of <paramref name="width"/> x
     /// <paramref name="height"/> pixels: model weights plus the activation working set of a single
-    /// inference, rounded up to the tiler's uniform-tensor alignment. Edges of tiles carry
-    /// <see cref="DefaultTilePad"/> overlap on each side, which <paramref name="includeTilePadding"/>
-    /// accounts for.
+    /// inference, with each axis rounded up to the tiler's uniform-tensor alignment. A single-tile
+    /// region has no neighbour to overlap, so it carries no overlap padding; set
+    /// <paramref name="includeTilePadding"/> to account for the worst-case interior tile of a larger
+    /// grid, which is overlapped on both sides (<c>2 * DefaultTilePad</c> per axis).
     /// </summary>
     public static long EstimatePeakMemoryBytes(
         int width,
@@ -786,7 +787,7 @@ public static class OnnxTiler
         string modelNameOrPath,
         long modelSizeBytes = 0,
         bool isFp16 = false,
-        bool includeTilePadding = true
+        bool includeTilePadding = false
     )
     {
         long weights = EstimateModelBytes(modelNameOrPath, modelSizeBytes);
@@ -839,7 +840,8 @@ public static class OnnxTiler
 
         /// <summary>
         /// Pixels a single tile of this split is really inferred at: the tile plus
-        /// <see cref="DefaultTilePad"/> overlap on every side, rounded up to the tensor alignment.
+        /// <see cref="DefaultTilePad"/> overlap only on the sides that have a neighbour, rounded up
+        /// to the tensor alignment.
         /// </summary>
         public long PaddedTilePixels
         {
@@ -862,6 +864,19 @@ public static class OnnxTiler
     /// and throw away everything between the page edge and the tile edge as reflection padding — an
     /// 800 px wide page inferred as a 1600 px tile pays double for the same output.
     /// </para>
+    /// <para>
+    /// Overlap is counted per axis by the number of neighbours a tile can have on that axis: a
+    /// single-column grid has no horizontal neighbour (0 px), a two-column grid has at most one per
+    /// tile (<paramref name="overlap"/> px), and three or more columns have an interior tile with
+    /// two (<c>2 * overlap</c> px). The same applies to rows/vertical. The old fixed
+    /// <c>2 * overlap</c> on every axis over-allocated the tensor for single-row and single-column
+    /// grids, which are the common case for manga pages. Only this tensor padding changes: the
+    /// per-tile job geometry and the overlap handed to the blenders stay at
+    /// <see cref="DefaultTilePad"/> on every edge adjacent to another tile, so seam blending is
+    /// untouched. A split produced by <see cref="TileSplit.For"/>
+    /// always covers its page, so this per-axis bound is exact for its jobs; the page-aware overload
+    /// also accounts for the actual tile jobs of an arbitrary split.
+    /// </para>
     /// </summary>
     /// <param name="overlap">
     /// The per-side overlap the tiling path will actually use. It defaults to
@@ -873,11 +888,114 @@ public static class OnnxTiler
     public static (int Width, int Height) UniformTileTensorShape(
         TileSplit split,
         int overlap = DefaultTilePad
-    ) =>
-        (
-            Math.Max(TileAlignment, ((split.TileWidth + 2 * overlap + 63) / 64) * 64),
-            Math.Max(TileAlignment, ((split.TileHeight + 2 * overlap + 63) / 64) * 64)
+    )
+    {
+        int horizontalPad = AxisTileOverlapPadding(split.Columns, overlap);
+        int verticalPad = AxisTileOverlapPadding(split.Rows, overlap);
+        return (
+            Math.Max(
+                TileAlignment,
+                ((split.TileWidth + horizontalPad + TileAlignment - 1) / TileAlignment)
+                    * TileAlignment
+            ),
+            Math.Max(
+                TileAlignment,
+                ((split.TileHeight + verticalPad + TileAlignment - 1) / TileAlignment)
+                    * TileAlignment
+            )
         );
+    }
+
+    /// <summary>
+    /// The uniform tensor shape for <paramref name="split"/> over a page of
+    /// <paramref name="pageWidth"/> x <paramref name="pageHeight"/> pixels.
+    /// <para>
+    /// For a split produced by <see cref="TileSplit.For"/> this is identical to
+    /// <see cref="UniformTileTensorShape(TileSplit, int)"/>. It mirrors the tilers' job geometry for
+    /// an arbitrary split: a 1x1 grid is the whole page as one crop regardless of the split's
+    /// tile dimensions (both tilers special-case it with zero padding), and any other grid whose
+    /// tile sizes do not cover the page can carry overlap on both sides of an edge tile. The
+    /// actual per-tile padded crops are bounded, so the returned tensor is at least as large as
+    /// every crop the tiler really extracts, even for a degenerate split.
+    /// </para>
+    /// </summary>
+    public static (int Width, int Height) UniformTileTensorShape(
+        TileSplit split,
+        int pageWidth,
+        int pageHeight,
+        int overlap = DefaultTilePad
+    )
+    {
+        // Both tilers treat a grid of at most one tile as the whole page crop (no padding on
+        // either axis), ignoring the split's tile dimensions. Mirror that exactly rather than
+        // bounding TileWidth/TileHeight, which can be smaller than the page for an arbitrary split.
+        if (split.Columns <= 1 && split.Rows <= 1)
+        {
+            return (AlignedTileDimension(pageWidth), AlignedTileDimension(pageHeight));
+        }
+
+        (int width, int height) = UniformTileTensorShape(split, overlap);
+        int maxPaddedWidth = MaxPaddedTileExtent(
+            pageWidth,
+            split.Columns,
+            split.TileWidth,
+            overlap
+        );
+        int maxPaddedHeight = MaxPaddedTileExtent(
+            pageHeight,
+            split.Rows,
+            split.TileHeight,
+            overlap
+        );
+        return (
+            Math.Max(width, AlignedTileDimension(maxPaddedWidth)),
+            Math.Max(height, AlignedTileDimension(maxPaddedHeight))
+        );
+    }
+
+    /// <summary>
+    /// Overlap a tile can carry on one side of a grid of <paramref name="tileCount"/> tiles along
+    /// one axis: none for a single tile (no neighbour), one side for two tiles, both sides for a
+    /// grid with an interior tile; the latter two are capped by the per-side
+    /// <paramref name="overlap"/>.
+    /// </summary>
+    private static int AxisTileOverlapPadding(int tileCount, int overlap)
+    {
+        if (overlap <= 0 || tileCount <= 1)
+        {
+            return 0;
+        }
+
+        return tileCount == 2 ? overlap : 2 * overlap;
+    }
+
+    /// <summary>
+    /// The largest padded extent the tiler can produce for one tile along an axis of
+    /// <paramref name="extent"/> pixels split into <paramref name="tileCount"/> tiles of
+    /// <paramref name="tileSize"/> pixels. Mirrors the job math in <c>AutoSplit</c> and
+    /// <c>AvifGpuTiler.BuildTileJobs</c>, where each tile's crop is clamped to the page at both
+    /// edges, so an arbitrary split whose grid does not cover the page is still bounded exactly.
+    /// </summary>
+    private static int MaxPaddedTileExtent(int extent, int tileCount, int tileSize, int overlap)
+    {
+        if (tileCount <= 0 || extent <= 0)
+        {
+            return 0;
+        }
+
+        int maxOverlap = Math.Max(0, overlap);
+        int max = 0;
+        for (int i = 0; i < tileCount; i++)
+        {
+            int tileStart = i * tileSize;
+            int tile = Math.Min(tileSize, extent - tileStart);
+            int padStart = Math.Min(Math.Max(0, tileStart), maxOverlap);
+            int padEnd = Math.Min(Math.Max(0, extent - (tileStart + tile)), maxOverlap);
+            max = Math.Max(max, Math.Max(0, tile) + padStart + padEnd);
+        }
+
+        return max;
+    }
 
     /// <summary>
     /// The two device-specific factors the planner uses: how many times the analytic working set the
@@ -1062,6 +1180,14 @@ public static class OnnxTiler
     /// the memory model is quadratic in tile pixels with no cliff, so a large budget on a big card
     /// yields a single pass instead of an arbitrary clamp that left memory and throughput unused.
     /// </para>
+    /// <para>
+    /// <paramref name="isTileShapeRejected"/> lets the engine exclude a padded tensor shape that
+    /// already hit memory pressure at this budget (see the engine's failed-shape memory). It is
+    /// consulted before either fit test, for the whole-page candidate and for every grid candidate,
+    /// so a shape that failed is not planned again merely because the estimate still says it fits.
+    /// The emergency floors below ignore it: when nothing else is affordable the engine's own
+    /// halving descent is the backstop rather than returning nothing.
+    /// </para>
     /// </summary>
     public static TileSplit PlanTileSplit(
         int width,
@@ -1071,7 +1197,8 @@ public static class OnnxTiler
         long memoryBudgetBytes,
         long modelSizeBytes = 0,
         bool isFp16 = false,
-        DeviceMemoryProfile? profile = null
+        DeviceMemoryProfile? profile = null,
+        Func<int, int, bool>? isTileShapeRejected = null
     )
     {
         long weights = EstimateModelBytes(modelNameOrPath, modelSizeBytes);
@@ -1133,9 +1260,16 @@ public static class OnnxTiler
             singlePass,
             weights + sessionReservation + singlePassActivation
         );
-        bool singlePassFits = singlePassObserved is { } measuredSinglePass
-            ? measuredSinglePass <= memoryBudgetBytes * SinglePassSafetyFraction
-            : weights + singlePassActivation <= sessionBudget * SinglePassSafetyFraction;
+        (int singlePassWidth, int singlePassHeight) = UniformTileTensorShape(singlePass);
+        bool singlePassRejected =
+            isTileShapeRejected?.Invoke(singlePassWidth, singlePassHeight) == true;
+        bool singlePassFits =
+            !singlePassRejected
+            && (
+                singlePassObserved is { } measuredSinglePass
+                    ? measuredSinglePass <= memoryBudgetBytes * SinglePassSafetyFraction
+                    : weights + singlePassActivation <= sessionBudget * SinglePassSafetyFraction
+            );
         if (singlePassFits)
         {
             return singlePass;
@@ -1172,6 +1306,15 @@ public static class OnnxTiler
                 }
 
                 var candidate = new TileSplit(columns, rows, tileWidth, tileHeight);
+                (int candidatePaddedWidth, int candidatePaddedHeight) = UniformTileTensorShape(
+                    candidate
+                );
+                if (
+                    isTileShapeRejected?.Invoke(candidatePaddedWidth, candidatePaddedHeight) == true
+                )
+                {
+                    continue;
+                }
 
                 // Measured for a shape this device has already run, analytic otherwise. The
                 // analytic estimate is held against the session budget (the reservation is already
@@ -1396,7 +1539,7 @@ public static class OnnxTiler
     /// <summary>
     /// Discovers available GPU VRAM and computes the safe memory budget for tile size estimation.
     /// Prioritizes Vulkan VK_EXT_memory_budget (driver-calculated memory budget across AMD, NVIDIA, Intel),
-    /// falling back to Linux DRM sysfs (AMD/Intel) and nvidia-smi (NVIDIA), and finally a safe default budget.
+    /// falling back to Linux DRM sysfs (AMD/Intel) and NVIDIA NVML / nvidia-smi, and finally a safe default budget.
     /// Automatically adapts to dedicated/NAS vs desktop environments.
     /// <para>
     /// The driver's own <c>heapBudget</c> is used verbatim only while the card counts as quasi-exclusive
@@ -1505,7 +1648,7 @@ public static class OnnxTiler
     /// what others hold, plus the caller's own footprint, which <see cref="BudgetFromVulkanMetrics"/>
     /// then takes back out as the discount — so the budget is the same on every page and the tile shape
     /// stops churning. That branch is portable (the driver reports it on Windows too). A system-wide
-    /// source (Linux DRM sysfs for AMD/Intel, nvidia-smi for NVIDIA on either OS) is the fallback for a
+    /// source (Linux DRM sysfs for AMD/Intel, NVML with an nvidia-smi fallback for NVIDIA on either OS) is the fallback for a
     /// host whose driver reports no budget, and there the caller's own footprint is discounted out of
     /// the figure instead.
     /// </para>
@@ -1596,8 +1739,8 @@ public static class OnnxTiler
 
     /// <summary>
     /// Total, used and free device memory from a source that measures the whole device rather than this
-    /// process: Linux DRM sysfs (AMD/Intel) or nvidia-smi (NVIDIA, both OSes). (0, 0, 0) when neither is
-    /// available, which is the case on a Windows AMD or Intel host.
+    /// process: Linux DRM sysfs (AMD/Intel) or NVIDIA memory via NVML, falling back to nvidia-smi.
+    /// (0, 0, 0) when neither is available, which is the case on a Windows AMD or Intel host.
     /// </summary>
     private static (long Total, long Used, long Free) GetSystemWideVramInfo(int deviceId)
     {
@@ -1715,7 +1858,7 @@ public static class OnnxTiler
             return (selected.Total, selected.Used, free);
         }
 
-        // 3. Fallback: NVIDIA (nvidia-smi)
+        // 3. Fallback: NVIDIA (NVML, then nvidia-smi)
         var nvidiaInfo = TryGetNvidiaGpuMemory(deviceId);
         if (nvidiaInfo.HasValue && nvidiaInfo.Value.Total > 0)
         {
@@ -1919,10 +2062,20 @@ public static class OnnxTiler
     private const int NvidiaSmiTimeoutMs = 1000;
 
     /// <summary>
-    /// Runs <c>nvidia-smi</c> with <paramref name="arguments"/> and returns its stdout, or null when it
-    /// is not installed, fails, or does not finish inside <see cref="NvidiaSmiTimeoutMs"/>.
+    /// Test seam replacing the <c>nvidia-smi</c> subprocess, mirroring <see cref="RunImplOverride" />:
+    /// a test that pins the NVML-first ordering needs to observe that no subprocess was spawned, and
+    /// to script the output of the one that is. Production never sets it.
     /// </summary>
-    private static string? RunNvidiaSmi(string arguments)
+    internal static AsyncLocal<Func<string, string?>?> NvidiaSmiImplOverride { get; } = new();
+
+    private static string? RunNvidiaSmi(string arguments) =>
+        (NvidiaSmiImplOverride.Value ?? DefaultNvidiaSmiRun)(arguments);
+
+    /// <summary>
+    /// Runs <c>nvidia-smi</c> with <paramref name="arguments" /> and returns its stdout, or null when it
+    /// is not installed, fails, or does not finish inside <see cref="NvidiaSmiTimeoutMs" />.
+    /// </summary>
+    private static string? DefaultNvidiaSmiRun(string arguments)
     {
         try
         {
@@ -1976,8 +2129,19 @@ public static class OnnxTiler
         }
     }
 
-    private static (long Total, long Used)? TryGetNvidiaGpuMemory(int deviceId)
+    /// <summary>
+    /// Whole-device NVIDIA memory for <paramref name="deviceId" />, in bytes, from whichever source
+    /// can answer: NVML directly when the driver is loaded (the same figures nvidia-smi's
+    /// <c>memory.total</c>/<c>memory.used</c> columns carry, without the subprocess), and the
+    /// <c>nvidia-smi</c> probe otherwise. Null when neither could be asked.
+    /// </summary>
+    internal static (long Total, long Used)? TryGetNvidiaGpuMemory(int deviceId)
     {
+        if (NvmlMemoryProvider.TryGetDeviceMemory(deviceId, out NvmlDeviceMemory nvml))
+        {
+            return (nvml.Total, nvml.Used);
+        }
+
         string? output = RunNvidiaSmi(
             $"--id={deviceId} --query-gpu=memory.total,memory.used --format=csv,noheader,nounits"
         );
@@ -2004,13 +2168,27 @@ public static class OnnxTiler
     }
 
     /// <summary>
-    /// This process's own device memory as nvidia-smi reports it, or null when nvidia-smi could not be
-    /// asked. This is the per-process source for a host whose driver puts a device-wide figure in
-    /// <c>VK_EXT_memory_budget</c> (see <see cref="VulkanUsageIsDeviceWide"/>): there nvidia-smi is the
-    /// only thing that separates this process's allocations from every other tenant's.
+    /// This process's own device memory as the NVIDIA driver reports it, or null when neither source
+    /// could be asked. NVML answers first when the driver is loaded: its compute-running-process list
+    /// carries the same per-process figures nvidia-smi's <c>--query-compute-apps</c> table does,
+    /// without the subprocess. This is the per-process source for a host whose driver puts a
+    /// device-wide figure in <c>VK_EXT_memory_budget</c> (see <see cref="VulkanUsageIsDeviceWide" />):
+    /// there the per-process query is the only thing that separates this process's allocations from
+    /// every other tenant's.
     /// </summary>
-    private static long? TryGetNvidiaProcessMemoryBytes(int deviceId)
+    internal static long? TryGetNvidiaProcessMemoryBytes(int deviceId)
     {
+        if (
+            NvmlMemoryProvider.TryGetProcessMemoryBytes(
+                deviceId,
+                Environment.ProcessId,
+                out long nvmlBytes
+            )
+        )
+        {
+            return nvmlBytes;
+        }
+
         string? output = RunNvidiaSmi(
             $"--id={deviceId} --query-compute-apps=pid,used_memory --format=csv,noheader,nounits"
         );
@@ -2156,8 +2334,17 @@ public static class OnnxTiler
 
         // One uniform tensor shape for every tile keeps ONNX Runtime (WebGPU / Dawn EP) from
         // re-allocating per tile and accumulating arena memory in Vulkan VRAM/GTT. It follows the
-        // tiles this grid produces, so nothing is inferred that the page does not contain.
-        (int uniformTargetW, int uniformTargetH) = UniformTileTensorShape(split, overlap);
+        // tiles this grid produces, so nothing is inferred that the page does not contain. Only the
+        // tensor padding for absent neighbours is reduced; the tile jobs below keep the full overlap
+        // on every edge that borders another tile, so blending seams are unchanged. The page dims
+        // are passed too so a split that does not cover the page cannot under-allocate the tensor
+        // below a tile's real padded crop.
+        (int uniformTargetW, int uniformTargetH) = UniformTileTensorShape(
+            split,
+            width,
+            height,
+            overlap
+        );
 
         if (tileCountX <= 1 && tileCountY <= 1)
         {
@@ -2685,6 +2872,75 @@ public static class OnnxTiler
 
         return false;
     }
+
+    /// <summary>
+    /// True for failures that mean a shape did not fit in device memory, as opposed to a lost
+    /// device, reset, illegal access or command-submission fault. The memory-pressure descent still
+    /// uses <see cref="IsMemoryException"/>; the failed-tile-shape memory uses this narrower test so
+    /// a driver event is not remembered as evidence against one padded shape.
+    /// <para>
+    /// Device/driver fault tokens are checked first and win: a message carrying device lost, reset,
+    /// illegal memory access, command submission, DXGI_ERROR or suspended/disconnected context is
+    /// excluded even when it also carries allocation or cascade tokens (for example
+    /// <c>VK_ERROR_DEVICE_LOST … Failed to allocate … is invalid due to a previous error</c>). Only
+    /// then are allocation failures matched: <see cref="OutOfMemoryException"/> and the
+    /// allocation-specific provider messages <c>allocate</c>, <c>out of memory</c>,
+    /// <c>cudaMalloc</c>, <c>hipMalloc</c>, <c>VK_ERROR_OUT_OF</c>, <c>raw_hash_map</c>,
+    /// <c>allocation failed</c>, <c>CL_MEM_OBJECT_ALLOCATION_FAILURE</c> and Dawn's consequence text
+    /// <c>is invalid due to a previous error</c>. Inner exceptions are checked recursively with the
+    /// same rule: an outer device fault returns false; otherwise an inner allocation failure makes
+    /// the exception an allocation failure.
+    /// </para>
+    /// </summary>
+    internal static bool IsAllocationMemoryFailure(Exception ex)
+    {
+        if (ex is OnnxRuntimeException onnxEx && ContainsDeviceFaultToken(onnxEx.Message))
+        {
+            return false;
+        }
+
+        if (ex is OutOfMemoryException)
+        {
+            return true;
+        }
+
+        if (ex is OnnxRuntimeException runtimeEx && ContainsAllocationToken(runtimeEx.Message))
+        {
+            return true;
+        }
+
+        return ex.InnerException != null && IsAllocationMemoryFailure(ex.InnerException);
+    }
+
+    private static bool ContainsDeviceFaultToken(string msg) =>
+        msg.Contains("device lost", StringComparison.OrdinalIgnoreCase)
+        || msg.Contains("VK_ERROR_DEVICE_LOST", StringComparison.OrdinalIgnoreCase)
+        || msg.Contains("DEVICE_LOST", StringComparison.OrdinalIgnoreCase)
+        || msg.Contains("command submission", StringComparison.OrdinalIgnoreCase)
+        || msg.Contains("illegal memory access", StringComparison.OrdinalIgnoreCase)
+        || msg.Contains("cudaerrorillegaladdress", StringComparison.OrdinalIgnoreCase)
+        || msg.Contains("device_disconnected", StringComparison.OrdinalIgnoreCase)
+        || msg.Contains("device disconnected", StringComparison.OrdinalIgnoreCase)
+        || msg.Contains("context lost", StringComparison.OrdinalIgnoreCase)
+        || msg.Contains("context is lost", StringComparison.OrdinalIgnoreCase)
+        || msg.Contains("device suspended", StringComparison.OrdinalIgnoreCase)
+        || msg.Contains("has been suspended", StringComparison.OrdinalIgnoreCase)
+        || msg.Contains("driver reset", StringComparison.OrdinalIgnoreCase)
+        || msg.Contains("device reset", StringComparison.OrdinalIgnoreCase)
+        || msg.Contains("gpu reset", StringComparison.OrdinalIgnoreCase)
+        || msg.Contains("will not respond", StringComparison.OrdinalIgnoreCase)
+        || msg.Contains("DXGI_ERROR", StringComparison.OrdinalIgnoreCase);
+
+    private static bool ContainsAllocationToken(string msg) =>
+        msg.Contains("allocate", StringComparison.OrdinalIgnoreCase)
+        || msg.Contains("out of memory", StringComparison.OrdinalIgnoreCase)
+        || msg.Contains("cudaMalloc", StringComparison.OrdinalIgnoreCase)
+        || msg.Contains("hipMalloc", StringComparison.OrdinalIgnoreCase)
+        || msg.Contains("VK_ERROR_OUT_OF", StringComparison.OrdinalIgnoreCase)
+        || msg.Contains("raw_hash_map", StringComparison.OrdinalIgnoreCase)
+        || msg.Contains("allocation failed", StringComparison.OrdinalIgnoreCase)
+        || msg.Contains("CL_MEM_OBJECT_ALLOCATION_FAILURE", StringComparison.OrdinalIgnoreCase)
+        || msg.Contains("is invalid due to a previous error", StringComparison.OrdinalIgnoreCase);
 
     public static byte[] ExtractCrop(byte[] src, int srcWidth, int x, int y, int w, int h)
     {

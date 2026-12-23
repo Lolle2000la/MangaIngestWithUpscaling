@@ -86,7 +86,8 @@ public sealed class EngineIdentityProvider(
 
                 _detector = EngineIdentity.ForDetector(
                     config.Value.ResolvedModelsDirectory,
-                    effectiveBackend
+                    effectiveBackend,
+                    cudaPreferNhwc: config.Value.CudaPreferNhwc
                 );
                 _detectorBackend = effectiveBackend;
                 return _detector;

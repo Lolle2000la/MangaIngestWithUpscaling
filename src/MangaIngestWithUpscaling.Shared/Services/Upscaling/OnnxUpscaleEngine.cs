@@ -1,13 +1,21 @@
+using System.Collections.Concurrent;
+using System.Globalization;
 using System.IO.Compression;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
 using AutoRegisterInject;
 using MangaIngestWithUpscaling.Shared.Configuration;
 using MangaIngestWithUpscaling.Shared.Constants;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
+using MangaIngestWithUpscaling.Shared.Services.ImageProcessing;
 using MangaIngestWithUpscaling.Shared.Services.Inference;
+using MangaIngestWithUpscaling.Shared.Services.Upscaling.AvifGpu;
+using MangaIngestWithUpscaling.Shared.Services.Upscaling.Spool;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Microsoft.ML.OnnxRuntime;
 using Microsoft.ML.OnnxRuntime.Tensors;
@@ -20,10 +28,29 @@ public class OnnxUpscaleEngine(
     IOnnxSessionFactory sessionFactory,
     IOptions<UpscalerConfig> config,
     IDeviceMemoryCalibrator deviceCalibrator,
-    ILogger<OnnxUpscaleEngine> logger
+    ILogger<OnnxUpscaleEngine> logger,
+    PageSpoolStore? pageSpoolStore = null
 ) : IOnnxUpscaleEngine
 {
+    private readonly PageSpoolStore _pageSpoolStore = pageSpoolStore
+        ?? new PageSpoolStore(config, NullLogger<PageSpoolStore>.Instance);
+
     private string ModelsDirectory => config.Value.ResolvedModelsDirectory;
+
+    /// <summary>
+    /// Set when the native avifgpu encoder reports a CUDA fault: the device context is poisoned for
+    /// every later page, so the GPU AVIF path is disabled for the rest of the process (the engine is a
+    /// singleton, so "process-wide" and "engine-wide" are the same scope here) and pages fall back to
+    /// the CPU tiler with the NetVips writer. Never cleared — a restart is the only reset.
+    /// </summary>
+    private volatile bool _avifGpuDisabled;
+
+    /// <summary>
+    /// Whether the one-shot warning an explicit <see cref="AvifEncoder.Av1Gpu"/> gets for a page that
+    /// cannot use the GPU encoder has already been logged. The warning exists so an operator who asked
+    /// for the GPU encoder learns it is not being used; repeating it per page would be noise.
+    /// </summary>
+    private bool _avifGpuFallbackWarned;
 
     /// <summary>
     /// Side length of the tile used to find out whether a model can run on this device.
@@ -156,7 +183,15 @@ public class OnnxUpscaleEngine(
     /// (<see cref="OnnxTiler.UniformTileTensorShape"/>), so a run of them shares a shape already.
     /// </para>
     /// </summary>
-    private (string Model, int Width, int Height, OnnxTiler.TileSplit Split) _stickyPlan;
+    private (
+        string Model,
+        int Width,
+        int Height,
+        int Scale,
+        bool IsFp16,
+        GpuBackend Backend,
+        OnnxTiler.TileSplit Split
+    ) _stickyPlan;
 
     /// <summary>
     /// How far the sticky plan's predicted peak may exceed the current budget before the page is
@@ -165,6 +200,64 @@ public class OnnxUpscaleEngine(
     /// backstop for anything the bound lets through.
     /// </summary>
     private const double StickyPlanBudgetTolerance = 0.05;
+
+    /// <summary>
+    /// How far the budget must grow above the budget at which a padded tile shape hit memory
+    /// pressure before that shape is planned again. Same 5% reasoning as
+    /// <see cref="StickyPlanBudgetTolerance"/>: budgets wobble by a few megabytes between pages
+    /// (and pressure can be transient), so retrying at essentially the same budget would repeat the
+    /// failure. Only a meaningful increase makes the shape plausible again, and if it fails there
+    /// the recorded budget is raised to the larger value.
+    /// </summary>
+    private const double FailedTileShapeBudgetMargin = 0.05;
+
+    /// <summary>
+    /// Upper bound on the failed-tile-shape memory. The number of distinct model/backend/shape
+    /// combinations a process meets is small, but it is not trusted to stay bounded on a host that
+    /// churns models or tile shapes; overflow clears the map and restarts, which only costs one
+    /// repeated failed attempt per shape — never a wrong answer.
+    /// </summary>
+    private const int FailedTileShapeCacheCapacity = 64;
+
+    /// <summary>
+    /// Padded tile shapes that hit an allocation-type memory failure and the largest memory budget
+    /// each failed at, for this process. The engine is a registered singleton, so this is
+    /// process-lifetime state rather than a persistent calibration: it is the in-process memory of
+    /// what actually failed, which the planner's estimate cannot know. A grid the engine had to
+    /// halve away from is therefore not planned again at the same budget on the next page.
+    /// <para>
+    /// Keyed by model path, backend, scale, dtype precision and padded tensor shape, because the
+    /// same padded shape is a different allocation problem on another model/provider/precision.
+    /// Only allocation failures (<see cref="OnnxTiler.IsAllocationMemoryFailure"/>) are recorded —
+    /// never device-lost/reset faults, configuration faults, cancellations or non-finite output.
+    /// Guarded by <see cref="_failedTileShapeGate"/>; only this dictionary is touched under that
+    /// lock, so no planner or session-factory call runs under it and it cannot invert the
+    /// <see cref="_stickyPlanGate"/> / <see cref="_sessionShapeGate"/> pairing.
+    /// </para>
+    /// </summary>
+    private readonly Dictionary<FailedTileShapeKey, long> _failedTileShapes = new();
+
+    private readonly Lock _failedTileShapeGate = new();
+
+    private readonly record struct FailedTileShapeKey(
+        string ModelPath,
+        GpuBackend Backend,
+        int Scale,
+        bool IsFp16,
+        int PaddedWidth,
+        int PaddedHeight
+    );
+
+    /// <summary>
+    /// Whether a shape whose largest observed failure was <paramref name="failedBudgetBytes"/>
+    /// should still be rejected at <paramref name="budgetBytes"/>. At or below the failed budget
+    /// plus the headroom margin the shape stays blocked; above it the shape may be retried. The
+    /// comparison goes through double so a huge failed budget cannot overflow the multiplication.
+    /// </summary>
+    internal static bool IsFailedTileShapeBlockedAtBudget(
+        long failedBudgetBytes,
+        long budgetBytes
+    ) => budgetBytes <= failedBudgetBytes * (1 + FailedTileShapeBudgetMargin);
 
     /// <summary>
     /// Device memory the engine's own cached session holds once it has run a page, as the planner
@@ -185,12 +278,58 @@ public class OnnxUpscaleEngine(
     /// </summary>
     private long _ownSessionMeasuredDeltaBytes;
 
+    /// <summary>
+    /// The predicted peak of every upscale-namespace session the engine has run a page on and the
+    /// factory still holds, keyed by (model full path, variant) so the same variant on two models
+    /// is accounted separately. With multi-session caching the fallback discount (used only where
+    /// the driver has no per-process figure) has to cover every resident grid, not just the last
+    /// one that ran, so the fallback sums these. The figures are reconciled against
+    /// <see cref="IOnnxSessionFactory.GetResidentUpscaleSessionVariants"/> both after every page
+    /// and when the budget is read: the factory can drop a variant on its own (an LRU eviction,
+    /// a demotion flush, a capacity drop), and a stale figure would keep being charged and
+    /// over-discount the budget. Guarded by <see cref="_sessionShapeGate"/>.
+    /// <para>
+    /// Empty while the effective capacity is 1 — the single-session behaviour keeps using
+    /// <see cref="_ownSessionPeakBytes"/> alone, exactly as before.
+    /// </para>
+    /// </summary>
+    private readonly Dictionary<(string ModelPath, string Variant), long> _residentPeakBytes =
+        new();
+
+    /// <summary>
+    /// The input dtype each model resolved to, keyed by model path and the backend the session
+    /// would be built on. Read by the page's dtype probe above capacity one, where fetching the
+    /// upscaler through the default namespace would keep a duplicate resident. Bounded like the
+    /// verdict cache: overflow clears it and restarts, which only costs the next page one
+    /// temporary session — never a wrong answer.
+    /// </summary>
+    private readonly ConcurrentDictionary<
+        (string ModelPath, GpuBackend Backend),
+        bool
+    > _modelInputFp16 = new();
+
     private readonly record struct UpscaledPage(
         byte[] Bytes,
         int Width,
         int Height,
-        bool IsGrayscale
+        bool IsGrayscale,
+        bool PreEncoded
     );
+
+    /// <summary>
+    ///     The upscale-namespace session a page actually ran on: the model full path and the variant
+    ///     key the factory caches it under (for the single-session path, the variant the same grid
+    ///     would use once multi-session caching is active). The whole-CBZ scheduler feeds this back
+    ///     into replanning, next-use hints and optional preloading.
+    /// </summary>
+    internal readonly record struct ObservedUpscaleSession(string ModelPath, string Variant);
+
+    private ObservedUpscaleSession? _lastObservedUpscaleSession;
+
+    /// <summary>
+    ///     The session the most recent page inference resolved to, exposed for the scheduler and tests.
+    /// </summary>
+    internal ObservedUpscaleSession? LastObservedUpscaleSession => _lastObservedUpscaleSession;
 
     public async Task UpscaleFileAsync(
         string inputPath,
@@ -219,6 +358,32 @@ public class OnnxUpscaleEngine(
         CompressionFormat format,
         int? quality,
         CancellationToken cancellationToken
+    ) =>
+        (
+            await UpscaleFileStagedWithSessionAsync(
+                inputPath,
+                outputPath,
+                scale,
+                format,
+                quality,
+                cancellationToken
+            )
+        ).Write;
+
+    /// <summary>
+    ///     Like <see cref="UpscaleFileStagedAsync"/>, but also reports the model/variant session the
+    ///     page's inference resolved to so the whole-CBZ scheduler can observe it.
+    /// </summary>
+    private async Task<(
+        Task Write,
+        ObservedUpscaleSession Session
+    )> UpscaleFileStagedWithSessionAsync(
+        string inputPath,
+        string outputPath,
+        int scale,
+        CompressionFormat format,
+        int? quality,
+        CancellationToken cancellationToken
     )
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -228,7 +393,7 @@ public class OnnxUpscaleEngine(
             throw new FileNotFoundException($"Input image not found: {inputPath}", inputPath);
         }
 
-        UpscaledPage upscaled = await Task.Run(
+        (UpscaledPage Upscaled, ObservedUpscaleSession Session) inferred = await Task.Run(
             async () =>
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -298,25 +463,31 @@ public class OnnxUpscaleEngine(
                 // page cost *us* and not what the whole card did.
                 long? processVramBefore = ReadProcessMemoryBytes(deviceId);
 
-                (string model, byte[] upscaledBytes) = await UpscaleWithFirstWorkingModelAsync(
-                    inputPath,
-                    SelectCandidates,
-                    inputBytes,
-                    origWidth,
-                    origHeight,
-                    scale,
-                    deviceId,
-                    processVramBefore,
-                    allowProviderDemotion: true,
-                    cancellationToken
-                );
+                (string model, string variant, byte[] upscaledBytes, bool preEncoded) =
+                    await UpscaleWithFirstWorkingModelAsync(
+                        inputPath,
+                        SelectCandidates,
+                        inputBytes,
+                        origWidth,
+                        origHeight,
+                        scale,
+                        deviceId,
+                        processVramBefore,
+                        allowProviderDemotion: true,
+                        format,
+                        isGrayscale,
+                        quality,
+                        cancellationToken
+                    );
 
                 UpscaledPage page = new(
                     upscaledBytes,
                     origWidth * scale,
                     origHeight * scale,
-                    isGrayscale
+                    isGrayscale,
+                    preEncoded
                 );
+                ObservedUpscaleSession session = new(model, variant);
 
                 // Compared against the reading taken before the page, not an absolute threshold: the
                 // GTT baseline alone already sits near 1 GB on a desktop, so an absolute figure fires
@@ -362,20 +533,23 @@ public class OnnxUpscaleEngine(
                     // drain — the footprint would stay up through the next page, which then budgets
                     // against it. No inference scope is held here (the page's own ended with
                     // UpscaleWithModelAsync), which is what makes the write lock safe to take.
-                    sessionFactory.ReleaseCachedSessions();
+                    ReleaseFactorySessionsAndForgetPeaks();
                     GC.Collect();
                 }
 
                 cancellationToken.ThrowIfCancellationRequested();
 
-                return page;
+                return (page, session);
             },
             cancellationToken
         );
 
+        UpscaledPage upscaled = inferred.Upscaled;
+        _lastObservedUpscaleSession = inferred.Session;
+
         // Encoding is CPU-only (and takes seconds for a 4x page). Handing it back as a separate
         // task lets the caller start the next page's inference instead of leaving the GPU idle.
-        return Task.Run(
+        Task write = Task.Run(
             async () =>
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -387,7 +561,16 @@ public class OnnxUpscaleEngine(
                 string partial = PartialPath(outputPath);
                 try
                 {
-                    WriteUpscaledPage(upscaled, partial, format, quality);
+                    if (upscaled.PreEncoded)
+                    {
+                        // The GPU encoder already produced the final file bytes; this is a copy, not
+                        // an encode, and the staged publish below is unchanged.
+                        await File.WriteAllBytesAsync(partial, upscaled.Bytes, cancellationToken);
+                    }
+                    else
+                    {
+                        WriteUpscaledPage(upscaled, partial, format, quality);
+                    }
                     // Acquire only for the publish move: encoding must not hold the chapter gate.
                     using IDisposable publishGate = await ChapterArchiveWriteGate
                         .AcquireAsync(outputPath, cancellationToken)
@@ -408,6 +591,8 @@ public class OnnxUpscaleEngine(
             },
             cancellationToken
         );
+
+        return (write, inferred.Session);
     }
 
     /// <summary>
@@ -470,6 +655,27 @@ public class OnnxUpscaleEngine(
         IProgress<UpscaleProgress>? progress,
         CancellationToken cancellationToken
     ) =>
+        UpscaleCbzAsync(
+            inputCbzPath,
+            outputCbzPath,
+            scale,
+            format,
+            quality,
+            progress,
+            (PageUpscaleSpoolContext?)null,
+            cancellationToken
+        );
+
+    public Task UpscaleCbzAsync(
+        string inputCbzPath,
+        string outputCbzPath,
+        int scale,
+        CompressionFormat format,
+        int? quality,
+        IProgress<UpscaleProgress>? progress,
+        PageUpscaleSpoolContext? spoolContext,
+        CancellationToken cancellationToken
+    ) =>
         RewriteCbzAsync(
             inputCbzPath,
             outputCbzPath,
@@ -479,6 +685,7 @@ public class OnnxUpscaleEngine(
             progress,
             MaxArchiveEntryBytes,
             MaxArchiveBytes,
+            spoolContext,
             cancellationToken
         );
 
@@ -486,6 +693,35 @@ public class OnnxUpscaleEngine(
     /// The whole-CBZ implementation with the decompression caps as parameters.
     /// <see cref="UpscaleCbzAsync"/> passes the production constants; a test passes small values to
     /// exercise the caps against a crafted archive without generating a half-gigabyte entry.
+    /// </summary>
+    internal Task RewriteCbzAsync(
+        string inputCbzPath,
+        string outputCbzPath,
+        int scale,
+        CompressionFormat format,
+        int? quality,
+        IProgress<UpscaleProgress>? progress,
+        long maxEntryBytes,
+        long maxArchiveBytes,
+        CancellationToken cancellationToken
+    ) =>
+        RewriteCbzAsync(
+            inputCbzPath,
+            outputCbzPath,
+            scale,
+            format,
+            quality,
+            progress,
+            maxEntryBytes,
+            maxArchiveBytes,
+            (PageUpscaleSpoolContext?)null,
+            cancellationToken
+        );
+
+    /// <summary>
+    /// Whole-CBZ rewrite with an optional caller-supplied spool identity. Encoded pages live in the
+    /// semi-durable <see cref="PageSpoolStore"/> attempt so a retry of the same source and pipeline
+    /// adopts the committed pages; decode/extract scratch and the assembled archive stay ephemeral.
     /// </summary>
     internal async Task RewriteCbzAsync(
         string inputCbzPath,
@@ -496,6 +732,7 @@ public class OnnxUpscaleEngine(
         IProgress<UpscaleProgress>? progress,
         long maxEntryBytes,
         long maxArchiveBytes,
+        PageUpscaleSpoolContext? spoolContext,
         CancellationToken cancellationToken
     )
     {
@@ -522,123 +759,233 @@ public class OnnxUpscaleEngine(
         }
         string tempOutCbz = PartialPath(outputCbzPath);
 
+        PageSpoolAttempt? spoolAttempt = null;
+        PageSpoolState failureState = PageSpoolState.Interrupted;
+        bool published = false;
+
         try
         {
-            using (var inArchive = ZipFile.OpenRead(inputCbzPath))
-            using (var outArchive = ZipFile.Open(tempOutCbz, ZipArchiveMode.Create))
+            string targetExt = MangaJaNaiWorkerClient.ToExtension(format);
+
+            UpscalerConfig cfg = config.Value;
+            GpuBackend resolvedBackend = sessionFactory.GetEffectiveBackend();
+            bool useFp16 = cfg.ResolveUseFp16(resolvedBackend);
+            string engineIdentity = EngineIdentity.ForUpscaler(cfg, resolvedBackend);
+            string pipelineFingerprint = spoolContext?.PipelineFingerprint
+                is { Length: > 0 } suppliedPipeline
+                ? suppliedPipeline
+                : ComputePipelineFingerprint(cfg, engineIdentity, scale, format, quality);
+
+            string sourceFingerprint = spoolContext?.SourceFingerprint
+                is { Length: > 0 } suppliedSource
+                ? suppliedSource
+                : await ComputeFileSha256HexAsync(inputCbzPath, cancellationToken);
+
+            string taskKey = !string.IsNullOrWhiteSpace(spoolContext?.TaskKey)
+                ? spoolContext!.TaskKey
+                : "local-"
+                    + Sha256Hex(
+                        NormalizeSpoolPath(inputCbzPath) + "|" + NormalizeSpoolPath(outputCbzPath)
+                    );
+            string destinationIdentity = !string.IsNullOrWhiteSpace(
+                spoolContext?.DestinationIdentity
+            )
+                ? spoolContext!.DestinationIdentity!
+                : NormalizeSpoolPath(outputCbzPath);
+
+            long configuredMaxSpool = cfg.ResolvedMaxSpoolBytesPerTask;
+            long maxTaskBytes = Math.Min(
+                configuredMaxSpool > 0 ? configuredMaxSpool : MaxArchiveBytes,
+                maxArchiveBytes
+            );
+
+            PageSpoolAttempt? openedAttempt = null;
+            List<PageSpoolPageDescriptor> descriptors = [];
+            using (ZipArchive inArchive = ZipFile.OpenRead(inputCbzPath))
             {
-                // The one extension mapping both upscale paths share, so a format never resolves to
-                // ".jpg" here and ".jpeg" on the streamed path.
-                string targetExt = MangaJaNaiWorkerClient.ToExtension(format);
+                List<PlannedPage> plannedPages = BuildPagePlan(inArchive, targetExt, inputCbzPath);
+                descriptors = plannedPages.Select(page => page.Descriptor).ToList();
 
-                // Total decompressed bytes read out of the source archive so far, for the per-archive
-                // cap. Counted across both the page extraction and the non-image pass-through.
-                long archiveBytes = 0;
+                string identity = ComputeSpoolIdentity(
+                    sourceFingerprint,
+                    scale,
+                    format,
+                    quality,
+                    pipelineFingerprint,
+                    descriptors.Count
+                );
 
-                var entries = new List<ZipArchiveEntry>(inArchive.Entries.Count);
-                var seenNames = new HashSet<string>(StringComparer.Ordinal);
-                foreach (var entry in inArchive.Entries)
+                PageSpoolOpenRequest request = new(
+                    taskKey,
+                    null,
+                    identity,
+                    engineIdentity,
+                    pipelineFingerprint,
+                    sourceFingerprint,
+                    destinationIdentity,
+                    descriptors,
+                    maxTaskBytes,
+                    string.IsNullOrWhiteSpace(spoolContext?.SourcePath)
+                        ? inputCbzPath
+                        : spoolContext!.SourcePath
+                );
+
+                PageSpoolAttempt attempt = _pageSpoolStore.OpenOrAdopt(request);
+                openedAttempt = attempt;
+                spoolAttempt = attempt;
+
+                ReconcileAdoptedPages(attempt);
+
+                int total = descriptors.Count;
+                int current = 0;
+
+                var adoptedIndexes = new HashSet<int>(attempt.Completed);
+                foreach (PageSpoolPageDescriptor descriptor in descriptors)
                 {
-                    // An entry name that escapes the archive (absolute or parent-traversing) must
-                    // never be written into the output: Path.ChangeExtension/CreateEntry preserve
-                    // it verbatim, so a reader extracting the result could be made to write outside
-                    // its target. Directory entries (empty Name) carry no name to escape with and
-                    // are skipped by the copy loop below. The streamed path applies the same guard
-                    // via the shared ArchiveEntryNameGuard.
-                    if (
-                        string.IsNullOrEmpty(entry.Name)
-                        || ArchiveEntryNameGuard.IsSafeEntryName(entry.FullName)
-                    )
+                    if (!adoptedIndexes.Contains(descriptor.Index))
                     {
-                        // First occurrence wins, matching the streamed path
-                        // (PageStreamSpool.AssembleCore), so a malformed archive that repeats an entry
-                        // name yields the same page count on both paths.
-                        if (seenNames.Add(entry.FullName))
-                        {
-                            entries.Add(entry);
-                        }
                         continue;
                     }
 
-                    logger.LogWarning(
-                        "Skipping archive entry {Entry} of {InputPath}: its name could escape the output archive.",
-                        entry.FullName,
-                        Path.GetFileName(inputCbzPath)
+                    current++;
+                    progress?.Report(
+                        new UpscaleProgress(
+                            total,
+                            current,
+                            "Upscaling",
+                            $"Upscaled {Path.GetFileName(descriptor.SourceName)}"
+                        )
                     );
                 }
-                // Natural order, not ordinal: page order is content-critical and an ordinal
-                // comparison would place "10" before "2".
-                var imageEntries = entries
-                    .Where(e =>
-                        ImageConstants.SupportedImageExtensions.Contains(
-                            Path.GetExtension(e.FullName).ToLowerInvariant()
-                        )
-                    )
-                    .OrderBy(e => e.FullName, NaturalEntryNameComparer.Instance)
+
+                var metadataLookup = new PageMetadataLookup(spoolContext?.PageMetadata);
+                var plannedByIndex = plannedPages.ToDictionary(page => page.Descriptor.Index);
+                List<int> missingIndexes = plannedPages
+                    .Where(page => !attempt.Completed.Contains(page.Descriptor.Index))
+                    .Select(page => page.Descriptor.Index)
                     .ToList();
 
-                // Resolve the output name per entry, preserving the entry's folder. Two entries in
-                // one folder can share a stem (001.jpg + 001.png) and thus an output name; a zip
-                // entry name is not unique, so a name-keyed reader would keep only one and lose a
-                // page. The page-streaming path disambiguates the same way; mirror it here.
-                var outputNames = new HashSet<string>(StringComparer.Ordinal);
-                var pages = new List<(ZipArchiveEntry Entry, string OutputName)>(
-                    imageEntries.Count
+                // Provisional model hint per (grayscale, height): the first candidate the engine's
+                // own selection would pick for that page shape. It makes two pages with the same
+                // metadata group together before any page has run; the observed model replaces it
+                // as soon as a page resolves, and a difference triggers a replan for the rest. The
+                // shared resolver and key builder are the same ones the streamed worker uses, so the
+                // two planning paths cannot drift.
+                var planContext = new PagePlanContext(
+                    scale,
+                    targetExt,
+                    useFp16,
+                    resolvedBackend.ToString(),
+                    ProvisionalModelHintResolver.Create(
+                        ModelsDirectory,
+                        scale,
+                        useFp16,
+                        cfg.PreferredModelArchitectures,
+                        logger
+                    )
                 );
-                foreach (var entry in imageEntries)
+
+                var planEntries = new Dictionary<int, PagePlanEntry>(missingIndexes.Count);
+                foreach (int pageIndex in missingIndexes)
                 {
-                    string outputName = Path.ChangeExtension(entry.FullName, targetExt);
-                    if (!outputNames.Add(outputName))
+                    PlannedPage page = plannedByIndex[pageIndex];
+                    PageImageMetadata? metadata;
+                    if (
+                        metadataLookup.TryGet(
+                            page.Descriptor.SourceName,
+                            out PreprocessedPageMetadata? found
+                        )
+                    )
                     {
-                        string suffix = Path.GetExtension(outputName);
-                        string stem = outputName[..^suffix.Length];
-                        int n = 1;
-                        string candidate;
-                        do
-                        {
-                            candidate = $"{stem}_{n++}{suffix}";
-                        } while (!outputNames.Add(candidate));
-                        outputName = candidate;
+                        metadata = PagePlanBuilder.FromPreprocessed(found);
+                    }
+                    else
+                    {
+                        // The local engine deliberately treats a header-only fallback read as low
+                        // confidence even when the header is definitive grayscale; preprocessing
+                        // metadata is the trusted source.
+                        metadata = PageImageHeaderReader.ReadFromZipEntry(
+                            page.Entry,
+                            logger,
+                            definitiveGrayscaleIsConfident: false
+                        );
                     }
 
-                    pages.Add((entry, outputName));
+                    planEntries[pageIndex] = PagePlanBuilder.BuildEntry(
+                        pageIndex,
+                        metadata,
+                        planContext
+                    );
                 }
 
-                int total = pages.Count;
-                int current = 0;
+                List<SessionUseHint>? lastHints = null;
+                long lastHintEpoch = -1;
+                ObservedUpscaleSession? currentObserved = null;
+                int deviceId = Math.Max(0, cfg.SelectedDeviceIndex - 1);
 
-                // Copy non-image entries directly (e.g. ComicInfo.xml)
-                foreach (var nonImg in entries.Where(e => !imageEntries.Contains(e)))
+                var tracker = new PagePlanTracker<ObservedUpscaleSession>(
+                    planEntries.Values.OrderBy(entry => entry.PageIndex),
+                    cfg.PageGrouping
+                );
+
+                // Next-use hints are advisory: only upcoming pages whose session has already been
+                // observed earlier in this chapter contribute; an unknown key is skipped rather than
+                // guessed. The list is only pushed when it actually changes (or the factory bumped
+                // its epoch, e.g. after an internal flush that dropped the previous hints).
+                void UpdateSessionHints()
                 {
-                    if (string.IsNullOrEmpty(nonImg.Name))
-                        continue; // skip directory entries
-                    var newEntry = outArchive.CreateEntry(
-                        nonImg.FullName,
-                        CompressionLevel.Optimal
-                    );
-                    using var srcStream = nonImg.Open();
-                    using var dstStream = newEntry.Open();
-                    // Bounded like the page extraction: a crafted non-image entry is otherwise copied
-                    // at whatever size its stream yields.
-                    archiveBytes += ArchiveEntryCopier.CopyWithLimits(
-                        srcStream,
-                        dstStream,
-                        maxEntryBytes,
-                        maxArchiveBytes,
-                        archiveBytes,
-                        nonImg.FullName
-                    );
+                    List<SessionUseHint> hints = [];
+                    var seen = new HashSet<(string ModelPath, string Variant)>();
+                    foreach (int pageIndex in tracker.Order)
+                    {
+                        if (tracker.IsProcessed(pageIndex))
+                        {
+                            continue;
+                        }
+
+                        if (
+                            !tracker.TryGetEntry(pageIndex, out PagePlanEntry? entry)
+                            || !tracker.TryGetObserved(
+                                entry.Key,
+                                out ObservedUpscaleSession observed
+                            )
+                        )
+                        {
+                            continue;
+                        }
+
+                        if (seen.Add((observed.ModelPath, observed.Variant)))
+                        {
+                            hints.Add(
+                                new SessionUseHint(
+                                    observed.ModelPath,
+                                    observed.Variant,
+                                    hints.Count
+                                )
+                            );
+                        }
+                    }
+
+                    long epoch = sessionFactory.UpscaleSessionHintEpoch;
+                    if (
+                        lastHints is not null
+                        && epoch == lastHintEpoch
+                        && HintsEqual(lastHints, hints)
+                    )
+                    {
+                        return;
+                    }
+
+                    sessionFactory.SetUpscaleSessionHints(hints);
+                    lastHints = hints;
+                    lastHintEpoch = sessionFactory.UpscaleSessionHintEpoch;
                 }
 
-                // Pipelined: while page N runs on the GPU, page N-1 finishes encoding and is added to
-                // the archive. Only this loop touches outArchive, so no extra synchronization is needed.
-                (
-                    ZipArchiveEntry Entry,
-                    string OutputName,
-                    string TempIn,
-                    string TempOut,
-                    Task Write
-                )? pending = null;
+                UpdateSessionHints();
+
+                // Pipelined: while the next page runs its inference, the previous page's encode is
+                // awaited and committed to the spool. Only this loop drives the pending tuple.
+                (PlannedPage Page, string TempIn, string TempOut, Task Write)? pending = null;
 
                 async Task FinalizePendingAsync()
                 {
@@ -651,11 +998,40 @@ public class OnnxUpscaleEngine(
                     try
                     {
                         await p.Write;
-                        outArchive.CreateEntryFromFile(
+                        PageSpoolCommitResult commitResult = await _pageSpoolStore.ImportPageAsync(
+                            attempt,
+                            p.Page.Descriptor.Index,
                             p.TempOut,
-                            p.OutputName,
-                            CompressionLevel.Optimal
+                            deleteSource: true,
+                            maxTaskBytes,
+                            cancellationToken
                         );
+                        switch (commitResult)
+                        {
+                            case PageSpoolCommitResult.Committed:
+                            case PageSpoolCommitResult.Duplicate:
+                                break;
+                            case PageSpoolCommitResult.OverBudget:
+                                throw new InvalidDataException(
+                                    $"Upscaled page {p.Page.Descriptor.Index} ('{p.Page.Descriptor.OutputName}') exceeds the per-task spool budget of {maxTaskBytes} bytes."
+                                );
+                            case PageSpoolCommitResult.CapacityExceeded:
+                                throw new PageSpoolCapacityException(
+                                    "The page spool reached its capacity while committing an upscaled page."
+                                );
+                            case PageSpoolCommitResult.AttemptClosed:
+                                throw new IOException(
+                                    "The page spool attempt was closed while committing an upscaled page."
+                                );
+                            case PageSpoolCommitResult.IdentityMismatch:
+                                throw new InvalidOperationException(
+                                    $"The page spool attempt no longer matches page {p.Page.Descriptor.Index} ('{p.Page.Descriptor.OutputName}')."
+                                );
+                            default:
+                                throw new InvalidOperationException(
+                                    $"Unexpected page spool commit result {commitResult}."
+                                );
+                        }
                     }
                     finally
                     {
@@ -665,27 +1041,46 @@ public class OnnxUpscaleEngine(
 
                     current++;
                     progress?.Report(
-                        new UpscaleProgress(total, current, "Upscaling", $"Upscaled {p.Entry.Name}")
+                        new UpscaleProgress(
+                            total,
+                            current,
+                            "Upscaling",
+                            $"Upscaled {p.Page.Entry.Name}"
+                        )
                     );
                 }
 
                 try
                 {
-                    // Process image entries
-                    foreach (var (entry, outputName) in pages)
+                    // Total decompressed bytes read out of source pages for extraction: bounded by
+                    // the per-entry and per-archive ceilings exactly like the old path. The
+                    // assembler applies the archive ceiling to the output archive as a whole
+                    // (pass-through entries plus the committed page bytes).
+                    long sourceArchiveBytes = 0;
+                    while (true)
                     {
                         cancellationToken.ThrowIfCancellationRequested();
+                        int? nextIndex = tracker.NextUpcomingIndex();
+                        if (nextIndex is not { } pageIndex)
+                        {
+                            break;
+                        }
+
+                        PlannedPage page = plannedByIndex[pageIndex];
+                        PagePlanEntry plannedEntry = tracker.GetEntry(pageIndex);
+                        PagePlanKey predictedKey = plannedEntry.Key;
+
+                        UpdateSessionHints();
 
                         progress?.Report(
                             new UpscaleProgress(
                                 total,
                                 current,
                                 "Upscaling",
-                                $"Upscaling {entry.Name}"
+                                $"Upscaling {page.Entry.Name}"
                             )
                         );
 
-                        string pageId = (current + (pending.HasValue ? 1 : 0)).ToString();
                         // Index-only input name: a source entry's stem can contain characters the
                         // host OS cannot put in a filename ("a:b.jpg" is legal on Linux and not on
                         // Windows), and building that path would fail the chapter permanently. The
@@ -693,16 +1088,19 @@ public class OnnxUpscaleEngine(
                         // supported image extension because the entry was filtered on it.
                         string tempInPage = Path.Combine(
                             tempDir,
-                            $"in_{pageId}{Path.GetExtension(entry.Name)}"
+                            $"in_{page.Descriptor.Index}{Path.GetExtension(page.Entry.Name)}"
                         );
-                        string tempOutPage = Path.Combine(tempDir, $"out_{pageId}{targetExt}");
+                        string tempOutPage = Path.Combine(
+                            tempDir,
+                            $"out_{page.Descriptor.Index}{targetExt}"
+                        );
 
                         // Bounded decompression: the entry's declared length is not trusted (it can
                         // be unavailable, and a crafted archive can misdeclare it), so the bytes that
                         // actually pass through are counted. An oversized page fails the whole
-                        // chapter — the same deterministic failure the streamed path applies to a page
-                        // over its cap — instead of filling temp disk or process memory.
-                        using (Stream entryStream = entry.Open())
+                        // chapter — the same deterministic failure the streamed path applies to a
+                        // page over its cap — instead of filling temp disk or process memory.
+                        using (Stream entryStream = page.Entry.Open())
                         using (
                             FileStream pageFile = new(
                                 tempInPage,
@@ -712,24 +1110,25 @@ public class OnnxUpscaleEngine(
                             )
                         )
                         {
-                            archiveBytes += ArchiveEntryCopier.CopyWithLimits(
+                            sourceArchiveBytes += ArchiveEntryCopier.CopyWithLimits(
                                 entryStream,
                                 pageFile,
                                 maxEntryBytes,
                                 maxArchiveBytes,
-                                archiveBytes,
-                                entry.FullName
+                                sourceArchiveBytes,
+                                page.Entry.FullName
                             );
                         }
 
-                        Task<Task> inference = UpscaleFileStagedAsync(
-                            tempInPage,
-                            tempOutPage,
-                            scale,
-                            format,
-                            quality,
-                            cancellationToken
-                        );
+                        Task<(Task Write, ObservedUpscaleSession Session)> inference =
+                            UpscaleFileStagedWithSessionAsync(
+                                tempInPage,
+                                tempOutPage,
+                                scale,
+                                format,
+                                quality,
+                                cancellationToken
+                            );
 
                         try
                         {
@@ -737,17 +1136,18 @@ public class OnnxUpscaleEngine(
                         }
                         catch
                         {
-                            // Never leave inference or an encode in flight while the temp dir is torn down.
-                            await ObserveStagedAsync(inference);
+                            // Never leave inference or an encode in flight while the temp dir is
+                            // torn down.
+                            await ObserveStagedWithSessionAsync(inference);
                             TryDeleteFile(tempInPage);
                             TryDeleteFile(tempOutPage);
                             throw;
                         }
 
-                        Task write;
+                        (Task Write, ObservedUpscaleSession Session) inferred;
                         try
                         {
-                            write = await inference;
+                            inferred = await inference;
                         }
                         catch
                         {
@@ -755,7 +1155,46 @@ public class OnnxUpscaleEngine(
                             TryDeleteFile(tempOutPage);
                             throw;
                         }
-                        pending = (entry, outputName, tempInPage, tempOutPage, write);
+                        pending = (page, tempInPage, tempOutPage, inferred.Write);
+                        tracker.MarkProcessed(pageIndex);
+                        currentObserved = inferred.Session;
+
+                        // Observed session feedback: the page resolved to a concrete model/variant.
+                        // Record it for hints and, when it contradicts the predicted model, the shared
+                        // tracker corrects the matching keys and re-plans only the pages that have not
+                        // run yet; committed pages are untouched.
+                        ObservedUpscaleSession observed = inferred.Session;
+                        var observedKey = predictedKey with
+                        {
+                            ModelHint = Path.GetFileName(observed.ModelPath),
+                        };
+                        tracker.UpdateObserved(pageIndex, observedKey, observed);
+                        UpdateSessionHints();
+
+                        if (cfg.PreloadSessions)
+                        {
+                            int? upcoming = tracker.NextUpcomingIndex();
+                            if (
+                                upcoming is { } upcomingIndex
+                                && tracker.TryGetEntry(
+                                    upcomingIndex,
+                                    out PagePlanEntry? upcomingEntry
+                                )
+                                && tracker.TryGetObserved(
+                                    upcomingEntry.Key,
+                                    out ObservedUpscaleSession nextObserved
+                                )
+                            )
+                            {
+                                TryPreloadSessionForNextUse(
+                                    currentObserved,
+                                    nextObserved,
+                                    resolvedBackend,
+                                    deviceId,
+                                    cancellationToken
+                                );
+                            }
+                        }
                     }
 
                     await FinalizePendingAsync();
@@ -772,6 +1211,21 @@ public class OnnxUpscaleEngine(
                 }
             }
 
+            // The output archive is assembled only after every page is committed to the spool.
+            // Assembly also validates that the source archive's image entry set still matches the
+            // resolved descriptors, throwing PageStreamRestartException if the source changed.
+            PageSpoolAttempt committedAttempt = openedAttempt!;
+            PageSpoolArchiveAssembler.Assemble(
+                inputCbzPath,
+                descriptors,
+                index => committedAttempt.PagePath(index),
+                tempOutCbz,
+                maxEntryBytes,
+                maxArchiveBytes,
+                // Pass 0: the assembler counts the copied page bytes itself against maxArchiveBytes.
+                precomputedPageBytes: 0
+            );
+
             // Overwrite in one step: deleting the destination first would leave a window in which the
             // chapter does not exist at all, and the move itself is atomic because the staged archive
             // is a sibling on the same volume. The gate covers only the publish move, not the encoding.
@@ -782,10 +1236,69 @@ public class OnnxUpscaleEngine(
             )
             {
                 File.Move(tempOutCbz, outputCbzPath, overwrite: true);
+                published = true;
             }
+
+            _pageSpoolStore.MarkState(committedAttempt, PageSpoolState.Published);
+            _pageSpoolStore.CloseAttempt(committedAttempt, PageSpoolState.Published);
+        }
+        catch (OperationCanceledException)
+        {
+            failureState = PageSpoolState.Interrupted;
+            throw;
+        }
+        catch (IOException)
+        {
+            // Includes PageSpoolException (contention/capacity) and disk/network transient errors:
+            // the committed pages stay resumable.
+            failureState = PageSpoolState.Interrupted;
+            throw;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            failureState = PageSpoolState.Interrupted;
+            throw;
+        }
+        catch (Exception ex) when (IsTransientSpoolFailure(ex))
+        {
+            failureState = PageSpoolState.Interrupted;
+            throw;
+        }
+        catch
+        {
+            // Deterministic terminal failures (InvalidDataException/archive limits, unsupported
+            // input, source/descriptor mismatch) abandon the attempt so it is never adopted.
+            failureState = PageSpoolState.Abandoned;
+            throw;
         }
         finally
         {
+            if (spoolAttempt is not null)
+            {
+                try
+                {
+                    if (published)
+                    {
+                        if (!spoolAttempt.Closed)
+                        {
+                            _pageSpoolStore.CloseAttempt(spoolAttempt, PageSpoolState.Published);
+                        }
+                    }
+                    else if (!spoolAttempt.Closed)
+                    {
+                        _pageSpoolStore.CloseAttempt(spoolAttempt, failureState);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    logger.LogWarning(
+                        ex,
+                        "Failed to record terminal state for page spool attempt {Attempt}.",
+                        spoolAttempt.AttemptId
+                    );
+                }
+            }
+
             // Released whether the chapter succeeded, failed or was cancelled, exactly as the streamed
             // path does in its own finally. On the success-only path a chapter that failed (or timed
             // out) kept its session — and every buffer the provider grew for it — alive into its own
@@ -796,7 +1309,10 @@ public class OnnxUpscaleEngine(
             // lock on this thread is safe.
             try
             {
-                sessionFactory.ReleaseCachedSessions();
+                // Hints and any in-flight preload belong to this chapter's plan; drop them before the
+                // synchronous session flush so a preload cannot race the teardown.
+                sessionFactory.ClearUpscaleSessionHints();
+                ReleaseFactorySessionsAndForgetPeaks();
                 GC.Collect();
             }
             catch (ObjectDisposedException)
@@ -821,6 +1337,411 @@ public class OnnxUpscaleEngine(
         }
     }
 
+    private readonly record struct PlannedPage(
+        ZipArchiveEntry Entry,
+        PageSpoolPageDescriptor Descriptor
+    );
+
+    /// <summary>
+    /// Resolves the source archive's image entries into spool page descriptors using the shared
+    /// <see cref="ArchivePageEnumerator"/> selection/naming rules also used by the streamed manifest
+    /// path: supported, safe image entries in natural name order, first occurrence of a duplicate
+    /// entry name winning, with same-stem output-name collisions disambiguated through the shared
+    /// helper.
+    /// </summary>
+    private List<PlannedPage> BuildPagePlan(
+        ZipArchive inArchive,
+        string targetExt,
+        string inputCbzPath
+    )
+    {
+        // Shared selection/order/naming with the server's streamed manifest builders; an entry name
+        // that escapes the archive (absolute or parent-traversing) must never be written into the
+        // output.
+        List<ZipArchiveEntry> ordered = ArchivePageEnumerator.SelectOrderedImageEntries(
+            inArchive,
+            entryName =>
+                logger.LogWarning(
+                    "Skipping archive entry {Entry} of {InputPath}: its name could escape the output archive.",
+                    entryName,
+                    Path.GetFileName(inputCbzPath)
+                )
+        );
+
+        var outputNames = new HashSet<string>(StringComparer.Ordinal);
+        var pages = new List<PlannedPage>(ordered.Count);
+        int index = 0;
+        foreach (ZipArchiveEntry entry in ordered)
+        {
+            // Resolve the output name per entry, preserving the entry's folder. Two entries in
+            // one folder can share a stem (001.jpg + 001.png) and thus an output name; disambiguate
+            // so both pages survive.
+            string outputName = ArchivePageEnumerator.UniqueOutputName(
+                ArchivePageEnumerator.ReplaceExtension(entry.FullName, targetExt),
+                outputNames
+            );
+
+            pages.Add(
+                new PlannedPage(
+                    entry,
+                    new PageSpoolPageDescriptor(index, entry.FullName, outputName)
+                )
+            );
+            index++;
+        }
+
+        return pages;
+    }
+
+    /// <summary>
+    /// Re-checks adopted pages against the files on disk. The store validates and truncates the
+    /// journal when it adopts an attempt; this also covers a handle already held by this store
+    /// whose page file was removed since the commit.
+    /// </summary>
+    private static void ReconcileAdoptedPages(PageSpoolAttempt attempt)
+    {
+        lock (attempt.CommitGate)
+        {
+            foreach (int index in attempt.Completed.ToArray())
+            {
+                string pagePath = attempt.PagePath(index);
+                bool present = File.Exists(pagePath);
+                if (present && attempt.PageSizes.TryGetValue(index, out long expectedLength))
+                {
+                    present = new FileInfo(pagePath).Length == expectedLength;
+                }
+
+                if (!present)
+                {
+                    attempt.Completed.Remove(index);
+                    attempt.PageSizes.Remove(index);
+                }
+            }
+
+            attempt.RecalculateTotalBytes();
+        }
+    }
+
+    private static bool IsTransientSpoolFailure(Exception ex) =>
+        ExceptionChain.Contains(ex, current =>
+            current
+                is OperationCanceledException
+                    or IOException
+                    or UnauthorizedAccessException
+                    or TimeoutException
+                    or ObjectDisposedException
+                    or NonFiniteModelOutputException
+            || OnnxTiler.IsMemoryException(current)
+        );
+
+    /// <summary>
+    ///     Looks up preprocessing metadata for a page by its normalized archive entry name, with a
+    ///     filename fallback when the caller's keys were produced for a different directory prefix.
+    /// </summary>
+    private sealed class PageMetadataLookup
+    {
+        private readonly Dictionary<string, PreprocessedPageMetadata> _byEntry = new(
+            StringComparer.Ordinal
+        );
+        private readonly Dictionary<string, List<PreprocessedPageMetadata>> _byFileName = new(
+            StringComparer.Ordinal
+        );
+
+        public PageMetadataLookup(IReadOnlyDictionary<string, PreprocessedPageMetadata>? metadata)
+        {
+            if (metadata is null)
+            {
+                return;
+            }
+
+            foreach (KeyValuePair<string, PreprocessedPageMetadata> pair in metadata)
+            {
+                PreprocessedPageMetadata value = pair.Value;
+                string normalizedValue = PreprocessedPageMetadata.NormalizeEntryName(
+                    string.IsNullOrEmpty(value.EntryName) ? pair.Key : value.EntryName
+                );
+                value = value with { EntryName = normalizedValue };
+                string key = PreprocessedPageMetadata.NormalizeEntryName(pair.Key);
+                _byEntry[key] = value;
+
+                string fileName = Path.GetFileName(normalizedValue);
+                if (string.IsNullOrEmpty(fileName))
+                {
+                    continue;
+                }
+
+                if (!_byFileName.TryGetValue(fileName, out List<PreprocessedPageMetadata>? list))
+                {
+                    list = [];
+                    _byFileName[fileName] = list;
+                }
+
+                list.Add(value);
+            }
+        }
+
+        public bool TryGet(string sourceName, out PreprocessedPageMetadata? metadata)
+        {
+            string normalized = PreprocessedPageMetadata.NormalizeEntryName(sourceName);
+            if (_byEntry.TryGetValue(normalized, out PreprocessedPageMetadata? exact))
+            {
+                metadata = exact;
+                return true;
+            }
+
+            string fileName = Path.GetFileName(normalized);
+            if (
+                !string.IsNullOrEmpty(fileName)
+                && _byFileName.TryGetValue(fileName, out List<PreprocessedPageMetadata>? matches)
+                && matches.Count > 0
+            )
+            {
+                PreprocessedPageMetadata first = matches[0];
+                // Only an unambiguous filename match is trusted; two different entries sharing a
+                // basename cannot be told apart without the full relative path.
+                if (
+                    matches.All(match =>
+                        string.Equals(match.EntryName, first.EntryName, StringComparison.Ordinal)
+                    )
+                )
+                {
+                    metadata = first;
+                    return true;
+                }
+            }
+
+            metadata = null;
+            return false;
+        }
+    }
+
+    private static bool HintsEqual(
+        IReadOnlyList<SessionUseHint> first,
+        IReadOnlyList<SessionUseHint> second
+    )
+    {
+        if (first.Count != second.Count)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < first.Count; i++)
+        {
+            if (
+                !string.Equals(first[i].ModelPath, second[i].ModelPath, StringComparison.Ordinal)
+                || !string.Equals(first[i].Variant, second[i].Variant, StringComparison.Ordinal)
+                || first[i].Distance != second[i].Distance
+            )
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    ///     Optionally preloads the next page's already-observed session between pages, when the
+    ///     operator enabled preloading, the effective backend is CUDA, the cache can hold more than one
+    ///     session, the session is known and not resident, and the measured VRAM budget has room for
+    ///     the estimated footprint. Best-effort: a failure never fails the page or chapter.
+    /// </summary>
+    private void TryPreloadSessionForNextUse(
+        ObservedUpscaleSession? current,
+        ObservedUpscaleSession next,
+        GpuBackend resolvedBackend,
+        int deviceId,
+        CancellationToken cancellationToken
+    )
+    {
+        if (resolvedBackend != GpuBackend.CUDA)
+        {
+            return;
+        }
+
+        if (sessionFactory.GetEffectiveSessionCapacity() <= 1)
+        {
+            return;
+        }
+
+        if (
+            current is { } currentSession
+            && string.Equals(currentSession.ModelPath, next.ModelPath, StringComparison.Ordinal)
+            && string.Equals(currentSession.Variant, next.Variant, StringComparison.Ordinal)
+        )
+        {
+            return;
+        }
+
+        string fullPath;
+        try
+        {
+            fullPath = Path.GetFullPath(next.ModelPath);
+        }
+        catch (Exception ex)
+            when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return;
+        }
+
+        IReadOnlyList<(string ModelPath, string Variant)> resident =
+            sessionFactory.GetResidentUpscaleSessionVariants();
+        if (resident.Contains((fullPath, next.Variant)))
+        {
+            return;
+        }
+
+        long estimate;
+        lock (_sessionShapeGate)
+        {
+            if (
+                _residentPeakBytes.TryGetValue((fullPath, next.Variant), out long knownPeak)
+                && knownPeak > 0
+            )
+            {
+                estimate = knownPeak;
+            }
+            else
+            {
+                estimate = _ownSessionPeakBytes;
+            }
+        }
+
+        // Unknown footprint: never speculate against a card we cannot size the session for.
+        if (estimate <= 0 || !HasVramSlackForPreload(estimate, deviceId))
+        {
+            return;
+        }
+
+        try
+        {
+            bool preloaded = sessionFactory.TryPreloadUpscaleSession(
+                next.ModelPath,
+                next.Variant,
+                cancellationToken
+            );
+            logger.LogDebug(
+                "Optional upscale session preload for {Model} (variant {Variant}, estimated {EstimateMb} MB) {Outcome}.",
+                Path.GetFileName(next.ModelPath),
+                next.Variant,
+                estimate / (1024 * 1024),
+                preloaded ? "built" : "skipped"
+            );
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "Optional upscale session preload for {Model} failed; continuing without it.",
+                Path.GetFileName(next.ModelPath)
+            );
+        }
+    }
+
+    /// <summary>
+    ///     Whether the measured VRAM budget has room for a preload of <paramref name="estimatedBytes" />.
+    ///     Uses the same automatic budget (free VRAM less utilization fraction and safety margin) the
+    ///     page planner uses; an unknown/zero estimate never qualifies. Isolated as a seam so the
+    ///     preload gate can be tested without a GPU.
+    /// </summary>
+    protected internal virtual bool HasVramSlackForPreload(long estimatedBytes, int deviceId)
+    {
+        if (estimatedBytes <= 0)
+        {
+            return false;
+        }
+
+        long budget = ReadAutoVramBudget(deviceId, ownSessionBytes: 0);
+        return budget >= estimatedBytes;
+    }
+
+    private static string ComputePipelineFingerprint(
+        UpscalerConfig cfg,
+        string engineIdentity,
+        int scale,
+        CompressionFormat format,
+        int? quality
+    )
+    {
+        ImagePreprocessingOptions preprocessing = ImagePreprocessingOptions.FromConfig(cfg);
+        var material = new StringBuilder("local-cbz-pipeline|v1|");
+        material.Append("input=cbz|");
+        material.Append("format=").Append((int)format).Append('|');
+        material.Append("ext=").Append(MangaJaNaiWorkerClient.ToExtension(format)).Append('|');
+        material.Append("scale=").Append(scale.ToString(CultureInfo.InvariantCulture)).Append('|');
+        material
+            .Append("quality=")
+            .Append(quality?.ToString(CultureInfo.InvariantCulture) ?? "default")
+            .Append('|');
+        // Preprocessing is deliberately separate from the engine identity: the local whole-CBZ path
+        // owns preprocessing while the worker engine identity excludes server-owned preprocessing.
+        material
+            .Append("preprocessing=")
+            .Append(ImagePreprocessingFingerprint.Compute(preprocessing))
+            .Append('|');
+        // Everything engine-specific (backend, precision, tiling, architectures, memory budget,
+        // AVIF encoder/chroma, models/build/runtime and CudaPreferNhwc) comes from the canonical
+        // engine identity so these inputs cannot drift from what a worker hashes.
+        material.Append("engineIdentity=").Append(engineIdentity);
+        return Sha256Hex(material.ToString());
+    }
+
+    private static string ComputeSpoolIdentity(
+        string sourceFingerprint,
+        int scale,
+        CompressionFormat format,
+        int? quality,
+        string pipelineFingerprint,
+        int pageCount
+    )
+    {
+        var material = new StringBuilder("local-cbz-source|v1|");
+        material.Append("source=").Append(sourceFingerprint).Append('|');
+        material.Append("format=").Append((int)format).Append('|');
+        material.Append("scale=").Append(scale.ToString(CultureInfo.InvariantCulture)).Append('|');
+        material
+            .Append("quality=")
+            .Append(quality?.ToString(CultureInfo.InvariantCulture) ?? "default")
+            .Append('|');
+        material.Append("pipeline=").Append(pipelineFingerprint).Append('|');
+        material.Append("pages=").Append(pageCount.ToString(CultureInfo.InvariantCulture));
+        return Sha256Hex(material.ToString());
+    }
+
+    private static string NormalizeSpoolPath(string path)
+    {
+        try
+        {
+            return Path.GetFullPath(path);
+        }
+        catch (Exception ex)
+            when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return path;
+        }
+    }
+
+    private static string Sha256Hex(string material) =>
+        Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(material)));
+
+    private static async Task<string> ComputeFileSha256HexAsync(
+        string path,
+        CancellationToken cancellationToken
+    )
+    {
+        await using FileStream stream = new(
+            path,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.ReadWrite | FileShare.Delete,
+            bufferSize: 81920,
+            FileOptions.Asynchronous | FileOptions.SequentialScan
+        );
+        using var sha256 = SHA256.Create();
+        byte[] hash = await sha256.ComputeHashAsync(stream, cancellationToken);
+        return Convert.ToHexStringLower(hash);
+    }
+
     private static async Task ObserveAsync(Task task)
     {
         try
@@ -835,6 +1756,18 @@ public class OnnxUpscaleEngine(
         try
         {
             await await staged;
+        }
+        catch { }
+    }
+
+    private static async Task ObserveStagedWithSessionAsync(
+        Task<(Task Write, ObservedUpscaleSession Session)> staged
+    )
+    {
+        try
+        {
+            (Task write, _) = await staged;
+            await write;
         }
         catch { }
     }
@@ -1185,7 +2118,12 @@ public class OnnxUpscaleEngine(
     /// find out is to run it and check.
     /// </para>
     /// </summary>
-    private async Task<(string Model, byte[] Bytes)> UpscaleWithFirstWorkingModelAsync(
+    private async Task<(
+        string Model,
+        string Variant,
+        byte[] Bytes,
+        bool PreEncoded
+    )> UpscaleWithFirstWorkingModelAsync(
         string inputPath,
         Func<IReadOnlyList<string>> selectCandidates,
         byte[] inputBytes,
@@ -1195,6 +2133,9 @@ public class OnnxUpscaleEngine(
         int deviceId,
         long? processVramBefore,
         bool allowProviderDemotion,
+        CompressionFormat format,
+        bool isGrayscale,
+        int? quality,
         CancellationToken cancellationToken
     )
     {
@@ -1227,7 +2168,7 @@ public class OnnxUpscaleEngine(
 
             try
             {
-                byte[] upscaled = await UpscaleWithModelAsync(
+                (byte[] upscaled, bool preEncoded, string variant) = await UpscaleWithModelAsync(
                     inputPath,
                     modelPath,
                     inputBytes,
@@ -1236,12 +2177,24 @@ public class OnnxUpscaleEngine(
                     scale,
                     deviceId,
                     processVramBefore,
+                    format,
+                    isGrayscale,
+                    quality,
                     cancellationToken
                 );
                 // A success clears the recurrence counter, so two failures separated by an
                 // otherwise healthy page are not read as a model that cannot run.
                 ClearModelFailure(new ModelScaleKey(modelPath, scale));
-                return (modelPath, upscaled);
+                return (modelPath, variant, upscaled, preEncoded);
+            }
+            catch (Exception ex) when (ex is AvifGpuNativeException or AvifGpuUnavailableException)
+            {
+                // An avifgpu encoder failure says nothing about the model or the provider: it is
+                // rethrown as-is so the page fails on it, without marking the candidate unusable,
+                // invalidating the session or demoting the provider. (An Unavailable that reaches
+                // here escaped UpscaleWithModelAsync's whole-page CPU retry; rethrowing keeps the
+                // "never a model fault" property on every path.)
+                throw;
             }
             catch (NonFiniteModelOutputException ex)
             {
@@ -1342,6 +2295,15 @@ public class OnnxUpscaleEngine(
             GpuBackend next = sessionFactory.DemoteBackend(failedOn);
             if (next != failedOn)
             {
+                // DemoteBackend released the sessions built on the abandoned backend, so the
+                // per-variant figures the budget fallback discounts are stale the moment it
+                // returns. Clear them here rather than let the next budget read discover it:
+                // the demotion is the factory's own flush, which the engine cannot intercept.
+                lock (_sessionShapeGate)
+                {
+                    _residentPeakBytes.Clear();
+                }
+
                 // The verdicts above were recorded on the provider that has just been abandoned; a
                 // model that cannot run there is exactly what the next provider is being tried for.
                 lock (_modelUsable)
@@ -1369,6 +2331,9 @@ public class OnnxUpscaleEngine(
                     deviceId,
                     processVramBefore,
                     allowProviderDemotion: false,
+                    format,
+                    isGrayscale,
+                    quality,
                     cancellationToken
                 );
             }
@@ -1389,7 +2354,7 @@ public class OnnxUpscaleEngine(
     /// memory. The tile plan follows the model, because a grid that is affordable for one is not
     /// necessarily affordable for another.
     /// </summary>
-    private async Task<byte[]> UpscaleWithModelAsync(
+    private async Task<(byte[] Bytes, bool PreEncoded, string Variant)> UpscaleWithModelAsync(
         string inputPath,
         string modelPath,
         byte[] inputBytes,
@@ -1398,6 +2363,9 @@ public class OnnxUpscaleEngine(
         int scale,
         int deviceId,
         long? processVramBefore,
+        CompressionFormat format,
+        bool isGrayscale,
+        int? quality,
         CancellationToken cancellationToken
     )
     {
@@ -1420,6 +2388,35 @@ public class OnnxUpscaleEngine(
         // and the page peaked at 15.2 GB of the 16.3 GB card, spilling 2.4 GB into GTT; the GTT safety
         // net answered by flushing the session, the memory did not come back, and the pages after that
         // planned against a nearly full card and fell below the 256 px quality floor.
+        // Whether this page's AVIF encode can run on the GPU encoder. The probe is reached only for
+        // AVIF pages on CUDA that want the GPU encoder (see AvifGpuSelection), and a sticky CUDA fault
+        // disables the path for every later page.
+        bool gpuAvifEligible = AvifGpuSelection.IsEligible(
+            format,
+            sessionFactory.GetEffectiveBackend(),
+            config.Value.AvifEncoder,
+            _avifGpuDisabled,
+            deviceId,
+            width,
+            height,
+            scale,
+            AvifGpuNative.IsDeviceSupported,
+            out string? gpuFallbackReason
+        );
+        if (
+            !gpuAvifEligible
+            && format == CompressionFormat.Avif
+            && config.Value.AvifEncoder == AvifEncoder.Av1Gpu
+            && !_avifGpuFallbackWarned
+        )
+        {
+            _avifGpuFallbackWarned = true;
+            logger.LogWarning(
+                "The GPU AVIF encoder was requested but cannot be used for this page ({Reason}); the page falls back to the NetVips encoder. This warning is logged once per process.",
+                gpuFallbackReason
+            );
+        }
+
         long ownSessionBytes = OwnSessionFootprintBytes(processVramBefore);
         long budget =
             config.Value.ResolvedMemoryBudgetBytes > 0
@@ -1431,6 +2428,11 @@ public class OnnxUpscaleEngine(
             Path.GetFileName(inputPath),
             ownSessionBytes / (1024 * 1024)
         );
+
+        // The accumulator holds the page's RGB buffer and the per-tile scratch on the device for the
+        // whole page; reserve that out of the inference budget so the planner does not size tiles
+        // against memory the encoder already owns.
+        budget = ApplyGpuAvifReservation(budget, gpuAvifEligible);
 
         return await Task.Run(
             () =>
@@ -1444,16 +2446,34 @@ public class OnnxUpscaleEngine(
                 }
                 catch { }
 
-                // Scoped like the inference path below: with MaxCachedSessions == 1 a concurrent job
-                // could evict and dispose this session between the fetch and the metadata read, and
-                // reading InputMetadata off a disposed session is a native call.
                 bool isFp16;
-                using (sessionFactory.EnterInferenceScope())
+                if (sessionFactory.GetEffectiveSessionCapacity() > 1)
                 {
-                    InferenceSession probeSession = sessionFactory.GetOrCreateSession(modelPath);
-                    isFp16 =
-                        probeSession.InputMetadata.TryGetValue("input", out var inputMeta)
-                        && inputMeta.ElementType == typeof(Float16);
+                    // Multi-session caching: the pages run on variant-keyed sessions in the
+                    // upscale namespace, and the default namespace's single slot belongs to the
+                    // detector and the calibrator. Fetching the upscaler there for the dtype
+                    // would keep a second copy of the model's weights resident beside the
+                    // variants — unaccounted in the budget fallback, and evictable by the
+                    // detector's next fetch. The answer is a property of the model file, so it
+                    // is cached per (model, backend) and read from a temporary un-cached
+                    // session on a miss: one build per process, never a duplicate resident.
+                    isFp16 = ResolveInputIsFp16(modelPath);
+                }
+                else
+                {
+                    // Scoped like the inference path below: with MaxCachedSessions == 1 a
+                    // concurrent job could evict and dispose this session between the fetch
+                    // and the metadata read, and reading InputMetadata off a disposed session
+                    // is a native call.
+                    using (sessionFactory.EnterInferenceScope())
+                    {
+                        InferenceSession probeSession = sessionFactory.GetOrCreateSession(
+                            modelPath
+                        );
+                        isFp16 =
+                            probeSession.InputMetadata.TryGetValue("input", out var inputMeta)
+                            && inputMeta.ElementType == typeof(Float16);
+                    }
                 }
 
                 OnnxTiler.TileSplit split =
@@ -1505,6 +2525,10 @@ public class OnnxUpscaleEngine(
                 );
 
                 byte[] upscaledBytes;
+                // Whether the attempt that ran produced the final file bytes on the GPU encoder
+                // (PreEncoded) rather than RGB the NetVips writer still has to encode.
+                bool preEncoded;
+                AvifGpuStats gpuStats = default;
                 OnnxTiler.TileSplit attempt = split;
                 // Whether the attempt that ran built its session's tensor shape fresh. Only such a
                 // page measures the shape's footprint: a page that reused a cached shape allocates
@@ -1518,6 +2542,9 @@ public class OnnxUpscaleEngine(
                 // previous grid's session first (see there).
                 long observedVramBefore = vramBefore;
                 long? observedProcessBefore = processVramBefore;
+                // The variant the attempt that ran acquired under, null on the single-session path
+                // (see AcquireSessionForShape).
+                string? acquiredVariant = null;
                 while (true)
                 {
                     try
@@ -1527,13 +2554,11 @@ public class OnnxUpscaleEngine(
                         // waits for every in-flight scope, so a caller that decided under the gate
                         // and released outside it could be interleaved with another page's fetch,
                         // which would then run on a session cached for the previous shape.
-                        (
-                            IDisposable sessionScope,
-                            InferenceSession session,
-                            bool shapeChanged
-                        ) = AcquireSessionForShape(modelPath, attempt);
+                        (SessionLease sessionLease, bool shapeChanged, string? variant) =
+                            AcquireSessionForShape(modelPath, attempt, isFp16, scale);
                         shapeBuiltFresh = shapeChanged;
-                        using (sessionScope)
+                        acquiredVariant = variant;
+                        using (sessionLease)
                         {
                             if (shapeChanged)
                             {
@@ -1541,7 +2566,8 @@ public class OnnxUpscaleEngine(
                                 // shape: the previous grid's arena is gone, so what the process grows
                                 // by is this grid's cost. A baseline taken before the release measures
                                 // the *difference* between two arenas instead. Measured on an RTX 5070
-                                // Ti, switching from 1216x576 to 1408x512 recorded 250 MB for a shape
+                                // Ti, switching from 1216x576 (under the earlier two-sided padding)
+                                // to 1408x512 recorded 250 MB for a shape
                                 // that had cost 8418 MB a quarter of an hour earlier — the arena being
                                 // freed was the larger one — and the same switch was recorded at 1952
                                 // and 2050 MB elsewhere. The band in the planner rejected those, so
@@ -1550,15 +2576,65 @@ public class OnnxUpscaleEngine(
                                 observedProcessBefore = ReadProcessMemoryBytes(deviceId);
                             }
 
-                            upscaledBytes = UpscaleViaTiler(
-                                inputBytes,
-                                width,
-                                height,
-                                scale,
-                                session,
-                                attempt,
-                                cancellationToken
-                            );
+                            if (gpuAvifEligible)
+                            {
+                                try
+                                {
+                                    (upscaledBytes, preEncoded, gpuStats) = UpscaleViaTilerGpu(
+                                        inputBytes,
+                                        width,
+                                        height,
+                                        scale,
+                                        sessionLease.Session,
+                                        attempt,
+                                        deviceId,
+                                        new AvifGpuEncodeOptions(
+                                            quality ?? 80,
+                                            isGrayscale,
+                                            ResolveGpuYuv444(
+                                                config.Value.AvifGpuChroma,
+                                                isGrayscale
+                                            )
+                                        ),
+                                        cancellationToken
+                                    );
+                                }
+                                catch (AvifGpuUnavailableException ex)
+                                {
+                                    // The GPU path could not be set up before producing anything (no
+                                    // accumulator, no binding): retry the whole page on the CPU tiler
+                                    // with the NetVips writer. The page is not failed over a capability
+                                    // gap.
+                                    logger.LogDebug(
+                                        ex,
+                                        "GPU AVIF path unavailable for {InputPath}; upscaling the page on the CPU tiler instead.",
+                                        Path.GetFileName(inputPath)
+                                    );
+                                    preEncoded = false;
+                                    upscaledBytes = UpscaleViaTiler(
+                                        inputBytes,
+                                        width,
+                                        height,
+                                        scale,
+                                        sessionLease.Session,
+                                        attempt,
+                                        cancellationToken
+                                    );
+                                }
+                            }
+                            else
+                            {
+                                preEncoded = false;
+                                upscaledBytes = UpscaleViaTiler(
+                                    inputBytes,
+                                    width,
+                                    height,
+                                    scale,
+                                    sessionLease.Session,
+                                    attempt,
+                                    cancellationToken
+                                );
+                            }
                         }
                         break;
                     }
@@ -1580,6 +2656,13 @@ public class OnnxUpscaleEngine(
                             attempt.TileWidth,
                             attempt.TileHeight
                         );
+                        // Remember the shape that actually failed at this budget so the next page
+                        // does not plan it again (see _failedTileShapes). Only allocation failures
+                        // are shape evidence; a device-lost/reset fault says nothing about the shape.
+                        if (OnnxTiler.IsAllocationMemoryFailure(ex))
+                        {
+                            RecordTileShapeMemoryFailure(modelPath, scale, isFp16, attempt, budget);
+                        }
                         // Synchronous flush, not InvalidateSession: the deferred drain waits for
                         // every read scope, and the halved retry takes a new one immediately, so the
                         // OOM-causing session would stay resident for the whole retry and double peak
@@ -1634,11 +2717,32 @@ public class OnnxUpscaleEngine(
                             attempt.TileHeight,
                             OnnxTiler.EmergencyTileFloor
                         );
+                        // Even the floor shape failed at this budget; remembering it keeps the next
+                        // page from planning it and hitting the same failure first — but only for
+                        // an allocation failure, not a device fault that says nothing about the shape.
+                        if (OnnxTiler.IsAllocationMemoryFailure(ex))
+                        {
+                            RecordTileShapeMemoryFailure(modelPath, scale, isFp16, attempt, budget);
+                        }
                         sessionFactory.InvalidateSession(modelPath);
                         throw;
                     }
                     catch (Exception ex) when (ex is not OperationCanceledException)
                     {
+                        if (ex is AvifGpuNativeException { Status: AvifGpuStatus.Cuda })
+                        {
+                            // Sticky: a CUDA fault from the encoder poisons the device context for
+                            // every later page. Disable the GPU AVIF path for the rest of the process
+                            // and surface the fault. It is deliberately not a model fault (see
+                            // IsModelFault), so the session stays cached.
+                            _avifGpuDisabled = true;
+                            logger.LogWarning(
+                                ex,
+                                "The avifgpu encoder reported a CUDA fault on device {Device}; the GPU AVIF path is disabled for the rest of this process and pages fall back to the CPU tiler with NetVips.",
+                                deviceId
+                            );
+                        }
+
                         // A cancelled page says nothing about the model, and dropping the session
                         // would make the next page rebuild it for nothing. The same holds for this
                         // code's own configuration faults — a TileSize the tiler rejects, a blend
@@ -1660,9 +2764,10 @@ public class OnnxUpscaleEngine(
                 // changes, and the next page's budget discounts it (see ReadAutoVramBudget). Stored
                 // after the loop so it is the attempt that actually ran — a descent that halved arrives
                 // here with the halved split.
+                string observedVariant;
                 lock (_sessionShapeGate)
                 {
-                    _ownSessionPeakBytes = OnnxTiler.PredictTilePeakBytes(
+                    long predictedPeak = OnnxTiler.PredictTilePeakBytes(
                         attempt,
                         scale,
                         modelPath,
@@ -1670,6 +2775,36 @@ public class OnnxUpscaleEngine(
                         isFp16,
                         profile
                     );
+                    _ownSessionPeakBytes = predictedPeak;
+                    if (acquiredVariant is not null)
+                    {
+                        // Multi-session path: the variant's predicted peak joins the per-variant
+                        // figures the budget fallback sums, keyed by (model full path, variant) —
+                        // the same normalization the factory keys its cache with — so the same
+                        // variant on two models is accounted separately, and variants the factory
+                        // no longer holds are dropped from it.
+                        _residentPeakBytes[(Path.GetFullPath(modelPath), acquiredVariant)] =
+                            predictedPeak;
+                        PruneResidentPeakBytesLocked();
+                    }
+
+                    if (acquiredVariant is not null)
+                    {
+                        observedVariant = acquiredVariant;
+                    }
+                    else
+                    {
+                        (int paddedWidth, int paddedHeight) = OnnxTiler.UniformTileTensorShape(
+                            attempt
+                        );
+                        observedVariant = SessionKey.ForUpscale(
+                            sessionFactory.GetEffectiveBackend(),
+                            isFp16,
+                            paddedWidth,
+                            paddedHeight,
+                            scale
+                        );
+                    }
                 }
 
                 RecordObservedTileFootprint(
@@ -1682,7 +2817,19 @@ public class OnnxUpscaleEngine(
                     shapeBuiltFresh
                 );
 
-                return upscaledBytes;
+                if (preEncoded)
+                {
+                    logger.LogDebug(
+                        "GPU AVIF encode for {InputPath}: {GpuMs:F1} ms encode, {EntropyMs:F1} ms entropy, {DeviceMb:F1} MB device, {Blocks} blocks.",
+                        Path.GetFileName(inputPath),
+                        gpuStats.GpuMs,
+                        gpuStats.EntropyMs,
+                        gpuStats.DeviceBytes / (1024.0 * 1024.0),
+                        gpuStats.Blocks
+                    );
+                }
+
+                return (upscaledBytes, preEncoded, observedVariant);
             },
             cancellationToken
         );
@@ -1793,6 +2940,73 @@ public class OnnxUpscaleEngine(
         );
 
     /// <summary>
+    /// The GPU AVIF seam: the engine-to-avifgpu call, isolated like <see cref="UpscaleViaTiler"/> so
+    /// the engine's GPU-path behaviour (the pre-encoded write, the whole-page CPU retry on a setup
+    /// failure, the descent on out-of-memory, the sticky disable on a CUDA fault) can be tested with an
+    /// injected fake instead of a GPU. The production path runs the accumulator loop on the single
+    /// inference thread: the CUDA provider keeps a per-thread context, and the accumulator's device
+    /// buffers are created and consumed by the thread that runs the inference.
+    /// </summary>
+    protected internal virtual (
+        byte[] Bytes,
+        bool PreEncoded,
+        AvifGpuStats Stats
+    ) UpscaleViaTilerGpu(
+        byte[] rgbBytes,
+        int width,
+        int height,
+        int scale,
+        InferenceSession session,
+        OnnxTiler.TileSplit split,
+        int deviceId,
+        AvifGpuEncodeOptions encode,
+        CancellationToken cancellationToken
+    ) =>
+        SingleThreadInferenceExecutor.Run(() =>
+            AvifGpuTiler.RunGpu(
+                rgbBytes,
+                width,
+                height,
+                scale,
+                session,
+                split,
+                deviceId,
+                encode,
+                cancellationToken
+            )
+        );
+
+    /// <summary>
+    /// The slice of the page's budget the GPU AVIF accumulator reserves. Isolated as a seam so the
+    /// reservation can be asserted without a GPU: the accumulator holds the page's RGB buffer and the
+    /// per-tile scratch on the device for the whole page, and the tile planner must not size tiles
+    /// against memory the encoder already owns. Clamped — the reservation can never make the budget
+    /// negative, so a page with a tiny explicit budget still plans something.
+    /// </summary>
+    protected internal virtual long ApplyGpuAvifReservation(long budget, bool gpuActive)
+    {
+        if (!gpuActive)
+        {
+            return budget;
+        }
+
+        long reserved = Math.Min(AvifGpuSelection.GpuReservationBytes, Math.Max(0, budget));
+        logger.LogDebug(
+            "Reserving {ReservedMb} MB of the {TotalMb} MB page budget for the GPU AVIF accumulator.",
+            reserved / (1024.0 * 1024.0),
+            budget / (1024.0 * 1024.0)
+        );
+        return budget - reserved;
+    }
+
+    /// <summary>
+    /// The chroma the GPU encoder writes for a colour page: Auto and Yuv444 are 4:4:4, Yuv420 is 4:2:0.
+    /// A grayscale page is encoded mono (YUV400) whatever this says — there is no chroma to subsample.
+    /// </summary>
+    private static bool ResolveGpuYuv444(AvifGpuChroma chroma, bool isGrayscale) =>
+        chroma != AvifGpuChroma.Yuv420;
+
+    /// <summary>
     /// The automatic VRAM budget one page is planned with, with the engine's own cached session
     /// discounted from it.
     /// <para>
@@ -1855,9 +3069,59 @@ public class OnnxUpscaleEngine(
         // No per-process figure (a Vulkan implementation without the extension's per-process answer,
         // an unavailable nvidia-smi): the grid's cost is the best available figure, as it always was.
         // Returning zero instead would shrink the budget rather than merely make it less precise.
+        // With multi-session caching several grids may be resident at once, and each holds its own
+        // arena, so the fallback also sums the predicted peaks of every variant the factory still
+        // holds — discounting only the last grid would charge the other residents to the other
+        // tenants and shrink the budget below what the card can actually spare.
         lock (_sessionShapeGate)
         {
-            return Math.Max(_ownSessionPeakBytes, _ownSessionMeasuredDeltaBytes);
+            // Reconcile against the factory's resident state before summing: the factory can
+            // drop variants on its own between pages (an LRU eviction, a demotion flush, a
+            // capacity drop), and a stale figure would keep being charged — over-discounting
+            // the budget the other tenants are entitled to. The post-page prune covers the
+            // page's own acquires; this covers everything the factory did since.
+            PruneResidentPeakBytesLocked();
+
+            long fallback = Math.Max(_ownSessionPeakBytes, _ownSessionMeasuredDeltaBytes);
+            if (_residentPeakBytes.Count > 0)
+            {
+                long residentSum = 0;
+                foreach (long predictedPeak in _residentPeakBytes.Values)
+                {
+                    residentSum += predictedPeak;
+                }
+
+                fallback = Math.Max(fallback, residentSum);
+            }
+
+            return fallback;
+        }
+    }
+
+    /// <summary>
+    /// Drops the per-variant footprint figures for sessions the factory no longer holds, so the
+    /// fallback discount cannot keep charging for an evicted grid. Called under
+    /// <see cref="_sessionShapeGate"/>; the factory call inside it takes only the factory's own
+    /// lock, which never reaches back into the engine's gate.
+    /// </summary>
+    private void PruneResidentPeakBytesLocked()
+    {
+        if (_residentPeakBytes.Count == 0)
+        {
+            return;
+        }
+
+        IReadOnlyList<(string ModelPath, string Variant)> resident =
+            sessionFactory.GetResidentUpscaleSessionVariants();
+        // Tuple equality compares the two strings with the default (ordinal) string equality,
+        // the same the dictionary's keys use.
+        List<(string ModelPath, string Variant)> evicted =
+        [
+            .. _residentPeakBytes.Keys.Where(key => !resident.Contains(key)),
+        ];
+        foreach ((string ModelPath, string Variant) key in evicted)
+        {
+            _residentPeakBytes.Remove(key);
         }
     }
 
@@ -1883,6 +3147,14 @@ public class OnnxUpscaleEngine(
     /// device probe's small tile leaves it as — so the execution provider's per-shape buffer cache
     /// cannot accumulate across a chapter. See <see cref="_sessionShape"/> for the measurement.
     /// <para>
+    /// That release-on-shape-change is the single-session behaviour, taken when
+    /// <see cref="IOnnxSessionFactory.GetEffectiveSessionCapacity"/> is 1. Above it the engine
+    /// acquires under a variant keyed by model, backend, dtype, padded tensor shape and scale
+    /// (<see cref="SessionKey.ForUpscale"/>): a shape change adds a cache entry instead of
+    /// flushing, the factory's LRU decides what leaves, and the lease protects the session from
+    /// eviction while the page runs on it.
+    /// </para>
+    /// <para>
     /// The shape gate is held across the decision, the release and the fetch. Releasing is a
     /// write-lock operation that waits for every in-flight inference scope to drain, so a caller that
     /// only took the gate for the decision and released after it could interleave with another page:
@@ -1895,14 +3167,22 @@ public class OnnxUpscaleEngine(
     /// <para>
     /// <see cref="ShapeChanged"/> is the decision itself, reported to the caller because it is also
     /// the only page that measures anything about the shape's footprint: a fresh shape allocates its
-    /// buffers now, a reused one allocates nothing (see <c>RecordObservedTileFootprint</c>).
+    /// buffers now, a reused one allocates nothing (see <c>RecordObservedTileFootprint</c>). In the
+    /// multi-session path it is the lease's <see cref="SessionLease.Created"/>: a miss means the
+    /// grid's buffers are being allocated by this page, a hit means they are already held.
     /// </para>
     /// </summary>
     /// <summary>
-    /// The sticky plan for <paramref name="modelPath"/> at this page size, or a fresh one when the last
-    /// plan was for a different model or page size, or no longer fits the budget within
-    /// <see cref="StickyPlanBudgetTolerance"/>. Internal so the reuse rule can be exercised without a
-    /// device.
+    /// The sticky plan for <paramref name="modelPath"/> at this page size and scale/backend/precision
+    /// context, or a fresh one when the last plan was for a different model, page size or context, no
+    /// longer fits the budget within <see cref="StickyPlanBudgetTolerance"/>, or its padded tile shape
+    /// hit memory pressure at this budget (see <see cref="_failedTileShapes"/>). When a failed-shape
+    /// entry for the same model/backend/scale/precision is now unblocked at this budget and has a
+    /// different padded shape from the sticky plan, the plan is re-planned so the previously failed
+    /// shape can be reconsidered; the retained entry still blocks it again if the budget returns to the
+    /// failed value. The replanned split replaces the sticky one, so a descent the engine had to
+    /// perform does not become the plan for the next page by default. Internal so the reuse rule can
+    /// be exercised without a device.
     /// </summary>
     internal OnnxTiler.TileSplit ReuseOrPlanTileSplit(
         string modelPath,
@@ -1917,10 +3197,15 @@ public class OnnxUpscaleEngine(
     {
         lock (_stickyPlanGate)
         {
+            GpuBackend backend = GetEffectiveBackendForStickyPlan(modelPath);
+
             if (
                 string.Equals(_stickyPlan.Model, modelPath, StringComparison.Ordinal)
                 && _stickyPlan.Width == width
                 && _stickyPlan.Height == height
+                && _stickyPlan.Scale == scale
+                && _stickyPlan.IsFp16 == isFp16
+                && _stickyPlan.Backend == backend
             )
             {
                 // Predicted now rather than remembered: the shape this plan runs may have been measured
@@ -1937,7 +3222,33 @@ public class OnnxUpscaleEngine(
                     isFp16,
                     profile
                 );
-                if (peak <= (long)(budget * (1 + StickyPlanBudgetTolerance)))
+                bool shapeRejected = IsTileShapeRejected(
+                    modelPath,
+                    scale,
+                    isFp16,
+                    backend,
+                    _stickyPlan.Split,
+                    budget
+                );
+                // A failed shape is kept forever (until cache overflow), so budget growth can make
+                // it unblocked again. If the sticky plan is a different shape than one that is now
+                // retryable, replan so the planner can reconsider it. When the sticky plan already is
+                // that shape, keep returning it instead of replanning on every page.
+                bool unblockedDifferentShape =
+                    !shapeRejected
+                    && HasUnblockedDifferentFailedTileShape(
+                        modelPath,
+                        scale,
+                        isFp16,
+                        backend,
+                        _stickyPlan.Split,
+                        budget
+                    );
+                if (
+                    !shapeRejected
+                    && !unblockedDifferentShape
+                    && peak <= (long)(budget * (1 + StickyPlanBudgetTolerance))
+                )
                 {
                     logger.LogDebug(
                         "Keeping the previous page's plan for {Model} at {Width}x{Height}: {Columns}x{Rows} tiles of {TileWidth}x{TileHeight} (predicted peak: {PeakMb} MB, budget: {BudgetMb} MB).",
@@ -1963,30 +3274,365 @@ public class OnnxUpscaleEngine(
                 budget,
                 modelSizeBytes,
                 isFp16,
-                profile
+                profile,
+                (paddedWidth, paddedHeight) =>
+                    IsTileShapeRejected(
+                        modelPath,
+                        scale,
+                        isFp16,
+                        backend,
+                        paddedWidth,
+                        paddedHeight,
+                        budget
+                    )
             );
-            _stickyPlan = (modelPath, width, height, planned);
+            _stickyPlan = (modelPath, width, height, scale, isFp16, backend, planned);
             return planned;
         }
     }
 
-    private (IDisposable Scope, InferenceSession Session, bool ShapeChanged) AcquireSessionForShape(
+    /// <summary>
+    /// Records that a padded tile shape actually hit an allocation memory failure at
+    /// <paramref name="budget"/>, keeping the largest budget it failed at. Internal so the
+    /// sticky/replan rule can be exercised without a GPU. Only the failed-shape dictionary is
+    /// locked; the backend lookup happens before the lock and no planner or session-factory call
+    /// runs under it. Best-effort: a bookkeeping exception is logged at debug and swallowed so it
+    /// can never replace the original memory exception being handled.
+    /// </summary>
+    internal void RecordTileShapeMemoryFailure(
         string modelPath,
-        OnnxTiler.TileSplit split
+        int scale,
+        bool isFp16,
+        int paddedWidth,
+        int paddedHeight,
+        long budget
+    )
+    {
+        try
+        {
+            GpuBackend backend = sessionFactory.GetEffectiveBackend();
+            var key = new FailedTileShapeKey(
+                NormalizeFailureMemoryModelPath(modelPath),
+                backend,
+                scale,
+                isFp16,
+                paddedWidth,
+                paddedHeight
+            );
+            lock (_failedTileShapeGate)
+            {
+                if (_failedTileShapes.TryGetValue(key, out long recorded) && recorded >= budget)
+                {
+                    return;
+                }
+
+                if (
+                    _failedTileShapes.Count >= FailedTileShapeCacheCapacity
+                    && !_failedTileShapes.ContainsKey(key)
+                )
+                {
+                    _failedTileShapes.Clear();
+                }
+
+                _failedTileShapes[key] = budget;
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "Could not record the failed tile shape {Width}x{Height} for {Model}; ignoring.",
+                paddedWidth,
+                paddedHeight,
+                Path.GetFileName(modelPath)
+            );
+        }
+    }
+
+    private void RecordTileShapeMemoryFailure(
+        string modelPath,
+        int scale,
+        bool isFp16,
+        OnnxTiler.TileSplit split,
+        long budget
+    )
+    {
+        try
+        {
+            (int paddedWidth, int paddedHeight) = OnnxTiler.UniformTileTensorShape(split);
+            RecordTileShapeMemoryFailure(
+                modelPath,
+                scale,
+                isFp16,
+                paddedWidth,
+                paddedHeight,
+                budget
+            );
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "Could not compute or record the failed tile shape for {Model}; ignoring.",
+                Path.GetFileName(modelPath)
+            );
+        }
+    }
+
+    /// <summary>
+    /// Reads the effective backend for sticky-plan identity and failed-shape bookkeeping. Best-effort:
+    /// a failure returns the default backend rather than breaking planning.
+    /// </summary>
+    private GpuBackend GetEffectiveBackendForStickyPlan(string modelPath)
+    {
+        try
+        {
+            return sessionFactory.GetEffectiveBackend();
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "Could not read the effective backend for {Model}; continuing with the default backend.",
+                Path.GetFileName(modelPath)
+            );
+            return default;
+        }
+    }
+
+    /// <summary>
+    /// Whether there is a failed-shape entry for the same model, backend, scale and precision whose
+    /// padded shape differs from <paramref name="stickySplit"/> and is no longer blocked at
+    /// <paramref name="budget"/> (see <see cref="IsFailedTileShapeBlockedAtBudget"/>). Entries are
+    /// retained until cache overflow, so the caller uses this to discard a sticky fallback plan and
+    /// let the planner reconsider the previously failed shape now that the budget grew past the
+    /// margin. A sticky plan that already is that shape returns false, avoiding a replan on every
+    /// page at the higher budget. Best-effort: a failure here returns false rather than breaking
+    /// planning. Callers hold <see cref="_stickyPlanGate"/>; this method only takes
+    /// <see cref="_failedTileShapeGate"/> (sticky -> failure locking order), and it makes no planner
+    /// or session-factory call under the failure lock.
+    /// </summary>
+    private bool HasUnblockedDifferentFailedTileShape(
+        string modelPath,
+        int scale,
+        bool isFp16,
+        GpuBackend backend,
+        OnnxTiler.TileSplit stickySplit,
+        long budget
+    )
+    {
+        try
+        {
+            (int stickyWidth, int stickyHeight) = OnnxTiler.UniformTileTensorShape(stickySplit);
+            string normalizedPath = NormalizeFailureMemoryModelPath(modelPath);
+            lock (_failedTileShapeGate)
+            {
+                foreach ((FailedTileShapeKey key, long failedBudget) in _failedTileShapes)
+                {
+                    if (
+                        key.Scale == scale
+                        && key.IsFp16 == isFp16
+                        && key.Backend == backend
+                        && string.Equals(key.ModelPath, normalizedPath, StringComparison.Ordinal)
+                        && (key.PaddedWidth != stickyWidth || key.PaddedHeight != stickyHeight)
+                        && !IsFailedTileShapeBlockedAtBudget(failedBudget, budget)
+                    )
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "Could not inspect failed tile shapes for {Model}; keeping the sticky plan.",
+                Path.GetFileName(modelPath)
+            );
+            return false;
+        }
+    }
+
+    private static string NormalizeFailureMemoryModelPath(string modelPath)
+    {
+        try
+        {
+            return Path.GetFullPath(modelPath);
+        }
+        catch
+        {
+            return modelPath;
+        }
+    }
+
+    /// <summary>
+    /// Whether <paramref name="paddedWidth"/> x <paramref name="paddedHeight"/> failed at a budget
+    /// this page is still at (see <see cref="IsFailedTileShapeBlockedAtBudget"/>). The backend is
+    /// read before the lock, and this helper is the only thing the planner callback calls.
+    /// Best-effort like the recording side: a bookkeeping failure answers false so planning
+    /// continues. Internal so the bookkeeping rules can be exercised without a GPU.
+    /// </summary>
+    internal bool IsTileShapeRejected(
+        string modelPath,
+        int scale,
+        bool isFp16,
+        int paddedWidth,
+        int paddedHeight,
+        long budget
+    )
+    {
+        try
+        {
+            GpuBackend backend = sessionFactory.GetEffectiveBackend();
+            return IsTileShapeRejected(
+                modelPath,
+                scale,
+                isFp16,
+                backend,
+                paddedWidth,
+                paddedHeight,
+                budget
+            );
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "Could not query the failed tile shape {Width}x{Height} for {Model}; treating it as allowed.",
+                paddedWidth,
+                paddedHeight,
+                Path.GetFileName(modelPath)
+            );
+            return false;
+        }
+    }
+
+    private bool IsTileShapeRejected(
+        string modelPath,
+        int scale,
+        bool isFp16,
+        GpuBackend backend,
+        int paddedWidth,
+        int paddedHeight,
+        long budget
+    )
+    {
+        try
+        {
+            var key = new FailedTileShapeKey(
+                NormalizeFailureMemoryModelPath(modelPath),
+                backend,
+                scale,
+                isFp16,
+                paddedWidth,
+                paddedHeight
+            );
+            lock (_failedTileShapeGate)
+            {
+                return _failedTileShapes.TryGetValue(key, out long failedBudget)
+                    && IsFailedTileShapeBlockedAtBudget(failedBudget, budget);
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "Could not query the failed tile shape {Width}x{Height} for {Model}; treating it as allowed.",
+                paddedWidth,
+                paddedHeight,
+                Path.GetFileName(modelPath)
+            );
+            return false;
+        }
+    }
+
+    private bool IsTileShapeRejected(
+        string modelPath,
+        int scale,
+        bool isFp16,
+        GpuBackend backend,
+        OnnxTiler.TileSplit split,
+        long budget
+    )
+    {
+        try
+        {
+            (int paddedWidth, int paddedHeight) = OnnxTiler.UniformTileTensorShape(split);
+            return IsTileShapeRejected(
+                modelPath,
+                scale,
+                isFp16,
+                backend,
+                paddedWidth,
+                paddedHeight,
+                budget
+            );
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "Could not query the failed tile shape for {Model}; treating it as allowed.",
+                Path.GetFileName(modelPath)
+            );
+            return false;
+        }
+    }
+
+    private (SessionLease Lease, bool ShapeChanged, string? Variant) AcquireSessionForShape(
+        string modelPath,
+        OnnxTiler.TileSplit split,
+        bool isFp16,
+        int scale
     )
     {
         lock (_sessionShapeGate)
         {
+            (int paddedWidth, int paddedHeight) = OnnxTiler.UniformTileTensorShape(split);
+
+            if (sessionFactory.GetEffectiveSessionCapacity() > 1)
+            {
+                // Multi-session caching: the variant carries everything that makes this grid's
+                // session distinct, so a shape change adds a cache entry instead of flushing the
+                // whole cache, and the factory's LRU decides what leaves. The registration still
+                // happens, so a backend demotion that drops the capacity back to 1 between pages
+                // finds the single-session path comparing against the shape that last ran.
+                RegisterSessionShapeLocked(modelPath, split);
+                string variant = SessionKey.ForUpscale(
+                    sessionFactory.GetEffectiveBackend(),
+                    isFp16,
+                    paddedWidth,
+                    paddedHeight,
+                    scale
+                );
+                SessionLease lease = sessionFactory.AcquireSession(modelPath, variant);
+                return (lease, lease.Created, variant);
+            }
+
+            // Single-session path: the fallback discount uses _ownSessionPeakBytes alone. Drop
+            // any per-variant figures left from a multi-session era — a backend demotion between
+            // pages can drop the capacity to 1 while the factory's flush retires the old
+            // variants — so the discount cannot charge grids this path will never run.
+            if (_residentPeakBytes.Count > 0)
+            {
+                _residentPeakBytes.Clear();
+            }
+
             bool shapeChanged = RegisterSessionShapeLocked(modelPath, split);
             if (shapeChanged)
             {
-                (int paddedWidth, int paddedHeight) = OnnxTiler.UniformTileTensorShape(split);
                 logger.LogDebug(
                     "Tile shape for {Model} changed to {Width}x{Height}; releasing the cached session so the execution provider's per-shape buffer cache cannot accumulate across the chapter.",
                     Path.GetFileName(modelPath),
                     paddedWidth,
                     paddedHeight
                 );
+                // The flush frees every resident session, so the per-variant figures the budget
+                // fallback discounts go with them.
+                _residentPeakBytes.Clear();
                 sessionFactory.ReleaseCachedSessions();
                 GC.Collect();
             }
@@ -1998,7 +3644,11 @@ public class OnnxUpscaleEngine(
             try
             {
                 InferenceSession session = sessionFactory.GetOrCreateSession(modelPath);
-                return (scope, session, shapeChanged);
+                return (
+                    new SessionLease(session, created: false, scope.Dispose),
+                    shapeChanged,
+                    null
+                );
             }
             catch
             {
@@ -2024,8 +3674,28 @@ public class OnnxUpscaleEngine(
         lock (_sessionShapeGate)
         {
             RegisterSessionShapeLocked(modelPath, split);
+            // The flush frees every resident session in every namespace — the OOM backstop, which
+            // the multi-session cache does not soften — so the per-variant figures the budget
+            // fallback discounts go with them.
+            _residentPeakBytes.Clear();
             sessionFactory.ReleaseCachedSessions();
         }
+    }
+
+    /// <summary>
+    /// Synchronously flushes the factory's whole cache and drops the per-variant footprint figures
+    /// the budget fallback discounts, for the call sites where the engine provably holds no
+    /// inference scope and needs the memory gone before its next step (the GTT safety net, the
+    /// chapter boundary).
+    /// </summary>
+    private void ReleaseFactorySessionsAndForgetPeaks()
+    {
+        lock (_sessionShapeGate)
+        {
+            _residentPeakBytes.Clear();
+        }
+
+        sessionFactory.ReleaseCachedSessions();
     }
 
     /// <summary>
@@ -2045,6 +3715,39 @@ public class OnnxUpscaleEngine(
         _sessionShapeModel = modelPath;
         _sessionShape = (paddedWidth, paddedHeight);
         return changed;
+    }
+
+    /// <summary>
+    /// The model input's dtype, remembered per (model path, backend) so the page's plan does not
+    /// rebuild a session to read it. A miss builds a temporary un-cached session: above capacity
+    /// one the default namespace's single slot belongs to the detector and the calibrator, and a
+    /// resident upscaler copy there would double the weights beside the variant cache — which is
+    /// why this path exists only above capacity one. The session is in no cache, so nothing
+    /// evicts it and no inference scope is needed around the metadata read; this method disposes
+    /// it. The answer is the model file's, so the one-time build is paid once per process, not
+    /// per page.
+    /// </summary>
+    private bool ResolveInputIsFp16(string modelPath)
+    {
+        GpuBackend backend = sessionFactory.GetEffectiveBackend();
+        var cacheKey = (modelPath, backend);
+        if (_modelInputFp16.TryGetValue(cacheKey, out bool cached))
+        {
+            return cached;
+        }
+
+        using InferenceSession probeSession = sessionFactory.CreateSession(modelPath);
+        bool isFp16 =
+            probeSession.InputMetadata.TryGetValue("input", out var inputMeta)
+            && inputMeta.ElementType == typeof(Float16);
+
+        if (_modelInputFp16.Count >= ModelUsableCacheCapacity)
+        {
+            _modelInputFp16.Clear();
+        }
+
+        _modelInputFp16[cacheKey] = isFp16;
+        return isFp16;
     }
 
     /// <summary>
@@ -2115,15 +3818,19 @@ public class OnnxUpscaleEngine(
             usable = await Task.Run(
                 () =>
                 {
-                    // The scope is taken before the fetch so an eviction cannot dispose the session
-                    // between the lookup and the Run below.
-                    using (sessionFactory.EnterInferenceScope())
+                    if (sessionFactory.GetEffectiveSessionCapacity() > 1)
                     {
-                        InferenceSession session = sessionFactory.GetOrCreateSession(modelPath);
-
-                        // The decode is what rejects a broken model, so the probe goes through it. It
-                        // runs on the pages' thread, so the provider's per-thread context for this
-                        // session is the one the pages then reuse instead of a second one.
+                        // Temporary un-cached session, for the dtype probe's reason: above
+                        // capacity one the default namespace's single slot belongs to the
+                        // detector and the calibrator, and a resident upscaler copy there
+                        // would double the model's weights beside the variant cache —
+                        // unaccounted in the budget fallback and evictable by the detector's
+                        // next fetch. The verdict is cached per (model, scale), so the
+                        // one-time rebuild is paid once per verdict, not per page. The probe
+                        // still runs on the single inference thread, so it does not allocate a
+                        // second per-thread provider context on a pool thread; the session
+                        // itself goes away with the probe.
+                        using InferenceSession session = sessionFactory.CreateSession(modelPath);
                         _ = SingleThreadInferenceExecutor.Run(() =>
                             OnnxTiler.UpscaleTile(
                                 CreateProbeTile(ModelProbeTilePixels),
@@ -2134,6 +3841,30 @@ public class OnnxUpscaleEngine(
                                 cancellationToken
                             )
                         );
+                    }
+                    else
+                    {
+                        // The scope is taken before the fetch so an eviction cannot dispose the
+                        // session between the lookup and the Run below.
+                        using (sessionFactory.EnterInferenceScope())
+                        {
+                            InferenceSession session = sessionFactory.GetOrCreateSession(modelPath);
+
+                            // The decode is what rejects a broken model, so the probe goes
+                            // through it. It runs on the pages' thread, so the provider's
+                            // per-thread context for this session is the one the pages then
+                            // reuse instead of a second one.
+                            _ = SingleThreadInferenceExecutor.Run(() =>
+                                OnnxTiler.UpscaleTile(
+                                    CreateProbeTile(ModelProbeTilePixels),
+                                    ModelProbeTilePixels,
+                                    ModelProbeTilePixels,
+                                    scale,
+                                    session,
+                                    cancellationToken
+                                )
+                            );
+                        }
                     }
 
                     return true;

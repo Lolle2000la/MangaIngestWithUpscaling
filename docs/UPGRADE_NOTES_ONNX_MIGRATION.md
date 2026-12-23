@@ -158,4 +158,10 @@ machine-dependent, so the "same identity ⇒ shareable spool" guarantee is quali
 workers of the same backend can hash alike while planning different grids, and a chapter assembled
 from both carries visible tile seams. Pin `TileSize` (or a budget) when a spool has to be shareable
 across workers. The measured budget is left out on purpose — hashing it would make two identical
-workers discard each other's completed pages on every fresh measurement.
+workers discard each other's completed pages on every fresh measurement. The worker's AVIF
+`AvifEncoder` and `AvifGpuChroma` *configured* settings are hashed in as well (they change the
+encoded bytes and are worker-local); `AvifEncoder.Auto` resolves per worker/page at runtime (native
+library availability, page limits, sticky CUDA fault) and that resolved fallback is not separately
+hashed, and the hash applies conservatively across output formats. The local whole-CBZ path derives
+its engine identity from the same `EngineIdentity.ForUpscaler`; preprocessing remains server-owned
+and is folded into the content identity instead.

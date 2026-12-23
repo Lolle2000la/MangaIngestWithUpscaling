@@ -50,6 +50,67 @@ public class EngineIdentityTests
 
     [Fact]
     [Trait("Category", "Unit")]
+    public void ForUpscaler_ChangesWithCudaPreferNhwc()
+    {
+        // The CUDA provider's NHWC preference is a real numerical change (measured PSNR ~47 dB
+        // against prefer_nhwc=0) and lowers VRAM, so two workers differing in it must not share an
+        // engine identity and mix pages of the same chapter.
+        UpscalerConfig defaultNhwc = Config();
+        UpscalerConfig disabled = Config();
+        disabled.CudaPreferNhwc = false;
+
+        Assert.NotEqual(
+            EngineIdentity.ForUpscaler(defaultNhwc, GpuBackend.CUDA),
+            EngineIdentity.ForUpscaler(disabled, GpuBackend.CUDA)
+        );
+        // The setting is part of the material even when the backend is unresolved, and each value is
+        // stable for the same config.
+        Assert.NotEqual(
+            EngineIdentity.ForUpscaler(defaultNhwc),
+            EngineIdentity.ForUpscaler(disabled)
+        );
+        Assert.Equal(
+            EngineIdentity.ForUpscaler(disabled, GpuBackend.CUDA),
+            EngineIdentity.ForUpscaler(disabled, GpuBackend.CUDA)
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void ForUpscaler_ChangesWithTheAvifEncoderAndGpuChroma()
+    {
+        // The encoder path (NetVips on CPU vs the GPU av1gpu encoder) and the GPU chroma
+        // subsampling both change the encoded AVIF bytes, and they are worker-local settings not
+        // in the job request, so two workers differing in either must not share an identity.
+        UpscalerConfig baseline = Config();
+        UpscalerConfig explicitAuto = Config();
+        explicitAuto.AvifEncoder = AvifEncoder.Auto;
+        explicitAuto.AvifGpuChroma = AvifGpuChroma.Auto;
+        Assert.Equal(
+            EngineIdentity.ForUpscaler(baseline),
+            EngineIdentity.ForUpscaler(explicitAuto)
+        );
+        Assert.Equal(EngineIdentity.ForUpscaler(baseline), EngineIdentity.ForUpscaler(baseline));
+
+        UpscalerConfig netVips = Config();
+        netVips.AvifEncoder = AvifEncoder.NetVips;
+        UpscalerConfig av1Gpu = Config();
+        av1Gpu.AvifEncoder = AvifEncoder.Av1Gpu;
+        Assert.NotEqual(EngineIdentity.ForUpscaler(baseline), EngineIdentity.ForUpscaler(netVips));
+        Assert.NotEqual(EngineIdentity.ForUpscaler(baseline), EngineIdentity.ForUpscaler(av1Gpu));
+        Assert.NotEqual(EngineIdentity.ForUpscaler(netVips), EngineIdentity.ForUpscaler(av1Gpu));
+
+        UpscalerConfig yuv420 = Config();
+        yuv420.AvifGpuChroma = AvifGpuChroma.Yuv420;
+        UpscalerConfig yuv444 = Config();
+        yuv444.AvifGpuChroma = AvifGpuChroma.Yuv444;
+        Assert.NotEqual(EngineIdentity.ForUpscaler(baseline), EngineIdentity.ForUpscaler(yuv420));
+        Assert.NotEqual(EngineIdentity.ForUpscaler(baseline), EngineIdentity.ForUpscaler(yuv444));
+        Assert.NotEqual(EngineIdentity.ForUpscaler(yuv420), EngineIdentity.ForUpscaler(yuv444));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public void ForUpscaler_HashesTheTilePlanConfiguration()
     {
         // A manual TileSize decides the grid and overlapping tiles are half-sine blended, so two
@@ -488,6 +549,34 @@ public class EngineIdentityTests
             Assert.NotEqual(
                 EngineIdentity.ForDetector(resolvedBackend: GpuBackend.CPU),
                 EngineIdentity.ForDetector()
+            );
+        });
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void ForDetector_ChangesWithCudaPreferNhwc()
+    {
+        // Detector sessions receive the CUDA provider's prefer_nhwc through the same session factory
+        // as upscaler sessions, and the option changes decoded pixels and memory footprint. Two CUDA
+        // workers differing only in it must not share a detector identity and blend their findings
+        // into one chapter.
+        WithDetectorRoot(() =>
+        {
+            WriteDetectorFiles(model: "model");
+
+            Assert.NotEqual(
+                EngineIdentity.ForDetector(cudaPreferNhwc: true),
+                EngineIdentity.ForDetector(cudaPreferNhwc: false)
+            );
+            // Omitted follows the UpscalerConfig default, so a default deployment keeps its identity.
+            Assert.Equal(
+                EngineIdentity.ForDetector(),
+                EngineIdentity.ForDetector(cudaPreferNhwc: true)
+            );
+            Assert.Equal(
+                EngineIdentity.ForDetector(cudaPreferNhwc: false),
+                EngineIdentity.ForDetector(cudaPreferNhwc: false)
             );
         });
     }

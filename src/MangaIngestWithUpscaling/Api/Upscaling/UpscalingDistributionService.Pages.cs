@@ -17,6 +17,7 @@ using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.ImageProcessing;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
+using MangaIngestWithUpscaling.Shared.Services.Upscaling.Spool;
 using Microsoft.EntityFrameworkCore;
 using SharedCompressionFormat = MangaIngestWithUpscaling.Shared.Data.LibraryManagement.CompressionFormat;
 using SharedScaleFactor = MangaIngestWithUpscaling.Shared.Data.LibraryManagement.ScaleFactor;
@@ -68,12 +69,19 @@ public partial class UpscalingDistributionService
             return new PageManifestResponse { TaskId = request.TaskId };
         }
 
-        PageStreamSession session = pageStreamSpool.GetOrCreateSession(
-            pageContext.Task.Id,
-            pageContext.Identity,
+        PageStreamSession? openedSession = await TryOpenPageSessionAsync(
+            pageContext,
             request.EngineIdentity,
-            pageContext.Pages.Count
+            context
         );
+        if (openedSession is null)
+        {
+            // Contention, capacity or a shutting-down spool: retryable, and the active attempts
+            // were left untouched. Unavailable tells the worker to retry the chapter.
+            return new PageManifestResponse { TaskId = pageContext.Task.Id };
+        }
+
+        PageStreamSession session = openedSession;
 
         // Every page was already spooled by a previous run (e.g. assembly failed transiently):
         // finish the chapter instead of asking the worker to produce it again. The finalizer owns the
@@ -111,25 +119,33 @@ public partial class UpscalingDistributionService
                 // the chapter is done when it was never assembled. Re-create a fresh session so the
                 // manifest is internally consistent: building it from the stale session would pair the
                 // new descriptors with the old session's identity and completed set.
-                session = pageStreamSpool.GetOrCreateSession(
-                    pageContext.Task.Id,
-                    pageContext.Identity,
+                PageStreamSession? racedSession = await TryOpenPageSessionAsync(
+                    pageContext,
                     request.EngineIdentity,
-                    pageContext.Pages.Count
+                    context
                 );
-                return await BuildManifestAsync(pageContext, session);
+                if (racedSession is null)
+                {
+                    return new PageManifestResponse { TaskId = pageContext.Task.Id };
+                }
+
+                return await BuildManifestAsync(pageContext, racedSession);
 
             case PageStreamFinalizeStatus.Finalized:
                 // The session was finalized between the manifest lookup and here while its identity
                 // still matched. Reporting complete would tell the worker the discarded chapter is
                 // done; re-create a fresh session so it re-streams.
-                session = pageStreamSpool.GetOrCreateSession(
-                    pageContext.Task.Id,
-                    pageContext.Identity,
+                PageStreamSession? freshSession = await TryOpenPageSessionAsync(
+                    pageContext,
                     request.EngineIdentity,
-                    pageContext.Pages.Count
+                    context
                 );
-                return await BuildManifestAsync(pageContext, session);
+                if (freshSession is null)
+                {
+                    return new PageManifestResponse { TaskId = pageContext.Task.Id };
+                }
+
+                return await BuildManifestAsync(pageContext, freshSession);
 
             case PageStreamFinalizeStatus.AlreadyAssembling:
                 // Another request is already finalizing; report complete without redoing the work.
@@ -145,17 +161,23 @@ public partial class UpscalingDistributionService
                 // Recoverable: tell the worker to stream the chapter again instead of failing it. A
                 // reset means the finalizer already removed the old session, so re-create a fresh one
                 // for the manifest; otherwise it kept the session and dropped the missing pages.
+                PageStreamSession restartSession = session;
                 if (finalize.ResetSpool)
                 {
-                    session = pageStreamSpool.GetOrCreateSession(
-                        pageContext.Task.Id,
-                        pageContext.Identity,
+                    PageStreamSession? resetSession = await TryOpenPageSessionAsync(
+                        pageContext,
                         request.EngineIdentity,
-                        pageContext.Pages.Count
+                        context
                     );
+                    if (resetSession is null)
+                    {
+                        return new PageManifestResponse { TaskId = pageContext.Task.Id };
+                    }
+
+                    restartSession = resetSession;
                 }
 
-                return await BuildManifestAsync(pageContext, session);
+                return await BuildManifestAsync(pageContext, restartSession);
 
             case PageStreamFinalizeStatus.TransientFailure:
                 // Unavailable rather than Internal: the worker classifies a permanent status as a
@@ -204,6 +226,53 @@ public partial class UpscalingDistributionService
     }
 
     /// <summary>
+    /// Opens or adopts the task's spool attempt for the resolved page context. A contended attempt
+    /// (locked by another owner), an over-limit spool or a shutting-down store is retryable, so it is
+    /// logged and answered as gRPC <see cref="StatusCode.Unavailable" />; the active attempts are
+    /// never deleted or replaced, and the task is not marked failed.
+    /// </summary>
+    private async Task<PageStreamSession?> TryOpenPageSessionAsync(
+        PageContext pageContext,
+        string engineIdentity,
+        ServerCallContext context
+    )
+    {
+        // Detection has no upscaled output destination; the upscale and repair paths assemble into
+        // the chapter's upscaled archive, so that path is part of the attempt's destination identity.
+        string? destinationIdentity =
+            pageContext.Kind == PageContextKind.Detect
+                ? null
+                : pageContext.Chapter.UpscaledFullPath;
+        try
+        {
+            return await pageStreamSpool.GetOrCreateSessionAsync(
+                pageContext.Task.Id,
+                pageContext.Identity,
+                engineIdentity,
+                pageContext.Pages,
+                pageContext.SourcePath,
+                destinationIdentity,
+                context.CancellationToken
+            );
+        }
+        catch (PageSpoolException ex)
+        {
+            _logger.LogWarning(
+                ex,
+                "Could not open the page spool for task {TaskId}; asking the worker to retry.",
+                pageContext.Task.Id
+            );
+            context.Status = new Status(
+                StatusCode.Unavailable,
+                ex is PageSpoolContentionException or PageSpoolCapacityException
+                    ? "The page spool is temporarily unavailable; retry the chapter"
+                    : "The page spool could not be opened; retry the chapter"
+            );
+            return null;
+        }
+    }
+
+    /// <summary>
     /// Builds the (non-complete) manifest the worker streams against.
     /// </summary>
     private async Task<PageManifestResponse> BuildManifestAsync(
@@ -211,6 +280,16 @@ public partial class UpscalingDistributionService
         PageStreamSession session
     )
     {
+        string pipelineFingerprint = session.Attempt.Manifest.PipelineFingerprint;
+        if (string.IsNullOrEmpty(pipelineFingerprint))
+        {
+            pipelineFingerprint = PageSpoolPipelineFingerprint.Compute(
+                session.Identity,
+                session.EngineIdentity,
+                pageContext.Pages
+            );
+        }
+
         var response = new PageManifestResponse
         {
             TaskId = pageContext.Task.Id,
@@ -227,8 +306,19 @@ public partial class UpscalingDistributionService
             // The server owns the preprocessing settings; send them so the streamed chapter is
             // preprocessed with the operator's intent rather than the worker's own config.
             PreprocessingJson = JsonSerializer.Serialize(
-                ImagePreprocessingOptions.FromConfig(_upscalerConfig)
+                ImagePreprocessingOptions.FromConfig(_upscalerConfig),
+                SharedJsonContext.Default.ImagePreprocessingOptions
             ),
+            // The worker echoes the attempt id back on uploads so a page produced against a
+            // superseded attempt is rejected instead of being committed into the current one.
+            AttemptId = session.AttemptId,
+            DurableSpool = true,
+            PipelineFingerprint = pipelineFingerprint,
+            // Capability-gated spool metrics: the committed bytes reflect the attempt's adopted
+            // pages too, so a resumed manifest reports what a retry already holds against the
+            // per-task budget. Both fields are set on every manifest of this server.
+            SpoolCommittedBytes = pageStreamSpool.GetTotalBytes(session),
+            SpoolMaxTaskBytes = pageStreamSpool.EffectiveMaxTaskBytes,
         };
         response.Pages.AddRange(
             pageContext.Pages.Select(p => new PageDescriptor
@@ -428,15 +518,16 @@ public partial class UpscalingDistributionService
         int pageIndex = 0;
         string identity = string.Empty;
         string engineIdentity = string.Empty;
+        string attemptId = string.Empty;
         PageContext? pageContext = null;
         PageStreamSession session = null!;
         string? tempPath = null;
         FileStream? pageFile = null;
         long written = 0;
-        // In-flight reservations, tracked per generation: an identity reset mid-upload discards the
-        // old generation's reservation, so releasing the whole amount against the latest generation
-        // would under-count the new one.
-        var reservedByGeneration = new Dictionary<long, long>();
+        // In-flight reservations belong to this session instance: an identity reset replaces the
+        // session (with its own accounting), so releasing this upload's reservation only affects
+        // the session it reserved on and never the replacement.
+        long reservedBytes = 0;
         bool sawChunk = false;
         bool sawLast = false;
         bool committed = false;
@@ -468,6 +559,7 @@ public partial class UpscalingDistributionService
                                 engineIdentity,
                                 StringComparison.Ordinal
                             )
+                            || !string.Equals(chunk.AttemptId, attemptId, StringComparison.Ordinal)
                         )
                     )
                     {
@@ -475,7 +567,7 @@ public partial class UpscalingDistributionService
                         {
                             Success = false,
                             Message =
-                                "The page stream changed task, page, content or engine mid-upload.",
+                                "The page stream changed task, page, content, engine or attempt mid-upload.",
                             TaskId = taskId,
                             PageIndex = pageIndex,
                             Terminal = PageStreamRejections.ToWireTerminal(
@@ -528,6 +620,7 @@ public partial class UpscalingDistributionService
                         pageIndex = chunk.PageIndex;
                         identity = chunk.ContentIdentity;
                         engineIdentity = chunk.EngineIdentity;
+                        attemptId = chunk.AttemptId;
 
                         var uploadResolution = new PageContextResolution();
                         pageContext = await ResolvePageContextAsync(
@@ -618,6 +711,31 @@ public partial class UpscalingDistributionService
                         }
 
                         session = existing;
+                        // A non-empty attempt id must name the attempt this server currently holds:
+                        // the worker's page was produced against a superseded attempt (chapter reset
+                        // or re-manifested), so reject it non-terminally instead of redirecting it
+                        // into the new attempt. An empty id is a legacy worker and is accepted.
+                        if (
+                            !string.IsNullOrEmpty(attemptId)
+                            && !string.Equals(
+                                attemptId,
+                                session.AttemptId,
+                                StringComparison.Ordinal
+                            )
+                        )
+                        {
+                            return new UploadPageResponse
+                            {
+                                Success = false,
+                                Message = "The page spool attempt changed; request a new manifest",
+                                TaskId = taskId,
+                                PageIndex = pageIndex,
+                                Terminal = PageStreamRejections.ToWireTerminal(
+                                    PageStreamDisposition.Retry
+                                ),
+                            };
+                        }
+
                         // Stream straight to the spool file rather than buffering the whole page in
                         // memory: the gRPC body cap is lifted for uploads, so a large or hostile page
                         // must not drive unbounded allocation.
@@ -670,7 +788,7 @@ public partial class UpscalingDistributionService
                             session,
                             pageIndex,
                             length,
-                            out long generation
+                            out _
                         );
                         if (reservation != ReserveInFlightResult.Reserved)
                         {
@@ -696,8 +814,7 @@ public partial class UpscalingDistributionService
                             };
                         }
 
-                        reservedByGeneration[generation] =
-                            reservedByGeneration.GetValueOrDefault(generation) + length;
+                        reservedBytes += length;
                         written += length;
                         await pageFile!.WriteAsync(chunk.Chunk.Memory, context.CancellationToken);
                     }
@@ -831,11 +948,11 @@ public partial class UpscalingDistributionService
                 await pageFile.DisposeAsync();
             }
 
-            // Release the bytes this upload reserved; the committed page is counted in TotalBytes.
-            // A generation mismatch means an identity reset already discarded the reservation.
-            foreach ((long generation, long reserved) in reservedByGeneration)
+            // Release the bytes this upload reserved on this session; the committed page is
+            // counted in TotalBytes. A replacement session has its own separate accounting.
+            if (reservedBytes > 0)
             {
-                pageStreamSpool.ReleaseInFlight(session, generation, reserved);
+                pageStreamSpool.ReleaseInFlight(session, 0, reservedBytes);
             }
 
             if (!committed && tempPath is not null)
@@ -984,21 +1101,20 @@ public partial class UpscalingDistributionService
     }
 
     /// <summary>
-    /// Drops one specific session (compare-and-remove) and its cached context, offloading the delete.
-    /// Used on the finalize paths so a concurrent manifest that already replaced the task's session
-    /// is not detached by mistake.
+    /// Seals one specific session (compare-and-remove) under the terminal <paramref name="state" />
+    /// and removes its cached context. The attempt directory is deliberately kept on disk for the
+    /// spool sweep (or for adoption); sealing is cheap, so it runs inline. Used on the finalize paths
+    /// so a concurrent manifest that already replaced the task's session is not sealed by mistake.
     /// </summary>
-    private void DropPageSpool(PageStreamSession session)
+    private void DropPageSpool(PageStreamSession session, PageSpoolState state)
     {
-        string? directory = pageStreamSpool.Detach(session);
-        if (directory is null)
+        if (!pageStreamSpool.SealSession(session, state))
         {
             // A concurrent manifest already replaced this session; its fresh cache entry must stay.
             return;
         }
 
         pageContextCache.Remove(session.TaskId);
-        _ = Task.Run(() => pageStreamSpool.DeleteDirectory(directory));
     }
 
     public override async Task<UploadDetectionResultResponse> UploadPageDetection(
@@ -1055,6 +1171,21 @@ public partial class UpscalingDistributionService
                 Success = false,
                 Message =
                     "No page spool for this task on this server instance; the chapter must be pinned to one replica",
+                Terminal = PageStreamRejections.ToWireTerminal(PageStreamDisposition.Retry),
+            };
+        }
+
+        // A non-empty attempt id must name the attempt this server currently holds; an empty id is
+        // a legacy worker and is accepted. A stale attempt is retryable (request a new manifest).
+        if (
+            !string.IsNullOrEmpty(request.AttemptId)
+            && !string.Equals(request.AttemptId, session.AttemptId, StringComparison.Ordinal)
+        )
+        {
+            return new UploadDetectionResultResponse
+            {
+                Success = false,
+                Message = "The page spool attempt changed; request a new manifest",
                 Terminal = PageStreamRejections.ToWireTerminal(PageStreamDisposition.Retry),
             };
         }
@@ -1159,7 +1290,7 @@ public partial class UpscalingDistributionService
             session,
             request.PageIndex,
             resultBytes.Length,
-            out long reservationGeneration
+            out _
         );
         if (reservation != ReserveInFlightResult.Reserved)
         {
@@ -1237,7 +1368,7 @@ public partial class UpscalingDistributionService
         }
         finally
         {
-            pageStreamSpool.ReleaseInFlight(session, reservationGeneration, resultBytes.Length);
+            pageStreamSpool.ReleaseInFlight(session, 0, resultBytes.Length);
         }
 
         if (commitResult != CommitPageResult.Committed)
@@ -2726,7 +2857,7 @@ public partial class UpscalingDistributionService
     private static TaskType ToProtoTaskType(PageContextKind kind) =>
         kind == PageContextKind.Detect ? TaskType.SplitDetection : TaskType.Upscale;
 
-    private static UpscalerProfile ToProtoProfile(SharedUpscalerProfile profile) =>
+    internal static UpscalerProfile ToProtoProfile(SharedUpscalerProfile profile) =>
         new()
         {
             Name = profile.Name,

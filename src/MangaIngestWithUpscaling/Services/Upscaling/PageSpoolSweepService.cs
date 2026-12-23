@@ -20,8 +20,8 @@ public sealed class PageSpoolSweepService(
         // sweep then runs on the continuation, well before the timer's first tick an hour later.
         await Task.Yield();
 
-        // Sweep once at startup so roots left by a previous process are removed promptly, not an
-        // hour later.
+        // Sweep once at startup so attempts left by a previous process are interrupted and stale
+        // ones reclaimed promptly, not an hour later.
         Sweep();
 
         try
@@ -41,15 +41,17 @@ public sealed class PageSpoolSweepService(
     {
         await base.StopAsync(cancellationToken);
 
-        // Reclaim this process's own root: SweepStale deliberately skips the live process's root, so
-        // without this an empty (or leftover) root lingers until another process ages it out.
+        // Graceful shutdown: mark every open attempt Interrupted and release its locks so the next
+        // process can adopt the committed pages. No spool directory is deleted — the attempt stays
+        // on disk for the next startup's sweep (stale TTL) or a soft-limit LRU eviction, and a
+        // chapter that resumes within the retention window still finds its pages.
         try
         {
-            spool.DeleteDirectory(spool.SpoolRoot);
+            spool.ShutdownGracefully();
         }
         catch (Exception ex)
         {
-            logger.LogDebug(ex, "Failed to remove the page spool root on shutdown.");
+            logger.LogDebug(ex, "Failed to interrupt page spool attempts on shutdown.");
         }
     }
 

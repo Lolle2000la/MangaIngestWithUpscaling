@@ -3,15 +3,88 @@ using Microsoft.ML.OnnxRuntime;
 namespace MangaIngestWithUpscaling.Shared.Services.Inference;
 
 /// <summary>
+/// A held acquisition of a cached session: the session itself, whether this acquisition built it,
+/// and the inference scope plus lease count the acquisition entered. Disposing the lease ends the
+/// inference scope and decrements the entry's lease count, which is what keeps an entry an
+/// eviction skips while a caller is still running on it. Disposal is idempotent.
+/// </summary>
+public sealed class SessionLease : IDisposable
+{
+    private int _disposed;
+    private readonly Action? _release;
+
+    public SessionLease(InferenceSession session, bool created, Action? release)
+    {
+        Session = session;
+        Created = created;
+        _release = release;
+    }
+
+    /// <summary>The session to run. Valid until this lease is disposed.</summary>
+    public InferenceSession Session { get; }
+
+    /// <summary>
+    /// True when this acquisition built the session (a cache miss). A page whose acquisition is
+    /// fresh is the only page that measures its tile shape's footprint: a reused session has
+    /// already allocated the shape's buffers, so whatever the device shows it gaining belongs to
+    /// something else.
+    /// </summary>
+    public bool Created { get; }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) == 0)
+        {
+            _release?.Invoke();
+        }
+    }
+}
+
+/// <summary>
+/// A next-use hint for one upscale-namespace session: the key an upcoming page is expected to
+/// request and how soon. <see cref="Distance"/> is lower for sooner — <c>0</c> is the page being
+/// planned next. Hints are advisory only: a wrong or stale hint can at worst cost one extra
+/// rebuild, never correctness.
+/// </summary>
+public sealed record SessionUseHint(string ModelPath, string Variant, int Distance = 0);
+
+/// <summary>
 /// Creates and caches <see cref="InferenceSession"/> instances configured with optimal
 /// execution providers (CUDA for NVIDIA, WebGPU for AMD/Intel/macOS/Windows, DirectML on Windows, or CPU fallback).
+/// <para>
+/// The cache is split into namespaces. The <em>default</em> namespace (the one-argument
+/// <see cref="GetOrCreateSession(string)"/>) holds the detector's and the calibrator's sessions
+/// and keeps exactly one; the <em>upscale</em> namespace (the variant overload and
+/// <see cref="AcquireSession"/>) holds the upscaler's sessions keyed by model and variant and
+/// keeps <see cref="GetEffectiveSessionCapacity"/> of them. Eviction in one namespace never
+/// touches the other, so the detector and the upscaler cannot evict each other's sessions for
+/// the same model.
+/// </para>
 /// </summary>
 public interface IOnnxSessionFactory : IDisposable
 {
     /// <summary>
-    /// Gets a cached session for the specified model path, or creates and caches a new one if not present.
+    /// Gets a cached session for the specified model path from the default namespace, or creates
+    /// and caches a new one if not present. The default namespace holds one session (the
+    /// detector's and the calibrator's); it is the key the callers that do not care about tile
+    /// shapes use.
     /// </summary>
     InferenceSession GetOrCreateSession(string modelPath);
+
+    /// <summary>
+    /// Gets a cached session for the specified model path from the upscale namespace under
+    /// <paramref name="variant"/>, or creates and caches a new one if not present. The variant
+    /// identifies everything about a session that varies for one model — the padded tensor shape,
+    /// the input dtype, the backend and the scale — so pages at different shapes keep their own
+    /// session instead of sharing one and accumulating the execution provider's per-shape buffers.
+    /// Build it with <see cref="SessionKey.ForUpscale"/>.
+    /// <para>
+    /// The default implementation has no variant dimension of its own and delegates to the
+    /// one-argument overload, so test doubles that cache per model keep working unchanged.
+    /// </para>
+    /// </summary>
+    InferenceSession GetOrCreateSession(string modelPath, string variant) =>
+        GetOrCreateSession(modelPath);
 
     /// <summary>
     /// Creates a new un-cached <see cref="InferenceSession"/> for the specified model path.
@@ -19,7 +92,8 @@ public interface IOnnxSessionFactory : IDisposable
     InferenceSession CreateSession(string modelPath);
 
     /// <summary>
-    /// Invalidates and disposes the cached session for the specified model path if present.
+    /// Invalidates and disposes the cached sessions for the specified model path — every variant
+    /// and every namespace — if present.
     /// <para>
     /// The disposal is deferred to a background drain that waits for every inference scope to end,
     /// so it is safe to call from inside a scope but the memory is not necessarily free when this
@@ -42,7 +116,7 @@ public interface IOnnxSessionFactory : IDisposable
 
     /// <summary>
     /// Retires every cached session and disposes it synchronously before returning, so the device
-    /// memory is actually free for the caller's next step.
+    /// memory is actually free for the caller's next step. Flushes every namespace.
     /// <para>
     /// Only safe from a context that holds no inference scope: the implementation takes the write
     /// lock on the calling thread, and calling it under a read scope would deadlock (or throw
@@ -86,6 +160,126 @@ public interface IOnnxSessionFactory : IDisposable
     /// eviction or session invalidation. Multiple inference scopes may run concurrently.
     /// </summary>
     IDisposable EnterInferenceScope() => NullInferenceScope.Instance;
+
+    /// <summary>
+    /// Acquires a session under a lease: enters the inference scope, fetches (or builds) the
+    /// session from the default namespace (<paramref name="variant"/> null) or the upscale
+    /// namespace, and protects the entry from eviction for as long as the lease is held.
+    /// Disposing the lease ends the scope and releases the protection; disposal is idempotent.
+    /// <para>
+    /// The default implementation enters a scope via <see cref="EnterInferenceScope"/>, delegates
+    /// to <see cref="GetOrCreateSession(string, string)"/> and reports
+    /// <see cref="SessionLease.Created"/> false, so test doubles keep working unchanged.
+    /// </para>
+    /// </summary>
+    SessionLease AcquireSession(string modelPath, string? variant = null)
+    {
+        IDisposable scope = EnterInferenceScope();
+        try
+        {
+            // A null variant is the default namespace's key, which the one-argument overload is.
+            return new SessionLease(
+                variant is null
+                    ? GetOrCreateSession(modelPath)
+                    : GetOrCreateSession(modelPath, variant),
+                created: false,
+                scope.Dispose
+            );
+        }
+        catch
+        {
+            scope.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// The number of sessions the upscale namespace keeps resident, given
+    /// <see cref="Shared.Configuration.UpscalerConfig.MaxCachedSessions"/> and the resolved
+    /// backend: automatic (0) is
+    /// 3 on CUDA and 1 everywhere else, an explicit value is honoured on CUDA and clamped to 1
+    /// elsewhere. The engine reads it to decide whether multi-shape caching is active — above 1,
+    /// sessions for different shapes stay resident instead of the cache being flushed on every
+    /// shape change.
+    /// <para>
+    /// The default implementation reports 1 (the single-session behaviour), so test doubles and
+    /// alternative factories keep the engine's existing path.
+    /// </para>
+    /// </summary>
+    int GetEffectiveSessionCapacity() => 1;
+
+    /// <summary>
+    /// The (model full path, variant) keys currently resident in the upscale namespace, in no
+    /// particular order. The engine discounts its budget fallback against the predicted footprint
+    /// of every resident session, so it needs to know which variants the cache still holds — and
+    /// which model each belongs to: the same variant string can be resident for two models, and
+    /// the engine accounts for their figures separately and prunes them separately.
+    /// <para>
+    /// The default implementation reports nothing, which the engine reads as "no variant is
+    /// resident": its per-variant figures are then dropped and the fallback discount falls back
+    /// to the last grid's figures, as it did before multi-session caching existed.
+    /// </para>
+    /// </summary>
+    IReadOnlyList<(string ModelPath, string Variant)> GetResidentUpscaleSessionVariants() => [];
+
+    /// <summary>
+    /// Monotonic generation of the hint state. It starts at zero and is incremented by
+    /// <see cref="ClearUpscaleSessionHints"/>, by every cache flush or invalidation
+    /// (<see cref="InvalidateSession"/>, <see cref="InvalidateAllSessions"/>,
+    /// <see cref="ReleaseCachedSessions"/>, a backend demotion and factory disposal) and when the
+    /// effective upscale capacity changes. An ordinary <see cref="SetUpscaleSessionHints"/>
+    /// refresh does not bump it. A preload snapshots it and discards its result if it moved while
+    /// the session was being built.
+    /// <para>
+    /// The default implementation reports 0, so test doubles need not implement hinting.
+    /// </para>
+    /// </summary>
+    long UpscaleSessionHintEpoch => 0;
+
+    /// <summary>
+    /// Replaces the ordered list of upcoming upscale-namespace uses. Each hint names a model path
+    /// and variant and a distance where lower is sooner (<c>0</c> is the next/current use).
+    /// Duplicate keys collapse to the minimum distance; empty or unknown model paths are ignored.
+    /// Hints are advisory and only influence eviction and optional preloading, never which
+    /// session a caller gets.
+    /// <para>
+    /// The default implementation ignores them, which leaves test doubles and alternative
+    /// factories on their existing behaviour.
+    /// </para>
+    /// </summary>
+    void SetUpscaleSessionHints(IReadOnlyList<SessionUseHint> hints) { }
+
+    /// <summary>
+    /// Drops every upcoming-use hint and bumps <see cref="UpscaleSessionHintEpoch"/>. Any preload
+    /// in progress is told to cancel and its result will be discarded if it finishes anyway.
+    /// <para>
+    /// The default implementation does nothing; the epoch stays 0.
+    /// </para>
+    /// </summary>
+    void ClearUpscaleSessionHints() { }
+
+    /// <summary>
+    /// Optionally builds and caches an idle upscale-namespace session for an upcoming use, outside
+    /// the inference path. Synchronous and best-effort: it returns true only when it created and
+    /// inserted a new idle session, and false when it was skipped, disabled, already resident,
+    /// cancelled, raced a foreground acquisition, or failed. The key does not have to appear in
+    /// the current hint list; hints protect resident idle sessions from being evicted for a
+    /// preload and invalidate a preload whose hinted key is removed while it is being built. A
+    /// preload failure never propagates
+    /// (a session that cannot be created now will be reported by the foreground caller that
+    /// needs it). Disposal of the ONNX session itself is not abortable mid-construction; the
+    /// cancellation token is checked before and after the build and the result is discarded if
+    /// the preload was invalidated.
+    /// <para>
+    /// The default implementation reports false, so test doubles and alternative factories keep
+    /// their existing path.
+    /// </para>
+    /// </summary>
+    bool TryPreloadUpscaleSession(
+        string modelPath,
+        string variant,
+        CancellationToken cancellationToken = default
+    ) => false;
 
     private sealed class NullInferenceScope : IDisposable
     {

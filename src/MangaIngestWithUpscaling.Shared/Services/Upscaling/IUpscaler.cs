@@ -1,5 +1,6 @@
 ﻿using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Helpers;
+using MangaIngestWithUpscaling.Shared.Services.ImageProcessing;
 
 namespace MangaIngestWithUpscaling.Shared.Services.Upscaling;
 
@@ -19,6 +20,19 @@ public interface IUpscaler
         IProgress<UpscaleProgress> progress,
         CancellationToken cancellationToken
     );
+
+    /// <summary>
+    /// Upscales a chapter with a stable page-spool identity. The default implementation forwards to
+    /// the context-free overload so existing implementations (and test doubles) stay valid.
+    /// </summary>
+    Task Upscale(
+        string inputPath,
+        string outputPath,
+        UpscalerProfile profile,
+        IProgress<UpscaleProgress>? progress,
+        PageUpscaleSpoolContext? spoolContext,
+        CancellationToken cancellationToken
+    ) => Upscale(inputPath, outputPath, profile, progress!, cancellationToken);
 
     /// <summary>
     /// Preprocesses the input (resize/format conversion) if configured and returns a disposable
@@ -45,8 +59,30 @@ public interface IUpscaler
         CancellationToken cancellationToken
     );
 
+    /// <summary>
+    /// Upscales a preprocessed chapter with a stable page-spool identity. The default implementation
+    /// forwards to the context-free overload so existing implementations stay valid.
+    /// </summary>
+    Task UpscalePreprocessedAsync(
+        IPreprocessedInput preprocessed,
+        string outputPath,
+        UpscalerProfile profile,
+        IProgress<UpscaleProgress>? progress,
+        PageUpscaleSpoolContext? spoolContext,
+        CancellationToken cancellationToken
+    ) => UpscalePreprocessedAsync(preprocessed, outputPath, profile, progress, cancellationToken);
+
     Task DownloadModelsIfNecessary(CancellationToken cancellationToken);
 }
+
+/// <summary>
+///     Marker for an <see cref="IUpscaler"/> that actually honours the page-spool context overloads
+///     (rather than only satisfying them through the default forwarding implementation). Callers
+///     pass <see cref="PageUpscaleSpoolContext"/> only when the resolved upscaler advertises this
+///     capability, so test doubles of <see cref="IUpscaler"/> continue to receive the context-free
+///     calls they configure.
+/// </summary>
+public interface ISpoolContextUpscaler : IUpscaler { }
 
 /// <summary>
 /// Disposable handle to the archive (temporary preprocessed CBZ, or the original path) that
@@ -55,6 +91,13 @@ public interface IUpscaler
 public interface IPreprocessedInput : IDisposable
 {
     string InputPath { get; }
+
+    /// <summary>
+    ///     Metadata learned for each page while preprocessing built the private archive, keyed by the
+    ///     normalized relative entry name in <see cref="InputPath" />. Null when preprocessing did not
+    ///     run or did not collect metadata; the engine then falls back to a cheap header read per page.
+    /// </summary>
+    IReadOnlyDictionary<string, PreprocessedPageMetadata>? PageMetadata => null;
 }
 
 /// <summary>

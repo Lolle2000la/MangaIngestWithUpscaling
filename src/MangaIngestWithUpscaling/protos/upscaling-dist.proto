@@ -54,6 +54,10 @@ message CheckConnectionRequest {
   // The oldest protocol version the worker can interoperate with, so the server can compute the
   // intersection of the two supported ranges.
   int32 min_supported_protocol_version = 2;
+  // Bit flags of the optional capabilities this worker supports (UpscalingCapabilities). 0 means
+  // "legacy worker" that advertises no capabilities; the server may only rely on the intersection
+  // with its own.
+  int32 capabilities = 5;
 }
 
 message CheckConnectionResponse {
@@ -61,6 +65,9 @@ message CheckConnectionResponse {
   string message = 2; // Message from the server
   int32 protocol_version = 3; // The server's current gRPC protocol version (see UpscalingProtocolVersion)
   int32 min_supported_protocol_version = 4; // The oldest version the server can interoperate with
+  // Bit flags of the optional capabilities this server supports (UpscalingCapabilities), e.g.
+  // DurableSpool. A worker may rely only on the intersection with what it advertises itself.
+  int32 capabilities = 5;
 }
 
 message ReportTaskFailedRequest {
@@ -75,11 +82,12 @@ message ReportTaskFailedRequest {
 // pages one at a time and uploads each upscaled page as it finishes. The server
 // spools the results and assembles the final CBZ, so a dropped connection only
 // loses the in-flight pages and a re-dispatched task resumes where it left off.
-// Resume is per server process: the completed-page set is in memory and the
-// spool directory is minted per process, so a server restart re-streams the
-// chapter (the page bytes on disk are swept instead of reused). Persisting the
-// completed set so a restart can reuse those bytes is a deliberate follow-up —
-// see docs/PAGE_STREAMING_KNOWN_LIMITATIONS.md.
+// The spool is semi-durable: committed pages are journalled on disk and an
+// attempt whose identity, engine, pipeline and page set still match is adopted
+// by the next manifest — across a server restart included — so a restart does
+// not re-stream the chapter. See docs/PAGE_STREAMING_KNOWN_LIMITATIONS.md for
+// the durability guarantees (crash versus power loss) and the single-replica
+// constraint the advisory locks assume.
 // ---------------------------------------------------------------------------
 
 message PageDescriptor {
@@ -116,6 +124,26 @@ message PageManifestResponse {
   // must be preprocessed with the server's configuration, not the worker's. Empty means "no
   // preprocessing"; an older server that does not send it makes the worker fall back to its own.
   string preprocessing_json = 9;
+  // The spool attempt serving this manifest. The worker echoes it back on page uploads; a non-empty
+  // attempt_id that no longer matches the server's current attempt is a stale attempt (the chapter
+  // was reset or re-manifested) and is rejected non-terminally. Empty means "legacy worker": the
+  // upload is accepted against whatever attempt the server currently holds.
+  string attempt_id = 10;
+  // True when the server's spool is durable: committed pages survive a server restart and are
+  // adopted by the next manifest instead of being re-streamed.
+  bool durable_spool = 11;
+  // Fingerprint of the pipeline (content identity + engine identity + page descriptors) this
+  // manifest was built from. Two manifests with different fingerprints never share an attempt.
+  string pipeline_fingerprint = 12;
+  // Capability-gated (UpscalingCapabilities.SessionMetrics): bytes already committed in this
+  // task's spool attempt (the sum of the completed page sizes, including pages adopted by a
+  // resumed manifest). Absent on a legacy server; 0 is a valid value for an empty attempt.
+  optional int64 spool_committed_bytes = 13;
+  // Capability-gated (UpscalingCapabilities.SessionMetrics): the server's resolved per-task hard
+  // byte budget (UpscalerConfig.MaxSpoolBytesPerTask). An upload that would exceed it is rejected
+  // terminally, so a worker can use the committed figure to avoid sending bytes that are already
+  // doomed. Absent on a legacy server; always positive when present.
+  optional int64 spool_max_task_bytes = 14;
 }
 
 message GetPagesRequest {
@@ -143,6 +171,10 @@ message UploadPageChunk {
   // Engine that produced the page; the server rejects a page whose engine differs from the one the
   // chapter is being spooled with.
   string engine_identity = 7;
+  // The attempt the page belongs to, taken from the manifest. Empty means "legacy worker" and the
+  // upload is accepted against the server's current attempt; a non-empty value that does not match
+  // it is a stale attempt and is rejected non-terminally.
+  string attempt_id = 8;
 }
 
 message UploadPageResponse {
@@ -161,6 +193,10 @@ message UploadPageDetectionRequest {
   string task_identity = 4;
   // Detector engine that produced the result; the server rejects results from a different engine.
   string engine_identity = 5;
+  // The attempt the result belongs to, taken from the manifest. Same stale-attempt semantics as
+  // UploadPageChunk.attempt_id: empty is a legacy worker, a non-matching value is rejected
+  // non-terminally.
+  string attempt_id = 6;
 }
 
 service UpscalingService {

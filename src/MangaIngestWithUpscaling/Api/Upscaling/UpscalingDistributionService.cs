@@ -78,10 +78,14 @@ public partial class UpscalingDistributionService(
                     Success = false,
                     ProtocolVersion = UpscalingProtocolVersion.Current,
                     MinSupportedProtocolVersion = UpscalingProtocolVersion.MinSupported,
+                    Capabilities = (int)UpscalingCapabilities.Supported,
                 }
             );
         }
 
+        // The worker's request capabilities are informational (0 is a legacy worker that advertises
+        // nothing); the server advertises its own supported set so the worker can use the
+        // intersection. Version compatibility above is unchanged.
         context.Status = new Status(StatusCode.OK, "Connection established");
         return Task.FromResult(
             new CheckConnectionResponse
@@ -90,6 +94,7 @@ public partial class UpscalingDistributionService(
                 Success = true,
                 ProtocolVersion = UpscalingProtocolVersion.Current,
                 MinSupportedProtocolVersion = UpscalingProtocolVersion.MinSupported,
+                Capabilities = (int)UpscalingCapabilities.Supported,
             }
         );
     }

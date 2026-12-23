@@ -12,6 +12,7 @@ using MangaIngestWithUpscaling.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
+using MangaIngestWithUpscaling.Shared.Services.ImageProcessing;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using MangaIngestWithUpscaling.Testing;
@@ -2232,8 +2233,12 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
             ct
         );
 
+        var metadata = new Dictionary<string, PreprocessedPageMetadata>(StringComparer.Ordinal)
+        {
+            ["001.jpg"] = new("001.jpg", 100, 200, true, HasConfidence: true),
+        };
         FakeRecordingPreprocessedInput fake = isPrivate
-            ? new FakePrivatePreprocessedInput(sourcePath)
+            ? new FakePrivatePreprocessedInput(sourcePath) { PageMetadata = metadata }
             : new FakePassThroughPreprocessedInput(sourcePath);
         _upscaler
             .PreprocessAsync(
@@ -2257,6 +2262,7 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
             IPrivatePreprocessedInput wrapped = Assert.IsAssignableFrom<IPrivatePreprocessedInput>(
                 result
             );
+            Assert.Same(metadata, wrapped.PageMetadata);
             SourceArchiveFingerprint? captured = wrapped.SourceFingerprint;
             Assert.NotNull(captured);
             Assert.True(
@@ -4278,6 +4284,8 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
     private abstract class FakeRecordingPreprocessedInput(string inputPath) : IPreprocessedInput
     {
         public string InputPath { get; } = inputPath;
+
+        public IReadOnlyDictionary<string, PreprocessedPageMetadata>? PageMetadata { get; init; }
 
         public bool Disposed => DisposeCount > 0;
 

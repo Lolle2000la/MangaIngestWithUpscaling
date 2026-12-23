@@ -68,8 +68,112 @@ public sealed class OnnxSessionFactory(
     /// becomes ready after boot is picked up without a process restart.
     /// </summary>
     private static readonly TimeSpan BackendTransientRetryInterval = TimeSpan.FromSeconds(60);
-    private readonly Dictionary<string, InferenceSession> _sessions = new(StringComparer.Ordinal);
-    private readonly LinkedList<string> _lruOrder = new();
+
+    /// <summary>
+    /// One cache namespace. Entries are keyed by (model full path, variant) and ordered by
+    /// least-recently-used; the dictionary and the list are only ever modified together under
+    /// <see cref="_lock"/>, which is what lets an entry carry its list node for O(1) recency
+    /// touches.
+    /// </summary>
+    private sealed class NamespaceCache
+    {
+        public Dictionary<SessionCacheKey, CacheEntry> Entries { get; } = new();
+        public LinkedList<SessionCacheKey> Lru { get; } = new();
+    }
+
+    /// <summary>A cache entry's key: the model's full path plus the variant ("" for the default namespace).</summary>
+    private readonly record struct SessionCacheKey(string ModelPath, string Variant);
+
+    private sealed class CacheEntry
+    {
+        public required SessionCacheKey Key { get; init; }
+        public required InferenceSession Session { get; init; }
+
+        /// <summary>
+        /// Active leases (see <see cref="AcquireSession"/>). An entry with leases is skipped by
+        /// eviction even when the cache is over capacity: a session a caller is running on stays
+        /// resident for the next page instead of being retired and rebuilt.
+        /// </summary>
+        public int Leases;
+
+        public LinkedListNode<SessionCacheKey>? Node;
+    }
+
+    /// <summary>
+    /// The default namespace: the detector's and the calibrator's sessions, keyed by model path
+    /// with an empty variant. Capacity is <see cref="MaxCachedSessions"/> (one) whatever
+    /// <see cref="UpscalerConfig.MaxCachedSessions"/> says — the upscaler's capacity buys the
+    /// upscale namespace only, and the detector keeps the single-session behaviour it was measured
+    /// with.
+    /// </summary>
+    private readonly NamespaceCache _defaultSessions = new();
+
+    /// <summary>
+    /// The upscale namespace: the upscaler's sessions, keyed by (model path, variant). Capacity
+    /// comes from <see cref="GetEffectiveSessionCapacity"/>.
+    /// </summary>
+    private readonly NamespaceCache _upscaleSessions = new();
+
+    /// <summary>
+    /// One upcoming-use hint: the normalized key and its distance (lower is sooner), plus a
+    /// generation that identifies this key's current hint entry. The generation survives an
+    /// ordinary <see cref="SetUpscaleSessionHints"/> refresh of the same key so an in-flight
+    /// preload for a still-upcoming key can finish, and changes when the key is removed and
+    /// later re-added so a preload started for the older hint cannot insert.
+    /// </summary>
+    private readonly record struct UpscaleHint(int Distance, long Generation);
+
+    /// <summary>
+    /// Upcoming-use hints for the upscale namespace, keyed by the normalized cache key. Guarded by
+    /// <see cref="_lock"/> along with <see cref="_orderedUpscaleHints"/>.
+    /// </summary>
+    private readonly Dictionary<SessionCacheKey, UpscaleHint> _upscaleHints = new();
+
+    /// <summary>
+    /// The hinted keys in ascending distance order (stable for ties). Guarded by
+    /// <see cref="_lock"/>.
+    /// </summary>
+    private readonly List<SessionCacheKey> _orderedUpscaleHints = new();
+
+    /// <summary>
+    /// Bumped by <see cref="ClearUpscaleSessionHints"/>, cache invalidations/flushes, backend
+    /// demotion, disposal and a change in the effective upscale capacity; a preload snapshots it
+    /// and discards what it built if the epoch moved while the build was in flight. Ordinary hint
+    /// refreshes do not bump it. Guarded by <see cref="_lock"/>.
+    /// </summary>
+    private long _hintEpoch;
+
+    /// <summary>Source of <see cref="UpscaleHint.Generation"/> values. Guarded by <see cref="_lock"/>.</summary>
+    private long _nextHintGeneration;
+
+    /// <summary>
+    /// Incremented on every hint replacement or clear so an in-flight preload can tell that the
+    /// plan was refreshed while it was building. If the key is absent after such a refresh, the
+    /// preload discards its result; an ordinary refresh that keeps the key does not. Guarded by
+    /// <see cref="_lock"/>.
+    /// </summary>
+    private long _hintRefreshVersion;
+
+    /// <summary>
+    /// The effective upscale capacity last observed in a foreground acquire/release (or by a
+    /// preload), or null before the first observation. A change clears hints and invalidates any
+    /// preload built against the previous capacity without blocking foreground acquires.
+    /// Guarded by <see cref="_lock"/>.
+    /// </summary>
+    private int? _lastObservedUpscaleCapacity;
+
+    /// <summary>
+    /// The cancellation source of the one preload currently in progress, if any. Guarded by
+    /// <see cref="_lock"/>; cancelled from Clear/invalidation/capacity change/hint removal.
+    /// </summary>
+    private CancellationTokenSource? _preloadCts;
+    private SessionCacheKey? _preloadKey;
+
+    /// <summary>
+    /// Set while a preload is running (compare-exchanged, reset in its finally) so only one
+    /// preload builds at a time. Foreground acquires never inspect it and never wait on it.
+    /// </summary>
+    private int _preloadInProgress;
 
     /// <summary>
     /// Sessions removed from the cache (evicted or invalidated) that a caller may still be running
@@ -88,7 +192,52 @@ public sealed class OnnxSessionFactory(
     private readonly ReaderWriterLockSlim _activeExecutionLock = new(
         LockRecursionPolicy.SupportsRecursion
     );
+
+    /// <summary>
+    /// The default namespace's capacity: one session, the behaviour the detector and the
+    /// calibrator were measured with. The upscale namespace's capacity comes from
+    /// <see cref="UpscalerConfig.MaxCachedSessions"/> and <see cref="GetEffectiveSessionCapacity"/>.
+    /// </summary>
     public const int MaxCachedSessions = 1;
+
+    /// <summary>
+    /// The capacity automatic (<see cref="UpscalerConfig.MaxCachedSessions"/> = 0) resolves to on
+    /// CUDA, the one backend whose per-shape buffer accumulation a multi-session cache pays for
+    /// with measured rebuilds instead of GTT spills. Every other resolved backend keeps one
+    /// session per model.
+    /// </summary>
+    internal const int AutoCudaSessionCacheCapacity = 3;
+
+    /// <summary>
+    /// Test seam: when set, it replaces the backend-to-capacity resolution so tests can exercise
+    /// multi-session caching on a host without a CUDA device. Null in production.
+    /// </summary>
+    internal Func<Shared.Configuration.GpuBackend, int>? CapacityResolverOverride { get; set; }
+
+    /// <summary>
+    /// Test seam: when set, it replaces the backend resolution used by
+    /// <see cref="TryPreloadUpscaleSession"/> so preload can be exercised on a host whose resolved
+    /// backend is not CUDA. Null in production, where preload reads
+    /// <see cref="GetEffectiveBackend"/> and requires CUDA.
+    /// </summary>
+    internal Func<Shared.Configuration.GpuBackend>? PreloadBackendOverride { get; set; }
+
+    /// <summary>
+    /// Test seam: when set, it replaces the <see cref="CreateSession"/> call in a preload so a
+    /// test can block inside the build, inject a failure, or keep the returned session to verify
+    /// that an invalidated preload disposes it. Null in production.
+    /// </summary>
+    internal Func<string, InferenceSession>? PreloadSessionCreatorOverride { get; set; }
+
+    /// <summary>
+    /// Test seam: invoked with the CUDA provider options <see cref="TryConfigureCuda"/> is about to
+    /// apply, so a test can verify on a host without a CUDA device that the resolved options
+    /// (device id, arena strategy, <c>prefer_nhwc</c>) actually travel through the provider
+    /// configuration path rather than only through <see cref="BuildCudaProviderOptions"/>. Null in
+    /// production.
+    /// </summary>
+    internal Action<IReadOnlyDictionary<string, string>>? CudaProviderOptionsForTests { get; set; }
+
     private volatile bool _disposed;
 
     public IDisposable EnterInferenceScope()
@@ -111,59 +260,777 @@ public sealed class OnnxSessionFactory(
         }
     }
 
-    public InferenceSession GetOrCreateSession(string modelPath)
+    public InferenceSession GetOrCreateSession(string modelPath) =>
+        GetOrCreateSessionCore(modelPath, variant: null);
+
+    /// <inheritdoc />
+    public InferenceSession GetOrCreateSession(string modelPath, string variant) =>
+        GetOrCreateSessionCore(modelPath, variant);
+
+    /// <inheritdoc />
+    public SessionLease AcquireSession(string modelPath, string? variant = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
-        string fullPath = Path.GetFullPath(modelPath);
+        // The scope is entered before the entry is leased, so the drain that disposes retired
+        // sessions — which takes the write lock and therefore waits for this scope — can never
+        // free a session this method is about to hand out. Between the two steps another thread
+        // can still retire the entry (its lease count is not up yet); retirement only defers the
+        // disposal to that drain, so the worst case is a session rebuilt once more, never a
+        // use-after-free.
+        IDisposable scope = EnterInferenceScope();
+        try
+        {
+            lock (_lock)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+
+                NamespaceCache cache = variant is null ? _defaultSessions : _upscaleSessions;
+                SessionCacheKey key = new(Path.GetFullPath(modelPath), variant ?? string.Empty);
+                bool created = false;
+
+                // Observing the effective capacity on every acquire (and release below) is what
+                // notices a resolver/config change; a change drops hints planned for the old
+                // capacity and invalidates any in-flight preload instead of blocking this caller.
+                int upscaleCapacity = GetEffectiveSessionCapacity();
+                ObserveUpscaleCapacityLocked(upscaleCapacity);
+                int capacity = variant is null ? MaxCachedSessions : upscaleCapacity;
+
+                if (!cache.Entries.TryGetValue(key, out CacheEntry? entry))
+                {
+                    EvictIdleToFitLocked(cache, capacity);
+                    InferenceSession session = CreateSession(key.ModelPath);
+                    entry = new CacheEntry { Key = key, Session = session };
+                    created = true;
+                    cache.Entries[key] = entry;
+                    entry.Node = cache.Lru.AddLast(key);
+                    LogCacheMiss(key, cache);
+                }
+
+                TouchLru(cache, entry);
+                entry.Leases++;
+                return new SessionLease(entry.Session, created, () =>
+                    ReleaseLease(cache, variant is null, key, entry, scope)
+                );
+            }
+        }
+        catch
+        {
+            scope.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Ends one lease: decrements the entry's lease count and, when the cache is now over
+    /// capacity, trims it back. The scope is exited last and exactly once (the lease itself is
+    /// idempotent), after the cache bookkeeping — which never blocks on the scope — is done.
+    /// </summary>
+    private void ReleaseLease(
+        NamespaceCache cache,
+        bool defaultNamespace,
+        SessionCacheKey key,
+        CacheEntry entry,
+        IDisposable scope
+    )
+    {
+        try
+        {
+            lock (_lock)
+            {
+                if (entry.Leases > 0)
+                {
+                    entry.Leases--;
+                }
+
+                // A released lease can leave the cache above capacity (entries held while all
+                // were leased are allowed to exceed it); trim the idle excess back down.
+                int upscaleCapacity = GetEffectiveSessionCapacity();
+                ObserveUpscaleCapacityLocked(upscaleCapacity);
+                int capacity = defaultNamespace ? MaxCachedSessions : upscaleCapacity;
+                if (cache.Entries.Count > capacity)
+                {
+                    EvictIdleOverCapacityLocked(cache, capacity);
+                }
+            }
+        }
+        finally
+        {
+            scope.Dispose();
+        }
+    }
+
+    private InferenceSession GetOrCreateSessionCore(string modelPath, string? variant)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
 
         lock (_lock)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
 
-            if (_sessions.TryGetValue(fullPath, out var existing))
+            NamespaceCache cache = variant is null ? _defaultSessions : _upscaleSessions;
+            SessionCacheKey key = new(Path.GetFullPath(modelPath), variant ?? string.Empty);
+
+            if (cache.Entries.TryGetValue(key, out CacheEntry? existing))
             {
-                RemoveFromLru(fullPath);
-                _lruOrder.AddLast(fullPath);
-                return existing;
+                TouchLru(cache, existing);
+                return existing.Session;
             }
 
-            // Evict least-recently-used sessions if at capacity
-            while (_sessions.Count >= MaxCachedSessions && _lruOrder.Count > 0)
+            EvictIdleToFitLocked(cache, CapacityFor(cache));
+
+            // Said at Debug rather than Information: with a capacity of 1 every model switch
+            // rebuilds a session, and a chapter that cycles through its candidate models does that
+            // once per page. Without this line the only visible symptom is a multi-second pause
+            // and a VRAM plot that falls and climbs again, which is what an operator reported.
+            InferenceSession session = CreateSession(key.ModelPath);
+            var entry = new CacheEntry { Key = key, Session = session };
+            cache.Entries[key] = entry;
+            entry.Node = cache.Lru.AddLast(key);
+            LogCacheMiss(key, cache);
+            return session;
+        }
+    }
+
+    /// <summary>
+    /// The capacity of one namespace: the default namespace is always one session; the upscale
+    /// namespace follows <see cref="GetEffectiveSessionCapacity"/>. Called under
+    /// <see cref="_lock"/>; the backend resolution it reaches takes only
+    /// <see cref="_backendGate"/>, which never takes <see cref="_lock"/>.
+    /// </summary>
+    private int CapacityFor(NamespaceCache cache) =>
+        ReferenceEquals(cache, _defaultSessions)
+            ? MaxCachedSessions
+            : GetEffectiveSessionCapacity();
+
+    /// <summary>
+    /// Moves <paramref name="entry"/> to the most-recently-used end of its namespace's list.
+    /// Called under <see cref="_lock"/>.
+    /// </summary>
+    private static void TouchLru(NamespaceCache cache, CacheEntry entry)
+    {
+        if (entry.Node is not null)
+        {
+            cache.Lru.Remove(entry.Node);
+            entry.Node = cache.Lru.AddLast(entry.Key);
+        }
+    }
+
+    /// <summary>
+    /// Retires idle entries until the cache holds fewer than <paramref name="capacity"/> sessions,
+    /// making room for the entry the caller is about to add. Leased entries are skipped even at
+    /// capacity: a session a caller is running on is not eviction material, and when every entry
+    /// is leased the cache is allowed to exceed capacity until a lease is released (or a later
+    /// acquire finds an idle one). Called under <see cref="_lock"/>.
+    /// </summary>
+    private void EvictIdleToFitLocked(NamespaceCache cache, int capacity)
+    {
+        while (cache.Entries.Count >= capacity)
+        {
+            if (!TryEvictOldestIdleLocked(cache))
             {
-                string oldestPath = _lruOrder.First!.Value;
-                _lruOrder.RemoveFirst();
+                return;
+            }
+        }
+    }
 
-                if (_sessions.Remove(oldestPath, out var oldSession))
+    /// <summary>
+    /// Retires idle entries until the cache holds at most <paramref name="capacity"/> sessions.
+    /// Called under <see cref="_lock"/>, after leases have been released or entries added.
+    /// </summary>
+    private void EvictIdleOverCapacityLocked(NamespaceCache cache, int capacity)
+    {
+        while (cache.Entries.Count > capacity)
+        {
+            if (!TryEvictOldestIdleLocked(cache))
+            {
+                return;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Retires one eviction candidate and returns false when every entry is leased (which tells
+    /// the callers above to stop rather than dispose a session a caller is running on).
+    /// <para>
+    /// The default namespace keeps pure LRU. The upscale namespace consults the upcoming-use
+    /// hints: an idle entry with no upcoming hint is evicted before any hinted idle entry, even
+    /// when the hinted one is older; when every idle candidate is hinted, the one whose next use
+    /// is farthest away (largest distance) goes first, with LRU order breaking ties. Leased
+    /// entries are never candidates. With no hints set the comparison has no hinted keys, so this
+    /// reduces to the existing pure LRU order. Called under <see cref="_lock"/>.
+    /// </para>
+    /// </summary>
+    private bool TryEvictOldestIdleLocked(NamespaceCache cache)
+    {
+        LinkedListNode<SessionCacheKey>? selectedNode = null;
+        CacheEntry? selectedEntry = null;
+
+        if (ReferenceEquals(cache, _upscaleSessions) && _upscaleHints.Count > 0)
+        {
+            LinkedListNode<SessionCacheKey>? farthestHintedNode = null;
+            CacheEntry? farthestHintedEntry = null;
+            int farthestDistance = int.MinValue;
+
+            for (
+                LinkedListNode<SessionCacheKey>? node = cache.Lru.First;
+                node is not null;
+                node = node.Next
+            )
+            {
+                if (
+                    !cache.Entries.TryGetValue(node.Value, out CacheEntry? candidate)
+                    || candidate.Leases != 0
+                )
                 {
-                    logger.LogInformation(
-                        "Evicting least recently used model {OldModel} to free GPU memory (capacity {Capacity})",
-                        Path.GetFileName(oldestPath),
-                        MaxCachedSessions
-                    );
+                    continue;
+                }
 
-                    // Retired rather than disposed here: this runs while the caller holds its read
-                    // scope, and the write lock a synchronous dispose needs would deadlock the same
-                    // thread.
-                    RetireLocked(oldSession);
+                if (!_upscaleHints.TryGetValue(node.Value, out UpscaleHint hint))
+                {
+                    // First unhinted idle entry in LRU order is the oldest of its class, and
+                    // every unhinted candidate beats every hinted one: stop here.
+                    selectedNode = node;
+                    selectedEntry = candidate;
+                    break;
+                }
+
+                if (farthestHintedEntry is null || hint.Distance > farthestDistance)
+                {
+                    farthestHintedNode = node;
+                    farthestHintedEntry = candidate;
+                    farthestDistance = hint.Distance;
                 }
             }
 
-            // Said at Debug rather than Information: with MaxCachedSessions == 1 every model switch
-            // rebuilds a session, and a chapter that cycles through its candidate models does that once
-            // per page. Without this line the only visible symptom is a multi-second pause and a VRAM
-            // plot that falls and climbs again, which is what an operator reported.
-            logger.LogDebug(
-                "Session cache miss for {Model}; building one (capacity {Capacity}, currently cached: {Cached}).",
-                Path.GetFileName(fullPath),
-                MaxCachedSessions,
-                _sessions.Count
-            );
+            if (selectedNode is null)
+            {
+                selectedNode = farthestHintedNode;
+                selectedEntry = farthestHintedEntry;
+            }
+        }
+        else
+        {
+            for (
+                LinkedListNode<SessionCacheKey>? node = cache.Lru.First;
+                node is not null;
+                node = node.Next
+            )
+            {
+                if (
+                    cache.Entries.TryGetValue(node.Value, out CacheEntry? candidate)
+                    && candidate.Leases == 0
+                )
+                {
+                    selectedNode = node;
+                    selectedEntry = candidate;
+                    break;
+                }
+            }
+        }
 
-            InferenceSession session = CreateSession(fullPath);
-            _sessions[fullPath] = session;
-            _lruOrder.AddLast(fullPath);
-            return session;
+        if (selectedNode is null || selectedEntry is null)
+        {
+            return false;
+        }
+
+        EvictEntryLocked(cache, selectedNode, selectedEntry);
+        return true;
+    }
+
+    /// <summary>
+    /// Removes one selected entry from <paramref name="cache"/> and retires its session. Called
+    /// under <see cref="_lock"/>.
+    /// </summary>
+    private void EvictEntryLocked(
+        NamespaceCache cache,
+        LinkedListNode<SessionCacheKey> node,
+        CacheEntry entry
+    )
+    {
+        cache.Entries.Remove(node.Value);
+        cache.Lru.Remove(node);
+        entry.Node = null;
+
+        logger.LogInformation(
+            "Evicting least recently used session ({Model}, variant {Variant}) to free GPU memory; {Namespace} capacity was reached",
+            Path.GetFileName(node.Value.ModelPath),
+            node.Value.Variant.Length == 0 ? "-" : node.Value.Variant,
+            ReferenceEquals(cache, _defaultSessions) ? "default" : "upscale"
+        );
+
+        // Retired rather than disposed here: eviction runs while the evicting caller may hold a
+        // read scope, and the write lock a synchronous dispose needs would deadlock the same
+        // thread.
+        RetireLocked(entry.Session);
+    }
+
+    /// <summary>
+    /// Retires the oldest idle upscale entry that has no upcoming-use hint. Preload only removes
+    /// entries from this narrower set: a hinted idle entry is about to be used and a leased one is
+    /// being run on, so neither is eviction material for speculative work. Called under
+    /// <see cref="_lock"/>.
+    /// </summary>
+    private bool TryEvictOldestUnhintedIdleLocked(NamespaceCache cache)
+    {
+        for (
+            LinkedListNode<SessionCacheKey>? node = cache.Lru.First;
+            node is not null;
+            node = node.Next
+        )
+        {
+            if (
+                !cache.Entries.TryGetValue(node.Value, out CacheEntry? candidate)
+                || candidate.Leases != 0
+                || _upscaleHints.ContainsKey(node.Value)
+            )
+            {
+                continue;
+            }
+
+            EvictEntryLocked(cache, node, candidate);
+            return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Whether the upscale cache has room for one preloaded entry without evicting anything
+    /// protected: either a free slot exists or enough unhinted idle entries exist to make one.
+    /// Hinted and leased entries are protected, so a cache full of them reports false and the
+    /// preload is skipped. Called under <see cref="_lock"/>.
+    /// </summary>
+    private bool CanFitPreloadLocked(NamespaceCache cache, int capacity)
+    {
+        int needed = cache.Entries.Count - capacity + 1;
+        if (needed <= 0)
+        {
+            return true;
+        }
+
+        int available = 0;
+        foreach (CacheEntry entry in cache.Entries.Values)
+        {
+            if (entry.Leases == 0 && !_upscaleHints.ContainsKey(entry.Key))
+            {
+                available++;
+                if (available >= needed)
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private void LogCacheMiss(SessionCacheKey key, NamespaceCache cache) =>
+        logger.LogDebug(
+            "Session cache miss for {Model} (variant {Variant}); building one ({Namespace} namespace, currently cached: {Cached}).",
+            Path.GetFileName(key.ModelPath),
+            key.Variant.Length == 0 ? "-" : key.Variant,
+            ReferenceEquals(cache, _defaultSessions) ? "default" : "upscale",
+            cache.Entries.Count
+        );
+
+    /// <inheritdoc />
+    public long UpscaleSessionHintEpoch
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _hintEpoch;
+            }
+        }
+    }
+
+    /// <summary>
+    /// The current normalized upscale hints in distance order. Exposed internally for tests so
+    /// they can assert normalization, deduplication and ordering without reflecting into the
+    /// dictionary.
+    /// </summary>
+    internal IReadOnlyList<SessionUseHint> GetUpscaleSessionHints()
+    {
+        lock (_lock)
+        {
+            List<SessionUseHint> hints = new(_orderedUpscaleHints.Count);
+            foreach (SessionCacheKey key in _orderedUpscaleHints)
+            {
+                if (_upscaleHints.TryGetValue(key, out UpscaleHint hint))
+                {
+                    hints.Add(new SessionUseHint(key.ModelPath, key.Variant, hint.Distance));
+                }
+            }
+
+            return hints;
+        }
+    }
+
+    /// <inheritdoc />
+    public void SetUpscaleSessionHints(IReadOnlyList<SessionUseHint> hints)
+    {
+        ArgumentNullException.ThrowIfNull(hints);
+
+        List<SessionCacheKey> orderedKeys = [];
+        Dictionary<SessionCacheKey, int> distances = new();
+        foreach (SessionUseHint hint in hints)
+        {
+            if (hint is null || string.IsNullOrWhiteSpace(hint.ModelPath))
+            {
+                continue;
+            }
+
+            string fullPath;
+            try
+            {
+                fullPath = Path.GetFullPath(hint.ModelPath);
+            }
+            catch (Exception ex)
+                when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                continue;
+            }
+
+            var key = new SessionCacheKey(fullPath, hint.Variant ?? string.Empty);
+            if (!distances.TryGetValue(key, out int existing))
+            {
+                orderedKeys.Add(key);
+                distances[key] = hint.Distance;
+            }
+            else if (hint.Distance < existing)
+            {
+                // The same upcoming session named more than once is as near as its nearest use.
+                distances[key] = hint.Distance;
+            }
+        }
+
+        lock (_lock)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            Dictionary<SessionCacheKey, UpscaleHint> next = new();
+            foreach (SessionCacheKey key in orderedKeys)
+            {
+                long generation = _upscaleHints.TryGetValue(key, out UpscaleHint existing)
+                    ? existing.Generation
+                    : ++_nextHintGeneration;
+                next[key] = new UpscaleHint(distances[key], generation);
+            }
+
+            _upscaleHints.Clear();
+            foreach (KeyValuePair<SessionCacheKey, UpscaleHint> pair in next)
+            {
+                _upscaleHints[pair.Key] = pair.Value;
+            }
+
+            _orderedUpscaleHints.Clear();
+            // Stable ordering keeps the caller's order for equal distances.
+            _orderedUpscaleHints.AddRange(orderedKeys.OrderBy(key => distances[key]));
+            _hintRefreshVersion++;
+
+            if (
+                _preloadCts is { } preloadCts
+                && _preloadKey is { } preloadKey
+                && !next.ContainsKey(preloadKey)
+            )
+            {
+                // The refreshed plan no longer includes what was being preloaded.
+                CancelPreloadLocked(preloadCts);
+            }
+        }
+    }
+
+    /// <inheritdoc />
+    public void ClearUpscaleSessionHints()
+    {
+        lock (_lock)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            ClearUpscaleHintsLocked();
+        }
+    }
+
+    /// <summary>
+    /// Drops every hint, bumps the epoch and cancels an in-flight preload. Called under
+    /// <see cref="_lock"/>. Cancelling the linked source is safe under the lock: our preload
+    /// registers no callbacks on its token (the linked source only observes the caller's token),
+    /// so <see cref="CancellationTokenSource.Cancel()"/> cannot run arbitrary code inline.
+    /// </summary>
+    private void ClearUpscaleHintsLocked()
+    {
+        _upscaleHints.Clear();
+        _orderedUpscaleHints.Clear();
+        _hintRefreshVersion++;
+        _hintEpoch++;
+
+        if (_preloadCts is { } preloadCts)
+        {
+            CancelPreloadLocked(preloadCts);
+        }
+    }
+
+    private void CancelPreloadLocked(CancellationTokenSource preloadCts)
+    {
+        try
+        {
+            preloadCts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // The preload completed and disposed its source before this cancel reached it; its
+            // epoch/state check already handled any result it built.
+        }
+    }
+
+    /// <summary>
+    /// Tracks the effective upscale capacity seen by foreground acquires/releases and preload.
+    /// The first observation only records the value; a later change clears hints planned for the
+    /// old capacity and invalidates any preload built against it. Foreground acquires are never
+    /// blocked: the existing eviction/trim path handles the capacity difference. Called under
+    /// <see cref="_lock"/>.
+    /// </summary>
+    private void ObserveUpscaleCapacityLocked(int capacity)
+    {
+        if (_lastObservedUpscaleCapacity == capacity)
+        {
+            return;
+        }
+
+        if (_lastObservedUpscaleCapacity is not null)
+        {
+            ClearUpscaleHintsLocked();
+        }
+
+        _lastObservedUpscaleCapacity = capacity;
+    }
+
+    /// <inheritdoc />
+    public bool TryPreloadUpscaleSession(
+        string modelPath,
+        string variant,
+        CancellationToken cancellationToken = default
+    )
+    {
+        if (
+            _disposed
+            || !config.Value.PreloadSessions
+            || cancellationToken.IsCancellationRequested
+            || string.IsNullOrWhiteSpace(modelPath)
+        )
+        {
+            return false;
+        }
+
+        GpuBackend backend = PreloadBackendOverride is { } backendOverride
+            ? backendOverride()
+            : GetEffectiveBackend();
+        if (backend != GpuBackend.CUDA)
+        {
+            return false;
+        }
+
+        if (GetEffectiveSessionCapacity() <= 1)
+        {
+            return false;
+        }
+
+        SessionCacheKey key;
+        try
+        {
+            key = new SessionCacheKey(Path.GetFullPath(modelPath), variant ?? string.Empty);
+        }
+        catch (Exception ex)
+            when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return false;
+        }
+
+        // One preload at a time; a foreground acquire never looks at this flag and never waits.
+        if (Interlocked.CompareExchange(ref _preloadInProgress, 1, 0) != 0)
+        {
+            return false;
+        }
+
+        CancellationTokenSource? linkedCts = null;
+        try
+        {
+            linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            CancellationToken preloadToken = linkedCts.Token;
+
+            long epoch;
+            long keyGeneration;
+            long hintRefreshVersion;
+            bool hintedAtStart;
+            lock (_lock)
+            {
+                if (_disposed)
+                {
+                    return false;
+                }
+
+                int capacity = GetEffectiveSessionCapacity();
+                ObserveUpscaleCapacityLocked(capacity);
+                if (capacity <= 1)
+                {
+                    return false;
+                }
+
+                if (_upscaleSessions.Entries.ContainsKey(key))
+                {
+                    // Already resident: nothing to build, and the return contract is "built and
+                    // inserted", so report false.
+                    return false;
+                }
+
+                if (!CanFitPreloadLocked(_upscaleSessions, capacity))
+                {
+                    // Full of protected sessions (leased or hinted/upcoming): never evict those
+                    // for speculative work.
+                    return false;
+                }
+
+                // Hints are advisory: an explicit preload for a key not currently in the plan is
+                // still allowed. A key hinted at the start must keep the same hint entry; a key
+                // absent at start is only discarded if a refresh during the build still omits it.
+                hintedAtStart = _upscaleHints.TryGetValue(key, out UpscaleHint hint);
+                epoch = _hintEpoch;
+                hintRefreshVersion = _hintRefreshVersion;
+                keyGeneration = hintedAtStart ? hint.Generation : 0;
+                _preloadCts = linkedCts;
+                _preloadKey = key;
+            }
+
+            if (preloadToken.IsCancellationRequested)
+            {
+                return false;
+            }
+
+            InferenceSession created;
+            try
+            {
+                // Never hold _lock across session creation (or provider resolution): ORT init is
+                // slow, and a foreground AcquireSession must be able to proceed concurrently.
+                created = PreloadSessionCreatorOverride is { } creator
+                    ? creator(key.ModelPath)
+                    : CreateSession(key.ModelPath);
+            }
+            catch (Exception ex)
+            {
+                // Preload is optional and must never fail inference; the foreground caller that
+                // actually needs this session will report any real build failure.
+                logger.LogDebug(
+                    ex,
+                    "Preloading upscale session ({Model}, variant {Variant}) failed; continuing without it.",
+                    Path.GetFileName(key.ModelPath),
+                    key.Variant.Length == 0 ? "-" : key.Variant
+                );
+                return false;
+            }
+
+            InferenceSession? discard = null;
+            bool inserted = false;
+            lock (_lock)
+            {
+                int capacity = GetEffectiveSessionCapacity();
+                ObserveUpscaleCapacityLocked(capacity);
+
+                if (
+                    _disposed
+                    || preloadToken.IsCancellationRequested
+                    || _hintEpoch != epoch
+                    || capacity <= 1
+                )
+                {
+                    discard = created;
+                }
+                else if (
+                    hintedAtStart
+                    && (
+                        !_upscaleHints.TryGetValue(key, out UpscaleHint currentHint)
+                        || currentHint.Generation != keyGeneration
+                    )
+                )
+                {
+                    // The hint that justified this preload was removed (or removed and re-added)
+                    // while the session was being built.
+                    discard = created;
+                }
+                else if (
+                    hintRefreshVersion != _hintRefreshVersion
+                    && !_upscaleHints.ContainsKey(key)
+                )
+                {
+                    // The plan was refreshed during the build and no longer lists this key.
+                    discard = created;
+                }
+                else if (_upscaleSessions.Entries.ContainsKey(key))
+                {
+                    // A foreground acquisition won the race and built this key while we were
+                    // building; keep its session and dispose our duplicate outside the lock.
+                    discard = created;
+                }
+                else if (!CanFitPreloadLocked(_upscaleSessions, capacity))
+                {
+                    discard = created;
+                }
+                else
+                {
+                    while (_upscaleSessions.Entries.Count >= capacity)
+                    {
+                        if (!TryEvictOldestUnhintedIdleLocked(_upscaleSessions))
+                        {
+                            break;
+                        }
+                    }
+
+                    if (_upscaleSessions.Entries.Count >= capacity)
+                    {
+                        discard = created;
+                    }
+                    else
+                    {
+                        var entry = new CacheEntry { Key = key, Session = created };
+                        _upscaleSessions.Entries[key] = entry;
+                        entry.Node = _upscaleSessions.Lru.AddLast(key);
+                        LogCacheMiss(key, _upscaleSessions);
+                        inserted = true;
+                    }
+                }
+            }
+
+            if (discard is not null)
+            {
+                DisposeSession(discard, "discarded preload");
+            }
+
+            return inserted;
+        }
+        finally
+        {
+            lock (_lock)
+            {
+                if (linkedCts is not null)
+                {
+                    if (ReferenceEquals(_preloadCts, linkedCts))
+                    {
+                        _preloadCts = null;
+                        _preloadKey = null;
+                    }
+
+                    linkedCts.Dispose();
+                }
+            }
+
+            Volatile.Write(ref _preloadInProgress, 0);
         }
     }
 
@@ -177,34 +1044,88 @@ public sealed class OnnxSessionFactory(
         {
             if (_disposed)
                 return;
-            if (_sessions.Remove(fullPath, out var session))
-            {
-                RemoveFromLru(fullPath);
-                RetireLocked(session);
-            }
+
+            // Every variant and every namespace: a model fault says something about the file,
+            // not about one shape's session, and the engine's probe paths invalidate by model
+            // path alone.
+            RetireModelLocked(_defaultSessions, fullPath);
+            RetireModelLocked(_upscaleSessions, fullPath);
+            ClearUpscaleHintsLocked();
         }
     }
 
     /// <summary>
-    /// Removes <paramref name="fullPath"/> from the LRU list.
-    /// <para>
-    /// Ordinal, matching <see cref="_sessions"/>: both are keyed by the same full paths, so an ordinal
-    /// removal finds the entry the cache holds. A case-insensitive match would remove the wrong node on
-    /// a case-sensitive filesystem, where two paths differing only in case are different models — the
-    /// list would lose an entry the cache still has, and the eviction order would no longer describe
-    /// the sessions it exists to order.
-    /// </para>
+    /// Retires every entry of <paramref name="modelPath"/> from one namespace.
+    /// Called under <see cref="_lock"/>.
     /// </summary>
-    private void RemoveFromLru(string fullPath)
+    private void RetireModelLocked(NamespaceCache cache, string modelPath)
     {
-        for (LinkedListNode<string>? node = _lruOrder.First; node is not null; node = node.Next)
+        List<SessionCacheKey> matches =
+        [
+            .. cache.Entries.Keys.Where(key =>
+                string.Equals(key.ModelPath, modelPath, StringComparison.Ordinal)
+            ),
+        ];
+
+        foreach (SessionCacheKey key in matches)
         {
-            if (string.Equals(node.Value, fullPath, StringComparison.Ordinal))
+            if (cache.Entries.Remove(key, out CacheEntry? entry))
             {
-                _lruOrder.Remove(node);
-                return;
+                if (entry.Node is not null)
+                {
+                    cache.Lru.Remove(entry.Node);
+                    entry.Node = null;
+                }
+
+                RetireLocked(entry.Session);
             }
         }
+    }
+
+    /// <inheritdoc />
+    public IReadOnlyList<(string ModelPath, string Variant)> GetResidentUpscaleSessionVariants()
+    {
+        lock (_lock)
+        {
+            if (_disposed)
+                return [];
+
+            return [.. _upscaleSessions.Entries.Keys.Select(key => (key.ModelPath, key.Variant))];
+        }
+    }
+
+    /// <inheritdoc />
+    public int GetEffectiveSessionCapacity()
+    {
+        if (CapacityResolverOverride is { } resolver)
+        {
+            return resolver(GetEffectiveBackend());
+        }
+
+        return ResolveSessionCacheCapacity(config.Value.MaxCachedSessions, GetEffectiveBackend());
+    }
+
+    /// <summary>
+    /// The capacity resolution itself, isolated so it can be tested without a CUDA device:
+    /// automatic (0) is <see cref="AutoCudaSessionCacheCapacity"/> on CUDA and one everywhere
+    /// else; an explicit value is honoured on CUDA (clamped to the supported range, which
+    /// <see cref="UpscalerConfigValidator"/> already rejects outside of) and clamped to one
+    /// elsewhere, where a second resident session doubles the per-shape buffer cache's cost for
+    /// no measured gain.
+    /// </summary>
+    internal static int ResolveSessionCacheCapacity(int configured, GpuBackend backend)
+    {
+        if (backend != GpuBackend.CUDA)
+        {
+            return 1;
+        }
+
+        if (configured <= 0)
+        {
+            return AutoCudaSessionCacheCapacity;
+        }
+
+        return Math.Min(configured, Shared.Configuration.UpscalerConfig.MaxCachedSessionsSupported);
     }
 
     /// <summary>
@@ -303,13 +1224,18 @@ public sealed class OnnxSessionFactory(
             if (_disposed)
                 return;
 
-            foreach (var session in _sessions.Values)
+            foreach (NamespaceCache cache in new[] { _defaultSessions, _upscaleSessions })
             {
-                RetireLocked(session);
+                foreach (CacheEntry entry in cache.Entries.Values)
+                {
+                    RetireLocked(entry.Session);
+                }
+
+                cache.Entries.Clear();
+                cache.Lru.Clear();
             }
 
-            _sessions.Clear();
-            _lruOrder.Clear();
+            ClearUpscaleHintsLocked();
         }
     }
 
@@ -324,10 +1250,15 @@ public sealed class OnnxSessionFactory(
             if (_disposed)
                 return;
 
-            batch = [.. _sessions.Values, .. _retired];
-            _sessions.Clear();
-            _lruOrder.Clear();
+            batch = [.. SnapshotAllLocked(), .. _retired];
+            foreach (NamespaceCache cache in new[] { _defaultSessions, _upscaleSessions })
+            {
+                cache.Entries.Clear();
+                cache.Lru.Clear();
+            }
+
             _retired.Clear();
+            ClearUpscaleHintsLocked();
         }
 
         // The interface contract requires that the caller holds no inference scope, so taking the
@@ -361,6 +1292,24 @@ public sealed class OnnxSessionFactory(
         {
             _activeExecutionLock.ExitWriteLock();
         }
+    }
+
+    /// <summary>
+    /// Every session in every namespace, for the synchronous flush and the shutdown teardown.
+    /// Called under <see cref="_lock"/>.
+    /// </summary>
+    private List<InferenceSession> SnapshotAllLocked()
+    {
+        List<InferenceSession> all = [];
+        foreach (NamespaceCache cache in new[] { _defaultSessions, _upscaleSessions })
+        {
+            foreach (CacheEntry entry in cache.Entries.Values)
+            {
+                all.Add(entry.Session);
+            }
+        }
+
+        return all;
     }
 
     public InferenceSession CreateSession(string modelPath)
@@ -502,6 +1451,27 @@ public sealed class OnnxSessionFactory(
             _ => false,
         };
 
+    /// <summary>
+    ///     The CUDA execution-provider options for a session on <paramref name="deviceId" />.
+    ///     <para>
+    ///     <c>arena_extend_strategy=kSameAsRequested</c> stops the BFC arena's default doubling from
+    ///     reserving far more VRAM than a run asks for. <c>prefer_nhwc</c> is passed explicitly as
+    ///     <c>1</c> or <c>0</c> — never omitted — so a session's numerics and memory footprint do not
+    ///     depend on the cuDNN default, and both the session and the provider probes built through
+    ///     <see cref="TryConfigureCuda" /> use the same resolved value.
+    ///     </para>
+    /// </summary>
+    internal static Dictionary<string, string> BuildCudaProviderOptions(
+        UpscalerConfig currentConfig,
+        int deviceId
+    ) =>
+        new()
+        {
+            ["device_id"] = deviceId.ToString(CultureInfo.InvariantCulture),
+            ["arena_extend_strategy"] = "kSameAsRequested",
+            ["prefer_nhwc"] = currentConfig.CudaPreferNhwc ? "1" : "0",
+        };
+
     private bool TryConfigureCuda(SessionOptions options, int deviceId, string modelName)
     {
         if (_cudaAvailable == false)
@@ -512,8 +1482,9 @@ public sealed class OnnxSessionFactory(
         try
         {
             logger.LogDebug(
-                "Configuring CUDA execution provider (device {DeviceId}) for {Model}",
+                "Configuring CUDA execution provider (device {DeviceId}, prefer_nhwc {PreferNhwc}) for {Model}",
                 deviceId,
+                config.Value.CudaPreferNhwc,
                 modelName
             );
 
@@ -521,14 +1492,13 @@ public sealed class OnnxSessionFactory(
             // far more VRAM than it asks for. kSameAsRequested allocates what was requested; it is a
             // provider option, which is why it is passed here and not through
             // SessionOptions.AddSessionConfigEntry (see CreateSession).
-            using var cudaOptions = new OrtCUDAProviderOptions();
-            cudaOptions.UpdateOptions(
-                new Dictionary<string, string>
-                {
-                    ["device_id"] = deviceId.ToString(CultureInfo.InvariantCulture),
-                    ["arena_extend_strategy"] = "kSameAsRequested",
-                }
+            Dictionary<string, string> providerOptions = BuildCudaProviderOptions(
+                config.Value,
+                deviceId
             );
+            CudaProviderOptionsForTests?.Invoke(providerOptions);
+            using var cudaOptions = new OrtCUDAProviderOptions();
+            cudaOptions.UpdateOptions(providerOptions);
             options.AppendExecutionProvider_CUDA(cudaOptions);
             _cudaAvailable = true;
             return true;
@@ -891,6 +1861,8 @@ public sealed class OnnxSessionFactory(
 
     public GpuBackend DemoteBackend(GpuBackend failed)
     {
+        GpuBackend unchanged = failed;
+        bool demoted = false;
         lock (_backendGate)
         {
             if (
@@ -899,15 +1871,35 @@ public sealed class OnnxSessionFactory(
                 || _resolvedBackend != failed
             )
             {
-                return _resolvedBackend ?? failed;
+                unchanged = _resolvedBackend ?? failed;
+            }
+            else
+            {
+                _abandonedBackend = failed;
+                // Clearing the cache is what makes the next resolution treat the abandoned provider
+                // as absent; the other two flags describe a probe that may recover, which is not
+                // this case.
+                _resolvedBackend = null;
+                _backendResolutionWasTransient = false;
+                _probeWasTransient = false;
+                demoted = true;
+            }
+        }
+
+        if (!demoted)
+        {
+            // Even a no-op demotion invalidates hint/preload state (the caller is reporting a
+            // provider failure); done after _backendGate so the _lock -> _backendGate order that
+            // GetEffectiveBackend's callers rely on is never inverted.
+            lock (_lock)
+            {
+                if (!_disposed)
+                {
+                    ClearUpscaleHintsLocked();
+                }
             }
 
-            _abandonedBackend = failed;
-            // Clearing the cache is what makes the next resolution treat the abandoned provider as
-            // absent; the other two flags describe a probe that may recover, which is not this case.
-            _resolvedBackend = null;
-            _backendResolutionWasTransient = false;
-            _probeWasTransient = false;
+            return unchanged;
         }
 
         // Sessions built on the abandoned provider are useless for the next page and hold the memory
@@ -1085,10 +2077,15 @@ public sealed class OnnxSessionFactory(
         List<InferenceSession> sessionsToDispose;
         lock (_lock)
         {
-            sessionsToDispose = [.. _sessions.Values, .. _retired];
-            _sessions.Clear();
-            _lruOrder.Clear();
+            sessionsToDispose = [.. SnapshotAllLocked(), .. _retired];
+            foreach (NamespaceCache cache in new[] { _defaultSessions, _upscaleSessions })
+            {
+                cache.Entries.Clear();
+                cache.Lru.Clear();
+            }
+
             _retired.Clear();
+            ClearUpscaleHintsLocked();
         }
 
         _activeExecutionLock.EnterWriteLock();

@@ -1,5 +1,6 @@
 using Grpc.Core;
 using MangaIngestWithUpscaling.Api.Upscaling;
+using MangaIngestWithUpscaling.RemoteWorker.Background;
 using MangaIngestWithUpscaling.RemoteWorker.Configuration;
 using MangaIngestWithUpscaling.RemoteWorker.Services;
 using MangaIngestWithUpscaling.Shared.Configuration;
@@ -171,11 +172,7 @@ using (var scope = app.Services.CreateScope())
         try
         {
             connection = client.CheckConnection(
-                new CheckConnectionRequest
-                {
-                    ProtocolVersion = UpscalingProtocolVersion.Current,
-                    MinSupportedProtocolVersion = UpscalingProtocolVersion.MinSupported,
-                },
+                ServerCapabilities.CreateHandshakeRequest(),
                 deadline: DateTime.UtcNow.AddSeconds(5)
             );
         }
@@ -240,6 +237,26 @@ using (var scope = app.Services.CreateScope())
     }
 
     logger.LogDebug("Connection test response: {Response}", connection);
+
+    // Store what the server supports for the lifetime of the worker. An older server sends no
+    // capabilities (0), which leaves every optional feature on its legacy wire shape.
+    UpscalingCapabilities negotiatedCapabilities = ServerCapabilities.Negotiate(
+        connection.Capabilities
+    );
+    if (negotiatedCapabilities == UpscalingCapabilities.None)
+    {
+        logger.LogInformation(
+            "The server advertised no optional page-streaming capabilities (legacy server); continuing with legacy behaviour."
+        );
+    }
+    else
+    {
+        logger.LogInformation(
+            "Negotiated page-streaming capabilities with the server: {Negotiated} (server advertised {ServerCapabilities}).",
+            negotiatedCapabilities,
+            (UpscalingCapabilities)connection.Capabilities
+        );
+    }
 
     var upscaler = scope.ServiceProvider.GetRequiredService<IUpscaler>();
     await upscaler.DownloadModelsIfNecessary(CancellationToken.None);
