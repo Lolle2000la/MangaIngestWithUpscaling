@@ -18,5 +18,8 @@ public interface ISplitProcessingService
         CancellationToken cancellationToken
     );
     Task QueueSplitDetectionAsync(int chapterId);
-    Task<List<StripSplitFinding>> GetSplitFindingsAsync(int chapterId);
+    Task<List<StripSplitFinding>> GetSplitFindingsAsync(
+        int chapterId,
+        CancellationToken cancellationToken = default
+    );
 }

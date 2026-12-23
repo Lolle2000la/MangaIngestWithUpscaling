@@ -14,7 +14,7 @@ namespace MangaIngestWithUpscaling.Services.Analysis;
 
 [RegisterScoped]
 public class SplitProcessingService(
-    ApplicationDbContext dbContext,
+    IDbContextFactory<ApplicationDbContext> dbContextFactory,
     ILogger<SplitProcessingService> logger,
     ITaskQueue taskQueue,
     IFileSystem fileSystem,
@@ -40,6 +40,9 @@ public class SplitProcessingService(
         CancellationToken cancellationToken
     )
     {
+        await using ApplicationDbContext db = await dbContextFactory.CreateDbContextAsync(
+            cancellationToken
+        );
         var resultList = results.ToList();
 
         // Check for errors in the results
@@ -66,13 +69,13 @@ public class SplitProcessingService(
 
             // Version and file signature: without them the sweep re-enqueues this chapter every three
             // hours, and a repaired archive could never re-arm.
-            var chapterPath = await GetChapterFilePathAsync(chapterId, cancellationToken);
+            var chapterPath = await GetChapterFilePathAsync(db, chapterId, cancellationToken);
             await stateManager.SetFailedAsync(
                 chapterId,
                 detectorVersion,
                 failureSummary,
                 ChapterFileSignature.TryCapture(chapterPath),
-                null,
+                db,
                 cancellationToken
             );
 
@@ -104,8 +107,10 @@ public class SplitProcessingService(
         }
 
         // Remove existing findings for this chapter to ensure clean state for this version
-        var existingFindings = dbContext.StripSplitFindings.Where(f => f.ChapterId == chapterId);
-        dbContext.StripSplitFindings.RemoveRange(existingFindings);
+        var existingFindings = await db
+            .StripSplitFindings.Where(f => f.ChapterId == chapterId)
+            .ToListAsync(cancellationToken);
+        db.StripSplitFindings.RemoveRange(existingFindings);
 
         foreach (var res in resultsWithSplits)
         {
@@ -120,10 +125,10 @@ public class SplitProcessingService(
                 DetectorVersion = detectorVersion,
                 CreatedAt = DateTime.UtcNow,
             };
-            dbContext.StripSplitFindings.Add(finding);
+            db.StripSplitFindings.Add(finding);
         }
 
-        await dbContext.SaveChangesAsync(cancellationToken);
+        await db.SaveChangesAsync(cancellationToken);
 
         // Use state manager to set appropriate status
         if (resultsWithSplits.Count == 0)
@@ -131,22 +136,17 @@ public class SplitProcessingService(
             await stateManager.SetNoSplitsFoundAsync(
                 chapterId,
                 detectorVersion,
-                null,
+                db,
                 cancellationToken
             );
         }
         else
         {
-            await stateManager.SetDetectedAsync(
-                chapterId,
-                detectorVersion,
-                null,
-                cancellationToken
-            );
+            await stateManager.SetDetectedAsync(chapterId, detectorVersion, db, cancellationToken);
         }
 
         // Get the status that was just set for logging
-        var state = await stateManager.GetStateAsync(chapterId, null, cancellationToken);
+        var state = await stateManager.GetStateAsync(chapterId, db, cancellationToken);
         var statusForLogging = state?.Status.ToString() ?? "Unknown";
 
         logger.LogInformation(
@@ -160,7 +160,7 @@ public class SplitProcessingService(
         // Check if we should auto-apply (only if there are actual splits to apply)
         if (resultsWithSplits.Count > 0)
         {
-            var chapter = await dbContext
+            var chapter = await db
                 .Chapters.Include(c => c.Manga)
                     .ThenInclude(m => m.Library)
                         .ThenInclude(l => l.UpscalerProfile)
@@ -181,7 +181,7 @@ public class SplitProcessingService(
                 await stateManager.SetProcessingAsync(
                     chapterId,
                     detectorVersion,
-                    null,
+                    db,
                     cancellationToken
                 );
             }
@@ -212,7 +212,7 @@ public class SplitProcessingService(
         else if (resultsToProcess.Any())
         {
             // No splits detected, but we still need to proceed with upscaling if configured
-            var chapter = await dbContext
+            var chapter = await db
                 .Chapters.Include(c => c.Manga)
                     .ThenInclude(m => m.Library)
                         .ThenInclude(l => l.UpscalerProfile)
@@ -248,7 +248,8 @@ public class SplitProcessingService(
 
     public async Task QueueSplitDetectionAsync(int chapterId)
     {
-        var chapter = await dbContext
+        await using ApplicationDbContext db = await dbContextFactory.CreateDbContextAsync();
+        var chapter = await db
             .Chapters.Include(c => c.Manga)
             .FirstOrDefaultAsync(c => c.Id == chapterId);
 
@@ -272,12 +273,19 @@ public class SplitProcessingService(
         }
     }
 
-    public async Task<List<StripSplitFinding>> GetSplitFindingsAsync(int chapterId)
+    public async Task<List<StripSplitFinding>> GetSplitFindingsAsync(
+        int chapterId,
+        CancellationToken cancellationToken = default
+    )
     {
-        return await dbContext
-            .StripSplitFindings.Where(f => f.ChapterId == chapterId)
+        await using ApplicationDbContext db = await dbContextFactory.CreateDbContextAsync(
+            cancellationToken
+        );
+        return await db
+            .StripSplitFindings.AsNoTracking()
+            .Where(f => f.ChapterId == chapterId)
             .OrderBy(f => f.PageFileName)
-            .ToListAsync();
+            .ToListAsync(cancellationToken);
     }
 
     /// <summary>
@@ -309,12 +317,13 @@ public class SplitProcessingService(
         return $"{pageNames.Count} pages could not be processed ({named}{remaining}).";
     }
 
-    private async Task<string?> GetChapterFilePathAsync(
+    private static async Task<string?> GetChapterFilePathAsync(
+        ApplicationDbContext db,
         int chapterId,
         CancellationToken cancellationToken
     )
     {
-        var chapter = await dbContext
+        var chapter = await db
             .Chapters.Include(c => c.Manga)
                 .ThenInclude(m => m.Library)
             .FirstOrDefaultAsync(c => c.Id == chapterId, cancellationToken);

@@ -179,6 +179,10 @@ public class MangaLibraryMoverTests : IAsyncDisposable
         {
             Assert.StartsWith("Test Manga", chapter.RelativePath);
         }
+        Assert.Equal(EntityState.Unchanged, _dbContext.Entry(manga).State);
+        Assert.Equal(EntityState.Unchanged, _dbContext.Entry(chapter1).State);
+        Assert.Equal(EntityState.Unchanged, _dbContext.Entry(chapter2).State);
+        Assert.False(_dbContext.ChangeTracker.HasChanges());
     }
 
     [Fact]
@@ -394,10 +398,12 @@ public class MangaLibraryMoverTests : IAsyncDisposable
         _failMove = (source, _) => string.Equals(source, sourcePath1, StringComparison.Ordinal);
 
         // Act
-        await _libraryMover.MoveMangaAsync(
-            manga,
-            targetLibrary,
-            TestContext.Current.CancellationToken
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            _libraryMover.MoveMangaAsync(
+                manga,
+                targetLibrary,
+                TestContext.Current.CancellationToken
+            )
         );
 
         // Assert: the failed move aborts the whole library change, leaving every source file and
@@ -455,10 +461,12 @@ public class MangaLibraryMoverTests : IAsyncDisposable
         );
         string originalRelative = chapter.RelativePath;
 
-        await _libraryMover.MoveMangaAsync(
-            manga,
-            targetLibrary,
-            TestContext.Current.CancellationToken
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            _libraryMover.MoveMangaAsync(
+                manga,
+                targetLibrary,
+                TestContext.Current.CancellationToken
+            )
         );
 
         Assert.Equal(sourceLibrary.Id, manga.LibraryId);
@@ -519,10 +527,12 @@ public class MangaLibraryMoverTests : IAsyncDisposable
 
         string originalRelative = chapter.RelativePath;
 
-        await _libraryMover.MoveMangaAsync(
-            manga,
-            targetLibrary,
-            TestContext.Current.CancellationToken
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            _libraryMover.MoveMangaAsync(
+                manga,
+                targetLibrary,
+                TestContext.Current.CancellationToken
+            )
         );
 
         Assert.Equal(sourceLibrary.Id, manga.LibraryId);
@@ -553,10 +563,12 @@ public class MangaLibraryMoverTests : IAsyncDisposable
         await _dbContext.Chapters.AddAsync(chapter, TestContext.Current.CancellationToken);
         await _dbContext.SaveChangesAsync(TestContext.Current.CancellationToken);
 
-        await _libraryMover.MoveMangaAsync(
-            manga,
-            targetLibrary,
-            TestContext.Current.CancellationToken
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            _libraryMover.MoveMangaAsync(
+                manga,
+                targetLibrary,
+                TestContext.Current.CancellationToken
+            )
         );
 
         Assert.Equal(sourceLibrary.Id, manga.LibraryId);
@@ -677,7 +689,9 @@ public class MangaLibraryMoverTests : IAsyncDisposable
         }
 
         string originalRelative = chapter.RelativePath;
-        await _libraryMover.MoveMangaAsync(manga, targetLibrary, ct);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            _libraryMover.MoveMangaAsync(manga, targetLibrary, ct)
+        );
 
         Assert.Equal(sourceLibrary.Id, manga.LibraryId);
         Assert.Equal(originalRelative, chapter.RelativePath);
@@ -719,7 +733,9 @@ public class MangaLibraryMoverTests : IAsyncDisposable
         await File.WriteAllTextAsync(targetPath, "existing-target-content", ct);
 
         string originalRelative = chapter.RelativePath;
-        await _libraryMover.MoveMangaAsync(manga, targetLibrary, ct);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            _libraryMover.MoveMangaAsync(manga, targetLibrary, ct)
+        );
 
         Assert.Equal(sourceLibrary.Id, manga.LibraryId);
         Assert.Equal(originalRelative, chapter.RelativePath);
@@ -775,7 +791,9 @@ public class MangaLibraryMoverTests : IAsyncDisposable
             failingFileSystem
         );
 
-        await mover.MoveMangaAsync(manga, targetLibrary, ct);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            mover.MoveMangaAsync(manga, targetLibrary, ct)
+        );
 
         Assert.Equal(sourceLibrary.Id, manga.LibraryId);
         Assert.Equal(Path.Combine("Test Manga", "chapter1.cbz"), chapter1.RelativePath);
@@ -793,6 +811,10 @@ public class MangaLibraryMoverTests : IAsyncDisposable
         Assert.NotNull(reloaded);
         Assert.Equal(sourceLibrary.Id, reloaded!.LibraryId);
         Assert.All(reloaded.Chapters, c => Assert.StartsWith("Test Manga", c.RelativePath));
+        Assert.All(reloaded.Chapters, c =>
+            Assert.Equal(EntityState.Unchanged, _dbContext.Entry(c).State)
+        );
+        Assert.False(_dbContext.ChangeTracker.HasChanges());
     }
 
     [Fact]
@@ -979,7 +1001,9 @@ public class MangaLibraryMoverTests : IAsyncDisposable
         );
 
         interceptor.Enabled = true;
-        await mover.MoveMangaAsync(manga, targetLibrary, ct);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            mover.MoveMangaAsync(manga, targetLibrary, ct)
+        );
 
         Assert.Equal(OriginalArchiveProtectionPreflight.MaxLoadAttempts * 2, interceptor.Count);
         Assert.True(
@@ -1085,7 +1109,9 @@ public class MangaLibraryMoverTests : IAsyncDisposable
         var mover = new MangaLibraryMover(moveLogger, db, taskQueue, fileSystem);
 
         interceptor.Enabled = true;
-        await mover.MoveMangaAsync(manga, targetLibrary, ct);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            mover.MoveMangaAsync(manga, targetLibrary, ct)
+        );
 
         Assert.Equal(4, interceptor.Count);
         Assert.Equal(1, probeToggles);
@@ -1470,7 +1496,9 @@ public class MangaLibraryMoverTests : IAsyncDisposable
         var mover = new MangaLibraryMover(moveLogger, db, taskQueue, fileSystem);
 
         interceptor.Enabled = true;
-        await mover.MoveMangaAsync(manga, targetLibrary, ct);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            mover.MoveMangaAsync(manga, targetLibrary, ct)
+        );
 
         Assert.Equal(1, triggered);
         Assert.True(File.Exists(sourcePath));
@@ -1573,7 +1601,9 @@ public class MangaLibraryMoverTests : IAsyncDisposable
         var mover = new MangaLibraryMover(moveLogger, db, taskQueue, fileSystem);
 
         interceptor.Enabled = true;
-        await mover.MoveMangaAsync(manga, targetLibrary, ct);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            mover.MoveMangaAsync(manga, targetLibrary, ct)
+        );
 
         Assert.Equal(1, triggered);
         Assert.True(File.Exists(sourcePath));
@@ -1676,7 +1706,9 @@ public class MangaLibraryMoverTests : IAsyncDisposable
         var mover = new MangaLibraryMover(moveLogger, db, taskQueue, fileSystem);
 
         interceptor.Enabled = true;
-        await mover.MoveMangaAsync(manga, targetLibrary, ct);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            mover.MoveMangaAsync(manga, targetLibrary, ct)
+        );
 
         Assert.Equal(1, triggered);
         Assert.True(File.Exists(sourcePath));
@@ -2158,6 +2190,729 @@ public class MangaLibraryMoverTests : IAsyncDisposable
         }
     }
 
+    [Theory]
+    [InlineData("chapter-rename")]
+    [InlineData("title")]
+    [InlineData("root")]
+    [InlineData("library-delete")]
+    [Trait("Category", "Integration")]
+    public async Task MoveMangaAsync_WhenFreshRowChangesBetweenMovesAndSave_RollsBackFilesAndThrows(
+        string mutation
+    )
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using TestDatabase database = TestDatabaseFactory.Create();
+        Library sourceLibrary = CreateTestLibrary("Commit Guard Source");
+        Library targetLibrary = CreateTestLibrary("Commit Guard Target");
+        Manga manga = CreateTestManga(sourceLibrary, "Test Manga");
+        Chapter chapter = CreateTestChapter(manga, "chapter1.cbz");
+        manga.Chapters.Add(chapter);
+        await using (ApplicationDbContext seed = await database.CreateContextAsync(ct))
+        {
+            seed.Libraries.AddRange(sourceLibrary, targetLibrary);
+            seed.MangaSeries.Add(manga);
+            await seed.SaveChangesAsync(ct);
+        }
+
+        string sourcePath = Path.Combine(
+            sourceLibrary.NotUpscaledLibraryPath,
+            chapter.RelativePath
+        );
+        Directory.CreateDirectory(Path.GetDirectoryName(sourcePath)!);
+        await File.WriteAllTextAsync(sourcePath, "chapter-content", ct);
+        string targetRelative = ChapterArchivePath.Relative("Test Manga", chapter.FileName);
+        string targetPath = Path.Combine(targetLibrary.NotUpscaledLibraryPath, targetRelative);
+
+        await using ApplicationDbContext db = await database.CreateContextAsync(ct);
+        Manga trackedManga = await db
+            .MangaSeries.Include(m => m.Library)
+            .Include(m => m.Chapters)
+            .FirstAsync(m => m.Id == manga.Id, ct);
+        Library trackedTarget = await db.Libraries.FirstAsync(l => l.Id == targetLibrary.Id, ct);
+        Chapter trackedChapter = trackedManga.Chapters.Single();
+        var mover = new MangaLibraryMover(
+            Substitute.For<ILogger<MangaLibraryMover>>(),
+            db,
+            Substitute.For<ITaskQueue>(),
+            new GenericFileSystem()
+        );
+        long versionAtSeam = -1;
+        mover.BeforeDatabaseMutationForTests = async token =>
+        {
+            versionAtSeam = MutationGateTestSupport.Version(targetLibrary.NotUpscaledLibraryPath);
+            await using ApplicationDbContext update = await database.CreateContextAsync(token);
+            switch (mutation)
+            {
+                case "chapter-rename":
+                    Chapter chapterRow = await update.Chapters.SingleAsync(
+                        c => c.Id == chapter.Id,
+                        token
+                    );
+                    chapterRow.RelativePath = Path.Combine("Test Manga", "renamed.cbz");
+                    break;
+                case "title":
+                    Manga mangaRow = await update.MangaSeries.SingleAsync(
+                        m => m.Id == manga.Id,
+                        token
+                    );
+                    mangaRow.PrimaryTitle = "Renamed Title";
+                    break;
+                case "root":
+                    string newRoot = Path.Combine(_tempDir, "renamed-target-root");
+                    Directory.CreateDirectory(newRoot);
+                    Library targetRow = await update.Libraries.SingleAsync(
+                        l => l.Id == targetLibrary.Id,
+                        token
+                    );
+                    targetRow.NotUpscaledLibraryPath = newRoot;
+                    break;
+                case "library-delete":
+                    Library deletedTarget = await update.Libraries.SingleAsync(
+                        l => l.Id == targetLibrary.Id,
+                        token
+                    );
+                    update.Libraries.Remove(deletedTarget);
+                    break;
+                default:
+                    throw new InvalidOperationException($"unknown mutation {mutation}");
+            }
+
+            await update.SaveChangesAsync(token);
+        };
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            mover.MoveMangaAsync(trackedManga, trackedTarget, ct)
+        );
+
+        Assert.True(File.Exists(sourcePath));
+        Assert.Equal("chapter-content", await File.ReadAllTextAsync(sourcePath, ct));
+        Assert.False(File.Exists(targetPath));
+        Assert.Equal(
+            versionAtSeam + 1,
+            MutationGateTestSupport.Version(targetLibrary.NotUpscaledLibraryPath)
+        );
+        Assert.Equal(sourceLibrary.Id, trackedManga.LibraryId);
+        Assert.Equal(sourceLibrary.Id, trackedManga.Library.Id);
+        Assert.Equal(EntityState.Unchanged, db.Entry(trackedManga).State);
+        Assert.Equal(EntityState.Unchanged, db.Entry(trackedChapter).State);
+        Assert.False(db.ChangeTracker.HasChanges());
+        await using ApplicationDbContext verify = await database.CreateContextAsync(ct);
+        Manga storedManga = await verify
+            .MangaSeries.Include(m => m.Chapters)
+            .SingleAsync(m => m.Id == manga.Id, ct);
+        Assert.Equal(sourceLibrary.Id, storedManga.LibraryId);
+        Chapter storedChapter = storedManga.Chapters.Single(c => c.Id == chapter.Id);
+        string expectedStoredRelative =
+            mutation == "chapter-rename"
+                ? Path.Combine("Test Manga", "renamed.cbz")
+                : chapter.RelativePath;
+        Assert.Equal(expectedStoredRelative, storedChapter.RelativePath);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task MoveMangaAsync_WhenPostCommitSaveChangesFails_KeepsCommittedMoveAndPublishesVersion()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using TestDatabase database = TestDatabaseFactory.Create();
+        Library sourceLibrary = CreateTestLibrary("Post Commit Source");
+        Library targetLibrary = CreateTestLibrary("Post Commit Target");
+        Manga manga = CreateTestManga(sourceLibrary, "Test Manga");
+        Chapter chapter = CreateTestChapter(manga, "chapter1.cbz");
+        manga.Chapters.Add(chapter);
+        await using (ApplicationDbContext seed = await database.CreateContextAsync(ct))
+        {
+            seed.Libraries.AddRange(sourceLibrary, targetLibrary);
+            seed.MangaSeries.Add(manga);
+            await seed.SaveChangesAsync(ct);
+        }
+
+        string sourcePath = Path.Combine(
+            sourceLibrary.NotUpscaledLibraryPath,
+            chapter.RelativePath
+        );
+        Directory.CreateDirectory(Path.GetDirectoryName(sourcePath)!);
+        await File.WriteAllTextAsync(sourcePath, "chapter-content", ct);
+        string targetRelative = ChapterArchivePath.Relative("Test Manga", chapter.FileName);
+        string targetPath = Path.Combine(targetLibrary.NotUpscaledLibraryPath, targetRelative);
+        // Pre-create the target series directories and leave a stray file in the source series
+        // directory so no directory creation or cleanup publication lands around the commit.
+        Directory.CreateDirectory(Path.Combine(targetLibrary.NotUpscaledLibraryPath, "Test Manga"));
+        Directory.CreateDirectory(Path.Combine(targetLibrary.UpscaledLibraryPath!, "Test Manga"));
+        await File.WriteAllTextAsync(
+            Path.Combine(Path.GetDirectoryName(sourcePath)!, "stray.txt"),
+            "stray",
+            ct
+        );
+
+        var saveInterceptor = new FailingSaveChangesInterceptor();
+        await using ApplicationDbContext db = MutationGateTestSupport.CreateContextWithInterceptor(
+            database,
+            saveInterceptor
+        );
+        Manga trackedManga = await db
+            .MangaSeries.Include(m => m.Library)
+            .Include(m => m.Chapters)
+            .FirstAsync(m => m.Id == manga.Id, ct);
+        Library trackedTarget = await db.Libraries.FirstAsync(l => l.Id == targetLibrary.Id, ct);
+        Chapter trackedChapter = trackedManga.Chapters.Single();
+        var mover = new MangaLibraryMover(
+            Substitute.For<ILogger<MangaLibraryMover>>(),
+            db,
+            Substitute.For<ITaskQueue>(),
+            new GenericFileSystem()
+        );
+        long versionAtInterceptorFailure = -1;
+        saveInterceptor.OnSavingChanges = () =>
+        {
+            versionAtInterceptorFailure = MutationGateTestSupport.Version(
+                targetLibrary.NotUpscaledLibraryPath
+            );
+        };
+
+        await mover.MoveMangaAsync(trackedManga, trackedTarget, ct);
+
+        Assert.True(saveInterceptor.Attempts > 0, "the post-commit SaveChanges must be attempted");
+        Assert.True(versionAtInterceptorFailure >= 0);
+        Assert.Equal(
+            versionAtInterceptorFailure + 1,
+            MutationGateTestSupport.Version(targetLibrary.NotUpscaledLibraryPath)
+        );
+        Assert.False(File.Exists(sourcePath));
+        Assert.True(File.Exists(targetPath));
+        Assert.Equal("chapter-content", await File.ReadAllTextAsync(targetPath, ct));
+        Assert.Equal(targetLibrary.Id, trackedManga.LibraryId);
+        Assert.Equal(trackedTarget, trackedManga.Library);
+        Assert.Equal(targetRelative, trackedChapter.RelativePath);
+        Assert.Equal(EntityState.Unchanged, db.Entry(trackedManga).State);
+        Assert.Equal(EntityState.Unchanged, db.Entry(trackedChapter).State);
+        Assert.False(db.ChangeTracker.HasChanges());
+        await using ApplicationDbContext verify = await database.CreateContextAsync(ct);
+        Manga storedManga = await verify
+            .MangaSeries.Include(m => m.Chapters)
+            .SingleAsync(m => m.Id == manga.Id, ct);
+        Assert.Equal(targetLibrary.Id, storedManga.LibraryId);
+        Assert.Equal(
+            targetRelative,
+            storedManga.Chapters.Single(c => c.Id == chapter.Id).RelativePath
+        );
+        Assert.False(LibraryArchiveMutationGate.IsTracked(targetLibrary.NotUpscaledLibraryPath));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(sourceLibrary.NotUpscaledLibraryPath));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task MoveMangaAsync_WhenPreCommitDatabaseSaveFails_RollsBackFilesAndKeepsDatabaseUnchanged()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using TestDatabase database = TestDatabaseFactory.Create();
+        Library sourceLibrary = CreateTestLibrary("Pre Commit Source");
+        Library targetLibrary = CreateTestLibrary("Pre Commit Target");
+        Manga manga = CreateTestManga(sourceLibrary, "Test Manga");
+        Chapter chapter = CreateTestChapter(manga, "chapter1.cbz");
+        manga.Chapters.Add(chapter);
+        await using (ApplicationDbContext seed = await database.CreateContextAsync(ct))
+        {
+            seed.Libraries.AddRange(sourceLibrary, targetLibrary);
+            seed.MangaSeries.Add(manga);
+            await seed.SaveChangesAsync(ct);
+        }
+
+        string sourcePath = Path.Combine(
+            sourceLibrary.NotUpscaledLibraryPath,
+            chapter.RelativePath
+        );
+        Directory.CreateDirectory(Path.GetDirectoryName(sourcePath)!);
+        await File.WriteAllTextAsync(sourcePath, "chapter-content", ct);
+        string targetRelative = ChapterArchivePath.Relative("Test Manga", chapter.FileName);
+        string targetPath = Path.Combine(targetLibrary.NotUpscaledLibraryPath, targetRelative);
+        // Pre-create the target series directories so the only versions published are the file
+        // move and its rollback restore.
+        Directory.CreateDirectory(Path.Combine(targetLibrary.NotUpscaledLibraryPath, "Test Manga"));
+        Directory.CreateDirectory(Path.Combine(targetLibrary.UpscaledLibraryPath!, "Test Manga"));
+
+        var writeFailureInterceptor = new FailingUpdateCommandInterceptor();
+        await using ApplicationDbContext db = MutationGateTestSupport.CreateContextWithInterceptor(
+            database,
+            writeFailureInterceptor
+        );
+        Manga trackedManga = await db
+            .MangaSeries.Include(m => m.Library)
+            .Include(m => m.Chapters)
+            .FirstAsync(m => m.Id == manga.Id, ct);
+        Library trackedTarget = await db.Libraries.FirstAsync(l => l.Id == targetLibrary.Id, ct);
+        Chapter trackedChapter = trackedManga.Chapters.Single();
+        var mover = new MangaLibraryMover(
+            Substitute.For<ILogger<MangaLibraryMover>>(),
+            db,
+            Substitute.For<ITaskQueue>(),
+            new GenericFileSystem()
+        );
+        long versionBefore = MutationGateTestSupport.Version(targetLibrary.NotUpscaledLibraryPath);
+
+        InvalidOperationException thrown = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            mover.MoveMangaAsync(trackedManga, trackedTarget, ct)
+        );
+
+        Assert.True(
+            writeFailureInterceptor.UpdateAttempts > 0,
+            "the write interceptor must have observed the database update attempt"
+        );
+        Assert.Contains(
+            "injected library move database failure",
+            thrown.ToString(),
+            StringComparison.Ordinal
+        );
+        Assert.True(File.Exists(sourcePath));
+        Assert.Equal("chapter-content", await File.ReadAllTextAsync(sourcePath, ct));
+        Assert.False(File.Exists(targetPath));
+        // Move publication + restore publication, but nothing from the failed save batch.
+        Assert.Equal(
+            versionBefore + 2,
+            MutationGateTestSupport.Version(targetLibrary.NotUpscaledLibraryPath)
+        );
+        Assert.Equal(sourceLibrary.Id, trackedManga.LibraryId);
+        Assert.Equal(sourceLibrary.Id, trackedManga.Library.Id);
+        Assert.Equal(EntityState.Unchanged, db.Entry(trackedManga).State);
+        Assert.Equal(EntityState.Unchanged, db.Entry(trackedChapter).State);
+        Assert.False(db.ChangeTracker.HasChanges());
+        await using ApplicationDbContext verify = await database.CreateContextAsync(ct);
+        Manga storedManga = await verify
+            .MangaSeries.Include(m => m.Chapters)
+            .SingleAsync(m => m.Id == manga.Id, ct);
+        Assert.Equal(sourceLibrary.Id, storedManga.LibraryId);
+        Assert.Equal(
+            chapter.RelativePath,
+            storedManga.Chapters.Single(c => c.Id == chapter.Id).RelativePath
+        );
+        Assert.False(LibraryArchiveMutationGate.IsTracked(targetLibrary.NotUpscaledLibraryPath));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(sourceLibrary.NotUpscaledLibraryPath));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task MoveMangaAsync_WithUnrelatedPendingTrackedEdit_DoesNotFlushItAndCleansMovedEntries()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using TestDatabase database = TestDatabaseFactory.Create();
+        Library sourceLibrary = CreateTestLibrary("Pending Edit Source");
+        Library targetLibrary = CreateTestLibrary("Pending Edit Target");
+        Manga manga = CreateTestManga(sourceLibrary, "Test Manga");
+        Manga unrelatedManga = CreateTestManga(sourceLibrary, "Unrelated Manga");
+        Chapter chapter = CreateTestChapter(manga, "chapter1.cbz");
+        manga.Chapters.Add(chapter);
+        await using (ApplicationDbContext seed = await database.CreateContextAsync(ct))
+        {
+            seed.Libraries.AddRange(sourceLibrary, targetLibrary);
+            seed.MangaSeries.AddRange(manga, unrelatedManga);
+            await seed.SaveChangesAsync(ct);
+        }
+
+        string sourcePath = Path.Combine(
+            sourceLibrary.NotUpscaledLibraryPath,
+            chapter.RelativePath
+        );
+        Directory.CreateDirectory(Path.GetDirectoryName(sourcePath)!);
+        await File.WriteAllTextAsync(sourcePath, "chapter-content", ct);
+        string targetRelative = ChapterArchivePath.Relative("Test Manga", chapter.FileName);
+        string targetPath = Path.Combine(targetLibrary.NotUpscaledLibraryPath, targetRelative);
+
+        await using ApplicationDbContext db = await database.CreateContextAsync(ct);
+        Manga trackedManga = await db
+            .MangaSeries.Include(m => m.Library)
+            .Include(m => m.Chapters)
+            .FirstAsync(m => m.Id == manga.Id, ct);
+        Manga trackedUnrelated = await db.MangaSeries.FirstAsync(
+            m => m.Id == unrelatedManga.Id,
+            ct
+        );
+        Library trackedTarget = await db.Libraries.FirstAsync(l => l.Id == targetLibrary.Id, ct);
+        Chapter trackedChapter = trackedManga.Chapters.Single();
+        trackedUnrelated.Author = "Pending Author";
+        Assert.True(db.ChangeTracker.HasChanges());
+        var mover = new MangaLibraryMover(
+            Substitute.For<ILogger<MangaLibraryMover>>(),
+            db,
+            Substitute.For<ITaskQueue>(),
+            new GenericFileSystem()
+        );
+
+        await mover.MoveMangaAsync(trackedManga, trackedTarget, ct);
+
+        Assert.Equal(EntityState.Modified, db.Entry(trackedUnrelated).State);
+        Assert.Equal("Pending Author", trackedUnrelated.Author);
+        Assert.Equal(EntityState.Unchanged, db.Entry(trackedManga).State);
+        Assert.Equal(EntityState.Unchanged, db.Entry(trackedChapter).State);
+        Assert.Equal(targetLibrary.Id, trackedManga.LibraryId);
+        Assert.Equal(trackedTarget, trackedManga.Library);
+        Assert.Equal(targetRelative, trackedChapter.RelativePath);
+        Assert.True(File.Exists(targetPath));
+        await using ApplicationDbContext verify = await database.CreateContextAsync(ct);
+        Manga storedUnrelated = await verify.MangaSeries.SingleAsync(
+            m => m.Id == unrelatedManga.Id,
+            ct
+        );
+        Assert.Null(storedUnrelated.Author);
+        Manga storedManga = await verify
+            .MangaSeries.Include(m => m.Chapters)
+            .SingleAsync(m => m.Id == manga.Id, ct);
+        Assert.Equal(targetLibrary.Id, storedManga.LibraryId);
+        Assert.Equal(
+            targetRelative,
+            storedManga.Chapters.Single(c => c.Id == chapter.Id).RelativePath
+        );
+        Assert.False(File.Exists(sourcePath));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task MoveMangaAsync_WithPendingEditOnMovedEntities_PreservesEditAndUpdatesMoveFieldsCleanly()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using TestDatabase database = TestDatabaseFactory.Create();
+        Library sourceLibrary = CreateTestLibrary("Pending Same Source");
+        Library targetLibrary = CreateTestLibrary("Pending Same Target");
+        Manga manga = CreateTestManga(sourceLibrary, "Test Manga");
+        Chapter chapter = CreateTestChapter(manga, "chapter1.cbz");
+        manga.Chapters.Add(chapter);
+        await using (ApplicationDbContext seed = await database.CreateContextAsync(ct))
+        {
+            seed.Libraries.AddRange(sourceLibrary, targetLibrary);
+            seed.MangaSeries.Add(manga);
+            await seed.SaveChangesAsync(ct);
+        }
+
+        string sourcePath = Path.Combine(
+            sourceLibrary.NotUpscaledLibraryPath,
+            chapter.RelativePath
+        );
+        Directory.CreateDirectory(Path.GetDirectoryName(sourcePath)!);
+        await File.WriteAllTextAsync(sourcePath, "chapter-content", ct);
+        string targetRelative = ChapterArchivePath.Relative("Test Manga", chapter.FileName);
+        string targetPath = Path.Combine(targetLibrary.NotUpscaledLibraryPath, targetRelative);
+
+        await using ApplicationDbContext db = await database.CreateContextAsync(ct);
+        Manga trackedManga = await db
+            .MangaSeries.Include(m => m.Library)
+            .Include(m => m.Chapters)
+            .FirstAsync(m => m.Id == manga.Id, ct);
+        Library trackedTarget = await db.Libraries.FirstAsync(l => l.Id == targetLibrary.Id, ct);
+        Chapter trackedChapter = trackedManga.Chapters.Single();
+        var mover = new MangaLibraryMover(
+            Substitute.For<ILogger<MangaLibraryMover>>(),
+            db,
+            Substitute.For<ITaskQueue>(),
+            new GenericFileSystem()
+        );
+        // Apply pending edits on the moved entities after the preflight reload (which refreshes
+        // tracked scalars) and before the database save, so the post-commit mapping is what must
+        // preserve them.
+        mover.BeforeDatabaseMutationForTests = _ =>
+        {
+            trackedManga.Author = "Pending Same Author";
+            trackedChapter.CreatedAt = new DateTime(2000, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+            Assert.Equal(EntityState.Modified, db.Entry(trackedManga).State);
+            Assert.Equal(EntityState.Modified, db.Entry(trackedChapter).State);
+            return Task.CompletedTask;
+        };
+
+        await mover.MoveMangaAsync(trackedManga, trackedTarget, ct);
+
+        Assert.Equal(EntityState.Modified, db.Entry(trackedManga).State);
+        Assert.Equal("Pending Same Author", trackedManga.Author);
+        Assert.Equal(targetLibrary.Id, trackedManga.LibraryId);
+        Assert.Equal(trackedTarget, trackedManga.Library);
+        Assert.False(db.Entry(trackedManga).Property(m => m.LibraryId).IsModified);
+        Assert.False(db.Entry(trackedManga).Property(m => m.ModifiedAt).IsModified);
+        Assert.Equal(EntityState.Modified, db.Entry(trackedChapter).State);
+        Assert.Equal(new DateTime(2000, 1, 1, 0, 0, 0, DateTimeKind.Utc), trackedChapter.CreatedAt);
+        Assert.Equal(targetRelative, trackedChapter.RelativePath);
+        Assert.False(db.Entry(trackedChapter).Property(c => c.RelativePath).IsModified);
+        Assert.False(db.Entry(trackedChapter).Property(c => c.ModifiedAt).IsModified);
+        Assert.True(File.Exists(targetPath));
+        await using ApplicationDbContext verify = await database.CreateContextAsync(ct);
+        Manga storedManga = await verify
+            .MangaSeries.Include(m => m.Chapters)
+            .SingleAsync(m => m.Id == manga.Id, ct);
+        Assert.Equal(targetLibrary.Id, storedManga.LibraryId);
+        Assert.Null(storedManga.Author);
+        Chapter storedChapter = storedManga.Chapters.Single(c => c.Id == chapter.Id);
+        Assert.Equal(targetRelative, storedChapter.RelativePath);
+        Assert.NotEqual(
+            new DateTime(2000, 1, 1, 0, 0, 0, DateTimeKind.Utc),
+            storedChapter.CreatedAt
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task MoveMangaAsync_WithPendingEditsBeforePreflight_PreservesPendingStateAndMoves()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using TestDatabase database = TestDatabaseFactory.Create();
+        Library sourceLibrary = CreateTestLibrary("Pending Before Source");
+        Library targetLibrary = CreateTestLibrary("Pending Before Target");
+        Manga manga = CreateTestManga(sourceLibrary, "Test Manga");
+        Chapter chapter = CreateTestChapter(manga, "chapter1.cbz");
+        manga.Chapters.Add(chapter);
+        await using (ApplicationDbContext seed = await database.CreateContextAsync(ct))
+        {
+            seed.Libraries.AddRange(sourceLibrary, targetLibrary);
+            seed.MangaSeries.Add(manga);
+            await seed.SaveChangesAsync(ct);
+        }
+
+        string sourcePath = Path.Combine(
+            sourceLibrary.NotUpscaledLibraryPath,
+            chapter.RelativePath
+        );
+        Directory.CreateDirectory(Path.GetDirectoryName(sourcePath)!);
+        await File.WriteAllTextAsync(sourcePath, "chapter-content", ct);
+        string targetRelative = ChapterArchivePath.Relative("Test Manga", chapter.FileName);
+        string targetPath = Path.Combine(targetLibrary.NotUpscaledLibraryPath, targetRelative);
+
+        await using ApplicationDbContext db = await database.CreateContextAsync(ct);
+        Manga trackedManga = await db
+            .MangaSeries.Include(m => m.Library)
+            .Include(m => m.Chapters)
+            .FirstAsync(m => m.Id == manga.Id, ct);
+        Library trackedTarget = await db.Libraries.FirstAsync(l => l.Id == targetLibrary.Id, ct);
+        Library trackedSourceLibrary = trackedManga.Library!;
+        Chapter trackedChapter = trackedManga.Chapters.Single();
+        DateTime pendingCreatedAt = new(2001, 2, 3, 4, 5, 6, DateTimeKind.Utc);
+        trackedManga.Author = "Pending Author Before Preflight";
+        trackedChapter.CreatedAt = pendingCreatedAt;
+        trackedSourceLibrary.Name = "Pending Library Name";
+        db.ChangeTracker.DetectChanges();
+        Assert.Equal(EntityState.Modified, db.Entry(trackedManga).State);
+        Assert.Equal(EntityState.Modified, db.Entry(trackedChapter).State);
+        Assert.Equal(EntityState.Modified, db.Entry(trackedSourceLibrary).State);
+        var mover = new MangaLibraryMover(
+            Substitute.For<ILogger<MangaLibraryMover>>(),
+            db,
+            Substitute.For<ITaskQueue>(),
+            new GenericFileSystem()
+        );
+
+        await mover.MoveMangaAsync(trackedManga, trackedTarget, ct);
+
+        Assert.Equal(EntityState.Modified, db.Entry(trackedManga).State);
+        Assert.Equal("Pending Author Before Preflight", trackedManga.Author);
+        Assert.Equal(targetLibrary.Id, trackedManga.LibraryId);
+        Assert.Equal(trackedTarget, trackedManga.Library);
+        Assert.False(db.Entry(trackedManga).Property(m => m.LibraryId).IsModified);
+        Assert.False(db.Entry(trackedManga).Property(m => m.ModifiedAt).IsModified);
+        Assert.Equal(EntityState.Modified, db.Entry(trackedChapter).State);
+        Assert.Equal(pendingCreatedAt, trackedChapter.CreatedAt);
+        Assert.Equal(targetRelative, trackedChapter.RelativePath);
+        Assert.False(db.Entry(trackedChapter).Property(c => c.RelativePath).IsModified);
+        Assert.False(db.Entry(trackedChapter).Property(c => c.ModifiedAt).IsModified);
+        Assert.Equal(EntityState.Modified, db.Entry(trackedSourceLibrary).State);
+        Assert.Equal("Pending Library Name", trackedSourceLibrary.Name);
+        Assert.True(File.Exists(targetPath));
+        Assert.False(File.Exists(sourcePath));
+        await using ApplicationDbContext verify = await database.CreateContextAsync(ct);
+        Manga storedManga = await verify
+            .MangaSeries.Include(m => m.Chapters)
+            .SingleAsync(m => m.Id == manga.Id, ct);
+        Assert.Equal(targetLibrary.Id, storedManga.LibraryId);
+        Assert.Null(storedManga.Author);
+        Chapter storedChapter = storedManga.Chapters.Single(c => c.Id == chapter.Id);
+        Assert.Equal(targetRelative, storedChapter.RelativePath);
+        Assert.NotEqual(pendingCreatedAt, storedChapter.CreatedAt);
+        Library storedSource = await verify.Libraries.SingleAsync(
+            l => l.Id == sourceLibrary.Id,
+            ct
+        );
+        Assert.Equal("Pending Before Source", storedSource.Name);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task MoveMangaAsync_WithPendingAddedAndDeletedChaptersBeforePreflight_PreservesStates()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using TestDatabase database = TestDatabaseFactory.Create();
+        Library sourceLibrary = CreateTestLibrary("Pending Added Source");
+        Library targetLibrary = CreateTestLibrary("Pending Added Target");
+        Manga manga = CreateTestManga(sourceLibrary, "Test Manga");
+        Chapter chapter = CreateTestChapter(manga, "chapter1.cbz");
+        manga.Chapters.Add(chapter);
+        await using (ApplicationDbContext seed = await database.CreateContextAsync(ct))
+        {
+            seed.Libraries.AddRange(sourceLibrary, targetLibrary);
+            seed.MangaSeries.Add(manga);
+            await seed.SaveChangesAsync(ct);
+        }
+
+        string sourcePath = Path.Combine(
+            sourceLibrary.NotUpscaledLibraryPath,
+            chapter.RelativePath
+        );
+        Directory.CreateDirectory(Path.GetDirectoryName(sourcePath)!);
+        await File.WriteAllTextAsync(sourcePath, "chapter-content", ct);
+        string targetRelative = ChapterArchivePath.Relative("Test Manga", chapter.FileName);
+        string targetPath = Path.Combine(targetLibrary.NotUpscaledLibraryPath, targetRelative);
+
+        await using ApplicationDbContext db = await database.CreateContextAsync(ct);
+        Manga trackedManga = await db
+            .MangaSeries.Include(m => m.Library)
+            .Include(m => m.Chapters)
+            .FirstAsync(m => m.Id == manga.Id, ct);
+        Library trackedTarget = await db.Libraries.FirstAsync(l => l.Id == targetLibrary.Id, ct);
+        Chapter trackedDeleted = trackedManga.Chapters.Single();
+        var pendingAdded = new Chapter
+        {
+            FileName = "pending.cbz",
+            RelativePath = Path.Combine("Test Manga", "pending.cbz"),
+            Manga = trackedManga,
+            MangaId = trackedManga.Id,
+        };
+        trackedManga.Chapters.Add(pendingAdded);
+        db.Entry(trackedDeleted).State = EntityState.Deleted;
+        db.ChangeTracker.DetectChanges();
+        Assert.Equal(EntityState.Deleted, db.Entry(trackedDeleted).State);
+        Assert.Equal(EntityState.Added, db.Entry(pendingAdded).State);
+        var mover = new MangaLibraryMover(
+            Substitute.For<ILogger<MangaLibraryMover>>(),
+            db,
+            Substitute.For<ITaskQueue>(),
+            new GenericFileSystem()
+        );
+
+        await mover.MoveMangaAsync(trackedManga, trackedTarget, ct);
+
+        Assert.Equal(EntityState.Deleted, db.Entry(trackedDeleted).State);
+        Assert.Equal(EntityState.Added, db.Entry(pendingAdded).State);
+        Assert.Contains(pendingAdded, trackedManga.Chapters);
+        Assert.Equal(targetLibrary.Id, trackedManga.LibraryId);
+        Assert.True(File.Exists(targetPath));
+        Assert.False(File.Exists(sourcePath));
+        await using ApplicationDbContext verify = await database.CreateContextAsync(ct);
+        Chapter storedChapter = await verify
+            .Chapters.AsNoTracking()
+            .Include(c => c.Manga)
+            .SingleAsync(c => c.Id == chapter.Id, ct);
+        Assert.Equal(targetLibrary.Id, storedChapter.Manga.LibraryId);
+        Assert.Equal(targetRelative, storedChapter.RelativePath);
+        Assert.False(
+            await verify.Chapters.AsNoTracking().AnyAsync(c => c.FileName == "pending.cbz", ct)
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task MoveMangaAsync_LoadsPreflightAndIndexSnapshotsOnFreshContextsNotSharedCircuitContext()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using TestDatabase database = TestDatabaseFactory.Create();
+        Library sourceLibrary = CreateTestLibrary("Fresh Context Source");
+        Library targetLibrary = CreateTestLibrary("Fresh Context Target");
+        Manga manga = CreateTestManga(sourceLibrary, "Test Manga");
+        Chapter chapter = CreateTestChapter(manga, "chapter1.cbz");
+        manga.Chapters.Add(chapter);
+        await using (ApplicationDbContext seed = await database.CreateContextAsync(ct))
+        {
+            seed.Libraries.AddRange(sourceLibrary, targetLibrary);
+            seed.MangaSeries.Add(manga);
+            await seed.SaveChangesAsync(ct);
+        }
+
+        string sourcePath = Path.Combine(
+            sourceLibrary.NotUpscaledLibraryPath,
+            chapter.RelativePath
+        );
+        Directory.CreateDirectory(Path.GetDirectoryName(sourcePath)!);
+        await File.WriteAllTextAsync(sourcePath, "chapter-content", ct);
+        string targetRelative = ChapterArchivePath.Relative("Test Manga", chapter.FileName);
+        string targetPath = Path.Combine(targetLibrary.NotUpscaledLibraryPath, targetRelative);
+
+        var interceptor = new RejectSharedContextIndexLoadInterceptor();
+        await using ApplicationDbContext db = MutationGateTestSupport.CreateContextWithInterceptor(
+            database,
+            interceptor
+        );
+        interceptor.SharedContext = db;
+        Manga trackedManga = await db
+            .MangaSeries.Include(m => m.Library)
+            .Include(m => m.Chapters)
+            .FirstAsync(m => m.Id == manga.Id, ct);
+        Library trackedTarget = await db.Libraries.FirstAsync(l => l.Id == targetLibrary.Id, ct);
+        var mover = new MangaLibraryMover(
+            Substitute.For<ILogger<MangaLibraryMover>>(),
+            db,
+            Substitute.For<ITaskQueue>(),
+            new GenericFileSystem()
+        );
+
+        await mover.MoveMangaAsync(trackedManga, trackedTarget, ct);
+
+        Assert.Equal(0, interceptor.Violations);
+        Assert.True(File.Exists(targetPath));
+        Assert.False(File.Exists(sourcePath));
+    }
+
+    private sealed class RejectSharedContextIndexLoadInterceptor : DbCommandInterceptor
+    {
+        private int _violations;
+
+        public ApplicationDbContext? SharedContext { get; set; }
+
+        public int Violations => Volatile.Read(ref _violations);
+
+        public override InterceptionResult<DbDataReader> ReaderExecuting(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<DbDataReader> result
+        )
+        {
+            Reject(command, eventData);
+            return result;
+        }
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<DbDataReader> result,
+            CancellationToken cancellationToken = default
+        )
+        {
+            Reject(command, eventData);
+            return ValueTask.FromResult(result);
+        }
+
+        private void Reject(DbCommand command, CommandEventData eventData)
+        {
+            if (
+                SharedContext is null
+                || !ReferenceEquals(eventData.Context, SharedContext)
+                || !command
+                    .CommandText.TrimStart()
+                    .StartsWith("SELECT", StringComparison.OrdinalIgnoreCase)
+                || !command.CommandText.Contains(
+                    "FROM \"Chapters\"",
+                    StringComparison.OrdinalIgnoreCase
+                )
+                || !command.CommandText.Contains(
+                    "JOIN \"MangaSeries\"",
+                    StringComparison.OrdinalIgnoreCase
+                )
+                || !command.CommandText.Contains(
+                    "\"LibraryId\"",
+                    StringComparison.OrdinalIgnoreCase
+                )
+            )
+            {
+                return;
+            }
+
+            Interlocked.Increment(ref _violations);
+            throw new InvalidOperationException(
+                "original archive index load executed on the shared circuit context"
+            );
+        }
+    }
+
     private static bool PathsEqual(string first, string second) =>
         string.Equals(
             Path.GetFullPath(first),
@@ -2211,6 +2966,77 @@ public class MangaLibraryMoverTests : IAsyncDisposable
             MangaId = manga.Id,
             IsUpscaled = isUpscaled,
         };
+    }
+
+    private sealed class FailingSaveChangesInterceptor : SaveChangesInterceptor
+    {
+        private int _attempts;
+
+        public int Attempts => Volatile.Read(ref _attempts);
+
+        public Action? OnSavingChanges { get; set; }
+
+        public override ValueTask<InterceptionResult<int>> SavingChangesAsync(
+            DbContextEventData eventData,
+            InterceptionResult<int> result,
+            CancellationToken cancellationToken = default
+        )
+        {
+            Trigger();
+            throw new InvalidOperationException("injected post-commit save failure");
+        }
+
+        public override InterceptionResult<int> SavingChanges(
+            DbContextEventData eventData,
+            InterceptionResult<int> result
+        )
+        {
+            Trigger();
+            throw new InvalidOperationException("injected post-commit save failure");
+        }
+
+        private void Trigger()
+        {
+            Interlocked.Increment(ref _attempts);
+            OnSavingChanges?.Invoke();
+        }
+    }
+
+    private sealed class FailingUpdateCommandInterceptor : DbCommandInterceptor
+    {
+        private int _updateAttempts;
+
+        public int UpdateAttempts => Volatile.Read(ref _updateAttempts);
+
+        public override ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<int> result,
+            CancellationToken cancellationToken = default
+        )
+        {
+            ThrowIfUpdate(command);
+            return ValueTask.FromResult(result);
+        }
+
+        public override InterceptionResult<int> NonQueryExecuting(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<int> result
+        )
+        {
+            ThrowIfUpdate(command);
+            return result;
+        }
+
+        private void ThrowIfUpdate(DbCommand command)
+        {
+            if (command.CommandText.Contains("UPDATE", StringComparison.OrdinalIgnoreCase))
+            {
+                Interlocked.Increment(ref _updateAttempts);
+                throw new InvalidOperationException("injected library move database failure");
+            }
+        }
     }
 
     private sealed class FailingMoveFileSystem(IFileSystem inner, string failingSourcePath)

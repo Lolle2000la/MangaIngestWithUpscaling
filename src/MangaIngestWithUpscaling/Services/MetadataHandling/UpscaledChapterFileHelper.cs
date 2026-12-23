@@ -44,7 +44,8 @@ public static class UpscaledChapterFileHelper
         string? sourceLibraryRootOverride = null,
         LibraryMutationBatch? heldLibraryBatch = null,
         FreshOriginalArchiveIndexLoader? freshOriginalsLoader = null,
-        bool preserveProtectedOriginalsOnVerifiedSuccess = false
+        bool preserveProtectedOriginalsOnVerifiedSuccess = false,
+        Func<CancellationToken, Task<string?>>? validateUnderHeldGateAsync = null
     )
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -156,6 +157,21 @@ public static class UpscaledChapterFileHelper
             }
 
             chapterLease = new ArchiveMutationLease(gate, permit);
+
+            if (validateUnderHeldGateAsync is not null)
+            {
+                string? gateRefusal = await validateUnderHeldGateAsync(cancellationToken);
+                if (!string.IsNullOrWhiteSpace(gateRefusal))
+                {
+                    logger.LogWarning(
+                        "Refusing to reconcile upscaled chapter {ChapterId} after acquiring its gates: {Reason}. No file was changed.",
+                        chapter.Id,
+                        gateRefusal
+                    );
+                    InvalidateMutationIndexes(originals, previousOriginals);
+                    return UpscaledFileReconciliationResult.Refused(gateRefusal);
+                }
+            }
 
             ArchiveDecision sourceLocked = originals.Evaluate(
                 sourcePath,
