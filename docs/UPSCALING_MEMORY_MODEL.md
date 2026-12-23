@@ -73,7 +73,12 @@ a pure dataflow sweep does not model:
   session-level equivalent that used to be set here did nothing, because `AddSessionConfigEntry` does
   not feed provider options. The shrinkage key is a `RunOptions` key and is only passed where a
   `RunOptions` already exists — the detector — while the upscaler frees the whole session at the
-  chapter boundary and on a tile-shape change.)
+  chapter boundary and on a tile-shape change. The CUDA provider also receives
+  `prefer_nhwc`, controlled by `CudaPreferNhwc` and defaulting to `1`; measured on an RTX 5070 Ti
+  the NHWC kernels cut peak VRAM by ~30% (15.0→10.5–10.9 GiB) and wall time by ~24–26%, at the
+  cost of slightly different decoded pixels versus `prefer_nhwc=0` — PSNR 47.35 dB, MSE 1.196,
+  max abs difference 76. The resolved value is part of the device-memory calibration fingerprint,
+  so calibration is not reused across values. See [CUDA NHWC preference](UPSCALER_CONFIGURATION.md#cuda-nhwc-preference).)
 
 Measured against the analytic sweep, the observed footprint is a stable multiple:
 
@@ -222,7 +227,9 @@ Notes:
 * Tiles are inferred at **one uniform shape per page** (a multiple of 64), which keeps the driver from
   re-allocating per tile. It is derived from the grid the page actually has, *not* from the budget's
   tile side: an 800 px wide page inferred as a 1600 px tile computes every tile at twice the pixels
-  the page contains, for identical output.
+  the page contains, for identical output. Overlap is counted per axis by the neighbours a tile can
+  have: a single-column (or single-row) grid has none on that axis, a two-column (or two-row) grid
+  has at most one per tile, and three or more have an interior tile with two.
 * **The enumeration bound is a floor, not a ceiling.** The pseudo-code uses
   `floor(w / MinimumTileSize)`, matching the implementation: `ceil(w / MinimumTileSize)` columns still
   allowed the last column to shrink a tile below the floor (1125 px → 5 columns → 225 px), which is
@@ -232,20 +239,33 @@ Notes:
 
 ### 2.1 What the padding actually costs
 
-`UniformTileTensorShape` is what a page is *really* inferred at, per tile:
+`UniformTileTensorShape` is what a page is *really* inferred at, per tile. Overlap is per-axis and
+neighbour-only, with `overlap = DefaultTilePad = 16 px`:
+
+```
+horizontal overlap = columns <= 1 ? 0 : columns == 2 ? overlap : 2 * overlap
+vertical   overlap = rows    <= 1 ? 0 : rows    == 2 ? overlap : 2 * overlap
+tensor = (align64(tileWidth + horizontal overlap), align64(tileHeight + vertical overlap))
+```
 
 | page | bound | grid | tensor per tile | vs. the page |
 |---|---|---|---|---|
-| 1125x1600 | 1125 | 1x1 | 1216x1664 = 2.02 MP | +12% |
+| 1125x1600 | 1125 | 1x1 | 1152x1600 = 1.84 MP | +2% |
 | 1125x1600 | 800 | 2x2 | 640x832 = 0.53 MP x4 | +18% |
 | 1125x1600 | 704 | 2x3 | 640x576 = 0.37 MP x6 | +23% |
 | 800x5685 | 1536 | 1x4 | 832x1472 = 1.22 MP x4 | +8% |
-| 8000x200 | 286 | 28x1 | 320x256 = 0.08 MP x28 | +40% |
+| 8000x200 | 286 | 28x1 | 320x256 = 0.08 MP x28 | +43% |
 
-The first two rows are the single-pass and 2x2 case of a normal page; the third is what a square-derived
-704 px tile side used to buy. The 8000x200 row is a stitched webtoon strip, where the 16 px overlap on
-both axes is a large fraction of a 200 px tall tile — unavoidable, and irrelevant because such strips
-are not the common case.
+The first two rows are the single-pass and 2x2 case of a normal page; the single-pass row carries no
+overlap at all now — only the 64 px alignment rounds 1125 up to 1152. The third is what a
+square-derived 704 px tile side used to buy. The 800x5685 row is a single-column grid, so only the
+vertical split pays overlap, and the 8000x200 row is a stitched webtoon strip where the horizontal
+16 px overlap on both sides of the 286 px tiles (and the 200 px height aligning to 256) is a large
+fraction of the tile — unavoidable, and irrelevant because such strips are not the common case.
+
+This only reduces the **uniform tensor padding** for absent neighbours. The per-tile jobs still
+extract the same `DefaultTilePad = 16` px overlap on every edge that borders another tile, and the
+same overlap is passed to `TileBlender` / the AVIF GPU accumulator; seam blending is unchanged.
 
 ### 2.2 What the budget counts, and when it is read
 
@@ -563,8 +583,8 @@ New behaviour (same page, same models, planned grids — RX 9070 XT, WebGPU). 4x
 |---|---|---|---|
 | 8 GB | 12 x 512 | 2x3 | 640x576 |
 | 12 GB | 12 x 512 | 2x2 | 640x832 |
-| 13.4 GB | 12 x 512 | 1x3 | 1216x576 |
-| 16 GB | 12 x 512 | 1x3 | 1216x576 |
+| 13.4 GB | 12 x 512 | 1x3 | 1152x576 |
+| 16 GB | 12 x 512 | 1x3 | 1152x576 |
 
 From 12 GB the page is four tiles where the old cap used twelve, and at 13.4 GB and above it is one
 column of three. (An earlier revision of this table listed 5x7 and 4x3 rows. Five columns was never
@@ -770,7 +790,8 @@ Every page the engine builds a fresh tensor shape for measures what that shape c
 device's usage across the page, from a reading taken **after** the shape gate released the previous grid's
 session and acquired this one, to one taken after the page. The "after the release" half matters: a
 baseline read before it spans both arenas, so the figure becomes the *difference* between two grids rather
-than this one's cost. Measured on an RTX 5070 Ti, switching from 1216x576 to 1408x512 recorded 250 MB for a
+than this one's cost. Measured on an RTX 5070 Ti, switching from 1216x576 to 1408x512 (the former under the earlier
+two-sided padding; per-axis padding now gives 1152x576) recorded 250 MB for a
 shape that had cost 8418 MB minutes earlier, and the same switch recorded 1952 and 2050 MB elsewhere. The
 planner's band below rejected those, so one never reached a plan, but they were stored and logged as if
 they were measurements. That figure — the model weights if the page uploaded them, the provider's buffers
@@ -871,7 +892,8 @@ as the dominant term.
 The analytic estimate (and even the per-shape measurement) is a prediction; the driver can still
 refuse an allocation at a shape the planner believed fit. Measured on an RTX 2000 Ada 16 GiB with the
 fp16 `4x_MangaJaNai_1600p_V1_ESRGAN_70k` model, 1125×1600 pages and a 14,835 MB production budget:
-the planner chose 1×2 tiles of 1125×800 (padded 1216×832, predicted peak 13,752 MB), ORT failed a
+the planner chose 1×2 tiles of 1125×800 (padded 1216×832, predicted 13,752 MB under the earlier
+two-sided overlap; per-axis overlap now gives 1152×832), ORT failed a
 4,144,046,336-byte Conv allocation, the engine halved to 3×3 (448×576) and the page succeeded. The
 planner had no knowledge of that failure, so the sticky plan stayed at 1×2 and the next page repeated
 the same OOM — 34 times, 69 session builds and ~148 s wasted in a 533 s chapter.

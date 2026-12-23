@@ -1442,6 +1442,27 @@ public sealed class OnnxSessionFactory(
             _ => false,
         };
 
+    /// <summary>
+    ///     The CUDA execution-provider options for a session on <paramref name="deviceId" />.
+    ///     <para>
+    ///     <c>arena_extend_strategy=kSameAsRequested</c> stops the BFC arena's default doubling from
+    ///     reserving far more VRAM than a run asks for. <c>prefer_nhwc</c> is passed explicitly as
+    ///     <c>1</c> or <c>0</c> — never omitted — so a session's numerics and memory footprint do not
+    ///     depend on the cuDNN default, and both the session and the provider probes built through
+    ///     <see cref="TryConfigureCuda" /> use the same resolved value.
+    ///     </para>
+    /// </summary>
+    internal static Dictionary<string, string> BuildCudaProviderOptions(
+        UpscalerConfig currentConfig,
+        int deviceId
+    ) =>
+        new()
+        {
+            ["device_id"] = deviceId.ToString(CultureInfo.InvariantCulture),
+            ["arena_extend_strategy"] = "kSameAsRequested",
+            ["prefer_nhwc"] = currentConfig.CudaPreferNhwc ? "1" : "0",
+        };
+
     private bool TryConfigureCuda(SessionOptions options, int deviceId, string modelName)
     {
         if (_cudaAvailable == false)
@@ -1452,8 +1473,9 @@ public sealed class OnnxSessionFactory(
         try
         {
             logger.LogDebug(
-                "Configuring CUDA execution provider (device {DeviceId}) for {Model}",
+                "Configuring CUDA execution provider (device {DeviceId}, prefer_nhwc {PreferNhwc}) for {Model}",
                 deviceId,
+                config.Value.CudaPreferNhwc,
                 modelName
             );
 
@@ -1462,13 +1484,7 @@ public sealed class OnnxSessionFactory(
             // provider option, which is why it is passed here and not through
             // SessionOptions.AddSessionConfigEntry (see CreateSession).
             using var cudaOptions = new OrtCUDAProviderOptions();
-            cudaOptions.UpdateOptions(
-                new Dictionary<string, string>
-                {
-                    ["device_id"] = deviceId.ToString(CultureInfo.InvariantCulture),
-                    ["arena_extend_strategy"] = "kSameAsRequested",
-                }
-            );
+            cudaOptions.UpdateOptions(BuildCudaProviderOptions(config.Value, deviceId));
             options.AppendExecutionProvider_CUDA(cudaOptions);
             _cudaAvailable = true;
             return true;

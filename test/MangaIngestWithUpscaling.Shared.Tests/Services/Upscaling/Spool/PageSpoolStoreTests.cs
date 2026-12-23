@@ -281,6 +281,702 @@ public class PageSpoolStoreTests
     }
 
     [Fact]
+    public void OpenOrAdopt_TerminalAttemptsWithCorruptOrNewerManifest_SkippedWithoutParseOrQuarantine()
+    {
+        using var env = new SpoolTestEnvironment(softLimitBytes: "0");
+        string taskDir = Path.Combine(env.SpoolDirectory, "k-task-1");
+
+        string abandoned = SeedAttempt(
+            taskDir,
+            "attempt-000000000000000001",
+            "Abandoned",
+            DateTime.UtcNow
+        );
+        File.WriteAllText(Path.Combine(abandoned, "manifest.json"), "{ not json");
+        string published = SeedAttempt(
+            taskDir,
+            "attempt-000000000000000002",
+            "Published",
+            DateTime.UtcNow
+        );
+        WriteManifest(published, PageSpoolManifest.CurrentSchemaVersion + 1);
+        string quarantined = SeedAttempt(
+            taskDir,
+            "attempt-000000000000000003",
+            "Quarantined",
+            DateTime.UtcNow
+        );
+        File.WriteAllText(Path.Combine(quarantined, "manifest.json"), "{ not json");
+
+        var manifestReads = new List<string>();
+        env.Store.BeforeManifestReadForTests = manifestReads.Add;
+
+        PageSpoolAttempt attempt = env.Store.OpenOrAdopt(SpoolTestEnvironment.Request());
+
+        Assert.False(attempt.Adopted);
+        Assert.Empty(manifestReads);
+        Assert.Empty(Directory.GetDirectories(taskDir, "quarantine-*"));
+        Assert.Equal("Abandoned", File.ReadAllText(Path.Combine(abandoned, "STATE")));
+        Assert.Equal("Published", File.ReadAllText(Path.Combine(published, "STATE")));
+        Assert.Equal("Quarantined", File.ReadAllText(Path.Combine(quarantined, "STATE")));
+        Assert.NotEqual(abandoned, attempt.Directory);
+    }
+
+    [Fact]
+    public void OpenOrAdopt_CorruptManifestBecomesTerminalBeforeQuarantine_LeavesTerminalStateUntouched()
+    {
+        using var env = new SpoolTestEnvironment(softLimitBytes: "0");
+        string taskDir = Path.Combine(env.SpoolDirectory, "k-task-1");
+        string attemptDir = Path.Combine(taskDir, "attempt-1");
+        Directory.CreateDirectory(Path.Combine(attemptDir, "pages"));
+        File.WriteAllText(Path.Combine(attemptDir, "manifest.json"), "{ not json");
+        File.WriteAllText(Path.Combine(attemptDir, "STATE"), "Active");
+
+        bool sealedInWindow = false;
+        env.Store.BeforeManifestReadForTests = directory =>
+        {
+            if (string.Equals(directory, attemptDir, StringComparison.Ordinal))
+            {
+                File.WriteAllText(Path.Combine(attemptDir, "STATE"), "Published");
+                sealedInWindow = true;
+            }
+        };
+
+        PageSpoolAttempt opened = env.Store.OpenOrAdopt(SpoolTestEnvironment.Request());
+
+        Assert.True(sealedInWindow);
+        Assert.False(opened.Adopted);
+        Assert.NotEqual(attemptDir, opened.Directory);
+        Assert.True(Directory.Exists(attemptDir));
+        Assert.Equal("Published", File.ReadAllText(Path.Combine(attemptDir, "STATE")).Trim());
+        Assert.Empty(Directory.GetDirectories(taskDir, "quarantine-*"));
+    }
+
+    [Fact]
+    public void OpenOrAdopt_ManyTerminalAttemptsWithCorruptManifests_SkipsManifestParseAndPrunesExcess()
+    {
+        using var env = new SpoolTestEnvironment(softLimitBytes: "0");
+        string taskDir = Path.Combine(env.SpoolDirectory, "k-task-1");
+        for (int i = 0; i < 100; i++)
+        {
+            string state = (i % 3) switch
+            {
+                0 => "Abandoned",
+                1 => "Published",
+                _ => "Quarantined",
+            };
+            string attemptDir = SeedAttempt(
+                taskDir,
+                $"attempt-{1000 + i:D18}",
+                state,
+                DateTime.UtcNow
+            );
+            File.WriteAllText(Path.Combine(attemptDir, "manifest.json"), "{ not json");
+        }
+
+        var manifestReads = new List<string>();
+        env.Store.BeforeManifestReadForTests = manifestReads.Add;
+
+        PageSpoolAttempt opened = env.Store.OpenOrAdopt(SpoolTestEnvironment.Request());
+
+        Assert.False(opened.Adopted);
+        Assert.Empty(manifestReads);
+        Assert.Empty(Directory.GetDirectories(taskDir, "quarantine-*"));
+        Assert.Equal(
+            100 - PageSpoolStore.MaxPrunedTerminalAttemptsPerOpen + 1,
+            Directory.GetDirectories(taskDir, "attempt-*").Length
+        );
+    }
+
+    [Fact]
+    public void PruneTerminalAttempts_KeepsNewestAndNeverTouchesNonTerminalOrLocked()
+    {
+        using var env = new SpoolTestEnvironment(softLimitBytes: "0");
+        string taskDir = Path.Combine(env.SpoolDirectory, "k-task-1");
+        DateTime old = DateTime.UtcNow.AddHours(-2);
+
+        var terminals = new List<string>();
+        for (int i = 0; i < 12; i++)
+        {
+            string state = (i % 3) switch
+            {
+                0 => "Abandoned",
+                1 => "Published",
+                _ => "Quarantined",
+            };
+            terminals.Add(SeedAttempt(taskDir, $"attempt-{10 + i:D18}", state, old, pageBytes: 5));
+        }
+
+        string lockedTerminal = SeedAttempt(
+            taskDir,
+            "attempt-000000000000000001",
+            "Abandoned",
+            old
+        );
+        string interrupted = SeedAttempt(taskDir, "attempt-000000000000000002", "Interrupted", old);
+        string committed = SeedAttempt(taskDir, "attempt-000000000000000003", "Committed", old);
+        string active = SeedAttempt(taskDir, "attempt-000000000000000004", "Active", old);
+        string missingState = SeedAttempt(taskDir, "attempt-000000000000000005", null, old);
+        string unreadableState = SeedAttempt(
+            taskDir,
+            "attempt-000000000000000006",
+            "not-a-state",
+            old
+        );
+
+        var renamed = new List<string>();
+        var candidates = env.Store.PreparePruneCandidates(taskDir);
+        // Even if non-terminal attempts are passed as candidates they must be revalidated and
+        // skipped untouched.
+        candidates.Add(
+            new PageSpoolStore.PruneCandidate(
+                committed,
+                50,
+                PageSpoolStore.CaptureSentinels(committed)
+            )
+        );
+        candidates.Add(
+            new PageSpoolStore.PruneCandidate(active, 50, PageSpoolStore.CaptureSentinels(active))
+        );
+        using (
+            FileStream holder = new(
+                Path.Combine(lockedTerminal, "attempt.lock"),
+                FileMode.OpenOrCreate,
+                FileAccess.ReadWrite,
+                FileShare.None
+            )
+        )
+        {
+            using (PageSpoolRootLock.Acquire(env.SpoolDirectory))
+            {
+                env.Store.PruneTerminalAttempts(candidates, renamed);
+            }
+        }
+
+        Assert.Equal(4, renamed.Count);
+        for (int i = 0; i < 4; i++)
+        {
+            Assert.False(Directory.Exists(terminals[i]), terminals[i]);
+        }
+
+        for (int i = 4; i < 12; i++)
+        {
+            Assert.True(Directory.Exists(terminals[i]), terminals[i]);
+        }
+
+        Assert.True(Directory.Exists(lockedTerminal));
+        Assert.True(Directory.Exists(interrupted));
+        Assert.True(Directory.Exists(committed));
+        Assert.True(Directory.Exists(active));
+        Assert.True(Directory.Exists(missingState));
+        Assert.True(Directory.Exists(unreadableState));
+        Assert.Equal("Interrupted", File.ReadAllText(Path.Combine(interrupted, "STATE")));
+        Assert.Equal("Committed", File.ReadAllText(Path.Combine(committed, "STATE")));
+        Assert.Equal("Active", File.ReadAllText(Path.Combine(active, "STATE")));
+        Assert.Equal("not-a-state", File.ReadAllText(Path.Combine(unreadableState, "STATE")));
+    }
+
+    [Fact]
+    public void OpenOrAdopt_FreshCreation_PrunesExcessTerminalAttemptsAndKeepsProtectedAndBlockedIntact()
+    {
+        using var env = new SpoolTestEnvironment(softLimitBytes: "0");
+        string taskDir = Path.Combine(env.SpoolDirectory, "k-task-1");
+
+        var terminals = new List<string>();
+        for (int i = 0; i < 12; i++)
+        {
+            terminals.Add(
+                SeedAttempt(
+                    taskDir,
+                    $"attempt-{100 + i:D18}",
+                    "Abandoned",
+                    DateTime.UtcNow,
+                    pageBytes: 7
+                )
+            );
+        }
+
+        string lockedTerminal = SeedAttempt(
+            taskDir,
+            "attempt-000000000000000001",
+            "Published",
+            DateTime.UtcNow
+        );
+        string sibling = Path.Combine(taskDir, "quarantine-sibling");
+        Directory.CreateDirectory(sibling);
+        string otherTaskAttempt = SeedAttempt(
+            Path.Combine(env.SpoolDirectory, "k-other-task"),
+            "attempt-000000000000000001",
+            "Abandoned",
+            DateTime.UtcNow
+        );
+
+        string blocked = terminals[0];
+        env.Store.RenameForDeletionBlockerForTests = directory =>
+            string.Equals(directory, blocked, StringComparison.Ordinal);
+
+        using (
+            FileStream holder = new(
+                Path.Combine(lockedTerminal, "attempt.lock"),
+                FileMode.OpenOrCreate,
+                FileAccess.ReadWrite,
+                FileShare.None
+            )
+        )
+        {
+            PageSpoolAttempt attempt = env.Store.OpenOrAdopt(SpoolTestEnvironment.Request());
+
+            Assert.False(attempt.Adopted);
+            // The four oldest terminal attempts are selected for pruning; the blocked one stays
+            // intact, the other three are deleted, and the fresh attempt still gets created.
+            Assert.True(Directory.Exists(blocked));
+            Assert.Equal("Abandoned", File.ReadAllText(Path.Combine(blocked, "STATE")));
+            for (int i = 1; i < 4; i++)
+            {
+                Assert.False(Directory.Exists(terminals[i]), terminals[i]);
+            }
+
+            for (int i = 4; i < 12; i++)
+            {
+                Assert.True(Directory.Exists(terminals[i]), terminals[i]);
+            }
+
+            Assert.True(Directory.Exists(lockedTerminal));
+            Assert.True(Directory.Exists(sibling));
+            Assert.True(Directory.Exists(otherTaskAttempt));
+            Assert.Equal(1, env.Store.OpenAttemptCount);
+            // The pre-open reconcile accounted all 12 seeded attempts at 7 bytes each (84); the
+            // three successfully pruned attempts had their bytes subtracted atomically with rename.
+            Assert.Equal(63, env.Store.ApproxTotalBytes);
+        }
+
+        // A crash/blocked recursive delete leaves a `deleting-*` directory for a later sweep.
+        string crashLeftover = Path.Combine(taskDir, "deleting-crash-leftover");
+        Directory.CreateDirectory(crashLeftover);
+        Directory.SetLastWriteTimeUtc(crashLeftover, DateTime.UtcNow.AddHours(-48));
+
+        env.Store.RenameForDeletionBlockerForTests = null;
+        env.Store.Sweep(TimeSpan.FromHours(24));
+
+        Assert.False(Directory.Exists(crashLeftover));
+        Assert.True(Directory.Exists(blocked));
+        Assert.True(Directory.Exists(otherTaskAttempt));
+    }
+
+    [Fact]
+    public void OpenOrAdopt_RepeatedIdentityChurn_KeepsAttemptCountBounded()
+    {
+        using var env = new SpoolTestEnvironment(softLimitBytes: "0");
+        string taskDir = Path.Combine(env.SpoolDirectory, "k-task-1");
+
+        for (int i = 0; i < 20; i++)
+        {
+            PageSpoolAttempt attempt = env.Store.OpenOrAdopt(
+                SpoolTestEnvironment.Request(identity: $"identity-{i}")
+            );
+            env.Store.CloseAttempt(attempt, PageSpoolState.Committed);
+        }
+
+        // The prune plan is selected by the pre-scan before the previous open's attempt is marked
+        // Abandoned during the locked scan, so one recently abandoned attempt lags by one open; the
+        // steady bound is retained (8) + 1 lagging abandoned + the newly closed current attempt.
+        Assert.Equal(
+            PageSpoolStore.RetainedTerminalAttemptsPerTask + 2,
+            Directory.GetDirectories(taskDir, "attempt-*").Length
+        );
+    }
+
+    [Fact]
+    public void PruneTerminalAttempts_MixedNumericAndNonNumericNames_IsDeterministicTotalOrder()
+    {
+        using var env = new SpoolTestEnvironment(softLimitBytes: "0");
+        string taskDir = Path.Combine(env.SpoolDirectory, "k-task-1");
+        string[] names =
+        [
+            "attempt-100",
+            "attempt-99",
+            "attempt-50x",
+            "attempt-2",
+            "attempt-3",
+            "attempt-4",
+            "attempt-5",
+            "attempt-6",
+            "attempt-7",
+            "attempt-8",
+        ];
+        foreach (string name in names)
+        {
+            SeedAttempt(taskDir, name, "Abandoned", DateTime.UtcNow);
+        }
+
+        var candidates = env.Store.PreparePruneCandidates(taskDir);
+        Assert.Equal(2, candidates.Count);
+        var renamed = new List<string>();
+        using (PageSpoolRootLock.Acquire(env.SpoolDirectory))
+        {
+            env.Store.PruneTerminalAttempts(candidates, renamed);
+        }
+
+        // Numeric names sort ahead of non-numeric ones and descending; the oldest two are pruned.
+        Assert.Equal(2, renamed.Count);
+        Assert.False(Directory.Exists(Path.Combine(taskDir, "attempt-2")));
+        Assert.False(Directory.Exists(Path.Combine(taskDir, "attempt-50x")));
+        foreach (string kept in new[] { "100", "99", "8", "7", "6", "5", "4", "3" })
+        {
+            Assert.True(Directory.Exists(Path.Combine(taskDir, $"attempt-{kept}")), kept);
+        }
+    }
+
+    [Fact]
+    public void PruneTerminalAttempts_SkipsNonAttemptCandidateNames()
+    {
+        using var env = new SpoolTestEnvironment(softLimitBytes: "0");
+        string taskDir = Path.Combine(env.SpoolDirectory, "k-task-1");
+        string quarantineSibling = SeedAttempt(
+            taskDir,
+            "quarantine-sibling",
+            "Abandoned",
+            DateTime.UtcNow,
+            pageBytes: 9
+        );
+        string plainSibling = SeedAttempt(
+            taskDir,
+            "sibling-dir",
+            "Published",
+            DateTime.UtcNow,
+            pageBytes: 7
+        );
+        var candidates = new List<PageSpoolStore.PruneCandidate>
+        {
+            new(quarantineSibling, 9, PageSpoolStore.CaptureSentinels(quarantineSibling)),
+            new(plainSibling, 7, PageSpoolStore.CaptureSentinels(plainSibling)),
+        };
+
+        var renamed = new List<string>();
+        using (PageSpoolRootLock.Acquire(env.SpoolDirectory))
+        {
+            env.Store.PruneTerminalAttempts(candidates, renamed);
+        }
+
+        Assert.Empty(renamed);
+        Assert.True(Directory.Exists(quarantineSibling));
+        Assert.Equal("Abandoned", File.ReadAllText(Path.Combine(quarantineSibling, "STATE")));
+        Assert.True(File.Exists(Path.Combine(quarantineSibling, "pages", "page_00000000.bin")));
+        Assert.True(Directory.Exists(plainSibling));
+        Assert.Equal("Published", File.ReadAllText(Path.Combine(plainSibling, "STATE")));
+    }
+
+    [Fact]
+    public void OpenOrAdopt_LargeTerminalBacklog_InspectsBytesOutsideRootLockAndPrunesBoundedBatch()
+    {
+        using var env = new SpoolTestEnvironment(softLimitBytes: "0");
+        string taskDir = Path.Combine(env.SpoolDirectory, "k-task-1");
+        const int seededCount = 40;
+        const int pageBytes = 5;
+        var seeded = new List<string>();
+        for (int i = 0; i < seededCount; i++)
+        {
+            seeded.Add(
+                SeedAttempt(
+                    taskDir,
+                    $"attempt-{1000 + i:D18}",
+                    "Abandoned",
+                    DateTime.UtcNow,
+                    pageBytes: pageBytes
+                )
+            );
+        }
+
+        long reconciledBeforePrune = seededCount * pageBytes;
+        using var entered = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+        env.Store.BeforePruneByteInspectionForTests = () =>
+        {
+            entered.Set();
+            Assert.True(
+                release.Wait(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken)
+            );
+        };
+
+        PageSpoolAttempt? opened = null;
+        Exception? openError = null;
+        var opener = new Thread(() =>
+        {
+            try
+            {
+                opened = env.Store.OpenOrAdopt(SpoolTestEnvironment.Request());
+            }
+            catch (Exception ex)
+            {
+                openError = ex;
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "open-large-backlog",
+        };
+
+        try
+        {
+            opener.Start();
+            Assert.True(
+                entered.Wait(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken),
+                "Prune byte-inspection pause seam was not reached."
+            );
+
+            // Page-byte enumeration happens outside the root lock: the lock is free and no rename
+            // or accounting adjustment has happened yet.
+            using (PageSpoolRootLock.Acquire(env.SpoolDirectory, TimeSpan.FromSeconds(1)))
+            {
+                Assert.Equal(reconciledBeforePrune, env.Store.ApproxTotalBytes);
+                Assert.Empty(Directory.GetDirectories(taskDir, "deleting-*"));
+            }
+        }
+        finally
+        {
+            release.Set();
+            Assert.True(opener.Join(TimeSpan.FromSeconds(10)));
+            env.Store.BeforePruneByteInspectionForTests = null;
+        }
+
+        Assert.Null(openError);
+        Assert.NotNull(opened);
+        Assert.False(opened!.Adopted);
+
+        int pruned = PageSpoolStore.MaxPrunedTerminalAttemptsPerOpen;
+        Assert.Equal(reconciledBeforePrune - pruned * pageBytes, env.Store.ApproxTotalBytes);
+        for (int i = 0; i < pruned; i++)
+        {
+            Assert.False(Directory.Exists(seeded[i]), seeded[i]);
+        }
+
+        for (int i = pruned; i < seededCount; i++)
+        {
+            Assert.True(Directory.Exists(seeded[i]), seeded[i]);
+        }
+
+        Assert.Equal(
+            seededCount - pruned + 1,
+            Directory.GetDirectories(taskDir, "attempt-*").Length
+        );
+    }
+
+    [Fact]
+    public void OpenOrAdopt_PruneAccountingAtomicWithRename_ConcurrentSweepDoesNotDoubleSubtract()
+    {
+        using var env = new SpoolTestEnvironment(softLimitBytes: "0");
+        string taskDir = Path.Combine(env.SpoolDirectory, "k-task-1");
+        var seeded = new List<string>();
+        for (int i = 0; i < 10; i++)
+        {
+            seeded.Add(
+                SeedAttempt(
+                    taskDir,
+                    $"attempt-{3000 + i:D18}",
+                    "Abandoned",
+                    DateTime.UtcNow,
+                    pageBytes: 5
+                )
+            );
+        }
+
+        using var entered = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+        env.Store.BeforePruneCleanupForTests = () =>
+        {
+            entered.Set();
+            Assert.True(
+                release.Wait(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken)
+            );
+        };
+
+        PageSpoolAttempt? opened = null;
+        Exception? openError = null;
+        var opener = new Thread(() =>
+        {
+            try
+            {
+                opened = env.Store.OpenOrAdopt(SpoolTestEnvironment.Request());
+            }
+            catch (Exception ex)
+            {
+                openError = ex;
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "open-prune-sweep-race",
+        };
+
+        try
+        {
+            opener.Start();
+            Assert.True(
+                entered.Wait(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken),
+                "Prune cleanup pause seam was not reached."
+            );
+
+            // The rename and its byte subtraction already happened atomically under the root lock.
+            Assert.Equal(40, env.Store.ApproxTotalBytes);
+            Assert.Equal(2, Directory.GetDirectories(taskDir, "deleting-*").Length);
+
+            // A sweep reconciling while the renamed directories are still awaiting recursive delete
+            // must not count them (already subtracted) nor let the later delete subtract them again.
+            PageSpoolSweepResult sweep = env.Store.Sweep(TimeSpan.FromHours(24));
+            Assert.Equal(40, sweep.RemainingBytes);
+            Assert.Equal(40, env.Store.ApproxTotalBytes);
+        }
+        finally
+        {
+            release.Set();
+            Assert.True(opener.Join(TimeSpan.FromSeconds(10)));
+            env.Store.BeforePruneCleanupForTests = null;
+        }
+
+        Assert.Null(openError);
+        Assert.NotNull(opened);
+        Assert.False(opened!.Adopted);
+        Assert.Equal(40, env.Store.ApproxTotalBytes);
+        Assert.Empty(Directory.GetDirectories(taskDir, "deleting-*"));
+        Assert.Equal(9, Directory.GetDirectories(taskDir, "attempt-*").Length);
+    }
+
+    [Fact]
+    public void OpenOrAdopt_PruneClampsAccountingWhenAnotherStoreCountedTheBytes()
+    {
+        using var env = new SpoolTestEnvironment(softLimitBytes: "0");
+        PageSpoolAttempt anchor = env.Store.OpenOrAdopt(
+            SpoolTestEnvironment.Request(taskKey: "anchor")
+        );
+        string taskDir = Path.Combine(env.SpoolDirectory, "k-task-1");
+        for (int i = 0; i < 10; i++)
+        {
+            SeedAttempt(
+                taskDir,
+                $"attempt-{4000 + i:D18}",
+                "Abandoned",
+                DateTime.UtcNow,
+                pageBytes: 5
+            );
+        }
+
+        // Another store reconciles and counts all 50 bytes.
+        PageSpoolStore other = env.NewStore("0");
+        PageSpoolSweepResult otherSweep = other.Sweep(TimeSpan.FromHours(24));
+        Assert.Equal(50, otherSweep.RemainingBytes);
+        Assert.Equal(50, other.ApproxTotalBytes);
+
+        // This store never counted those attempts (its reconciled baseline was 0): pruning must
+        // clamp at zero instead of going negative.
+        PageSpoolAttempt opened = env.Store.OpenOrAdopt(
+            SpoolTestEnvironment.Request(taskKey: "task-1")
+        );
+        Assert.False(opened.Adopted);
+        Assert.Equal(0, env.Store.ApproxTotalBytes);
+        Assert.Equal(9, Directory.GetDirectories(taskDir, "attempt-*").Length);
+
+        // The other store's next reconcile sees the remaining 8 attempts (40 bytes).
+        PageSpoolSweepResult after = other.Sweep(TimeSpan.FromHours(24));
+        Assert.Equal(40, after.RemainingBytes);
+        Assert.Equal(40, other.ApproxTotalBytes);
+        Assert.True(Directory.Exists(anchor.Directory));
+    }
+
+    [Fact]
+    public void OpenOrAdopt_QuarantineAndPrune_DoNotCreateMissingAttemptLock()
+    {
+        using var env = new SpoolTestEnvironment(softLimitBytes: "0");
+        string taskDir = Path.Combine(env.SpoolDirectory, "k-task-1");
+
+        // Quarantine path: a non-terminal attempt with a corrupt manifest and no lock file.
+        string corrupt = Path.Combine(taskDir, "attempt-1");
+        Directory.CreateDirectory(Path.Combine(corrupt, "pages"));
+        File.WriteAllText(Path.Combine(corrupt, "manifest.json"), "{ not json");
+        File.WriteAllText(Path.Combine(corrupt, "STATE"), "Active");
+
+        PageSpoolAttempt opened = env.Store.OpenOrAdopt(SpoolTestEnvironment.Request());
+
+        Assert.False(opened.Adopted);
+        Assert.False(Directory.Exists(corrupt));
+        string quarantineDir = Assert.Single(Directory.GetDirectories(taskDir, "quarantine-*"));
+        Assert.False(File.Exists(Path.Combine(quarantineDir, "attempt.lock")));
+
+        // Prune path: terminal attempts with no lock file must not gain one from the probe.
+        var terminals = new List<string>();
+        for (int i = 0; i < 10; i++)
+        {
+            string attemptDir = SeedAttempt(
+                taskDir,
+                $"attempt-{2000 + i:D18}",
+                "Abandoned",
+                DateTime.UtcNow
+            );
+            Assert.False(File.Exists(Path.Combine(attemptDir, "attempt.lock")));
+            terminals.Add(attemptDir);
+        }
+
+        var candidates = env.Store.PreparePruneCandidates(taskDir);
+        Assert.Equal(2, candidates.Count);
+        var renamed = new List<string>();
+        using (PageSpoolRootLock.Acquire(env.SpoolDirectory))
+        {
+            env.Store.PruneTerminalAttempts(candidates, renamed);
+        }
+
+        Assert.Equal(2, renamed.Count);
+        foreach (string target in renamed)
+        {
+            Assert.False(File.Exists(Path.Combine(target, "attempt.lock")));
+        }
+
+        foreach (string kept in terminals.Skip(renamed.Count))
+        {
+            Assert.False(File.Exists(Path.Combine(kept, "attempt.lock")));
+        }
+    }
+
+    [Fact]
+    public void ReadState_UnreadableFile_TreatedAsActive()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Skip("Unix file mode is required.");
+            return;
+        }
+
+        Assert.SkipWhen(
+            Environment.UserName == "root",
+            "root can read mode-000 files regardless of permissions."
+        );
+        using var env = new SpoolTestEnvironment(softLimitBytes: "0");
+        string taskDir = Path.Combine(env.SpoolDirectory, "k-task-1");
+        string attemptDir = Path.Combine(taskDir, "attempt-1");
+        Directory.CreateDirectory(Path.Combine(attemptDir, "pages"));
+        WriteManifest(attemptDir, schemaVersion: 1);
+        string statePath = Path.Combine(attemptDir, "STATE");
+        File.WriteAllText(statePath, "Published");
+        File.SetUnixFileMode(statePath, UnixFileMode.None);
+
+        try
+        {
+            PageSpoolAttempt opened = env.Store.OpenOrAdopt(SpoolTestEnvironment.Request());
+
+            // If the unreadable STATE were not treated conservatively as Active, the attempt would
+            // have been skipped as terminal and a fresh attempt created instead of adopting it.
+            Assert.True(opened.Adopted);
+            Assert.Equal(attemptDir, opened.Directory);
+            Assert.Equal("Active", File.ReadAllText(statePath).Trim());
+        }
+        finally
+        {
+            if (File.Exists(statePath))
+            {
+                File.SetUnixFileMode(statePath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            }
+        }
+    }
+
+    [Fact]
     public void OpenOrAdopt_UnsafeTaskKey_IsHashedIntoOnePathComponent()
     {
         using var env = new SpoolTestEnvironment();
@@ -741,6 +1437,35 @@ public class PageSpoolStoreTests
                 .Select(attempt => attempt!.Directory)
                 .Distinct()
         );
+    }
+
+    private static string SeedAttempt(
+        string taskDir,
+        string name,
+        string? state,
+        DateTime touchedUtc,
+        int pageBytes = 0
+    )
+    {
+        string attemptDir = Path.Combine(taskDir, name);
+        string pagesDir = Path.Combine(attemptDir, "pages");
+        Directory.CreateDirectory(pagesDir);
+        if (state is not null)
+        {
+            File.WriteAllText(Path.Combine(attemptDir, "STATE"), state);
+            File.SetLastWriteTimeUtc(Path.Combine(attemptDir, "STATE"), touchedUtc);
+        }
+
+        if (pageBytes > 0)
+        {
+            string page = Path.Combine(pagesDir, "page_00000000.bin");
+            File.WriteAllBytes(page, new byte[pageBytes]);
+            File.SetLastWriteTimeUtc(page, touchedUtc);
+        }
+
+        Directory.SetLastWriteTimeUtc(pagesDir, touchedUtc);
+        Directory.SetLastWriteTimeUtc(attemptDir, touchedUtc);
+        return attemptDir;
     }
 
     private static string WriteTemp(

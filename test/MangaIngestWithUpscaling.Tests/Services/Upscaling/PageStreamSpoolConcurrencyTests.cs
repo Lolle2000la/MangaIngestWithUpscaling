@@ -350,12 +350,13 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
 
             try
             {
-                // 25 iterations per churner is still 200 identity changes — plenty to replace the
-                // session many times and exercise the race — without the O(n^2) scan volume 800
-                // abandoned attempts produce: OpenOrAdopt scans every attempt under the exclusive
-                // root lock, so the original 100-iteration count made the test itself spend ~9 s
-                // and occasionally exceeded PageSpoolRootLock's 10 s timeout under full-suite load.
-                for (int iteration = 0; iteration < 25; iteration++)
+                // 100 iterations per churner is 800 identity changes — plenty to replace the session
+                // many times and exercise the race. It used to be lowered to 25 because OpenOrAdopt
+                // scanned every abandoned attempt under the exclusive root lock (O(n^2) per open,
+                // ~9 s and occasional 10 s lock timeouts under load); fresh creation now prunes
+                // terminal attempts to a small retained cap, so the scan stays bounded and the
+                // 100-iteration run measures ~2.1 s isolated here.
+                for (int iteration = 0; iteration < 100; iteration++)
                 {
                     // Alternating per iteration, so the identity keeps changing under the writers.
                     string identity = identities[(worker + iteration) % identities.Length];
@@ -432,9 +433,16 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
                         string path = current.PagePath(index);
                         if (!File.Exists(path))
                         {
-                            violations.Add(
-                                $"page {index} is recorded as completed but has no file (identity {current.Identity})"
-                            );
+                            // A replaced session's attempt can be closed and pruned by a concurrent
+                            // identity change while the checker is between sampling the session and
+                            // reading its pages; a still-open session must never lose a page file.
+                            if (!current.Finalized && !current.Attempt.Closed)
+                            {
+                                violations.Add(
+                                    $"page {index} is recorded as completed but has no file (identity {current.Identity})"
+                                );
+                            }
+
                             continue;
                         }
 

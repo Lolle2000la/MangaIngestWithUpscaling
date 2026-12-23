@@ -293,7 +293,8 @@ public class AvifGpuTilerTests : IDisposable
     public void SingleTileRunsTheWholePageAsOneTile()
     {
         FakeAccumulator accumulator = new();
-        AvifGpuNative.BackendOverride.Value = new FakeBackend(accumulator);
+        FakeBackend backend = new(accumulator);
+        AvifGpuNative.BackendOverride.Value = backend;
 
         AvifGpuTiler.RunGpu(
             NewRgb(100, 80),
@@ -308,12 +309,70 @@ public class AvifGpuTilerTests : IDisposable
             tileRun: NoopTileRun
         );
 
+        // The descriptor carries the page size and the uniform padded shape: a single tile has no
+        // neighbour to overlap, so the 100x80 page becomes 128x128 by alignment only.
+        AvifGpuAccDescriptor descriptor = Assert.Single(backend.Descriptors);
+        Assert.Equal(200, descriptor.PageWidth);
+        Assert.Equal(160, descriptor.PageHeight);
+        Assert.Equal(128, descriptor.TensorWidth);
+        Assert.Equal(128, descriptor.TensorHeight);
+
         // tile_out is the page itself; the tensor is the uniform padded shape scaled; no pads.
         Assert.Equal(
-            new AddTileCall(200, 160, 384, 256, 0, 0, 0, 0, true),
+            new AddTileCall(200, 160, 256, 256, 0, 0, 0, 0, true),
             Assert.Single(accumulator.AddTileCalls)
         );
         Assert.Equal((80, true, true, true), accumulator.LastFinishEncode);
+    }
+
+    [Fact]
+    public void TwoColumnOneRowGridPinsPerAxisDescriptorAndTileGeometry()
+    {
+        // 200x100 page at a 100 px bound: two columns, one row, 100x100 tiles. The horizontal axis
+        // has one neighbour per tile (100 + 16 -> 128); the vertical axis has none (100 -> 128).
+        // The old fixed 2*overlap would have rounded both axes to 192, so the descriptor and tile
+        // geometry pin the per-axis padding through the whole GPU path.
+        FakeAccumulator accumulator = new();
+        FakeBackend backend = new(accumulator);
+        AvifGpuNative.BackendOverride.Value = backend;
+        List<(int OutputTensorH, int OutputTensorW, int DeviceId)> runs = [];
+        AvifGpuTileRun tileRun = (_, _, _, h, w, deviceId, _) => runs.Add((h, w, deviceId));
+
+        AvifGpuTiler.RunGpu(
+            NewRgb(200, 100),
+            width: 200,
+            height: 100,
+            scale: 2,
+            session: _session,
+            split: OnnxTiler.TileSplit.For(200, 100, 100),
+            deviceId: 1,
+            encode: new AvifGpuEncodeOptions(75, false, true),
+            cancellationToken: TestContext.Current.CancellationToken,
+            tileRun: tileRun
+        );
+
+        AvifGpuAccDescriptor descriptor = Assert.Single(backend.Descriptors);
+        Assert.Equal(400, descriptor.PageWidth);
+        Assert.Equal(200, descriptor.PageHeight);
+        Assert.Equal(128, descriptor.TensorWidth);
+        Assert.Equal(128, descriptor.TensorHeight);
+
+        Assert.Equal(2, runs.Count);
+        Assert.All(runs, run =>
+        {
+            Assert.Equal(256, run.OutputTensorH);
+            Assert.Equal(256, run.OutputTensorW);
+            Assert.Equal(1, run.DeviceId);
+        });
+
+        Assert.Equal(
+            new[]
+            {
+                new AddTileCall(232, 200, 256, 256, 0, 32, 0, 0, false),
+                new AddTileCall(232, 200, 256, 256, 32, 0, 0, 0, true),
+            },
+            accumulator.AddTileCalls
+        );
     }
 
     [Fact]

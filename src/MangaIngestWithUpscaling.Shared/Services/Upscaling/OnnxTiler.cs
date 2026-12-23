@@ -775,9 +775,10 @@ public static class OnnxTiler
     /// <summary>
     /// Estimates peak device memory for upscaling a region of <paramref name="width"/> x
     /// <paramref name="height"/> pixels: model weights plus the activation working set of a single
-    /// inference, rounded up to the tiler's uniform-tensor alignment. Edges of tiles carry
-    /// <see cref="DefaultTilePad"/> overlap on each side, which <paramref name="includeTilePadding"/>
-    /// accounts for.
+    /// inference, with each axis rounded up to the tiler's uniform-tensor alignment. A single-tile
+    /// region has no neighbour to overlap, so it carries no overlap padding; set
+    /// <paramref name="includeTilePadding"/> to account for the worst-case interior tile of a larger
+    /// grid, which is overlapped on both sides (<c>2 * DefaultTilePad</c> per axis).
     /// </summary>
     public static long EstimatePeakMemoryBytes(
         int width,
@@ -786,7 +787,7 @@ public static class OnnxTiler
         string modelNameOrPath,
         long modelSizeBytes = 0,
         bool isFp16 = false,
-        bool includeTilePadding = true
+        bool includeTilePadding = false
     )
     {
         long weights = EstimateModelBytes(modelNameOrPath, modelSizeBytes);
@@ -839,7 +840,8 @@ public static class OnnxTiler
 
         /// <summary>
         /// Pixels a single tile of this split is really inferred at: the tile plus
-        /// <see cref="DefaultTilePad"/> overlap on every side, rounded up to the tensor alignment.
+        /// <see cref="DefaultTilePad"/> overlap only on the sides that have a neighbour, rounded up
+        /// to the tensor alignment.
         /// </summary>
         public long PaddedTilePixels
         {
@@ -862,6 +864,19 @@ public static class OnnxTiler
     /// and throw away everything between the page edge and the tile edge as reflection padding — an
     /// 800 px wide page inferred as a 1600 px tile pays double for the same output.
     /// </para>
+    /// <para>
+    /// Overlap is counted per axis by the number of neighbours a tile can have on that axis: a
+    /// single-column grid has no horizontal neighbour (0 px), a two-column grid has at most one per
+    /// tile (<paramref name="overlap"/> px), and three or more columns have an interior tile with
+    /// two (<c>2 * overlap</c> px). The same applies to rows/vertical. The old fixed
+    /// <c>2 * overlap</c> on every axis over-allocated the tensor for single-row and single-column
+    /// grids, which are the common case for manga pages. Only this tensor padding changes: the
+    /// per-tile job geometry and the overlap handed to the blenders stay at
+    /// <see cref="DefaultTilePad"/> on every edge adjacent to another tile, so seam blending is
+    /// untouched. A split produced by <see cref="TileSplit.For"/>
+    /// always covers its page, so this per-axis bound is exact for its jobs; the page-aware overload
+    /// also accounts for the actual tile jobs of an arbitrary split.
+    /// </para>
     /// </summary>
     /// <param name="overlap">
     /// The per-side overlap the tiling path will actually use. It defaults to
@@ -873,11 +888,114 @@ public static class OnnxTiler
     public static (int Width, int Height) UniformTileTensorShape(
         TileSplit split,
         int overlap = DefaultTilePad
-    ) =>
-        (
-            Math.Max(TileAlignment, ((split.TileWidth + 2 * overlap + 63) / 64) * 64),
-            Math.Max(TileAlignment, ((split.TileHeight + 2 * overlap + 63) / 64) * 64)
+    )
+    {
+        int horizontalPad = AxisTileOverlapPadding(split.Columns, overlap);
+        int verticalPad = AxisTileOverlapPadding(split.Rows, overlap);
+        return (
+            Math.Max(
+                TileAlignment,
+                ((split.TileWidth + horizontalPad + TileAlignment - 1) / TileAlignment)
+                    * TileAlignment
+            ),
+            Math.Max(
+                TileAlignment,
+                ((split.TileHeight + verticalPad + TileAlignment - 1) / TileAlignment)
+                    * TileAlignment
+            )
         );
+    }
+
+    /// <summary>
+    /// The uniform tensor shape for <paramref name="split"/> over a page of
+    /// <paramref name="pageWidth"/> x <paramref name="pageHeight"/> pixels.
+    /// <para>
+    /// For a split produced by <see cref="TileSplit.For"/> this is identical to
+    /// <see cref="UniformTileTensorShape(TileSplit, int)"/>. It mirrors the tilers' job geometry for
+    /// an arbitrary split: a 1x1 grid is the whole page as one crop regardless of the split's
+    /// tile dimensions (both tilers special-case it with zero padding), and any other grid whose
+    /// tile sizes do not cover the page can carry overlap on both sides of an edge tile. The
+    /// actual per-tile padded crops are bounded, so the returned tensor is at least as large as
+    /// every crop the tiler really extracts, even for a degenerate split.
+    /// </para>
+    /// </summary>
+    public static (int Width, int Height) UniformTileTensorShape(
+        TileSplit split,
+        int pageWidth,
+        int pageHeight,
+        int overlap = DefaultTilePad
+    )
+    {
+        // Both tilers treat a grid of at most one tile as the whole page crop (no padding on
+        // either axis), ignoring the split's tile dimensions. Mirror that exactly rather than
+        // bounding TileWidth/TileHeight, which can be smaller than the page for an arbitrary split.
+        if (split.Columns <= 1 && split.Rows <= 1)
+        {
+            return (AlignedTileDimension(pageWidth), AlignedTileDimension(pageHeight));
+        }
+
+        (int width, int height) = UniformTileTensorShape(split, overlap);
+        int maxPaddedWidth = MaxPaddedTileExtent(
+            pageWidth,
+            split.Columns,
+            split.TileWidth,
+            overlap
+        );
+        int maxPaddedHeight = MaxPaddedTileExtent(
+            pageHeight,
+            split.Rows,
+            split.TileHeight,
+            overlap
+        );
+        return (
+            Math.Max(width, AlignedTileDimension(maxPaddedWidth)),
+            Math.Max(height, AlignedTileDimension(maxPaddedHeight))
+        );
+    }
+
+    /// <summary>
+    /// Overlap a tile can carry on one side of a grid of <paramref name="tileCount"/> tiles along
+    /// one axis: none for a single tile (no neighbour), one side for two tiles, both sides for a
+    /// grid with an interior tile; the latter two are capped by the per-side
+    /// <paramref name="overlap"/>.
+    /// </summary>
+    private static int AxisTileOverlapPadding(int tileCount, int overlap)
+    {
+        if (overlap <= 0 || tileCount <= 1)
+        {
+            return 0;
+        }
+
+        return tileCount == 2 ? overlap : 2 * overlap;
+    }
+
+    /// <summary>
+    /// The largest padded extent the tiler can produce for one tile along an axis of
+    /// <paramref name="extent"/> pixels split into <paramref name="tileCount"/> tiles of
+    /// <paramref name="tileSize"/> pixels. Mirrors the job math in <c>AutoSplit</c> and
+    /// <c>AvifGpuTiler.BuildTileJobs</c>, where each tile's crop is clamped to the page at both
+    /// edges, so an arbitrary split whose grid does not cover the page is still bounded exactly.
+    /// </summary>
+    private static int MaxPaddedTileExtent(int extent, int tileCount, int tileSize, int overlap)
+    {
+        if (tileCount <= 0 || extent <= 0)
+        {
+            return 0;
+        }
+
+        int maxOverlap = Math.Max(0, overlap);
+        int max = 0;
+        for (int i = 0; i < tileCount; i++)
+        {
+            int tileStart = i * tileSize;
+            int tile = Math.Min(tileSize, extent - tileStart);
+            int padStart = Math.Min(Math.Max(0, tileStart), maxOverlap);
+            int padEnd = Math.Min(Math.Max(0, extent - (tileStart + tile)), maxOverlap);
+            max = Math.Max(max, Math.Max(0, tile) + padStart + padEnd);
+        }
+
+        return max;
+    }
 
     /// <summary>
     /// The two device-specific factors the planner uses: how many times the analytic working set the
@@ -2216,8 +2334,17 @@ public static class OnnxTiler
 
         // One uniform tensor shape for every tile keeps ONNX Runtime (WebGPU / Dawn EP) from
         // re-allocating per tile and accumulating arena memory in Vulkan VRAM/GTT. It follows the
-        // tiles this grid produces, so nothing is inferred that the page does not contain.
-        (int uniformTargetW, int uniformTargetH) = UniformTileTensorShape(split, overlap);
+        // tiles this grid produces, so nothing is inferred that the page does not contain. Only the
+        // tensor padding for absent neighbours is reduced; the tile jobs below keep the full overlap
+        // on every edge that borders another tile, so blending seams are unchanged. The page dims
+        // are passed too so a split that does not cover the page cannot under-allocate the tensor
+        // below a tile's real padded crop.
+        (int uniformTargetW, int uniformTargetH) = UniformTileTensorShape(
+            split,
+            width,
+            height,
+            overlap
+        );
 
         if (tileCountX <= 1 && tileCountY <= 1)
         {

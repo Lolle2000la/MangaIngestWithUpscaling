@@ -68,6 +68,24 @@ public class UpscalerConfigValidatorTests
     }
 
     [Fact]
+    public void CudaPreferNhwc_DefaultsToTrueAndBothValuesValidate()
+    {
+        // A bool needs no range validation, but the default is part of the contract: enabled by
+        // default for the measured speed/VRAM win, and explicitly disabling it is valid.
+        var validator = new UpscalerConfigValidator();
+
+        Assert.True(new UpscalerConfig().CudaPreferNhwc);
+        Assert.Equal(
+            ValidateOptionsResult.Success,
+            validator.Validate(null, new UpscalerConfig { CudaPreferNhwc = true })
+        );
+        Assert.Equal(
+            ValidateOptionsResult.Success,
+            validator.Validate(null, new UpscalerConfig { CudaPreferNhwc = false })
+        );
+    }
+
+    [Fact]
     public void ValidateResult_SucceedsForValidAndUnsetSettings()
     {
         var validator = new UpscalerConfigValidator();

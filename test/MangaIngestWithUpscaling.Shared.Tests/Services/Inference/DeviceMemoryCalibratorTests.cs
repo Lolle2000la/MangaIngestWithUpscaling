@@ -70,6 +70,22 @@ public class DeviceMemoryCalibratorTests
     }
 
     [Fact]
+    public void Fingerprint_FollowsCudaPreferNhwc()
+    {
+        // The CUDA NHWC preference changes the measured memory footprint (~30% lower peaks on an
+        // RTX 5070 Ti) and decoded pixels, so a calibration or observed-peak verdict recorded
+        // under one value must not be reused for the other.
+        string enabled = CreateCalibrator(new UpscalerConfig { CudaPreferNhwc = true })
+            .BuildFingerprint(0);
+        string disabled = CreateCalibrator(new UpscalerConfig { CudaPreferNhwc = false })
+            .BuildFingerprint(0);
+
+        Assert.NotEqual(enabled, disabled);
+        Assert.Contains("prefer_nhwc=1", enabled, StringComparison.Ordinal);
+        Assert.Contains("prefer_nhwc=0", disabled, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task GetOrCalibrate_WithoutModelsDirectory_ReturnsNull()
     {
         DeviceMemoryCalibrator calibrator = CreateCalibrator();
@@ -666,16 +682,20 @@ public class DeviceMemoryCalibratorTests
         foreach (
             var profile in new[]
             {
+                // Both fields are out of range: a valid reservation of 0 is honoured by design (the
+                // calibrator writes 0 when a model's session lives inside its activation footprint),
+                // so leaving it in range would legitimately let a different grid fit once the
+                // neighbour-only padding changed the plan boundary.
                 new DeviceMemoryProfile
                 {
                     ActivationScale = 0,
-                    SessionReservationBytes = 0,
+                    SessionReservationBytes = -1,
                     DeviceWideMeasured = true,
                 },
                 new DeviceMemoryProfile
                 {
                     ActivationScale = -3,
-                    SessionReservationBytes = 1,
+                    SessionReservationBytes = 1L << 50,
                     DeviceWideMeasured = true,
                 },
                 new DeviceMemoryProfile

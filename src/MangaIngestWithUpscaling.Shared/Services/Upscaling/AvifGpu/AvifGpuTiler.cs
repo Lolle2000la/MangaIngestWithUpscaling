@@ -189,6 +189,8 @@ internal static class AvifGpuTiler
         IAvifGpuBackend backend = AvifGpuNative.ResolveBackend();
         (int uniformWidth, int uniformHeight) = OnnxTiler.UniformTileTensorShape(
             split,
+            width,
+            height,
             OnnxTiler.DefaultTilePad
         );
 

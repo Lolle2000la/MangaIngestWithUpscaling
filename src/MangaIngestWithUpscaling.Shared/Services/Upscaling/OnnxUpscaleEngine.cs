@@ -2680,7 +2680,8 @@ public class OnnxUpscaleEngine(
                                 // shape: the previous grid's arena is gone, so what the process grows
                                 // by is this grid's cost. A baseline taken before the release measures
                                 // the *difference* between two arenas instead. Measured on an RTX 5070
-                                // Ti, switching from 1216x576 to 1408x512 recorded 250 MB for a shape
+                                // Ti, switching from 1216x576 (under the earlier two-sided padding)
+                                // to 1408x512 recorded 250 MB for a shape
                                 // that had cost 8418 MB a quarter of an hour earlier — the arena being
                                 // freed was the larger one — and the same switch was recorded at 1952
                                 // and 2050 MB elsewhere. The band in the planner rejected those, so

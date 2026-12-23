@@ -314,7 +314,7 @@ public class OnnxUpscaleEngineMemoryRetryTests : IDisposable
             profile: profile
         );
         (int paddedWidth, int paddedHeight) = OnnxTiler.UniformTileTensorShape(first);
-        Assert.Equal((1216, 832), (paddedWidth, paddedHeight));
+        Assert.Equal((1152, 832), (paddedWidth, paddedHeight));
 
         engine.RecordTileShapeMemoryFailure(model, 4, true, paddedWidth, paddedHeight, budget);
 
@@ -357,7 +357,7 @@ public class OnnxUpscaleEngineMemoryRetryTests : IDisposable
             profile: profile
         );
         (int paddedWidth, int paddedHeight) = OnnxTiler.UniformTileTensorShape(first);
-        Assert.Equal((1216, 832), (paddedWidth, paddedHeight));
+        Assert.Equal((1152, 832), (paddedWidth, paddedHeight));
 
         engine.RecordTileShapeMemoryFailure(model, 4, true, paddedWidth, paddedHeight, budget);
         OnnxTiler.TileSplit replanned = engine.ReuseOrPlanTileSplit(

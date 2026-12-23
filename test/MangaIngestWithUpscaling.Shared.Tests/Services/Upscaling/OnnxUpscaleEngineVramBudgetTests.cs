@@ -396,7 +396,7 @@ public class OnnxUpscaleEngineVramBudgetTests : IDisposable
     {
         // The shape gate releases the previous grid's session before the page runs, so the baseline the
         // footprint is measured from has to be taken after that release. Measured on an RTX 5070 Ti,
-        // switching from 1216x576 to 1408x512 recorded 250 MB for a shape that had cost 8418 MB minutes
+        // switching from 1216x576 (under the earlier two-sided padding) to 1408x512 recorded 250 MB for a shape that had cost 8418 MB minutes
         // earlier, and the same switch recorded 1952 and 2050 MB elsewhere: the reading spanned both
         // arenas instead of this one. The planner's band rejected those, but they still reached the
         // store and the log — and a value inside the band would have sized a plan from it.

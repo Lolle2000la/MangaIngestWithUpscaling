@@ -11,7 +11,7 @@
 //                   row into the vertical page blender with the row's first
 //                   tile's vertical overlap; OnnxTiler.cs:2305-2488)
 //   - tile geometry: the AutoSplit job plan (OnnxTiler.cs:2214-2249) and
-//                   UniformTileTensorShape (OnnxTiler.cs:873-880)
+//                   UniformTileTensorShape (OnnxTiler.cs)
 //
 // Both sides consume the SAME synthetic tensors (a host copy feeds the
 // reference, an upload feeds the wrapper), so a byte-exact page comparison
@@ -326,11 +326,18 @@ static std::vector<TileJob> plan_jobs(int W, int H, int cols, int rows, int step
     return jobs;
 }
 
-// UniformTileTensorShape (OnnxTiler.cs:873-880): TileAlignment 64, rounded up
-// to multiples of 64, of the split's tile size + 2*overlap.
-static void uniform_shape(int step_w, int step_h, int overlap, int &uw, int &uh) {
-    uw = std::max(64, ((step_w + 2 * overlap + 63) / 64) * 64);
-    uh = std::max(64, ((step_h + 2 * overlap + 63) / 64) * 64);
+// UniformTileTensorShape (OnnxTiler.cs): per-axis neighbour-only overlap. A single row/column has
+// no neighbour on that axis (0 px), two has at most one per tile (overlap), three or more has an
+// interior tile with two (2*overlap). Rounded up to multiples of 64 (TileAlignment). Only the
+// uniform tensor padding drops absent-neighbour edges; plan_jobs and blending keep the full
+// overlap on every edge that borders another tile. This mirrors the split-only overload, which is
+// exact for covering splits (all parity cases use cols*step >= page and rows*step >= page); the
+// C# page-aware overload additionally bounds a non-covering split using W/H.
+static void uniform_shape(int cols, int rows, int step_w, int step_h, int overlap, int &uw, int &uh) {
+    const int pad_w = cols <= 1 ? 0 : (cols == 2 ? overlap : 2 * overlap);
+    const int pad_h = rows <= 1 ? 0 : (rows == 2 ? overlap : 2 * overlap);
+    uw = std::max(64, ((step_w + pad_w + 63) / 64) * 64);
+    uh = std::max(64, ((step_h + pad_h + 63) / 64) * 64);
 }
 
 // ---------------------------------------------------------------------------
@@ -457,7 +464,7 @@ static void fill_tensor(void *buf, size_t elems, int dtype, Rng &rng) {
 static void run_parity_case(int W, int H, int scale, int cols, int rows, int step_w, int step_h,
                             int overlap, int dtype, uint64_t seed, const char *name) {
     int uw, uh;
-    uniform_shape(step_w, step_h, overlap, uw, uh);
+    uniform_shape(cols, rows, step_w, step_h, overlap, uw, uh);
     const std::vector<TileJob> jobs = plan_jobs(W, H, cols, rows, step_w, step_h, overlap);
     const int out_w = W * scale, out_h = H * scale;
     const int tensor_w = uw * scale, tensor_h = uh * scale;

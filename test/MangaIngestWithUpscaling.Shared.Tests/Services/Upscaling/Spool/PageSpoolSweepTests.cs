@@ -341,6 +341,343 @@ public class PageSpoolSweepTests
         Assert.True(Directory.Exists(attemptDir));
     }
 
+    [Fact]
+    public void Sweep_LeavesAttemptLockBytesUntouchedAndTryAcquireStillWritesOwnerStamp()
+    {
+        using var env = new SpoolTestEnvironment(softLimitBytes: "0");
+        string attemptDir = MakeAttempt(
+            env.SpoolDirectory,
+            "task-a",
+            "attempt-1",
+            PageSpoolState.Interrupted,
+            DateTime.UtcNow
+        );
+        string lockPath = Path.Combine(attemptDir, "attempt.lock");
+        byte[] sentinel = "sentinel-owner-stamp\n"u8.ToArray();
+        File.WriteAllBytes(lockPath, sentinel);
+        DateTime lockTouched = DateTime.UtcNow.AddHours(-1);
+        File.SetLastWriteTimeUtc(lockPath, lockTouched);
+
+        env.Store.Sweep(TimeSpan.FromHours(24));
+
+        Assert.Equal(sentinel, File.ReadAllBytes(lockPath));
+        Assert.Equal(lockTouched, File.GetLastWriteTimeUtc(lockPath));
+
+        Assert.True(PageSpoolAttemptLock.TryProbe(attemptDir, out PageSpoolAttemptLock? probe));
+        Assert.NotNull(probe);
+        probe.Dispose();
+        Assert.Equal(sentinel, File.ReadAllBytes(lockPath));
+
+        PageSpoolAttemptLock? acquired = PageSpoolAttemptLock.TryAcquire(attemptDir);
+        Assert.NotNull(acquired);
+        acquired.Dispose();
+        string stamped = File.ReadAllText(lockPath);
+        Assert.Contains("pid=", stamped);
+        Assert.NotEqual("sentinel-owner-stamp\n", stamped);
+    }
+
+    [Fact]
+    public void Sweep_Phase2Pause_LetsAnAdoptAndCommitProceedAndRevalidationSkipsUpdatedAttempt()
+    {
+        using var env = new SpoolTestEnvironment(softLimitBytes: "0");
+        PageSpoolOpenRequest request = SpoolTestEnvironment.Request(taskKey: "task-a");
+        PageSpoolAttempt seeded = env.Store.OpenOrAdopt(request);
+        Assert.Equal(
+            PageSpoolCommitResult.Committed,
+            SpoolTestEnvironment.Commit(env.Store, seeded, 0, new byte[10])
+        );
+        env.Store.CloseAttempt(seeded, PageSpoolState.Interrupted);
+        AgeAttempt(seeded, DateTime.UtcNow.AddHours(-48));
+
+        using var entered = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+        env.Store.AfterSweepInspectionForTests = () =>
+        {
+            entered.Set();
+            Assert.True(
+                release.Wait(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken)
+            );
+        };
+
+        PageSpoolSweepResult? result = null;
+        Exception? sweepError = null;
+        var sweeper = new Thread(() =>
+        {
+            try
+            {
+                result = env.Store.Sweep(TimeSpan.FromHours(24));
+            }
+            catch (Exception ex)
+            {
+                sweepError = ex;
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "sweep-phase2-pause",
+        };
+
+        PageSpoolAttempt? adopted = null;
+        Exception? openError = null;
+        using var openDone = new ManualResetEventSlim(false);
+        var opener = new Thread(() =>
+        {
+            try
+            {
+                adopted = env.Store.OpenOrAdopt(request);
+            }
+            catch (Exception ex)
+            {
+                openError = ex;
+            }
+            finally
+            {
+                openDone.Set();
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "open-during-sweep",
+        };
+
+        bool openCompleted = false;
+        PageSpoolCommitResult? commitResult = null;
+        try
+        {
+            sweeper.Start();
+            Assert.True(
+                entered.Wait(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken),
+                "Sweep did not reach the phase-2 pause."
+            );
+
+            opener.Start();
+            openCompleted = openDone.Wait(
+                TimeSpan.FromSeconds(5),
+                TestContext.Current.CancellationToken
+            );
+            if (openCompleted && adopted is not null)
+            {
+                commitResult = SpoolTestEnvironment.Commit(env.Store, adopted, 1, new byte[25]);
+                env.Store.CloseAttempt(adopted, PageSpoolState.Interrupted);
+            }
+        }
+        finally
+        {
+            release.Set();
+            Assert.True(sweeper.Join(TimeSpan.FromSeconds(10)));
+            Assert.True(opener.Join(TimeSpan.FromSeconds(10)));
+            env.Store.AfterSweepInspectionForTests = null;
+        }
+
+        Assert.True(openCompleted, "OpenOrAdopt blocked behind the paused sweep's root lock.");
+        Assert.Null(openError);
+        Assert.NotNull(adopted);
+        Assert.True(adopted!.Adopted);
+        Assert.Equal(PageSpoolCommitResult.Committed, commitResult);
+        Assert.Null(sweepError);
+        Assert.NotNull(result);
+
+        // The attempt was adopted, updated and closed with fresh mtimes while the sweep was paused.
+        // Its sentinels changed, so the sweep must not reclaim it based on the stale inspection that
+        // saw it as an old Interrupted attempt.
+        Assert.Equal(0, result!.DeletedCount);
+        Assert.True(Directory.Exists(adopted.Directory));
+        Assert.Equal("Interrupted", File.ReadAllText(seeded.StatePath).Trim());
+        Assert.True(File.Exists(adopted.PagePath(1)));
+    }
+
+    [Fact]
+    public void Sweep_ConcurrentCommitDuringPause_IsNotLostFromAccounting()
+    {
+        using var env = new SpoolTestEnvironment(softLimitBytes: "0");
+        PageSpoolAttempt attempt = env.Store.OpenOrAdopt(SpoolTestEnvironment.Request());
+        Assert.Equal(
+            PageSpoolCommitResult.Committed,
+            SpoolTestEnvironment.Commit(env.Store, attempt, 0, new byte[40])
+        );
+        Assert.Equal(40, env.Store.ApproxTotalBytes);
+
+        using var entered = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+        env.Store.AfterSweepInspectionForTests = () =>
+        {
+            entered.Set();
+            Assert.True(
+                release.Wait(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken)
+            );
+        };
+
+        PageSpoolSweepResult? result = null;
+        Exception? sweepError = null;
+        var sweeper = new Thread(() =>
+        {
+            try
+            {
+                result = env.Store.Sweep(TimeSpan.FromHours(24));
+            }
+            catch (Exception ex)
+            {
+                sweepError = ex;
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "sweep-paused-accounting",
+        };
+
+        try
+        {
+            sweeper.Start();
+            Assert.True(
+                entered.Wait(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken),
+                "Sweep did not reach the phase-2 pause."
+            );
+            Assert.Equal(
+                PageSpoolCommitResult.Committed,
+                SpoolTestEnvironment.Commit(env.Store, attempt, 1, new byte[25])
+            );
+            Assert.Equal(65, env.Store.ApproxTotalBytes);
+        }
+        finally
+        {
+            release.Set();
+            Assert.True(sweeper.Join(TimeSpan.FromSeconds(10)));
+            env.Store.AfterSweepInspectionForTests = null;
+        }
+
+        Assert.Null(sweepError);
+        Assert.NotNull(result);
+        // The sweep's inspection snapshot saw only 40 bytes; the concurrent commit's 25 bytes must
+        // survive the sweep's accounting reconciliation.
+        Assert.Equal(65, env.Store.ApproxTotalBytes);
+        Assert.Equal(40, result!.ActiveBytes);
+        Assert.Equal(0, result.DeletedCount);
+    }
+
+    [Fact]
+    public void Sweep_AndProbe_DoNotCreateMissingLockOrStampFreshQuarantineDirectory()
+    {
+        using var env = new SpoolTestEnvironment(softLimitBytes: "0");
+        string attemptDir = MakeAttempt(
+            env.SpoolDirectory,
+            "task-a",
+            "attempt-1",
+            PageSpoolState.Interrupted,
+            DateTime.UtcNow
+        );
+        string lockPath = Path.Combine(attemptDir, "attempt.lock");
+        DateTime attemptMtime = Directory.GetLastWriteTimeUtc(attemptDir);
+        Assert.False(File.Exists(lockPath));
+
+        Assert.True(PageSpoolAttemptLock.TryProbe(attemptDir, out PageSpoolAttemptLock? probe));
+        Assert.Null(probe);
+        Assert.False(File.Exists(lockPath));
+
+        string taskDir = Path.GetDirectoryName(attemptDir)!;
+        string quarantineDir = MakeQuarantine(
+            taskDir,
+            "quarantine-fresh",
+            DateTime.UtcNow,
+            pageBytes: 1
+        );
+        string quarantineLock = Path.Combine(quarantineDir, "attempt.lock");
+        DateTime quarantineMtime = Directory.GetLastWriteTimeUtc(quarantineDir);
+        Assert.False(File.Exists(quarantineLock));
+
+        env.Store.Sweep(TimeSpan.FromHours(24));
+
+        Assert.False(File.Exists(lockPath));
+        Assert.Equal(attemptMtime, Directory.GetLastWriteTimeUtc(attemptDir));
+        Assert.False(File.Exists(quarantineLock));
+        Assert.Equal(quarantineMtime, Directory.GetLastWriteTimeUtc(quarantineDir));
+        Assert.True(Directory.Exists(quarantineDir));
+
+        // Real ownership acquisition still creates and stamps the lock file.
+        PageSpoolAttemptLock? acquired = PageSpoolAttemptLock.TryAcquire(attemptDir);
+        Assert.NotNull(acquired);
+        acquired.Dispose();
+        Assert.True(File.Exists(lockPath));
+        Assert.Contains("pid=", File.ReadAllText(lockPath));
+    }
+
+    [Fact]
+    public void Sweep_BaselineCapturedUnderSnapshotLock_InjectedAccountingDeltaSurvives()
+    {
+        using var env = new SpoolTestEnvironment(softLimitBytes: "0");
+        PageSpoolAttempt initial = env.Store.OpenOrAdopt(
+            SpoolTestEnvironment.Request(taskKey: "task-a")
+        );
+        Assert.Equal(0, env.Store.ApproxTotalBytes);
+
+        bool injected = false;
+        env.Store.AfterSweepBaselineForTests = () =>
+        {
+            // Simulates a commit on an attempt created after the snapshot but before any outside-lock
+            // baseline read (a commit does not take the root lock).
+            env.Store.InjectAccountingDeltaForTests(25);
+            injected = true;
+        };
+
+        try
+        {
+            PageSpoolSweepResult result = env.Store.Sweep(TimeSpan.FromHours(24));
+
+            Assert.True(injected);
+            // The snapshot saw only zero-byte task-a; the injected 25 bytes must survive. If the
+            // baseline moved outside the snapshot lock it would include the injection in the
+            // baseline version and the final reconcile would overwrite the total with 0.
+            Assert.Equal(0, result.RemainingBytes);
+            Assert.Equal(25, env.Store.ApproxTotalBytes);
+            Assert.True(Directory.Exists(initial.Directory));
+        }
+        finally
+        {
+            env.Store.AfterSweepBaselineForTests = null;
+        }
+    }
+
+    [Fact]
+    public void Sweep_NewAttemptCommittedAfterSnapshot_IsNotOverwrittenByReconciliation()
+    {
+        using var env = new SpoolTestEnvironment(softLimitBytes: "0");
+        PageSpoolAttempt initial = env.Store.OpenOrAdopt(
+            SpoolTestEnvironment.Request(taskKey: "task-a")
+        );
+        Assert.Equal(
+            PageSpoolCommitResult.Committed,
+            SpoolTestEnvironment.Commit(env.Store, initial, 0, new byte[10])
+        );
+        Assert.Equal(10, env.Store.ApproxTotalBytes);
+
+        PageSpoolAttempt? late = null;
+        PageSpoolCommitResult? lateCommit = null;
+        env.Store.AfterSweepSnapshotForTests = () =>
+        {
+            late = env.Store.OpenOrAdopt(SpoolTestEnvironment.Request(taskKey: "task-b"));
+            lateCommit = SpoolTestEnvironment.Commit(env.Store, late, 0, new byte[25]);
+        };
+
+        try
+        {
+            PageSpoolSweepResult result = env.Store.Sweep(TimeSpan.FromHours(24));
+
+            Assert.NotNull(late);
+            Assert.Equal(PageSpoolCommitResult.Committed, lateCommit);
+            Assert.True(Directory.Exists(late!.Directory));
+            Assert.Equal("Active", File.ReadAllText(late.StatePath).Trim());
+
+            // The Phase 1 snapshot saw only task-a (10 bytes); task-b was created and committed
+            // after the snapshot/baseline window. Its 25 bytes must survive reconciliation.
+            Assert.Equal(10, result.RemainingBytes);
+            Assert.Equal(35, env.Store.ApproxTotalBytes);
+            env.Store.CloseAttempt(late, PageSpoolState.Interrupted);
+        }
+        finally
+        {
+            env.Store.AfterSweepSnapshotForTests = null;
+        }
+    }
+
     private static void AgeAttempt(PageSpoolAttempt attempt, DateTime touchedUtc)
     {
         File.SetLastWriteTimeUtc(attempt.StatePath, touchedUtc);

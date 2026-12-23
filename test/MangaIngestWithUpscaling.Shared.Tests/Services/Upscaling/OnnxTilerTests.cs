@@ -2,6 +2,7 @@ using System.Reflection;
 using MangaIngestWithUpscaling.Shared.Services.GPU;
 using MangaIngestWithUpscaling.Shared.Services.Inference;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
+using MangaIngestWithUpscaling.Shared.Services.Upscaling.AvifGpu;
 using MangaIngestWithUpscaling.Shared.Tests.Infrastructure;
 using Microsoft.ML.OnnxRuntime;
 using Microsoft.ML.OnnxRuntime.Tensors;
@@ -404,6 +405,56 @@ public class OnnxTilerTests : IDisposable
         Assert.Equal(src, result);
     }
 
+    [Fact]
+    public void TileJobs_KeepAdjacentBlendOverlapAndSeamlessReconstruction()
+    {
+        const int width = 200;
+        const int height = 100;
+        const int overlap = OnnxTiler.DefaultTilePad;
+        byte[] src = CreateTestImage(width, height);
+        OnnxTiler.TileSplit split = OnnxTiler.TileSplit.For(width, height, 100);
+        Assert.Equal((2, 1), (split.Columns, split.Rows));
+        // Per-axis tensor shape: one-sided horizontal overlap, no vertical overlap.
+        Assert.Equal((128, 128), OnnxTiler.UniformTileTensorShape(split, width, height, overlap));
+
+        List<AvifGpuTileJob> jobs = AvifGpuTiler.BuildTileJobs(width, height, split, overlap);
+        Assert.Equal(2, jobs.Count);
+        // The adjacent seam still carries the full 16 px overlap on both sides: only padding for
+        // absent neighbours changed, not tile/job overlap or blending.
+        Assert.Equal(0, jobs[0].PadLeft);
+        Assert.Equal(16, jobs[0].PadRight);
+        Assert.Equal(16, jobs[1].PadLeft);
+        Assert.Equal(0, jobs[1].PadRight);
+        Assert.All(jobs, job =>
+        {
+            Assert.Equal(0, job.PadTop);
+            Assert.Equal(0, job.PadBottom);
+            Assert.Equal(116, job.PaddedW);
+            Assert.Equal(100, job.PaddedH);
+        });
+
+        var blender = new TileBlender(width, height, 3, BlendDirection.Horizontal);
+        foreach (AvifGpuTileJob job in jobs)
+        {
+            byte[] crop = OnnxTiler.ExtractCrop(
+                src,
+                width,
+                job.PaddedX,
+                job.PaddedY,
+                job.PaddedW,
+                job.PaddedH
+            );
+            blender.AddTile(
+                crop,
+                job.PaddedW,
+                job.PaddedH,
+                new TileOverlap(job.PadLeft, job.PadRight)
+            );
+        }
+
+        Assert.Equal(src, blender.GetResult());
+    }
+
     private static byte[] CreateTestImage(int width, int height)
     {
         byte[] img = new byte[width * height * 3];
@@ -608,6 +659,55 @@ public class OnnxTilerTests : IDisposable
             isFp16: true
         );
         Assert.InRange(span2xPeak, 8L * 1024 * 1024 * 1024, 12L * 1024 * 1024 * 1024);
+    }
+
+    [Fact]
+    public void EstimatePeakMemoryBytes_OnlyAddsTilePaddingWhenRequested()
+    {
+        const int width = 500;
+        const int height = 500;
+        const int scale = 4;
+        const string model = "4x_MangaJaNai_1600p_V1_ESRGAN_70k.onnx";
+        const long modelSize = 34L * 1024 * 1024;
+
+        // No padding by default: each axis aligns 500 -> 512. With tile padding: the worst-case
+        // interior tile has 2 * DefaultTilePad per axis, so 532 -> 576 each.
+        long expectedDefault =
+            OnnxTiler.EstimateModelBytes(model, modelSize)
+            + OnnxTiler.EstimateActivationBytes(512 * 512, scale, model, modelSize, isFp16: true);
+        long expectedPadded =
+            OnnxTiler.EstimateModelBytes(model, modelSize)
+            + OnnxTiler.EstimateActivationBytes(576 * 576, scale, model, modelSize, isFp16: true);
+
+        Assert.Equal(
+            expectedDefault,
+            OnnxTiler.EstimatePeakMemoryBytes(width, height, scale, model, modelSize, isFp16: true)
+        );
+        Assert.Equal(
+            expectedDefault,
+            OnnxTiler.EstimatePeakMemoryBytes(
+                width,
+                height,
+                scale,
+                model,
+                modelSize,
+                isFp16: true,
+                includeTilePadding: false
+            )
+        );
+        Assert.Equal(
+            expectedPadded,
+            OnnxTiler.EstimatePeakMemoryBytes(
+                width,
+                height,
+                scale,
+                model,
+                modelSize,
+                isFp16: true,
+                includeTilePadding: true
+            )
+        );
+        Assert.True(expectedPadded > expectedDefault);
     }
 
     [Fact]
@@ -948,8 +1048,8 @@ public class OnnxTilerTests : IDisposable
     public void PlanTileSplit_SkipsATileShapeRejectedByMemoryPressure()
     {
         // Production shape measured on an RTX 2000 Ada (16 GiB, 14835 MiB budget after the AVIF
-        // reservation): the fp16 ESRGAN profile makes 1x2 of 1125x800 (padded 1216x832) the cheapest
-        // affordable grid. It OOMed on the real card, and the planner must skip that padded shape
+        // reservation): the fp16 ESRGAN profile makes 1x2 of 1125x800 (padded 1152x832, one-sided
+        // overlap on the split axis) the cheapest affordable grid. It OOMed on the real card, and the planner must skip that padded shape
         // when the engine passes a rejection predicate, choosing another affordable grid whose shape
         // is not rejected instead.
         const string model = "4x_MangaJaNai_1600p_V1_ESRGAN_70k.onnx";
@@ -978,7 +1078,7 @@ public class OnnxTilerTests : IDisposable
 
         Assert.Equal(new OnnxTiler.TileSplit(1, 2, 1125, 800), baseline);
         (int rejectedWidth, int rejectedHeight) = OnnxTiler.UniformTileTensorShape(baseline);
-        Assert.Equal((1216, 832), (rejectedWidth, rejectedHeight));
+        Assert.Equal((1152, 832), (rejectedWidth, rejectedHeight));
         Assert.True(
             OnnxTiler.PredictTilePeakBytes(baseline, 4, model, 0, isFp16: true, profile: profile)
                 <= budget
@@ -1200,13 +1300,13 @@ public class OnnxTilerTests : IDisposable
     [Fact]
     public void UniformTileTensorShape_SinglePassCoversThePage()
     {
-        // Whole page as one inference: the shape is the page plus the edge overlap it is inferred
-        // with, rounded up to the tensor alignment -- no more.
+        // Whole page as one inference: there is no neighbour to overlap, so the shape is the page
+        // rounded up to the tensor alignment only -- no edge overlap padding.
         (int width, int height) = OnnxTiler.UniformTileTensorShape(
             OnnxTiler.TileSplit.For(1125, 1600, 0)
         );
 
-        Assert.Equal((1216, 1664), (width, height));
+        Assert.Equal((1152, 1600), (width, height));
     }
 
     [Fact]
@@ -1220,6 +1320,286 @@ public class OnnxTilerTests : IDisposable
 
         Assert.Equal(0, width % OnnxTiler.TileAlignment);
         Assert.Equal(0, height % OnnxTiler.TileAlignment);
+    }
+
+    [Theory]
+    // Tile 500: no pad stays in 512; one-side overlap (516) rounds to 576.
+    [InlineData(1, 1, 500, 500, 512, 512)]
+    [InlineData(2, 1, 500, 500, 576, 512)]
+    [InlineData(1, 2, 500, 500, 512, 576)]
+    // Tile 481: one-side overlap (497) stays in 512; two-side overlap (513) rounds to 576.
+    [InlineData(2, 1, 481, 481, 512, 512)]
+    [InlineData(3, 1, 481, 481, 576, 512)]
+    [InlineData(1, 3, 481, 481, 512, 576)]
+    [InlineData(3, 3, 481, 481, 576, 576)]
+    // Counts are per axis: a wide grid does not add vertical overlap and vice versa.
+    [InlineData(4, 1, 481, 500, 576, 512)]
+    [InlineData(1, 4, 500, 481, 512, 576)]
+    public void UniformTileTensorShape_CountsNeighboursPerAxis(
+        int columns,
+        int rows,
+        int tileWidth,
+        int tileHeight,
+        int expectedWidth,
+        int expectedHeight
+    )
+    {
+        var split = new OnnxTiler.TileSplit(columns, rows, tileWidth, tileHeight);
+
+        Assert.Equal((expectedWidth, expectedHeight), OnnxTiler.UniformTileTensorShape(split));
+    }
+
+    [Theory]
+    [InlineData(0, 512, 512)]
+    [InlineData(8, 512, 512)]
+    [InlineData(16, 576, 576)]
+    [InlineData(32, 576, 576)]
+    public void UniformTileTensorShape_HonorsTheOverlapParameter(
+        int overlap,
+        int expectedWidth,
+        int expectedHeight
+    )
+    {
+        // Tile 500 with two columns and two rows: each axis has one neighbour per tile, so the
+        // per-axis pad is exactly the passed overlap. An overlap of 0 must stay 0, not fall back to
+        // DefaultTilePad.
+        var split = new OnnxTiler.TileSplit(2, 2, 500, 500);
+
+        Assert.Equal(
+            (expectedWidth, expectedHeight),
+            OnnxTiler.UniformTileTensorShape(split, overlap)
+        );
+        // A single tile has no neighbour on either axis, so even a non-zero overlap adds nothing.
+        Assert.Equal(
+            (512, 512),
+            OnnxTiler.UniformTileTensorShape(new OnnxTiler.TileSplit(1, 1, 500, 500), overlap)
+        );
+    }
+
+    [Fact]
+    public void UniformTileTensorShape_PageAwareCoversActualCropsForEverySplit()
+    {
+        int[] extents = [1, 2, 3, 15, 16, 17, 63, 64, 65, 200, 500, 844, 1125, 1600];
+        int[] bounds = [0, 1, 15, 16, 17, 64, 128, 256, 512, 1536];
+        int[] overlaps = [0, 8, 16, 32];
+
+        foreach (int width in extents)
+        {
+            foreach (int height in extents)
+            {
+                foreach (int bound in bounds)
+                {
+                    OnnxTiler.TileSplit split = OnnxTiler.TileSplit.For(width, height, bound);
+                    foreach (int overlap in overlaps)
+                    {
+                        (int uniformWidth, int uniformHeight) = OnnxTiler.UniformTileTensorShape(
+                            split,
+                            overlap
+                        );
+                        Assert.Equal(0, uniformWidth % OnnxTiler.TileAlignment);
+                        Assert.Equal(0, uniformHeight % OnnxTiler.TileAlignment);
+                        AssertCoversEveryCrop(
+                            width,
+                            height,
+                            split,
+                            overlap,
+                            uniformWidth,
+                            uniformHeight,
+                            $"TileSplit.For({width},{height},{bound}) @{overlap}"
+                        );
+
+                        // The page-aware overload agrees for a covering split (TileSplit.For always
+                        // covers its page).
+                        Assert.Equal(
+                            (uniformWidth, uniformHeight),
+                            OnnxTiler.UniformTileTensorShape(split, width, height, overlap)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public void UniformTileTensorShape_PageAwareNeverUnderAllocatesArbitrarySplits()
+    {
+        int[] extents = [1, 2, 17, 64, 100, 300];
+        int[] overlaps = [0, 16, 32];
+        foreach (int width in extents)
+        {
+            foreach (int height in extents)
+            {
+                foreach (int columns in new[] { 1, 2, 3, 4 })
+                {
+                    foreach (int rows in new[] { 1, 2, 3, 4 })
+                    {
+                        int[] tileWidths =
+                        [
+                            1,
+                            Math.Max(1, width / columns),
+                            Math.Max(1, (width + columns - 1) / columns),
+                            width,
+                        ];
+                        int[] tileHeights =
+                        [
+                            1,
+                            Math.Max(1, height / rows),
+                            Math.Max(1, (height + rows - 1) / rows),
+                            height,
+                        ];
+                        foreach (int tileWidth in tileWidths)
+                        {
+                            foreach (int tileHeight in tileHeights)
+                            {
+                                var split = new OnnxTiler.TileSplit(
+                                    columns,
+                                    rows,
+                                    tileWidth,
+                                    tileHeight
+                                );
+                                bool covers =
+                                    columns * tileWidth >= width && rows * tileHeight >= height;
+                                foreach (int overlap in overlaps)
+                                {
+                                    (int pageWidth, int pageHeight) =
+                                        OnnxTiler.UniformTileTensorShape(
+                                            split,
+                                            width,
+                                            height,
+                                            overlap
+                                        );
+                                    Assert.Equal(0, pageWidth % OnnxTiler.TileAlignment);
+                                    Assert.Equal(0, pageHeight % OnnxTiler.TileAlignment);
+                                    AssertCoversEveryCrop(
+                                        width,
+                                        height,
+                                        split,
+                                        overlap,
+                                        pageWidth,
+                                        pageHeight,
+                                        $"arbitrary {split} on {width}x{height} @{overlap}"
+                                    );
+
+                                    if (covers)
+                                    {
+                                        (int splitWidth, int splitHeight) =
+                                            OnnxTiler.UniformTileTensorShape(split, overlap);
+                                        AssertCoversEveryCrop(
+                                            width,
+                                            height,
+                                            split,
+                                            overlap,
+                                            splitWidth,
+                                            splitHeight,
+                                            $"covering arbitrary {split} on {width}x{height} @{overlap}"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static void AssertCoversEveryCrop(
+        int width,
+        int height,
+        OnnxTiler.TileSplit split,
+        int overlap,
+        int uniformWidth,
+        int uniformHeight,
+        string context
+    )
+    {
+        int maxPaddedWidth;
+        int maxPaddedHeight;
+        if (split.Columns <= 1 && split.Rows <= 1)
+        {
+            // Both tilers special-case a 1x1 grid as the whole page crop, ignoring the split's
+            // declared tile dimensions.
+            maxPaddedWidth = width;
+            maxPaddedHeight = height;
+        }
+        else
+        {
+            maxPaddedWidth = 0;
+            for (int x = 0; x < split.Columns; x++)
+            {
+                int tileX = x * split.TileWidth;
+                int tileW = Math.Min(split.TileWidth, width - tileX);
+                if (tileW <= 0)
+                {
+                    continue;
+                }
+
+                int padLeft = Math.Min(tileX, overlap);
+                int padRight = Math.Min(width - (tileX + tileW), overlap);
+                maxPaddedWidth = Math.Max(maxPaddedWidth, tileW + padLeft + padRight);
+            }
+
+            maxPaddedHeight = 0;
+            for (int y = 0; y < split.Rows; y++)
+            {
+                int tileY = y * split.TileHeight;
+                int tileH = Math.Min(split.TileHeight, height - tileY);
+                if (tileH <= 0)
+                {
+                    continue;
+                }
+
+                int padTop = Math.Min(tileY, overlap);
+                int padBottom = Math.Min(height - (tileY + tileH), overlap);
+                maxPaddedHeight = Math.Max(maxPaddedHeight, tileH + padTop + padBottom);
+            }
+        }
+
+        // Cross-check the oracle against the real GPU job builder on grids small enough to enumerate.
+        if ((long)split.Columns * split.Rows <= 4096)
+        {
+            List<AvifGpuTileJob> jobs = AvifGpuTiler.BuildTileJobs(width, height, split, overlap);
+            Assert.Equal(maxPaddedWidth, jobs.Max(job => job.PaddedW));
+            Assert.Equal(maxPaddedHeight, jobs.Max(job => job.PaddedH));
+        }
+
+        Assert.True(
+            uniformWidth >= maxPaddedWidth,
+            $"{context}: width {uniformWidth} < padded crop {maxPaddedWidth}"
+        );
+        Assert.True(
+            uniformHeight >= maxPaddedHeight,
+            $"{context}: height {uniformHeight} < padded crop {maxPaddedHeight}"
+        );
+    }
+
+    [Theory]
+    [InlineData(300, 300, 1, 1, 320, 320)]
+    [InlineData(100, 200, 1, 1, 128, 256)]
+    // A 1x1 split is the whole page even when its declared tile size is much larger than the page;
+    // the page-aware shape mirrors the tiler's whole-page crop instead of the split's tile size.
+    [InlineData(300, 300, 1000, 1000, 320, 320)]
+    public void UniformTileTensorShape_PageAwareSingleTileCoversTheWholePage(
+        int pageWidth,
+        int pageHeight,
+        int tileWidth,
+        int tileHeight,
+        int expectedWidth,
+        int expectedHeight
+    )
+    {
+        var split = new OnnxTiler.TileSplit(1, 1, tileWidth, tileHeight);
+        List<AvifGpuTileJob> jobs = AvifGpuTiler.BuildTileJobs(pageWidth, pageHeight, split);
+        AvifGpuTileJob job = Assert.Single(jobs);
+        Assert.Equal((pageWidth, pageHeight), (job.PaddedW, job.PaddedH));
+
+        foreach (int overlap in new[] { 0, 16, 32 })
+        {
+            Assert.Equal(
+                (expectedWidth, expectedHeight),
+                OnnxTiler.UniformTileTensorShape(split, pageWidth, pageHeight, overlap)
+            );
+        }
     }
 
     [Fact]

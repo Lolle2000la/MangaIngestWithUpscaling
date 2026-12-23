@@ -28,6 +28,14 @@ public class UpscalerConfigBindingTests
     }
 
     [Fact]
+    public void CudaPreferNhwc_DefaultsToTrueAndBindsExplicitFalse()
+    {
+        Assert.True(BindJson("""{"UseCPU":true}""").CudaPreferNhwc);
+        Assert.True(BindJson("""{"CudaPreferNhwc":true}""").CudaPreferNhwc);
+        Assert.False(BindJson("""{"CudaPreferNhwc":false}""").CudaPreferNhwc);
+    }
+
+    [Fact]
     public void ImageFormatConversionRules_EmptyArrayDisablesTheBuiltInDefaults()
     {
         // An explicit [] has to mean "no conversion", not "keep the built-in defaults". The binder

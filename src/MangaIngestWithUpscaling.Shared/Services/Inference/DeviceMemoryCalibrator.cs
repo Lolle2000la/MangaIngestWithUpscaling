@@ -725,6 +725,10 @@ public sealed class DeviceMemoryCalibrator(
     {
         GpuBackend backend = sessionFactory.GetEffectiveBackend();
         string provider = backend.ToString().ToLowerInvariant();
+        // The CUDA provider's NHWC preference changes the measured memory footprint (~30% lower
+        // peaks on an RTX 5070 Ti) and the decoded pixels (PSNR ~47 dB), so a calibration or
+        // observed-peak verdict recorded under one value must not be reused for the other.
+        string cudaPreferNhwc = config.Value.CudaPreferNhwc ? "1" : "0";
 
         string deviceName = "unknown";
         long totalBytes = 0;
@@ -764,7 +768,7 @@ public sealed class DeviceMemoryCalibrator(
 
         return string.Create(
             CultureInfo.InvariantCulture,
-            $"{provider}|{deviceId}|{deviceName}|{totalBytes}|{runtimeVersion}|v{CalibrationVersion}"
+            $"{provider}|{deviceId}|{deviceName}|{totalBytes}|{runtimeVersion}|prefer_nhwc={cudaPreferNhwc}|v{CalibrationVersion}"
         );
     }
 

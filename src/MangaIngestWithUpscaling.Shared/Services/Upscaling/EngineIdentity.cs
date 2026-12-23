@@ -35,8 +35,13 @@ public static class EngineIdentity
     /// without bumping this. It exists for a future change that keeps the build version and the
     /// backend the same — and then it is the only thing that can separate them.
     /// </para>
+    /// <para>
+    /// Version 2 changed tile padding to per-axis neighbour-only overlap, which changes the
+    /// inferred tensor shape and the blend/edge context, so a chapter spooled under version 1
+    /// cannot be mixed with pages produced by version 2.
+    /// </para>
     /// </summary>
-    public const int CurrentEngineVersion = 1;
+    public const int CurrentEngineVersion = 2;
 
     /// <summary>
     /// Identity of the upscaler: the effective compute mode (CPU vs GPU) and accelerator backend, the
@@ -94,6 +99,14 @@ public static class EngineIdentity
             // are configured Auto. The GPU index itself is not hashed, so a same-backend hand-off
             // keeps the spool.
             .Append(resolvedBackend ?? config.PreferredGpuBackend)
+            .Append('|')
+            // The CUDA provider's NHWC preference changes both the decoded pixels (measured PSNR
+            // ~47 dB against prefer_nhwc=0) and the memory footprint, so two workers configured
+            // differently must not blend a chapter's pages under one identity. The resolved boolean
+            // is hashed explicitly for every backend (non-CUDA providers ignore the option, but
+            // hashing it unconditionally keeps the material deterministic for any config).
+            .Append("prefer_nhwc=")
+            .Append(config.CudaPreferNhwc ? 1 : 0)
             .Append('|')
             // The architecture preference order, because it decides *which weights run* for a page
             // (OnnxUpscaleEngine.SelectModelCandidates): two workers with the same models directory

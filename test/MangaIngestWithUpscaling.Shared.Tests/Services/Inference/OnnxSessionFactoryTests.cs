@@ -41,6 +41,38 @@ public class OnnxSessionFactoryTests : IDisposable
     /// </summary>
     private string ModelPath() => TinyOnnxModel.WriteIdentity(_dir);
 
+    [Theory]
+    [InlineData(true, "1")]
+    [InlineData(false, "0")]
+    public void BuildCudaProviderOptions_PassesResolvedPreferNhwcExplicitly(
+        bool preferNhwc,
+        string expected
+    )
+    {
+        // The CUDA provider options must be explicit in both directions so sessions and the provider
+        // probes built from them are deterministic instead of depending on the cuDNN default, and the
+        // arena/device options must stay alongside it.
+        Dictionary<string, string> options = OnnxSessionFactory.BuildCudaProviderOptions(
+            new UpscalerConfig { CudaPreferNhwc = preferNhwc },
+            2
+        );
+
+        Assert.Equal("2", options["device_id"]);
+        Assert.Equal("kSameAsRequested", options["arena_extend_strategy"]);
+        Assert.Equal(expected, options["prefer_nhwc"]);
+    }
+
+    [Fact]
+    public void BuildCudaProviderOptions_DefaultPrefersNhwc()
+    {
+        Dictionary<string, string> options = OnnxSessionFactory.BuildCudaProviderOptions(
+            new UpscalerConfig(),
+            0
+        );
+
+        Assert.Equal("1", options["prefer_nhwc"]);
+    }
+
     [Fact]
     [Trait("Category", "Unit")]
     public void CreateSession_WithMissingFile_ThrowsFileNotFoundException()

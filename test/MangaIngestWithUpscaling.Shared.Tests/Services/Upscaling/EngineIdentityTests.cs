@@ -50,6 +50,33 @@ public class EngineIdentityTests
 
     [Fact]
     [Trait("Category", "Unit")]
+    public void ForUpscaler_ChangesWithCudaPreferNhwc()
+    {
+        // The CUDA provider's NHWC preference is a real numerical change (measured PSNR ~47 dB
+        // against prefer_nhwc=0) and lowers VRAM, so two workers differing in it must not share an
+        // engine identity and mix pages of the same chapter.
+        UpscalerConfig defaultNhwc = Config();
+        UpscalerConfig disabled = Config();
+        disabled.CudaPreferNhwc = false;
+
+        Assert.NotEqual(
+            EngineIdentity.ForUpscaler(defaultNhwc, GpuBackend.CUDA),
+            EngineIdentity.ForUpscaler(disabled, GpuBackend.CUDA)
+        );
+        // The setting is part of the material even when the backend is unresolved, and each value is
+        // stable for the same config.
+        Assert.NotEqual(
+            EngineIdentity.ForUpscaler(defaultNhwc),
+            EngineIdentity.ForUpscaler(disabled)
+        );
+        Assert.Equal(
+            EngineIdentity.ForUpscaler(disabled, GpuBackend.CUDA),
+            EngineIdentity.ForUpscaler(disabled, GpuBackend.CUDA)
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public void ForUpscaler_HashesTheTilePlanConfiguration()
     {
         // A manual TileSize decides the grid and overlapping tiles are half-sine blended, so two

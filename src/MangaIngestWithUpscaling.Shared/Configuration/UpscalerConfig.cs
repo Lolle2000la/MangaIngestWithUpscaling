@@ -133,6 +133,27 @@ public record UpscalerConfig
     public GpuBackend PreferredGpuBackend { get; set; } = GpuBackend.Auto;
 
     /// <summary>
+    ///     When true (the default), the CUDA execution provider is configured with
+    ///     <c>prefer_nhwc=1</c>, asking cuDNN to run its convolution kernels in NHWC layout;
+    ///     when false it is configured explicitly with <c>prefer_nhwc=0</c> (the cuDNN default).
+    ///     <para>
+    ///     On an RTX 5070 Ti with the FP16 upscaler this measured ~24–26% lower wall time
+    ///     (355→269 s and 168→128 s) and ~30% lower peak VRAM (15.0→10.5–10.9 GiB), stable across
+    ///     the two workloads. It is a real numerical change, not just a speed-up: cuDNN's NHWC
+    ///     kernels produce slightly different decoded pixels than the NCHW path (measured PSNR
+    ///     47.35 dB, MSE 1.196, max abs difference 76 against <c>prefer_nhwc=0</c>), while output
+    ///     structure (dimensions, format) is unchanged. Disable this only if exact prior
+    ///     numerics are required.
+    ///     </para>
+    ///     <para>
+    ///     Only affects sessions on the CUDA backend; other providers ignore it. The resolved value
+    ///     is part of both the engine identity and the device-memory calibration fingerprint, so
+    ///     spools and stored calibration from the other value are not reused.
+    ///     </para>
+    /// </summary>
+    public bool CudaPreferNhwc { get; set; } = true;
+
+    /// <summary>
     ///     Which encoder writes the AVIF file for an upscaled page. Bound from
     ///     <c>Upscaler:AvifEncoder</c> (or <c>Ingest_Upscaler__AvifEncoder</c>). See <see cref="AvifEncoder"/>.
     /// </summary>

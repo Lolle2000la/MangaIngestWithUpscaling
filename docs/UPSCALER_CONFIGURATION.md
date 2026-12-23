@@ -86,6 +86,7 @@ The environment variable for each setting follows the ASP.NET Core convention:
 | Setting | ENV variable | Default | Description |
 |---|---|---|---|
 | `PreferredGpuBackend` | `Ingest_Upscaler__PreferredGpuBackend` | `Auto` | Which GPU execution provider to use. See [values](#preferredgpubackend-values). |
+| `CudaPreferNhwc` | `Ingest_Upscaler__CudaPreferNhwc` | `true` | On the CUDA backend, passes `prefer_nhwc` to the CUDA execution provider (`1` when true, `0` when false — always explicit). The default NHWC cuDNN kernels measured ~24–26% lower wall time and ~30% lower peak VRAM (15.0→10.5–10.9 GiB) on an RTX 5070 Ti. This is a real numerical change: decoded pixels differ slightly from `prefer_nhwc=0` (measured PSNR 47.35 dB, MSE 1.196, max abs difference 76; output dimensions/format are unchanged). Set to `false` only if exact prior numerics are required. Other backends ignore it; the resolved value is part of the engine identity and the device-memory calibration fingerprint, so switching re-spools and re-calibrates. See [CUDA NHWC preference](#cuda-nhwc-preference). |
 | `SelectedDeviceIndex` | `Ingest_Upscaler__SelectedDeviceIndex` | `1` | Device index: `0` selects CPU, `1` is the first GPU, `2` the second, and so on. The index is resolved against the *Vulkan* device list for the memory budget and against the execution provider's own list for inference, which agree on a single-GPU host; see the known limitation in [Upscaling Memory Model](UPSCALING_MEMORY_MODEL.md). |
 | `UseFp16` | `Ingest_Upscaler__UseFp16` | *(auto)* | Use half-precision (FP16) inference. Defaults to auto-detecting hardware capabilities (enabled on modern GPUs, disabled on CPU or unsupported hardware). Set to `true` or `false` to override. It decides which precision copy the engine *runs*, not only which copies are downloaded: with it switched off, an installed fp32 copy is preferred over the fp16 one (and the engine identity records that precision, so two workers cannot disagree about it). With `Auto`/`true` on the WebGPU provider, the fp32 copies of the models are downloaded alongside the fp16 ones as a fallback for the architectures WebGPU cannot run in fp16 — see [GPU Backend Configuration](GPU_BACKEND_CONFIGURATION.md#black-pages). |
 | `UseCPU` | `Ingest_Upscaler__UseCPU` | `false` | Force CPU inference even when a GPU is available. |
@@ -123,6 +124,25 @@ The GPU path accumulates every tile's inference output in device memory and enco
 | `OpenVINO` | Intel — OpenVINO execution provider |
 | `MIGraphX` | AMD — MIGraphX execution provider |
 | `CPU` | CPU-only fallback |
+
+#### CUDA NHWC preference
+
+`CudaPreferNhwc` (default `true`) configures the CUDA execution provider with `prefer_nhwc=1`,
+letting cuDNN run its convolution kernels in NHWC layout; `false` passes `prefer_nhwc=0` (the
+cuDNN default) so the previous numerics are reproduced exactly. Passing the option explicitly in
+both directions keeps a session's numerics and memory footprint independent of the cuDNN default.
+
+Measured on an RTX 5070 Ti with the FP16 upscaler: ~24–26% lower wall time (355→269 s and
+168→128 s) and ~30% lower peak VRAM (15.0→10.5–10.9 GiB), stable across the two workloads.
+Outputs remain structurally valid (same dimensions, format and page count), but decoded pixels
+are **not** bit-identical to `prefer_nhwc=0`: measured PSNR 47.35 dB, MSE 1.196, max abs
+difference 76 against an identical control. Disable the setting only if exact prior numerics are
+required.
+
+The resolved boolean is hashed into both the engine identity and the device-memory calibration
+fingerprint, so switching between `true` and `false` invalidates existing chapter spools and
+re-runs device-memory calibration (observed peaks and per-model profiles are not reused across
+values), and two workers configured with different values never share a chapter.
 
 ### Storage settings
 
@@ -235,7 +255,7 @@ These apply to the spool used by the streamed remote-worker path and the local w
 
 | Setting | ENV variable | Default | Description |
 |---|---|---|---|
-| `SpoolDirectory` | `Ingest_Upscaler__SpoolDirectory` | *(temp)* | App-owned directory the semi-durable page spool is written under, shared by the server page spool and the local whole-CBZ path. Layout is `<sanitizedTaskKey>/attempt-<utcTicks>-<guid>/{manifest.json,STATE,journal.jsonl,attempt.lock,pages/page_*.bin}` plus a root `.page-spool.lock`; task directories use a `k-` prefix for safe literal keys and an `h-`-prefixed SHA-256 for unsafe keys so they never collide with reserved names or each other. The default is `{temp}/mangaingestwithupscaling/page_spool`. The app creates and sweeps only its own task/attempt directories, so do not point it at a directory with unrelated data. Total size is bounded by `SpoolSoftLimitBytes`. Set it to a path on a real disk when `/tmp` is a RAM-backed tmpfs. |
+| `SpoolDirectory` | `Ingest_Upscaler__SpoolDirectory` | *(temp)* | App-owned directory the semi-durable page spool is written under, shared by the server page spool and the local whole-CBZ path. Layout is `<sanitizedTaskKey>/attempt-<utcTicks>-<guid>/{manifest.json,STATE,journal.jsonl,attempt.lock,pages/page_*.bin}` plus a root `.page-spool.lock`; task directories use a `k-` prefix for safe literal keys and an `h-`-prefixed SHA-256 for unsafe keys so they never collide with reserved names or each other. Creating a fresh attempt prunes unlocked terminal attempts (`Abandoned`/`Published`/`Quarantined`) for that task key beyond 8 retained (newest kept; up to 16 oldest excess per open, preselected and measured outside the root lock, renamed and byte-accounted atomically under it, deleted recursively outside it; non-terminal, locked and non-attempt entries untouched), bounding directory growth under repeated identity churn. The default is `{temp}/mangaingestwithupscaling/page_spool`. The app creates and sweeps only its own task/attempt directories, so do not point it at a directory with unrelated data. Total size is bounded by `SpoolSoftLimitBytes`. Set it to a path on a real disk when `/tmp` is a RAM-backed tmpfs. |
 | `MaxSpoolBytesPerTask` | `Ingest_Upscaler__MaxSpoolBytesPerTask` | `8 GiB` | Hard per-task ceiling on spooled bytes (server streamed task and local whole-CBZ), as a byte count or a size string. An unparseable value fails startup. Note that `"0"` parses to 0 and then falls back to the 8 GiB default. The process-wide ceiling is the soft limit in `SpoolSoftLimitBytes`. |
 | `SpoolSoftLimitBytes` | `Ingest_Upscaler__SpoolSoftLimitBytes` | `16 GiB` | Soft process-wide ceiling on the bytes the whole page spool holds at once, as a byte count or a size string. When exceeded, a sweep evicts idle attempts (`Interrupted`/`Committed`/`Published`/`Abandoned`) oldest-touched first down to 80% of the limit; active locked attempts are never evicted, and one unrenamable candidate does not stop later evictions. If every remaining attempt is active and the spool is still over target, a warning is logged and new attempts are refused (the server returns gRPC `Unavailable`). `0` disables soft-limit cleanup. An unparseable value fails startup. |
 | `PageLookahead` | `Ingest_Upscaler__PageLookahead` | `12` | Maximum pages ahead the streamed remote worker fetches and preprocesses as one grouping window; ignored by the local whole-CBZ planner, which plans the entire chapter in one plan. Must be within `1`–`256`; anything else fails startup. `1` disables worker windowing (the worker keeps the legacy single `GetPages` stream in manifest order). |

@@ -49,12 +49,36 @@ The page-streaming design itself is described in [REMOTE_WORKER.md](REMOTE_WORKE
     idempotent.
   - **States and identity:** an attempt whose source/pipeline/engine/destination identity or page
     set no longer matches is not reused — a new attempt is created beside the old one and the old
-    one is marked `Abandoned` for TTL/LRU cleanup. A corrupt manifest or a newer schema version is
-    quarantined after taking the attempt lock (renamed `quarantine-*` and its `STATE` marked
-    `Quarantined`) and never adopted; the sweep reclaims a quarantine directory once it is older
-    than the retention. A matching attempt locked by another owner is **contention, not
-    corruption**: it is surfaced (`PageSpoolContentionException`), never deleted, quarantined or
-    competed against.
+    one is marked `Abandoned` for TTL/LRU cleanup. Opening reads the tiny `STATE` file first and
+    skips an attempt already in a terminal adoption state (`Abandoned`, `Published`, `Quarantined`)
+    without parsing its manifest or probing its lock, so a corrupt or newer-schema manifest on an
+    already-terminal attempt is left for sweep/prune rather than quarantined again. A **non-terminal**
+    attempt with a corrupt manifest or a newer schema version is quarantined after taking the
+    attempt lock (renamed `quarantine-*` and its `STATE` marked `Quarantined`) and never adopted;
+    the lock is re-checked against `STATE` under the probe so an attempt that became terminal in the
+    meantime is left untouched (never overwriting `Published`), and the probe is disposed before the
+    directory rename (Windows refuses to rename a directory with an open file inside it). The sweep
+    reclaims a quarantine directory once it is older than the retention. Opening pre-scans the task
+    directory's `STATE` files and, only when terminal attempts exceed the retained cap, selects and
+    measures a bounded prune batch **outside** the root lock; the locked scan reuses those pre-scanned
+    states (newly appeared directories are read under the lock) and the prune revalidates each
+    selected attempt under a non-writing probe before renaming. Creating a fresh attempt prunes
+    unlocked terminal attempts for the same task key beyond a small retained cap (8, newest first;
+    internal policy constant), renaming at most 16 of the oldest excess per open (so a large backlog
+    never pins the root lock; later opens and the sweep finish the rest, and clearing a very large
+    backlog needs repeated opens/scans):
+    `Active`/`Interrupted`/`Committed`, missing/unreadable `STATE` (which reads as `Active`), locked
+    attempts and non-attempt names (including a `quarantine-*` or other sibling) are never touched.
+    The rename and its precomputed byte subtraction happen atomically under the root lock, before a
+    concurrent sweep can reconcile a snapshot that excludes the renamed `deleting-*` directory;
+    recursive deletes run outside the lock and do not adjust accounting again (a crash leaves the
+    `deleting-*` directory for a later sweep). The approximate total is clamped at zero on negative
+    deltas, so a store that never counted those bytes cannot go negative. The probe never creates a
+    missing `attempt.lock` or writes/fsyncs an existing one, so fresh quarantine/attempt directories
+    keep their mtimes; real ownership acquisition still creates and stamps the file. This bounds
+    task-key growth under repeated identity churn. A matching attempt locked by another owner is
+    **contention, not corruption**: it is surfaced (`PageSpoolContentionException`), never deleted,
+    quarantined or competed against.
   - **Shutdown and publish:** graceful shutdown marks every open attempt `Interrupted` and releases
     its locks, leaving the directories on disk (no spool-root deletion). A successful publish marks
     the attempt `Published` and leaves it for cleanup. Cancellation and transient failures stay
@@ -95,7 +119,28 @@ The page-streaming design itself is described in [REMOTE_WORKER.md](REMOTE_WORKE
     `deleting-*` directories after the retention, reclaims old `quarantine-*` directories (a fresh
     or locked one is kept), and removes emptied task-key directories. Locked active attempts are
     never reclaimed. A fresh `Published`/`Committed` attempt stays until the retention or an LRU
-    eviction.
+    eviction. In-process sweeps are serialized.
+  - **Sweep lock footprint:** the global spool root lock is held only for cheap structural work —
+    snapshotting the task/attempt directory names, then a short validation/mutation pass, and a
+    final empty-task-directory pass. Expensive read-only inspection (page-directory byte totals and
+    latest-write times, orphan temp discovery, quarantine/deleting stats) runs outside the lock in a
+    separate phase. Before cleaning or renaming an attempt the mutation pass probes its lock without
+    writing or creating it (`PageSpoolAttemptLock.TryProbe` — no owner stamp, truncate or fsync;
+    real ownership acquisition through `TryAcquire`/`Acquire` still writes the stamp), revalidates
+    the cheap `STATE`/journal/`pages` mtime/length sentinels captured during inspection so an
+    attempt mutated or adopted concurrently is left alone, deletes orphan temps while the probe is
+    held, and disposes the probe before any directory rename. Recursive deletes run outside the root
+    lock. `STATE`/manifest reads open with read/write/delete sharing so a concurrent read in one
+    sweep does not make a rename fail on Windows (`UnauthorizedAccessException`/unreadable `STATE`
+    reads conservatively as `Active`).
+  - **Accounting:** the sweep captures its accounting-version baseline while the Phase 1 snapshot
+    root lock is still held, so an attempt created and committed just after the snapshot cannot be
+    baked into the baseline and overwritten. The sweep reconciles the process-local approximate byte
+    total only when no concurrent accounting change happened since that snapshot; otherwise it
+    applies just its own deletion delta to the live value, so a concurrent commit or adoption during
+    a sweep is never overwritten. Prune subtraction is atomic with the rename under the same root
+    lock, so a sweep reconciling before or after the rename cannot double-subtract; negative deltas
+    (prune or sweep) are clamped at zero. The reconciled figure is an approximation between sweeps.
   - `SpoolSoftLimitBytes` (default 16 GiB; `0` disables soft-limit cleanup) is a process-wide soft
     ceiling on the bytes held by the whole spool. When the spool is over it, the sweep evicts idle
     attempts (`Interrupted`, `Committed`, `Published`, `Abandoned`) oldest-touched first until it is
