@@ -866,6 +866,53 @@ Deliberately **not** applied to the split detector: it abandons a run it conside
 one thread would turn that recovery into a stall. Its runs are one per image, and it has not been measured
 as the dominant term.
 
+### 6.8 Remembering a padded shape that hit memory pressure
+
+The analytic estimate (and even the per-shape measurement) is a prediction; the driver can still
+refuse an allocation at a shape the planner believed fit. Measured on an RTX 2000 Ada 16 GiB with the
+fp16 `4x_MangaJaNai_1600p_V1_ESRGAN_70k` model, 1125×1600 pages and a 14,835 MB production budget:
+the planner chose 1×2 tiles of 1125×800 (padded 1216×832, predicted peak 13,752 MB), ORT failed a
+4,144,046,336-byte Conv allocation, the engine halved to 3×3 (448×576) and the page succeeded. The
+planner had no knowledge of that failure, so the sticky plan stayed at 1×2 and the next page repeated
+the same OOM — 34 times, 69 session builds and ~148 s wasted in a 533 s chapter.
+
+The engine now keeps a bounded, process-local memory of padded tile shapes that actually failed with
+an allocation-type memory exception and the **largest** budget each failed at (keyed by model path,
+effective backend, scale, fp16 flag and padded width × height; capped at 64 entries, where overflow
+clears and restarts). Only allocation failures (`OnnxTiler.IsAllocationMemoryFailure`: OOM plus the
+allocation tokens, inner exceptions checked; device/driver-fault tokens are excluded even when the
+message also carries allocation or cascade tokens) are recorded, in both the halving catch (before the split
+is halved) and the floor catch (before the page is failed); a lost device, driver reset, illegal
+access, command-submission or DXGI device-removed fault still drives the descent via
+`IsMemoryException` but is not remembered as a shape-specific budget failure. Configuration faults,
+cancellations and non-finite output are not recorded either. Bookkeeping is best-effort: path
+normalisation falls back to the raw string and any exception is logged at debug rather than replacing
+the original memory exception or breaking planning. The engine is a singleton, so this is
+process-lifetime state — a safety net, not a persistent calibration, and it is never written to the
+profile file.
+
+A shape stays rejected at budgets at or below the failed budget plus a 5% margin
+(`FailedTileShapeBudgetMargin`, the same headroom idea as `StickyPlanBudgetTolerance`). The margin
+absorbs the small budget wobble between pages (measured under 1%) and transient pressure, while a
+shape is retried once the budget grows meaningfully (>5%); if it fails there, the stored failed
+budget rises to the new value. `PlanTileSplit` takes an optional `isTileShapeRejected(paddedWidth,
+paddedHeight)` predicate and skips a rejected whole-page or grid candidate before its fit test.
+`ReuseOrPlanTileSplit` rejects the sticky plan when its padded shape is currently blocked and replans
+with the predicate, so the next page picks the next-best affordable grid (e.g. 2×2 or 1×3) instead
+of blindly inheriting the failed plan or waiting for another descent; the replanned split becomes the
+new sticky plan. At the same budget that replanned grid stays sticky. Failed-shape entries are
+retained until cache overflow — never deleted on budget growth — so when a later page's budget has
+grown past the margin for a matching (model, backend, scale, precision) entry and the sticky plan is a
+different padded shape, `ReuseOrPlanTileSplit` clears the sticky plan and forces a fresh plan that can
+reconsider the previously failed shape; a repeat failure at the higher budget records that higher
+value and replans away again. If the budget returns to the lower value the retained entry blocks the
+failed shape again, returning the replanned fallback grid rather than retrying it. When the sticky
+plan itself already is the unblocked failed shape, it stays sticky without replanning on every page.
+A manual
+`TileSize` override bypasses this planning path, as it is explicit operator configuration. The
+failure dictionary has its own lock, taken only around the dictionary, with no planner or
+session-factory call under it; the sticky lock may take it, never the reverse.
+
 
 ## 7. Reproducing the numbers
 

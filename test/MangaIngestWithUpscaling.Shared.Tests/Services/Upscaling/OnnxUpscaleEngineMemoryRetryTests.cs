@@ -174,6 +174,477 @@ public class OnnxUpscaleEngineMemoryRetryTests : IDisposable
 
     [Fact]
     [Trait("Category", "Unit")]
+    public async Task TwoPagesAtTheSameBudget_SecondPageDoesNotRetryTheShapeThatOomed()
+    {
+        // Regression for the measured NAS chapter: page 1 planned a grid, its first inference hit
+        // memory pressure, the engine halved and recovered. Page 2 then kept the failed sticky plan
+        // and repeated the same OOM on every page because the planner's estimate still said the
+        // shape fit. The failed shape must be remembered at this budget so page 2 replans to a
+        // different grid and succeeds on its first attempt.
+        const int width = 512;
+        const int height = 512;
+        const int scale = 2;
+        string modelPath = TinyOnnxModel.WriteNearestUpscaler(_tempDir, scale);
+        string inputPath = CreateTestJpeg(width, height);
+
+        var factory = new MemoryPressureSessionFactory(modelPath, scopeFailures: false);
+        var config = Options.Create(
+            new UpscalerConfig
+            {
+                ModelsDirectory = _tempDir,
+                UseCPU = true,
+                MemoryBudgetBytes = "900MiB",
+            }
+        );
+        var engine = new TilerFaultEngine(
+            new OutOfMemoryException("simulated pressure at the tiler call"),
+            factory,
+            config,
+            Substitute.For<IDeviceMemoryCalibrator>(),
+            NullLogger<OnnxUpscaleEngine>.Instance
+        )
+        {
+            FailuresLeft = 1,
+        };
+
+        string firstOutput = Path.Combine(_tempDir, "two_page_first.webp");
+        await engine.UpscaleFileAsync(
+            inputPath,
+            firstOutput,
+            scale,
+            CompressionFormat.Webp,
+            quality: 80,
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.True(File.Exists(firstOutput));
+        List<OnnxTiler.TileSplit> firstPageAttempts = engine.AttemptedSplits;
+        Assert.True(
+            firstPageAttempts.Count >= 2,
+            $"page 1 did not descend after the OOM: {string.Join(", ", firstPageAttempts)}"
+        );
+        OnnxTiler.TileSplit failed = firstPageAttempts[0];
+        Assert.True(
+            failed.Columns > 1 || failed.Rows > 1,
+            "the failing plan must be a tiled grid for this test to cover the regression"
+        );
+        (int failedWidth, int failedHeight) = OnnxTiler.UniformTileTensorShape(failed);
+        Assert.Contains(firstPageAttempts.Skip(1), split =>
+            OnnxTiler.UniformTileTensorShape(split) != (failedWidth, failedHeight)
+        );
+
+        string secondOutput = Path.Combine(_tempDir, "two_page_second.webp");
+        await engine.UpscaleFileAsync(
+            inputPath,
+            secondOutput,
+            scale,
+            CompressionFormat.Webp,
+            quality: 80,
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.True(File.Exists(secondOutput));
+        List<OnnxTiler.TileSplit> secondPageAttempts = engine
+            .AttemptedSplits.Skip(firstPageAttempts.Count)
+            .ToList();
+        // The sticky plan must have been replanned before the attempt, not inherited for one more
+        // OOM: the planner's predicate excludes the failed padded shape, and page 2 runs exactly
+        // the planner's next-best affordable grid, not an emergency fallback and not the failed one.
+        OnnxTiler.TileSplit expectedSecond = OnnxTiler.PlanTileSplit(
+            width,
+            height,
+            scale,
+            modelPath,
+            memoryBudgetBytes: 900L * 1024 * 1024,
+            modelSizeBytes: new FileInfo(modelPath).Length,
+            isFp16: true,
+            profile: null,
+            isTileShapeRejected: (paddedWidth, paddedHeight) =>
+                paddedWidth == failedWidth && paddedHeight == failedHeight
+        );
+        OnnxTiler.TileSplit emergencyFallback = OnnxTiler.TileSplit.For(
+            width,
+            height,
+            OnnxTiler.MinimumTileSize
+        );
+        Assert.NotEqual(emergencyFallback, expectedSecond);
+        Assert.True(
+            expectedSecond.TotalPaddedPixels < emergencyFallback.TotalPaddedPixels,
+            $"next-best work {expectedSecond.TotalPaddedPixels} must beat the fallback {emergencyFallback.TotalPaddedPixels}"
+        );
+        Assert.Equal(expectedSecond, Assert.Single(secondPageAttempts));
+        Assert.NotEqual(
+            (failedWidth, failedHeight),
+            OnnxTiler.UniformTileTensorShape(secondPageAttempts[0])
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void ReuseOrPlanTileSplit_ReplansAwayFromAShapeThatFailedAtThisBudget()
+    {
+        const string model = "4x_MangaJaNai_1600p_V1_ESRGAN_70k.onnx";
+        long budget = 14835L * 1024 * 1024;
+        var profile = new DeviceMemoryProfile
+        {
+            Models = new Dictionary<string, ModelMemoryProfile>
+            {
+                [DeviceMemoryProfile.ModelKey(model, 0)] = new ModelMemoryProfile
+                {
+                    ActivationScale = 0.72,
+                    SessionReservationBytes = OnnxTiler.SessionReservationBytes,
+                },
+            },
+        };
+        var engine = new OnnxUpscaleEngine(
+            Substitute.For<IOnnxSessionFactory>(),
+            Options.Create(new UpscalerConfig { ModelsDirectory = _tempDir }),
+            Substitute.For<IDeviceMemoryCalibrator>(),
+            NullLogger<OnnxUpscaleEngine>.Instance
+        );
+
+        OnnxTiler.TileSplit first = engine.ReuseOrPlanTileSplit(
+            model,
+            1125,
+            1600,
+            4,
+            budget,
+            0,
+            isFp16: true,
+            profile: profile
+        );
+        (int paddedWidth, int paddedHeight) = OnnxTiler.UniformTileTensorShape(first);
+        Assert.Equal((1216, 832), (paddedWidth, paddedHeight));
+
+        engine.RecordTileShapeMemoryFailure(model, 4, true, paddedWidth, paddedHeight, budget);
+
+        OnnxTiler.TileSplit replanned = engine.ReuseOrPlanTileSplit(
+            model,
+            1125,
+            1600,
+            4,
+            budget,
+            0,
+            isFp16: true,
+            profile: profile
+        );
+
+        Assert.NotEqual(first, replanned);
+        Assert.NotEqual((paddedWidth, paddedHeight), OnnxTiler.UniformTileTensorShape(replanned));
+        Assert.True(
+            OnnxTiler.PredictTilePeakBytes(replanned, 4, model, 0, isFp16: true, profile: profile)
+                <= budget
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void ReuseOrPlanTileSplit_RetriesAFailedShapeOnlyAfterTheBudgetGrows()
+    {
+        const string model = "4x_MangaJaNai_1600p_V1_ESRGAN_70k.onnx";
+        long budget = 14835L * 1024 * 1024;
+        DeviceMemoryProfile profile = ProductionEsrganProfile(model);
+        OnnxUpscaleEngine engine = NewBookkeepingEngine();
+
+        OnnxTiler.TileSplit first = engine.ReuseOrPlanTileSplit(
+            model,
+            1125,
+            1600,
+            4,
+            budget,
+            0,
+            isFp16: true,
+            profile: profile
+        );
+        (int paddedWidth, int paddedHeight) = OnnxTiler.UniformTileTensorShape(first);
+        Assert.Equal((1216, 832), (paddedWidth, paddedHeight));
+
+        engine.RecordTileShapeMemoryFailure(model, 4, true, paddedWidth, paddedHeight, budget);
+        OnnxTiler.TileSplit replanned = engine.ReuseOrPlanTileSplit(
+            model,
+            1125,
+            1600,
+            4,
+            budget,
+            0,
+            isFp16: true,
+            profile: profile
+        );
+        Assert.NotEqual(first, replanned);
+
+        // At the same budget the replanned grid stays sticky: it is not flipped back or blindly
+        // retried on every page.
+        Assert.Equal(
+            replanned,
+            engine.ReuseOrPlanTileSplit(
+                model,
+                1125,
+                1600,
+                4,
+                budget,
+                0,
+                isFp16: true,
+                profile: profile
+            )
+        );
+
+        // Once the budget grows past the 5% margin the retained failed-shape entry is reconsidered
+        // (the sticky plan is cleared and replanned), so the previously failed 1x2 shape can be
+        // tried again.
+        long grownBudget = budget * 106 / 100;
+        OnnxTiler.TileSplit freshWithoutPredicate = OnnxTiler.PlanTileSplit(
+            1125,
+            1600,
+            4,
+            model,
+            memoryBudgetBytes: grownBudget,
+            isFp16: true,
+            profile: profile
+        );
+        OnnxTiler.TileSplit retried = engine.ReuseOrPlanTileSplit(
+            model,
+            1125,
+            1600,
+            4,
+            grownBudget,
+            0,
+            isFp16: true,
+            profile: profile
+        );
+        Assert.Equal(freshWithoutPredicate, retried);
+        Assert.Equal((paddedWidth, paddedHeight), OnnxTiler.UniformTileTensorShape(retried));
+
+        // The failed-shape entry was retained, not expired: returning to the original budget blocks
+        // the failed shape again and yields the replanned fallback grid without retrying it.
+        OnnxTiler.TileSplit backAtLowerBudget = engine.ReuseOrPlanTileSplit(
+            model,
+            1125,
+            1600,
+            4,
+            budget,
+            0,
+            isFp16: true,
+            profile: profile
+        );
+        Assert.Equal(replanned, backAtLowerBudget);
+        Assert.NotEqual(
+            (paddedWidth, paddedHeight),
+            OnnxTiler.UniformTileTensorShape(backAtLowerBudget)
+        );
+
+        // If the retried shape OOMs again at the higher budget, the stored failed budget rises to
+        // that value and the next plan avoids it once more.
+        engine.RecordTileShapeMemoryFailure(model, 4, true, paddedWidth, paddedHeight, grownBudget);
+        OnnxTiler.TileSplit afterRepeatFailure = engine.ReuseOrPlanTileSplit(
+            model,
+            1125,
+            1600,
+            4,
+            grownBudget,
+            0,
+            isFp16: true,
+            profile: profile
+        );
+        OnnxTiler.TileSplit expectedAfterRepeatFailure = OnnxTiler.PlanTileSplit(
+            1125,
+            1600,
+            4,
+            model,
+            memoryBudgetBytes: grownBudget,
+            isFp16: true,
+            profile: profile,
+            isTileShapeRejected: (width, height) => width == paddedWidth && height == paddedHeight
+        );
+        Assert.Equal(expectedAfterRepeatFailure, afterRepeatFailure);
+        Assert.NotEqual(
+            (paddedWidth, paddedHeight),
+            OnnxTiler.UniformTileTensorShape(afterRepeatFailure)
+        );
+    }
+
+    [Theory]
+    [Trait("Category", "Unit")]
+    [InlineData(1000L, 500L, true)]
+    [InlineData(1000L, 1000L, true)]
+    [InlineData(1000L, 1049L, true)]
+    [InlineData(1000L, 1051L, false)]
+    [InlineData(1000L, 2000L, false)]
+    public void FailedTileShape_StaysBlockedUntilTheBudgetGrowsBeyondTheMargin(
+        long failedBudgetBytes,
+        long budgetBytes,
+        bool blocked
+    ) =>
+        Assert.Equal(
+            blocked,
+            OnnxUpscaleEngine.IsFailedTileShapeBlockedAtBudget(failedBudgetBytes, budgetBytes)
+        );
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void FailedTileShape_MarginArithmeticDoesNotOverflow()
+    {
+        Assert.True(
+            OnnxUpscaleEngine.IsFailedTileShapeBlockedAtBudget(long.MaxValue, long.MaxValue)
+        );
+        Assert.False(
+            OnnxUpscaleEngine.IsFailedTileShapeBlockedAtBudget(long.MaxValue / 2, long.MaxValue)
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void FailedTileShape_KeepsTheLargestFailedBudget()
+    {
+        const string model = "shape-bookkeeping.onnx";
+        OnnxUpscaleEngine engine = NewBookkeepingEngine();
+
+        engine.RecordTileShapeMemoryFailure(model, 4, true, 100, 200, 100);
+        // A lower later failure must not lower the stored budget.
+        engine.RecordTileShapeMemoryFailure(model, 4, true, 100, 200, 90);
+        Assert.True(engine.IsTileShapeRejected(model, 4, true, 100, 200, 104));
+        Assert.False(engine.IsTileShapeRejected(model, 4, true, 100, 200, 106));
+
+        // A higher failure raises it, so the margin boundary moves with it.
+        engine.RecordTileShapeMemoryFailure(model, 4, true, 100, 200, 120);
+        Assert.True(engine.IsTileShapeRejected(model, 4, true, 100, 200, 125));
+        Assert.False(engine.IsTileShapeRejected(model, 4, true, 100, 200, 127));
+
+        // The key includes model, scale and precision: other combinations do not match.
+        Assert.False(engine.IsTileShapeRejected("other-model.onnx", 4, true, 100, 200, 100));
+        Assert.False(engine.IsTileShapeRejected(model, 2, true, 100, 200, 100));
+        Assert.False(engine.IsTileShapeRejected(model, 4, false, 100, 200, 100));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void FailedTileShape_OverflowingTheCapacityClearsOldEntries()
+    {
+        const string model = "shape-capacity.onnx";
+        OnnxUpscaleEngine engine = NewBookkeepingEngine();
+
+        for (int i = 0; i < 64; i++)
+        {
+            engine.RecordTileShapeMemoryFailure(model, 4, true, 1000 + i, 2000, 100);
+        }
+
+        Assert.True(engine.IsTileShapeRejected(model, 4, true, 1000, 2000, 100));
+
+        // The 65th distinct shape overflows the bound: old entries are cleared and only the new
+        // shape is remembered.
+        engine.RecordTileShapeMemoryFailure(model, 4, true, 5000, 6000, 100);
+        Assert.False(engine.IsTileShapeRejected(model, 4, true, 1000, 2000, 100));
+        Assert.True(engine.IsTileShapeRejected(model, 4, true, 5000, 6000, 100));
+    }
+
+    [Theory]
+    [Trait("Category", "Unit")]
+    [InlineData("Failed to allocate memory for requested buffer of size 4144046336", true)]
+    [InlineData("cudaMalloc failed", true)]
+    [InlineData("hipMalloc failed", true)]
+    [InlineData("VK_ERROR_OUT_OF_DEVICE_MEMORY", true)]
+    [InlineData("raw_hash_map allocation", true)]
+    [InlineData("allocation failed", true)]
+    [InlineData("CL_MEM_OBJECT_ALLOCATION_FAILURE", true)]
+    [InlineData(
+        "WebGPU validation failed. [Invalid Buffer (unlabeled)] is invalid due to a previous error.",
+        true
+    )]
+    [InlineData("CUDA failure 2: out of memory", true)]
+    [InlineData("VK_ERROR_DEVICE_LOST", false)]
+    [InlineData("device lost", false)]
+    [InlineData("an illegal memory access was encountered", false)]
+    [InlineData("command submission failed", false)]
+    [InlineData("DXGI_ERROR_DEVICE_REMOVED", false)]
+    [InlineData("context lost", false)]
+    [InlineData("device disconnected", false)]
+    [InlineData("device suspended", false)]
+    [InlineData("driver reset", false)]
+    [InlineData("VK_ERROR_DEVICE_LOST: Failed to allocate memory for requested buffer", false)]
+    [InlineData(
+        "VK_ERROR_DEVICE_LOST … Failed to allocate buffer … is invalid due to a previous error",
+        false
+    )]
+    [InlineData("device lost while trying to allocate memory", false)]
+    [InlineData("CUDA error: an illegal memory access was encountered during allocate", false)]
+    [InlineData("DXGI_ERROR_DEVICE_REMOVED: allocation failed", false)]
+    [InlineData("command submission failed after allocate", false)]
+    public void IsAllocationMemoryFailure_MatchesAllocationAndExcludesDeviceFaults(
+        string message,
+        bool expected
+    )
+    {
+        OnnxRuntimeException ex = ProviderFailure(message);
+        Assert.Equal(expected, OnnxTiler.IsAllocationMemoryFailure(ex));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void IsAllocationMemoryFailure_ChecksOutOfMemoryAndInnerExceptions()
+    {
+        Assert.True(OnnxTiler.IsAllocationMemoryFailure(new OutOfMemoryException("shape")));
+        Assert.True(
+            OnnxTiler.IsAllocationMemoryFailure(
+                new InvalidOperationException("outer", new OutOfMemoryException("inner"))
+            )
+        );
+        Assert.True(
+            OnnxTiler.IsAllocationMemoryFailure(
+                new InvalidOperationException(
+                    "outer",
+                    ProviderFailure("Failed to allocate memory for requested buffer")
+                )
+            )
+        );
+        Assert.False(
+            OnnxTiler.IsAllocationMemoryFailure(new InvalidOperationException("config fault"))
+        );
+        Assert.False(
+            OnnxTiler.IsAllocationMemoryFailure(
+                new InvalidOperationException("outer", ProviderFailure("VK_ERROR_DEVICE_LOST"))
+            )
+        );
+        Assert.False(
+            OnnxTiler.IsAllocationMemoryFailure(
+                new InvalidOperationException(
+                    "outer",
+                    ProviderFailure(
+                        "VK_ERROR_DEVICE_LOST: Failed to allocate memory; is invalid due to a previous error"
+                    )
+                )
+            )
+        );
+        Assert.False(
+            OnnxTiler.IsAllocationMemoryFailure(
+                ProviderFailure(
+                    "VK_ERROR_DEVICE_LOST: Failed to allocate memory; is invalid due to a previous error"
+                )
+            )
+        );
+    }
+
+    private static DeviceMemoryProfile ProductionEsrganProfile(string model) =>
+        new()
+        {
+            Models = new Dictionary<string, ModelMemoryProfile>
+            {
+                [DeviceMemoryProfile.ModelKey(model, 0)] = new ModelMemoryProfile
+                {
+                    ActivationScale = 0.72,
+                    SessionReservationBytes = OnnxTiler.SessionReservationBytes,
+                },
+            },
+        };
+
+    private OnnxUpscaleEngine NewBookkeepingEngine() =>
+        new(
+            Substitute.For<IOnnxSessionFactory>(),
+            Options.Create(new UpscalerConfig { ModelsDirectory = _tempDir }),
+            Substitute.For<IDeviceMemoryCalibrator>(),
+            NullLogger<OnnxUpscaleEngine>.Instance
+        );
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public async Task MemoryPressureAtTheTilerCall_DescendsAndRecoversRatherThanLosingThePage()
     {
         // The other retry tests inject at the scope acquisition, which sits *before* the tiler call.
@@ -806,6 +1277,20 @@ public class OnnxUpscaleEngineMemoryRetryTests : IDisposable
 
         public int Thrown { get; private set; }
 
+        private readonly Lock _attemptGate = new();
+        private readonly List<OnnxTiler.TileSplit> _attemptedSplits = [];
+
+        public List<OnnxTiler.TileSplit> AttemptedSplits
+        {
+            get
+            {
+                lock (_attemptGate)
+                {
+                    return [.. _attemptedSplits];
+                }
+            }
+        }
+
         protected internal override byte[] UpscaleViaTiler(
             byte[] rgbBytes,
             int width,
@@ -816,6 +1301,11 @@ public class OnnxUpscaleEngineMemoryRetryTests : IDisposable
             CancellationToken cancellationToken
         )
         {
+            lock (_attemptGate)
+            {
+                _attemptedSplits.Add(split);
+            }
+
             if (FailuresLeft > 0)
             {
                 FailuresLeft--;

@@ -945,6 +945,137 @@ public class OnnxTilerTests : IDisposable
     }
 
     [Fact]
+    public void PlanTileSplit_SkipsATileShapeRejectedByMemoryPressure()
+    {
+        // Production shape measured on an RTX 2000 Ada (16 GiB, 14835 MiB budget after the AVIF
+        // reservation): the fp16 ESRGAN profile makes 1x2 of 1125x800 (padded 1216x832) the cheapest
+        // affordable grid. It OOMed on the real card, and the planner must skip that padded shape
+        // when the engine passes a rejection predicate, choosing another affordable grid whose shape
+        // is not rejected instead.
+        const string model = "4x_MangaJaNai_1600p_V1_ESRGAN_70k.onnx";
+        long budget = 14835L * 1024 * 1024;
+        var profile = new DeviceMemoryProfile
+        {
+            Models = new Dictionary<string, ModelMemoryProfile>
+            {
+                [DeviceMemoryProfile.ModelKey(model, 0)] = new ModelMemoryProfile
+                {
+                    ActivationScale = 0.72,
+                    SessionReservationBytes = OnnxTiler.SessionReservationBytes,
+                },
+            },
+        };
+
+        OnnxTiler.TileSplit baseline = OnnxTiler.PlanTileSplit(
+            1125,
+            1600,
+            4,
+            model,
+            memoryBudgetBytes: budget,
+            isFp16: true,
+            profile: profile
+        );
+
+        Assert.Equal(new OnnxTiler.TileSplit(1, 2, 1125, 800), baseline);
+        (int rejectedWidth, int rejectedHeight) = OnnxTiler.UniformTileTensorShape(baseline);
+        Assert.Equal((1216, 832), (rejectedWidth, rejectedHeight));
+        Assert.True(
+            OnnxTiler.PredictTilePeakBytes(baseline, 4, model, 0, isFp16: true, profile: profile)
+                <= budget
+        );
+
+        var consulted = new List<(int Width, int Height)>();
+        OnnxTiler.TileSplit replanned = OnnxTiler.PlanTileSplit(
+            1125,
+            1600,
+            4,
+            model,
+            memoryBudgetBytes: budget,
+            isFp16: true,
+            profile: profile,
+            isTileShapeRejected: (paddedWidth, paddedHeight) =>
+            {
+                consulted.Add((paddedWidth, paddedHeight));
+                return paddedWidth == rejectedWidth && paddedHeight == rejectedHeight;
+            }
+        );
+
+        Assert.Contains((rejectedWidth, rejectedHeight), consulted);
+        Assert.NotEqual(baseline, replanned);
+        (int chosenWidth, int chosenHeight) = OnnxTiler.UniformTileTensorShape(replanned);
+        Assert.NotEqual((rejectedWidth, rejectedHeight), (chosenWidth, chosenHeight));
+        // Exactly the next-cheapest affordable grid: 1x3 of 1125x534 (the baseline 1x2 was
+        // cheapest by total padded work, and 1x3 is cheaper than 2x2). Pinning the exact grid and
+        // staying below the emergency fallback rejects an implementation that skips every candidate
+        // and lets the seed fallback escape.
+        Assert.Equal(new OnnxTiler.TileSplit(1, 3, 1125, 534), replanned);
+        OnnxTiler.TileSplit emergencyFallback = OnnxTiler.TileSplit.For(
+            1125,
+            1600,
+            OnnxTiler.MinimumTileSize
+        );
+        Assert.NotEqual(emergencyFallback, replanned);
+        Assert.True(
+            replanned.TotalPaddedPixels < emergencyFallback.TotalPaddedPixels,
+            $"replanned work {replanned.TotalPaddedPixels} must beat the emergency fallback {emergencyFallback.TotalPaddedPixels}"
+        );
+        Assert.True(
+            OnnxTiler.PredictTilePeakBytes(replanned, 4, model, 0, isFp16: true, profile: profile)
+                <= budget,
+            "the replanned grid must still fit the budget"
+        );
+    }
+
+    [Fact]
+    public void PlanTileSplit_SkipsARejectedSinglePassShape()
+    {
+        // The whole-page candidate goes through its own safety gate and is returned before the grid
+        // loop. A rejection predicate has to be consulted there too, or a single-pass shape that
+        // just failed would be planned back unchanged.
+        const string model = "4x_MangaJaNai_1600p_V1_ESRGAN_70k.onnx";
+        long budget = 64L * 1024 * 1024 * 1024;
+        OnnxTiler.TileSplit singlePass = OnnxTiler.PlanTileSplit(
+            1125,
+            1600,
+            4,
+            model,
+            memoryBudgetBytes: budget,
+            isFp16: true
+        );
+        Assert.Equal(new OnnxTiler.TileSplit(1, 1, 1125, 1600), singlePass);
+        (int rejectedWidth, int rejectedHeight) = OnnxTiler.UniformTileTensorShape(singlePass);
+
+        OnnxTiler.TileSplit replanned = OnnxTiler.PlanTileSplit(
+            1125,
+            1600,
+            4,
+            model,
+            memoryBudgetBytes: budget,
+            isFp16: true,
+            isTileShapeRejected: (paddedWidth, paddedHeight) =>
+                paddedWidth == rejectedWidth && paddedHeight == rejectedHeight
+        );
+
+        Assert.NotEqual(singlePass, replanned);
+        // With ample budget the planner's next-best after the rejected whole page is the cheapest
+        // quality-saturated grid, 1x2 of 1125x800 — not the whole page and not the seed fallback.
+        Assert.Equal(new OnnxTiler.TileSplit(1, 2, 1125, 800), replanned);
+        (int chosenWidth, int chosenHeight) = OnnxTiler.UniformTileTensorShape(replanned);
+        Assert.NotEqual((rejectedWidth, rejectedHeight), (chosenWidth, chosenHeight));
+        OnnxTiler.TileSplit emergencyFallback = OnnxTiler.TileSplit.For(
+            1125,
+            1600,
+            OnnxTiler.MinimumTileSize
+        );
+        Assert.NotEqual(emergencyFallback, replanned);
+        Assert.True(
+            replanned.TotalPaddedPixels < emergencyFallback.TotalPaddedPixels,
+            $"replanned work {replanned.TotalPaddedPixels} must beat the emergency fallback {emergencyFallback.TotalPaddedPixels}"
+        );
+        Assert.True(OnnxTiler.PredictTilePeakBytes(replanned, 4, model, 0, isFp16: true) <= budget);
+    }
+
+    [Fact]
     public void PlanTileSplit_HasNoScaleAwareUpperCap()
     {
         // The old model clamped 4x models to 512 px and 2x models to 1024 px regardless of memory.

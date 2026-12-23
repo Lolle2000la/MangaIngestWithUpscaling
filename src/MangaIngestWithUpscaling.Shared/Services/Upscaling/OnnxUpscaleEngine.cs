@@ -184,7 +184,15 @@ public class OnnxUpscaleEngine(
     /// (<see cref="OnnxTiler.UniformTileTensorShape"/>), so a run of them shares a shape already.
     /// </para>
     /// </summary>
-    private (string Model, int Width, int Height, OnnxTiler.TileSplit Split) _stickyPlan;
+    private (
+        string Model,
+        int Width,
+        int Height,
+        int Scale,
+        bool IsFp16,
+        GpuBackend Backend,
+        OnnxTiler.TileSplit Split
+    ) _stickyPlan;
 
     /// <summary>
     /// How far the sticky plan's predicted peak may exceed the current budget before the page is
@@ -193,6 +201,64 @@ public class OnnxUpscaleEngine(
     /// backstop for anything the bound lets through.
     /// </summary>
     private const double StickyPlanBudgetTolerance = 0.05;
+
+    /// <summary>
+    /// How far the budget must grow above the budget at which a padded tile shape hit memory
+    /// pressure before that shape is planned again. Same 5% reasoning as
+    /// <see cref="StickyPlanBudgetTolerance"/>: budgets wobble by a few megabytes between pages
+    /// (and pressure can be transient), so retrying at essentially the same budget would repeat the
+    /// failure. Only a meaningful increase makes the shape plausible again, and if it fails there
+    /// the recorded budget is raised to the larger value.
+    /// </summary>
+    private const double FailedTileShapeBudgetMargin = 0.05;
+
+    /// <summary>
+    /// Upper bound on the failed-tile-shape memory. The number of distinct model/backend/shape
+    /// combinations a process meets is small, but it is not trusted to stay bounded on a host that
+    /// churns models or tile shapes; overflow clears the map and restarts, which only costs one
+    /// repeated failed attempt per shape — never a wrong answer.
+    /// </summary>
+    private const int FailedTileShapeCacheCapacity = 64;
+
+    /// <summary>
+    /// Padded tile shapes that hit an allocation-type memory failure and the largest memory budget
+    /// each failed at, for this process. The engine is a registered singleton, so this is
+    /// process-lifetime state rather than a persistent calibration: it is the in-process memory of
+    /// what actually failed, which the planner's estimate cannot know. A grid the engine had to
+    /// halve away from is therefore not planned again at the same budget on the next page.
+    /// <para>
+    /// Keyed by model path, backend, scale, dtype precision and padded tensor shape, because the
+    /// same padded shape is a different allocation problem on another model/provider/precision.
+    /// Only allocation failures (<see cref="OnnxTiler.IsAllocationMemoryFailure"/>) are recorded —
+    /// never device-lost/reset faults, configuration faults, cancellations or non-finite output.
+    /// Guarded by <see cref="_failedTileShapeGate"/>; only this dictionary is touched under that
+    /// lock, so no planner or session-factory call runs under it and it cannot invert the
+    /// <see cref="_stickyPlanGate"/> / <see cref="_sessionShapeGate"/> pairing.
+    /// </para>
+    /// </summary>
+    private readonly Dictionary<FailedTileShapeKey, long> _failedTileShapes = new();
+
+    private readonly Lock _failedTileShapeGate = new();
+
+    private readonly record struct FailedTileShapeKey(
+        string ModelPath,
+        GpuBackend Backend,
+        int Scale,
+        bool IsFp16,
+        int PaddedWidth,
+        int PaddedHeight
+    );
+
+    /// <summary>
+    /// Whether a shape whose largest observed failure was <paramref name="failedBudgetBytes"/>
+    /// should still be rejected at <paramref name="budgetBytes"/>. At or below the failed budget
+    /// plus the headroom margin the shape stays blocked; above it the shape may be retried. The
+    /// comparison goes through double so a huge failed budget cannot overflow the multiplication.
+    /// </summary>
+    internal static bool IsFailedTileShapeBlockedAtBudget(
+        long failedBudgetBytes,
+        long budgetBytes
+    ) => budgetBytes <= failedBudgetBytes * (1 + FailedTileShapeBudgetMargin);
 
     /// <summary>
     /// Device memory the engine's own cached session holds once it has run a page, as the planner
@@ -2703,6 +2769,13 @@ public class OnnxUpscaleEngine(
                             attempt.TileWidth,
                             attempt.TileHeight
                         );
+                        // Remember the shape that actually failed at this budget so the next page
+                        // does not plan it again (see _failedTileShapes). Only allocation failures
+                        // are shape evidence; a device-lost/reset fault says nothing about the shape.
+                        if (OnnxTiler.IsAllocationMemoryFailure(ex))
+                        {
+                            RecordTileShapeMemoryFailure(modelPath, scale, isFp16, attempt, budget);
+                        }
                         // Synchronous flush, not InvalidateSession: the deferred drain waits for
                         // every read scope, and the halved retry takes a new one immediately, so the
                         // OOM-causing session would stay resident for the whole retry and double peak
@@ -2757,6 +2830,13 @@ public class OnnxUpscaleEngine(
                             attempt.TileHeight,
                             OnnxTiler.EmergencyTileFloor
                         );
+                        // Even the floor shape failed at this budget; remembering it keeps the next
+                        // page from planning it and hitting the same failure first — but only for
+                        // an allocation failure, not a device fault that says nothing about the shape.
+                        if (OnnxTiler.IsAllocationMemoryFailure(ex))
+                        {
+                            RecordTileShapeMemoryFailure(modelPath, scale, isFp16, attempt, budget);
+                        }
                         sessionFactory.InvalidateSession(modelPath);
                         throw;
                     }
@@ -3206,10 +3286,16 @@ public class OnnxUpscaleEngine(
     /// </para>
     /// </summary>
     /// <summary>
-    /// The sticky plan for <paramref name="modelPath"/> at this page size, or a fresh one when the last
-    /// plan was for a different model or page size, or no longer fits the budget within
-    /// <see cref="StickyPlanBudgetTolerance"/>. Internal so the reuse rule can be exercised without a
-    /// device.
+    /// The sticky plan for <paramref name="modelPath"/> at this page size and scale/backend/precision
+    /// context, or a fresh one when the last plan was for a different model, page size or context, no
+    /// longer fits the budget within <see cref="StickyPlanBudgetTolerance"/>, or its padded tile shape
+    /// hit memory pressure at this budget (see <see cref="_failedTileShapes"/>). When a failed-shape
+    /// entry for the same model/backend/scale/precision is now unblocked at this budget and has a
+    /// different padded shape from the sticky plan, the plan is re-planned so the previously failed
+    /// shape can be reconsidered; the retained entry still blocks it again if the budget returns to the
+    /// failed value. The replanned split replaces the sticky one, so a descent the engine had to
+    /// perform does not become the plan for the next page by default. Internal so the reuse rule can
+    /// be exercised without a device.
     /// </summary>
     internal OnnxTiler.TileSplit ReuseOrPlanTileSplit(
         string modelPath,
@@ -3224,10 +3310,15 @@ public class OnnxUpscaleEngine(
     {
         lock (_stickyPlanGate)
         {
+            GpuBackend backend = GetEffectiveBackendForStickyPlan(modelPath);
+
             if (
                 string.Equals(_stickyPlan.Model, modelPath, StringComparison.Ordinal)
                 && _stickyPlan.Width == width
                 && _stickyPlan.Height == height
+                && _stickyPlan.Scale == scale
+                && _stickyPlan.IsFp16 == isFp16
+                && _stickyPlan.Backend == backend
             )
             {
                 // Predicted now rather than remembered: the shape this plan runs may have been measured
@@ -3244,7 +3335,33 @@ public class OnnxUpscaleEngine(
                     isFp16,
                     profile
                 );
-                if (peak <= (long)(budget * (1 + StickyPlanBudgetTolerance)))
+                bool shapeRejected = IsTileShapeRejected(
+                    modelPath,
+                    scale,
+                    isFp16,
+                    backend,
+                    _stickyPlan.Split,
+                    budget
+                );
+                // A failed shape is kept forever (until cache overflow), so budget growth can make
+                // it unblocked again. If the sticky plan is a different shape than one that is now
+                // retryable, replan so the planner can reconsider it. When the sticky plan already is
+                // that shape, keep returning it instead of replanning on every page.
+                bool unblockedDifferentShape =
+                    !shapeRejected
+                    && HasUnblockedDifferentFailedTileShape(
+                        modelPath,
+                        scale,
+                        isFp16,
+                        backend,
+                        _stickyPlan.Split,
+                        budget
+                    );
+                if (
+                    !shapeRejected
+                    && !unblockedDifferentShape
+                    && peak <= (long)(budget * (1 + StickyPlanBudgetTolerance))
+                )
                 {
                     logger.LogDebug(
                         "Keeping the previous page's plan for {Model} at {Width}x{Height}: {Columns}x{Rows} tiles of {TileWidth}x{TileHeight} (predicted peak: {PeakMb} MB, budget: {BudgetMb} MB).",
@@ -3270,10 +3387,311 @@ public class OnnxUpscaleEngine(
                 budget,
                 modelSizeBytes,
                 isFp16,
-                profile
+                profile,
+                (paddedWidth, paddedHeight) =>
+                    IsTileShapeRejected(
+                        modelPath,
+                        scale,
+                        isFp16,
+                        backend,
+                        paddedWidth,
+                        paddedHeight,
+                        budget
+                    )
             );
-            _stickyPlan = (modelPath, width, height, planned);
+            _stickyPlan = (modelPath, width, height, scale, isFp16, backend, planned);
             return planned;
+        }
+    }
+
+    /// <summary>
+    /// Records that a padded tile shape actually hit an allocation memory failure at
+    /// <paramref name="budget"/>, keeping the largest budget it failed at. Internal so the
+    /// sticky/replan rule can be exercised without a GPU. Only the failed-shape dictionary is
+    /// locked; the backend lookup happens before the lock and no planner or session-factory call
+    /// runs under it. Best-effort: a bookkeeping exception is logged at debug and swallowed so it
+    /// can never replace the original memory exception being handled.
+    /// </summary>
+    internal void RecordTileShapeMemoryFailure(
+        string modelPath,
+        int scale,
+        bool isFp16,
+        int paddedWidth,
+        int paddedHeight,
+        long budget
+    )
+    {
+        try
+        {
+            GpuBackend backend = sessionFactory.GetEffectiveBackend();
+            var key = new FailedTileShapeKey(
+                NormalizeFailureMemoryModelPath(modelPath),
+                backend,
+                scale,
+                isFp16,
+                paddedWidth,
+                paddedHeight
+            );
+            lock (_failedTileShapeGate)
+            {
+                if (_failedTileShapes.TryGetValue(key, out long recorded) && recorded >= budget)
+                {
+                    return;
+                }
+
+                if (
+                    _failedTileShapes.Count >= FailedTileShapeCacheCapacity
+                    && !_failedTileShapes.ContainsKey(key)
+                )
+                {
+                    _failedTileShapes.Clear();
+                }
+
+                _failedTileShapes[key] = budget;
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "Could not record the failed tile shape {Width}x{Height} for {Model}; ignoring.",
+                paddedWidth,
+                paddedHeight,
+                Path.GetFileName(modelPath)
+            );
+        }
+    }
+
+    private void RecordTileShapeMemoryFailure(
+        string modelPath,
+        int scale,
+        bool isFp16,
+        OnnxTiler.TileSplit split,
+        long budget
+    )
+    {
+        try
+        {
+            (int paddedWidth, int paddedHeight) = OnnxTiler.UniformTileTensorShape(split);
+            RecordTileShapeMemoryFailure(
+                modelPath,
+                scale,
+                isFp16,
+                paddedWidth,
+                paddedHeight,
+                budget
+            );
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "Could not compute or record the failed tile shape for {Model}; ignoring.",
+                Path.GetFileName(modelPath)
+            );
+        }
+    }
+
+    /// <summary>
+    /// Reads the effective backend for sticky-plan identity and failed-shape bookkeeping. Best-effort:
+    /// a failure returns the default backend rather than breaking planning.
+    /// </summary>
+    private GpuBackend GetEffectiveBackendForStickyPlan(string modelPath)
+    {
+        try
+        {
+            return sessionFactory.GetEffectiveBackend();
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "Could not read the effective backend for {Model}; continuing with the default backend.",
+                Path.GetFileName(modelPath)
+            );
+            return default;
+        }
+    }
+
+    /// <summary>
+    /// Whether there is a failed-shape entry for the same model, backend, scale and precision whose
+    /// padded shape differs from <paramref name="stickySplit"/> and is no longer blocked at
+    /// <paramref name="budget"/> (see <see cref="IsFailedTileShapeBlockedAtBudget"/>). Entries are
+    /// retained until cache overflow, so the caller uses this to discard a sticky fallback plan and
+    /// let the planner reconsider the previously failed shape now that the budget grew past the
+    /// margin. A sticky plan that already is that shape returns false, avoiding a replan on every
+    /// page at the higher budget. Best-effort: a failure here returns false rather than breaking
+    /// planning. Callers hold <see cref="_stickyPlanGate"/>; this method only takes
+    /// <see cref="_failedTileShapeGate"/> (sticky -> failure locking order), and it makes no planner
+    /// or session-factory call under the failure lock.
+    /// </summary>
+    private bool HasUnblockedDifferentFailedTileShape(
+        string modelPath,
+        int scale,
+        bool isFp16,
+        GpuBackend backend,
+        OnnxTiler.TileSplit stickySplit,
+        long budget
+    )
+    {
+        try
+        {
+            (int stickyWidth, int stickyHeight) = OnnxTiler.UniformTileTensorShape(stickySplit);
+            string normalizedPath = NormalizeFailureMemoryModelPath(modelPath);
+            lock (_failedTileShapeGate)
+            {
+                foreach ((FailedTileShapeKey key, long failedBudget) in _failedTileShapes)
+                {
+                    if (
+                        key.Scale == scale
+                        && key.IsFp16 == isFp16
+                        && key.Backend == backend
+                        && string.Equals(key.ModelPath, normalizedPath, StringComparison.Ordinal)
+                        && (key.PaddedWidth != stickyWidth || key.PaddedHeight != stickyHeight)
+                        && !IsFailedTileShapeBlockedAtBudget(failedBudget, budget)
+                    )
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "Could not inspect failed tile shapes for {Model}; keeping the sticky plan.",
+                Path.GetFileName(modelPath)
+            );
+            return false;
+        }
+    }
+
+    private static string NormalizeFailureMemoryModelPath(string modelPath)
+    {
+        try
+        {
+            return Path.GetFullPath(modelPath);
+        }
+        catch
+        {
+            return modelPath;
+        }
+    }
+
+    /// <summary>
+    /// Whether <paramref name="paddedWidth"/> x <paramref name="paddedHeight"/> failed at a budget
+    /// this page is still at (see <see cref="IsFailedTileShapeBlockedAtBudget"/>). The backend is
+    /// read before the lock, and this helper is the only thing the planner callback calls.
+    /// Best-effort like the recording side: a bookkeeping failure answers false so planning
+    /// continues. Internal so the bookkeeping rules can be exercised without a GPU.
+    /// </summary>
+    internal bool IsTileShapeRejected(
+        string modelPath,
+        int scale,
+        bool isFp16,
+        int paddedWidth,
+        int paddedHeight,
+        long budget
+    )
+    {
+        try
+        {
+            GpuBackend backend = sessionFactory.GetEffectiveBackend();
+            return IsTileShapeRejected(
+                modelPath,
+                scale,
+                isFp16,
+                backend,
+                paddedWidth,
+                paddedHeight,
+                budget
+            );
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "Could not query the failed tile shape {Width}x{Height} for {Model}; treating it as allowed.",
+                paddedWidth,
+                paddedHeight,
+                Path.GetFileName(modelPath)
+            );
+            return false;
+        }
+    }
+
+    private bool IsTileShapeRejected(
+        string modelPath,
+        int scale,
+        bool isFp16,
+        GpuBackend backend,
+        int paddedWidth,
+        int paddedHeight,
+        long budget
+    )
+    {
+        try
+        {
+            var key = new FailedTileShapeKey(
+                NormalizeFailureMemoryModelPath(modelPath),
+                backend,
+                scale,
+                isFp16,
+                paddedWidth,
+                paddedHeight
+            );
+            lock (_failedTileShapeGate)
+            {
+                return _failedTileShapes.TryGetValue(key, out long failedBudget)
+                    && IsFailedTileShapeBlockedAtBudget(failedBudget, budget);
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "Could not query the failed tile shape {Width}x{Height} for {Model}; treating it as allowed.",
+                paddedWidth,
+                paddedHeight,
+                Path.GetFileName(modelPath)
+            );
+            return false;
+        }
+    }
+
+    private bool IsTileShapeRejected(
+        string modelPath,
+        int scale,
+        bool isFp16,
+        GpuBackend backend,
+        OnnxTiler.TileSplit split,
+        long budget
+    )
+    {
+        try
+        {
+            (int paddedWidth, int paddedHeight) = OnnxTiler.UniformTileTensorShape(split);
+            return IsTileShapeRejected(
+                modelPath,
+                scale,
+                isFp16,
+                backend,
+                paddedWidth,
+                paddedHeight,
+                budget
+            );
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "Could not query the failed tile shape for {Model}; treating it as allowed.",
+                Path.GetFileName(modelPath)
+            );
+            return false;
         }
     }
 

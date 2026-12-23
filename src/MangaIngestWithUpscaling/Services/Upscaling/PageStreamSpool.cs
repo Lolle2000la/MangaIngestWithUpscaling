@@ -856,7 +856,17 @@ public sealed class PageStreamSpool : IPageSpoolStore
             // rather than wrapping the handle being closed.
             if (closeState is { } state)
             {
-                _store.CloseAttempt(session.Attempt, state);
+                // Hook in place of the real close, under the session gate as production does, so a
+                // test can hold one finalizer inside CloseAttempt and prove a concurrent finalizer
+                // waits on the gate and observes the closed attempt/STATE rather than racing it.
+                if (CloseAttemptForTests is { } closeAttemptForTests)
+                {
+                    closeAttemptForTests(session.Attempt, state);
+                }
+                else
+                {
+                    _store.CloseAttempt(session.Attempt, state);
+                }
             }
 
             return true;
@@ -1042,6 +1052,14 @@ public sealed class PageStreamSpool : IPageSpoolStore
     /// can first observe the session as absent and assert the attempt was detached/closed first.
     /// </summary>
     internal Action? AfterSessionRemovedForTests { get; set; }
+
+    /// <summary>
+    /// Test seam invoked in place of <see cref="PageSpoolStore.CloseAttempt(PageSpoolAttempt, PageSpoolState)"/>
+    /// while the session gate is held (production leaves this null and calls the store directly).
+    /// Lets a test pause a finalizer inside the close and prove a concurrent finalizer blocks on
+    /// the gate until the terminal STATE is written and the attempt lock released.
+    /// </summary>
+    internal Action<PageSpoolAttempt, PageSpoolState>? CloseAttemptForTests { get; set; }
 
     private readonly record struct SourceFingerprintCacheEntry(
         string SourcePath,

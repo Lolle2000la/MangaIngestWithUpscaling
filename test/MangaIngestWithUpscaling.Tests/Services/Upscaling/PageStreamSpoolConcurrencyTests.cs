@@ -350,7 +350,12 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
 
             try
             {
-                for (int iteration = 0; iteration < 100; iteration++)
+                // 25 iterations per churner is still 200 identity changes — plenty to replace the
+                // session many times and exercise the race — without the O(n^2) scan volume 800
+                // abandoned attempts produce: OpenOrAdopt scans every attempt under the exclusive
+                // root lock, so the original 100-iteration count made the test itself spend ~9 s
+                // and occasionally exceeded PageSpoolRootLock's 10 s timeout under full-suite load.
+                for (int iteration = 0; iteration < 25; iteration++)
                 {
                     // Alternating per iteration, so the identity keeps changing under the writers.
                     string identity = identities[(worker + iteration) % identities.Length];
@@ -778,6 +783,133 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
         Assert.IsType<PageSpoolContentionException>(manifestError);
         Assert.True(session.Finalized);
         Assert.Equal("Published", File.ReadAllText(session.Attempt.StatePath).Trim());
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void SealSession_ConcurrentFinalizer_WaitsForCloseUnderTheGate()
+    {
+        // cfd4adb8 moved the detached attempt's CloseAttempt under the session gate, so a second
+        // finalizer that waits on the gate observes the closed attempt and its terminal STATE.
+        // This holds the first finalizer inside CloseAttempt and proves the second cannot return
+        // until the close (STATE write + lock release) is complete.
+        const int taskId = 216;
+        string directory = Path.Combine(_spoolDirectory, "close-under-gate");
+        Directory.CreateDirectory(directory);
+        var config = Options.Create(new UpscalerConfig { SpoolDirectory = directory });
+        var store = new PageSpoolStore(config, Substitute.For<ILogger<PageSpoolStore>>());
+        var spool = new PageStreamSpool(Substitute.For<ILogger<PageStreamSpool>>(), config, store);
+        try
+        {
+            PageStreamSession session = spool.GetOrCreateSession(
+                taskId,
+                Identity,
+                Engine,
+                pageCount: 1
+            );
+
+            using var entered = new ManualResetEventSlim(false);
+            using var release = new ManualResetEventSlim(false);
+            spool.CloseAttemptForTests = (attempt, state) =>
+            {
+                entered.Set();
+                Assert.True(release.Wait(TimeSpan.FromSeconds(10)));
+                store.CloseAttempt(attempt, state);
+            };
+
+            bool? firstResult = null;
+            Exception? firstError = null;
+            var first = new Thread(() =>
+            {
+                try
+                {
+                    firstResult = spool.SealSession(session, PageSpoolState.Published);
+                }
+                catch (Exception ex)
+                {
+                    firstError = ex;
+                }
+            })
+            {
+                IsBackground = true,
+                Name = "spool-seal-close-under-gate-first",
+            };
+
+            bool? secondResult = null;
+            Exception? secondError = null;
+            string? stateSeenBySecond = null;
+            var second = new Thread(() =>
+            {
+                try
+                {
+                    secondResult = spool.SealSession(session, PageSpoolState.Published);
+                    stateSeenBySecond = File.ReadAllText(session.Attempt.StatePath).Trim();
+                }
+                catch (Exception ex)
+                {
+                    secondError = ex;
+                }
+            })
+            {
+                IsBackground = true,
+                Name = "spool-seal-close-under-gate-second",
+            };
+
+            bool firstStarted = false;
+            bool secondStarted = false;
+            try
+            {
+                first.Start();
+                firstStarted = true;
+                Assert.True(
+                    entered.Wait(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken),
+                    "SealSession did not reach CloseAttemptForTests."
+                );
+
+                second.Start();
+                secondStarted = true;
+                Assert.False(
+                    second.Join(TimeSpan.FromMilliseconds(200)),
+                    "A concurrent finalizer returned while the first was still inside CloseAttempt."
+                );
+
+                release.Set();
+                Assert.True(
+                    first.Join(TimeSpan.FromSeconds(10)),
+                    "The first finalizer did not return after CloseAttempt was released."
+                );
+                Assert.True(
+                    second.Join(TimeSpan.FromSeconds(10)),
+                    "The second finalizer did not return after the gate was released."
+                );
+            }
+            finally
+            {
+                spool.CloseAttemptForTests = null;
+                release.Set();
+                if (firstStarted && first.IsAlive)
+                {
+                    first.Join(TimeSpan.FromSeconds(10));
+                }
+
+                if (secondStarted && second.IsAlive)
+                {
+                    second.Join(TimeSpan.FromSeconds(10));
+                }
+            }
+
+            Assert.Null(firstError);
+            Assert.Null(secondError);
+            Assert.True(firstResult);
+            Assert.False(secondResult);
+            Assert.Equal("Published", stateSeenBySecond);
+            Assert.Equal("Published", File.ReadAllText(session.Attempt.StatePath).Trim());
+        }
+        finally
+        {
+            spool.CloseAttemptForTests = null;
+            spool.ShutdownGracefully();
+        }
     }
 
     [Fact]

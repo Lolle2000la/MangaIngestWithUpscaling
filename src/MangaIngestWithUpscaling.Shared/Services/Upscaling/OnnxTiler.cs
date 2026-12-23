@@ -1062,6 +1062,14 @@ public static class OnnxTiler
     /// the memory model is quadratic in tile pixels with no cliff, so a large budget on a big card
     /// yields a single pass instead of an arbitrary clamp that left memory and throughput unused.
     /// </para>
+    /// <para>
+    /// <paramref name="isTileShapeRejected"/> lets the engine exclude a padded tensor shape that
+    /// already hit memory pressure at this budget (see the engine's failed-shape memory). It is
+    /// consulted before either fit test, for the whole-page candidate and for every grid candidate,
+    /// so a shape that failed is not planned again merely because the estimate still says it fits.
+    /// The emergency floors below ignore it: when nothing else is affordable the engine's own
+    /// halving descent is the backstop rather than returning nothing.
+    /// </para>
     /// </summary>
     public static TileSplit PlanTileSplit(
         int width,
@@ -1071,7 +1079,8 @@ public static class OnnxTiler
         long memoryBudgetBytes,
         long modelSizeBytes = 0,
         bool isFp16 = false,
-        DeviceMemoryProfile? profile = null
+        DeviceMemoryProfile? profile = null,
+        Func<int, int, bool>? isTileShapeRejected = null
     )
     {
         long weights = EstimateModelBytes(modelNameOrPath, modelSizeBytes);
@@ -1133,9 +1142,16 @@ public static class OnnxTiler
             singlePass,
             weights + sessionReservation + singlePassActivation
         );
-        bool singlePassFits = singlePassObserved is { } measuredSinglePass
-            ? measuredSinglePass <= memoryBudgetBytes * SinglePassSafetyFraction
-            : weights + singlePassActivation <= sessionBudget * SinglePassSafetyFraction;
+        (int singlePassWidth, int singlePassHeight) = UniformTileTensorShape(singlePass);
+        bool singlePassRejected =
+            isTileShapeRejected?.Invoke(singlePassWidth, singlePassHeight) == true;
+        bool singlePassFits =
+            !singlePassRejected
+            && (
+                singlePassObserved is { } measuredSinglePass
+                    ? measuredSinglePass <= memoryBudgetBytes * SinglePassSafetyFraction
+                    : weights + singlePassActivation <= sessionBudget * SinglePassSafetyFraction
+            );
         if (singlePassFits)
         {
             return singlePass;
@@ -1172,6 +1188,15 @@ public static class OnnxTiler
                 }
 
                 var candidate = new TileSplit(columns, rows, tileWidth, tileHeight);
+                (int candidatePaddedWidth, int candidatePaddedHeight) = UniformTileTensorShape(
+                    candidate
+                );
+                if (
+                    isTileShapeRejected?.Invoke(candidatePaddedWidth, candidatePaddedHeight) == true
+                )
+                {
+                    continue;
+                }
 
                 // Measured for a shape this device has already run, analytic otherwise. The
                 // analytic estimate is held against the session budget (the reservation is already
@@ -2720,6 +2745,75 @@ public static class OnnxTiler
 
         return false;
     }
+
+    /// <summary>
+    /// True for failures that mean a shape did not fit in device memory, as opposed to a lost
+    /// device, reset, illegal access or command-submission fault. The memory-pressure descent still
+    /// uses <see cref="IsMemoryException"/>; the failed-tile-shape memory uses this narrower test so
+    /// a driver event is not remembered as evidence against one padded shape.
+    /// <para>
+    /// Device/driver fault tokens are checked first and win: a message carrying device lost, reset,
+    /// illegal memory access, command submission, DXGI_ERROR or suspended/disconnected context is
+    /// excluded even when it also carries allocation or cascade tokens (for example
+    /// <c>VK_ERROR_DEVICE_LOST … Failed to allocate … is invalid due to a previous error</c>). Only
+    /// then are allocation failures matched: <see cref="OutOfMemoryException"/> and the
+    /// allocation-specific provider messages <c>allocate</c>, <c>out of memory</c>,
+    /// <c>cudaMalloc</c>, <c>hipMalloc</c>, <c>VK_ERROR_OUT_OF</c>, <c>raw_hash_map</c>,
+    /// <c>allocation failed</c>, <c>CL_MEM_OBJECT_ALLOCATION_FAILURE</c> and Dawn's consequence text
+    /// <c>is invalid due to a previous error</c>. Inner exceptions are checked recursively with the
+    /// same rule: an outer device fault returns false; otherwise an inner allocation failure makes
+    /// the exception an allocation failure.
+    /// </para>
+    /// </summary>
+    internal static bool IsAllocationMemoryFailure(Exception ex)
+    {
+        if (ex is OnnxRuntimeException onnxEx && ContainsDeviceFaultToken(onnxEx.Message))
+        {
+            return false;
+        }
+
+        if (ex is OutOfMemoryException)
+        {
+            return true;
+        }
+
+        if (ex is OnnxRuntimeException runtimeEx && ContainsAllocationToken(runtimeEx.Message))
+        {
+            return true;
+        }
+
+        return ex.InnerException != null && IsAllocationMemoryFailure(ex.InnerException);
+    }
+
+    private static bool ContainsDeviceFaultToken(string msg) =>
+        msg.Contains("device lost", StringComparison.OrdinalIgnoreCase)
+        || msg.Contains("VK_ERROR_DEVICE_LOST", StringComparison.OrdinalIgnoreCase)
+        || msg.Contains("DEVICE_LOST", StringComparison.OrdinalIgnoreCase)
+        || msg.Contains("command submission", StringComparison.OrdinalIgnoreCase)
+        || msg.Contains("illegal memory access", StringComparison.OrdinalIgnoreCase)
+        || msg.Contains("cudaerrorillegaladdress", StringComparison.OrdinalIgnoreCase)
+        || msg.Contains("device_disconnected", StringComparison.OrdinalIgnoreCase)
+        || msg.Contains("device disconnected", StringComparison.OrdinalIgnoreCase)
+        || msg.Contains("context lost", StringComparison.OrdinalIgnoreCase)
+        || msg.Contains("context is lost", StringComparison.OrdinalIgnoreCase)
+        || msg.Contains("device suspended", StringComparison.OrdinalIgnoreCase)
+        || msg.Contains("has been suspended", StringComparison.OrdinalIgnoreCase)
+        || msg.Contains("driver reset", StringComparison.OrdinalIgnoreCase)
+        || msg.Contains("device reset", StringComparison.OrdinalIgnoreCase)
+        || msg.Contains("gpu reset", StringComparison.OrdinalIgnoreCase)
+        || msg.Contains("will not respond", StringComparison.OrdinalIgnoreCase)
+        || msg.Contains("DXGI_ERROR", StringComparison.OrdinalIgnoreCase);
+
+    private static bool ContainsAllocationToken(string msg) =>
+        msg.Contains("allocate", StringComparison.OrdinalIgnoreCase)
+        || msg.Contains("out of memory", StringComparison.OrdinalIgnoreCase)
+        || msg.Contains("cudaMalloc", StringComparison.OrdinalIgnoreCase)
+        || msg.Contains("hipMalloc", StringComparison.OrdinalIgnoreCase)
+        || msg.Contains("VK_ERROR_OUT_OF", StringComparison.OrdinalIgnoreCase)
+        || msg.Contains("raw_hash_map", StringComparison.OrdinalIgnoreCase)
+        || msg.Contains("allocation failed", StringComparison.OrdinalIgnoreCase)
+        || msg.Contains("CL_MEM_OBJECT_ALLOCATION_FAILURE", StringComparison.OrdinalIgnoreCase)
+        || msg.Contains("is invalid due to a previous error", StringComparison.OrdinalIgnoreCase);
 
     public static byte[] ExtractCrop(byte[] src, int srcWidth, int x, int y, int w, int h)
     {
