@@ -326,6 +326,19 @@
         }
     }
 
+    /// <summary>
+    ///     These dialogs mutate data while their Submit is in flight, so backdrop clicks, Escape and
+    ///     the header close button must not dismiss them out from under the running mutation. The
+    ///     dialog components also declare the same defaults for callers that show them directly.
+    /// </summary>
+    private static DialogOptions CreateNonDismissibleDialogOptions() =>
+        new()
+        {
+            BackdropClick = false,
+            CloseOnEscapeKey = false,
+            CloseButton = false,
+        };
+
     private async Task OnMergeSelected()
     {
         if (_isProcessing || selectedMangas == null || !selectedMangas.Any()) return;
@@ -337,7 +350,10 @@
                 { x => x.Mangas, selectedMangas.ToList() }
             };
 
-            var dialog = await DialogService.ShowAsync<MergeMangaDialog>(Loc["Dialog_Merge_Title"], parameters);
+            var dialog = await DialogService.ShowAsync<MergeMangaDialog>(
+                Loc["Dialog_Merge_Title"],
+                parameters,
+                CreateNonDismissibleDialogOptions());
             var result = await dialog.Result;
 
             if (result is { Canceled: false })
@@ -367,7 +383,10 @@
             {
                 { x => x.Mangas, selectedMangas.ToList() }
             };
-            var dialog = await DialogService.ShowAsync<MoveMangasToLibraryDialog>(Loc["Dialog_Move_Title"], parameters);
+            var dialog = await DialogService.ShowAsync<MoveMangasToLibraryDialog>(
+                Loc["Dialog_Move_Title"],
+                parameters,
+                CreateNonDismissibleDialogOptions());
             var result = await dialog.Result;
             if (result is { Canceled: false })
             {
@@ -392,17 +411,23 @@
         _isProcessing = true;
         try
         {
+            // Snapshot the selection: the dialog reconciles/prunes rows while it runs, and iterating
+            // a live selection set could otherwise see rows removed mid-batch.
             var parameters = new DialogParameters<DeleteMangasDialog>
             {
-                { x => x.Mangas, selectedMangas }
+                { x => x.Mangas, selectedMangas.ToList() }
             };
 
-            var dialog = await DialogService.ShowAsync<DeleteMangasDialog>(Loc["Dialog_Delete_Title"], parameters);
+            var dialog = await DialogService.ShowAsync<DeleteMangasDialog>(
+                Loc["Dialog_Delete_Title"],
+                parameters,
+                CreateNonDismissibleDialogOptions());
             var result = await dialog.Result;
 
             if (result is { Canceled: false })
             {
                 await table.ReloadServerData();
+                await PruneDetachedSelectionAsync();
             }
         }
         catch (Exception e)
@@ -423,15 +448,18 @@
         _isProcessing = true;
         try
         {
-            var dialog = await DialogService.ShowAsync<DeleteMangasDialog>(Loc["Dialog_DeleteSingle_Title"], new
-            DialogParameters<DeleteMangasDialog>
-            {
-                { x => x.Mangas, new List<Manga> { manga } }
-            });
+            var dialog = await DialogService.ShowAsync<DeleteMangasDialog>(
+                Loc["Dialog_DeleteSingle_Title"],
+                new DialogParameters<DeleteMangasDialog>
+                {
+                    { x => x.Mangas, new List<Manga> { manga } }
+                },
+                CreateNonDismissibleDialogOptions());
             var result = await dialog.Result;
             if (result is { Canceled: false })
             {
                 await table.ReloadServerData();
+                await PruneDetachedSelectionAsync();
             }
         }
         catch (Exception e)
@@ -446,6 +474,16 @@
         }
     }
 
+    private Task PruneDetachedSelectionAsync() =>
+        _dbGate.RunAsync(() =>
+        {
+            // The delete dialog detaches the manga rows it deleted from this circuit's context;
+            // drop them from the selection so later bulk actions cannot reference deleted rows.
+            // Entry() reads the shared change tracker, so this runs through the context gate.
+            selectedMangas.RemoveWhere(manga => DbContext.Entry(manga).State == EntityState.Detached);
+            return Task.CompletedTask;
+        });
+
     private async Task OnUpscaleSpecific(Manga manga)
     {
         if (_isProcessing || manga.EffectiveUpscalerProfile == null) return;
@@ -458,6 +496,11 @@
             {
                 await TaskQueue.EnqueueAsync(new UpscaleTask(chapter));
             }
+        }
+        catch (Exception e)
+        {
+            Snackbar.Add($"Error: {e.Message}", Severity.Error);
+            Logger.LogError(e, Loc["Error_Upscaling"], manga.Id);
         }
         finally
         {

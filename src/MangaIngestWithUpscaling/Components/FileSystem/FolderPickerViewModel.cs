@@ -10,6 +10,14 @@ namespace MangaIngestWithUpscaling.Components.FileSystem;
 public class FolderPickerViewModel : ViewModelBase
 {
     private readonly ObservableAsPropertyHelper<bool> _canGoToParent;
+    private readonly Func<string, string[]> _getDirectories;
+    private readonly object _loadGate = new();
+    private readonly object _expandGate = new();
+    private readonly Dictionary<DirectoryItem, long> _expandSequences = new();
+    private readonly Dictionary<DirectoryItem, CancellationTokenSource> _expandCancellations =
+        new();
+    private CancellationTokenSource? _loadCancellation;
+    private long _loadSequence;
     private bool _disabled;
     private string? _errorMessage;
     private bool _loading;
@@ -18,14 +26,21 @@ public class FolderPickerViewModel : ViewModelBase
     private string _title = "Select Folder";
 
     public FolderPickerViewModel()
+        : this(Directory.GetDirectories, autoLoadOnRootChange: true) { }
+
+    internal FolderPickerViewModel(Func<string, string[]> getDirectories, bool autoLoadOnRootChange)
     {
+        _getDirectories = getDirectories;
         LoadDirectoryItemsCommand = ReactiveCommand.CreateFromTask(LoadDirectoryItemsAsync);
         GoToParentCommand = ReactiveCommand.Create(GoToParent);
 
-        this.WhenAnyValue(x => x.RootDirectory)
-            .Throttle(TimeSpan.FromMilliseconds(300))
-            .Select(_ => RxVoid.Default)
-            .InvokeCommand(LoadDirectoryItemsCommand);
+        if (autoLoadOnRootChange)
+        {
+            this.WhenAnyValue(x => x.RootDirectory)
+                .Throttle(TimeSpan.FromMilliseconds(300))
+                .Select(_ => RxVoid.Default)
+                .InvokeCommand(LoadDirectoryItemsCommand);
+        }
 
         _canGoToParent = this.WhenAnyValue(x => x.RootDirectory)
             .Select(path => !string.IsNullOrWhiteSpace(path) && Directory.GetParent(path) != null)
@@ -76,29 +91,78 @@ public class FolderPickerViewModel : ViewModelBase
     public ReactiveCommand<RxVoid, RxVoid> GoToParentCommand { get; }
     public IObservable<string?> WhenPathSelected { get; }
 
-    private async Task LoadDirectoryItemsAsync()
+    internal async Task LoadDirectoryItemsAsync()
     {
-        try
+        long sequence;
+        CancellationTokenSource cts;
+        string root = RootDirectory;
+        lock (_loadGate)
         {
+            sequence = ++_loadSequence;
+            _loadCancellation?.Cancel();
+            cts = new CancellationTokenSource();
+            _loadCancellation = cts;
             Loading = true;
             ErrorMessage = null;
+        }
 
-            var directories = await Task.Run(() => Directory.GetDirectories(RootDirectory));
-            var items = directories.Select(CreateDirectoryItem).ToList();
+        try
+        {
+            // Snapshot the root before going to the background so a RootDirectory change during
+            // the enumeration belongs to the newer load instead of this one.
+            string[] directories = await Task.Run(() => _getDirectories(root), cts.Token);
 
-            TreeItems.Clear();
-            foreach (var item in items)
+            lock (_loadGate)
             {
-                TreeItems.Add(CreateTreeItemData(item));
+                // Latest-wins: a superseded load must not overwrite the newer load's results,
+                // error, or Loading flag.
+                if (sequence != _loadSequence || cts.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                var items = directories.Select(CreateDirectoryItem).ToList();
+                TreeItems.Clear();
+                foreach (TreeItemData<DirectoryItem> treeItem in items.Select(CreateTreeItemData))
+                {
+                    TreeItems.Add(treeItem);
+                }
             }
+        }
+        catch (OperationCanceledException)
+        {
+            // Superseded by a newer load; the newer load owns the observable state.
         }
         catch (Exception ex)
         {
-            ErrorMessage = $"Error accessing directory: {ex.Message}";
+            lock (_loadGate)
+            {
+                if (sequence == _loadSequence && !cts.IsCancellationRequested)
+                {
+                    ErrorMessage = $"Error accessing directory: {ex.Message}";
+                }
+            }
         }
         finally
         {
-            Loading = false;
+            bool clearLoading = false;
+            lock (_loadGate)
+            {
+                if (sequence == _loadSequence && !cts.IsCancellationRequested)
+                {
+                    clearLoading = true;
+                    if (ReferenceEquals(_loadCancellation, cts))
+                    {
+                        _loadCancellation = null;
+                    }
+                }
+            }
+
+            cts.Dispose();
+            if (clearLoading)
+            {
+                Loading = false;
+            }
         }
     }
 
@@ -130,23 +194,139 @@ public class FolderPickerViewModel : ViewModelBase
         DirectoryItem item
     )
     {
+        long sequence;
+        CancellationTokenSource cts;
+        lock (_expandGate)
+        {
+            _expandSequences.TryGetValue(item, out long previousSequence);
+            sequence = previousSequence + 1;
+            _expandSequences[item] = sequence;
+            if (_expandCancellations.Remove(item, out CancellationTokenSource? previousCts))
+            {
+                previousCts.Cancel();
+            }
+            cts = new CancellationTokenSource();
+            _expandCancellations[item] = cts;
+        }
+
         try
         {
-            item.ChildrenLoading = true;
-            var subDirs = await Task.Run(() => Directory.GetDirectories(item.Path));
+            lock (_expandGate)
+            {
+                if (!IsExpandCurrentLocked(item, sequence, cts))
+                {
+                    CompleteExpandLocked(item, sequence, cts);
+                    return [];
+                }
 
-            item.Children = subDirs.Select(CreateDirectoryItem).ToList();
-            return item.Children.Select(CreateTreeItemData).ToList();
+                item.ChildrenLoading = true;
+            }
+
+            string[] subDirs = await Task.Run(() => _getDirectories(item.Path), cts.Token);
+
+            lock (_expandGate)
+            {
+                bool current = IsExpandCurrentLocked(item, sequence, cts);
+                CompleteExpandLocked(item, sequence, cts);
+                if (!current)
+                {
+                    return [];
+                }
+
+                item.Children = subDirs.Select(CreateDirectoryItem).ToList();
+                item.ChildrenLoading = false;
+                return item.Children.Select(CreateTreeItemData).ToList();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Superseded by a newer expansion of the same item.
+            lock (_expandGate)
+            {
+                CompleteExpandLocked(item, sequence, cts);
+            }
+            return [];
         }
         catch (Exception ex)
         {
-            ErrorMessage = $"Error loading directory: {ex.Message}";
+            lock (_expandGate)
+            {
+                if (IsExpandCurrentLocked(item, sequence, cts))
+                {
+                    ErrorMessage = $"Error loading directory: {ex.Message}";
+                    item.ChildrenLoading = false;
+                }
+                CompleteExpandLocked(item, sequence, cts);
+            }
             return [];
         }
         finally
         {
-            item.ChildrenLoading = false;
+            cts.Dispose();
         }
+    }
+
+    private bool IsExpandCurrentLocked(
+        DirectoryItem item,
+        long sequence,
+        CancellationTokenSource cts
+    ) =>
+        !cts.IsCancellationRequested
+        && _expandSequences.TryGetValue(item, out long currentSequence)
+        && currentSequence == sequence
+        && IsItemInTree(item);
+
+    private void CompleteExpandLocked(
+        DirectoryItem item,
+        long sequence,
+        CancellationTokenSource cts
+    )
+    {
+        if (
+            _expandSequences.TryGetValue(item, out long currentSequence)
+            && currentSequence == sequence
+        )
+        {
+            _expandSequences.Remove(item);
+            if (
+                _expandCancellations.TryGetValue(item, out CancellationTokenSource? tracked)
+                && ReferenceEquals(tracked, cts)
+            )
+            {
+                _expandCancellations.Remove(item);
+            }
+        }
+    }
+
+    private bool IsItemInTree(DirectoryItem item)
+    {
+        foreach (TreeItemData<DirectoryItem> root in TreeItems)
+        {
+            if (root.Value is not null && ContainsItem(root.Value, item))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool ContainsItem(DirectoryItem candidate, DirectoryItem target)
+    {
+        if (ReferenceEquals(candidate, target))
+        {
+            return true;
+        }
+
+        foreach (DirectoryItem child in candidate.Children)
+        {
+            if (ContainsItem(child, target))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     public void HandleItemsLoaded(
@@ -164,7 +344,7 @@ public class FolderPickerViewModel : ViewModelBase
     {
         try
         {
-            return Directory.GetDirectories(path).Length != 0;
+            return _getDirectories(path).Length != 0;
         }
         catch
         {

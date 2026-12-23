@@ -218,7 +218,7 @@ public class ChapterProcessingServiceHeldBatchGateTests : IAsyncDisposable
         return sourcePath;
     }
 
-    private static ChapterProcessingService CreateService(
+    private ChapterProcessingService CreateService(
         ApplicationDbContext db,
         IFileSystem fileSystem
     ) =>
@@ -227,6 +227,7 @@ public class ChapterProcessingServiceHeldBatchGateTests : IAsyncDisposable
             Substitute.For<IUpscalerJsonHandlingService>(),
             fileSystem,
             Substitute.For<IStringLocalizer<ChapterProcessingService>>(),
-            NullLogger<ChapterProcessingService>.Instance
+            NullLogger<ChapterProcessingService>.Instance,
+            new TestDbContextFactory(_database)
         );
 }

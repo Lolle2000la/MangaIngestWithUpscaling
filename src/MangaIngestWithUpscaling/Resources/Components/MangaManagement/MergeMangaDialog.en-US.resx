@@ -73,4 +73,7 @@
   <data name="Button_Merge" xml:space="preserve">
     <value>Merge</value>
   </data>
+  <data name="Error_Merging" xml:space="preserve">
+    <value>Error: the merge failed: {0}</value>
+  </data>
 </root>

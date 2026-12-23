@@ -10,6 +10,19 @@ public interface IChapterDeletion
     ///     is removed and saved while that gate is held so the mutation version is published on
     ///     disposal. A refused or failed file deletion preserves the file but the row is still
     ///     removed; the result reports each file outcome and whether the row was removed.
+    ///     <para>
+    ///         The chapter is reloaded by <see cref="Chapter.Id" /> in a short-lived context owned by
+    ///         this call (never the caller's context or tracked graph), and the fresh row's
+    ///         <see cref="Chapter.IsUpscaled" />, <see cref="Chapter.RelativePath" />,
+    ///         <see cref="Chapter.FileName" /> and library roots decide the file operations. When
+    ///         the row is already absent at that load, no file is deleted: every requested file kind
+    ///         is reported as <see cref="ChapterFileDeletionStatus.PreservedRefused" /> with a clear
+    ///         reason, the result reports <see cref="ChapterDeletionResult.RowRemoved" /> true and
+    ///         no error (so callers remove the stale UI row), and
+    ///         <see cref="ChapterDeletionResult.Succeeded" /> is false when files were requested or
+    ///         true for a no-file-request deletion (an idempotent success). A row removed concurrently
+    ///         before the save commits is verified absent and treated as an idempotent removal.
+    ///     </para>
     /// </summary>
     Task<ChapterDeletionResult> DeleteChapterAsync(
         Chapter chapter,
@@ -27,6 +40,18 @@ public interface IChapterDeletion
     ///     upscaled is a successful no-op: <see cref="UpscaledFileDeletionResult.Succeeded" /> and
     ///     <see cref="UpscaledFileDeletionResult.IsUpscaledCleared" /> are both true and no flag or
     ///     version is changed.
+    ///     <para>
+    ///         The chapter is reloaded by <see cref="Chapter.Id" /> in a short-lived context owned by
+    ///         this call (never the caller's context or tracked graph), and the fresh row's
+    ///         <see cref="Chapter.IsUpscaled" />, path and library decide the operation. When the
+    ///         row is already absent at that load the call fails closed: no file is deleted, the
+    ///         result is <see cref="ChapterFileDeletionStatus.PreservedRefused" /> with
+    ///         <see cref="UpscaledFileDeletionResult.IsUpscaledCleared" /> false, and no flag or
+    ///         version is touched. If the row is removed concurrently while the flag is being
+    ///         cleared, the row is verified absent and the clear is treated as complete (the
+    ///         chapter is no longer marked upscaled) while the reported file outcome stays the one
+    ///         actually observed.
+    ///     </para>
     /// </summary>
     Task<UpscaledFileDeletionResult> DeleteUpscaledFileAsync(
         Chapter chapter,
@@ -34,9 +59,23 @@ public interface IChapterDeletion
     );
 
     /// <summary>
-    ///     Deletes a manga and its chapters through one validated library mutation session, loading
-    ///     <see cref="Manga.Chapters" /> when not already loaded, removing the chapter rows and the
-    ///     manga row, and saving the graph change versioned while the library gate is held.
+    ///     Deletes a manga and its chapters through one validated library mutation session, removing
+    ///     the chapter rows and the manga row, and saving the graph change versioned while the
+    ///     library gate is held.
+    ///     <para>
+    ///         The manga, its library and its chapters are reloaded by <see cref="Manga.Id" /> in a
+    ///         short-lived context owned by this call (never the caller's context or tracked graph);
+    ///         the fresh rows decide which files may be deleted. Requested chapter ids that are no
+    ///         longer present in the fresh graph are verified per row: a row that is absent is
+    ///         reported <see cref="ChapterDeletionResult.RowRemoved" /> true and any requested file
+    ///         deletion for it is reported <see cref="ChapterFileDeletionStatus.PreservedRefused" />
+    ///         (no unowned file is deleted), while a row that still exists is reported not removed
+    ///         with an error. When the manga row itself is already absent, no file is deleted, the
+    ///         result reports the row removed with no error, and the requested file deletions are
+    ///         reported as preserved/refused per known chapter (or as a manga-level error when no
+    ///         chapter rows are known). A row removed concurrently before the save commits is
+    ///         verified absent and treated as an idempotent removal.
+    ///     </para>
     /// </summary>
     Task<MangaDeletionResult> DeleteMangaAsync(
         Manga manga,

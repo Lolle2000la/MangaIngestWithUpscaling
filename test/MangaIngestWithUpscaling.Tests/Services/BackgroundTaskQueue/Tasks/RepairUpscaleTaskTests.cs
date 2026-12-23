@@ -1,5 +1,7 @@
+using System.Data.Common;
 using System.IO.Compression;
 using System.Text;
+using System.Text.RegularExpressions;
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
@@ -15,6 +17,7 @@ using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging;
@@ -34,6 +37,7 @@ public class RepairUpscaleTaskTests : IAsyncDisposable
     private readonly ServiceProvider _provider;
     private readonly IMangaMetadataChanger _metadataChanger;
     private readonly ITaskQueue _taskQueue;
+    private readonly IndexLoadCountingInterceptor _indexLoads = new();
 
     public RepairUpscaleTaskTests()
     {
@@ -42,7 +46,11 @@ public class RepairUpscaleTaskTests : IAsyncDisposable
 
         var services = new ServiceCollection();
         services.AddLogging();
-        services.AddDbContext<ApplicationDbContext>(options => _database.Configure(options));
+        services.AddDbContext<ApplicationDbContext>(options =>
+        {
+            _database.Configure(options);
+            options.AddInterceptors(_indexLoads);
+        });
         _metadataChanger = Substitute.For<IMangaMetadataChanger>();
         _taskQueue = Substitute.For<ITaskQueue>();
         services.AddSingleton(_metadataChanger);
@@ -182,7 +190,12 @@ public class RepairUpscaleTaskTests : IAsyncDisposable
                 UpscalerProfileId = profileId,
             };
 
+            _indexLoads.Reset();
             await task.ProcessAsync(_provider, ct);
+
+            // The merge reused the task's pre-flight protected-original snapshot, so the whole
+            // original-archive index was loaded exactly once during the repair.
+            Assert.Equal(1, _indexLoads.Count);
 
             // Only the pages the split renamed were upscaled.
             string[] upscaledPages = Assert.Single(upscaledPageSets);
@@ -823,6 +836,436 @@ public class RepairUpscaleTaskTests : IAsyncDisposable
             Directory.Delete(notUpscaledRoot, recursive: true);
             Directory.Delete(upscaledRoot, recursive: true);
         }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ProcessAsync_WhenMutationAdvancesDuringPreflightIndexLoad_RetriesUnderHeldGateAndRepairsArchive()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string notUpscaledRoot = Directory
+            .CreateTempSubdirectory("repair-preflight-original-")
+            .FullName;
+        string upscaledRoot = Directory
+            .CreateTempSubdirectory("repair-preflight-upscaled-")
+            .FullName;
+        try
+        {
+            const string relativePath = "Series/Chapter 1.cbz";
+            string originalPath = Path.Combine(notUpscaledRoot, relativePath);
+            string upscaledPath = Path.Combine(upscaledRoot, relativePath);
+            Directory.CreateDirectory(Path.GetDirectoryName(originalPath)!);
+            Directory.CreateDirectory(Path.GetDirectoryName(upscaledPath)!);
+            CreateCbz(originalPath, ("a.png", Encoding.UTF8.GetBytes("original a")));
+            CreateCbz(
+                upscaledPath,
+                ("a.png", Encoding.UTF8.GetBytes("upscaled a")),
+                ("extra.png", Encoding.UTF8.GetBytes("extra page"))
+            );
+            byte[] originalFileBytes = await File.ReadAllBytesAsync(originalPath, ct);
+            (int chapterId, int profileId) = await SeedRepairChapterAsync(
+                notUpscaledRoot,
+                upscaledRoot,
+                relativePath,
+                ct
+            );
+            string?[] roots = [notUpscaledRoot, upscaledRoot];
+            int loadCallbacks = 0;
+            int mutations = 0;
+            _indexLoads.Reset();
+            _indexLoads.OnIndexLoad = () =>
+            {
+                if (Interlocked.Increment(ref loadCallbacks) == 1)
+                {
+                    Interlocked.Increment(ref mutations);
+                    LibraryArchiveMutationGate.MarkLibraryMutated(roots);
+                }
+            };
+            try
+            {
+                long versionBefore = MutationGateTestSupport.Version(roots);
+                var task = new RepairUpscaleTask
+                {
+                    ChapterId = chapterId,
+                    UpscalerProfileId = profileId,
+                };
+
+                await task.ProcessAsync(_provider, ct);
+
+                Assert.Equal(2, _indexLoads.Count);
+                Assert.Equal(2, loadCallbacks);
+                Assert.Equal(1, mutations);
+                Assert.True(MutationGateTestSupport.Version(roots) > versionBefore);
+                Assert.Equal(originalFileBytes, await File.ReadAllBytesAsync(originalPath, ct));
+                using (ZipArchive repaired = ZipFile.OpenRead(upscaledPath))
+                {
+                    Assert.Equal(
+                        ["a.png"],
+                        repaired
+                            .Entries.Select(e => e.FullName)
+                            .OrderBy(n => n, StringComparer.Ordinal)
+                    );
+                }
+
+                await _metadataChanger
+                    .Received(1)
+                    .ApplyMangaTitleToUpscaledAsync(
+                        Arg.Any<Chapter>(),
+                        Arg.Any<string>(),
+                        Arg.Any<string>()
+                    );
+                Assert.False(LibraryArchiveMutationGate.IsTracked(notUpscaledRoot));
+                Assert.False(LibraryArchiveMutationGate.IsTracked(upscaledRoot));
+            }
+            finally
+            {
+                _indexLoads.OnIndexLoad = null;
+            }
+        }
+        finally
+        {
+            Directory.Delete(notUpscaledRoot, recursive: true);
+            Directory.Delete(upscaledRoot, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ProcessAsync_WhenRenameCommitsDuringPreflightIndexLoad_RefreshesChapterRowsAndRepairsAtNewPath()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string notUpscaledRoot = Directory
+            .CreateTempSubdirectory("repair-preflight-rename-original-")
+            .FullName;
+        string upscaledRoot = Directory
+            .CreateTempSubdirectory("repair-preflight-rename-upscaled-")
+            .FullName;
+        try
+        {
+            const string oldRelativePath = "Series/Chapter 1.cbz";
+            const string newRelativePath = "Series/Chapter 1 (renamed).cbz";
+            string oldOriginalPath = Path.Combine(notUpscaledRoot, oldRelativePath);
+            string oldUpscaledPath = Path.Combine(upscaledRoot, oldRelativePath);
+            string newOriginalPath = Path.Combine(notUpscaledRoot, newRelativePath);
+            string newUpscaledPath = Path.Combine(upscaledRoot, newRelativePath);
+            Directory.CreateDirectory(Path.GetDirectoryName(oldOriginalPath)!);
+            Directory.CreateDirectory(Path.GetDirectoryName(oldUpscaledPath)!);
+            CreateCbz(oldOriginalPath, ("a.png", Encoding.UTF8.GetBytes("original a")));
+            CreateCbz(
+                oldUpscaledPath,
+                ("a.png", Encoding.UTF8.GetBytes("upscaled a")),
+                ("extra.png", Encoding.UTF8.GetBytes("extra page"))
+            );
+            byte[] originalBytes = await File.ReadAllBytesAsync(oldOriginalPath, ct);
+            (int chapterId, int profileId) = await SeedRepairChapterAsync(
+                notUpscaledRoot,
+                upscaledRoot,
+                oldRelativePath,
+                ct
+            );
+            string?[] roots = [notUpscaledRoot, upscaledRoot];
+            int hookCalls = 0;
+            _indexLoads.Reset();
+            _indexLoads.BeforeIndexLoad = () =>
+            {
+                if (Interlocked.Increment(ref hookCalls) != 1)
+                {
+                    return;
+                }
+
+                using LibraryMutationBatch batch = LibraryArchiveMutationGate.AcquireBatch(roots);
+                batch.MarkMutationStarting();
+                File.Move(oldOriginalPath, newOriginalPath);
+                File.Move(oldUpscaledPath, newUpscaledPath);
+                using var scope = _provider.CreateScope();
+                ApplicationDbContext db =
+                    scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+                Chapter chapter = db.Chapters.Include(c => c.Manga).First(c => c.Id == chapterId);
+                chapter.RelativePath = newRelativePath;
+                chapter.FileName = Path.GetFileName(newRelativePath);
+                chapter.Manga.PrimaryTitle = "Renamed Series";
+                db.SaveChanges();
+                batch.Dispose();
+            };
+            try
+            {
+                var task = new RepairUpscaleTask
+                {
+                    ChapterId = chapterId,
+                    UpscalerProfileId = profileId,
+                };
+
+                await task.ProcessAsync(_provider, ct);
+
+                Assert.Equal(2, hookCalls);
+                Assert.Equal(2, _indexLoads.Count);
+                Assert.False(File.Exists(oldOriginalPath));
+                Assert.False(File.Exists(oldUpscaledPath));
+                Assert.Equal(originalBytes, await File.ReadAllBytesAsync(newOriginalPath, ct));
+                using (ZipArchive repaired = ZipFile.OpenRead(newUpscaledPath))
+                {
+                    Assert.Equal(
+                        ["a.png"],
+                        repaired
+                            .Entries.Select(e => e.FullName)
+                            .OrderBy(n => n, StringComparer.Ordinal)
+                    );
+                }
+
+                await _metadataChanger
+                    .Received(1)
+                    .ApplyMangaTitleToUpscaledAsync(
+                        Arg.Any<Chapter>(),
+                        "Renamed Series",
+                        newUpscaledPath
+                    );
+                Assert.False(LibraryArchiveMutationGate.IsTracked(notUpscaledRoot));
+                Assert.False(LibraryArchiveMutationGate.IsTracked(upscaledRoot));
+            }
+            finally
+            {
+                _indexLoads.BeforeIndexLoad = null;
+            }
+        }
+        finally
+        {
+            Directory.Delete(notUpscaledRoot, recursive: true);
+            Directory.Delete(upscaledRoot, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ProcessAsync_WhenEveryPreflightIndexLoadAdvancesMutation_FailsClosedAfterBoundedAttempts()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string notUpscaledRoot = Directory
+            .CreateTempSubdirectory("repair-preflight-fail-original-")
+            .FullName;
+        string upscaledRoot = Directory
+            .CreateTempSubdirectory("repair-preflight-fail-upscaled-")
+            .FullName;
+        try
+        {
+            const string relativePath = "Series/Chapter 1.cbz";
+            string originalPath = Path.Combine(notUpscaledRoot, relativePath);
+            string upscaledPath = Path.Combine(upscaledRoot, relativePath);
+            Directory.CreateDirectory(Path.GetDirectoryName(originalPath)!);
+            Directory.CreateDirectory(Path.GetDirectoryName(upscaledPath)!);
+            byte[] originalBytes = Encoding.UTF8.GetBytes("original a");
+            byte[] upscaledBytes = Encoding.UTF8.GetBytes("upscaled a");
+            CreateCbz(originalPath, ("a.png", originalBytes));
+            CreateCbz(upscaledPath, ("a.png", upscaledBytes));
+            byte[] originalFileBytes = await File.ReadAllBytesAsync(originalPath, ct);
+            byte[] upscaledFileBytes = await File.ReadAllBytesAsync(upscaledPath, ct);
+            (int chapterId, int profileId) = await SeedRepairChapterAsync(
+                notUpscaledRoot,
+                upscaledRoot,
+                relativePath,
+                ct
+            );
+            string?[] roots = [notUpscaledRoot, upscaledRoot];
+            _indexLoads.Reset();
+            _indexLoads.OnIndexLoad = () => LibraryArchiveMutationGate.MarkLibraryMutated(roots);
+            try
+            {
+                var task = new RepairUpscaleTask
+                {
+                    ChapterId = chapterId,
+                    UpscalerProfileId = profileId,
+                };
+
+                InvalidOperationException exception =
+                    await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                        task.ProcessAsync(_provider, ct)
+                    );
+
+                Assert.Contains("original archive protection", exception.Message);
+                Assert.Contains(LibraryMutationStamp.StaleLibraryMutationReason, exception.Message);
+                Assert.Equal(OriginalArchiveProtectionPreflight.MaxLoadAttempts, _indexLoads.Count);
+                Assert.Equal(originalFileBytes, await File.ReadAllBytesAsync(originalPath, ct));
+                Assert.Equal(upscaledFileBytes, await File.ReadAllBytesAsync(upscaledPath, ct));
+                await _metadataChanger
+                    .DidNotReceive()
+                    .ApplyMangaTitleToUpscaledAsync(
+                        Arg.Any<Chapter>(),
+                        Arg.Any<string>(),
+                        Arg.Any<string>()
+                    );
+                Assert.False(LibraryArchiveMutationGate.IsTracked(notUpscaledRoot));
+                Assert.False(LibraryArchiveMutationGate.IsTracked(upscaledRoot));
+            }
+            finally
+            {
+                _indexLoads.OnIndexLoad = null;
+            }
+        }
+        finally
+        {
+            Directory.Delete(notUpscaledRoot, recursive: true);
+            Directory.Delete(upscaledRoot, recursive: true);
+        }
+    }
+
+    private async Task<(int ChapterId, int ProfileId)> SeedRepairChapterAsync(
+        string notUpscaledRoot,
+        string upscaledRoot,
+        string relativePath,
+        CancellationToken cancellationToken
+    )
+    {
+        await using var setup = _provider.CreateAsyncScope();
+        var db = setup.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        var profile = new UpscalerProfile
+        {
+            Name = "Profile",
+            ScalingFactor = ScaleFactor.TwoX,
+            CompressionFormat = CompressionFormat.Png,
+            Quality = 90,
+        };
+        var library = new Library
+        {
+            Name = "Library",
+            NotUpscaledLibraryPath = notUpscaledRoot,
+            UpscaledLibraryPath = upscaledRoot,
+        };
+        var manga = new Manga
+        {
+            PrimaryTitle = "Series",
+            Library = library,
+            UpscalerProfilePreference = profile,
+        };
+        var chapter = new Chapter
+        {
+            Manga = manga,
+            FileName = Path.GetFileName(relativePath),
+            RelativePath = relativePath,
+            UpscalerProfile = profile,
+            IsUpscaled = true,
+        };
+        manga.Chapters.Add(chapter);
+        library.MangaSeries.Add(manga);
+        db.Libraries.Add(library);
+        db.UpscalerProfiles.Add(profile);
+        await db.SaveChangesAsync(cancellationToken);
+        return (chapter.Id, profile.Id);
+    }
+
+    /// <summary>
+    ///     Counts the SQL query <see cref="OriginalArchiveIndex.LoadForLibraryAsync" /> issues for the
+    ///     chapter rows, so a repair test can prove the merge reused its pre-flight snapshot.
+    /// </summary>
+    private sealed class IndexLoadCountingInterceptor : DbCommandInterceptor
+    {
+        private int _count;
+
+        public int Count => Volatile.Read(ref _count);
+
+        public Action? OnIndexLoad { get; set; }
+        public Action? BeforeIndexLoad { get; set; }
+
+        public void Reset() => Interlocked.Exchange(ref _count, 0);
+
+        public override InterceptionResult<DbDataReader> ReaderExecuting(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<DbDataReader> result
+        )
+        {
+            if (IsChapterIndexProjection(command.CommandText))
+            {
+                BeforeIndexLoad?.Invoke();
+            }
+
+            return result;
+        }
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<DbDataReader> result,
+            CancellationToken cancellationToken = default
+        )
+        {
+            if (IsChapterIndexProjection(command.CommandText))
+            {
+                BeforeIndexLoad?.Invoke();
+            }
+
+            return ValueTask.FromResult(result);
+        }
+
+        public override ValueTask<DbDataReader> ReaderExecutedAsync(
+            DbCommand command,
+            CommandExecutedEventData eventData,
+            DbDataReader result,
+            CancellationToken cancellationToken = default
+        )
+        {
+            CountIndexLoad(command);
+            return ValueTask.FromResult(result);
+        }
+
+        public override DbDataReader ReaderExecuted(
+            DbCommand command,
+            CommandExecutedEventData eventData,
+            DbDataReader result
+        )
+        {
+            CountIndexLoad(command);
+            return result;
+        }
+
+        private void CountIndexLoad(DbCommand command)
+        {
+            if (IsChapterIndexProjection(command.CommandText))
+            {
+                Interlocked.Increment(ref _count);
+                OnIndexLoad?.Invoke();
+            }
+        }
+
+        /// <summary>
+        ///     Matches the chapter-index projection query regardless of provider quoting or
+        ///     whitespace: SQLite quotes every identifier, PostgreSQL only quotes those that need it.
+        ///     The exact four-column projection distinguishes it from full chapter entity queries.
+        /// </summary>
+        private static bool IsChapterIndexProjection(string commandText)
+        {
+            var builder = new StringBuilder(commandText.Length);
+            bool pendingSpace = false;
+            foreach (char character in commandText)
+            {
+                if (char.IsWhiteSpace(character))
+                {
+                    pendingSpace = builder.Length > 0;
+                    continue;
+                }
+
+                if (character is '"' or '`' or '[' or ']')
+                {
+                    continue;
+                }
+
+                if (pendingSpace)
+                {
+                    builder.Append(' ');
+                    pendingSpace = false;
+                }
+
+                builder.Append(char.ToLowerInvariant(character));
+            }
+
+            string normalized = builder.ToString();
+            return ChapterIndexProjectionPattern.IsMatch(normalized)
+                && normalized.Contains("join mangaseries", StringComparison.Ordinal)
+                && normalized.Contains("libraryid", StringComparison.Ordinal);
+        }
+
+        private static readonly Regex ChapterIndexProjectionPattern = new(
+            @"^select (?:[a-z_][a-z0-9_]*\.)?id, (?:[a-z_][a-z0-9_]*\.)?mangaid, (?:[a-z_][a-z0-9_]*\.)?relativepath, (?:[a-z_][a-z0-9_]*\.)?filename from (?:[a-z_][a-z0-9_]*\.)?chapters ",
+            RegexOptions.CultureInvariant
+        );
     }
 
     private static void CreateCbz(string path, params (string Name, byte[] Content)[] entries)

@@ -2,15 +2,24 @@
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.ChangeTracking;
 
 namespace MangaIngestWithUpscaling.Services.ChapterManagement;
 
 [RegisterScoped]
-public class ChapterDeletion(ApplicationDbContext dbContext, ILogger<ChapterDeletion> logger)
-    : IChapterDeletion
+public class ChapterDeletion(
+    IDbContextFactory<ApplicationDbContext> dbContextFactory,
+    ILogger<ChapterDeletion> logger
+) : IChapterDeletion
 {
+    private const string AbsentRowFileReason =
+        "the chapter row no longer exists; the archive was preserved because it cannot be attributed to a live chapter row";
+
+    private const string AbsentMangaFileReason =
+        "the manga and chapter rows no longer exist; the archive was preserved because it cannot be attributed to a live chapter row";
+
     /// <inheritdoc />
-    public async Task<ChapterDeletionResult> DeleteChapterAsync(
+    public Task<ChapterDeletionResult> DeleteChapterAsync(
         Chapter chapter,
         bool deleteNormal,
         bool deleteUpscaled,
@@ -18,7 +27,97 @@ public class ChapterDeletion(ApplicationDbContext dbContext, ILogger<ChapterDele
     )
     {
         ArgumentNullException.ThrowIfNull(chapter);
+        int chapterId = chapter.Id;
         cancellationToken.ThrowIfCancellationRequested();
+
+        // Legacy callers (synchronous UI handlers) can block a renderer dispatcher thread waiting
+        // for the result, so the operation runs on the thread pool and no EF continuation can be
+        // posted back to that blocked synchronization context. The operation owns a fresh
+        // short-lived context created and disposed inside it, so no circuit-scoped context is
+        // ever touched from another thread.
+        return Task.Run(
+            () =>
+                DeleteChapterCoreAsync(chapterId, deleteNormal, deleteUpscaled, cancellationToken),
+            cancellationToken
+        );
+    }
+
+    /// <inheritdoc />
+    public Task<UpscaledFileDeletionResult> DeleteUpscaledFileAsync(
+        Chapter chapter,
+        CancellationToken cancellationToken = default
+    )
+    {
+        ArgumentNullException.ThrowIfNull(chapter);
+        int chapterId = chapter.Id;
+        cancellationToken.ThrowIfCancellationRequested();
+
+        // See DeleteChapterAsync: off-dispatcher dispatch wraps only a self-contained operation
+        // using its own short-lived context.
+        return Task.Run(
+            () => DeleteUpscaledFileCoreAsync(chapterId, cancellationToken),
+            cancellationToken
+        );
+    }
+
+    /// <inheritdoc />
+    public Task<MangaDeletionResult> DeleteMangaAsync(
+        Manga manga,
+        bool deleteNormal,
+        bool deleteUpscaled,
+        CancellationToken cancellationToken = default
+    )
+    {
+        ArgumentNullException.ThrowIfNull(manga);
+        int mangaId = manga.Id;
+        // Only the requested chapter ids are read from the caller's graph (on the caller's
+        // thread); every row decision is made against rows freshly loaded by id in the dedicated
+        // context below.
+        int[] requestedChapterIds = manga
+            .Chapters?.Where(c => c.Id != 0)
+            .Select(c => c.Id)
+            .Distinct()
+            .ToArray()
+            ?? [];
+        cancellationToken.ThrowIfCancellationRequested();
+
+        // See DeleteChapterAsync: off-dispatcher dispatch wraps only a self-contained operation
+        // using its own short-lived context.
+        return Task.Run(
+            () =>
+                DeleteMangaCoreAsync(
+                    mangaId,
+                    requestedChapterIds,
+                    deleteNormal,
+                    deleteUpscaled,
+                    cancellationToken
+                ),
+            cancellationToken
+        );
+    }
+
+    private async Task<ChapterDeletionResult> DeleteChapterCoreAsync(
+        int chapterId,
+        bool deleteNormal,
+        bool deleteUpscaled,
+        CancellationToken cancellationToken
+    )
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        await using ApplicationDbContext db = await dbContextFactory
+            .CreateDbContextAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        Chapter? chapter = await db
+            .Chapters.Include(c => c.Manga)
+                .ThenInclude(m => m.Library)
+            .FirstOrDefaultAsync(c => c.Id == chapterId, cancellationToken)
+            .ConfigureAwait(false);
+        if (chapter is null)
+        {
+            return BuildAbsentChapterResult(chapterId, deleteNormal, deleteUpscaled);
+        }
+
         Library? library = chapter.Manga?.Library;
         var files = new List<ChapterFileDeletionResult>();
         bool rowRemoved = false;
@@ -41,7 +140,7 @@ public class ChapterDeletion(ApplicationDbContext dbContext, ILogger<ChapterDele
             && (deleteNormalRequested || deleteUpscaledRequested)
         )
         {
-            session = await AcquireDeletionSessionAsync(library, cancellationToken)
+            session = await AcquireDeletionSessionAsync(db, library, cancellationToken)
                 .ConfigureAwait(false);
         }
 
@@ -82,61 +181,26 @@ public class ChapterDeletion(ApplicationDbContext dbContext, ILogger<ChapterDele
             {
                 logger.LogWarning(
                     "Skipping file deletion for chapter {ChapterId}: the chapter has no library. The chapter row is still removed from the context.",
-                    chapter.Id
+                    chapterId
                 );
             }
 
-            dbContext.Chapters.Remove(chapter);
-            if (session is not null)
-            {
-                try
-                {
-                    await SaveChangesOffContextAsync(cancellationToken).ConfigureAwait(false);
-                    session.MarkMutationStarting();
-                    rowRemoved = true;
-                }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                {
-                    throw;
-                }
-                catch (Exception ex)
-                {
-                    logger.LogError(
-                        ex,
-                        "Failed to remove chapter {ChapterId} after file deletion processing.",
-                        chapter.Id
-                    );
-                    error = ex.Message;
-                }
-            }
-            else
-            {
-                try
-                {
-                    await LibraryGraphMutationVersioning
-                        .SaveGraphChangesAsync(
-                            dbContext,
-                            roots,
-                            token => SaveChangesOffContextAsync(token),
-                            cancellationToken
-                        )
-                        .ConfigureAwait(false);
-                    rowRemoved = true;
-                }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                {
-                    throw;
-                }
-                catch (Exception ex)
-                {
-                    logger.LogError(
-                        ex,
-                        "Failed to remove chapter {ChapterId} without a held library mutation session.",
-                        chapter.Id
-                    );
-                    error = ex.Message;
-                }
-            }
+            db.Chapters.Remove(chapter);
+            (rowRemoved, error) = await CompleteRowRemovalAsync(
+                    db,
+                    session,
+                    roots,
+                    token => MarkChapterRowForRemovalAsync(db, chapterId, token),
+                    async token =>
+                        !await db
+                            .Chapters.AsNoTracking()
+                            .AnyAsync(c => c.Id == chapterId, token)
+                            .ConfigureAwait(false),
+                    targetRowCount: 1,
+                    $"chapter {chapterId}",
+                    cancellationToken
+                )
+                .ConfigureAwait(false);
         }
         finally
         {
@@ -146,21 +210,46 @@ public class ChapterDeletion(ApplicationDbContext dbContext, ILogger<ChapterDele
             }
         }
 
-        return new ChapterDeletionResult(chapter.Id, rowRemoved, files, error);
+        return new ChapterDeletionResult(chapterId, rowRemoved, files, error);
     }
 
-    /// <inheritdoc />
-    public async Task<UpscaledFileDeletionResult> DeleteUpscaledFileAsync(
-        Chapter chapter,
-        CancellationToken cancellationToken = default
+    private async Task<UpscaledFileDeletionResult> DeleteUpscaledFileCoreAsync(
+        int chapterId,
+        CancellationToken cancellationToken
     )
     {
-        ArgumentNullException.ThrowIfNull(chapter);
         cancellationToken.ThrowIfCancellationRequested();
+        await using ApplicationDbContext db = await dbContextFactory
+            .CreateDbContextAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        Chapter? chapter = await db
+            .Chapters.Include(c => c.Manga)
+                .ThenInclude(m => m.Library)
+            .FirstOrDefaultAsync(c => c.Id == chapterId, cancellationToken)
+            .ConfigureAwait(false);
+        if (chapter is null)
+        {
+            const string reason =
+                "the chapter row no longer exists; the upscaled archive was preserved because it cannot be attributed to a live chapter row";
+            logger.LogWarning(
+                "Refusing to delete upscaled archive for chapter {ChapterId}: {Reason}",
+                chapterId,
+                reason
+            );
+            return new UpscaledFileDeletionResult(
+                chapterId,
+                null,
+                ChapterFileDeletionStatus.PreservedRefused,
+                false,
+                reason
+            );
+        }
+
         if (!chapter.IsUpscaled)
         {
             return new UpscaledFileDeletionResult(
-                chapter.Id,
+                chapterId,
                 null,
                 ChapterFileDeletionStatus.AlreadyAbsent,
                 true,
@@ -173,10 +262,10 @@ public class ChapterDeletion(ApplicationDbContext dbContext, ILogger<ChapterDele
         {
             logger.LogWarning(
                 "Refusing to delete upscaled archive for chapter {ChapterId}: the chapter has no library.",
-                chapter.Id
+                chapterId
             );
             return new UpscaledFileDeletionResult(
-                chapter.Id,
+                chapterId,
                 null,
                 ChapterFileDeletionStatus.PreservedRefused,
                 false,
@@ -187,7 +276,7 @@ public class ChapterDeletion(ApplicationDbContext dbContext, ILogger<ChapterDele
         if (string.IsNullOrWhiteSpace(library.UpscaledLibraryPath))
         {
             return new UpscaledFileDeletionResult(
-                chapter.Id,
+                chapterId,
                 null,
                 ChapterFileDeletionStatus.PreservedRefused,
                 false,
@@ -205,11 +294,11 @@ public class ChapterDeletion(ApplicationDbContext dbContext, ILogger<ChapterDele
         {
             logger.LogError(
                 "Refusing to delete upscaled chapter archive for chapter {ChapterId}: {Reason}. The file was preserved.",
-                chapter.Id,
+                chapterId,
                 rootDecision.Reason
             );
             return new UpscaledFileDeletionResult(
-                chapter.Id,
+                chapterId,
                 null,
                 ChapterFileDeletionStatus.PreservedRefused,
                 false,
@@ -228,11 +317,11 @@ public class ChapterDeletion(ApplicationDbContext dbContext, ILogger<ChapterDele
         {
             logger.LogError(
                 "Refusing to delete upscaled chapter archive for chapter {ChapterId}: {Error}. The file was preserved.",
-                chapter.Id,
+                chapterId,
                 pathError
             );
             return new UpscaledFileDeletionResult(
-                chapter.Id,
+                chapterId,
                 null,
                 ChapterFileDeletionStatus.PreservedRefused,
                 false,
@@ -242,6 +331,7 @@ public class ChapterDeletion(ApplicationDbContext dbContext, ILogger<ChapterDele
 
         string?[] roots = LibraryMutationValidation.ConfiguredRoots(library);
         LibraryMutationSession? session = await AcquireDeletionSessionAsync(
+                db,
                 library,
                 cancellationToken
             )
@@ -253,11 +343,11 @@ public class ChapterDeletion(ApplicationDbContext dbContext, ILogger<ChapterDele
             logger.LogError(
                 "Refusing to delete upscaled chapter archive {UpscaledPath} for chapter {ChapterId}: {Reason}. The file was preserved.",
                 upscaledPath,
-                chapter.Id,
+                chapterId,
                 reason
             );
             return new UpscaledFileDeletionResult(
-                chapter.Id,
+                chapterId,
                 upscaledPath,
                 ChapterFileDeletionStatus.PreservedRefused,
                 false,
@@ -276,7 +366,7 @@ public class ChapterDeletion(ApplicationDbContext dbContext, ILogger<ChapterDele
                         upscaledPath,
                         upscaledRoot,
                         logger,
-                        chapter.Id,
+                        chapterId,
                         operationTargetsOwnOriginal: false,
                         cancellationToken: cancellationToken,
                         invalidateProtectedOriginals: false
@@ -293,10 +383,10 @@ public class ChapterDeletion(ApplicationDbContext dbContext, ILogger<ChapterDele
                     ex,
                     "Failed to delete upscaled archive {UpscaledPath} for chapter {ChapterId}. The file was preserved.",
                     upscaledPath,
-                    chapter.Id
+                    chapterId
                 );
                 return new UpscaledFileDeletionResult(
-                    chapter.Id,
+                    chapterId,
                     upscaledPath,
                     ChapterFileDeletionStatus.Failed,
                     false,
@@ -309,11 +399,11 @@ public class ChapterDeletion(ApplicationDbContext dbContext, ILogger<ChapterDele
                 logger.LogError(
                     "Upscaled chapter archive {UpscaledPath} for chapter {ChapterId} was preserved: {Reason}",
                     upscaledPath,
-                    chapter.Id,
+                    chapterId,
                     decision.Reason
                 );
                 return new UpscaledFileDeletionResult(
-                    chapter.Id,
+                    chapterId,
                     upscaledPath,
                     MapDeletionDecision(decision.Action),
                     false,
@@ -335,28 +425,26 @@ public class ChapterDeletion(ApplicationDbContext dbContext, ILogger<ChapterDele
                 }
             }
 
-            chapter.IsUpscaled = false;
+            IsUpscaledClearOutcome clearOutcome;
             try
             {
-                await SaveChangesOffContextAsync(cancellationToken).ConfigureAwait(false);
-                session.MarkMutationStarting();
+                clearOutcome = await ClearIsUpscaledAsync(db, chapter, chapterId, cancellationToken)
+                    .ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                chapter.IsUpscaled = true;
                 throw;
             }
             catch (Exception ex)
             {
-                chapter.IsUpscaled = true;
                 logger.LogError(
                     ex,
                     "Deleted upscaled chapter archive {UpscaledPath} for chapter {ChapterId} but failed to clear IsUpscaled.",
                     upscaledPath,
-                    chapter.Id
+                    chapterId
                 );
                 return new UpscaledFileDeletionResult(
-                    chapter.Id,
+                    chapterId,
                     upscaledPath,
                     ChapterFileDeletionStatus.Failed,
                     false,
@@ -364,14 +452,28 @@ public class ChapterDeletion(ApplicationDbContext dbContext, ILogger<ChapterDele
                 );
             }
 
+            if (clearOutcome == IsUpscaledClearOutcome.Cleared)
+            {
+                session.MarkMutationStarting();
+            }
+            else
+            {
+                logger.LogWarning(
+                    "The chapter row {ChapterId} was removed concurrently while clearing IsUpscaled; treating the flag clear as complete.",
+                    chapterId
+                );
+            }
+
             return new UpscaledFileDeletionResult(
-                chapter.Id,
+                chapterId,
                 upscaledPath,
                 existed
                     ? ChapterFileDeletionStatus.Deleted
                     : ChapterFileDeletionStatus.AlreadyAbsent,
                 true,
-                decision.Reason
+                clearOutcome == IsUpscaledClearOutcome.RowAlreadyAbsent
+                    ? "the chapter row was removed concurrently; the chapter is no longer marked as upscaled"
+                    : decision.Reason
             );
         }
         finally
@@ -380,39 +482,51 @@ public class ChapterDeletion(ApplicationDbContext dbContext, ILogger<ChapterDele
         }
     }
 
-    /// <inheritdoc />
-    public async Task<MangaDeletionResult> DeleteMangaAsync(
-        Manga manga,
+    private async Task<MangaDeletionResult> DeleteMangaCoreAsync(
+        int mangaId,
+        int[] requestedChapterIds,
         bool deleteNormal,
         bool deleteUpscaled,
-        CancellationToken cancellationToken = default
+        CancellationToken cancellationToken
     )
     {
-        ArgumentNullException.ThrowIfNull(manga);
         cancellationToken.ThrowIfCancellationRequested();
+        await using ApplicationDbContext db = await dbContextFactory
+            .CreateDbContextAsync(cancellationToken)
+            .ConfigureAwait(false);
 
-        var mangaEntry = dbContext.Entry(manga);
-        if (!mangaEntry.Collection(m => m.Chapters).IsLoaded)
+        Manga? manga = await db
+            .MangaSeries.Include(m => m.Library)
+            .Include(m => m.Chapters)
+            .FirstOrDefaultAsync(m => m.Id == mangaId, cancellationToken)
+            .ConfigureAwait(false);
+        if (manga is null)
         {
-            await mangaEntry
-                .Collection(m => m.Chapters)
-                .LoadAsync(cancellationToken)
-                .ConfigureAwait(false);
-        }
-
-        if (manga.Library is null && !mangaEntry.Reference(m => m.Library).IsLoaded)
-        {
-            await mangaEntry
-                .Reference(m => m.Library)
-                .LoadAsync(cancellationToken)
+            return await BuildAbsentMangaResultAsync(
+                    db,
+                    mangaId,
+                    requestedChapterIds,
+                    deleteNormal,
+                    deleteUpscaled,
+                    cancellationToken
+                )
                 .ConfigureAwait(false);
         }
 
         Library? library = manga.Library;
+        List<Chapter> freshChapters = manga.Chapters.ToList();
+        HashSet<int> freshChapterIds = freshChapters.Select(chapter => chapter.Id).ToHashSet();
+        List<int> staleRequestedChapterIds = requestedChapterIds
+            .Where(chapterId => !freshChapterIds.Contains(chapterId))
+            .ToList();
+
         string?[] roots = library is null ? [] : LibraryMutationValidation.ConfiguredRoots(library);
-        List<Chapter> chapters = manga.Chapters.ToList();
         ArchiveDecision? upscaledRootDecision = null;
-        if (deleteUpscaled && library is not null && chapters.Any(chapter => chapter.IsUpscaled))
+        if (
+            deleteUpscaled
+            && library is not null
+            && freshChapters.Any(chapter => chapter.IsUpscaled)
+        )
         {
             upscaledRootDecision = await EvaluateRootAliasPolicyAsync(library, cancellationToken)
                 .ConfigureAwait(false);
@@ -421,16 +535,16 @@ public class ChapterDeletion(ApplicationDbContext dbContext, ILogger<ChapterDele
         LibraryMutationSession? session = null;
         if (library is not null && roots.Length > 0 && (deleteNormal || deleteUpscaled))
         {
-            session = await AcquireDeletionSessionAsync(library, cancellationToken)
+            session = await AcquireDeletionSessionAsync(db, library, cancellationToken)
                 .ConfigureAwait(false);
         }
 
-        var chapterFiles = new List<(Chapter Chapter, List<ChapterFileDeletionResult> Files)>();
+        var chapterFiles = new List<(int ChapterId, List<ChapterFileDeletionResult> Files)>();
         bool rowRemoved = false;
         string? error = null;
         try
         {
-            foreach (Chapter chapter in chapters)
+            foreach (Chapter chapter in freshChapters)
             {
                 var files = new List<ChapterFileDeletionResult>();
                 if (library is not null && deleteNormal)
@@ -462,65 +576,26 @@ public class ChapterDeletion(ApplicationDbContext dbContext, ILogger<ChapterDele
                     );
                 }
 
-                chapterFiles.Add((chapter, files));
+                chapterFiles.Add((chapter.Id, files));
             }
 
-            foreach (Chapter chapter in chapters)
-            {
-                dbContext.Chapters.Remove(chapter);
-            }
-
-            dbContext.MangaSeries.Remove(manga);
-            if (session is not null)
-            {
-                try
-                {
-                    await SaveChangesOffContextAsync(cancellationToken).ConfigureAwait(false);
-                    session.MarkMutationStarting();
-                    rowRemoved = true;
-                }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                {
-                    throw;
-                }
-                catch (Exception ex)
-                {
-                    logger.LogError(
-                        ex,
-                        "Failed to remove manga {MangaId} and its chapters after file deletion processing.",
-                        manga.Id
-                    );
-                    error = ex.Message;
-                }
-            }
-            else
-            {
-                try
-                {
-                    await LibraryGraphMutationVersioning
-                        .SaveGraphChangesAsync(
-                            dbContext,
-                            roots,
-                            token => SaveChangesOffContextAsync(token),
-                            cancellationToken
-                        )
-                        .ConfigureAwait(false);
-                    rowRemoved = true;
-                }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                {
-                    throw;
-                }
-                catch (Exception ex)
-                {
-                    logger.LogError(
-                        ex,
-                        "Failed to remove manga {MangaId} and its chapters without a held library mutation session.",
-                        manga.Id
-                    );
-                    error = ex.Message;
-                }
-            }
+            db.Chapters.RemoveRange(freshChapters);
+            db.MangaSeries.Remove(manga);
+            (rowRemoved, error) = await CompleteRowRemovalAsync(
+                    db,
+                    session,
+                    roots,
+                    token => MarkMangaRowsForRemovalAsync(db, mangaId, token),
+                    async token =>
+                        !await db
+                            .MangaSeries.AsNoTracking()
+                            .AnyAsync(m => m.Id == mangaId, token)
+                            .ConfigureAwait(false),
+                    targetRowCount: freshChapters.Count + 1,
+                    $"manga {mangaId}",
+                    cancellationToken
+                )
+                .ConfigureAwait(false);
         }
         finally
         {
@@ -530,20 +605,464 @@ public class ChapterDeletion(ApplicationDbContext dbContext, ILogger<ChapterDele
             }
         }
 
-        return new MangaDeletionResult(
-            manga.Id,
-            rowRemoved,
-            chapterFiles
-                .Select(item => new ChapterDeletionResult(item.Chapter.Id, rowRemoved, item.Files))
-                .ToList(),
-            error
+        // Verify every chapter row's absence after the call so each chapter result reports its
+        // own verified state instead of inheriting the manga-level outcome.
+        int[] allChapterIds = chapterFiles
+            .Select(item => item.ChapterId)
+            .Concat(staleRequestedChapterIds)
+            .Distinct()
+            .ToArray();
+        HashSet<int> remainingChapterIds =
+            allChapterIds.Length == 0
+                ? []
+                : (
+                    await db
+                        .Chapters.AsNoTracking()
+                        .Where(c => allChapterIds.Contains(c.Id))
+                        .Select(c => c.Id)
+                        .ToListAsync(cancellationToken)
+                        .ConfigureAwait(false)
+                ).ToHashSet();
+
+        var chapterResults = new List<ChapterDeletionResult>(
+            chapterFiles.Count + staleRequestedChapterIds.Count
         );
+        foreach ((int chapterId, List<ChapterFileDeletionResult> files) in chapterFiles)
+        {
+            bool chapterAbsent = !remainingChapterIds.Contains(chapterId);
+            chapterResults.Add(
+                new ChapterDeletionResult(
+                    chapterId,
+                    chapterAbsent,
+                    files,
+                    chapterAbsent ? null
+                        : rowRemoved ? "the chapter row could not be removed"
+                        : null
+                )
+            );
+        }
+
+        foreach (int chapterId in staleRequestedChapterIds)
+        {
+            bool chapterAbsent = !remainingChapterIds.Contains(chapterId);
+            var files = new List<ChapterFileDeletionResult>();
+            if (deleteNormal)
+            {
+                files.Add(
+                    new ChapterFileDeletionResult(
+                        ChapterDeletionFileKind.Normal,
+                        null,
+                        ChapterFileDeletionStatus.PreservedRefused,
+                        AbsentRowFileReason
+                    )
+                );
+            }
+
+            if (deleteUpscaled)
+            {
+                files.Add(
+                    new ChapterFileDeletionResult(
+                        ChapterDeletionFileKind.Upscaled,
+                        null,
+                        ChapterFileDeletionStatus.PreservedRefused,
+                        AbsentRowFileReason
+                    )
+                );
+            }
+
+            chapterResults.Add(
+                new ChapterDeletionResult(
+                    chapterId,
+                    chapterAbsent,
+                    files,
+                    chapterAbsent
+                        ? null
+                        : "the chapter row still exists but does not belong to the deleted manga"
+                )
+            );
+        }
+
+        return new MangaDeletionResult(mangaId, rowRemoved, chapterResults, error);
     }
 
-    private Task SaveChangesOffContextAsync(CancellationToken cancellationToken) =>
-        Task.Run(() => dbContext.SaveChangesAsync(cancellationToken), cancellationToken);
+    private ChapterDeletionResult BuildAbsentChapterResult(
+        int chapterId,
+        bool deleteNormal,
+        bool deleteUpscaled
+    )
+    {
+        var files = new List<ChapterFileDeletionResult>();
+        if (deleteNormal)
+        {
+            files.Add(
+                new ChapterFileDeletionResult(
+                    ChapterDeletionFileKind.Normal,
+                    null,
+                    ChapterFileDeletionStatus.PreservedRefused,
+                    AbsentRowFileReason
+                )
+            );
+        }
+
+        if (deleteUpscaled)
+        {
+            files.Add(
+                new ChapterFileDeletionResult(
+                    ChapterDeletionFileKind.Upscaled,
+                    null,
+                    ChapterFileDeletionStatus.PreservedRefused,
+                    AbsentRowFileReason
+                )
+            );
+        }
+
+        logger.LogWarning(
+            "Chapter {ChapterId} was already removed before deletion; requested files ({RequestedFiles}) were preserved.",
+            chapterId,
+            files.Count == 0
+                ? "none"
+                : string.Join(", ", files.Select(file => file.Kind.ToString()))
+        );
+        return new ChapterDeletionResult(chapterId, RowRemoved: true, files, Error: null);
+    }
+
+    private async Task<MangaDeletionResult> BuildAbsentMangaResultAsync(
+        ApplicationDbContext db,
+        int mangaId,
+        int[] requestedChapterIds,
+        bool deleteNormal,
+        bool deleteUpscaled,
+        CancellationToken cancellationToken
+    )
+    {
+        // The manga row is verified absent. The files are never touched: without a live manga row
+        // there is no fresh library attribution for them. Each chapter row is verified instead.
+        List<int> remainingChapterIds = await db
+            .Chapters.AsNoTracking()
+            .Where(c => c.MangaId == mangaId || requestedChapterIds.Contains(c.Id))
+            .Select(c => c.Id)
+            .ToListAsync(cancellationToken)
+            .ConfigureAwait(false);
+        HashSet<int> remaining = remainingChapterIds.ToHashSet();
+        List<int> chapterIds = requestedChapterIds.Concat(remainingChapterIds).Distinct().ToList();
+
+        var chapterResults = new List<ChapterDeletionResult>(chapterIds.Count);
+        foreach (int chapterId in chapterIds)
+        {
+            bool chapterAbsent = !remaining.Contains(chapterId);
+            var files = new List<ChapterFileDeletionResult>();
+            if (deleteNormal)
+            {
+                files.Add(
+                    new ChapterFileDeletionResult(
+                        ChapterDeletionFileKind.Normal,
+                        null,
+                        ChapterFileDeletionStatus.PreservedRefused,
+                        AbsentMangaFileReason
+                    )
+                );
+            }
+
+            if (deleteUpscaled)
+            {
+                files.Add(
+                    new ChapterFileDeletionResult(
+                        ChapterDeletionFileKind.Upscaled,
+                        null,
+                        ChapterFileDeletionStatus.PreservedRefused,
+                        AbsentMangaFileReason
+                    )
+                );
+            }
+
+            chapterResults.Add(
+                new ChapterDeletionResult(
+                    chapterId,
+                    chapterAbsent,
+                    files,
+                    chapterAbsent
+                        ? null
+                        : "the chapter row still exists although its manga row no longer exists"
+                )
+            );
+        }
+
+        string? error = null;
+        if (chapterIds.Count == 0 && (deleteNormal || deleteUpscaled))
+        {
+            error =
+                "the manga row no longer exists and no chapter rows were reported, so the requested archives were preserved and not deleted";
+        }
+
+        logger.LogWarning(
+            "Manga {MangaId} was already removed before deletion; {ChapterCount} requested chapter row(s) verified and requested files were preserved.",
+            mangaId,
+            chapterIds.Count
+        );
+        return new MangaDeletionResult(mangaId, RowRemoved: true, chapterResults, error);
+    }
+
+    private async Task MarkChapterRowForRemovalAsync(
+        ApplicationDbContext db,
+        int chapterId,
+        CancellationToken cancellationToken
+    )
+    {
+        Chapter? current = await db
+            .Chapters.FirstOrDefaultAsync(c => c.Id == chapterId, cancellationToken)
+            .ConfigureAwait(false);
+        if (current is not null)
+        {
+            db.Chapters.Remove(current);
+        }
+    }
+
+    private async Task MarkMangaRowsForRemovalAsync(
+        ApplicationDbContext db,
+        int mangaId,
+        CancellationToken cancellationToken
+    )
+    {
+        Manga? current = await db
+            .MangaSeries.Include(m => m.Library)
+            .Include(m => m.Chapters)
+            .FirstOrDefaultAsync(m => m.Id == mangaId, cancellationToken)
+            .ConfigureAwait(false);
+        if (current is not null)
+        {
+            db.Chapters.RemoveRange(current.Chapters);
+            db.MangaSeries.Remove(current);
+            return;
+        }
+
+        // The manga row is already gone; remove any chapter rows of it that survived (for example
+        // when the database does not enforce the cascade).
+        List<Chapter> orphanChapters = await db
+            .Chapters.Where(c => c.MangaId == mangaId)
+            .ToListAsync(cancellationToken)
+            .ConfigureAwait(false);
+        if (orphanChapters.Count > 0)
+        {
+            db.Chapters.RemoveRange(orphanChapters);
+        }
+    }
+
+    /// <summary>
+    ///     Saves the pending tracked removal, retrying the remaining target rows when EF reports
+    ///     <see cref="DbUpdateConcurrencyException" /> because another context removed a target row
+    ///     between the fresh load and <c>SaveChanges</c>. The transaction is rolled back, the dirty
+    ///     target entries are detached and the removal delegate reloads and marks whatever rows
+    ///     remain, mirroring <c>TaskQueue.DeleteExistingRowsAsync</c>. The outcome is always based
+    ///     on a fresh absence query: only verified-absent targets are reported as removed.
+    /// </summary>
+    private async Task<(bool Removed, string? Error)> CompleteRowRemovalAsync(
+        ApplicationDbContext db,
+        LibraryMutationSession? session,
+        IReadOnlyCollection<string?> roots,
+        Func<CancellationToken, Task> reapplyRemovalAsync,
+        Func<CancellationToken, Task<bool>> areTargetsAbsentAsync,
+        int targetRowCount,
+        string targetDescription,
+        CancellationToken cancellationToken
+    )
+    {
+        bool saveCompleted = false;
+        bool retriesExhausted = false;
+        Exception? failure = null;
+
+        async Task SaveUntilDoneOrExhaustedAsync(CancellationToken token)
+        {
+            // Each conflict proves at least one target row was concurrently removed, so the
+            // budget is bounded by the number of target rows (plus the final successful attempt).
+            int maxAttempts = Math.Max(1, targetRowCount) + 1;
+            for (int attempt = 1; ; attempt++)
+            {
+                try
+                {
+                    await db.SaveChangesAsync(token).ConfigureAwait(false);
+                    saveCompleted = true;
+                    return;
+                }
+                catch (DbUpdateConcurrencyException ex)
+                {
+                    logger.LogWarning(
+                        ex,
+                        "One or more target rows for {Target} were already removed by a concurrent operation before the save committed.",
+                        targetDescription
+                    );
+                    DetachPendingTargetEntries(db);
+                    if (attempt >= maxAttempts)
+                    {
+                        retriesExhausted = true;
+                        return;
+                    }
+
+                    await reapplyRemovalAsync(token).ConfigureAwait(false);
+                }
+            }
+        }
+
+        try
+        {
+            if (session is not null)
+            {
+                await SaveUntilDoneOrExhaustedAsync(cancellationToken).ConfigureAwait(false);
+                if (saveCompleted)
+                {
+                    session.MarkMutationStarting();
+                }
+            }
+            else
+            {
+                await LibraryGraphMutationVersioning
+                    .SaveGraphChangesAsync(
+                        db,
+                        roots,
+                        async token =>
+                        {
+                            await SaveUntilDoneOrExhaustedAsync(token).ConfigureAwait(false);
+                            if (!saveCompleted)
+                            {
+                                // Fail closed before the versioning helper publishes the batch:
+                                // rows may still exist, so this save must not look committed.
+                                throw new InvalidOperationException(
+                                    $"Failed to remove {targetDescription}: the target rows remained after repeated concurrency conflicts."
+                                );
+                            }
+                        },
+                        cancellationToken
+                    )
+                    .ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            failure = ex;
+        }
+
+        bool absent;
+        try
+        {
+            absent = await areTargetsAbsentAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            failure ??= ex;
+            absent = false;
+        }
+
+        if (absent)
+        {
+            if (!saveCompleted || retriesExhausted)
+            {
+                logger.LogWarning(
+                    failure,
+                    "Target rows for {Target} were verified absent after {Outcome}; treating the removal as complete.",
+                    targetDescription,
+                    retriesExhausted ? "repeated concurrency conflicts" : "a failed save"
+                );
+            }
+
+            return (true, null);
+        }
+
+        string error =
+            failure is not null ? failure.Message
+            : retriesExhausted
+                ? $"Failed to remove {targetDescription}: the target rows remained after repeated concurrency conflicts."
+            : $"The target rows for {targetDescription} were not removed.";
+        logger.LogError(failure, "Failed to remove {Target}: {Error}", targetDescription, error);
+        return (false, error);
+    }
+
+    private static void DetachPendingTargetEntries(ApplicationDbContext db)
+    {
+        foreach (
+            EntityEntry entry in db
+                .ChangeTracker.Entries()
+                .Where(candidate =>
+                    candidate.State
+                        is EntityState.Added
+                            or EntityState.Modified
+                            or EntityState.Deleted
+                )
+                .ToList()
+        )
+        {
+            entry.State = EntityState.Detached;
+        }
+    }
+
+    private enum IsUpscaledClearOutcome
+    {
+        Cleared,
+        RowAlreadyAbsent,
+    }
+
+    /// <summary>
+    ///     Clears the fresh chapter row's <see cref="Chapter.IsUpscaled" /> flag and saves it. A
+    ///     <see cref="DbUpdateConcurrencyException" /> here means the row was removed (or changed)
+    ///     concurrently: the transaction rolled back, so the dirty entries are detached and the row
+    ///     is checked again. A verified-absent row is treated as cleared (it is no longer marked
+    ///     upscaled); a row that is still present is retried a bounded number of times and then the
+    ///     error propagates so the caller fails closed instead of claiming the flag was cleared.
+    ///     Only <see cref="DeleteUpscaledFileCoreAsync" /> calls this and it never removes the row:
+    ///     after a conflict the old <paramref name="chapter" /> reference is detached and dropped,
+    ///     and the retry operates on the reloaded tracked entity assigned to <c>current</c>.
+    /// </summary>
+    private async Task<IsUpscaledClearOutcome> ClearIsUpscaledAsync(
+        ApplicationDbContext db,
+        Chapter chapter,
+        int chapterId,
+        CancellationToken cancellationToken
+    )
+    {
+        const int maxAttempts = 2;
+        Chapter current = chapter;
+        for (int attempt = 1; ; attempt++)
+        {
+            current.IsUpscaled = false;
+            try
+            {
+                await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+                return IsUpscaledClearOutcome.Cleared;
+            }
+            catch (DbUpdateConcurrencyException ex)
+            {
+                logger.LogWarning(
+                    ex,
+                    "Clearing IsUpscaled for chapter {ChapterId} conflicted with a concurrent change; checking the current row.",
+                    chapterId
+                );
+                DetachPendingTargetEntries(db);
+                Chapter? reloaded = await db
+                    .Chapters.FirstOrDefaultAsync(c => c.Id == chapterId, cancellationToken)
+                    .ConfigureAwait(false);
+                if (reloaded is null)
+                {
+                    return IsUpscaledClearOutcome.RowAlreadyAbsent;
+                }
+
+                if (attempt >= maxAttempts)
+                {
+                    throw;
+                }
+
+                current = reloaded;
+            }
+        }
+    }
 
     private async Task<LibraryMutationSession?> AcquireDeletionSessionAsync(
+        ApplicationDbContext db,
         Library library,
         CancellationToken cancellationToken
     )
@@ -554,15 +1073,14 @@ public class ChapterDeletion(ApplicationDbContext dbContext, ILogger<ChapterDele
             return null;
         }
 
+        // Runs inside the self-contained operation on its dedicated context, so the loader needs
+        // no separate off-thread dispatch and never touches a shared context.
         return await LibraryMutationSession
             .TryAcquireAsync(
                 roots,
                 snapshot: null,
                 freshOriginalsLoader: token =>
-                    Task.Run(
-                        () => OriginalArchiveIndex.LoadForLibraryAsync(dbContext, library, token),
-                        token
-                    ),
+                    OriginalArchiveIndex.LoadForLibraryAsync(db, library, token),
                 logger,
                 cancellationToken
             )

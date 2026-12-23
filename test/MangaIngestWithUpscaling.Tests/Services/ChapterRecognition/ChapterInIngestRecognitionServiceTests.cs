@@ -1,5 +1,6 @@
 using System.IO.Compression;
 using System.Text;
+using System.Threading;
 using MangaIngestWithUpscaling.Services.ChapterRecognition;
 using MangaIngestWithUpscaling.Services.LibraryFiltering;
 using MangaIngestWithUpscaling.Shared.Helpers;
@@ -698,6 +699,64 @@ public class ChapterInIngestRecognitionServiceTests : IDisposable
                 Arg.Is<Exception>(ex => ex is OperationCanceledException),
                 Arg.Any<Func<object, Exception?, string>>()
             );
+    }
+
+    [Fact]
+    public async Task FindAllChaptersAt_WithConfiguredConcurrencyBound_NeverExceedsTheBoundAndYieldsAll()
+    {
+        const int archiveCount = 24;
+        const int bound = 3;
+        for (int i = 0; i < archiveCount; i++)
+        {
+            await CreateArchiveAsync(
+                Path.Combine(_ingestRoot, "Series", $"Chapter {i:D2}.cbz"),
+                ("001.jpg", [1, 2, 3])
+            );
+        }
+
+        // Each read stalls long enough for the parallel loop to overlap several candidates, so an
+        // unbounded implementation would observably exceed the configured bound.
+        var sync = new object();
+        int inFlight = 0;
+        int maxInFlight = 0;
+        IMetadataHandlingService metadata = Substitute.For<IMetadataHandlingService>();
+        metadata
+            .ReadComicInfoAsync(Arg.Any<string>())
+            .Returns(async _ =>
+            {
+                int current = Interlocked.Increment(ref inFlight);
+                lock (sync)
+                {
+                    if (current > maxInFlight)
+                    {
+                        maxInFlight = current;
+                    }
+                }
+
+                await Task.Delay(25, TestContext.Current.CancellationToken);
+                Interlocked.Decrement(ref inFlight);
+                return new ComicInfoReadResult(true, new ExtractedMetadata("Series", "Title", "1"));
+            });
+        var service = new ChapterInIngestRecognitionService(
+            metadata,
+            Substitute.For<ILibraryFilteringService>(),
+            _logger,
+            maxDegreeOfParallelism: bound
+        );
+
+        List<FoundChapter> found = await CollectAsync(
+            service.FindAllChaptersAt(_ingestRoot, null, TestContext.Current.CancellationToken)
+        );
+
+        Assert.Equal(archiveCount, found.Count);
+        Assert.Equal(
+            archiveCount,
+            found.Select(chapter => chapter.RelativePath).Distinct().Count()
+        );
+        Assert.True(
+            maxInFlight <= bound,
+            $"Observed {maxInFlight} concurrent metadata reads; the bound was {bound}."
+        );
     }
 
     private static async Task<List<FoundChapter>> CollectAsync(

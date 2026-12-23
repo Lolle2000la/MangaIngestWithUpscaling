@@ -209,7 +209,7 @@ public class ChapterProcessingServiceTests : IAsyncDisposable
         return sourcePath;
     }
 
-    private static ChapterProcessingService CreateService(
+    private ChapterProcessingService CreateService(
         ApplicationDbContext db,
         IFileSystem fileSystem,
         ILogger<ChapterProcessingService> logger
@@ -219,7 +219,8 @@ public class ChapterProcessingServiceTests : IAsyncDisposable
             Substitute.For<IUpscalerJsonHandlingService>(),
             fileSystem,
             Substitute.For<IStringLocalizer<ChapterProcessingService>>(),
-            logger
+            logger,
+            new TestDbContextFactory(_database)
         );
 
     private sealed class CancelingMoveFileSystem(CancellationTokenSource cancellation) : IFileSystem

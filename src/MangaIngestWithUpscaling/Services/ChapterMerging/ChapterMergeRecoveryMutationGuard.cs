@@ -240,6 +240,18 @@ public sealed class ChapterMergeRecoveryMutationGuard : IChapterMergeRecoveryMut
                     return loaded;
                 }
 
+                // The load is complete and current here, so re-stamp it with the required roots'
+                // mutation versions while sharing its entry storage instead of rebuilding every
+                // entry. A null refresh (concurrent invalidation or an unversioned capture) keeps
+                // the full rebuild below, exactly as before.
+                OriginalArchiveIndex? restamped = loaded.RefreshMutationVersionBaseline(
+                    requiredRoots
+                );
+                if (restamped is not null)
+                {
+                    return restamped;
+                }
+
                 return OriginalArchiveIndex.FromEntries(
                     loaded.Entries,
                     isComplete: loaded.IsComplete,
@@ -3075,9 +3087,29 @@ public sealed class ChapterMergeRecoveryMutationGuard : IChapterMergeRecoveryMut
             restoredChapterIds.Add(entry.ChapterId);
         }
 
-        OriginalArchiveIndex remaining = fresh.WithEntries(
-            fresh.Entries.Where(entry => !restoredChapterIds.Contains(entry.ChapterId))
-        );
+        // Drop the restored rows' chapters with per-chapter deltas instead of rebuilding the
+        // whole entry set. Every dropped id was read from this snapshot's own entries, so a
+        // delta can only refuse on an unusable snapshot — which fails closed here rather
+        // than evaluating a rebuild that would carry the same defect.
+        OriginalArchiveIndex? remainingDelta = fresh;
+        foreach (int restoredChapterId in restoredChapterIds)
+        {
+            remainingDelta = remainingDelta?.TryReplaceChapterEntries(restoredChapterId, []);
+            if (remainingDelta is null)
+            {
+                break;
+            }
+        }
+
+        if (remainingDelta is null)
+        {
+            return Refuse(
+                normalizedPath,
+                $"the forward revert target '{normalizedNormalTarget}' cannot be validated because the restored owner chapters could not be dropped from the current original archive index snapshot"
+            );
+        }
+
+        OriginalArchiveIndex remaining = remainingDelta;
         ArchiveDecision remainingDecision = remaining.Evaluate(
             normalizedNormalTarget,
             ownerChapterId,

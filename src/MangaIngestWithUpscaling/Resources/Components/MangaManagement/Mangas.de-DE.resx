@@ -157,4 +157,7 @@
   <data name="Rename_Merged" xml:space="preserve">
     <value>Ein Manga mit diesem Titel existiert bereits. Zusammenführung wurde in die Warteschlange eingereiht.</value>
   </data>
+  <data name="Error_Upscaling" xml:space="preserve">
+    <value>Fehler beim Hochskalieren des Mangas {0}</value>
+  </data>
 </root>

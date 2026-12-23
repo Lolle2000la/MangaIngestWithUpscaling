@@ -137,6 +137,8 @@ public class MockStringLocalizer<T> : IStringLocalizer<T>
         { "Label_UpscalerProfile", "Upscaler Profile" },
         { "Helper_UpscalerProfile", "The upscaler profile to use for this manga" },
         { "Option_None", "None" },
+        { "NotFound", "Library not found." },
+        { "BackToLibraries", "Back to Libraries" },
         { "Label_ChapterMerging", "Chapter Merging" },
         { "Helper_ChapterMerging", "Whether to merge chapter parts" },
         { "Option_Default", "Default" },

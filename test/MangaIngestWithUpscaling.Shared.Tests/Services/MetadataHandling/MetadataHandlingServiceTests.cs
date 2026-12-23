@@ -413,6 +413,202 @@ public class MetadataHandlingServiceTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task ReadComicInfoAsync_WithLooseComicInfoXml_ReadsMetadataAndReportsHasComicInfo()
+    {
+        string looseDir = Path.Combine(_chapterDir, "loose");
+        Directory.CreateDirectory(looseDir);
+        string loosePath = Path.Combine(looseDir, "ComicInfo.xml");
+        await File.WriteAllTextAsync(
+            loosePath,
+            "<ComicInfo><Series>Loose Series</Series><Title>Chapter 4</Title><Number>4</Number></ComicInfo>",
+            TestContext.Current.CancellationToken
+        );
+
+        ComicInfoReadResult result = await _service.ReadComicInfoAsync(loosePath);
+
+        Assert.True(result.HasComicInfo);
+        Assert.Equal(new ExtractedMetadata("Loose Series", "Chapter 4", "4"), result.Metadata);
+        Assert.True(MetadataHandlingService.IsSupportedMetadataPath(loosePath));
+    }
+
+    [Fact]
+    public async Task ReadComicInfoAsync_WithNestedComicInfoXmlInArchive_ReportsAbsentAndEmptyMetadata()
+    {
+        // Only a root-level ComicInfo.xml entry is the chapter metadata; a nested one is a page
+        // container's file and must read as absent, not as the chapter's series.
+        string nestedDir = Path.Combine(_chapterDir, "nested");
+        Directory.CreateDirectory(nestedDir);
+        string cbz = Path.Combine(nestedDir, "Chapter 1.cbz");
+        using (var archive = ZipFile.Open(cbz, ZipArchiveMode.Create))
+        {
+            WriteEntry(archive, "page001.jpg", FirstPageBytes);
+            WriteEntry(
+                archive,
+                "Meta/ComicInfo.xml",
+                System.Text.Encoding.UTF8.GetBytes(
+                    "<ComicInfo><Series>Nested Series</Series><Title>Nested</Title><Number>9</Number></ComicInfo>"
+                )
+            );
+        }
+
+        ComicInfoReadResult result = await _service.ReadComicInfoAsync(cbz);
+
+        Assert.False(result.HasComicInfo);
+        Assert.Equal(
+            new ExtractedMetadata(string.Empty, string.Empty, string.Empty),
+            result.Metadata
+        );
+    }
+
+    [Fact]
+    public async Task WriteComicInfoAsync_WithLooseComicInfoXml_UpdatesInPlaceWithoutPublishMove()
+    {
+        string looseDir = Path.Combine(_chapterDir, "loose-write");
+        Directory.CreateDirectory(looseDir);
+        string loosePath = Path.Combine(looseDir, "ComicInfo.xml");
+        await File.WriteAllTextAsync(
+            loosePath,
+            "<ComicInfo><Series>Old Series</Series><Title>Chapter 1</Title><Number>1</Number></ComicInfo>",
+            TestContext.Current.CancellationToken
+        );
+
+        await _service.WriteComicInfoAsync(
+            loosePath,
+            new ExtractedMetadata("New Series", "Chapter 1", "1")
+        );
+
+        XDocument document = XDocument.Load(loosePath);
+        Assert.Equal("New Series", document.Root!.Element("Series")!.Value);
+        // A loose XML file is rewritten in place: no staging temp and no publish move through
+        // the file system (which would chown a non-archive file).
+        Assert.Empty(_fileSystem.Moves);
+        Assert.Equal(["ComicInfo.xml"], Directory.GetFiles(looseDir).Select(Path.GetFileName));
+    }
+
+    [Fact]
+    public async Task TryStageComicInfoWriteAsync_WithCbz_StagesTempWithoutTouchingTargetAndPublishesOnPublish()
+    {
+        string cbz = CreateChapter(("page001.jpg", FirstPageBytes));
+        byte[] before = File.ReadAllBytes(cbz);
+
+        StagedComicInfoWrite? staged = await _service.TryStageComicInfoWriteAsync(
+            cbz,
+            new ExtractedMetadata("Staged Series", "Chapter 1", "1"),
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.NotNull(staged);
+        Assert.True(File.Exists(staged.TempPath));
+        Assert.StartsWith(".Chapter 1.comicinfo.", Path.GetFileName(staged.TempPath));
+        // Staging must not commit: the target stays byte-identical until Publish is called.
+        Assert.Equal(before, File.ReadAllBytes(cbz));
+        Assert.Empty(_fileSystem.Moves);
+
+        staged.Publish();
+        // Dispose after a successful publish must leave the published chapter alone.
+        staged.Dispose();
+
+        Assert.Empty(Directory.GetFiles(_chapterDir, "*.tmp"));
+        ComicInfoReadResult read = await _service.ReadComicInfoAsync(cbz);
+        Assert.True(read.HasComicInfo);
+        Assert.Equal("Staged Series", read.Metadata.Series);
+        Assert.Equal(FirstPageBytes, ReadPageBytes(cbz, "page001.jpg"));
+        Assert.Single(_fileSystem.Moves);
+        Assert.Equal(cbz, _fileSystem.Moves[0].Destination);
+    }
+
+    [Fact]
+    public async Task TryStageComicInfoWriteAsync_WhenDisposedUnpublished_RemovesTempAndLeavesTarget()
+    {
+        string cbz = CreateChapter(("page001.jpg", FirstPageBytes));
+        byte[] before = File.ReadAllBytes(cbz);
+
+        StagedComicInfoWrite? staged = await _service.TryStageComicInfoWriteAsync(
+            cbz,
+            new ExtractedMetadata("Staged Series", "Chapter 1", "1"),
+            TestContext.Current.CancellationToken
+        );
+        Assert.NotNull(staged);
+        string tempPath = staged.TempPath;
+
+        staged.Dispose();
+        // Disposing again is idempotent.
+        staged.Dispose();
+
+        Assert.False(File.Exists(tempPath));
+        Assert.Equal(before, File.ReadAllBytes(cbz));
+        Assert.Empty(_fileSystem.Moves);
+    }
+
+    [Fact]
+    public async Task TryStageComicInfoWriteAsync_WithLooseComicInfoXml_ReturnsNull()
+    {
+        string looseDir = Path.Combine(_chapterDir, "loose-stage");
+        Directory.CreateDirectory(looseDir);
+        string loosePath = Path.Combine(looseDir, "ComicInfo.xml");
+        await File.WriteAllTextAsync(
+            loosePath,
+            "<ComicInfo><Series>Old Series</Series><Title>Chapter 1</Title><Number>1</Number></ComicInfo>",
+            TestContext.Current.CancellationToken
+        );
+        byte[] before = File.ReadAllBytes(loosePath);
+
+        StagedComicInfoWrite? staged = await _service.TryStageComicInfoWriteAsync(
+            loosePath,
+            new ExtractedMetadata("New Series", "Chapter 1", "1"),
+            TestContext.Current.CancellationToken
+        );
+
+        // A loose ComicInfo.xml is rewritten in place, not staged: the caller falls back to the
+        // inline write, and nothing was built beside the file.
+        Assert.Null(staged);
+        Assert.Equal(before, File.ReadAllBytes(loosePath));
+        Assert.Equal(["ComicInfo.xml"], Directory.GetFiles(looseDir).Select(Path.GetFileName));
+    }
+
+    [Fact]
+    public async Task TryStageComicInfoWriteAsync_WithMissingCbz_ReturnsNull()
+    {
+        string missing = Path.Combine(_chapterDir, "Missing.cbz");
+
+        StagedComicInfoWrite? staged = await _service.TryStageComicInfoWriteAsync(
+            missing,
+            new ExtractedMetadata("Series", "Chapter 1", "1"),
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.Null(staged);
+        Assert.False(File.Exists(missing));
+    }
+
+    [Fact]
+    public async Task ReadComicInfoMetadata_ParsesTheSameTripleForArchivesAndLooseFiles()
+    {
+        // The shared parser is the single rule both the archive/loose readers and the integrity
+        // inspector use; a document with a missing Title must answer an empty string, not null.
+        string loosePath = Path.Combine(_chapterDir, "ComicInfo.xml");
+        await File.WriteAllTextAsync(
+            loosePath,
+            "<ComicInfo><Series>S</Series><Number>6</Number></ComicInfo>",
+            TestContext.Current.CancellationToken
+        );
+
+        ExtractedMetadata viaReader = (await _service.ReadComicInfoAsync(loosePath)).Metadata;
+        ExtractedMetadata viaShared = MetadataHandlingService.ReadComicInfoMetadata(
+            XDocument.Load(loosePath)
+        );
+
+        Assert.Equal(new ExtractedMetadata("S", string.Empty, "6"), viaReader);
+        Assert.Equal(viaReader, viaShared);
+    }
+
+    private static byte[] ReadPageBytes(string archivePath, string entryName)
+    {
+        using var archive = ZipFile.OpenRead(archivePath);
+        return ReadEntry(archive.GetEntry(entryName)!);
+    }
+
     private string CreateChapter(params (string Name, byte[] Data)[] entries)
     {
         string cbz = Path.Combine(_chapterDir, "Chapter 1.cbz");

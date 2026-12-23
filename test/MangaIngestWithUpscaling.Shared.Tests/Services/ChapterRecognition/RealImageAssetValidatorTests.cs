@@ -65,6 +65,35 @@ public class RealImageAssetValidatorTests : IDisposable
         Assert.Equal(string.Empty, failureReason);
     }
 
+    [Theory]
+    [InlineData("real.webp", ".jpg")]
+    [InlineData("real-animated.webp", ".jpg")]
+    [InlineData("real.png", ".jpg")]
+    [InlineData("real.avif", ".jpg")]
+    [InlineData("real-baseline.jpg", ".png")]
+    public void TryValidateAllUsablePages_WhenRealEncoderOutputHasDifferentSupportedExtension_Passes(
+        string assetFileName,
+        string extension
+    )
+    {
+        string assetPath = Path.Combine(RealImageDirectory, assetFileName);
+        Assert.True(File.Exists(assetPath), $"missing real asset '{assetPath}'");
+        byte[] content = File.ReadAllBytes(assetPath);
+
+        string archivePath = CreateArchive(($"001{extension}", content));
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            out string failureReason
+        );
+
+        Assert.True(
+            result,
+            $"real asset '{assetFileName}' named '001{extension}' should pass: {failureReason}"
+        );
+        Assert.Equal(string.Empty, failureReason);
+    }
+
     [Fact]
     public void RealImageAssets_CarryExpectedFormatStructures()
     {

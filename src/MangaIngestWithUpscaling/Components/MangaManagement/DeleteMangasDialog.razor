@@ -1,15 +1,17 @@
 ﻿@using MangaIngestWithUpscaling.Data.LibraryManagement
 @using MangaIngestWithUpscaling.Shared.Data.LibraryManagement
 @using MangaIngestWithUpscaling.Services.ChapterManagement
+@using Microsoft.EntityFrameworkCore.ChangeTracking
 @using Microsoft.Extensions.Localization
 @using Microsoft.Extensions.Logging
 @inject IChapterDeletion DeletionService
+@inject ApplicationDbContext DbContext
 @inject IStringLocalizer<DeleteMangasDialog> Loc
 @inject IStringLocalizer<SharedResource> SharedLoc
 @inject ISnackbar Snackbar
 @inject ILogger<DeleteMangasDialog> Logger
 
-<MudDialog>
+<MudDialog Options="NonDismissibleOptions">
     <DialogContent>
         <MudStack>
             <MudText>@(Mangas.Count > 1 ? string.Format(Loc["Title_Multiple"], Mangas.Count) :
@@ -20,40 +22,142 @@
         </MudStack>
     </DialogContent>
     <DialogActions>
-        <MudButton OnClick="Cancel">@Loc["Button_Cancel"]</MudButton>
+        <MudButton OnClick="Cancel" Disabled="@_isSubmitting">@Loc["Button_Cancel"]</MudButton>
         <MudButton StartIcon="@Icons.Material.Filled.DeleteForever" Color="Color.Error" Variant="Variant.Filled"
-            OnClick="Submit">@Loc["Button_Delete"]</MudButton>
+            Disabled="@_isSubmitting" OnClick="Submit">@Loc["Button_Delete"]</MudButton>
     </DialogActions>
 </MudDialog>
 
 
 @code {
     [CascadingParameter] private IMudDialogInstance MudDialog { get; set; } = default!;
+    // Default options so direct callers cannot dismiss the dialog while a mutation is in flight.
+    private static DialogOptions NonDismissibleOptions =>
+        new()
+        {
+            BackdropClick = false,
+            CloseOnEscapeKey = false,
+            CloseButton = false,
+        };
+
+
 
     [Parameter] public required IReadOnlyCollection<Manga> Mangas { get; set; }
 
     private bool DeleteOriginalFiles { get; set; }
     private bool DeleteUpscaledFiles { get; set; }
 
+    private bool _isSubmitting;
+
     private async Task Submit()
     {
-        foreach (var manga in Mangas)
+        if (_isSubmitting)
         {
-            MangaDeletionResult result = await DeletionService.DeleteMangaAsync(
-                manga,
-                DeleteOriginalFiles,
-                DeleteUpscaledFiles,
-                CancellationToken.None);
-            if (!result.Succeeded)
+            return;
+        }
+
+        _isSubmitting = true;
+        Manga? current = null;
+        try
+        {
+            // Render the disabled buttons before the first await so a second click during the
+            // deletion cannot start another batch.
+            await InvokeAsync(StateHasChanged);
+
+            bool allSucceeded = true;
+            foreach (var manga in Mangas)
             {
-                DeleteFailureReporter.ReportMangaFailure(SharedLoc, Logger, Snackbar, result);
-                MudDialog.Close(DialogResult.Ok(false));
-                return;
+                current = manga;
+                MangaDeletionResult result = await DeletionService.DeleteMangaAsync(
+                    manga,
+                    DeleteOriginalFiles,
+                    DeleteUpscaledFiles,
+                    CancellationToken.None);
+                if (result.RowRemoved)
+                {
+                    // The service deleted the rows on its own short-lived context; the caller's
+                    // tracked graph still holds them. Reconcile even for partial results where
+                    // files were preserved, because the rows are gone either way.
+                    ReconcileDeletedManga(manga);
+                }
+
+                if (!result.Succeeded)
+                {
+                    DeleteFailureReporter.ReportMangaFailure(
+                        SharedLoc,
+                        Logger,
+                        Snackbar,
+                        result);
+                    allSucceeded = false;
+                }
+            }
+
+            MudDialog.Close(DialogResult.Ok(allSucceeded));
+        }
+        catch (Exception e)
+        {
+            Logger.LogError(
+                e,
+                "Failed to delete manga {MangaId}",
+                current?.Id
+            );
+            Snackbar.Add(
+                string.Format(Loc["Error_Unexpected"], e.Message),
+                Severity.Error
+            );
+            MudDialog.Close(DialogResult.Ok(false));
+        }
+        finally
+        {
+            _isSubmitting = false;
+        }
+    }
+
+    private void Cancel()
+    {
+        if (_isSubmitting)
+        {
+            return;
+        }
+
+        MudDialog.Cancel();
+    }
+
+    /// <summary>
+    ///     Drops a manga whose rows were deleted on the service's short-lived context from this
+    ///     circuit's tracked graph. Every entity is detached before its collections are mutated so
+    ///     EF change detection cannot treat a still-tracked chapter or manga as an orphan of a
+    ///     required relationship and clear its foreign key / navigation.
+    /// </summary>
+    private void ReconcileDeletedManga(Manga manga)
+    {
+        Library? library = manga.Library;
+        List<Chapter>? chapters = manga.Chapters;
+
+        if (chapters is not null)
+        {
+            foreach (Chapter chapter in chapters.ToList())
+            {
+                DetachIfTracked(chapter);
             }
         }
 
-        MudDialog.Close(DialogResult.Ok(true));
+        DetachIfTracked(manga);
+        chapters?.Clear();
+
+        if (library?.MangaSeries is { } series)
+        {
+            series.Remove(manga);
+        }
     }
 
-    private void Cancel() => MudDialog.Cancel();
+    private void DetachIfTracked<TEntity>(TEntity entity)
+        where TEntity : class
+    {
+        EntityEntry<TEntity> entry = DbContext.Entry(entity);
+        if (entry.State != EntityState.Detached)
+        {
+            entry.State = EntityState.Detached;
+        }
+    }
 }

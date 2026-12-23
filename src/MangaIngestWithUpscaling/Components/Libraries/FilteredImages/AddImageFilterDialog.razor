@@ -3,13 +3,14 @@
 @using MangaIngestWithUpscaling.Services.ImageFiltering
 @using MangaIngestWithUpscaling.Shared.Constants
 @using Microsoft.Extensions.Localization
-@inject ApplicationDbContext DbContext
+@inject IDbContextFactory<ApplicationDbContext> DbFactory
 @inject IImageFilterService ImageFilterService
+@inject ISnackbar Snackbar
 @inject ILogger<AddImageFilterDialog> Logger
 @inject IStringLocalizer<AddImageFilterDialog> Loc
 @inject IStringLocalizer<SharedResource> SharedLoc
 
-<MudDialog>
+<MudDialog Options="@_dialogOptions">
     <TitleContent>@Loc["Title"]</TitleContent>
     <DialogContent>
         <MudStack Spacing="3">
@@ -24,7 +25,7 @@
                             FilesChanged="OnFileSelected" MaximumFileCount="1">
                             <CustomContent Context="fileUpload">
                                 <MudButton Variant="Variant.Filled" Color="Color.Primary"
-                                    StartIcon="@Icons.Material.Filled.CloudUpload"
+                                    StartIcon="@Icons.Material.Filled.CloudUpload" Disabled="@_isSubmitting"
                                     OnClick="@fileUpload.OpenFilePickerAsync">
                                     @Loc["Button_SelectImage"]
                                 </MudButton>
@@ -51,7 +52,8 @@
                             Placeholder="@Loc["Placeholder_CbzPath"]" HelperText="@Loc["HelperText_CbzPath"]" />
 
                         <MudButton Variant="Variant.Outlined" OnClick="LoadCbzImages"
-                            Disabled="string.IsNullOrEmpty(cbzPath)" StartIcon="@Icons.Material.Filled.FolderOpen">
+                            Disabled="@(string.IsNullOrEmpty(cbzPath) || _isSubmitting)"
+                            StartIcon="@Icons.Material.Filled.FolderOpen">
                             @Loc["Button_LoadCbzImages"]
                         </MudButton>
 
@@ -112,14 +114,24 @@
         </MudStack>
     </DialogContent>
     <DialogActions>
-        <MudButton OnClick="Cancel">@SharedLoc["Cancel"]</MudButton>
-        <MudButton Color="Color.Primary" Variant="Variant.Filled" OnClick="Submit" Disabled="!CanSubmit()">
+        <MudButton OnClick="Cancel" Disabled="@_isSubmitting">@SharedLoc["Cancel"]</MudButton>
+        <MudButton Color="Color.Primary" Variant="Variant.Filled" OnClick="Submit"
+            Disabled="@(!CanSubmit() || _isSubmitting)">
             @Loc["Button_AddFilter"]
         </MudButton>
     </DialogActions>
 </MudDialog>
 
 @code {
+    // These dialogs perform a save while open, so backdrop/escape/header dismissal must stay off
+    // even for callers that do not pass restrictive options.
+    private static readonly DialogOptions _dialogOptions = new()
+    {
+        BackdropClick = false,
+        CloseOnEscapeKey = false,
+        CloseButton = false,
+    };
+
     [CascadingParameter] IMudDialogInstance DialogReference { get; set; } = null!;
     [Parameter] public Library Library { get; set; } = null!;
 
@@ -129,9 +141,15 @@
     private string selectedCbzImageName = "";
     private string previewThumbnail = "";
     private List<(string imageName, string thumbnail)> cbzImages = new();
+    private bool _isSubmitting;
 
     private async Task OnFileSelected(IBrowserFile file)
     {
+        if (_isSubmitting)
+        {
+            return;
+        }
+
         selectedFile = file;
         selectedCbzImageName = "";
 
@@ -156,6 +174,11 @@
 
     private async Task LoadCbzImages()
     {
+        if (_isSubmitting)
+        {
+            return;
+        }
+
         cbzImages.Clear();
         previewThumbnail = "";
 
@@ -207,6 +230,11 @@
 
     private async Task SelectCbzImage(string imageName)
     {
+        if (_isSubmitting)
+        {
+            return;
+        }
+
         selectedCbzImageName = imageName;
         selectedFile = null;
 
@@ -247,11 +275,24 @@
 
     private bool CanSubmit()
     {
-        return selectedFile != null || !string.IsNullOrEmpty(selectedCbzImageName);
+        return selectedFile != null
+            || (!string.IsNullOrEmpty(selectedCbzImageName) && !string.IsNullOrEmpty(cbzPath));
     }
 
     private async Task Submit()
     {
+        // Guard before the first await: a double-click must not create and save two filters.
+        if (_isSubmitting)
+        {
+            return;
+        }
+
+        if (!CanSubmit())
+        {
+            return;
+        }
+
+        _isSubmitting = true;
         try
         {
             FilteredImage? filteredImage = null;
@@ -272,7 +313,7 @@
                 Logger.LogInformation("Generated content hash for {FileName}: {ContentHash}", selectedFile.Name, contentHash);
 
                 filteredImage = await ImageFilterService.CreateFilteredImageFromBytesAsync(
-                imageBytes, selectedFile.Name, Library, description);
+                imageBytes, selectedFile.Name, Library, description: description);
                 if (filteredImage != null)
                 {
                     // Ensure description is persisted regardless of service behavior
@@ -295,30 +336,27 @@
                     filteredImage.ContentHash);
                 }
             }
-            else
+
+            if (filteredImage is null)
             {
-                Logger.LogWarning("No valid input provided for image filter submission");
-                // No valid input
-                DialogReference?.Close(DialogResult.Cancel());
+                // Neither branch produced an image (for example the service returned null, or a
+                // CBZ selection lost its path). Never report success when nothing was saved.
+                Logger.LogWarning("Image filter submission produced no filtered image");
+                Snackbar.Add(Loc["Error_NoImage"], Severity.Error);
                 return;
             }
 
-            if (filteredImage != null)
-            {
-                Logger.LogInformation("Saving filtered image to database - OriginalFileName: {OriginalFileName}, ContentHash: {ContentHash}",
-                filteredImage.OriginalFileName, filteredImage.ContentHash);
+            Logger.LogInformation("Saving filtered image to database - OriginalFileName: {OriginalFileName}, ContentHash: {ContentHash}",
+            filteredImage.OriginalFileName, filteredImage.ContentHash);
 
-                // Ensure the Library's FilteredImages collection is loaded
-                if (!DbContext.Entry(Library).Collection(l => l.FilteredImages).IsLoaded)
-                {
-                    await DbContext.Entry(Library).Collection(l => l.FilteredImages).LoadAsync();
-                }
-
-                Library.FilteredImages.Add(filteredImage);
-                DbContext.FilteredImages.Add(filteredImage);
-                await DbContext.SaveChangesAsync();
-                Logger.LogInformation("Successfully saved filtered image to database");
-            }
+            await using ApplicationDbContext db = await DbFactory.CreateDbContextAsync();
+            // The service attaches the (detached) Library to the new entity. Drop that navigation
+            // before adding it to the fresh context so EF inserts only the FilteredImage row and
+            // references the library by its LibraryId instead of re-inserting the parent.
+            filteredImage.Library = null!;
+            db.FilteredImages.Add(filteredImage);
+            await db.SaveChangesAsync();
+            Logger.LogInformation("Successfully saved filtered image to database");
 
             Logger.LogInformation("Closing dialog with success");
             DialogReference?.Close(DialogResult.Ok(true));
@@ -326,12 +364,23 @@
         catch (Exception ex)
         {
             Logger.LogError(ex, "Error occurred during image filter submission");
-            DialogReference?.Close(DialogResult.Cancel());
+            // Keep the dialog open so the user can retry, and do not close as Cancel: the parent
+            // treats Cancel as a user cancellation and would swallow the failure.
+            Snackbar.Add(Loc["Error_SaveFailed"], Severity.Error);
+        }
+        finally
+        {
+            _isSubmitting = false;
         }
     }
 
     private void Cancel()
     {
+        if (_isSubmitting)
+        {
+            return;
+        }
+
         DialogReference.Close(DialogResult.Cancel());
     }
 

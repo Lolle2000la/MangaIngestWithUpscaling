@@ -1,4 +1,5 @@
 using System.IO.Compression;
+using System.Security.Cryptography;
 using AutoRegisterInject;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Shared.Constants;
@@ -113,6 +114,9 @@ public class RepairService(IFileSystem fileSystem) : IRepairService
 
     /// <summary>
     /// Merges upscaled missing pages back into the upscaled directory and creates the final CBZ.
+    /// The repaired ZIP is staged as a sibling temp under the chapter gate only; the library
+    /// session is then acquired briefly to revalidate the destination fingerprint and the
+    /// protected-original snapshot, and to mark/commit/publish under the gate.
     /// </summary>
     public void MergeRepairResults(
         RepairContext context,
@@ -178,38 +182,82 @@ public class RepairService(IFileSystem fileSystem) : IRepairService
             }
         }
 
-        // Library-wide coordination comes before the chapter gate so every cooperating writer uses
-        // the same lock order (library roots -> chapter paths -> permit) and cannot deadlock. The
-        // session validates a versioned, current, root-covering snapshot under the held library gate
-        // (reloading through the fresh loader when the supplied index is stale or pre-epoch) and
-        // publishes its mutation version while still holding that gate on completion or failure.
-        Func<OriginalArchiveIndex?> conditionalLoader = () =>
-        {
-            OriginalArchiveIndex? snapshot = protectedOriginals;
-            if (
-                snapshot is not null
-                && LibraryMutationValidation.TryValidateVersionedSnapshot(snapshot, roots, out _)
-            )
-            {
-                return snapshot;
-            }
-
-            return freshOriginalsLoader?.Invoke() ?? snapshot;
-        };
-        // Blocking acquisition uses the context-free library gate wait, consistent with the
-        // synchronous repair flow, and fails closed when the snapshot cannot be validated.
-        LibraryMutationSession librarySession = LibraryMutationSession.Acquire(
-            roots,
-            protectedOriginals,
-            conditionalLoader,
-            logger
-        );
-
+        // Phase A: stage the repaired ZIP as a sibling temp under the chapter gate only. The
+        // library session is not held here, so the expensive ZIP build never holds the library
+        // gate; the destination probe captured under the gate is revalidated by the publish
+        // below, which re-acquires the chapter gate in the library -> chapter -> permit order.
+        AtomicFileReplacement? replacement = null;
+        TargetProbeState stagedTargetState;
+        LibraryMutationSession? librarySession = null;
         try
         {
-            // The exclusive alias-aware chapter gate (plus a permit for nested metadata writers) is held
-            // while the replacement is prepared and published, because a copy-rename publish does not
-            // lock the chapter; publishing through IFileSystem applies the configured owner.
+            {
+                // The exclusive alias-aware chapter gate (plus a permit for nested metadata writers)
+                // is held while the replacement is built, because a copy-rename publish does not
+                // lock the chapter; publishing through IFileSystem applies the configured owner.
+                using IDisposable stagingChapterLock = ChapterArchiveWriteGate
+                    .AcquireExclusiveAsync([finalUpscaledPath], CancellationToken.None)
+                    .GetAwaiter()
+                    .GetResult();
+                using IDisposable stagingPermit = ArchiveMutationPermit.CreateScope([
+                    finalUpscaledPath,
+                ]);
+
+                // A destination that cannot be probed fails closed before any write. The probe
+                // samples existence, length, timestamps and a head+tail (≤ 8 KiB) hash — the same
+                // sampled-fingerprint tradeoff the mutation boundary's staged publish accepts.
+                if (
+                    !TryProbeRepairTarget(
+                        finalUpscaledPath,
+                        out stagedTargetState,
+                        out string probeReason
+                    )
+                )
+                {
+                    string reason =
+                        $"the repair destination '{finalUpscaledPath}' could not be probed before staging the repaired archive: {probeReason}";
+                    logger.LogError(reason);
+                    throw new IOException($"{reason}. The existing archive was preserved.");
+                }
+
+                replacement = AtomicFileReplacement.Begin(finalUpscaledPath, "repair", logger);
+                try
+                {
+                    ZipFile.CreateFromDirectory(context.UpscaledDirectory, replacement.TempPath);
+                }
+                catch
+                {
+                    // Dispose removes the partial copy so a failed staging attempt leaks no temp.
+                    replacement.Dispose();
+                    replacement = null;
+                    throw;
+                }
+            }
+
+            // Library-wide coordination comes before the chapter gate so every cooperating writer uses
+            // the same lock order (library roots -> chapter paths -> permit) and cannot deadlock. The
+            // session's exact-root reuse opt-in accepts the supplied snapshot only when it validates
+            // under the held library gate (complete, current, versioned and root-covering) AND was
+            // captured for exactly the required root set; a snapshot captured for a wider root set
+            // may reflect configuration since changed, so it reloads through the fresh loader and
+            // the reloaded snapshot must also match the exact required root set. A stale,
+            // incomplete, unversioned or uncovered snapshot likewise falls through to the loader;
+            // with no loader or a loader result that still does not match, acquisition fails closed
+            // before any write. The session publishes its mutation version while still holding that
+            // gate on completion or failure.
+            // Blocking acquisition uses the context-free library gate wait, consistent with the
+            // synchronous repair flow, and throws InvalidOperationException when the snapshot
+            // cannot be validated.
+            librarySession = LibraryMutationSession.Acquire(
+                roots,
+                protectedOriginals,
+                freshOriginalsLoader,
+                logger,
+                reuseValidatedSnapshot: true
+            );
+
+            // Phase B: re-acquire the chapter gate under the library session and keep the
+            // library-gate hold short: revalidate, mark, back up, publish and verify.
             using IDisposable chapterLock = ChapterArchiveWriteGate
                 .AcquireExclusiveAsync([finalUpscaledPath], CancellationToken.None)
                 .GetAwaiter()
@@ -235,24 +283,40 @@ public class RepairService(IFileSystem fileSystem) : IRepairService
                 throw new InvalidOperationException(refusal);
             }
 
-            // Everything from the temp sibling creation through backup, publish and any restore is a
-            // destructive mutation of the library; mark it before the first write so a partial
-            // failure still invalidates stale snapshots while the library gate is held.
+            // The destination must still be exactly what staging saw; anything else fails closed
+            // rather than overwriting a concurrent rewrite with the staged repair.
+            if (
+                !TryProbeRepairTarget(
+                    finalUpscaledPath,
+                    out TargetProbeState publishState,
+                    out string publishReason
+                )
+            )
+            {
+                string reason =
+                    $"the repair destination '{finalUpscaledPath}' could not be revalidated before publishing the staged repair: {publishReason}";
+                logger.LogError(reason);
+                throw new IOException($"{reason}. The existing archive was preserved.");
+            }
+
+            if (publishState != stagedTargetState)
+            {
+                string reason =
+                    $"the repair destination '{finalUpscaledPath}' changed between staging and publishing the repaired archive; refusing to overwrite it";
+                logger.LogError(reason);
+                throw new IOException($"{reason}. The existing archive was preserved.");
+            }
+
+            // Everything from backup through publish and any restore is a destructive mutation of
+            // the library; mark it before the first write so a partial failure still invalidates
+            // stale snapshots while the library gate is held.
             librarySession.MarkMutationStarting();
             // A started mutation invalidates both the supplied snapshot and the session snapshot so
             // neither can authorize a later destructive operation even if this publish fails.
             protectedOriginals?.Invalidate();
             librarySession.Index.Invalidate();
 
-            using AtomicFileReplacement replacement = AtomicFileReplacement.Begin(
-                finalUpscaledPath,
-                "repair",
-                logger
-            );
-            ZipFile.CreateFromDirectory(context.UpscaledDirectory, replacement.TempPath);
-
-            bool destinationExistedBefore =
-                File.Exists(finalUpscaledPath) || fileSystem.FileExists(finalUpscaledPath);
+            bool destinationExistedBefore = stagedTargetState.Exists;
             string? backupPath = null;
             if (destinationExistedBefore)
             {
@@ -381,9 +445,13 @@ public class RepairService(IFileSystem fileSystem) : IRepairService
         }
         finally
         {
+            // An unpublished replacement (staging failure, refusal or pre-commit failure) leaves no
+            // temp sibling behind; a committed replacement is consumed and its dispose is a no-op.
+            replacement?.Dispose();
+
             // Batch disposal publishes the mutation version while the library gate is still held,
             // including when the publish partially mutated and then failed/restored.
-            librarySession.Dispose();
+            librarySession?.Dispose();
         }
     }
 
@@ -418,6 +486,89 @@ public class RepairService(IFileSystem fileSystem) : IRepairService
     }
 
     private bool FileExists(string path) => File.Exists(path) || fileSystem.FileExists(path);
+
+    /// <summary>
+    ///     Sampled fingerprint of the repair target captured at staging time: existence, length,
+    ///     write and creation timestamps plus a head+tail (≤ 8 KiB) sample hash. The same sampling
+    ///     the mutation boundary's staged-publish recheck uses: a same-length, same-timestamp
+    ///     mid-file change could slip through, and the sampled tradeoff is accepted there and here
+    ///     alike. A missing destination is a valid staging state (a first repair publishes a new
+    ///     file); the publish recheck compares the whole state, so a destination that appeared
+    ///     after staging fails closed there.
+    /// </summary>
+    private readonly record struct TargetProbeState(
+        bool Exists,
+        long Length,
+        DateTime LastWriteTimeUtc,
+        DateTime CreationTimeUtc,
+        string Fingerprint
+    );
+
+    private bool TryProbeRepairTarget(string path, out TargetProbeState state, out string reason)
+    {
+        state = default;
+        reason = string.Empty;
+        try
+        {
+            if (Directory.Exists(path))
+            {
+                reason = "the path is a directory, not an archive file";
+                return false;
+            }
+
+            if (!FileExists(path))
+            {
+                state = new TargetProbeState(false, 0, default, default, string.Empty);
+                return true;
+            }
+
+            var info = new FileInfo(path);
+            using FileStream stream = new(
+                path,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete,
+                bufferSize: 4096,
+                FileOptions.SequentialScan
+            );
+            long length = stream.Length;
+            int sampleLength = (int)Math.Min(length, 8192);
+            byte[] sample = new byte[sampleLength];
+            if (sampleLength > 0)
+            {
+                int headLength = Math.Min(sampleLength, 4096);
+                stream.ReadAtLeast(
+                    sample.AsSpan(0, headLength),
+                    headLength,
+                    throwOnEndOfStream: false
+                );
+                int tailLength = sampleLength - headLength;
+                if (tailLength > 0)
+                {
+                    stream.Seek(length - tailLength, SeekOrigin.Begin);
+                    stream.ReadAtLeast(
+                        sample.AsSpan(headLength, tailLength),
+                        tailLength,
+                        throwOnEndOfStream: false
+                    );
+                }
+            }
+
+            state = new TargetProbeState(
+                true,
+                length,
+                info.LastWriteTimeUtc,
+                info.CreationTimeUtc,
+                Convert.ToHexString(SHA256.HashData(sample))
+            );
+            return true;
+        }
+        catch (Exception ex)
+        {
+            reason = ex.Message;
+            return false;
+        }
+    }
 
     private string? TryPreserveRepairTemp(string tempPath, string finalUpscaledPath, ILogger logger)
     {

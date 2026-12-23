@@ -49,7 +49,9 @@ public class MangaMetadataChanger(
     public async Task ApplyMangaTitleToUpscaledAsync(
         Chapter chapter,
         string newTitle,
-        string origChapterPath
+        string origChapterPath,
+        OriginalArchiveIndex? protectedOriginals = null,
+        LibraryMutationBatch? heldLibraryBatch = null
     )
     {
         if (chapter.Manga == null || chapter.Manga.Library == null)
@@ -78,7 +80,11 @@ public class MangaMetadataChanger(
         }
 
         string currentUpscaledRoot = upscaledLibraryPath;
-        OriginalArchiveIndex protectedOriginals = await OriginalArchiveIndex.LoadForLibraryAsync(
+        // Reuse a caller-validated snapshot when supplied; otherwise load a fresh one. Whatever
+        // snapshot ends up here is re-validated under the gate held for the move, so a stale or
+        // incomplete reuse target fails closed to a fresh load rather than mutating against it.
+        bool suppliedProtectedOriginals = protectedOriginals is not null;
+        protectedOriginals ??= await OriginalArchiveIndex.LoadForLibraryAsync(
             dbContext,
             chapter.Manga.Library,
             CancellationToken.None
@@ -100,36 +106,55 @@ public class MangaMetadataChanger(
             if (sourceLibrary is not null)
             {
                 resolvedSourceLibrary = sourceLibrary;
-                OriginalArchiveIndex sourceLibraryOriginals =
-                    await OriginalArchiveIndex.LoadForLibraryAsync(
-                        dbContext,
-                        sourceLibrary.Library,
-                        CancellationToken.None
-                    );
-                string?[] combinedRoots = LibraryMutationValidation
-                    .ConfiguredRoots(chapter.Manga.Library)
-                    .Concat(LibraryMutationValidation.ConfiguredRoots(sourceLibrary.Library))
-                    .Distinct(StringComparer.OrdinalIgnoreCase)
-                    .ToArray();
-                OriginalArchiveIndex combinedOriginals = OriginalArchiveIndex.Combine(
-                    protectedOriginals,
-                    sourceLibraryOriginals,
-                    combinedRoots
+                // When the snapshot in use already covers the source library's configured roots it
+                // already carries the source originals (e.g. a combined index the caller validated in
+                // pre-flight); reuse it verbatim instead of reloading and recombining. The move
+                // helper re-validates under its held gate, so a stale reuse still falls back to a
+                // fresh load.
+                LibraryRootSet sourceRoots = LibraryRootSet.Create(
+                    LibraryMutationValidation.ConfiguredRoots(sourceLibrary.Library)
                 );
-                if (
-                    !protectedOriginals.IsComplete
-                    || !sourceLibraryOriginals.IsComplete
-                    || !combinedOriginals.IsComplete
-                )
+                bool reusedCoversSource =
+                    suppliedProtectedOriginals
+                    && protectedOriginals.IsComplete
+                    && protectedOriginals.MutationStamp.Covers(sourceRoots);
+                if (reusedCoversSource)
                 {
-                    string reason =
-                        $"Refusing to relocate upscaled chapter {chapter.Id} from source library {sourceLibrary.Library.Id} ({sourceLibrary.Root}) to title '{newTitle}' because the original archive index for the relocation is incomplete (current: {protectedOriginals.FailureReason ?? "complete"}, source: {sourceLibraryOriginals.FailureReason ?? "complete"}, combined: {combinedOriginals.FailureReason ?? "complete"}). No files were changed.";
-                    logger.LogError(reason);
-                    throw new InvalidOperationException(reason);
+                    sourceLibraryRoot = sourceLibrary.Root;
                 }
+                else
+                {
+                    OriginalArchiveIndex sourceLibraryOriginals =
+                        await OriginalArchiveIndex.LoadForLibraryAsync(
+                            dbContext,
+                            sourceLibrary.Library,
+                            CancellationToken.None
+                        );
+                    string?[] combinedRoots = LibraryMutationValidation
+                        .ConfiguredRoots(chapter.Manga.Library)
+                        .Concat(LibraryMutationValidation.ConfiguredRoots(sourceLibrary.Library))
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .ToArray();
+                    OriginalArchiveIndex combinedOriginals = OriginalArchiveIndex.Combine(
+                        protectedOriginals,
+                        sourceLibraryOriginals,
+                        combinedRoots
+                    );
+                    if (
+                        !protectedOriginals.IsComplete
+                        || !sourceLibraryOriginals.IsComplete
+                        || !combinedOriginals.IsComplete
+                    )
+                    {
+                        string reason =
+                            $"Refusing to relocate upscaled chapter {chapter.Id} from source library {sourceLibrary.Library.Id} ({sourceLibrary.Root}) to title '{newTitle}' because the original archive index for the relocation is incomplete (current: {protectedOriginals.FailureReason ?? "complete"}, source: {sourceLibraryOriginals.FailureReason ?? "complete"}, combined: {combinedOriginals.FailureReason ?? "complete"}). No files were changed.";
+                        logger.LogError(reason);
+                        throw new InvalidOperationException(reason);
+                    }
 
-                protectedOriginals = combinedOriginals;
-                sourceLibraryRoot = sourceLibrary.Root;
+                    protectedOriginals = combinedOriginals;
+                    sourceLibraryRoot = sourceLibrary.Root;
+                }
             }
             // When no configured library owns the source path, keep the current root so the move
             // helper refuses containment and preserves every file.
@@ -232,6 +257,7 @@ public class MangaMetadataChanger(
                 ownedSeriesTitles,
                 protectedOriginals,
                 sourceLibraryRootOverride: sourceLibraryRoot,
+                heldLibraryBatch: heldLibraryBatch,
                 freshOriginalsLoader: freshOriginalLoader
             );
         // Only a satisfied result whose final path is the verified expected target may move the row.
@@ -281,12 +307,31 @@ public class MangaMetadataChanger(
                     .Concat(BuildLibraryRoots(resolvedSourceLibrary.Library))
                     .Distinct(StringComparer.OrdinalIgnoreCase)
                     .ToArray();
-            await LibraryGraphMutationVersioning.SaveGraphChangesAsync(
-                dbContext,
-                graphRoots,
-                ct => dbContext.SaveChangesAsync(ct),
-                CancellationToken.None
-            );
+            Func<CancellationToken, Task> saveGraph = ct => dbContext.SaveChangesAsync(ct);
+            if (heldLibraryBatch is null)
+            {
+                await LibraryGraphMutationVersioning.SaveGraphChangesAsync(
+                    dbContext,
+                    graphRoots,
+                    saveGraph,
+                    CancellationToken.None
+                );
+            }
+            else
+            {
+                // The caller owns the gate and publication: a fresh batch here would deadlock
+                // against the held one. The save commits under that gate; marking the batch after
+                // the save (like the non-held overload's explicit publish) makes the caller's
+                // single publication cover the row update while a failed save publishes nothing.
+                await LibraryGraphMutationVersioning.SaveGraphChangesAsync(
+                    dbContext,
+                    graphRoots,
+                    heldLibraryBatch,
+                    saveGraph,
+                    CancellationToken.None
+                );
+                heldLibraryBatch.MarkMutationStarting();
+            }
         }
 
         if (needsIntegrityRecovery)

@@ -689,6 +689,367 @@ public class LibraryArchiveMutationGateTests : IDisposable
 
     [Fact]
     [Trait("Category", "Unit")]
+    public async Task AcquireReadAsync_ConcurrentReadersShareGateAndBlockWriterUntilAllRelease()
+    {
+        string root = CreateRoot("readers");
+        try
+        {
+            CancellationToken ct = TestContext.Current.CancellationToken;
+            using LibraryArchiveMutationLease reader1 =
+                await LibraryArchiveMutationGate.AcquireReadAsync([root], ct);
+            using LibraryArchiveMutationLease reader2 =
+                await LibraryArchiveMutationGate.AcquireReadAsync([root], ct);
+            Assert.True(LibraryArchiveMutationGate.IsTracked(root));
+            Assert.Equal(2, LibraryArchiveMutationGate.ReferencesFor(root));
+
+            Task<LibraryArchiveMutationLease> writerTask = LibraryArchiveMutationGate.AcquireAsync(
+                [root],
+                ct
+            );
+            await LibraryArchiveMutationGate
+                .WaitForReferencesAtLeastAsync(root, expected: 3, ct)
+                .WaitAsync(TimeSpan.FromSeconds(5), ct);
+            Assert.False(writerTask.IsCompleted);
+
+            reader1.Dispose();
+            Assert.False(writerTask.IsCompleted);
+            Assert.Equal(2, LibraryArchiveMutationGate.ReferencesFor(root));
+
+            reader2.Dispose();
+            using LibraryArchiveMutationLease writer = await writerTask.WaitAsync(
+                TimeSpan.FromSeconds(5),
+                ct
+            );
+            Assert.Equal(1, LibraryArchiveMutationGate.ReferencesFor(root));
+            writer.Dispose();
+            Assert.False(LibraryArchiveMutationGate.IsTracked(root));
+        }
+        finally
+        {
+            DeleteRoot(root);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task AcquireReadAsync_QueuedWriterPreventsLaterReadersOvertakingAndGrantsThemAsBatchAfterRelease()
+    {
+        string root = CreateRoot("writer-fair");
+        try
+        {
+            CancellationToken ct = TestContext.Current.CancellationToken;
+            using LibraryArchiveMutationLease firstReader =
+                await LibraryArchiveMutationGate.AcquireReadAsync([root], ct);
+            Task<LibraryArchiveMutationLease> writerTask = LibraryArchiveMutationGate.AcquireAsync(
+                [root],
+                ct
+            );
+            await LibraryArchiveMutationGate
+                .WaitForReferencesAtLeastAsync(root, expected: 2, ct)
+                .WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+            Task<LibraryArchiveMutationLease> laterReader1 =
+                LibraryArchiveMutationGate.AcquireReadAsync([root], ct);
+            Task<LibraryArchiveMutationLease> laterReader2 =
+                LibraryArchiveMutationGate.AcquireReadAsync([root], ct);
+            await LibraryArchiveMutationGate
+                .WaitForReferencesAtLeastAsync(root, expected: 4, ct)
+                .WaitAsync(TimeSpan.FromSeconds(5), ct);
+            Assert.False(writerTask.IsCompleted);
+            Assert.False(laterReader1.IsCompleted);
+            Assert.False(laterReader2.IsCompleted);
+
+            firstReader.Dispose();
+            using LibraryArchiveMutationLease writer = await writerTask.WaitAsync(
+                TimeSpan.FromSeconds(5),
+                ct
+            );
+            // The later readers arrived after the writer queued, so they wait behind it.
+            Assert.False(laterReader1.IsCompleted);
+            Assert.False(laterReader2.IsCompleted);
+
+            writer.Dispose();
+            using LibraryArchiveMutationLease readerLease1 = await laterReader1.WaitAsync(
+                TimeSpan.FromSeconds(5),
+                ct
+            );
+            using LibraryArchiveMutationLease readerLease2 = await laterReader2.WaitAsync(
+                TimeSpan.FromSeconds(5),
+                ct
+            );
+            Assert.Equal(2, LibraryArchiveMutationGate.ReferencesFor(root));
+        }
+        finally
+        {
+            DeleteRoot(root);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task AcquireReadAsync_WhenCancelledWhileQueuedBehindWriter_RemovesWaiterAndReleasesReference()
+    {
+        string root = CreateRoot("read-cancel");
+        try
+        {
+            CancellationToken ct = TestContext.Current.CancellationToken;
+            using LibraryArchiveMutationLease writer =
+                await LibraryArchiveMutationGate.AcquireAsync([root], ct);
+            using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            Task<LibraryArchiveMutationLease> readerTask =
+                LibraryArchiveMutationGate.AcquireReadAsync([root], cancellation.Token);
+            await LibraryArchiveMutationGate
+                .WaitForReferencesAtLeastAsync(root, expected: 2, ct)
+                .WaitAsync(TimeSpan.FromSeconds(5), ct);
+            Assert.False(readerTask.IsCompleted);
+
+            await cancellation.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => readerTask);
+            Assert.Equal(1, LibraryArchiveMutationGate.ReferencesFor(root));
+            Assert.True(LibraryArchiveMutationGate.IsTracked(root));
+        }
+        finally
+        {
+            DeleteRoot(root);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task AcquireReadAsync_WhenCancelledAfterBeingGranted_ReleasesReaderSlotAndThrows()
+    {
+        string root = CreateRoot("read-grant-cancel");
+        try
+        {
+            CancellationToken ct = TestContext.Current.CancellationToken;
+            string gateKey = LibraryMutationCoordinator.ResolveRoots([root]).GateKeys.Single();
+            LibraryArchiveMutationLease writer = await LibraryArchiveMutationGate.AcquireAsync(
+                [root],
+                ct
+            );
+            using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            Task<LibraryArchiveMutationLease> readerTask =
+                LibraryArchiveMutationGate.AcquireReadAsync([root], cancellation.Token);
+            await LibraryArchiveMutationGate
+                .WaitForReferencesAtLeastAsync(root, expected: 2, ct)
+                .WaitAsync(TimeSpan.FromSeconds(5), ct);
+            Assert.False(readerTask.IsCompleted);
+
+            try
+            {
+                // The hook fires on the granted waiter's continuation before its cancellation
+                // check, so this deterministically exercises the grant-then-cancel state.
+                LibraryMutationCoordinator.WaiterGrantedResumedForTests = grantedKey =>
+                {
+                    if (string.Equals(grantedKey, gateKey, StringComparison.OrdinalIgnoreCase))
+                    {
+                        cancellation.Cancel();
+                    }
+                };
+                writer.Dispose();
+
+                OperationCanceledException exception =
+                    await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                        readerTask.WaitAsync(TimeSpan.FromSeconds(5), ct)
+                    );
+                Assert.Equal(cancellation.Token, exception.CancellationToken);
+            }
+            finally
+            {
+                LibraryMutationCoordinator.WaiterGrantedResumedForTests = null;
+                writer.Dispose();
+            }
+
+            Assert.False(LibraryArchiveMutationGate.IsTracked(root));
+            Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(root));
+
+            await using (
+                LibraryArchiveMutationLease readerAgain =
+                    await LibraryArchiveMutationGate.AcquireReadAsync([root], ct)
+            )
+            {
+                Assert.True(LibraryArchiveMutationGate.IsTracked(root));
+                Assert.Equal(1, LibraryArchiveMutationGate.ReferencesFor(root));
+            }
+
+            Assert.False(LibraryArchiveMutationGate.IsTracked(root));
+            await using (
+                LibraryArchiveMutationLease writerAgain =
+                    await LibraryArchiveMutationGate.AcquireAsync([root], ct)
+            )
+            {
+                Assert.True(LibraryArchiveMutationGate.IsTracked(root));
+                Assert.Equal(1, LibraryArchiveMutationGate.ReferencesFor(root));
+            }
+
+            Assert.False(LibraryArchiveMutationGate.IsTracked(root));
+            Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(root));
+        }
+        finally
+        {
+            LibraryMutationCoordinator.WaiterGrantedResumedForTests = null;
+            DeleteRoot(root);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task AcquireAsync_WhenWriterCancelledAfterBeingGranted_ReleasesWriterSlotAndThrows()
+    {
+        string root = CreateRoot("write-grant-cancel");
+        try
+        {
+            CancellationToken ct = TestContext.Current.CancellationToken;
+            string gateKey = LibraryMutationCoordinator.ResolveRoots([root]).GateKeys.Single();
+            LibraryArchiveMutationLease reader = await LibraryArchiveMutationGate.AcquireReadAsync(
+                [root],
+                ct
+            );
+            using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            Task<LibraryArchiveMutationLease> writerTask = LibraryArchiveMutationGate.AcquireAsync(
+                [root],
+                cancellation.Token
+            );
+            await LibraryArchiveMutationGate
+                .WaitForReferencesAtLeastAsync(root, expected: 2, ct)
+                .WaitAsync(TimeSpan.FromSeconds(5), ct);
+            Assert.False(writerTask.IsCompleted);
+
+            try
+            {
+                LibraryMutationCoordinator.WaiterGrantedResumedForTests = grantedKey =>
+                {
+                    if (string.Equals(grantedKey, gateKey, StringComparison.OrdinalIgnoreCase))
+                    {
+                        cancellation.Cancel();
+                    }
+                };
+                reader.Dispose();
+
+                OperationCanceledException exception =
+                    await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                        writerTask.WaitAsync(TimeSpan.FromSeconds(5), ct)
+                    );
+                Assert.Equal(cancellation.Token, exception.CancellationToken);
+            }
+            finally
+            {
+                LibraryMutationCoordinator.WaiterGrantedResumedForTests = null;
+                reader.Dispose();
+            }
+
+            Assert.False(LibraryArchiveMutationGate.IsTracked(root));
+            Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(root));
+
+            await using (
+                LibraryArchiveMutationLease freshWriter =
+                    await LibraryArchiveMutationGate.AcquireAsync([root], ct)
+            )
+            {
+                Assert.True(LibraryArchiveMutationGate.IsTracked(root));
+            }
+
+            await using (
+                LibraryArchiveMutationLease freshReader =
+                    await LibraryArchiveMutationGate.AcquireReadAsync([root], ct)
+            )
+            {
+                Assert.True(LibraryArchiveMutationGate.IsTracked(root));
+            }
+
+            Assert.False(LibraryArchiveMutationGate.IsTracked(root));
+            Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(root));
+        }
+        finally
+        {
+            LibraryMutationCoordinator.WaiterGrantedResumedForTests = null;
+            DeleteRoot(root);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task AcquireReadAsync_WhenAlreadyCancelled_AcquiresNothing()
+    {
+        string root = CreateRoot("read-pre-cancelled");
+        try
+        {
+            using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(
+                TestContext.Current.CancellationToken
+            );
+            await cancellation.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                LibraryArchiveMutationGate.AcquireReadAsync([root], cancellation.Token)
+            );
+            Assert.False(LibraryArchiveMutationGate.IsTracked(root));
+            Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(root));
+        }
+        finally
+        {
+            DeleteRoot(root);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task AcquireReadAsync_WithMultipleRoots_AcquiresSortedAndReleasesPartialOnCancellation()
+    {
+        string rootA = CreateRoot("read-multi-a");
+        string rootB = CreateRoot("read-multi-b");
+        try
+        {
+            CancellationToken ct = TestContext.Current.CancellationToken;
+            using LibraryArchiveMutationLease writer =
+                await LibraryArchiveMutationGate.AcquireAsync([rootB], ct);
+            using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            // Sorted gate-key order acquires rootA before it queues on the held rootB.
+            Task<LibraryArchiveMutationLease> readTask =
+                LibraryArchiveMutationGate.AcquireReadAsync([rootB, rootA], cancellation.Token);
+            await LibraryArchiveMutationGate
+                .WaitForReferencesAtLeastAsync(rootA, expected: 1, ct)
+                .WaitAsync(TimeSpan.FromSeconds(5), ct);
+            await LibraryArchiveMutationGate
+                .WaitForReferencesAtLeastAsync(rootB, expected: 2, ct)
+                .WaitAsync(TimeSpan.FromSeconds(5), ct);
+            Assert.False(readTask.IsCompleted);
+
+            await cancellation.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => readTask);
+            Assert.False(LibraryArchiveMutationGate.IsTracked(rootA));
+            Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(rootA));
+            Assert.True(LibraryArchiveMutationGate.IsTracked(rootB));
+            Assert.Equal(1, LibraryArchiveMutationGate.ReferencesFor(rootB));
+        }
+        finally
+        {
+            DeleteRoot(rootB);
+            DeleteRoot(rootA);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task AcquireReadAsync_WithNoValidRoots_CompletesWithoutTrackedEntries()
+    {
+        string root = CreateRoot("read-global-free");
+        try
+        {
+            await using LibraryArchiveMutationLease lease =
+                await LibraryArchiveMutationGate.AcquireReadAsync(
+                    [null, "", "   "],
+                    TestContext.Current.CancellationToken
+                );
+            Assert.False(LibraryArchiveMutationGate.IsTracked(root));
+            Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(root));
+        }
+        finally
+        {
+            DeleteRoot(root);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public void HasMutationVersionChanged_EmptyCapturedMap_IsTreatedAsChanged()
     {
         var empty = new Dictionary<string, long>();

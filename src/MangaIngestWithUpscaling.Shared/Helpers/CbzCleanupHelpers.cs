@@ -98,6 +98,17 @@ public sealed class CbzCleanupMutationScope
 }
 
 /// <summary>
+///     The outcome of a batched cleanup removal: which requested names matched an entry and were
+///     removed, and which matched no entry. Requested names that were refused before any rewrite
+///     also appear in <see cref="Missing" />; both lists follow the request order, and a name
+///     appears in at most one of them unless the request itself repeated it.
+/// </summary>
+public sealed record CbzCleanupRemovalOutcome(
+    IReadOnlyList<string> Removed,
+    IReadOnlyList<string> Missing
+);
+
+/// <summary>
 ///     Destructive CBZ entry cleanup helpers. Every destructive overload requires an explicit
 ///     <see cref="CbzCleanupMutationScope" /> proving either a held, root-covering library mutation
 ///     batch with both lexical and symlink-resolved containment, or ingest scratch strictly outside
@@ -142,16 +153,7 @@ public static class CbzCleanupHelpers
                 mutationScope,
                 archive =>
                 {
-                    var entry = archive.GetEntry(imageName);
-                    if (entry == null)
-                    {
-                        // Try to find by name without path
-                        var nameOnly = Path.GetFileName(imageName);
-                        entry = archive.Entries.FirstOrDefault(e =>
-                            Path.GetFileName(e.FullName) == nameOnly
-                        );
-                    }
-
+                    ZipArchiveEntry? entry = FindEntryByName(archive, imageName);
                     if (entry == null)
                     {
                         logger?.LogWarning(
@@ -181,6 +183,112 @@ public static class CbzCleanupHelpers
                 cbzPath
             );
             return false;
+        }
+    }
+
+    /// <summary>
+    ///     Removes every requested image by name from a CBZ archive with a single scratch copy,
+    ///     zip rewrite and atomic publish instead of one rewrite per image. Returns which requested
+    ///     names were removed and which matched no entry. The explicit
+    ///     <paramref name="mutationScope" /> must prove the archive is inside a held library
+    ///     mutation root or is ingest scratch strictly outside every configured library root; the
+    ///     proof is validated before the chapter gate and re-validated after acquiring it, exactly
+    ///     as for <see cref="TryRemoveImageByNameAsync" />. A batch in which no requested entry was
+    ///     found publishes nothing and never marks a held library mutation batch.
+    /// </summary>
+    public static async Task<CbzCleanupRemovalOutcome> RemoveImagesByNameAsync(
+        string cbzPath,
+        IReadOnlyCollection<string> imageNames,
+        IFileSystem fileSystem,
+        CbzCleanupMutationScope mutationScope,
+        ILogger? logger = null
+    )
+    {
+        ArgumentNullException.ThrowIfNull(imageNames);
+        string[] names = imageNames.ToArray();
+        if (names.Length == 0)
+        {
+            return new CbzCleanupRemovalOutcome([], []);
+        }
+
+        try
+        {
+            if (!TryValidateMutationScope(cbzPath, mutationScope, out string? scopeFailure))
+            {
+                foreach (string imageName in names)
+                {
+                    logger?.LogWarning(
+                        "Refusing to remove image {ImageName} from {Cbz}: {Reason}",
+                        imageName,
+                        cbzPath,
+                        scopeFailure
+                    );
+                }
+
+                return new CbzCleanupRemovalOutcome([], names);
+            }
+
+            if (!File.Exists(cbzPath))
+                return new CbzCleanupRemovalOutcome([], names);
+
+            var removed = new List<string>();
+            var missing = new List<string>();
+            bool changed = await RewriteThroughSiblingCopyAsync(
+                cbzPath,
+                fileSystem,
+                logger,
+                mutationScope,
+                archive =>
+                {
+                    foreach (string imageName in names)
+                    {
+                        ZipArchiveEntry? entry = FindEntryByName(archive, imageName);
+                        if (entry == null)
+                        {
+                            logger?.LogWarning(
+                                "Image {ImageName} not found in {Cbz}",
+                                imageName,
+                                cbzPath
+                            );
+                            missing.Add(imageName);
+                            continue;
+                        }
+
+                        logger?.LogInformation(
+                            "Removing matching image from {Cbz}: {EntryFullName}",
+                            cbzPath,
+                            entry.FullName
+                        );
+                        entry.Delete();
+                        removed.Add(imageName);
+                    }
+
+                    return removed.Count > 0;
+                }
+            );
+
+            if (changed || removed.Count > 0 || missing.Count > 0)
+            {
+                return new CbzCleanupRemovalOutcome(removed, missing);
+            }
+
+            // The rewrite refused after acquiring the chapter gate (a scope re-validation race):
+            // the mutate callback never ran, so no requested name matched.
+            return new CbzCleanupRemovalOutcome([], names);
+        }
+        catch (Exception ex)
+        {
+            foreach (string imageName in names)
+            {
+                logger?.LogError(
+                    ex,
+                    "Failed to remove image {ImageName} from {Cbz}",
+                    imageName,
+                    cbzPath
+                );
+            }
+
+            return new CbzCleanupRemovalOutcome([], names);
         }
     }
 
@@ -222,58 +330,12 @@ public static class CbzCleanupHelpers
                 mutationScope,
                 archive =>
                 {
-                    // Get the base name without extension from the original image
-                    var baseNameWithoutExt = Path.GetFileNameWithoutExtension(imageName);
-                    var directoryName = Path.GetDirectoryName(imageName);
-
-                    // Find an image entry that matches the base name but potentially has a different extension
-                    var entry = archive
-                        .Entries.Where(e => !string.IsNullOrEmpty(e.Name)) // skip directories
-                        .Where(e =>
-                            ImageConstants.IsSupportedImageExtension(Path.GetExtension(e.FullName))
-                        )
-                        .FirstOrDefault(e =>
-                        {
-                            var entryBaseName = Path.GetFileNameWithoutExtension(e.FullName);
-                            var entryDirectory = Path.GetDirectoryName(e.FullName);
-
-                            // Match both the base name and directory path
-                            return string.Equals(
-                                    entryBaseName,
-                                    baseNameWithoutExt,
-                                    StringComparison.OrdinalIgnoreCase
-                                )
-                                && string.Equals(
-                                    entryDirectory,
-                                    directoryName,
-                                    StringComparison.OrdinalIgnoreCase
-                                );
-                        });
-
-                    if (entry == null)
-                    {
-                        // Fallback: try to find by base name only (ignore directory structure)
-                        entry = archive
-                            .Entries.Where(e => !string.IsNullOrEmpty(e.Name))
-                            .Where(e =>
-                                ImageConstants.IsSupportedImageExtension(
-                                    Path.GetExtension(e.FullName)
-                                )
-                            )
-                            .FirstOrDefault(e =>
-                                string.Equals(
-                                    Path.GetFileNameWithoutExtension(e.FullName),
-                                    baseNameWithoutExt,
-                                    StringComparison.OrdinalIgnoreCase
-                                )
-                            );
-                    }
-
+                    ZipArchiveEntry? entry = FindEntryByBaseName(archive, imageName);
                     if (entry == null)
                     {
                         logger?.LogWarning(
                             "Image with base name {BaseImageName} not found in {Cbz}",
-                            baseNameWithoutExt,
+                            Path.GetFileNameWithoutExtension(imageName),
                             cbzPath
                         );
                         return false;
@@ -299,6 +361,115 @@ public static class CbzCleanupHelpers
                 cbzPath
             );
             return false;
+        }
+    }
+
+    /// <summary>
+    ///     Removes every requested image by base name (without extension) from a CBZ archive with a
+    ///     single scratch copy, zip rewrite and atomic publish instead of one rewrite per image.
+    ///     This is useful when the file extension might have changed after processing (e.g.,
+    ///     upscaling). Returns which requested names were removed and which matched no entry. The
+    ///     explicit <paramref name="mutationScope" /> must prove the archive is inside a held
+    ///     library mutation root or is ingest scratch strictly outside every configured library
+    ///     root; the proof is validated before the chapter gate and re-validated after acquiring
+    ///     it, exactly as for <see cref="TryRemoveImageByBaseNameAsync" />. A batch in which no
+    ///     requested entry was found publishes nothing and never marks a held library mutation
+    ///     batch.
+    /// </summary>
+    public static async Task<CbzCleanupRemovalOutcome> RemoveImagesByBaseNameAsync(
+        string cbzPath,
+        IReadOnlyCollection<string> imageNames,
+        IFileSystem fileSystem,
+        CbzCleanupMutationScope mutationScope,
+        ILogger? logger = null
+    )
+    {
+        ArgumentNullException.ThrowIfNull(imageNames);
+        string[] names = imageNames.ToArray();
+        if (names.Length == 0)
+        {
+            return new CbzCleanupRemovalOutcome([], []);
+        }
+
+        try
+        {
+            if (!TryValidateMutationScope(cbzPath, mutationScope, out string? scopeFailure))
+            {
+                foreach (string imageName in names)
+                {
+                    logger?.LogWarning(
+                        "Refusing to remove image with base name {BaseImageName} from {Cbz}: {Reason}",
+                        Path.GetFileNameWithoutExtension(imageName),
+                        cbzPath,
+                        scopeFailure
+                    );
+                }
+
+                return new CbzCleanupRemovalOutcome([], names);
+            }
+
+            if (!File.Exists(cbzPath))
+                return new CbzCleanupRemovalOutcome([], names);
+
+            var removed = new List<string>();
+            var missing = new List<string>();
+            bool changed = await RewriteThroughSiblingCopyAsync(
+                cbzPath,
+                fileSystem,
+                logger,
+                mutationScope,
+                archive =>
+                {
+                    foreach (string imageName in names)
+                    {
+                        ZipArchiveEntry? entry = FindEntryByBaseName(archive, imageName);
+                        if (entry == null)
+                        {
+                            logger?.LogWarning(
+                                "Image with base name {BaseImageName} not found in {Cbz}",
+                                Path.GetFileNameWithoutExtension(imageName),
+                                cbzPath
+                            );
+                            missing.Add(imageName);
+                            continue;
+                        }
+
+                        logger?.LogInformation(
+                            "Removing matching image by base name from {Cbz}: {EntryFullName} (original: {OriginalName})",
+                            cbzPath,
+                            entry.FullName,
+                            imageName
+                        );
+                        entry.Delete();
+                        removed.Add(imageName);
+                    }
+
+                    return removed.Count > 0;
+                }
+            );
+
+            if (changed || removed.Count > 0 || missing.Count > 0)
+            {
+                return new CbzCleanupRemovalOutcome(removed, missing);
+            }
+
+            // The rewrite refused after acquiring the chapter gate (a scope re-validation race):
+            // the mutate callback never ran, so no requested name matched.
+            return new CbzCleanupRemovalOutcome([], names);
+        }
+        catch (Exception ex)
+        {
+            foreach (string imageName in names)
+            {
+                logger?.LogError(
+                    ex,
+                    "Failed to remove image with base name {BaseImageName} from {Cbz}",
+                    Path.GetFileNameWithoutExtension(imageName),
+                    cbzPath
+                );
+            }
+
+            return new CbzCleanupRemovalOutcome([], names);
         }
     }
 
@@ -394,6 +565,65 @@ public static class CbzCleanupHelpers
                 );
             }
         }
+    }
+
+    private static ZipArchiveEntry? FindEntryByName(ZipArchive archive, string imageName)
+    {
+        ZipArchiveEntry? entry = archive.GetEntry(imageName);
+        if (entry != null)
+        {
+            return entry;
+        }
+
+        // Try to find by name without path
+        string nameOnly = Path.GetFileName(imageName);
+        return archive.Entries.FirstOrDefault(e => Path.GetFileName(e.FullName) == nameOnly);
+    }
+
+    private static ZipArchiveEntry? FindEntryByBaseName(ZipArchive archive, string imageName)
+    {
+        // Get the base name without extension from the original image
+        string baseNameWithoutExt = Path.GetFileNameWithoutExtension(imageName);
+        string? directoryName = Path.GetDirectoryName(imageName);
+
+        // Find an image entry that matches the base name but potentially has a different extension
+        ZipArchiveEntry? entry = archive
+            .Entries.Where(e => !string.IsNullOrEmpty(e.Name)) // skip directories
+            .Where(e => ImageConstants.IsSupportedImageExtension(Path.GetExtension(e.FullName)))
+            .FirstOrDefault(e =>
+            {
+                string entryBaseName = Path.GetFileNameWithoutExtension(e.FullName);
+                string? entryDirectory = Path.GetDirectoryName(e.FullName);
+
+                // Match both the base name and directory path
+                return string.Equals(
+                        entryBaseName,
+                        baseNameWithoutExt,
+                        StringComparison.OrdinalIgnoreCase
+                    )
+                    && string.Equals(
+                        entryDirectory,
+                        directoryName,
+                        StringComparison.OrdinalIgnoreCase
+                    );
+            });
+
+        if (entry != null)
+        {
+            return entry;
+        }
+
+        // Fallback: try to find by base name only (ignore directory structure)
+        return archive
+            .Entries.Where(e => !string.IsNullOrEmpty(e.Name))
+            .Where(e => ImageConstants.IsSupportedImageExtension(Path.GetExtension(e.FullName)))
+            .FirstOrDefault(e =>
+                string.Equals(
+                    Path.GetFileNameWithoutExtension(e.FullName),
+                    baseNameWithoutExt,
+                    StringComparison.OrdinalIgnoreCase
+                )
+            );
     }
 
     private static bool TryValidateMutationScope(

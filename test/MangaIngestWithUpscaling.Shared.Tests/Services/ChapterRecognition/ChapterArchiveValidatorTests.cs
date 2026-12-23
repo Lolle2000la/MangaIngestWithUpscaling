@@ -223,6 +223,75 @@ public class ChapterArchiveValidatorTests : IDisposable
         Assert.Equal(string.Empty, failureReason);
     }
 
+    [Theory]
+    [InlineData(".jpg", ".webp")]
+    [InlineData(".jpg", ".png")]
+    [InlineData(".jpeg", ".webp")]
+    [InlineData(".png", ".jpg")]
+    [InlineData(".tif", ".png")]
+    [InlineData(".webp", ".avif")]
+    [InlineData(".bmp", ".tiff")]
+    [InlineData(".avif", ".bmp")]
+    public void TryValidateAllUsablePages_WhenContentFormatDiffersFromExtension_Passes(
+        string entryExtension,
+        string contentExtension
+    )
+    {
+        // The supported-image-extension filter only decides which entries are pages; the parser
+        // is chosen from the sniffed content header, so mislabelled pages still validate.
+        string archivePath = CreateArchive(
+            ($"001{entryExtension}", StructuralImageFixtures.Valid(contentExtension))
+        );
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            out string failureReason
+        );
+
+        Assert.True(
+            result,
+            $"Expected {entryExtension} holding {contentExtension} content to pass; reason: {failureReason}"
+        );
+        Assert.Equal(string.Empty, failureReason);
+    }
+
+    [Fact]
+    public void TryValidateAllUsablePages_WhenJpgEntryHoldsAnimatedWebp_Passes()
+    {
+        // Mirrors the production archive whose *.jpg entries are WebP VP8X payloads.
+        string archivePath = CreateArchive(
+            ("001.jpg", StructuralImageFixtures.WebpAnimated(1)),
+            ("002.jpg", StructuralImageFixtures.WebpAnimated(2))
+        );
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            out string failureReason
+        );
+
+        Assert.True(result, $"reason: {failureReason}");
+        Assert.Equal(string.Empty, failureReason);
+    }
+
+    [Fact]
+    public void TryValidateAllUsablePages_WhenMismatchedExtensionHoldsMalformedWebp_FailsUnderDetectedFormat()
+    {
+        string archivePath = CreateArchive(
+            ("001.jpg", StructuralImageFixtures.WebpWithTruncatedChunk())
+        );
+
+        bool result = ChapterArchiveValidator.TryValidateAllUsablePages(
+            archivePath,
+            out string failureReason
+        );
+
+        Assert.False(result);
+        Assert.Equal(
+            "page entry '001.jpg' is not a structurally valid WebP image: WebP chunk 'VP8L' extends past the end of the entry",
+            failureReason
+        );
+    }
+
     [Fact]
     public void TryValidateAllUsablePages_WhenAvifCompatibleBrandIsBeyondOffset60_Passes()
     {

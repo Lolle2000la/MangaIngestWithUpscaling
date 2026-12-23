@@ -168,9 +168,11 @@ public class MangaMetadataChangerTests : IAsyncDisposable
 #pragma warning disable CS4014 // Because this call is not awaited, execution of the current method continues before the call is completed
         _mockMetadataHandling
             .Received(1)
-            .WriteComicInfoAsync(chapterPath,
+            .WriteComicInfoAsync(
+                chapterPath,
 #pragma warning restore CS4014 // Because this call is not awaited, execution of the current method continues before the call is completed
-                Arg.Is<ExtractedMetadata>(m => m.Series == newTitle));
+                Arg.Is<ExtractedMetadata>(m => m.Series == newTitle)
+            );
 
         // Verify file operations
         _mockFileSystem.Received().CreateDirectory(Arg.Any<string>());
@@ -298,9 +300,11 @@ public class MangaMetadataChangerTests : IAsyncDisposable
 #pragma warning disable CS4014 // Because this call is not awaited, execution of the current method continues before the call is completed
         _mockMetadataHandling
             .Received(1)
-            .WriteComicInfoAsync(chapterPath,
+            .WriteComicInfoAsync(
+                chapterPath,
 #pragma warning restore CS4014 // Because this call is not awaited, execution of the current method continues before the call is completed
-                Arg.Is<ExtractedMetadata>(m => m.Series == newTitle));
+                Arg.Is<ExtractedMetadata>(m => m.Series == newTitle)
+            );
         _mockFileSystem.Received().Move(chapterPath, newChapterPath, false);
     }
 
@@ -813,9 +817,11 @@ public class MangaMetadataChangerTests : IAsyncDisposable
 #pragma warning disable CS4014 // Because this call is not awaited, execution of the current method continues before the call is completed
         _mockMetadataHandling
             .Received(1)
-            .WriteComicInfoAsync(chapterPath,
+            .WriteComicInfoAsync(
+                chapterPath,
 #pragma warning restore CS4014 // Because this call is not awaited, execution of the current method continues before the call is completed
-                Arg.Is<ExtractedMetadata>(m => m.Series == newTitle));
+                Arg.Is<ExtractedMetadata>(m => m.Series == newTitle)
+            );
         await _mockTaskQueue.DidNotReceive().EnqueueAsync(Arg.Any<LibraryIntegrityCheckTask>());
     }
 

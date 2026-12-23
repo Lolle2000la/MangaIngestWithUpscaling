@@ -620,11 +620,23 @@ public static class UpscaledChapterFileHelper
 
             // TryDeleteDuplicateFile always invalidates the snapshot it is handed after a
             // verified deletion. When a caller asked to preserve the working snapshot on
-            // verified success, hand the delete an independent copy at the same version baseline
-            // so the working instance remains current for the following metadata ensure.
-            OriginalArchiveIndex deleteOriginals = preserveProtectedOriginalsOnVerifiedSuccess
-                ? originals.WithEntries(originals.Entries)
-                : originals;
+            // verified success, hand the delete an independent O(1) clone at the same version
+            // baseline so the working instance remains current for the following metadata ensure.
+            // Otherwise capture the post-delete replacement clone now, while the working snapshot
+            // is still current, so the refresh below swaps in a non-stale instance without a
+            // full entry rebuild (a clone taken after the boundary's invalidation would inherit
+            // the stale flag).
+            OriginalArchiveIndex deleteOriginals;
+            OriginalArchiveIndex? postDeleteReplacement = null;
+            if (preserveProtectedOriginalsOnVerifiedSuccess)
+            {
+                deleteOriginals = originals.Clone();
+            }
+            else
+            {
+                deleteOriginals = originals;
+                postDeleteReplacement = originals.Clone();
+            }
             string duplicateRoot = upscaledRoot ?? sourceRoot ?? libraryRoots[0];
             if (
                 !ArchiveMutationBoundary.TryDeleteDuplicateFile(
@@ -661,7 +673,7 @@ public static class UpscaledChapterFileHelper
             if (!preserveProtectedOriginalsOnVerifiedSuccess)
             {
                 InvalidateMutationIndexes(originals, previousOriginals);
-                originals = originals.WithEntries(originals.Entries);
+                originals = postDeleteReplacement!;
                 previousOriginals = null;
             }
 
@@ -915,7 +927,8 @@ public static class UpscaledChapterFileHelper
                         protectedOriginals,
                         freshLoader,
                         logger,
-                        cancellationToken
+                        cancellationToken,
+                        reuseValidatedSnapshot: true
                     );
                     if (ownedSession is null)
                     {
@@ -1363,7 +1376,8 @@ public static class UpscaledChapterFileHelper
         CancellationToken cancellationToken,
         OriginalArchiveIndex? protectedOriginals = null,
         string? originalArchivePathOverride = null,
-        bool suppressFailureWarning = false
+        bool suppressFailureWarning = false,
+        Func<CancellationToken, Task<ArchiveDecision>>? targetProtectionEvaluator = null
     )
     {
         string? failureReason = null;
@@ -1446,7 +1460,20 @@ public static class UpscaledChapterFileHelper
                 return (false, failureReason);
             }
 
-            if (protectedOriginals is not null)
+            if (targetProtectionEvaluator is not null)
+            {
+                ArchiveDecision evaluatedDecision = await targetProtectionEvaluator(
+                    cancellationToken
+                );
+                if (evaluatedDecision.Action != ArchiveMutationDecision.Proceed)
+                {
+                    Refuse(
+                        $"the target is not verified as distinct from every protected original archive: {evaluatedDecision.Reason}"
+                    );
+                    return (false, failureReason);
+                }
+            }
+            else if (protectedOriginals is not null)
             {
                 ArchiveDecision targetOriginalsDecision = protectedOriginals.Evaluate(
                     targetPath,
@@ -2001,7 +2028,16 @@ public static class UpscaledChapterFileHelper
             }
 
             OriginalArchiveIndex? index = protectedOriginals;
-            if (freshOriginalsLoader is not null)
+            // A supplied snapshot that already validates under the held batch (complete,
+            // non-stale, version-current and root-covering) is exactly as trustworthy as a fresh
+            // load: the version baseline proves no completed mutation epoch landed underneath it.
+            // Skip the loader in that case so per-chapter flows reuse one validated snapshot
+            // instead of rebuilding the full library index per chapter; a stale, incomplete or
+            // uncovered supplied snapshot still falls through to the fresh load.
+            bool suppliedSnapshotUsable =
+                index is not null
+                && IsUsableVersionedIndex(index, libraryRoots, out _, heldLibraryBatch);
+            if (!suppliedSnapshotUsable && freshOriginalsLoader is not null)
             {
                 Task<OriginalArchiveIndex>? loadTask;
                 try
@@ -2069,10 +2105,19 @@ public static class UpscaledChapterFileHelper
             );
         }
 
+        // The loader below runs while the session's held library gate is held. A supplied
+        // protected snapshot that still validates against the current gate versions (complete,
+        // non-stale, version-current and root-covering) is exactly as current as a fresh load, so
+        // the session reuses it instead of rebuilding the whole library index per chapter; a
+        // stale, incomplete, unversioned, uncovered or invalid supplied snapshot falls through to
+        // the fresh loader (fail-closed reuse).
+        FreshOriginalArchiveIndexLoader? reusingLoader = freshOriginalsLoader is null
+            ? null
+            : BuildReusingFreshLoader(protectedOriginals, libraryRoots, freshOriginalsLoader);
         LibraryMutationSession? session = await LibraryMutationSession.TryAcquireAsync(
             libraryRoots,
             protectedOriginals,
-            freshOriginalsLoader,
+            reusingLoader,
             logger,
             cancellationToken
         );
@@ -2110,6 +2155,31 @@ public static class UpscaledChapterFileHelper
             knownBatch,
             out reason
         );
+
+    /// <summary>
+    ///     Wraps <paramref name="freshOriginalsLoader" /> so a caller-supplied protected snapshot
+    ///     is reused (zero database loads) whenever it still validates against the current gate
+    ///     versions and covers <paramref name="libraryRoots" />, and only otherwise is the full
+    ///     library index reloaded. The wrapper runs under the caller's held library mutation gate,
+    ///     so a stale snapshot is detected rather than trusted.
+    /// </summary>
+    private static FreshOriginalArchiveIndexLoader BuildReusingFreshLoader(
+        OriginalArchiveIndex? suppliedSnapshot,
+        IReadOnlyCollection<string> libraryRoots,
+        FreshOriginalArchiveIndexLoader freshOriginalsLoader
+    ) =>
+        async cancellationToken =>
+        {
+            if (
+                suppliedSnapshot is not null
+                && IsUsableVersionedIndex(suppliedSnapshot, libraryRoots, out _)
+            )
+            {
+                return suppliedSnapshot;
+            }
+
+            return await freshOriginalsLoader(cancellationToken).ConfigureAwait(false);
+        };
 
     private static void InvalidateMutationIndexes(
         OriginalArchiveIndex? evaluationIndex,

@@ -95,7 +95,8 @@ public class SingleThreadInferenceExecutorTests
         int mostInside = 0;
         var gate = new object();
 
-        Parallel.For(0, 8, _ => SingleThreadInferenceExecutor.Run(() =>
+        Parallel.For(0, 8, _ =>
+            SingleThreadInferenceExecutor.Run(() =>
             {
                 int now = Interlocked.Increment(ref inside);
                 lock (gate)
@@ -106,7 +107,8 @@ public class SingleThreadInferenceExecutorTests
                 Thread.Sleep(20);
                 Interlocked.Decrement(ref inside);
                 return 0;
-            }));
+            })
+        );
 
         Assert.Equal(1, mostInside);
     }

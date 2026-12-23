@@ -58,6 +58,9 @@ public class ChapterMergeCoordinator(
         CancellationToken cancellationToken = default
     )
     {
+        // COMPATIBILITY-ONLY (production-dead): production DI always registers
+        // IChapterPartMergerGuarded (ServiceRegistration.cs), so the code after this guard is only
+        // reachable by unguarded test substitutes. It must stay behind this guard.
         if (chapterPartMerger is IChapterPartMergerGuarded)
         {
             await ProcessExistingChapterPartsForMergingWithPlannerAsync(manga, cancellationToken);
@@ -380,6 +383,9 @@ public class ChapterMergeCoordinator(
         CancellationToken cancellationToken = default
     )
     {
+        // COMPATIBILITY-ONLY (production-dead): production DI always registers
+        // IChapterPartMergerGuarded (ServiceRegistration.cs), so the code after this guard is only
+        // reachable by unguarded test substitutes. It must stay behind this guard.
         if (chapterPartMerger is IChapterPartMergerGuarded)
         {
             await MergeExplicitChaptersWithPlannerAsync(chapters, library, cancellationToken);
@@ -574,6 +580,9 @@ public class ChapterMergeCoordinator(
             return new List<MergeInfo>();
         }
 
+        // COMPATIBILITY-ONLY (production-dead): production DI always registers
+        // IChapterPartMergerGuarded (ServiceRegistration.cs), so the code after this guard is only
+        // reachable by unguarded test substitutes. It must stay behind this guard.
         if (chapterPartMerger is IChapterPartMergerGuarded)
         {
             return await MergeSelectedChaptersWithPlannerAsync(
@@ -850,6 +859,9 @@ public class ChapterMergeCoordinator(
             return new Dictionary<string, List<Chapter>>();
         }
 
+        // COMPATIBILITY-ONLY (production-dead): production DI always registers
+        // IChapterPartMergerGuarded (ServiceRegistration.cs), so the code after this guard is only
+        // reachable by unguarded test substitutes. It must stay behind this guard.
         if (chapterPartMerger is IChapterPartMergerGuarded)
         {
             MergeActionInfo actions = await ComputePlannerMergeActionsAsync(
@@ -904,6 +916,9 @@ public class ChapterMergeCoordinator(
         CancellationToken cancellationToken = default
     )
     {
+        // COMPATIBILITY-ONLY (production-dead): production DI always registers
+        // IChapterPartMergerGuarded (ServiceRegistration.cs), so the code after this guard is only
+        // reachable by unguarded test substitutes. It must stay behind this guard.
         if (chapterPartMerger is IChapterPartMergerGuarded)
         {
             MergeActionInfo actions = await ComputePlannerMergeActionsAsync(
@@ -965,6 +980,9 @@ public class ChapterMergeCoordinator(
             return new MergeActionInfo();
         }
 
+        // COMPATIBILITY-ONLY (production-dead): production DI always registers
+        // IChapterPartMergerGuarded (ServiceRegistration.cs), so the code after this guard is only
+        // reachable by unguarded test substitutes. It must stay behind this guard.
         if (chapterPartMerger is IChapterPartMergerGuarded)
         {
             return await ComputePlannerMergeActionsAsync(
@@ -1625,9 +1643,9 @@ public class ChapterMergeCoordinator(
 
     /// <summary>
     ///     Returns <paramref name="index" /> when it is complete, current for the library mutation
-    ///     version, and covers the library roots; otherwise reloads a fresh index from the database
-    ///     while holding the library mutation gate. Never manufactures a fresh index out of a stale,
-    ///     pre-epoch or unversioned snapshot.
+    ///     version, covers the library roots and was captured for exactly those roots; otherwise
+    ///     reloads a fresh index from the database while holding the library mutation gate. Never
+    ///     manufactures a fresh index out of a stale, pre-epoch or unversioned snapshot.
     /// </summary>
     private async Task<OriginalArchiveIndex?> EnsureFreshProtectedOriginalsAsync(
         OriginalArchiveIndex index,
@@ -1637,7 +1655,7 @@ public class ChapterMergeCoordinator(
     )
     {
         string?[] roots = ChapterMergeLibraryMutation.Roots(library);
-        if (ChapterMergeLibraryMutation.IsVersionedAndCurrentCovering(index, roots))
+        if (ChapterMergeLibraryMutation.IsVersionedCurrentForExactRootSet(index, roots))
         {
             return index;
         }
@@ -1657,11 +1675,19 @@ public class ChapterMergeCoordinator(
             await using LibraryMutationSession? session =
                 await LibraryMutationSession.TryAcquireAsync(
                     roots,
-                    snapshot: null,
+                    snapshot: index,
                     freshOriginalsLoader: ct =>
-                        OriginalArchiveIndex.LoadForLibraryAsync(dbContext, library, ct),
+                        ChapterMergeLibraryMutation.LoadFreshUnderHeldGateAsync(
+                            index,
+                            roots,
+                            reloadCt => ReloadProtectedOriginalsAsync(library, operation, reloadCt),
+                            operation,
+                            logger,
+                            ct
+                        ),
                     logger,
-                    cancellationToken
+                    cancellationToken,
+                    reuseValidatedSnapshot: true
                 );
             if (session is null)
             {
@@ -1716,7 +1742,8 @@ public class ChapterMergeCoordinator(
                     ct
                 ),
             logger,
-            cancellationToken
+            cancellationToken,
+            reuseValidatedSnapshot: true
         );
     }
 
@@ -2840,74 +2867,6 @@ public class ChapterMergeCoordinator(
         }
     }
 
-    private static byte[] ComputeFileHash(string path)
-    {
-        using FileStream stream = File.OpenRead(path);
-        return System.Security.Cryptography.SHA256.HashData(stream);
-    }
-
-    private static bool IsReadableArchiveFile(string path)
-    {
-        try
-        {
-            using FileStream probe = File.OpenRead(path);
-            _ = probe.Length;
-            return true;
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
-    private bool TryRestoreBackup(string backupPath, string destinationPath)
-    {
-        try
-        {
-            if (IsEntryPresent(destinationPath))
-            {
-                logger.LogWarning(
-                    "Could not restore previous merged archive from '{BackupPath}' to '{DestinationPath}' because the destination path already exists; leaving the backup in place.",
-                    backupPath,
-                    destinationPath
-                );
-                return false;
-            }
-
-            if (!IsEntryPresent(backupPath))
-            {
-                logger.LogWarning(
-                    "Could not restore previous merged archive because backup '{BackupPath}' is missing.",
-                    backupPath
-                );
-                return false;
-            }
-
-            fileSystem.Move(backupPath, destinationPath, overwrite: false);
-            bool restored = IsEntryPresent(destinationPath) && !IsEntryPresent(backupPath);
-            if (!restored)
-            {
-                logger.LogWarning(
-                    "Restoring previous merged archive from backup '{BackupPath}' to '{DestinationPath}' could not be verified; backup remains for recovery.",
-                    backupPath,
-                    destinationPath
-                );
-            }
-
-            return restored;
-        }
-        catch (Exception ex)
-        {
-            logger.LogWarning(
-                ex,
-                "Could not restore previous merged archive from backup '{BackupPath}' to '{DestinationPath}'; backup remains for recovery.",
-                backupPath,
-                destinationPath
-            );
-            return false;
-        }
-    }
-
     private async Task HandleUpscaledChapterAdditionAsync(
         List<Chapter> newChapterParts,
         MergeInfo mergeInfo,
@@ -3390,6 +3349,16 @@ public class ChapterMergeCoordinator(
         List<MergedChapterInfo> MergedInfos
     );
 
+    /// <summary>
+    ///     One plan staged outside the library mutation gate, awaiting its under-gate publish.
+    /// </summary>
+    private sealed record StagedPlanWrite(
+        ChapterMergePlan Plan,
+        ChapterMergeWriteRequest Request,
+        IReadOnlyList<string> ChapterWritePaths,
+        ChapterMergeJournaledWriter.StagedWrite Staged
+    );
+
     private sealed record ChapterMergeJournaledExecutionOptions(
         IReadOnlyList<string> AdditionalSourceRoots,
         bool AllowNewTargetChapterRow,
@@ -3449,72 +3418,100 @@ public class ChapterMergeCoordinator(
                 return;
             }
 
-            await using LibraryMutationSession mergeSession = session;
-
-            FreshMergeRows? rows = await LoadFreshMergeRowsAsync(
-                manga.Id,
-                manga,
-                cancellationToken
-            );
-            if (rows is null)
-            {
-                return;
-            }
-
-            library = rows.Manga.Library;
-            if (!(rows.Manga.MergeChapterParts ?? library.MergeChapterParts))
-            {
-                return;
-            }
-
+            LibraryMutationSession releasedSession = session;
+            FreshMergeRows? plannedRows = null;
             var facts = new Dictionary<string, ChapterMergeFileFacts>(StringComparer.Ordinal);
-            var fullProbedKeys = new HashSet<string>(StringComparer.Ordinal);
-            List<Chapter> probeChapters = SelectProbeChapters(rows.Chapters, rows.MergedInfos);
-            await ProbeChapterFactsLightIntoAsync(library, probeChapters, facts, cancellationToken);
-
             List<ChapterMergePlan> actionable = [];
-            for (int pass = 0; pass < 8; pass++)
+            await using (session)
             {
-                (_, actionable) = await BuildExistingActionablePlansAsync(
-                    rows,
-                    rows.Chapters,
-                    facts,
-                    pass == 0 ? ChapterMergeProbeMode.Light : ChapterMergeProbeMode.Full,
-                    fullProbedKeys,
+                FreshMergeRows? rows = await LoadFreshMergeRowsAsync(
+                    manga.Id,
+                    manga,
                     cancellationToken
                 );
+                if (rows is null)
+                {
+                    return;
+                }
+
+                library = rows.Manga.Library;
+                if (!(rows.Manga.MergeChapterParts ?? library.MergeChapterParts))
+                {
+                    return;
+                }
+
+                var fullProbedKeys = new HashSet<string>(StringComparer.Ordinal);
+                List<Chapter> probeChapters = SelectProbeChapters(rows.Chapters, rows.MergedInfos);
+                await ProbeChapterFactsLightIntoAsync(
+                    library,
+                    probeChapters,
+                    facts,
+                    cancellationToken
+                );
+
+                for (int pass = 0; pass < 8; pass++)
+                {
+                    (_, actionable) = await BuildExistingActionablePlansAsync(
+                        rows,
+                        rows.Chapters,
+                        facts,
+                        pass == 0 ? ChapterMergeProbeMode.Light : ChapterMergeProbeMode.Full,
+                        fullProbedKeys,
+                        cancellationToken
+                    );
+                    if (actionable.Count == 0)
+                    {
+                        return;
+                    }
+
+                    bool probed = await ProbeFullPlanFactsAsync(
+                        library,
+                        actionable,
+                        rows.Chapters,
+                        ingestCandidates: null,
+                        normalizedIngestRoots: null,
+                        facts,
+                        fullProbedKeys,
+                        cancellationToken
+                    );
+                    if (!probed && pass > 0)
+                    {
+                        break;
+                    }
+                }
+
                 if (actionable.Count == 0)
                 {
                     return;
                 }
 
-                bool probed = await ProbeFullPlanFactsAsync(
-                    library,
-                    actionable,
-                    rows.Chapters,
-                    ingestCandidates: null,
-                    normalizedIngestRoots: null,
-                    facts,
-                    fullProbedKeys,
-                    cancellationToken
-                );
-                if (!probed && pass > 0)
-                {
-                    break;
-                }
+                plannedRows = rows;
             }
 
-            if (actionable.Count == 0)
+            if (plannedRows is null)
             {
                 return;
             }
 
+            // The planning session is released before staging: the packed archives are built
+            // under the chapter write gate only and the library mutation gate is reacquired for
+            // the under-gate validation and publish phase.
             await ExecuteJournaledPlansAsync(
                 library,
-                rows,
+                plannedRows,
                 facts,
                 actionable,
-                mergeSession,
+                publishSessionCancellation =>
+                    AcquirePublishSessionAsync(
+                        releasedSession,
+                        innerCancellation =>
+                            AcquireMergeSessionAndRecoverAsync(
+                                library,
+                                "merge existing chapter parts",
+                                innerCancellation
+                            ),
+                        publishSessionCancellation
+                    ),
                 cancellationToken
             );
         }
@@ -3824,6 +3821,11 @@ public class ChapterMergeCoordinator(
                 return new ChapterMergeIngestMergeResult([], handled, conflicts, false);
             }
 
+            LibraryMutationSession releasedSession = session;
+            FreshMergeRows? plannedRows = null;
+            Library freshLibrary = effectiveLibrary;
+            var facts = new Dictionary<string, ChapterMergeFileFacts>(StringComparer.Ordinal);
+            List<ChapterMergePlan> actionable = [];
             await using (session)
             {
                 FreshMergeRows? rows = await LoadFreshMergeRowsAsync(
@@ -3840,8 +3842,7 @@ public class ChapterMergeCoordinator(
                     return new ChapterMergeIngestMergeResult([], handled, conflicts, false);
                 }
 
-                Library freshLibrary = rows.Manga.Library ?? effectiveLibrary;
-                var facts = new Dictionary<string, ChapterMergeFileFacts>(StringComparer.Ordinal);
+                freshLibrary = rows.Manga.Library ?? effectiveLibrary;
                 var fullProbedKeys = new HashSet<string>(StringComparer.Ordinal);
                 await ProbeIngestFactsLightIntoAsync(
                     freshLibrary,
@@ -3854,7 +3855,6 @@ public class ChapterMergeCoordinator(
                     cancellationToken
                 );
                 ChapterMergePlanResult planResult = new();
-                List<ChapterMergePlan> actionable = [];
                 for (int pass = 0; pass < 8; pass++)
                 {
                     planResult = await PlanWithTargetFactsAsync(
@@ -3900,43 +3900,75 @@ public class ChapterMergeCoordinator(
                     return new ChapterMergeIngestMergeResult([], handled, conflicts, false);
                 }
 
-                executionAttempted = true;
-                try
-                {
-                    List<MergeInfo> merges = await ExecuteJournaledPlansAsync(
-                        freshLibrary,
-                        rows,
-                        facts,
-                        actionable,
-                        session,
-                        cancellationToken,
-                        new ChapterMergeJournaledExecutionOptions(
-                            normalizedIngestRoots,
-                            AllowNewTargetChapterRow: true,
-                            ManageUpscaleTasks: false
-                        )
-                    );
-                    return new ChapterMergeIngestMergeResult(
-                        merges,
-                        handled,
-                        conflicts,
-                        executionAttempted
-                    );
-                }
-                catch (Exception ex) when (ex is not OperationCanceledException)
-                {
-                    logger.LogError(
-                        ex,
-                        "Failed to merge ingested chapter parts for series {SeriesTitle}. All input parts were preserved.",
-                        rows.Manga.PrimaryTitle
-                    );
-                    return new ChapterMergeIngestMergeResult(
-                        [],
-                        handled,
-                        conflicts,
-                        executionAttempted
-                    );
-                }
+                plannedRows = rows;
+            }
+
+            if (plannedRows is null)
+            {
+                return new ChapterMergeIngestMergeResult([], handled, conflicts, false);
+            }
+
+            // The planning session is released before staging: the packed archives are built
+            // under the chapter write gate only and the library mutation gate is reacquired for
+            // the under-gate validation and publish phase, covering the same library and ingest
+            // roots and recovering any pending merge journal.
+            Library publishLibrary = freshLibrary;
+            LibraryMutationSession planningSession = releasedSession;
+            executionAttempted = true;
+            try
+            {
+                List<MergeInfo> merges = await ExecuteJournaledPlansAsync(
+                    publishLibrary,
+                    plannedRows,
+                    facts,
+                    actionable,
+                    publishSessionCancellation =>
+                        AcquirePublishSessionAsync(
+                            planningSession,
+                            innerCancellation =>
+                                AcquireSessionAndRecoverJournalsAsync(
+                                    publishLibrary,
+                                    journalScanRoots,
+                                    sessionRoots.ToArray(),
+                                    journalsPending,
+                                    (requiredRoots, ct) =>
+                                        LoadFreshIngestMergeIndexAsync(
+                                            publishLibrary,
+                                            requiredRoots,
+                                            ct
+                                        ),
+                                    "merge ingested chapter parts",
+                                    innerCancellation
+                                ),
+                            publishSessionCancellation
+                        ),
+                    cancellationToken,
+                    new ChapterMergeJournaledExecutionOptions(
+                        normalizedIngestRoots,
+                        AllowNewTargetChapterRow: true,
+                        ManageUpscaleTasks: false
+                    )
+                );
+                return new ChapterMergeIngestMergeResult(
+                    merges,
+                    handled,
+                    conflicts,
+                    executionAttempted
+                );
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                logger.LogError(
+                    ex,
+                    "Failed to merge ingested chapter parts for series {SeriesTitle}. All input parts were preserved.",
+                    manga.PrimaryTitle
+                );
+                return new ChapterMergeIngestMergeResult(
+                    [],
+                    handled,
+                    conflicts,
+                    executionAttempted
+                );
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -4033,7 +4065,15 @@ public class ChapterMergeCoordinator(
         }
 
         // Capture the current gate versions for the extra ingest roots while the caller holds
-        // the library/ingest gate lease, retaining the complete entries loaded from the database.
+        // the library/ingest gate lease, sharing the complete entries loaded from the database
+        // instead of rebuilding every entry. A null refresh (concurrent invalidation or empty
+        // roots) keeps the full rebuild below, exactly as before.
+        OriginalArchiveIndex? restamped = loaded.RefreshMutationVersionBaseline(requiredRoots);
+        if (restamped is not null)
+        {
+            return restamped;
+        }
+
         return OriginalArchiveIndex.FromEntries(
             loaded.Entries,
             isComplete: true,
@@ -5060,36 +5100,61 @@ public class ChapterMergeCoordinator(
                 return [];
             }
 
-            await using LibraryMutationSession mergeSession = session;
-            FreshMergeRows? rows = await LoadFreshMergeRowsAsync(
-                mangaId,
-                selectedChapters[0].Manga,
-                cancellationToken
-            );
-            if (rows is null)
+            LibraryMutationSession releasedSession = session;
+            FreshMergeRows? plannedRows = null;
+            List<ChapterMergePlan> plans = [];
+            Dictionary<string, ChapterMergeFileFacts> facts = new(StringComparer.Ordinal);
+            await using (session)
             {
-                return [];
-            }
+                FreshMergeRows? rows = await LoadFreshMergeRowsAsync(
+                    mangaId,
+                    selectedChapters[0].Manga,
+                    cancellationToken
+                );
+                if (rows is null)
+                {
+                    return [];
+                }
 
-            library = rows.Manga.Library;
-            (List<ChapterMergePlan> plans, Dictionary<string, ChapterMergeFileFacts> facts) =
-                await BuildSelectedPlansAsync(
+                library = rows.Manga.Library;
+                (plans, facts) = await BuildSelectedPlansAsync(
                     rows,
                     selectedChapters,
                     includeLatestChapters,
                     cancellationToken
                 );
-            if (plans.Count == 0)
+                if (plans.Count == 0)
+                {
+                    return [];
+                }
+
+                plannedRows = rows;
+            }
+
+            if (plannedRows is null)
             {
                 return [];
             }
 
+            // The planning session is released before staging: the packed archives are built
+            // under the chapter write gate only and the library mutation gate is reacquired for
+            // the under-gate validation and publish phase.
             return await ExecuteJournaledPlansAsync(
                 library,
-                rows,
+                plannedRows,
                 facts,
                 plans,
-                mergeSession,
+                publishSessionCancellation =>
+                    AcquirePublishSessionAsync(
+                        releasedSession,
+                        innerCancellation =>
+                            AcquireMergeSessionAndRecoverAsync(
+                                library,
+                                "merge selected chapters",
+                                innerCancellation
+                            ),
+                        publishSessionCancellation
+                    ),
                 cancellationToken
             );
         }
@@ -5146,36 +5211,65 @@ public class ChapterMergeCoordinator(
                 return;
             }
 
-            await using LibraryMutationSession mergeSession = session;
-            FreshMergeRows? rows = await LoadFreshMergeRowsAsync(
-                mangaId,
-                chapters[0].Manga,
-                cancellationToken
-            );
-            if (rows is null)
+            LibraryMutationSession releasedSession = session;
+            FreshMergeRows? plannedRows = null;
+            Library freshLibrary = effectiveLibrary;
+            List<ChapterMergePlan> plans = [];
+            Dictionary<string, ChapterMergeFileFacts> facts = new(StringComparer.Ordinal);
+            await using (session)
             {
-                return;
-            }
+                FreshMergeRows? rows = await LoadFreshMergeRowsAsync(
+                    mangaId,
+                    chapters[0].Manga,
+                    cancellationToken
+                );
+                if (rows is null)
+                {
+                    return;
+                }
 
-            Library freshLibrary = rows.Manga.Library;
-            (List<ChapterMergePlan> plans, Dictionary<string, ChapterMergeFileFacts> facts) =
-                await BuildSelectedPlansAsync(
+                freshLibrary = rows.Manga.Library;
+                (plans, facts) = await BuildSelectedPlansAsync(
                     rows,
                     chapters,
                     includeLatestChapters: true,
                     cancellationToken
                 );
-            if (plans.Count == 0)
+                if (plans.Count == 0)
+                {
+                    return;
+                }
+
+                plannedRows = rows;
+            }
+
+            if (plannedRows is null)
             {
                 return;
             }
 
+            // The planning session is released before staging: the packed archives are built
+            // under the chapter write gate only and the library mutation gate is reacquired for
+            // the under-gate validation and publish phase. The roots come from the effective
+            // library, which the session acquired.
+            Library publishLibrary = freshLibrary;
+            LibraryMutationSession planningSession = releasedSession;
             List<MergeInfo> completed = await ExecuteJournaledPlansAsync(
                 freshLibrary,
-                rows,
+                plannedRows,
                 facts,
                 plans,
-                mergeSession,
+                publishSessionCancellation =>
+                    AcquirePublishSessionAsync(
+                        planningSession,
+                        innerCancellation =>
+                            AcquireMergeSessionAndRecoverAsync(
+                                publishLibrary,
+                                "merge chapter parts",
+                                innerCancellation
+                            ),
+                        publishSessionCancellation
+                    ),
                 cancellationToken
             );
             logger.LogInformation(
@@ -5646,12 +5740,19 @@ public class ChapterMergeCoordinator(
         }
     }
 
+    /// <summary>
+    ///     Executes the given merge plans in two phases: every plan's merged archives are staged
+    ///     under the chapter write gate only (no library mutation gate is held while packing), then
+    ///     the library mutation gate is reacquired through
+    ///     <paramref name="acquirePublishSessionAsync" /> and each staged plan is validated under
+    ///     the gate and published in the canonical library gate -> chapter gate -> permit order.
+    /// </summary>
     private async Task<List<MergeInfo>> ExecuteJournaledPlansAsync(
         Library library,
         FreshMergeRows rows,
         Dictionary<string, ChapterMergeFileFacts> facts,
         IReadOnlyList<ChapterMergePlan> plans,
-        LibraryMutationSession session,
+        Func<CancellationToken, Task<LibraryMutationSession?>> acquirePublishSessionAsync,
         CancellationToken cancellationToken,
         ChapterMergeJournaledExecutionOptions? executionOptions = null
     )
@@ -5672,16 +5773,16 @@ public class ChapterMergeCoordinator(
         bool dbApplyStarted = false;
         bool saveAttempted = false;
         var witnessHandledJournals = new HashSet<string>(StringComparer.Ordinal);
-        ChapterMergeRecoveryMutationGuard recoveryMutationGuard =
-            ChapterMergeRecoveryMutationGuard.CreateForLibrary(
-                dbContext,
-                library,
-                session.Batch,
-                logger
-            );
+        ChapterMergeRecoveryMutationGuard? recoveryMutationGuard = null;
+        var stagedWrites = new List<StagedPlanWrite>();
+        LibraryMutationSession? publishSession = null;
 
         try
         {
+            // Phase A (staging): pack every plan's merged archives into private sibling temps
+            // under the chapter write gate only. No library mutation gate is held here, so the
+            // expensive copy/ZIP work never holds the library gate, and no journal, backup or
+            // target is written before the under-gate validation in phase B.
             foreach (ChapterMergePlan plan in plans)
             {
                 string operationId = Guid.NewGuid().ToString("N");
@@ -5854,7 +5955,9 @@ public class ChapterMergeCoordinator(
                     TargetRelativePath = orderedPlan.TargetRelativePath,
                     TargetFileName = orderedPlan.TargetFileName,
                     TargetMetadata = targetMetadata,
-                    Session = session,
+                    // Staging runs without a library gate; PublishAsync receives the reacquired
+                    // session explicitly.
+                    Session = null,
                     FileSystem = fileSystem,
                     RequestUpscaled = buildsUpscaledPlan,
                     ClearUpscaled =
@@ -5887,12 +5990,74 @@ public class ChapterMergeCoordinator(
                 );
 
                 BeforeJournaledWriteHookForTest.Value?.Invoke(orderedPlan);
-                ChapterMergeWriteResult writeResult = await ChapterMergeJournaledWriter.WriteAsync(
-                    request,
-                    metadataHandlingService,
-                    logger,
+                ChapterMergeJournaledWriter.StagedWrite staged =
+                    await ChapterMergeJournaledWriter.StageAsync(
+                        request,
+                        metadataHandlingService,
+                        logger,
+                        cancellationToken
+                    );
+                stagedWrites.Add(
+                    new StagedPlanWrite(orderedPlan, request, chapterWritePaths, staged)
+                );
+            }
+
+            // Sibling plans in one batch can share a destination directory that only the first
+            // staging plan created (for example two new merge targets in the same missing series
+            // directory). Record the union of staging-created directories in every plan's journal
+            // and staged cleanup before publishing, so whichever sibling rolls back last removes
+            // the now-empty directory instead of leaving it behind because only its creator knew.
+            List<string> sharedCreatedDirectories =
+                ChapterMergeStagingDirectories.MergeTrackedDirectories(
+                    stagedWrites.SelectMany(stagedWrite => stagedWrite.Staged.CreatedDirectories)
+                );
+            if (sharedCreatedDirectories.Count > 0)
+            {
+                foreach (StagedPlanWrite stagedWrite in stagedWrites)
+                {
+                    stagedWrite.Staged.MergeCreatedDirectories(sharedCreatedDirectories);
+                }
+            }
+
+            // Phase B (publish): acquire the library mutation gate with no chapter gate held
+            // (canonical order library gate -> chapter gate -> permit) and publish each staged
+            // plan after the under-gate revalidation of the protected-original snapshot and every
+            // staged input.
+            publishSession = await acquirePublishSessionAsync(cancellationToken);
+            if (publishSession is null)
+            {
+                throw new InvalidOperationException(
+                    $"Refusing to publish merged chapter parts for library {library.Id}: no complete fresh original archive index is available under the library mutation gate. No files were changed."
+                );
+            }
+
+            LibraryMutationSession publish = publishSession;
+            recoveryMutationGuard = ChapterMergeRecoveryMutationGuard.CreateForLibrary(
+                dbContext,
+                library,
+                publish.Batch,
+                logger
+            );
+
+            foreach (StagedPlanWrite stagedWrite in stagedWrites)
+            {
+                using IDisposable chapterGate = await ChapterArchiveWriteGate.AcquireExclusiveAsync(
+                    stagedWrite.ChapterWritePaths,
                     cancellationToken
                 );
+                using IDisposable chapterPermit = ArchiveMutationPermit.CreateScope(
+                    stagedWrite.ChapterWritePaths
+                );
+
+                ChapterMergeWriteResult writeResult =
+                    await ChapterMergeJournaledWriter.PublishAsync(
+                        stagedWrite.Request,
+                        stagedWrite.Staged,
+                        publish,
+                        metadataHandlingService,
+                        logger,
+                        cancellationToken
+                    );
                 if (writeResult.UpscaledCleared)
                 {
                     // Record the required full-upscale requeue in the durable journal before the
@@ -5910,7 +6075,7 @@ public class ChapterMergeCoordinator(
                     );
                 }
 
-                written.Add((orderedPlan, writeResult));
+                written.Add((stagedWrite.Plan, writeResult));
             }
 
             dbApplyStarted = true;
@@ -5935,7 +6100,7 @@ public class ChapterMergeCoordinator(
                 await LibraryGraphMutationVersioning.SaveGraphChangesAsync(
                     dbContext,
                     roots,
-                    session,
+                    publish,
                     ct => dbContext.SaveChangesAsync(ct),
                     cancellationToken
                 );
@@ -5944,13 +6109,14 @@ public class ChapterMergeCoordinator(
             catch (Exception ex)
             {
                 allCommitted = true;
+                var rollbackRecoveries = new List<ChapterMergeRecoveryResult>();
                 foreach ((_, ChapterMergeWriteResult writeResult) in written)
                 {
                     ChapterMergeRecoveryResult recovery =
                         await ChapterMergeJournalRecovery.RecoverAsync(
                             writeResult.JournalPath,
                             GetJournalDbCommitStateAsync,
-                            session.Batch,
+                            publish.Batch,
                             logger,
                             CancellationToken.None,
                             HandleRecoveryPostCommitActionsAsync,
@@ -5961,6 +6127,7 @@ public class ChapterMergeCoordinator(
                     {
                         case ChapterMergeRecoveryOutcome.RolledBack:
                             allCommitted = false;
+                            rollbackRecoveries.Add(recovery);
                             break;
                         case ChapterMergeRecoveryOutcome.RolledForward:
                             // Only a resolution whose witness confirms the commit is treated as
@@ -5992,6 +6159,17 @@ public class ChapterMergeCoordinator(
                             );
                             break;
                     }
+                }
+
+                // Batch-wide created-directory cleanup after every sibling journal in this save
+                // failure has been recovered: the creator may have rolled back first while a
+                // sibling still held the last target or journal in the shared new directory.
+                foreach (ChapterMergeRecoveryResult recovery in rollbackRecoveries)
+                {
+                    ChapterMergeJournalRecovery.CleanupRecordedCreatedEmptyDirectories(
+                        recovery.JournalRead.Record,
+                        logger
+                    );
                 }
 
                 if (!allCommitted || unresolvedCommit)
@@ -6072,7 +6250,7 @@ public class ChapterMergeCoordinator(
                         await ChapterMergeJournalRecovery.RecoverAsync(
                             writeResult.JournalPath,
                             GetJournalDbCommitStateAsync,
-                            session.Batch,
+                            publish.Batch,
                             logger,
                             cancellationToken,
                             HandleRecoveryPostCommitActionsAsync,
@@ -6127,8 +6305,25 @@ public class ChapterMergeCoordinator(
                 dbContext.ChangeTracker.Clear();
             }
 
+            // Release the temps of plans that were staged but never published (the publish loop
+            // aborted before reaching them, or their own PublishAsync did not own them yet) before
+            // rollback recovery runs, so another plan's staging temp cannot mask an empty
+            // staging-created directory when the rollback cleanup checks emptiness.
+            var publishedJournalPaths = new HashSet<string>(
+                written.Select(entry => entry.Result.JournalPath),
+                StringComparer.Ordinal
+            );
+            foreach (StagedPlanWrite stagedWrite in stagedWrites)
+            {
+                if (!publishedJournalPaths.Contains(stagedWrite.Staged.JournalPath))
+                {
+                    stagedWrite.Staged.Dispose();
+                }
+            }
+
             if (written.Count > 0)
             {
+                var rollbackRecoveries = new List<ChapterMergeRecoveryResult>();
                 foreach ((_, ChapterMergeWriteResult writeResult) in written)
                 {
                     if (witnessHandledJournals.Contains(writeResult.JournalPath))
@@ -6156,13 +6351,17 @@ public class ChapterMergeCoordinator(
                             await ChapterMergeJournalRecovery.RecoverAsync(
                                 writeResult.JournalPath,
                                 witness,
-                                session.Batch,
+                                publishSession?.Batch,
                                 logger,
                                 CancellationToken.None,
                                 HandleRecoveryPostCommitActionsAsync,
                                 recoveryMutationGuard
                             );
-                        if (recovery.Outcome == ChapterMergeRecoveryOutcome.NeedsAttention)
+                        if (recovery.Outcome == ChapterMergeRecoveryOutcome.RolledBack)
+                        {
+                            rollbackRecoveries.Add(recovery);
+                        }
+                        else if (recovery.Outcome == ChapterMergeRecoveryOutcome.NeedsAttention)
                         {
                             logger.LogError(
                                 "Merge cleanup for journal {JournalPath} needs attention: {Reason}",
@@ -6180,9 +6379,34 @@ public class ChapterMergeCoordinator(
                         );
                     }
                 }
+
+                // Batch-wide created-directory cleanup after every sibling journal rollback so the
+                // last rollback removes a shared new directory even when an earlier sibling (or a
+                // journal without its own recorded directories) was the one that created it.
+                foreach (ChapterMergeRecoveryResult recovery in rollbackRecoveries)
+                {
+                    ChapterMergeJournalRecovery.CleanupRecordedCreatedEmptyDirectories(
+                        recovery.JournalRead.Record,
+                        logger
+                    );
+                }
             }
 
             throw;
+        }
+        finally
+        {
+            // The reacquired session publishes the mutation version while the library gate is
+            // still held; unpublished staged temps are reclaimed on every failure/cancel path.
+            if (publishSession is not null)
+            {
+                await publishSession.DisposeAsync();
+            }
+
+            foreach (StagedPlanWrite stagedWrite in stagedWrites)
+            {
+                stagedWrite.Staged.Dispose();
+            }
         }
     }
 
@@ -6378,6 +6602,41 @@ public class ChapterMergeCoordinator(
         }
     }
 
+    /// <summary>
+    ///     Reacquires the library mutation session for the publish phase after the merge staging
+    ///     released the planning session. Fast path: reacquire the gate and validate the released
+    ///     session's immutable index snapshot against the new batch's mutation versions, so an
+    ///     unchanged, journal-free library needs no second full index load. A stale, incomplete,
+    ///     uncovered or journal-pending library falls back to the full under-gate acquisition
+    ///     (fresh index load plus pending-journal recovery); null from both paths fails closed.
+    /// </summary>
+    private async Task<LibraryMutationSession?> AcquirePublishSessionAsync(
+        LibraryMutationSession releasedSession,
+        Func<CancellationToken, Task<LibraryMutationSession?>> fullAcquisitionAsync,
+        CancellationToken cancellationToken
+    )
+    {
+        if (
+            releasedSession.Index is { IsComplete: true, IsStale: false }
+            && !ChapterMergePendingRecovery.HasPendingJournals(releasedSession.LibraryRoots)
+        )
+        {
+            LibraryMutationSession? reused = await LibraryMutationSession.TryAcquireAsync(
+                releasedSession.LibraryRoots,
+                releasedSession.Index,
+                freshOriginalsLoader: null,
+                logger,
+                cancellationToken
+            );
+            if (reused is not null)
+            {
+                return reused;
+            }
+        }
+
+        return await fullAcquisitionAsync(cancellationToken);
+    }
+
     private async Task<LibraryMutationSession?> AcquireMergeSessionAndRecoverAsync(
         Library library,
         string operation,
@@ -6567,6 +6826,7 @@ public class ChapterMergeCoordinator(
     )
     {
         var conflicts = new List<string>();
+        var rollbackRecoveries = new List<ChapterMergeRecoveryResult>();
         ChapterMergeRecoveryMutationGuard mutationGuard =
             ChapterMergeRecoveryMutationGuard.CreateForLibrary(
                 dbContext!,
@@ -6588,7 +6848,11 @@ public class ChapterMergeCoordinator(
                         HandleRecoveryPostCommitActionsAsync,
                         mutationGuard
                     );
-                if (recovery.Outcome == ChapterMergeRecoveryOutcome.NeedsAttention)
+                if (recovery.Outcome == ChapterMergeRecoveryOutcome.RolledBack)
+                {
+                    rollbackRecoveries.Add(recovery);
+                }
+                else if (recovery.Outcome == ChapterMergeRecoveryOutcome.NeedsAttention)
                 {
                     logger.LogError(
                         "Pending merge journal {JournalPath} needs attention: {Reason}",
@@ -6611,6 +6875,18 @@ public class ChapterMergeCoordinator(
                 );
                 conflicts.Add($"{journal}: {ex.Message}");
             }
+        }
+
+        // After every pending journal in this batch has been recovered/deleted, retry cleanup of
+        // the recorded created directories: a sibling (possibly an old journal without recorded
+        // directories) that deleted the last target/journal may have uncovered an empty directory
+        // owned by an earlier journal's record.
+        foreach (ChapterMergeRecoveryResult recovery in rollbackRecoveries)
+        {
+            ChapterMergeJournalRecovery.CleanupRecordedCreatedEmptyDirectories(
+                recovery.JournalRead.Record,
+                logger
+            );
         }
 
         return conflicts.Count > 0 ? string.Join("; ", conflicts) : null;
@@ -7164,10 +7440,33 @@ internal static class ChapterMergeLibraryMutation
     ) => LibraryMutationValidation.TryValidateVersionedSnapshot(index, roots, knownBatch, out _);
 
     /// <summary>
-    ///     Fresh-loader body that runs while the library mutation gate is held: returns
+    ///     True only when <paramref name="index" /> is complete, current for the library mutation
+    ///     version, covers <paramref name="roots" /> and was captured for exactly that root set,
+    ///     decided by the shared exact-root reuse predicate (reusing
+    ///     <paramref name="knownBatch" />'s resolved root set as a zero-probe subset proof when it
+    ///     covers every required root). A wider snapshot covering the required roots is not
+    ///     reusable: it may reflect library configuration the caller has since changed.
+    /// </summary>
+    public static bool IsVersionedCurrentForExactRootSet(
+        OriginalArchiveIndex? index,
+        IEnumerable<string?> roots,
+        LibraryMutationBatch? knownBatch = null
+    ) =>
+        LibraryMutationValidation.TryValidateVersionedSnapshotForExactRootReuse(
+            index,
+            roots,
+            knownBatch,
+            out _
+        );
+
+    /// <summary>
+    ///     Fresh-loader body that runs while the library mutation gate is held. Returns
     ///     <paramref name="snapshot" /> only when it is complete, current for the library mutation
-    ///     version and covers every required root; otherwise reloads through
-    ///     <paramref name="reload" /> and fails closed when no fresh index is available.
+    ///     version, covers every required root and was captured for exactly the required root set;
+    ///     otherwise reloads through <paramref name="reload" />. The reloaded snapshot must pass the
+    ///     same exact-root validation before it is returned, so every caller fails closed (logging
+    ///     and throwing) when no current, complete, root-covering snapshot for exactly the required
+    ///     root set is available.
     /// </summary>
     public static async Task<OriginalArchiveIndex> LoadFreshUnderHeldGateAsync(
         OriginalArchiveIndex? snapshot,
@@ -7179,7 +7478,7 @@ internal static class ChapterMergeLibraryMutation
     )
     {
         string?[] rootArray = roots.ToArray();
-        if (IsVersionedAndCurrentCovering(snapshot, rootArray))
+        if (IsVersionedCurrentForExactRootSet(snapshot, rootArray))
         {
             return snapshot!;
         }
@@ -7193,6 +7492,25 @@ internal static class ChapterMergeLibraryMutation
             );
             throw new InvalidOperationException(
                 $"Refusing to {operation}: no complete fresh original archive index is available under the held library mutation gate."
+            );
+        }
+
+        if (
+            !LibraryMutationValidation.TryValidateVersionedSnapshotForExactRootReuse(
+                reloaded,
+                rootArray,
+                knownBatch: null,
+                out string? reloadFailureReason
+            )
+        )
+        {
+            logger.LogError(
+                "Refusing to {Operation}: no complete fresh original archive index for the exact required library root set is available under the held library mutation gate ({Reason}). All files were preserved.",
+                operation,
+                reloadFailureReason
+            );
+            throw new InvalidOperationException(
+                $"Refusing to {operation}: no complete fresh original archive index is available under the held library mutation gate ({reloadFailureReason})."
             );
         }
 

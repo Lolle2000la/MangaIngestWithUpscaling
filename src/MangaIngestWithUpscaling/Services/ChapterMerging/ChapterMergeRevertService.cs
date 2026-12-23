@@ -162,12 +162,37 @@ public class ChapterMergeRevertService(
             throw new InvalidOperationException(reason);
         }
 
+        string? upscaledMergedPathForStaging = ResolveUpscaledMergedPathForStaging(
+            chapter,
+            library
+        );
+
+        // Phase A (staging): pack every restored part archive into private sibling temps under
+        // the chapter write gate only. No library mutation gate is held, and no journal, backup
+        // or target is written before the under-gate validation in phase B.
+        StagedRevert staged;
+        {
+            var stagingGatePaths = new List<string> { mergedChapterPath };
+            if (upscaledMergedPathForStaging is not null)
+            {
+                stagingGatePaths.Add(upscaledMergedPathForStaging);
+            }
+
+            using IDisposable stageChapterLock =
+                await ChapterArchiveWriteGate.AcquireExclusiveAsync(
+                    stagingGatePaths,
+                    cancellationToken
+                );
+            staged = await StageRevertAsync(chapter, library, mergedChapterPath, cancellationToken);
+        }
+
+        using StagedRevert stagedWrite = staged;
+
         // Canonical lock order: acquire the library mutation gate for the owning library roots
         // before the chapter path gate. The session validates a versioned, current, root-covering
         // index under the held library gate (reloading through a fresh loader when the supplied
         // index is stale or pre-epoch) and publishes the mutation version while the library gate is
-        // still held on completion or partial failure. Nested restore/delete helpers share this
-        // held batch instead of re-acquiring the non-reentrant library gate.
+        // still held on completion or partial failure.
         string?[] libraryRoots = ChapterMergeLibraryMutation.Roots(library);
         LibraryMutationSession? acquiredRevertSession =
             await LibraryMutationSession.TryAcquireAsync(
@@ -193,7 +218,7 @@ public class ChapterMergeRevertService(
         if (acquiredRevertSession is null)
         {
             string reason =
-                $"Refusing to revert merged chapter {chapter.FileName}: no complete fresh original archive index is available under the library mutation gate. No files or database rows were changed.";
+                $"Refusing to revert merged chapter {chapter.FileName}: no complete fresh original archive index is available under the library mutation gate. No files were changed.";
             logger.LogError(reason);
             throw new InvalidOperationException(reason);
         }
@@ -201,259 +226,169 @@ public class ChapterMergeRevertService(
         await using LibraryMutationSession revertSession = acquiredRevertSession;
         protectedOriginals = revertSession.Index;
 
-        // Held from here until the restored parts are persisted: the parts are restored from that
-        // file and its part list is read below, so a merge appending pages between the read and the
-        // save would have them dropped with it. The merge takes the same key before it reads the
-        // chapter. The held library session keeps the library gate across the later boundary delete.
-        IDisposable? chapterLock = await ChapterArchiveWriteGate.AcquireAsync(
-            mergedChapterPath,
+        List<string> publishGatePaths = CollectPublishGatePaths(staged);
+        IDisposable? chapterLock = await ChapterArchiveWriteGate.AcquireExclusiveAsync(
+            publishGatePaths,
             cancellationToken
         );
-        IDisposable? chapterPermit = chapterLock is null
-            ? null
-            : ArchiveMutationPermit.CreateScope([mergedChapterPath]);
+        IDisposable? chapterPermit = ArchiveMutationPermit.CreateScope(publishGatePaths);
 
-        MergedChapterInfo? mergeInfo = null;
+        List<OriginalChapterPart> originalParts = staged.OrderedParts;
+        string seriesDirectory = staged.SeriesDirectory;
+        UpscaledRevertPreparation upscaledPreparation = staged.UpscaledPreparation;
+        string journalPath = staged.JournalPath;
+        ChapterMergeJournalRecord revertJournal = staged.Journal;
         List<Chapter> restoredChapterEntities = [];
-        int partCount = 0;
-        string? journalPath = null;
-        ChapterMergeJournalRecord? revertJournal = null;
+        int partCount = originalParts.Count;
         bool dbCommitted = false;
         bool saveAttempted = false;
         bool saveFailureHandled = false;
+        bool journalWritten = false;
+        UpscaledRevertOutcome? upscaledOutcome = null;
 
         try
         {
-            mergeInfo = await GetMergeInfoAsync(chapter, cancellationToken);
-            if (mergeInfo == null)
-            {
-                throw new InvalidOperationException(
-                    localizer["Error_NotAMergedChapter", chapter.FileName]
-                );
-            }
-
-            if (!File.Exists(mergedChapterPath))
-            {
-                throw new FileNotFoundException(
-                    localizer["Error_MergedChapterFileNotFound", mergedChapterPath]
-                );
-            }
-
             // If a partial upscaling repair task was scheduled for this merged chapter, cancel it now to avoid wasted work
             await CancelPendingRepairTaskForChapterAsync(chapter.Id, cancellationToken);
 
-            List<OriginalChapterPart>? rawOriginalParts = mergeInfo.OriginalParts;
-            if (rawOriginalParts == null || !rawOriginalParts.Any())
-            {
-                throw new InvalidOperationException(localizer["Error_InvalidMergeInfo"]);
-            }
-
-            bool guardedMerger = chapterPartMerger is IChapterPartMergerGuarded;
-            List<OriginalChapterPart> originalParts = await ValidateAndOrderOriginalPartsAsync(
-                mergedChapterPath,
-                rawOriginalParts,
-                guardedMerger,
-                cancellationToken
-            );
-            partCount = originalParts.Count;
-            logger.LogInformation(
-                "Reverting merged chapter {ChapterFile} to {PartCount} original parts",
-                chapter.FileName,
-                originalParts.Count
-            );
-
-            // Restore the parts next to the merged archive the row points at, so the restored rows
-            // and the bytes they describe stay in one directory.
-            string seriesDirectory = ChapterArchivePath.DirectoryIn(
-                chapter,
-                library.NotUpscaledLibraryPath
-            );
-
-            // Chapters of this manga with the restored filenames are removed by the same save
-            // (CleanupExistingChaptersAsync), so their rows do not protect those exact output paths.
-            HashSet<string> restoredFileNames = originalParts
-                .Select(part => part.FileName)
-                .ToHashSet(StringComparer.Ordinal);
-            List<int> replacedChapterIds = await dbContext
-                .Chapters.Where(c =>
-                    c.MangaId == chapter.MangaId && restoredFileNames.Contains(c.FileName)
-                )
-                .Select(c => c.Id)
-                .ToListAsync(cancellationToken);
-            OriginalArchiveIndex restoreGuardIndex =
-                replacedChapterIds.Count == 0
-                    ? protectedOriginals
-                    : protectedOriginals.WithEntries(
-                        protectedOriginals.Entries.Where(entry =>
-                            !replacedChapterIds.Contains(entry.ChapterId)
-                        )
-                    );
-
-            // Never write a restored part over a protected original (including an internal symlink
-            // resolving at another chapter's original).
-            GuardRestoreOutputPathsAgainstOriginals(
-                restoreGuardIndex,
-                chapter,
-                seriesDirectory,
-                originalParts,
-                library.NotUpscaledLibraryPath,
-                "Restored original chapter part"
-            );
-
-            MergePublishGuard restoreGuard = new(
-                library.NotUpscaledLibraryPath,
-                restoreGuardIndex,
-                OwnerChapterId: chapter.Id,
-                OperationTargetsOwnOriginal: false,
-                ReloadProtectedOriginals: ct =>
-                    OriginalArchiveIndex.LoadForLibraryAsync(dbContext, library, ct),
-                LibraryRoots: libraryRoots
-            );
-
-            UpscaledRevertPreparation upscaledPreparation = await PrepareUpscaledRevertAsync(
+            bool upscaledSoftPreserved = await ValidateStagedRevertUnderGateAsync(
                 chapter,
                 library,
+                revertSession,
+                staged,
                 originalParts,
                 cancellationToken
             );
-
-            // A base-in-place merge's base part has the merged archive's own filename. Reverting it
-            // must replace the merged archive with that restored part, so the consumed archive is
-            // first moved to a durable sibling backup recorded in the journal (used for rollback).
-            string? mergedArchiveBackupPath = IsPartAtMergedArchivePath(
-                seriesDirectory,
-                originalParts,
-                mergedChapterPath
-            )
-                ? NewArchiveBackupPath(mergedChapterPath)
-                : null;
-            string? upscaledMergedArchiveBackupPath = null;
-            if (
-                upscaledPreparation.Applies
-                && upscaledPreparation.UpscaledMergedPath is not null
-                && upscaledPreparation.UpscaledSeriesDirectory is not null
-                && IsPartAtMergedArchivePath(
-                    upscaledPreparation.UpscaledSeriesDirectory,
-                    upscaledPreparation.AvailableParts,
-                    upscaledPreparation.UpscaledMergedPath
-                )
-            )
+            if (upscaledSoftPreserved)
             {
-                upscaledMergedArchiveBackupPath = NewArchiveBackupPath(
-                    upscaledPreparation.UpscaledMergedPath
-                );
+                ApplyUpscaledSoftPreserve(staged, revertJournal);
             }
 
-            string mergedArchiveHash = await ContentHash.ComputeSha256HexAsync(
-                mergedChapterPath,
-                cancellationToken
-            );
-            string operationId = Guid.NewGuid().ToString("N");
-            journalPath = ChapterMergeJournal.GetJournalPath(mergedChapterPath, operationId);
-            revertJournal = BuildRevertJournalRecord(
-                chapter,
-                library,
-                mergedChapterPath,
-                operationId,
-                mergedArchiveHash,
-                originalParts,
-                seriesDirectory,
-                upscaledPreparation,
-                mergedArchiveBackupPath,
-                upscaledMergedArchiveBackupPath,
-                libraryRoots
-            );
-
-            // The journal write is the first destructive mutation of this revert attempt.
+            // The journal write is the first destructive mutation of this revert attempt. The
+            // under-gate validation above proved every staged fact, protected original and output
+            // snapshot unchanged, so a refusal leaves no journal, backup, target, DB or version change.
             revertSession.MarkMutationStarting();
             await ChapterMergeJournal.WriteAsync(journalPath, revertJournal, cancellationToken);
+            journalWritten = true;
+            AfterJournalWriteHookForTest.Value?.Invoke(journalPath);
+            cancellationToken.ThrowIfCancellationRequested();
 
-            // Restore the original parts through the library-gate/version-aware path so writes are
-            // validated against the fresh versioned index under the held library and chapter gates,
-            // marked before the first write and version-published while the library gate is held.
-            List<FoundChapter> restoredChapters;
-            if (chapterPartMerger is IChapterPartMergerGuarded guardedMergerInstance)
+            StagedRestoredPart? normalInPlace = staged.NormalParts.FirstOrDefault(part =>
+                part.HasStagedFile && part.InPlace
+            );
+            if (normalInPlace is not null)
             {
-                var recordForCallback = revertJournal;
-                string journalForCallback = journalPath;
-                string? mergedBackupPathForCallback = mergedArchiveBackupPath;
-                Func<
-                    RestoredChapterPartPublication,
-                    string,
-                    CancellationToken,
-                    Task
-                >? prepareNormalReplacement = mergedBackupPathForCallback is null
-                    ? null
-                    : (publication, stagedPartPath, ct) =>
-                        PrepareInPlaceArchiveReplacementAsync(
-                            journalForCallback,
-                            recordForCallback,
-                            recordForCallback.Revert!,
-                            isUpscaled: false,
-                            mergedChapterPath,
-                            mergedBackupPathForCallback,
-                            publication,
-                            stagedPartPath,
-                            ct
-                        );
-                restoredChapters = await guardedMergerInstance.RestoreChapterPartsAsync(
-                    mergedChapterPath,
-                    originalParts,
-                    seriesDirectory,
-                    cancellationToken,
-                    restoreGuard,
-                    revertSession.Batch,
-                    restoreGuardIndex,
-                    (publication, ct) =>
-                        RecordPublishedPartAsync(
-                            journalForCallback,
-                            recordForCallback,
-                            recordForCallback.Revert!.RestoredParts,
-                            publication,
-                            ct
-                        ),
-                    prepareNormalReplacement
-                );
-                protectedOriginals = await ReloadProtectedOriginalsAsync(
-                    library,
-                    chapter.FileName,
-                    cancellationToken,
-                    revertSession.Batch
-                )
+                string backupPath = staged.MergedArchiveBackupPath
                     ?? throw new InvalidOperationException(
-                        $"Refusing to finish reverting {chapter.FileName}: no complete fresh original archive index is available under the held library mutation gate."
+                        $"Refusing to replace merged archive '{staged.MergedArchivePath}': no replacement backup path was prepared."
                     );
-            }
-            else
-            {
-                restoredChapters = await chapterPartMerger.RestoreChapterPartsAsync(
-                    mergedChapterPath,
-                    originalParts,
-                    seriesDirectory,
-                    cancellationToken
-                );
-                await SyncPublishedPartsFromDiskAsync(
+                await PrepareInPlaceArchiveReplacementAsync(
                     journalPath,
                     revertJournal,
-                    revertJournal.Revert!.RestoredParts,
-                    restoredChapters.Select(rc => Path.Combine(seriesDirectory, rc.FileName)),
+                    revertJournal.Revert!,
+                    isUpscaled: false,
+                    staged.MergedArchivePath,
+                    backupPath,
+                    new RestoredChapterPartPublication(
+                        normalInPlace.FileName,
+                        normalInPlace.FinalPath,
+                        normalInPlace.ContentHash
+                    ),
+                    normalInPlace.StagedTempPath,
                     cancellationToken
                 );
             }
 
-            UpscaledRevertOutcome upscaledOutcome = await RestoreUpscaledPartsPreCommitAsync(
-                chapter,
-                library,
-                libraryRoots,
-                revertSession,
+            await TransitionJournalPhaseAsync(
                 journalPath,
                 revertJournal,
-                upscaledPreparation,
-                upscaledMergedArchiveBackupPath,
-                protectedOriginals,
-                restoredChapters.Select(rc => Path.Combine(seriesDirectory, rc.FileName)),
+                ChapterMergeJournalPhase.TargetBackedUp,
                 cancellationToken
             );
+
+            foreach (
+                StagedRestoredPart part in staged.NormalParts.Where(part =>
+                    part.HasStagedFile && !part.InPlace
+                )
+            )
+            {
+                await CommitStagedRestoredPartAsync(
+                    part,
+                    "restored chapter part",
+                    cancellationToken
+                );
+            }
+
+            if (normalInPlace is not null && normalInPlace.HasStagedFile)
+            {
+                await CommitStagedRestoredPartAsync(
+                    normalInPlace,
+                    "restored chapter part",
+                    cancellationToken
+                );
+            }
+
+            if (!upscaledSoftPreserved && staged.UpscaledParts.Count > 0)
+            {
+                StagedRestoredPart? upscaledInPlace = staged.UpscaledParts.FirstOrDefault(part =>
+                    part.HasStagedFile && part.InPlace
+                );
+                if (upscaledInPlace is not null)
+                {
+                    string upscaledBackupPath = staged.UpscaledMergedArchiveBackupPath
+                        ?? throw new InvalidOperationException(
+                            $"Refusing to replace upscaled merged archive '{staged.UpscaledMergedPath}': no replacement backup path was prepared."
+                        );
+                    await PrepareInPlaceArchiveReplacementAsync(
+                        journalPath,
+                        revertJournal,
+                        revertJournal.Revert!,
+                        isUpscaled: true,
+                        staged.UpscaledMergedPath!,
+                        upscaledBackupPath,
+                        new RestoredChapterPartPublication(
+                            upscaledInPlace.FileName,
+                            upscaledInPlace.FinalPath,
+                            upscaledInPlace.ContentHash
+                        ),
+                        upscaledInPlace.StagedTempPath,
+                        cancellationToken
+                    );
+                }
+
+                foreach (
+                    StagedRestoredPart part in staged.UpscaledParts.Where(part =>
+                        part.HasStagedFile && !part.InPlace
+                    )
+                )
+                {
+                    await CommitStagedRestoredPartAsync(
+                        part,
+                        "restored upscaled chapter part",
+                        cancellationToken
+                    );
+                }
+
+                if (upscaledInPlace is not null && upscaledInPlace.HasStagedFile)
+                {
+                    await CommitStagedRestoredPartAsync(
+                        upscaledInPlace,
+                        "restored upscaled chapter part",
+                        cancellationToken
+                    );
+                }
+            }
+
+            await TransitionJournalPhaseAsync(
+                journalPath,
+                revertJournal,
+                ChapterMergeJournalPhase.Published,
+                cancellationToken
+            );
+            AfterPublishHookForTest.Value?.Invoke(journalPath);
+            cancellationToken.ThrowIfCancellationRequested();
+
+            upscaledOutcome = BuildUpscaledRevertOutcome(staged, upscaledSoftPreserved);
 
             // Write upscaler.json to the restored upscaled parts BEFORE recording their final
             // content hashes (the journal hashes and any in-place restore hash), so the persisted
@@ -484,6 +419,10 @@ public class ChapterMergeRevertService(
             {
                 await WriteJournalRecordAsync(journalPath, revertJournal, cancellationToken);
             }
+
+            List<FoundChapter> restoredChapters = staged
+                .NormalParts.Select(part => part.Chapter)
+                .ToList();
 
             // Clean up any existing chapters with the same filenames to avoid constraint violations.
             // The removals are persisted in the same SaveChangesAsync as the restored rows.
@@ -630,7 +569,8 @@ public class ChapterMergeRevertService(
         catch (Exception ex)
         {
             if (
-                revertJournal is not null
+                journalWritten
+                && revertJournal is not null
                 && journalPath is not null
                 && !dbCommitted
                 && !saveFailureHandled
@@ -708,10 +648,1097 @@ public class ChapterMergeRevertService(
         return restoredChapterEntities;
     }
 
+    private static readonly AsyncLocal<Action<RevertStagingContext>?> AfterStagingHookForTest =
+        new();
+    private static readonly AsyncLocal<Action<string>?> AfterJournalWriteHookForTest = new();
+    private static readonly AsyncLocal<Action<string>?> AfterPublishHookForTest = new();
+
+    internal static IDisposable BeginAfterStagingHookForTest(Action<RevertStagingContext> hook)
+    {
+        ArgumentNullException.ThrowIfNull(hook);
+        Action<RevertStagingContext>? previous = AfterStagingHookForTest.Value;
+        AfterStagingHookForTest.Value = hook;
+        return new HookScope(() => AfterStagingHookForTest.Value = previous);
+    }
+
+    internal static IDisposable BeginAfterJournalWriteHookForTest(Action<string> hook)
+    {
+        ArgumentNullException.ThrowIfNull(hook);
+        Action<string>? previous = AfterJournalWriteHookForTest.Value;
+        AfterJournalWriteHookForTest.Value = hook;
+        return new HookScope(() => AfterJournalWriteHookForTest.Value = previous);
+    }
+
+    internal static IDisposable BeginAfterPublishHookForTest(Action<string> hook)
+    {
+        ArgumentNullException.ThrowIfNull(hook);
+        Action<string>? previous = AfterPublishHookForTest.Value;
+        AfterPublishHookForTest.Value = hook;
+        return new HookScope(() => AfterPublishHookForTest.Value = previous);
+    }
+
+    private sealed class HookScope(Action restore) : IDisposable
+    {
+        private Action? _restore = restore;
+
+        public void Dispose() => Interlocked.Exchange(ref _restore, null)?.Invoke();
+    }
+
+    internal sealed record RevertStagingContext(
+        string OperationId,
+        string MergedArchivePath,
+        string? UpscaledMergedArchivePath,
+        IReadOnlyList<string> NormalOutputPaths,
+        IReadOnlyList<string> UpscaledOutputPaths,
+        IReadOnlyList<string> StagedTempPaths
+    );
+
+    private sealed record RevertFileSnapshot(
+        bool Exists,
+        bool IsSymlink,
+        string? LinkTarget,
+        string? ContentHash
+    );
+
+    private sealed record PlannedRestoredPart(
+        OriginalChapterPart Part,
+        string FinalPath,
+        RevertFileSnapshot Snapshot,
+        bool InPlace
+    );
+
+    private sealed class StagedRestoredPart
+    {
+        public required OriginalChapterPart OriginalPart { get; init; }
+        public required string FileName { get; init; }
+        public required string FinalPath { get; init; }
+        public required string StagedTempPath { get; init; }
+        public required string ContentHash { get; init; }
+        public required bool InPlace { get; init; }
+        public required bool OutputPreExisted { get; init; }
+        public required bool HasStagedFile { get; init; }
+        public required FoundChapter Chapter { get; init; }
+    }
+
+    private sealed class StagedRevert : IDisposable
+    {
+        private int _disposed;
+
+        public required string OperationId { get; init; }
+        public required string MergedArchivePath { get; init; }
+        public required RevertFileSnapshot MergedSnapshot { get; init; }
+        public required string SeriesDirectory { get; init; }
+        public required List<OriginalChapterPart> OrderedParts { get; init; }
+        public required UpscaledRevertPreparation UpscaledPreparation { get; init; }
+        public required string? UpscaledMergedPath { get; init; }
+        public required string? UpscaledRoot { get; init; }
+        public required string? UpscaledSeriesDirectory { get; init; }
+        public required List<StagedRestoredPart> NormalParts { get; init; }
+        public required List<StagedRestoredPart> UpscaledParts { get; init; }
+        public required Dictionary<string, RevertFileSnapshot> OutputSnapshots { get; init; }
+        public required Dictionary<string, RevertFileSnapshot> BackupSnapshots { get; init; }
+        public required string? MergedArchiveBackupPath { get; init; }
+        public required string? UpscaledMergedArchiveBackupPath { get; init; }
+        public required string JournalPath { get; init; }
+        public required ChapterMergeJournalRecord Journal { get; init; }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
+
+            foreach (
+                StagedRestoredPart part in NormalParts
+                    .Concat(UpscaledParts)
+                    .Where(part => part.HasStagedFile)
+            )
+            {
+                TryDeleteStagingTempFile(part.StagedTempPath);
+            }
+        }
+    }
+
+    private static StringComparer PathComparer =>
+        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+
+    private static string? ResolveUpscaledMergedPathForStaging(Chapter chapter, Library library)
+    {
+        if (
+            !chapter.IsUpscaled
+            || chapter.UpscalerProfile == null
+            || string.IsNullOrWhiteSpace(library.UpscaledLibraryPath)
+        )
+        {
+            return null;
+        }
+
+        if (
+            !ChapterArchivePath.TryResolveForMutation(
+                chapter,
+                library.UpscaledLibraryPath,
+                out string upscaledMergedPath,
+                out string upscaledPathError
+            )
+        )
+        {
+            throw new InvalidOperationException(
+                $"Refusing to restore upscaled chapter parts: {upscaledPathError}. No files or database rows were changed."
+            );
+        }
+
+        return upscaledMergedPath;
+    }
+
+    private string ValidateStagingOutputDirectory(
+        string directory,
+        string libraryRoot,
+        string label
+    )
+    {
+        if (
+            string.IsNullOrWhiteSpace(directory)
+            || !Path.IsPathRooted(directory)
+            || !PhysicalPathResolver.TryNormalizeFullPath(directory, out string normalized)
+            || !Directory.Exists(normalized)
+        )
+        {
+            throw new InvalidOperationException(
+                $"Refusing to {label}: the output directory '{directory}' is empty, not absolute, invalid or missing. No files were changed."
+            );
+        }
+
+        if (!ArchiveFileSafety.IsStrictlyUnderDirectory(normalized, libraryRoot))
+        {
+            throw new InvalidOperationException(
+                $"Refusing to {label} into '{normalized}': the output directory is not strictly inside the library root '{libraryRoot}'. No files were changed."
+            );
+        }
+
+        return normalized;
+    }
+
+    private async Task<StagedRevert> StageRevertAsync(
+        Chapter chapter,
+        Library library,
+        string mergedChapterPath,
+        CancellationToken cancellationToken
+    )
+    {
+        MergedChapterInfo? mergeInfo = await GetMergeInfoAsync(chapter, cancellationToken);
+        if (mergeInfo == null)
+        {
+            throw new InvalidOperationException(
+                localizer["Error_NotAMergedChapter", chapter.FileName]
+            );
+        }
+
+        if (!File.Exists(mergedChapterPath))
+        {
+            throw new FileNotFoundException(
+                localizer["Error_MergedChapterFileNotFound", mergedChapterPath]
+            );
+        }
+
+        List<OriginalChapterPart>? rawOriginalParts = mergeInfo.OriginalParts;
+        if (rawOriginalParts == null || !rawOriginalParts.Any())
+        {
+            throw new InvalidOperationException(localizer["Error_InvalidMergeInfo"]);
+        }
+
+        List<OriginalChapterPart> originalParts = await ValidateAndOrderOriginalPartsAsync(
+            mergedChapterPath,
+            rawOriginalParts,
+            cancellationToken
+        );
+
+        string seriesDirectory = ValidateStagingOutputDirectory(
+            ChapterArchivePath.DirectoryIn(chapter, library.NotUpscaledLibraryPath),
+            library.NotUpscaledLibraryPath,
+            "restore chapter parts"
+        );
+
+        UpscaledRevertPreparation upscaledPreparation = await PrepareUpscaledRevertAsync(
+            chapter,
+            library,
+            originalParts,
+            cancellationToken
+        );
+
+        RevertFileSnapshot mergedSnapshot = await CaptureFileSnapshotAsync(
+            mergedChapterPath,
+            cancellationToken
+        );
+        if (mergedSnapshot.ContentHash is null)
+        {
+            throw new IOException(
+                $"Refusing to revert merged chapter '{mergedChapterPath}': the merged archive could not be read."
+            );
+        }
+
+        var normalPlans = new List<PlannedRestoredPart>(originalParts.Count);
+        foreach (OriginalChapterPart part in originalParts)
+        {
+            string finalPath = Path.GetFullPath(Path.Combine(seriesDirectory, part.FileName));
+            bool inPlace = ArchiveFileSafety.IsProvenSameEntry(finalPath, mergedChapterPath);
+            RevertFileSnapshot snapshot = await CaptureFileSnapshotAsync(
+                finalPath,
+                cancellationToken
+            );
+            normalPlans.Add(new PlannedRestoredPart(part, finalPath, snapshot, inPlace));
+        }
+
+        string? upscaledRoot = upscaledPreparation.Applies
+            ? upscaledPreparation.UpscaledRoot
+            : null;
+        string? upscaledMergedPath = upscaledPreparation.Applies
+            ? upscaledPreparation.UpscaledMergedPath
+            : null;
+        bool stagesUpscaledParts =
+            upscaledPreparation.Applies
+            && upscaledPreparation.UpscaledMergedExists
+            && upscaledPreparation.AvailableParts.Count > 0
+            && upscaledPreparation.UpscaledSeriesDirectory is not null
+            && upscaledRoot is not null
+            && upscaledMergedPath is not null;
+        string? upscaledSeriesDirectory = stagesUpscaledParts
+            ? ValidateStagingOutputDirectory(
+                upscaledPreparation.UpscaledSeriesDirectory!,
+                upscaledRoot!,
+                "restore upscaled chapter parts"
+            )
+            : null;
+
+        var upscaledPlans = new List<PlannedRestoredPart>();
+        if (stagesUpscaledParts)
+        {
+            foreach (OriginalChapterPart part in upscaledPreparation.AvailableParts)
+            {
+                string finalPath = Path.GetFullPath(
+                    Path.Combine(upscaledSeriesDirectory!, part.FileName)
+                );
+                bool inPlace = ArchiveFileSafety.IsProvenSameEntry(finalPath, upscaledMergedPath!);
+                RevertFileSnapshot snapshot = await CaptureFileSnapshotAsync(
+                    finalPath,
+                    cancellationToken
+                );
+                upscaledPlans.Add(new PlannedRestoredPart(part, finalPath, snapshot, inPlace));
+            }
+        }
+
+        string operationId = Guid.NewGuid().ToString("N");
+        string journalPath = ChapterMergeJournal.GetJournalPath(mergedChapterPath, operationId);
+        var createdTempPaths = new List<string>();
+        var createdStagingDirectories = new List<string>();
+        // Confine staging-directory tracking and cleanup to the library's configured normal and
+        // upscaled roots so a staging failure can never record or remove a root/ancestor.
+        string?[] allowedStagingRoots =
+        [
+            library.NotUpscaledLibraryPath,
+            library.UpscaledLibraryPath,
+        ];
+
+        try
+        {
+            string normalStagingDirectory = Path.Combine(
+                seriesDirectory,
+                $".miwu-revert-stage-{operationId}"
+            );
+            if (PathEntryExists(normalStagingDirectory))
+            {
+                throw new IOException(
+                    $"Refusing to restore chapter parts: the staging directory '{normalStagingDirectory}' already exists."
+                );
+            }
+
+            ChapterMergeStagingDirectories.CreateDirectoryTracked(
+                normalStagingDirectory,
+                createdStagingDirectories,
+                allowedStagingRoots
+            );
+            List<FoundChapter> stagedNormal = await chapterPartMerger.RestoreChapterPartsAsync(
+                mergedChapterPath,
+                originalParts,
+                normalStagingDirectory,
+                cancellationToken
+            ) ?? [];
+            List<StagedRestoredPart> normalParts = await MoveStagedRestoredPartsAsync(
+                stagedNormal,
+                normalPlans,
+                normalStagingDirectory,
+                seriesDirectory,
+                createdTempPaths,
+                cancellationToken
+            );
+
+            var upscaledParts = new List<StagedRestoredPart>();
+            if (
+                upscaledPlans.Count > 0
+                && upscaledSeriesDirectory is not null
+                && upscaledMergedPath is not null
+            )
+            {
+                string upscaledStagingDirectory = Path.Combine(
+                    upscaledSeriesDirectory,
+                    $".miwu-revert-stage-{operationId}-u"
+                );
+                if (PathEntryExists(upscaledStagingDirectory))
+                {
+                    throw new IOException(
+                        $"Refusing to restore upscaled chapter parts: the staging directory '{upscaledStagingDirectory}' already exists."
+                    );
+                }
+
+                ChapterMergeStagingDirectories.CreateDirectoryTracked(
+                    upscaledStagingDirectory,
+                    createdStagingDirectories,
+                    allowedStagingRoots
+                );
+                List<FoundChapter> stagedUpscaled =
+                    await chapterPartMerger.RestoreChapterPartsAsync(
+                        upscaledMergedPath,
+                        upscaledPreparation.AvailableParts,
+                        upscaledStagingDirectory,
+                        cancellationToken
+                    ) ?? [];
+                upscaledParts = await MoveStagedRestoredPartsAsync(
+                    stagedUpscaled,
+                    upscaledPlans,
+                    upscaledStagingDirectory,
+                    upscaledSeriesDirectory,
+                    createdTempPaths,
+                    cancellationToken
+                );
+            }
+
+            string? normalBackupPath = normalParts.Any(part => part.InPlace)
+                ? NewArchiveBackupPath(mergedChapterPath)
+                : null;
+            string? upscaledBackupPath =
+                upscaledParts.Any(part => part.InPlace) && upscaledMergedPath is not null
+                    ? NewArchiveBackupPath(upscaledMergedPath)
+                    : null;
+
+            var backupSnapshots = new Dictionary<string, RevertFileSnapshot>(PathComparer);
+            if (normalBackupPath is not null)
+            {
+                backupSnapshots[normalBackupPath] = await CaptureFileSnapshotAsync(
+                    normalBackupPath,
+                    cancellationToken
+                );
+            }
+
+            if (upscaledBackupPath is not null)
+            {
+                backupSnapshots[upscaledBackupPath] = await CaptureFileSnapshotAsync(
+                    upscaledBackupPath,
+                    cancellationToken
+                );
+            }
+
+            var outputSnapshots = new Dictionary<string, RevertFileSnapshot>(PathComparer);
+            foreach (PlannedRestoredPart plan in normalPlans)
+            {
+                outputSnapshots[plan.FinalPath] = plan.Snapshot;
+            }
+
+            foreach (PlannedRestoredPart plan in upscaledPlans)
+            {
+                outputSnapshots[plan.FinalPath] = plan.Snapshot;
+            }
+
+            var stagingContext = new RevertStagingContext(
+                operationId,
+                mergedChapterPath,
+                upscaledMergedPath,
+                normalPlans.Select(plan => plan.FinalPath).ToList(),
+                upscaledPlans.Select(plan => plan.FinalPath).ToList(),
+                normalParts.Concat(upscaledParts).Select(part => part.StagedTempPath).ToList()
+            );
+            cancellationToken.ThrowIfCancellationRequested();
+            AfterStagingHookForTest.Value?.Invoke(stagingContext);
+            cancellationToken.ThrowIfCancellationRequested();
+
+            ChapterMergeJournalRecord journal = BuildRevertJournalRecord(
+                chapter,
+                library,
+                mergedChapterPath,
+                operationId,
+                mergedSnapshot.ContentHash,
+                originalParts,
+                seriesDirectory,
+                upscaledPreparation,
+                normalParts,
+                upscaledParts,
+                normalBackupPath,
+                upscaledBackupPath
+            );
+
+            return new StagedRevert
+            {
+                OperationId = operationId,
+                MergedArchivePath = mergedChapterPath,
+                MergedSnapshot = mergedSnapshot,
+                SeriesDirectory = seriesDirectory,
+                OrderedParts = originalParts,
+                UpscaledPreparation = upscaledPreparation,
+                UpscaledMergedPath = upscaledMergedPath,
+                UpscaledRoot = upscaledRoot,
+                UpscaledSeriesDirectory = upscaledSeriesDirectory,
+                NormalParts = normalParts,
+                UpscaledParts = upscaledParts,
+                OutputSnapshots = outputSnapshots,
+                BackupSnapshots = backupSnapshots,
+                MergedArchiveBackupPath = normalBackupPath,
+                UpscaledMergedArchiveBackupPath = upscaledBackupPath,
+                JournalPath = journalPath,
+                Journal = journal,
+            };
+        }
+        catch
+        {
+            foreach (string tempPath in createdTempPaths)
+            {
+                TryDeleteStagingTempFile(tempPath);
+            }
+
+            throw;
+        }
+        finally
+        {
+            ChapterMergeStagingDirectories.TryRemoveCreatedEmptyDirectories(
+                createdStagingDirectories,
+                logger,
+                allowedStagingRoots
+            );
+        }
+    }
+
+    private async Task<List<StagedRestoredPart>> MoveStagedRestoredPartsAsync(
+        IReadOnlyList<FoundChapter> restoredChapters,
+        IReadOnlyList<PlannedRestoredPart> plans,
+        string stagingDirectory,
+        string outputDirectory,
+        List<string> createdTempPaths,
+        CancellationToken cancellationToken
+    )
+    {
+        var planByFileName = plans.ToDictionary(
+            plan => plan.Part.FileName,
+            plan => plan,
+            PathComparer
+        );
+        var stagedParts = new List<StagedRestoredPart>(restoredChapters.Count);
+        foreach (FoundChapter restored in restoredChapters)
+        {
+            if (!planByFileName.TryGetValue(restored.FileName, out PlannedRestoredPart? plan))
+            {
+                throw new InvalidOperationException(
+                    $"Restored chapter part '{restored.FileName}' does not correspond to a recorded original part."
+                );
+            }
+
+            string stagedFilePath = Path.Combine(stagingDirectory, restored.FileName);
+            if (!File.Exists(stagedFilePath))
+            {
+                throw new IOException(
+                    $"The staged restored chapter part '{stagedFilePath}' was not created."
+                );
+            }
+
+            string stagedTempPath = TempSiblingPath.For(plan.FinalPath, "restore");
+            if (PathEntryExists(stagedTempPath))
+            {
+                throw new IOException(
+                    $"Refusing to restore chapter part '{plan.FinalPath}': the staging path '{stagedTempPath}' already exists."
+                );
+            }
+
+            File.Move(stagedFilePath, stagedTempPath, overwrite: false);
+            createdTempPaths.Add(stagedTempPath);
+            string contentHash = await ContentHash.ComputeSha256HexAsync(
+                stagedTempPath,
+                cancellationToken
+            );
+            stagedParts.Add(
+                new StagedRestoredPart
+                {
+                    OriginalPart = plan.Part,
+                    FileName = restored.FileName,
+                    FinalPath = plan.FinalPath,
+                    StagedTempPath = stagedTempPath,
+                    ContentHash = contentHash,
+                    InPlace = plan.InPlace,
+                    OutputPreExisted = plan.Snapshot.Exists,
+                    HasStagedFile = true,
+                    Chapter = new FoundChapter(
+                        restored.FileName,
+                        Path.GetRelativePath(outputDirectory, plan.FinalPath),
+                        restored.StorageType,
+                        restored.Metadata
+                    ),
+                }
+            );
+        }
+
+        return stagedParts;
+    }
+
+    private async Task<bool> ValidateStagedRevertUnderGateAsync(
+        Chapter chapter,
+        Library library,
+        LibraryMutationSession revertSession,
+        StagedRevert staged,
+        List<OriginalChapterPart> originalParts,
+        CancellationToken cancellationToken
+    )
+    {
+        string?[] libraryRoots = ChapterMergeLibraryMutation.Roots(library);
+        OriginalArchiveIndex protectedOriginals = revertSession.Index;
+        if (
+            !protectedOriginals.IsComplete
+            || protectedOriginals.IsStale
+            || !ChapterMergeLibraryMutation.IsVersionedAndCurrentCovering(
+                protectedOriginals,
+                libraryRoots,
+                revertSession.Batch
+            )
+        )
+        {
+            throw new InvalidOperationException(
+                $"Refusing to revert merged chapter {chapter.FileName}: the protected-original archive index is incomplete, stale or pre-epoch. No files or database rows were changed."
+            );
+        }
+
+        HashSet<string> restoredFileNames = originalParts
+            .Select(part => part.FileName)
+            .ToHashSet(StringComparer.Ordinal);
+        List<int> replacedChapterIds = await dbContext
+            .Chapters.Where(c =>
+                c.MangaId == chapter.MangaId && restoredFileNames.Contains(c.FileName)
+            )
+            .Select(c => c.Id)
+            .ToListAsync(cancellationToken);
+        OriginalArchiveIndex restoreGuardIndex = protectedOriginals;
+        if (replacedChapterIds.Count > 0)
+        {
+            OriginalArchiveIndex? deltaIndex = protectedOriginals;
+            foreach (int replacedChapterId in replacedChapterIds)
+            {
+                deltaIndex = deltaIndex?.TryReplaceChapterEntries(replacedChapterId, []);
+                if (deltaIndex is null)
+                {
+                    break;
+                }
+            }
+
+            restoreGuardIndex = deltaIndex
+                ?? throw new InvalidOperationException(
+                    $"Refusing to revert merged chapter {chapter.FileName}: the replaced chapters' original archive entries could not be dropped from the held-gate index snapshot. The revert was aborted before any part was restored."
+                );
+        }
+
+        await VerifySnapshotUnchangedAsync(
+            staged.MergedArchivePath,
+            staged.MergedSnapshot,
+            "merged archive",
+            chapter.FileName,
+            cancellationToken
+        );
+
+        UpscaledRevertPreparation currentUpscaled = await PrepareUpscaledRevertAsync(
+            chapter,
+            library,
+            originalParts,
+            cancellationToken
+        );
+        if (!UpscaledPreparationMatches(staged.UpscaledPreparation, currentUpscaled))
+        {
+            throw new InvalidOperationException(
+                $"Refusing to revert merged chapter '{chapter.FileName}': the upscaled merged archive or restored upscaled targets changed after staging. No files or database rows were changed."
+            );
+        }
+
+        foreach (KeyValuePair<string, RevertFileSnapshot> output in staged.OutputSnapshots)
+        {
+            await VerifySnapshotUnchangedAsync(
+                output.Key,
+                output.Value,
+                "restored part output",
+                chapter.FileName,
+                cancellationToken
+            );
+        }
+
+        foreach (
+            StagedRestoredPart part in staged
+                .NormalParts.Concat(staged.UpscaledParts)
+                .Where(part => part.HasStagedFile)
+        )
+        {
+            RevertFileSnapshot tempSnapshot = await CaptureFileSnapshotAsync(
+                part.StagedTempPath,
+                cancellationToken
+            );
+            if (
+                !tempSnapshot.Exists
+                || tempSnapshot.IsSymlink
+                || !ContentHash.Matches(part.ContentHash, tempSnapshot.ContentHash)
+            )
+            {
+                throw new InvalidOperationException(
+                    $"Refusing to revert merged chapter '{chapter.FileName}': staged restored part '{part.StagedTempPath}' changed after staging. No files or database rows were changed."
+                );
+            }
+        }
+
+        foreach (KeyValuePair<string, RevertFileSnapshot> backup in staged.BackupSnapshots)
+        {
+            RevertFileSnapshot backupSnapshot = await CaptureFileSnapshotAsync(
+                backup.Key,
+                cancellationToken
+            );
+            if (backupSnapshot.Exists)
+            {
+                throw new InvalidOperationException(
+                    $"Refusing to replace merged archive '{staged.MergedArchivePath}': the backup path '{backup.Key}' already exists. No files or database rows were changed."
+                );
+            }
+        }
+
+        // Never write a restored part over a protected original (including an internal symlink
+        // resolving at another chapter's original).
+        GuardRestoreOutputPathsAgainstOriginals(
+            restoreGuardIndex,
+            chapter,
+            staged.SeriesDirectory,
+            originalParts,
+            library.NotUpscaledLibraryPath,
+            "Restored original chapter part"
+        );
+
+        foreach (
+            StagedRestoredPart part in staged.NormalParts.Where(part =>
+                part.HasStagedFile && !part.InPlace
+            )
+        )
+        {
+            if (PathEntryExists(part.FinalPath))
+            {
+                throw new IOException(
+                    $"Refusing to restore chapter part '{part.FinalPath}': the path already exists and will not be overwritten."
+                );
+            }
+        }
+
+        bool upscaledSoftPreserved = false;
+        UpscaledRevertPreparation upscaled = staged.UpscaledPreparation;
+        if (
+            upscaled.Applies
+            && upscaled.UpscaledMergedExists
+            && upscaled.AvailableParts.Count > 0
+            && upscaled.UpscaledRoot is not null
+            && staged.UpscaledSeriesDirectory is not null
+            && staged.UpscaledMergedPath is not null
+        )
+        {
+            IReadOnlyList<string> pendingNormalPaths = staged
+                .NormalParts.Select(part => part.FinalPath)
+                .ToList();
+            OriginalArchiveIndex upscaledGuardIndex = protectedOriginals.TryAddChapterPaths(
+                chapter.Id,
+                pendingNormalPaths
+            )
+                ?? throw new InvalidOperationException(
+                    $"Refusing to restore upscaled parts for merged chapter {chapter.FileName}: a pending restored part path could not be made visible to the protected-original guard. The revert was aborted before any upscaled part was written."
+                );
+            try
+            {
+                GuardRestoreOutputPathsAgainstOriginals(
+                    upscaledGuardIndex,
+                    chapter,
+                    staged.UpscaledSeriesDirectory,
+                    upscaled.AvailableParts,
+                    upscaled.UpscaledRoot,
+                    "Restored upscaled chapter part"
+                );
+
+                foreach (
+                    StagedRestoredPart part in staged.UpscaledParts.Where(part =>
+                        part.HasStagedFile && !part.InPlace
+                    )
+                )
+                {
+                    if (PathEntryExists(part.FinalPath))
+                    {
+                        throw new IOException(
+                            $"Refusing to restore chapter part '{part.FinalPath}': the path already exists and will not be overwritten."
+                        );
+                    }
+                }
+            }
+            catch (InvalidOperationException ex) when (IsUpscaledSoftPreserveConflict(ex))
+            {
+                logger.LogWarning(
+                    ex,
+                    "Preserving merged upscaled archive {MergedFile} while reverting {ChapterFile}: restored upscaled part conflicts with a protected original.",
+                    staged.UpscaledMergedPath,
+                    chapter.FileName
+                );
+                upscaledSoftPreserved = true;
+            }
+        }
+
+        return upscaledSoftPreserved;
+    }
+
+    private static bool IsUpscaledSoftPreserveConflict(InvalidOperationException ex) =>
+        ex.Message.Contains("protected original", StringComparison.OrdinalIgnoreCase)
+        || ex.Message.Contains(
+            "not strictly inside the library root",
+            StringComparison.OrdinalIgnoreCase
+        )
+        || ex.Message.Contains("symbolic link", StringComparison.OrdinalIgnoreCase)
+        || ex.Message.Contains("alias", StringComparison.OrdinalIgnoreCase);
+
+    private static bool UpscaledPreparationMatches(
+        UpscaledRevertPreparation expected,
+        UpscaledRevertPreparation actual
+    ) =>
+        expected.Applies == actual.Applies
+        && (
+            !expected.Applies
+            || (
+                string.Equals(expected.UpscaledRoot, actual.UpscaledRoot, PathComparison)
+                && string.Equals(
+                    expected.UpscaledSeriesDirectory,
+                    actual.UpscaledSeriesDirectory,
+                    PathComparison
+                )
+                && string.Equals(
+                    expected.UpscaledMergedPath,
+                    actual.UpscaledMergedPath,
+                    PathComparison
+                )
+                && string.Equals(
+                    expected.UpscaledMergedHash,
+                    actual.UpscaledMergedHash,
+                    StringComparison.Ordinal
+                )
+                && expected.UpscaledMergedExists == actual.UpscaledMergedExists
+                && PartSequencesEqual(expected.AvailableParts, actual.AvailableParts)
+                && PartSequencesEqual(expected.MissingParts, actual.MissingParts)
+                && PathSequencesEqual(
+                    expected.ExistingIndividualPartPaths,
+                    actual.ExistingIndividualPartPaths
+                )
+            )
+        );
+
+    private static bool PartSequencesEqual(
+        IReadOnlyList<OriginalChapterPart> left,
+        IReadOnlyList<OriginalChapterPart> right
+    )
+    {
+        if (left.Count != right.Count)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < left.Count; i++)
+        {
+            if (!string.Equals(left[i].FileName, right[i].FileName, PathComparison))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool PathSequencesEqual(IReadOnlyList<string> left, IReadOnlyList<string> right)
+    {
+        if (left.Count != right.Count)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < left.Count; i++)
+        {
+            if (!string.Equals(left[i], right[i], PathComparison))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static async Task<RevertFileSnapshot> CaptureFileSnapshotAsync(
+        string path,
+        CancellationToken cancellationToken
+    )
+    {
+        bool isSymlink = false;
+        string? linkTarget = null;
+        bool exists;
+        try
+        {
+            var info = new FileInfo(path);
+            linkTarget = info.LinkTarget;
+            isSymlink = linkTarget is not null;
+            exists = File.Exists(path) || Directory.Exists(path) || isSymlink;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return new RevertFileSnapshot(true, false, null, null);
+        }
+
+        string? hash = null;
+        if (File.Exists(path))
+        {
+            try
+            {
+                hash = await ContentHash.ComputeSha256HexAsync(path, cancellationToken);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // A broken or concurrently removed symlink still has a presence/link snapshot;
+                // the under-gate validation rechecks it and refuses if it changed.
+                hash = null;
+            }
+        }
+
+        return new RevertFileSnapshot(exists, isSymlink, linkTarget, hash);
+    }
+
+    private static async Task VerifySnapshotUnchangedAsync(
+        string path,
+        RevertFileSnapshot expected,
+        string label,
+        string chapterFileName,
+        CancellationToken cancellationToken
+    )
+    {
+        RevertFileSnapshot current = await CaptureFileSnapshotAsync(path, cancellationToken);
+        bool changed =
+            expected.Exists != current.Exists
+            || expected.IsSymlink != current.IsSymlink
+            || !string.Equals(expected.LinkTarget, current.LinkTarget, StringComparison.Ordinal)
+            || (
+                expected.ContentHash is not null
+                && !ContentHash.Matches(expected.ContentHash, current.ContentHash)
+            );
+        if (changed)
+        {
+            throw new InvalidOperationException(
+                $"Refusing to revert merged chapter '{chapterFileName}': {label} '{path}' changed after staging. No files or database rows were changed."
+            );
+        }
+    }
+
+    private static async Task TransitionJournalPhaseAsync(
+        string journalPath,
+        ChapterMergeJournalRecord journal,
+        ChapterMergeJournalPhase phase,
+        CancellationToken cancellationToken
+    )
+    {
+        journal.Phase = phase;
+        await ChapterMergeJournal.UpdatePhaseAsync(
+            journalPath,
+            phase,
+            cancellationToken: cancellationToken
+        );
+    }
+
+    private async Task CommitStagedRestoredPartAsync(
+        StagedRestoredPart part,
+        string label,
+        CancellationToken cancellationToken
+    )
+    {
+        if (
+            !File.Exists(part.StagedTempPath)
+            || new FileInfo(part.StagedTempPath).LinkTarget is not null
+        )
+        {
+            throw new IOException(
+                $"Refusing to publish {label} '{part.FinalPath}': the staged temp '{part.StagedTempPath}' is missing or a symbolic link."
+            );
+        }
+
+        if (PathEntryExists(part.FinalPath))
+        {
+            throw new IOException(
+                $"Refusing to publish {label} '{part.FinalPath}': the destination already exists."
+            );
+        }
+
+        File.Move(part.StagedTempPath, part.FinalPath, overwrite: false);
+
+        if (!File.Exists(part.FinalPath) || PathEntryExists(part.StagedTempPath))
+        {
+            throw new IOException(
+                $"Publishing {label} '{part.FinalPath}' could not be verified (target exists: {File.Exists(part.FinalPath)}, staging temp remains: {PathEntryExists(part.StagedTempPath)})."
+            );
+        }
+
+        string publishedHash = await ContentHash.ComputeSha256HexAsync(
+            part.FinalPath,
+            cancellationToken
+        );
+        if (!ContentHash.Matches(part.ContentHash, publishedHash))
+        {
+            throw new IOException(
+                $"Publishing {label} '{part.FinalPath}' was not verified: the published hash does not match the staged archive."
+            );
+        }
+    }
+
+    private UpscaledRevertOutcome BuildUpscaledRevertOutcome(
+        StagedRevert staged,
+        bool upscaledSoftPreserved
+    )
+    {
+        var outcome = new UpscaledRevertOutcome();
+        UpscaledRevertPreparation preparation = staged.UpscaledPreparation;
+        if (!preparation.Applies)
+        {
+            return outcome;
+        }
+
+        foreach (string existingPath in preparation.ExistingIndividualPartPaths)
+        {
+            outcome.UpscaledContentParts.Add(Path.GetFileName(existingPath));
+        }
+
+        foreach (OriginalChapterPart missing in preparation.MissingParts)
+        {
+            outcome.MissingParts.Add(missing);
+        }
+
+        if (upscaledSoftPreserved)
+        {
+            outcome.SoftPreserved = true;
+            outcome.UpscaledContentParts.Clear();
+            outcome.RestoredUpscaledPartPaths.Clear();
+            outcome.MissingParts.Clear();
+            outcome.MissingParts.AddRange(preparation.AvailableParts);
+            outcome.MissingParts.AddRange(preparation.MissingParts);
+            return outcome;
+        }
+
+        if (
+            !preparation.UpscaledMergedExists
+            || preparation.AvailableParts.Count == 0
+            || preparation.UpscaledRoot is null
+            || preparation.UpscaledSeriesDirectory is null
+            || preparation.UpscaledMergedPath is null
+        )
+        {
+            return outcome;
+        }
+
+        var restoredPathsByName = staged.UpscaledParts.ToDictionary(
+            part => part.FileName,
+            part => part.FinalPath,
+            PathComparer
+        );
+        foreach (OriginalChapterPart available in preparation.AvailableParts)
+        {
+            if (restoredPathsByName.TryGetValue(available.FileName, out string? restoredPath))
+            {
+                outcome.UpscaledContentParts.Add(available.FileName);
+                outcome.RestoredUpscaledPartPaths.Add(restoredPath);
+            }
+            else
+            {
+                outcome.MissingParts.Add(available);
+            }
+        }
+
+        return outcome;
+    }
+
+    private static void ApplyUpscaledSoftPreserve(
+        StagedRevert staged,
+        ChapterMergeJournalRecord journal
+    )
+    {
+        foreach (StagedRestoredPart part in staged.UpscaledParts.Where(part => part.HasStagedFile))
+        {
+            TryDeleteStagingTempFile(part.StagedTempPath);
+        }
+
+        ChapterMergeJournalRevertFiles? revert = journal.Revert;
+        if (revert is null)
+        {
+            return;
+        }
+
+        revert.RestoredUpscaledParts.Clear();
+        revert.UpscaledRestoredInPlacePartHash = null;
+        revert.UpscaledMergedArchiveBackupPath = null;
+        var upscaledTemps = staged
+            .UpscaledParts.Where(part => part.HasStagedFile)
+            .Select(part => part.StagedTempPath)
+            .ToHashSet(PathComparer);
+        revert.StagingTempPaths.RemoveAll(path => upscaledTemps.Contains(path));
+    }
+
+    private static List<string> CollectPublishGatePaths(StagedRevert staged)
+    {
+        var paths = new HashSet<string>(PathComparer) { staged.MergedArchivePath };
+        if (
+            staged.UpscaledMergedPath is not null
+            && (
+                staged.UpscaledParts.Count > 0
+                || (
+                    staged.UpscaledPreparation.UpscaledMergedExists
+                    && staged.UpscaledPreparation.AvailableParts.Count > 0
+                )
+            )
+        )
+        {
+            paths.Add(staged.UpscaledMergedPath);
+        }
+
+        foreach (
+            StagedRestoredPart part in staged
+                .NormalParts.Concat(staged.UpscaledParts)
+                .Where(part => part.HasStagedFile)
+        )
+        {
+            paths.Add(part.FinalPath);
+            paths.Add(part.StagedTempPath);
+        }
+
+        return paths.ToList();
+    }
+
+    private static void TryDeleteStagingTempFile(string path)
+    {
+        try
+        {
+            if (
+                File.Exists(path)
+                || (PathEntryExists(path) && new FileInfo(path).LinkTarget is not null)
+            )
+            {
+                File.Delete(path);
+            }
+        }
+        catch
+        {
+            // Best-effort cleanup; the recovery journal owns any surviving recorded temp.
+        }
+    }
+
     private async Task<List<OriginalChapterPart>> ValidateAndOrderOriginalPartsAsync(
         string mergedChapterPath,
         List<OriginalChapterPart> rawParts,
-        bool validateArchive,
         CancellationToken cancellationToken
     )
     {
@@ -942,30 +1969,32 @@ public class ChapterMergeRevertService(
         List<OriginalChapterPart> orderedParts,
         string seriesDirectory,
         UpscaledRevertPreparation upscaled,
+        IReadOnlyList<StagedRestoredPart> normalParts,
+        IReadOnlyList<StagedRestoredPart> upscaledParts,
         string? mergedArchiveBackupPath,
-        string? upscaledMergedArchiveBackupPath,
-        string?[] libraryRoots
+        string? upscaledMergedArchiveBackupPath
     )
     {
         var restoredParts = new List<ChapterMergeJournalConsumedFile>();
-        foreach (OriginalChapterPart part in orderedParts)
+        foreach (StagedRestoredPart part in normalParts)
         {
-            string fullPath = Path.Combine(seriesDirectory, part.FileName);
-            if (PathEntryExists(fullPath))
+            if (!part.HasStagedFile || part.InPlace || part.OutputPreExisted)
             {
-                // Restore refuses existing destinations; never journal a pre-existing file as
-                // something a failed attempt published.
                 continue;
             }
 
             restoredParts.Add(
                 new ChapterMergeJournalConsumedFile
                 {
-                    FullPath = fullPath,
-                    RelativePath = Path.GetRelativePath(library.NotUpscaledLibraryPath, fullPath),
+                    FullPath = part.FinalPath,
+                    RelativePath = Path.GetRelativePath(
+                        library.NotUpscaledLibraryPath,
+                        part.FinalPath
+                    ),
                     Role = "RestoredPart",
                     ChapterId = chapter.Id,
                     IsUpscaled = false,
+                    ContentHash = part.ContentHash,
                 }
             );
         }
@@ -973,10 +2002,9 @@ public class ChapterMergeRevertService(
         var restoredUpscaledParts = new List<ChapterMergeJournalConsumedFile>();
         if (upscaled.Applies && upscaled.UpscaledSeriesDirectory is not null)
         {
-            foreach (OriginalChapterPart part in upscaled.AvailableParts)
+            foreach (StagedRestoredPart part in upscaledParts)
             {
-                string fullPath = Path.Combine(upscaled.UpscaledSeriesDirectory, part.FileName);
-                if (PathEntryExists(fullPath))
+                if (!part.HasStagedFile || part.InPlace || part.OutputPreExisted)
                 {
                     continue;
                 }
@@ -984,15 +2012,23 @@ public class ChapterMergeRevertService(
                 restoredUpscaledParts.Add(
                     new ChapterMergeJournalConsumedFile
                     {
-                        FullPath = fullPath,
-                        RelativePath = Path.GetRelativePath(upscaled.UpscaledRoot!, fullPath),
+                        FullPath = part.FinalPath,
+                        RelativePath = Path.GetRelativePath(upscaled.UpscaledRoot!, part.FinalPath),
                         Role = "RestoredUpscaledPart",
                         ChapterId = chapter.Id,
                         IsUpscaled = true,
+                        ContentHash = part.ContentHash,
                     }
                 );
             }
         }
+
+        var stagingTempPaths = normalParts
+            .Concat(upscaledParts)
+            .Where(part => part.HasStagedFile)
+            .Select(part => part.StagedTempPath)
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
 
         return new ChapterMergeJournalRecord
         {
@@ -1038,7 +2074,7 @@ public class ChapterMergeRevertService(
             {
                 RestoredParts = restoredParts,
                 RestoredUpscaledParts = restoredUpscaledParts,
-                StagingTempPaths = [],
+                StagingTempPaths = stagingTempPaths,
                 UpscaledMergedArchivePath =
                     upscaled.Applies && upscaled.UpscaledMergedExists
                         ? upscaled.UpscaledMergedPath
@@ -1048,6 +2084,12 @@ public class ChapterMergeRevertService(
                         ? upscaled.UpscaledMergedHash
                         : null,
                 UpscaledMergedArchiveBackupPath = upscaledMergedArchiveBackupPath,
+                RestoredInPlacePartHash = normalParts
+                    .FirstOrDefault(part => part.HasStagedFile && part.InPlace)
+                    ?.ContentHash,
+                UpscaledRestoredInPlacePartHash = upscaledParts
+                    .FirstOrDefault(part => part.HasStagedFile && part.InPlace)
+                    ?.ContentHash,
             },
             Phase = ChapterMergeJournalPhase.Prepared,
             CreatedAtUtc = DateTime.UtcNow,
@@ -1126,230 +2168,6 @@ public class ChapterMergeRevertService(
             postCommit,
             cancellationToken
         );
-    }
-
-    private async Task<UpscaledRevertOutcome> RestoreUpscaledPartsPreCommitAsync(
-        Chapter chapter,
-        Library library,
-        string?[] libraryRoots,
-        LibraryMutationSession revertSession,
-        string journalPath,
-        ChapterMergeJournalRecord journal,
-        UpscaledRevertPreparation preparation,
-        string? upscaledMergedArchiveBackupPath,
-        OriginalArchiveIndex protectedOriginals,
-        IEnumerable<string> restoredNormalPartPaths,
-        CancellationToken cancellationToken
-    )
-    {
-        var outcome = new UpscaledRevertOutcome();
-        if (!preparation.Applies)
-        {
-            return outcome;
-        }
-
-        foreach (string existingPath in preparation.ExistingIndividualPartPaths)
-        {
-            outcome.UpscaledContentParts.Add(Path.GetFileName(existingPath));
-        }
-
-        foreach (OriginalChapterPart missing in preparation.MissingParts)
-        {
-            outcome.MissingParts.Add(missing);
-        }
-
-        if (
-            !preparation.UpscaledMergedExists
-            || preparation.AvailableParts.Count == 0
-            || preparation.UpscaledRoot is null
-            || preparation.UpscaledSeriesDirectory is null
-            || preparation.UpscaledMergedPath is null
-        )
-        {
-            return outcome;
-        }
-
-        string upscaledRoot = preparation.UpscaledRoot;
-        string upscaledSeriesDirectory = preparation.UpscaledSeriesDirectory;
-        string upscaledMergedPath = preparation.UpscaledMergedPath;
-
-        // Restored originals are not saved yet, so make them visible to the protected-original
-        // validation for the upscaled restore pass (for example an upscaled part symlinked to the
-        // newly restored original must still be refused).
-        var pendingEntries = restoredNormalPartPaths
-            .Select(path => new OriginalArchiveEntry(chapter.Id, path))
-            .ToList();
-        OriginalArchiveIndex upscaledGuardIndex = protectedOriginals.WithEntries(
-            protectedOriginals.Entries.Concat(pendingEntries)
-        );
-        Func<CancellationToken, Task<OriginalArchiveIndex>> reloadWithPending = async ct =>
-        {
-            OriginalArchiveIndex fresh = await OriginalArchiveIndex.LoadForLibraryAsync(
-                dbContext,
-                library,
-                ct
-            );
-            return fresh.WithEntries(fresh.Entries.Concat(pendingEntries));
-        };
-
-        MergePublishGuard upscaledRestoreGuard = new(
-            upscaledRoot,
-            upscaledGuardIndex,
-            OwnerChapterId: chapter.Id,
-            OperationTargetsOwnOriginal: false,
-            ReloadProtectedOriginals: reloadWithPending,
-            LibraryRoots: libraryRoots
-        );
-
-        try
-        {
-            GuardRestoreOutputPathsAgainstOriginals(
-                upscaledGuardIndex,
-                chapter,
-                upscaledSeriesDirectory,
-                preparation.AvailableParts,
-                upscaledRoot,
-                "Restored upscaled chapter part"
-            );
-
-            if (!Directory.Exists(upscaledSeriesDirectory))
-            {
-                revertSession.MarkMutationStarting();
-                Directory.CreateDirectory(upscaledSeriesDirectory);
-            }
-
-            using IDisposable upscaledChapterLock = await ChapterArchiveWriteGate.AcquireAsync(
-                upscaledMergedPath,
-                cancellationToken
-            );
-            using IDisposable upscaledPermit = ArchiveMutationPermit.CreateScope([
-                upscaledMergedPath,
-            ]);
-
-            List<FoundChapter> upscaledRestoredChapters;
-            if (chapterPartMerger is IChapterPartMergerGuarded guardedMerger)
-            {
-                string? upscaledBackupPathForCallback = upscaledMergedArchiveBackupPath;
-                Func<
-                    RestoredChapterPartPublication,
-                    string,
-                    CancellationToken,
-                    Task
-                >? prepareUpscaledReplacement = upscaledBackupPathForCallback is null
-                    ? null
-                    : (publication, stagedPartPath, ct) =>
-                        PrepareInPlaceArchiveReplacementAsync(
-                            journalPath,
-                            journal,
-                            journal.Revert!,
-                            isUpscaled: true,
-                            upscaledMergedPath,
-                            upscaledBackupPathForCallback,
-                            publication,
-                            stagedPartPath,
-                            ct
-                        );
-                upscaledRestoredChapters = await guardedMerger.RestoreChapterPartsAsync(
-                    upscaledMergedPath,
-                    preparation.AvailableParts,
-                    upscaledSeriesDirectory,
-                    cancellationToken,
-                    upscaledRestoreGuard,
-                    revertSession.Batch,
-                    upscaledGuardIndex,
-                    (publication, ct) =>
-                        RecordPublishedPartAsync(
-                            journalPath,
-                            journal,
-                            journal.Revert!.RestoredUpscaledParts,
-                            publication,
-                            ct
-                        ),
-                    prepareUpscaledReplacement
-                );
-                protectedOriginals = await ReloadProtectedOriginalsAsync(
-                    library,
-                    chapter.FileName,
-                    cancellationToken,
-                    revertSession.Batch
-                )
-                    ?? throw new InvalidOperationException(
-                        $"Refusing to finish restoring upscaled chapter parts from '{upscaledMergedPath}': no complete fresh original archive index is available under the held library mutation gate."
-                    );
-            }
-            else
-            {
-                upscaledRestoredChapters = await chapterPartMerger.RestoreChapterPartsAsync(
-                    upscaledMergedPath,
-                    preparation.AvailableParts,
-                    upscaledSeriesDirectory,
-                    cancellationToken
-                );
-                await SyncPublishedPartsFromDiskAsync(
-                    journalPath,
-                    journal,
-                    journal.Revert!.RestoredUpscaledParts,
-                    upscaledRestoredChapters.Select(rc =>
-                        Path.Combine(upscaledSeriesDirectory, rc.FileName)
-                    ),
-                    cancellationToken
-                );
-            }
-
-            HashSet<string> restoredNames = upscaledRestoredChapters
-                .Select(rc => rc.FileName)
-                .ToHashSet(StringComparer.OrdinalIgnoreCase);
-            foreach (OriginalChapterPart available in preparation.AvailableParts)
-            {
-                if (restoredNames.Contains(available.FileName))
-                {
-                    outcome.UpscaledContentParts.Add(available.FileName);
-                    outcome.RestoredUpscaledPartPaths.Add(
-                        Path.Combine(upscaledSeriesDirectory, available.FileName)
-                    );
-                }
-                else
-                {
-                    outcome.MissingParts.Add(available);
-                }
-            }
-        }
-        catch (Exception ex)
-            when (ex is InvalidOperationException
-                && (
-                    ex.Message.Contains("protected original", StringComparison.OrdinalIgnoreCase)
-                    || ex.Message.Contains(
-                        "not strictly inside the library root",
-                        StringComparison.OrdinalIgnoreCase
-                    )
-                    || ex.Message.Contains("symbolic link", StringComparison.OrdinalIgnoreCase)
-                    || ex.Message.Contains("alias", StringComparison.OrdinalIgnoreCase)
-                )
-            )
-        {
-            // Preserve the existing safety semantics: an upscaled part that resolves to a protected
-            // original is left untouched along with the merged upscaled archive; the missing parts
-            // are queued for individual upscaling after the regular revert commits.
-            logger.LogWarning(
-                ex,
-                "Preserving merged upscaled archive {MergedFile} while reverting {ChapterFile}: restored upscaled part conflicts with a protected original.",
-                upscaledMergedPath,
-                chapter.FileName
-            );
-            outcome.SoftPreserved = true;
-            outcome.UpscaledContentParts.Clear();
-            outcome.RestoredUpscaledPartPaths.Clear();
-            outcome.MissingParts.Clear();
-            outcome.MissingParts.AddRange(preparation.AvailableParts);
-            outcome.MissingParts.AddRange(preparation.MissingParts);
-            if (journal.Revert is not null)
-            {
-                journal.Revert.RestoredUpscaledParts.Clear();
-                await WriteJournalRecordAsync(journalPath, journal, cancellationToken);
-            }
-        }
-
-        return outcome;
     }
 
     /// <summary>
@@ -2021,67 +2839,6 @@ public class ChapterMergeRevertService(
                 journalPath,
                 recovery.Reason
             );
-        }
-    }
-
-    private async Task RecordPublishedPartAsync(
-        string journalPath,
-        ChapterMergeJournalRecord journal,
-        List<ChapterMergeJournalConsumedFile> entries,
-        RestoredChapterPartPublication publication,
-        CancellationToken cancellationToken
-    )
-    {
-        ChapterMergeJournalConsumedFile? entry = entries.FirstOrDefault(item =>
-            string.Equals(item.FullPath, publication.FullPath, PathComparison)
-        );
-        if (entry is null)
-        {
-            entry = new ChapterMergeJournalConsumedFile
-            {
-                FullPath = publication.FullPath,
-                RelativePath = publication.FileName,
-                Role = "RestoredPart",
-            };
-            entries.Add(entry);
-        }
-
-        entry.ContentHash = publication.ContentHash;
-        await WriteJournalRecordAsync(journalPath, journal, cancellationToken);
-    }
-
-    private async Task SyncPublishedPartsFromDiskAsync(
-        string journalPath,
-        ChapterMergeJournalRecord journal,
-        List<ChapterMergeJournalConsumedFile> entries,
-        IEnumerable<string> restoredPaths,
-        CancellationToken cancellationToken
-    )
-    {
-        bool changed = false;
-        foreach (string restoredPath in restoredPaths)
-        {
-            ChapterMergeJournalConsumedFile? entry = entries.FirstOrDefault(item =>
-                string.Equals(item.FullPath, restoredPath, PathComparison)
-            );
-            if (entry is null)
-            {
-                continue;
-            }
-
-            if (File.Exists(restoredPath))
-            {
-                entry.ContentHash = await ContentHash.ComputeSha256HexAsync(
-                    restoredPath,
-                    cancellationToken
-                );
-                changed = true;
-            }
-        }
-
-        if (changed)
-        {
-            await WriteJournalRecordAsync(journalPath, journal, cancellationToken);
         }
     }
 

@@ -1,3 +1,4 @@
+using System.Data.Common;
 using System.IO.Compression;
 using System.Text;
 using System.Xml.Linq;
@@ -13,6 +14,7 @@ using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging;
@@ -585,6 +587,129 @@ public class RenameUpscaledChaptersSeriesTaskTests : IAsyncDisposable
         }
     }
 
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ProcessAsync_WhenMultipleUpscaledChaptersNeedCanonicalRelocation_LoadsLibraryIndexOncePerOperation()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string tempRoot = Directory.CreateTempSubdirectory("rename-load-count-").FullName;
+        try
+        {
+            const string title = "New Title";
+            const string oldTitle = "Old Title";
+            string notUpscaledRoot = Path.Combine(tempRoot, "not_upscaled");
+            string upscaledRoot = Path.Combine(tempRoot, "upscaled");
+            Directory.CreateDirectory(notUpscaledRoot);
+            Directory.CreateDirectory(upscaledRoot);
+            string[] chapterFiles = ["Chapter 1.cbz", "Chapter 2.cbz", "Chapter 3.cbz"];
+            var seededChapters = new List<(int ChapterId, string FileName)>();
+
+            await using (ApplicationDbContext seed = await _database.CreateContextAsync(ct))
+            {
+                var library = new Library
+                {
+                    Name = "Library",
+                    NotUpscaledLibraryPath = notUpscaledRoot,
+                    UpscaledLibraryPath = upscaledRoot,
+                };
+                var manga = new Manga { PrimaryTitle = title, Library = library };
+                foreach (string fileName in chapterFiles)
+                {
+                    var chapter = new Chapter
+                    {
+                        Manga = manga,
+                        FileName = fileName,
+                        RelativePath = ChapterArchivePath.Relative(title, fileName),
+                        IsUpscaled = true,
+                    };
+                    manga.Chapters.Add(chapter);
+                }
+
+                library.MangaSeries.Add(manga);
+                seed.Libraries.Add(library);
+                await seed.SaveChangesAsync(ct);
+                seededChapters.AddRange(manga.Chapters.Select(c => (c.Id, c.FileName)));
+            }
+
+            var chapterLocations =
+                new List<(int ChapterId, string FileName, string OldUpscaledPath)>();
+            foreach ((int chapterId, string fileName) in seededChapters)
+            {
+                string originalPath = Path.Combine(
+                    notUpscaledRoot,
+                    ChapterArchivePath.Relative(title, fileName)
+                );
+                Directory.CreateDirectory(Path.GetDirectoryName(originalPath)!);
+                await File.WriteAllTextAsync(originalPath, "original bytes", ct);
+                string oldUpscaledPath = Path.Combine(
+                    upscaledRoot,
+                    ChapterArchivePath.Relative(oldTitle, fileName)
+                );
+                CreateCbz(
+                    oldUpscaledPath,
+                    ["001.png"],
+                    ComicInfoXml(oldTitle, Path.GetFileNameWithoutExtension(fileName), "1")
+                );
+                chapterLocations.Add((chapterId, fileName, oldUpscaledPath));
+            }
+
+            var counter = new IndexChapterProjectionCounterInterceptor();
+            var realMetadataHandling = new MetadataHandlingService(
+                Substitute.For<ILogger<MetadataHandlingService>>(),
+                new GenericFileSystem()
+            );
+            var services = new ServiceCollection();
+            services.AddLogging();
+            services.AddDbContext<ApplicationDbContext>(options =>
+            {
+                _database.Configure(options);
+                options.AddInterceptors(counter);
+            });
+            services.AddSingleton<IFileSystem>(new GenericFileSystem());
+            services.AddSingleton<IMetadataHandlingService>(realMetadataHandling);
+            services.AddSingleton(
+                Substitute.For<IStringLocalizer<RenameUpscaledChaptersSeriesTask>>()
+            );
+            services.AddSingleton<IMangaMetadataChanger>(provider => new MangaMetadataChanger(
+                realMetadataHandling,
+                provider.GetRequiredService<ApplicationDbContext>(),
+                Substitute.For<IDialogService>(),
+                Substitute.For<ILogger<MangaMetadataChanger>>(),
+                Substitute.For<ITaskQueue>(),
+                provider.GetRequiredService<IFileSystem>(),
+                Substitute.For<IChapterChangedNotifier>(),
+                Substitute.For<IStringLocalizer<MangaMetadataChanger>>()
+            ));
+            await using ServiceProvider provider = services.BuildServiceProvider();
+
+            foreach ((int chapterId, string fileName, string oldUpscaledPath) in chapterLocations)
+            {
+                counter.Reset();
+                var task = new RenameUpscaledChaptersSeriesTask(chapterId, oldUpscaledPath, title);
+
+                await task.ProcessAsync(provider, ct);
+
+                // One versioned original-archive index load serves both the pre-flight session and
+                // the Apply relocation session; the supplied validated snapshot is reused instead
+                // of reloading the library index per session.
+                Assert.Equal(1, counter.Count);
+                string expectedUpscaledPath = Path.Combine(
+                    upscaledRoot,
+                    ChapterArchivePath.Relative(title, fileName)
+                );
+                Assert.True(File.Exists(expectedUpscaledPath));
+                Assert.False(File.Exists(oldUpscaledPath));
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot))
+            {
+                Directory.Delete(tempRoot, recursive: true);
+            }
+        }
+    }
+
     private static string ComicInfoXml(string? series, string? title, string? number)
     {
         var root = new XElement("ComicInfo");
@@ -655,5 +780,49 @@ public class RenameUpscaledChaptersSeriesTaskTests : IAsyncDisposable
         seed.Libraries.Add(library);
         await seed.SaveChangesAsync(cancellationToken);
         return chapter.Id;
+    }
+
+    private sealed class IndexChapterProjectionCounterInterceptor : DbCommandInterceptor
+    {
+        private int _count;
+
+        public int Count => Volatile.Read(ref _count);
+
+        public void Reset() => Interlocked.Exchange(ref _count, 0);
+
+        public override ValueTask<DbDataReader> ReaderExecutedAsync(
+            DbCommand command,
+            CommandExecutedEventData eventData,
+            DbDataReader result,
+            CancellationToken cancellationToken = default
+        )
+        {
+            CountIfChapterIndexProjection(command);
+            return ValueTask.FromResult(result);
+        }
+
+        public override DbDataReader ReaderExecuted(
+            DbCommand command,
+            CommandExecutedEventData eventData,
+            DbDataReader result
+        )
+        {
+            CountIfChapterIndexProjection(command);
+            return result;
+        }
+
+        private void CountIfChapterIndexProjection(DbCommand command)
+        {
+            string text = command.CommandText;
+            if (
+                text.TrimStart().StartsWith("SELECT", StringComparison.OrdinalIgnoreCase)
+                && text.Contains("Chapters", StringComparison.OrdinalIgnoreCase)
+                && text.Contains("RelativePath", StringComparison.OrdinalIgnoreCase)
+                && !text.Contains("IsUpscaled", StringComparison.OrdinalIgnoreCase)
+            )
+            {
+                Interlocked.Increment(ref _count);
+            }
+        }
     }
 }

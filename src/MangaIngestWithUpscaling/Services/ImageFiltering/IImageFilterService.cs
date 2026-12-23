@@ -94,6 +94,23 @@ public sealed class ImageFilterLibraryMutationScope
     public LibraryMutationBatch? HeldLibraryMutationBatch { get; init; }
 
     /// <summary>
+    /// Operation-scoped workspace that can reuse a settled, validated original archive snapshot
+    /// across consecutive chapter rewrites of one batch. Only consulted when this scope acquires
+    /// its own mutation session (no <see cref="HeldLibraryMutationBatch" />). Internal: supplied
+    /// by in-assembly batch tasks and tests, never by external callers.
+    /// </summary>
+    internal LibraryIndexWorkspace? OriginalsWorkspace { get; init; }
+
+    /// <summary>Workspace slot key the operation stores its library snapshot under.</summary>
+    internal string? OriginalsWorkspaceSlot { get; init; }
+
+    /// <summary>
+    /// Library roots the workspace snapshot must validate against (the library's configured
+    /// roots, matching what the fresh loader captures).
+    /// </summary>
+    internal LibraryRootSet? OriginalsWorkspaceRoots { get; init; }
+
+    /// <summary>
     /// Owner chapter id of the original archive being rewritten. Required (positive) when
     /// <see cref="OriginalIsNewlyPlaced" /> is false; the original path is then evaluated as the
     /// chapter's own original and the upscaled path as distinct from every recorded original

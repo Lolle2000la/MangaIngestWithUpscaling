@@ -52,6 +52,18 @@ public class ApplyImageFiltersTaskTests : IAsyncDisposable
     }
 
     [Fact]
+    [Trait("Category", "Unit")]
+    public void ResolveChapterConcurrency_BoundsWorkerCount()
+    {
+        Assert.Equal(8, ApplyImageFiltersTask.ResolveChapterConcurrency(64));
+        Assert.Equal(8, ApplyImageFiltersTask.ResolveChapterConcurrency(9));
+        Assert.Equal(8, ApplyImageFiltersTask.ResolveChapterConcurrency(8));
+        Assert.Equal(4, ApplyImageFiltersTask.ResolveChapterConcurrency(4));
+        Assert.Equal(1, ApplyImageFiltersTask.ResolveChapterConcurrency(1));
+        Assert.Equal(1, ApplyImageFiltersTask.ResolveChapterConcurrency(0));
+    }
+
+    [Fact]
     public async Task ProcessAsync_ResolvesChapterPathsThroughMangaLibrary()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
@@ -109,6 +121,9 @@ public class ApplyImageFiltersTaskTests : IAsyncDisposable
                         && scope.LibraryRoots.Contains(libraryRoot)
                         && scope.OriginalLibraryRoots.Contains(libraryRoot)
                         && scope.FreshOriginalsLoader != null
+                        && scope.OriginalsWorkspace != null
+                        && scope.OriginalsWorkspaceSlot != null
+                        && scope.OriginalsWorkspaceRoots != null
                     ),
                     Arg.Any<CancellationToken>()
                 );

@@ -76,4 +76,7 @@
   <data name="Button_Delete" xml:space="preserve">
     <value>Löschen</value>
   </data>
+  <data name="Error_Unexpected" xml:space="preserve">
+    <value>Fehler: Das Löschen ist fehlgeschlagen: {0}</value>
+  </data>
 </root>

@@ -8,6 +8,7 @@ using MangaIngestWithUpscaling.Services.ChapterMerging;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace MangaIngestWithUpscaling.Services.MangaManagement;
 
@@ -57,8 +58,6 @@ public class MangaLibraryMover(
         // another process changed its roots cannot resolve files from an old path.
         await RefreshLibraryFromFreshAsync(oldLibrary, cancellationToken);
         await RefreshLibraryFromFreshAsync(targetLibrary, cancellationToken);
-        string?[] initialSourceRoots = LibraryMutationValidation.ConfiguredRoots(oldLibrary);
-        string?[] initialTargetRoots = LibraryMutationValidation.ConfiguredRoots(targetLibrary);
 
         // Moving originals between the same or aliased roots could move a file onto itself or write
         // through an upscaled/not-upscaled alias. Refuse before any database or file mutation.
@@ -185,169 +184,84 @@ public class MangaLibraryMover(
             return;
         }
 
-        List<Chapter>? freshChapters = await LoadFreshChaptersForMoveAsync(
-            manga,
-            cancellationToken
-        );
-        if (freshChapters is null)
-        {
-            logger.LogError(
-                "Refusing to move manga {MangaId} ({PrimaryTitle}): its fresh chapter rows could not be loaded. No files or database rows were changed.",
-                manga.Id,
-                manga.PrimaryTitle
-            );
-            return;
-        }
+        // Load the protected archive indexes of both libraries optimistically outside any
+        // library gate, re-evaluating the refreshed library/manga/chapter rows (resolve runs before
+        // the index loads and again after them so tracked rows and the loaded index/stamp cover the
+        // same state), path resolution, root alias/equality validation and filesystem existence
+        // probes on every bounded retry attempt, then briefly revalidate both indexes under a
+        // shared read lease inside the helper. No exclusive planning batch is held across the index
+        // load or the evaluation; writers serialize only against the brief post-validation and the
+        // later mutation batches.
+        OriginalArchivePreflightEvaluation<MovePreflightOutcome> preflight =
+            await OriginalArchiveProtectionPreflight.EvaluateManyAsync(
+                dbContext,
+                async token =>
+                {
+                    if (!await ReloadMangaFromFreshAsync(manga, oldLibrary, token))
+                    {
+                        return Array.Empty<Library>();
+                    }
 
-        OriginalArchiveIndex sourceOriginals = await OriginalArchiveIndex.LoadForLibraryAsync(
-            dbContext,
-            oldLibrary,
-            cancellationToken
-        );
-        OriginalArchiveIndex targetOriginals = await OriginalArchiveIndex.LoadForLibraryAsync(
-            dbContext,
-            targetLibrary,
-            cancellationToken
-        );
-        if (
-            !sourceOriginals.IsComplete
-            || !targetOriginals.IsComplete
-            || sourceOriginals.IsStale
-            || targetOriginals.IsStale
-        )
+                    await RefreshLibraryFromFreshAsync(oldLibrary, token);
+                    await RefreshLibraryFromFreshAsync(targetLibrary, token);
+                    manga.Library = oldLibrary;
+                    return new Library[] { oldLibrary, targetLibrary };
+                },
+                logger,
+                (indexes, token) =>
+                    EvaluateMovePreflightAsync(manga, oldLibrary, targetLibrary, indexes, token),
+                cancellationToken
+            );
+
+        if (!preflight.Succeeded || preflight.Value is null)
         {
+            string refusalReason = preflight.RefusalReason
+                ?? OriginalArchiveProtectionPreflight.SessionUnavailableRefusalReason;
             logger.LogError(
-                "Refusing to move manga {MangaId} ({PrimaryTitle}) from library {SourceLibraryId} to library {TargetLibraryId}: the original archive index is incomplete (source: {SourceReason}, target: {TargetReason}). No files or database rows were changed.",
+                "Refusing to move manga {MangaId} ({PrimaryTitle}) from library {SourceLibraryId} to library {TargetLibraryId}: the original archive index is incomplete or could not be validated as current ({Reason}). No files or database rows were changed.",
                 manga.Id,
                 manga.PrimaryTitle,
                 oldLibrary.Id,
                 targetLibrary.Id,
-                sourceOriginals.FailureReason ?? "none",
-                targetOriginals.FailureReason ?? "none"
+                refusalReason
             );
             return;
         }
 
-        // Let's get all the target paths we need and ensure they exist.
-        // This is where we will move the chapters to.
-        var targetNotUpscaledLibraryPath = ChapterArchivePath.SeriesDirectory(
-            targetLibrary.NotUpscaledLibraryPath,
-            manga.PrimaryTitle
-        );
-
-        var targetUpscaledLibraryPath =
-            targetLibrary.UpscaledLibraryPath == null
-                ? null
-                : ChapterArchivePath.SeriesDirectory(
-                    targetLibrary.UpscaledLibraryPath,
-                    manga.PrimaryTitle
-                );
-
-        // Pre-flight: validate every original move path and protected-original identity before any
-        // file or database mutation. A source must be the chapter's own original in the source
-        // library and the target must be distinct from every original in the target library; an
-        // existing target is never overwritten.
-        var movePlan = new List<ChapterMovePlan>();
-        foreach (var chapter in freshChapters)
+        MovePreflightOutcome moveOutcome = preflight.Value;
+        if (!moveOutcome.Succeeded)
         {
-            if (
-                !ChapterArchivePath.TryResolveForMutation(
-                    chapter,
-                    oldLibrary.NotUpscaledLibraryPath,
-                    out string sourcePath,
-                    out string sourcePathError
-                )
-            )
-            {
-                logger.LogError(
-                    "Refusing to move chapter {FileName} from library {SourceLibraryId}: {Error}. No files or database rows were changed.",
-                    chapter.FileName,
-                    oldLibrary.Id,
-                    sourcePathError
-                );
-                return;
-            }
-
-            string targetRelativePath = ChapterArchivePath.Relative(
-                manga.PrimaryTitle,
-                chapter.FileName
-            );
-            if (
-                !ChapterArchivePath.TryResolveForMutation(
-                    targetLibrary.NotUpscaledLibraryPath,
-                    targetRelativePath,
-                    out string targetPath,
-                    out string targetPathError
-                )
-            )
-            {
-                logger.LogError(
-                    "Refusing to move chapter {FileName} to library {TargetLibraryId}: {Error}. No files or database rows were changed.",
-                    chapter.FileName,
-                    targetLibrary.Id,
-                    targetPathError
-                );
-                return;
-            }
-
-            ArchiveDecision sourceDecision = sourceOriginals.Evaluate(
-                sourcePath,
-                chapter.Id,
-                operationTargetsOwnOriginal: true,
-                logger
-            );
-            if (sourceDecision.Action != ArchiveMutationDecision.Proceed)
-            {
-                logger.LogError(
-                    "Refusing to move chapter {FileName} ({ChapterId}) from {SourcePath}: {Reason}. No files or database rows were changed.",
-                    chapter.FileName,
-                    chapter.Id,
-                    sourcePath,
-                    sourceDecision.Reason
-                );
-                return;
-            }
-
-            ArchiveDecision targetDecision = targetOriginals.Evaluate(
-                targetPath,
-                chapter.Id,
-                operationTargetsOwnOriginal: false,
-                logger
-            );
-            if (targetDecision.Action != ArchiveMutationDecision.Proceed)
-            {
-                logger.LogError(
-                    "Refusing to move chapter {FileName} ({ChapterId}) to {TargetPath}: {Reason}. No files or database rows were changed.",
-                    chapter.FileName,
-                    chapter.Id,
-                    targetPath,
-                    targetDecision.Reason
-                );
-                return;
-            }
-
-            if (File.Exists(targetPath) || fileSystem.FileExists(targetPath))
-            {
-                logger.LogError(
-                    "Refusing to move chapter {FileName} to {TargetPath}: the target already exists and would be overwritten. No files or database rows were changed.",
-                    chapter.FileName,
-                    targetPath
-                );
-                return;
-            }
-
-            if (!(File.Exists(sourcePath) || fileSystem.FileExists(sourcePath)))
-            {
-                logger.LogError(
-                    "Refusing to move chapter {FileName}: the source archive {SourcePath} does not exist. No files or database rows were changed.",
-                    chapter.FileName,
-                    sourcePath
-                );
-                return;
-            }
-
-            movePlan.Add(new ChapterMovePlan(chapter, sourcePath, targetPath, targetRelativePath));
+            LogMovePreflightRefusal(moveOutcome, manga);
+            return;
         }
+
+        string?[] initialSourceRoots = moveOutcome.SourceRoots;
+        string?[] initialTargetRoots = moveOutcome.TargetRoots;
+        List<Chapter> freshChapters = moveOutcome.FreshChapters;
+        List<ChapterMovePlan> movePlan = moveOutcome.MovePlan;
+        string targetNotUpscaledLibraryPath = moveOutcome.TargetNotUpscaledLibraryPath;
+        string? targetUpscaledLibraryPath = moveOutcome.TargetUpscaledLibraryPath;
+        OriginalArchiveIndex sourceOriginals = preflight.Indexes[moveOutcome.SourceLibraryId];
+        OriginalArchiveIndex targetOriginals = preflight.Indexes[moveOutcome.TargetLibraryId];
+
+        const string sourceOriginalsSlot = "mover-source-originals";
+        const string targetOriginalsSlot = "mover-target-originals";
+        var indexWorkspace = new LibraryIndexWorkspace();
+
+        // Seed the operation-scoped workspace with independent clones of the validated preflight
+        // snapshots. The boundary invalidates the protected-parameter instances it is handed after
+        // every move, so the stored snapshots must not share identity with them; the clones keep
+        // the same version baseline while surviving the boundary's invalidation.
+        indexWorkspace.Seed(
+            sourceOriginalsSlot,
+            LibraryRootSet.Create(initialSourceRoots),
+            sourceOriginals.Clone()
+        );
+        indexWorkspace.Seed(
+            targetOriginalsSlot,
+            LibraryRootSet.Create(initialTargetRoots),
+            targetOriginals.Clone()
+        );
 
         // Create the target series directories under the target library's mutation gate only after
         // fresh validation, marking the mutation before the first directory write. The session is
@@ -357,6 +271,8 @@ public class MangaLibraryMover(
                 targetLibrary,
                 targetNotUpscaledLibraryPath,
                 targetUpscaledLibraryPath,
+                indexWorkspace,
+                targetOriginalsSlot,
                 cancellationToken
             )
         )
@@ -407,30 +323,34 @@ public class MangaLibraryMover(
         // Perform every file move before touching the database. Each move runs through the guarded
         // cross-root original boundary (source proven this chapter's own original under the source
         // library root, target proven distinct from every original under the target library root,
-        // never overwriting, verified after the move). The boundary invalidates the indexes after
-        // a move, so reload the complete indexes from the still-unchanged database before the next
-        // move and fold in the targets already moved. On any failure attempt to move already-moved
-        // files back to their source paths and abort, preserving both sides.
+        // never overwriting, verified after the move). The boundary invalidates the indexes it
+        // evaluates with, so the workspace hands out clones and both slots are settled after every
+        // committed move: the source slot keeps its entries (the database rows are unchanged until
+        // the final save, exactly like a fresh reload would observe) and the target slot folds in
+        // the chapter's moved path as an O(changed chapter) delta. The underlying loaders only run
+        // when a slot was dropped, and then reload the complete index from the still-unchanged
+        // database and fold in the targets already moved. On any failure attempt to move
+        // already-moved files back to their source paths and abort, preserving both sides.
         var completedMoves = new List<ChapterMovePlan>();
         var movedTargetEntries = new List<OriginalArchiveEntry>();
         var sourceDirectoriesToClean = new List<string>();
-        FreshOriginalArchiveIndexLoader freshSourceOriginalsLoader = ct =>
-            OriginalArchiveIndex.LoadForLibraryAsync(dbContext, oldLibrary, ct);
-        FreshOriginalArchiveIndexLoader freshTargetOriginalsLoader = async ct =>
-        {
-            OriginalArchiveIndex reloaded = await OriginalArchiveIndex.LoadForLibraryAsync(
-                dbContext,
-                targetLibrary,
-                ct
+        FreshOriginalArchiveIndexLoader freshSourceOriginalsLoader =
+            indexWorkspace.CreateFreshLoaderAdapter(
+                sourceOriginalsSlot,
+                LibraryRootSet.Create(LibraryMutationValidation.ConfiguredRoots(oldLibrary)),
+                ct => OriginalArchiveIndex.LoadForLibraryAsync(dbContext, oldLibrary, ct)
             );
-            OriginalArchiveEntry[] movedSoFar = movedTargetEntries.ToArray();
-            if (!reloaded.IsComplete || reloaded.IsStale || movedSoFar.Length == 0)
-            {
-                return reloaded;
-            }
-
-            return reloaded.WithEntries(reloaded.Entries.Concat(movedSoFar));
-        };
+        FreshOriginalArchiveIndexLoader freshTargetOriginalsLoader =
+            indexWorkspace.CreateFreshLoaderAdapter(
+                targetOriginalsSlot,
+                LibraryRootSet.Create(LibraryMutationValidation.ConfiguredRoots(targetLibrary)),
+                ct =>
+                    ReloadTargetOriginalsWithMovedEntriesAsync(
+                        targetLibrary,
+                        movedTargetEntries,
+                        ct
+                    )
+            );
         try
         {
             foreach (ChapterMovePlan plan in movePlan)
@@ -460,6 +380,51 @@ public class MangaLibraryMover(
                 completedMoves.Add(plan);
                 movedTargetEntries.Add(new OriginalArchiveEntry(plan.Chapter.Id, plan.TargetPath));
                 sourceDirectoriesToClean.Add(Path.GetDirectoryName(plan.SourcePath)!);
+
+                // Settle both slots under ONE validation batch over the union of both libraries'
+                // configured roots, so no publication can land between the two verifications. The
+                // committed move published exactly one mutation over the two not-upscaled roots;
+                // every other captured gate key must be unchanged. Any deviation drops the slot
+                // and aborts through the rollback path below (fail closed).
+                string[] settleRoots = LibraryMutationValidation
+                    .ConfiguredRoots(oldLibrary)
+                    .Concat(LibraryMutationValidation.ConfiguredRoots(targetLibrary))
+                    .Where(root => !string.IsNullOrWhiteSpace(root))
+                    .Select(root => root!)
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToArray();
+                bool sourceSettled;
+                bool targetSettled;
+                await using (
+                    LibraryMutationBatch settleBatch =
+                        await LibraryArchiveMutationGate.AcquireBatchAsync(
+                            settleRoots,
+                            cancellationToken
+                        )
+                )
+                {
+                    sourceSettled = await indexWorkspace.SettleAsync(
+                        sourceOriginalsSlot,
+                        LibraryRootSet.Create([oldLibrary.NotUpscaledLibraryPath]),
+                        null,
+                        settleBatch,
+                        cancellationToken
+                    );
+                    targetSettled = await indexWorkspace.SettleAsync(
+                        targetOriginalsSlot,
+                        LibraryRootSet.Create([targetLibrary.NotUpscaledLibraryPath]),
+                        index => index.TryAddChapterPaths(plan.Chapter.Id, [plan.TargetPath]),
+                        settleBatch,
+                        cancellationToken
+                    );
+                }
+
+                if (!sourceSettled || !targetSettled)
+                {
+                    throw new InvalidOperationException(
+                        $"Could not settle the source/target original-archive snapshots after moving chapter '{plan.Chapter.FileName}': the library mutation versions changed in an unexpected way. No further moves will run."
+                    );
+                }
             }
         }
         catch (Exception ex)
@@ -535,6 +500,8 @@ public class MangaLibraryMover(
         await DeleteEmptySourceDirectoriesUnderGateAsync(
             oldLibrary,
             sourceDirectoriesToClean,
+            indexWorkspace,
+            sourceOriginalsSlot,
             cancellationToken
         );
 
@@ -590,6 +557,52 @@ public class MangaLibraryMover(
                 )
             );
         }
+    }
+
+    /// <summary>
+    ///     Reloads the target library's original archive index after the workspace dropped its
+    ///     slot, and folds the chapter targets moved so far into the reloaded snapshot with
+    ///     per-chapter deltas instead of a whole-set rebuild. The database rows are unchanged
+    ///     until the final save, so the reload observes the pre-move rows and the folded deltas
+    ///     are what make the committed moves visible to the boundary. The reload runs under the
+    ///     boundary's held library gate, so a delta can only refuse when a moved path can no
+    ///     longer be resolved; that fails closed by returning the reloaded snapshot invalidated,
+    ///     which the workspace/boundary validation refuses rather than evaluating without the
+    ///     moved entries.
+    /// </summary>
+    internal async Task<OriginalArchiveIndex> ReloadTargetOriginalsWithMovedEntriesAsync(
+        Library targetLibrary,
+        IReadOnlyList<OriginalArchiveEntry> movedSoFar,
+        CancellationToken cancellationToken
+    )
+    {
+        OriginalArchiveIndex reloaded = await OriginalArchiveIndex.LoadForLibraryAsync(
+            dbContext,
+            targetLibrary,
+            cancellationToken
+        );
+        if (!reloaded.IsComplete || reloaded.IsStale || movedSoFar.Count == 0)
+        {
+            return reloaded;
+        }
+
+        OriginalArchiveIndex? folded = reloaded;
+        foreach (OriginalArchiveEntry moved in movedSoFar)
+        {
+            folded = folded?.TryAddChapterPaths(moved.ChapterId, [moved.Path]);
+            if (folded is null)
+            {
+                break;
+            }
+        }
+
+        if (folded is null)
+        {
+            reloaded.Invalidate();
+            return reloaded;
+        }
+
+        return folded;
     }
 
     private async Task RollBackMovesAsync(
@@ -683,6 +696,8 @@ public class MangaLibraryMover(
         Library targetLibrary,
         string targetNotUpscaledDirectory,
         string? targetUpscaledDirectory,
+        LibraryIndexWorkspace indexWorkspace,
+        string targetOriginalsSlot,
         CancellationToken cancellationToken
     )
     {
@@ -716,11 +731,15 @@ public class MangaLibraryMover(
             return true;
         }
 
+        LibraryRootSet targetRoots = LibraryRootSet.Create(roots);
         LibraryMutationSession? session = await LibraryMutationSession.TryAcquireAsync(
             roots,
             snapshot: null,
-            freshOriginalsLoader: ct =>
-                OriginalArchiveIndex.LoadForLibraryAsync(dbContext, targetLibrary, ct),
+            freshOriginalsLoader: indexWorkspace.CreateFreshLoaderAdapter(
+                targetOriginalsSlot,
+                targetRoots,
+                ct => OriginalArchiveIndex.LoadForLibraryAsync(dbContext, targetLibrary, ct)
+            ),
             logger,
             cancellationToken
         );
@@ -754,6 +773,7 @@ public class MangaLibraryMover(
                 )
             )
             {
+                indexWorkspace.Drop(targetOriginalsSlot);
                 return false;
             }
 
@@ -786,9 +806,26 @@ public class MangaLibraryMover(
             {
                 fileSystem.CreateDirectory(targetUpscaledDirectory!);
             }
-
-            return true;
         }
+
+        if (session.Batch.MutationVersionPublished)
+        {
+            bool settled = await indexWorkspace.SettleAsync(
+                targetOriginalsSlot,
+                targetRoots,
+                null,
+                null,
+                cancellationToken
+            );
+            if (!settled)
+            {
+                logger.LogWarning(
+                    "Could not settle the target original-archive workspace slot after creating the target series directories; the next operation will reload a fresh index."
+                );
+            }
+        }
+
+        return true;
     }
 
     private bool EvaluateTargetDirectory(string directoryPath, OriginalArchiveIndex index)
@@ -820,6 +857,8 @@ public class MangaLibraryMover(
     private async Task DeleteEmptySourceDirectoriesUnderGateAsync(
         Library oldLibrary,
         IReadOnlyList<string> sourceDirectories,
+        LibraryIndexWorkspace indexWorkspace,
+        string sourceOriginalsSlot,
         CancellationToken cancellationToken
     )
     {
@@ -843,11 +882,15 @@ public class MangaLibraryMover(
             return;
         }
 
+        LibraryRootSet sourceRoots = LibraryRootSet.Create(roots);
         LibraryMutationSession? session = await LibraryMutationSession.TryAcquireAsync(
             roots,
             snapshot: null,
-            freshOriginalsLoader: ct =>
-                OriginalArchiveIndex.LoadForLibraryAsync(dbContext, oldLibrary, ct),
+            freshOriginalsLoader: indexWorkspace.CreateFreshLoaderAdapter(
+                sourceOriginalsSlot,
+                sourceRoots,
+                ct => OriginalArchiveIndex.LoadForLibraryAsync(dbContext, oldLibrary, ct)
+            ),
             logger,
             cancellationToken
         );
@@ -878,6 +921,24 @@ public class MangaLibraryMover(
                 );
             }
         }
+
+        if (session.Batch.MutationVersionPublished)
+        {
+            bool settled = await indexWorkspace.SettleAsync(
+                sourceOriginalsSlot,
+                sourceRoots,
+                null,
+                null,
+                cancellationToken
+            );
+            if (!settled)
+            {
+                logger.LogWarning(
+                    "Could not settle the source original-archive workspace slot after cleaning empty source directories for manga moved from library {LibraryId}; later operations will reload a fresh index.",
+                    oldLibrary.Id
+                );
+            }
+        }
     }
 
     private sealed record ChapterMovePlan(
@@ -886,6 +947,427 @@ public class MangaLibraryMover(
         string TargetPath,
         string TargetRelativePath
     );
+
+    private enum MovePreflightKind
+    {
+        None,
+        FreshChaptersUnavailable,
+        SourcePathUnresolved,
+        TargetPathUnresolved,
+        TargetExists,
+        SourceMissing,
+        SourceProtectionRefused,
+        TargetProtectionRefused,
+        IndexUnavailable,
+        SourceTargetRootsAliased,
+        SourceLibraryRootsAliased,
+        TargetLibraryRootsAliased,
+    }
+
+    private sealed record MovePreflightOutcome(
+        bool Succeeded,
+        MovePreflightKind RefusalKind,
+        Chapter? RefusalChapter,
+        string? RefusalSourcePath,
+        string? RefusalTargetPath,
+        string? RefusalReason,
+        List<ChapterMovePlan> MovePlan,
+        List<Chapter> FreshChapters,
+        string TargetNotUpscaledLibraryPath,
+        string? TargetUpscaledLibraryPath,
+        string?[] SourceRoots,
+        string?[] TargetRoots,
+        int SourceLibraryId,
+        int TargetLibraryId
+    );
+
+    private async Task<MovePreflightOutcome> EvaluateMovePreflightAsync(
+        Manga manga,
+        Library oldLibrary,
+        Library targetLibrary,
+        IReadOnlyDictionary<int, OriginalArchiveIndex> indexes,
+        CancellationToken cancellationToken
+    )
+    {
+        string targetNotUpscaledLibraryPath = ChapterArchivePath.SeriesDirectory(
+            targetLibrary.NotUpscaledLibraryPath,
+            manga.PrimaryTitle
+        );
+        string? targetUpscaledLibraryPath =
+            targetLibrary.UpscaledLibraryPath == null
+                ? null
+                : ChapterArchivePath.SeriesDirectory(
+                    targetLibrary.UpscaledLibraryPath,
+                    manga.PrimaryTitle
+                );
+        string?[] sourceRoots = LibraryMutationValidation.ConfiguredRoots(oldLibrary);
+        string?[] targetRoots = LibraryMutationValidation.ConfiguredRoots(targetLibrary);
+
+        MovePreflightOutcome Refuse(
+            MovePreflightKind kind,
+            Chapter? chapter,
+            string? sourcePath,
+            string? targetPath,
+            string? reason
+        ) =>
+            new(
+                false,
+                kind,
+                chapter,
+                sourcePath,
+                targetPath,
+                reason,
+                [],
+                [],
+                targetNotUpscaledLibraryPath,
+                targetUpscaledLibraryPath,
+                sourceRoots,
+                targetRoots,
+                oldLibrary.Id,
+                targetLibrary.Id
+            );
+
+        // Re-run the root alias/equality validation on every retryable attempt using the refreshed
+        // library rows: a root edit committed while a prior attempt waited/retried can make the
+        // source/target not-upscaled roots equal or aliased, or make a library's upscaled root alias
+        // its own not-upscaled root. A no-op logger keeps transient attempts silent; the outer flow
+        // logs the accepted refusal outcome once.
+        ArchiveDecision sourceTargetRootsDecision =
+            await ArchiveFileSafety.EvaluateLibraryRootAliasesAsync(
+                oldLibrary.NotUpscaledLibraryPath,
+                targetLibrary.NotUpscaledLibraryPath,
+                NullLogger.Instance,
+                cancellationToken
+            );
+        if (sourceTargetRootsDecision.Action != ArchiveMutationDecision.Proceed)
+        {
+            return Refuse(
+                MovePreflightKind.SourceTargetRootsAliased,
+                null,
+                null,
+                null,
+                sourceTargetRootsDecision.Reason
+            );
+        }
+
+        if (!string.IsNullOrWhiteSpace(oldLibrary.UpscaledLibraryPath))
+        {
+            ArchiveDecision sourceLibraryRootsDecision =
+                await ArchiveFileSafety.EvaluateLibraryRootAliasesAsync(
+                    oldLibrary.NotUpscaledLibraryPath,
+                    oldLibrary.UpscaledLibraryPath,
+                    NullLogger.Instance,
+                    cancellationToken
+                );
+            if (sourceLibraryRootsDecision.Action != ArchiveMutationDecision.Proceed)
+            {
+                return Refuse(
+                    MovePreflightKind.SourceLibraryRootsAliased,
+                    null,
+                    null,
+                    null,
+                    sourceLibraryRootsDecision.Reason
+                );
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(targetLibrary.UpscaledLibraryPath))
+        {
+            ArchiveDecision targetLibraryRootsDecision =
+                await ArchiveFileSafety.EvaluateLibraryRootAliasesAsync(
+                    targetLibrary.NotUpscaledLibraryPath,
+                    targetLibrary.UpscaledLibraryPath,
+                    NullLogger.Instance,
+                    cancellationToken
+                );
+            if (targetLibraryRootsDecision.Action != ArchiveMutationDecision.Proceed)
+            {
+                return Refuse(
+                    MovePreflightKind.TargetLibraryRootsAliased,
+                    null,
+                    null,
+                    null,
+                    targetLibraryRootsDecision.Reason
+                );
+            }
+        }
+
+        List<Chapter>? freshChapters = await LoadFreshChaptersForMoveAsync(
+            manga,
+            cancellationToken
+        );
+        if (freshChapters is null)
+        {
+            return Refuse(MovePreflightKind.FreshChaptersUnavailable, null, null, null, null);
+        }
+
+        // Resolve every chapter path and re-probe source/target existence on every attempt so a
+        // file created/deleted or a row renamed while a previous attempt was loading its index is
+        // observed by the retried planning.
+        var movePlan = new List<ChapterMovePlan>();
+        foreach (var chapter in freshChapters)
+        {
+            if (
+                !ChapterArchivePath.TryResolveForMutation(
+                    chapter,
+                    oldLibrary.NotUpscaledLibraryPath,
+                    out string sourcePath,
+                    out string sourcePathError
+                )
+            )
+            {
+                return Refuse(
+                    MovePreflightKind.SourcePathUnresolved,
+                    chapter,
+                    null,
+                    null,
+                    sourcePathError
+                );
+            }
+
+            string targetRelativePath = ChapterArchivePath.Relative(
+                manga.PrimaryTitle,
+                chapter.FileName
+            );
+            if (
+                !ChapterArchivePath.TryResolveForMutation(
+                    targetLibrary.NotUpscaledLibraryPath,
+                    targetRelativePath,
+                    out string targetPath,
+                    out string targetPathError
+                )
+            )
+            {
+                return Refuse(
+                    MovePreflightKind.TargetPathUnresolved,
+                    chapter,
+                    sourcePath,
+                    null,
+                    targetPathError
+                );
+            }
+
+            if (File.Exists(targetPath) || fileSystem.FileExists(targetPath))
+            {
+                return Refuse(
+                    MovePreflightKind.TargetExists,
+                    chapter,
+                    sourcePath,
+                    targetPath,
+                    null
+                );
+            }
+
+            if (!(File.Exists(sourcePath) || fileSystem.FileExists(sourcePath)))
+            {
+                return Refuse(MovePreflightKind.SourceMissing, chapter, sourcePath, null, null);
+            }
+
+            movePlan.Add(new ChapterMovePlan(chapter, sourcePath, targetPath, targetRelativePath));
+        }
+
+        if (
+            !indexes.TryGetValue(oldLibrary.Id, out OriginalArchiveIndex? sourceOriginals)
+            || !indexes.TryGetValue(targetLibrary.Id, out OriginalArchiveIndex? targetOriginals)
+        )
+        {
+            return Refuse(MovePreflightKind.IndexUnavailable, null, null, null, null);
+        }
+
+        // A source must be the chapter's own original in the source library and the target must be
+        // distinct from every original in the target library; an existing target is never
+        // overwritten. Evaluation uses a no-op logger so a transient retry attempt does not log
+        // duplicate refusals; the outer flow logs the accepted outcome once.
+        foreach (ChapterMovePlan plan in movePlan)
+        {
+            ArchiveDecision sourceDecision = sourceOriginals.Evaluate(
+                plan.SourcePath,
+                plan.Chapter.Id,
+                operationTargetsOwnOriginal: true,
+                NullLogger.Instance
+            );
+            if (sourceDecision.Action != ArchiveMutationDecision.Proceed)
+            {
+                return Refuse(
+                    MovePreflightKind.SourceProtectionRefused,
+                    plan.Chapter,
+                    plan.SourcePath,
+                    plan.TargetPath,
+                    sourceDecision.Reason
+                );
+            }
+
+            ArchiveDecision targetDecision = targetOriginals.Evaluate(
+                plan.TargetPath,
+                plan.Chapter.Id,
+                operationTargetsOwnOriginal: false,
+                NullLogger.Instance
+            );
+            if (targetDecision.Action != ArchiveMutationDecision.Proceed)
+            {
+                return Refuse(
+                    MovePreflightKind.TargetProtectionRefused,
+                    plan.Chapter,
+                    plan.SourcePath,
+                    plan.TargetPath,
+                    targetDecision.Reason
+                );
+            }
+        }
+
+        return new MovePreflightOutcome(
+            true,
+            MovePreflightKind.None,
+            null,
+            null,
+            null,
+            null,
+            movePlan,
+            freshChapters,
+            targetNotUpscaledLibraryPath,
+            targetUpscaledLibraryPath,
+            sourceRoots,
+            targetRoots,
+            oldLibrary.Id,
+            targetLibrary.Id
+        );
+    }
+
+    private void LogMovePreflightRefusal(MovePreflightOutcome outcome, Manga manga)
+    {
+        switch (outcome.RefusalKind)
+        {
+            case MovePreflightKind.FreshChaptersUnavailable:
+                logger.LogError(
+                    "Refusing to move manga {MangaId} ({PrimaryTitle}): its fresh chapter rows could not be loaded. No files or database rows were changed.",
+                    manga.Id,
+                    manga.PrimaryTitle
+                );
+                break;
+            case MovePreflightKind.SourcePathUnresolved:
+                logger.LogError(
+                    "Refusing to move chapter {FileName} from library {SourceLibraryId}: {Error}. No files or database rows were changed.",
+                    outcome.RefusalChapter!.FileName,
+                    outcome.SourceLibraryId,
+                    outcome.RefusalReason
+                );
+                break;
+            case MovePreflightKind.TargetPathUnresolved:
+                logger.LogError(
+                    "Refusing to move chapter {FileName} to library {TargetLibraryId}: {Error}. No files or database rows were changed.",
+                    outcome.RefusalChapter!.FileName,
+                    outcome.TargetLibraryId,
+                    outcome.RefusalReason
+                );
+                break;
+            case MovePreflightKind.TargetExists:
+                logger.LogError(
+                    "Refusing to move chapter {FileName} to {TargetPath}: the target already exists and would be overwritten. No files or database rows were changed.",
+                    outcome.RefusalChapter!.FileName,
+                    outcome.RefusalTargetPath
+                );
+                break;
+            case MovePreflightKind.SourceMissing:
+                logger.LogError(
+                    "Refusing to move chapter {FileName}: the source archive {SourcePath} does not exist. No files or database rows were changed.",
+                    outcome.RefusalChapter!.FileName,
+                    outcome.RefusalSourcePath
+                );
+                break;
+            case MovePreflightKind.SourceProtectionRefused:
+                logger.LogError(
+                    "Refusing to move chapter {FileName} ({ChapterId}) from {SourcePath}: {Reason}. No files or database rows were changed.",
+                    outcome.RefusalChapter!.FileName,
+                    outcome.RefusalChapter.Id,
+                    outcome.RefusalSourcePath,
+                    outcome.RefusalReason
+                );
+                break;
+            case MovePreflightKind.TargetProtectionRefused:
+                logger.LogError(
+                    "Refusing to move chapter {FileName} ({ChapterId}) to {TargetPath}: {Reason}. No files or database rows were changed.",
+                    outcome.RefusalChapter!.FileName,
+                    outcome.RefusalChapter.Id,
+                    outcome.RefusalTargetPath,
+                    outcome.RefusalReason
+                );
+                break;
+            case MovePreflightKind.IndexUnavailable:
+                logger.LogError(
+                    "Refusing to move manga {MangaId} ({PrimaryTitle}) from library {SourceLibraryId} to library {TargetLibraryId}: the original archive index is incomplete or could not be validated as current ({Reason}). No files or database rows were changed.",
+                    manga.Id,
+                    manga.PrimaryTitle,
+                    outcome.SourceLibraryId,
+                    outcome.TargetLibraryId,
+                    outcome.RefusalReason
+                        ?? OriginalArchiveProtectionPreflight.SessionUnavailableRefusalReason
+                );
+                break;
+            case MovePreflightKind.SourceTargetRootsAliased:
+                logger.LogError(
+                    "Refusing to move manga {MangaId} ({PrimaryTitle}) from library {SourceLibraryId} to library {TargetLibraryId}: the source and target not-upscaled roots are the same, aliased or unavailable: {Reason}. No files or database rows were changed.",
+                    manga.Id,
+                    manga.PrimaryTitle,
+                    outcome.SourceLibraryId,
+                    outcome.TargetLibraryId,
+                    outcome.RefusalReason
+                );
+                break;
+            case MovePreflightKind.SourceLibraryRootsAliased:
+                logger.LogError(
+                    "Refusing to move manga {MangaId} ({PrimaryTitle}): source library {SourceLibraryId} has equal, aliased or unavailable roots: {Reason}. No files or database rows were changed.",
+                    manga.Id,
+                    manga.PrimaryTitle,
+                    outcome.SourceLibraryId,
+                    outcome.RefusalReason
+                );
+                break;
+            case MovePreflightKind.TargetLibraryRootsAliased:
+                logger.LogError(
+                    "Refusing to move manga {MangaId} ({PrimaryTitle}): target library {TargetLibraryId} has equal, aliased or unavailable roots: {Reason}. No files or database rows were changed.",
+                    manga.Id,
+                    manga.PrimaryTitle,
+                    outcome.TargetLibraryId,
+                    outcome.RefusalReason
+                );
+                break;
+        }
+    }
+
+    private async Task<bool> ReloadMangaFromFreshAsync(
+        Manga manga,
+        Library sourceLibrary,
+        CancellationToken cancellationToken
+    )
+    {
+        await using ApplicationDbContext? freshContext =
+            ChapterMergePendingRecovery.TryCreateFreshDbContext(dbContext);
+        ApplicationDbContext queryContext = freshContext ?? dbContext;
+        Manga? fresh = await queryContext
+            .MangaSeries.AsNoTracking()
+            .Include(candidate => candidate.Library)
+            .FirstOrDefaultAsync(candidate => candidate.Id == manga.Id, cancellationToken);
+        if (fresh is null)
+        {
+            return false;
+        }
+
+        // A concurrent move to another library (or a deleted source library) makes the caller's
+        // source library stale; fail closed instead of moving files with the wrong roots.
+        if (fresh.Library is null || fresh.LibraryId != sourceLibrary.Id)
+        {
+            return false;
+        }
+
+        if (dbContext.Entry(manga).State == EntityState.Detached)
+        {
+            dbContext.MangaSeries.Attach(manga);
+        }
+
+        dbContext.Entry(manga).CurrentValues.SetValues(fresh);
+        manga.Library = sourceLibrary;
+        return true;
+    }
 
     private async Task<List<Chapter>?> LoadFreshChaptersForMoveAsync(
         Manga manga,
@@ -929,7 +1411,7 @@ public class MangaLibraryMover(
             tracked.IsUpscaled = fresh.IsUpscaled;
             tracked.UpscalerProfileId = fresh.UpscalerProfileId;
             tracked.MangaId = fresh.MangaId;
-            tracked.Manga ??= manga;
+            tracked.Manga = manga;
             freshChapters.Add(tracked);
         }
 

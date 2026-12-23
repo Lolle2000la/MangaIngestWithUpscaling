@@ -16,17 +16,39 @@ internal sealed class CachedOriginalArchiveIndex
     private OriginalArchiveIndex? _index;
     private long _generation;
 
-    private static bool IsFreshCachedIndex(OriginalArchiveIndex? index) =>
-        index is not null
-        && index.IsComplete
-        && !index.IsStale
-        && index.GetMutationStaleReason() is null;
+    private static bool IsFreshCachedIndex(
+        OriginalArchiveIndex? index,
+        out bool mutationVersionChanged
+    )
+    {
+        mutationVersionChanged = false;
+        if (index is null)
+        {
+            return false;
+        }
 
-    public async Task<OriginalArchiveIndex> GetAsync(
+        bool stampVersionChanged = false;
+        if (index.MutationStamp.IsVersioned)
+        {
+            index.MutationStamp.GetCurrentRefusal(out stampVersionChanged);
+        }
+
+        string? reason = index.GetMutationStaleReason(out bool staleVersionChanged);
+        mutationVersionChanged = stampVersionChanged || staleVersionChanged;
+        return reason is null;
+    }
+
+    public Task<OriginalArchiveIndex> GetAsync(
         Func<CancellationToken, Task<OriginalArchiveIndex>> load,
+        CancellationToken cancellationToken
+    ) => GetAsync((token, _) => load(token), cancellationToken);
+
+    internal async Task<OriginalArchiveIndex> GetAsync(
+        Func<CancellationToken, bool, Task<OriginalArchiveIndex>> load,
         CancellationToken cancellationToken
     )
     {
+        bool forceSourceRefresh = false;
         for (int attempt = 0; ; attempt++)
         {
             long observedGeneration;
@@ -34,7 +56,7 @@ internal sealed class CachedOriginalArchiveIndex
             lock (_sync)
             {
                 current = _index;
-                if (IsFreshCachedIndex(current))
+                if (IsFreshCachedIndex(current, out _))
                 {
                     return current!;
                 }
@@ -45,21 +67,28 @@ internal sealed class CachedOriginalArchiveIndex
             await _reloadGate.WaitAsync(cancellationToken);
             try
             {
+                bool refreshMutationChangedSources;
                 lock (_sync)
                 {
                     current = _index;
-                    if (IsFreshCachedIndex(current))
+                    if (IsFreshCachedIndex(current, out bool mutationVersionChanged))
                     {
                         return current!;
                     }
 
+                    // A stale baseline rejected because the mutation version moved predates the
+                    // change: its cached library graph and title/ownership snapshots may be from
+                    // before the mutation, so the reload must refresh them instead of deriving
+                    // the new-version index from them.
+                    refreshMutationChangedSources =
+                        forceSourceRefresh || (current is not null && mutationVersionChanged);
                     observedGeneration = _generation;
                 }
 
                 OriginalArchiveIndex loaded;
                 try
                 {
-                    loaded = await load(cancellationToken);
+                    loaded = await load(cancellationToken, refreshMutationChangedSources);
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
@@ -74,22 +103,40 @@ internal sealed class CachedOriginalArchiveIndex
                     );
                 }
 
+                // A load whose paired mutation stamp advanced while it ran was derived from a
+                // graph/title view that predates the publication: it must never be published as
+                // fresh. Retry with a source refresh (bounded), and on the final attempt return
+                // the invalidated index so callers fail closed instead of trusting old titles.
+                bool loadedMutationAdvanced = false;
+                if (loaded.MutationStamp.IsVersioned)
+                {
+                    loaded.MutationStamp.GetCurrentRefusal(out loadedMutationAdvanced);
+                }
+
+                loaded.GetMutationStaleReason(out bool loadedIndexVersionAdvanced);
+                loadedMutationAdvanced |= loadedIndexVersionAdvanced;
+
                 lock (_sync)
                 {
-                    if (_generation == observedGeneration)
+                    if (_generation == observedGeneration && !loadedMutationAdvanced)
                     {
                         _index = loaded;
                         return loaded;
                     }
                 }
 
-                // An invalidation happened while this load was in flight: the loaded graph may
-                // predate a newly moved/created original, so never publish or return it fresh.
+                // An invalidation happened while this load was in flight, or its mutation
+                // stamp advanced: never publish or return it fresh without a retry.
                 loaded.Invalidate();
+                if (loadedMutationAdvanced)
+                {
+                    forceSourceRefresh = true;
+                }
+
                 if (attempt + 1 >= MaxReloadAttempts)
                 {
-                    // Constant invalidation: return a stale-marked index so every evaluation
-                    // fails closed instead of publishing a stale index as fresh.
+                    // Constant invalidation/mutation change: return a stale-marked index so every
+                    // evaluation fails closed instead of publishing a stale index as fresh.
                     return loaded;
                 }
             }

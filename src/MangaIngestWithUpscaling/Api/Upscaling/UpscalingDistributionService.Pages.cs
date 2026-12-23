@@ -97,7 +97,11 @@ public partial class UpscalingDistributionService
                 }
                 else
                 {
-                    await AssembleUpscaledChapterAsync(pageContext, session);
+                    await AssembleUpscaledChapterAsync(
+                        pageContext,
+                        session,
+                        context.CancellationToken
+                    );
                 }
             },
             DropPageSpool,
@@ -180,7 +184,7 @@ public partial class UpscalingDistributionService
                 // terminal failure and would drop the spool this branch exists to preserve.
                 context.Status = new Status(
                     StatusCode.Unavailable,
-                    "Finalizing the chapter hit a storage failure; retry"
+                    "Finalizing the chapter failed transiently; retry"
                 );
                 return new PageManifestResponse
                 {
@@ -970,7 +974,7 @@ public partial class UpscalingDistributionService
         PageStreamFinalizeOutcome finalize = await _pageStreamFinalizer.FinalizeAsync(
             session,
             pageContext!.Identity,
-            () => AssembleUpscaledChapterAsync(pageContext!, session),
+            () => AssembleUpscaledChapterAsync(pageContext!, session, context.CancellationToken),
             DropPageSpool,
             MarkTaskFailedQuietlyAsync,
             PageStreamFinalizeTexts.UpscaleAssembly
@@ -1536,46 +1540,55 @@ public partial class UpscalingDistributionService
 
     private async Task AssembleUpscaledChapterAsync(
         PageContext pageContext,
-        PageStreamSession session
+        PageStreamSession session,
+        CancellationToken cancellationToken
     )
     {
         if (pageContext.Kind == PageContextKind.Repair)
         {
-            await AssembleRepairedChapterAsync(pageContext, session);
+            await AssembleRepairedChapterAsync(pageContext, session, cancellationToken);
             return;
         }
 
-        // A rename can land while the pages are streaming: reload the chapter and its manga so the
-        // archive is assembled at the chapter's current path with the current series metadata.
+        // A rename, merge or library move can commit while the preflight waits for the mutation
+        // gate. The preflight reloads the chapter graph on each attempt and recomputes the source
+        // fallback, destination, root/identity checks and destination protection from those rows.
         Chapter chapter = pageContext.Chapter;
+        OriginalArchivePreflightEvaluation<AssemblyPreflightResult> evaluation =
+            await OriginalArchiveProtectionPreflight.EvaluateAsync(
+                dbContext,
+                token =>
+                    OriginalArchiveProtectionPreflight.ReloadChapterGraphAsync(
+                        dbContext,
+                        chapter,
+                        token
+                    ),
+                _logger,
+                EvaluateAssemblyPreflightAsync,
+                cancellationToken
+            );
 
-        async Task ReloadChapterContextAsync(CancellationToken token)
+        if (!evaluation.Succeeded || evaluation.Index is null)
         {
-            if (dbContext.Entry(chapter).State != EntityState.Detached)
-            {
-                await dbContext.Entry(chapter).ReloadAsync(token);
-                if (chapter.Manga is not null)
-                {
-                    if (dbContext.Entry(chapter.Manga).State != EntityState.Detached)
-                    {
-                        await dbContext.Entry(chapter.Manga).ReloadAsync(token);
-                    }
-
-                    if (
-                        chapter.Manga.Library is not null
-                        && dbContext.Entry(chapter.Manga.Library).State != EntityState.Detached
-                    )
-                    {
-                        await dbContext.Entry(chapter.Manga.Library).ReloadAsync(token);
-                    }
-                }
-            }
+            string refusalReason = evaluation.RefusalReason
+                ?? OriginalArchiveProtectionPreflight.SessionUnavailableRefusalReason;
+            string message =
+                $"Refusing to assemble upscaled output for task {pageContext.Task.Id}: destination {chapter.UpscaledFullPath ?? "(none)"} was refused by the original archive protection: {refusalReason}. The original archives were preserved.";
+            _logger.LogError(message);
+            await MarkTaskFailedQuietlyAsync(pageContext.Task.Id, message);
+            return;
         }
 
-        await ReloadChapterContextAsync(CancellationToken.None);
-
-        string? destination = chapter.UpscaledFullPath;
-        if (destination is null)
+        AssemblyPreflightResult assemblyPreflight = evaluation.Value;
+        OriginalArchiveIndex protectedOriginals = evaluation.Index;
+        Library? library = assemblyPreflight.Library;
+        string? destination = assemblyPreflight.Destination;
+        string sourcePath = assemblyPreflight.SourcePath;
+        if (
+            destination is null
+            || library is null
+            || string.IsNullOrWhiteSpace(library.UpscaledLibraryPath)
+        )
         {
             string message =
                 $"Refusing to assemble upscaled output for task {pageContext.Task.Id}: the chapter has no configured upscaled library root. The original archive was preserved.";
@@ -1584,31 +1597,7 @@ public partial class UpscalingDistributionService
             return;
         }
 
-        string sourcePath = pageContext.SourcePath;
-        if (!File.Exists(sourcePath) && File.Exists(chapter.NotUpscaledFullPath))
-        {
-            // The original archive was moved by a rename after the manifest was resolved; it holds
-            // the same pages, so assemble from its new path instead of failing/restarting.
-            sourcePath = chapter.NotUpscaledFullPath;
-        }
-
-        Library? library = chapter.Manga?.Library;
-        if (library is null || string.IsNullOrWhiteSpace(library.UpscaledLibraryPath))
-        {
-            string message =
-                $"Refusing to assemble upscaled output for task {pageContext.Task.Id}: the chapter has no configured upscaled library root. The original archive was preserved.";
-            _logger.LogError(message);
-            await MarkTaskFailedQuietlyAsync(pageContext.Task.Id, message);
-            return;
-        }
-
-        ArchiveDecision rootDecision = await ArchiveFileSafety.EvaluateLibraryRootAliasesAsync(
-            library.NotUpscaledLibraryPath,
-            library.UpscaledLibraryPath,
-            _logger,
-            CancellationToken.None
-        );
-        if (rootDecision.Action != ArchiveMutationDecision.Proceed)
+        if (assemblyPreflight.RootDecision.Action != ArchiveMutationDecision.Proceed)
         {
             // A library whose upscaled root equals its not-upscaled root (or resolves there through
             // symlinks or a bind mount) would have the worker assemble over the only original
@@ -1616,16 +1605,13 @@ public partial class UpscalingDistributionService
             // every non-Proceed decision as a refusal before any equality check, metadata rewrite,
             // assembly or recovery scheduling.
             string message =
-                $"Refusing to assemble upscaled output for task {pageContext.Task.Id}: {rootDecision.Reason}. The original archive was preserved.";
+                $"Refusing to assemble upscaled output for task {pageContext.Task.Id}: {assemblyPreflight.RootDecision.Reason}. The original archive was preserved.";
             _logger.LogError(message);
             await MarkTaskFailedQuietlyAsync(pageContext.Task.Id, message);
             return;
         }
 
-        if (
-            ArchiveFileSafety.ClassifyPathIdentity(sourcePath, destination)
-            != PathIdentity.Different
-        )
+        if (assemblyPreflight.PathIdentity != PathIdentity.Different)
         {
             // Even with distinct library roots, a file-level symlink or unverifiable path could make
             // the source and destination the same physical archive. Refuse before any equality
@@ -1638,24 +1624,90 @@ public partial class UpscalingDistributionService
             return;
         }
 
-        OriginalArchiveIndex protectedOriginals = await OriginalArchiveIndex.LoadForLibraryAsync(
-            dbContext,
-            library,
-            CancellationToken.None
-        );
-        ArchiveDecision destinationProtection = protectedOriginals.Evaluate(
-            destination,
-            chapter.Id,
-            operationTargetsOwnOriginal: false,
-            _logger
-        );
-        if (destinationProtection.Action != ArchiveMutationDecision.Proceed)
+        if (assemblyPreflight.DestinationProtection.Action != ArchiveMutationDecision.Proceed)
         {
             string message =
-                $"Refusing to assemble upscaled output for task {pageContext.Task.Id}: destination {destination} was refused by the original archive protection: {destinationProtection.Reason}. The original archives were preserved.";
+                $"Refusing to assemble upscaled output for task {pageContext.Task.Id}: destination {destination} was refused by the original archive protection: {assemblyPreflight.DestinationProtection.Reason}. The original archives were preserved.";
             _logger.LogError(message);
             await MarkTaskFailedQuietlyAsync(pageContext.Task.Id, message);
             return;
+        }
+
+        async Task<AssemblyPreflightResult> EvaluateAssemblyPreflightAsync(
+            OriginalArchiveIndex index,
+            Library refreshedLibrary,
+            CancellationToken token
+        )
+        {
+            token.ThrowIfCancellationRequested();
+            Library? currentLibrary = chapter.Manga?.Library ?? refreshedLibrary;
+            string? currentDestination = chapter.UpscaledFullPath;
+            // The original archive was moved by a rename after the manifest was resolved; it holds
+            // the same pages, so assemble from its new path instead of failing/restarting.
+            string currentSourcePath = pageContext.SourcePath;
+            if (!File.Exists(currentSourcePath) && File.Exists(chapter.NotUpscaledFullPath))
+            {
+                currentSourcePath = chapter.NotUpscaledFullPath;
+            }
+
+            ArchiveDecision rootDecision = new(
+                ArchiveMutationDecision.Refuse,
+                "the chapter has no configured upscaled library root"
+            );
+            PathIdentity identity = PathIdentity.Unknown;
+            ArchiveDecision destinationDecision = rootDecision;
+            if (
+                currentLibrary is not null
+                && !string.IsNullOrWhiteSpace(currentLibrary.UpscaledLibraryPath)
+                && currentDestination is not null
+            )
+            {
+                rootDecision = await ArchiveFileSafety.EvaluateLibraryRootAliasesAsync(
+                    currentLibrary.NotUpscaledLibraryPath,
+                    currentLibrary.UpscaledLibraryPath,
+                    _logger,
+                    token
+                );
+                if (rootDecision.Action == ArchiveMutationDecision.Proceed)
+                {
+                    identity = ArchiveFileSafety.ClassifyPathIdentity(
+                        currentSourcePath,
+                        currentDestination
+                    );
+                    if (identity == PathIdentity.Different)
+                    {
+                        destinationDecision = index.Evaluate(
+                            currentDestination,
+                            chapter.Id,
+                            operationTargetsOwnOriginal: false,
+                            _logger
+                        );
+                    }
+                    else
+                    {
+                        destinationDecision = new ArchiveDecision(
+                            ArchiveMutationDecision.Refuse,
+                            "source and destination paths are not verified as physically distinct"
+                        );
+                    }
+                }
+                else
+                {
+                    destinationDecision = new ArchiveDecision(
+                        ArchiveMutationDecision.Refuse,
+                        rootDecision.Reason
+                    );
+                }
+            }
+
+            return new AssemblyPreflightResult(
+                currentLibrary,
+                currentDestination,
+                currentSourcePath,
+                rootDecision,
+                identity,
+                destinationDecision
+            );
         }
 
         IReadOnlyCollection<string> ownedSeriesTitles =
@@ -1788,7 +1840,7 @@ public partial class UpscalingDistributionService
                 replacement.TempPath,
                 destination,
                 library.UpscaledLibraryPath!,
-                protectedOriginals,
+                protectedOriginals!,
                 chapter.Id,
                 ClassifyExistingTargetAsync,
                 FreshOriginalsLoader: token =>
@@ -1879,10 +1931,15 @@ public partial class UpscalingDistributionService
                             _logger,
                             chapter,
                             committedPath,
-                            ReloadChapterContextAsync,
+                            token =>
+                                OriginalArchiveProtectionPreflight.ReloadChapterGraphAsync(
+                                    dbContext,
+                                    chapter,
+                                    token
+                                ),
                             CancellationToken.None,
                             ownedSeriesTitles,
-                            protectedOriginals,
+                            protectedOriginals!,
                             token =>
                                 OriginalArchiveIndex.LoadForLibraryAsync(
                                     dbContext,
@@ -1928,7 +1985,11 @@ public partial class UpscalingDistributionService
 
             try
             {
-                await ReloadChapterContextAsync(CancellationToken.None);
+                await OriginalArchiveProtectionPreflight.ReloadChapterGraphAsync(
+                    dbContext,
+                    chapter,
+                    CancellationToken.None
+                );
             }
             catch (Exception reloadEx)
             {
@@ -2437,6 +2498,21 @@ public partial class UpscalingDistributionService
         }
     }
 
+    private sealed record AssemblyPreflightResult(
+        Library? Library,
+        string? Destination,
+        string SourcePath,
+        ArchiveDecision RootDecision,
+        PathIdentity PathIdentity,
+        ArchiveDecision DestinationProtection
+    );
+
+    private sealed record RepairAssemblyPreflightResult(
+        Library? Library,
+        ArchiveDecision RootDecision,
+        ArchiveDecision DestinationProtection
+    );
+
     /// <summary>Marks a task failed, swallowing and logging any failure to do so.</summary>
     private async Task MarkTaskFailedQuietlyAsync(int taskId, string errorMessage)
     {
@@ -2472,7 +2548,8 @@ public partial class UpscalingDistributionService
     /// </summary>
     private async Task AssembleRepairedChapterAsync(
         PageContext pageContext,
-        PageStreamSession session
+        PageStreamSession session,
+        CancellationToken cancellationToken
     )
     {
         var repairState = taskProcessor.GetRemoteRepairState(pageContext.Task.Id);
@@ -2491,41 +2568,92 @@ public partial class UpscalingDistributionService
         }
 
         Chapter chapter = pageContext.Chapter;
-        Library? library = chapter.Manga?.Library;
-        ArchiveDecision rootDecision = await ArchiveFileSafety.EvaluateLibraryRootAliasesAsync(
-            library?.NotUpscaledLibraryPath,
-            library?.UpscaledLibraryPath,
-            _logger,
-            CancellationToken.None
-        );
-        if (library is null || rootDecision.Action != ArchiveMutationDecision.Proceed)
+        string destination = repairState.UpscaledMissingPagesCbzPath;
+
+        // A rename, merge or library move can commit while the preflight waits for the mutation
+        // gate. The preflight reloads the chapter graph on each attempt and recomputes the root
+        // and destination protection decisions from the refreshed library rows.
+        OriginalArchivePreflightEvaluation<RepairAssemblyPreflightResult> evaluation =
+            await OriginalArchiveProtectionPreflight.EvaluateAsync(
+                dbContext,
+                token =>
+                    OriginalArchiveProtectionPreflight.ReloadChapterGraphAsync(
+                        dbContext,
+                        chapter,
+                        token
+                    ),
+                _logger,
+                EvaluateRepairAssemblyPreflightAsync,
+                cancellationToken
+            );
+
+        if (!evaluation.Succeeded || evaluation.Index is null)
         {
+            string refusalReason = evaluation.RefusalReason
+                ?? OriginalArchiveProtectionPreflight.SessionUnavailableRefusalReason;
             string message =
-                $"Refusing to assemble repaired output for task {pageContext.Task.Id}: {(library is null ? "the chapter has no library" : rootDecision.Reason)}. All files were preserved.";
+                $"Refusing to assemble repaired output for task {pageContext.Task.Id}: destination {destination} was refused by the original archive protection: {refusalReason}. All files were preserved.";
             _logger.LogError(message);
             await MarkTaskFailedQuietlyAsync(pageContext.Task.Id, message);
             return;
         }
 
-        string destination = repairState.UpscaledMissingPagesCbzPath;
-        OriginalArchiveIndex protectedOriginals = await OriginalArchiveIndex.LoadForLibraryAsync(
-            dbContext,
-            library,
-            CancellationToken.None
-        );
-        ArchiveDecision destinationProtection = protectedOriginals.Evaluate(
-            destination,
-            chapter.Id,
-            operationTargetsOwnOriginal: false,
-            _logger
-        );
-        if (destinationProtection.Action != ArchiveMutationDecision.Proceed)
+        RepairAssemblyPreflightResult repairPreflight = evaluation.Value;
+        if (repairPreflight.RootDecision.Action != ArchiveMutationDecision.Proceed)
         {
             string message =
-                $"Refusing to assemble repaired output for task {pageContext.Task.Id}: destination {destination} was refused by the original archive protection: {destinationProtection.Reason}. All files were preserved.";
+                $"Refusing to assemble repaired output for task {pageContext.Task.Id}: {repairPreflight.RootDecision.Reason}. All files were preserved.";
             _logger.LogError(message);
             await MarkTaskFailedQuietlyAsync(pageContext.Task.Id, message);
             return;
+        }
+
+        if (repairPreflight.DestinationProtection.Action != ArchiveMutationDecision.Proceed)
+        {
+            string message =
+                $"Refusing to assemble repaired output for task {pageContext.Task.Id}: destination {destination} was refused by the original archive protection: {repairPreflight.DestinationProtection.Reason}. All files were preserved.";
+            _logger.LogError(message);
+            await MarkTaskFailedQuietlyAsync(pageContext.Task.Id, message);
+            return;
+        }
+
+        async Task<RepairAssemblyPreflightResult> EvaluateRepairAssemblyPreflightAsync(
+            OriginalArchiveIndex index,
+            Library refreshedLibrary,
+            CancellationToken token
+        )
+        {
+            token.ThrowIfCancellationRequested();
+            Library? currentLibrary = chapter.Manga?.Library ?? refreshedLibrary;
+            ArchiveDecision rootDecision = new(
+                ArchiveMutationDecision.Refuse,
+                "the chapter has no library"
+            );
+            ArchiveDecision destinationDecision = rootDecision;
+            if (currentLibrary is not null)
+            {
+                rootDecision = await ArchiveFileSafety.EvaluateLibraryRootAliasesAsync(
+                    currentLibrary.NotUpscaledLibraryPath,
+                    currentLibrary.UpscaledLibraryPath,
+                    _logger,
+                    token
+                );
+                destinationDecision =
+                    rootDecision.Action == ArchiveMutationDecision.Proceed
+                        ? index.Evaluate(
+                            destination,
+                            chapter.Id,
+                            operationTargetsOwnOriginal: false,
+                            _logger
+                        )
+                        : new ArchiveDecision(ArchiveMutationDecision.Refuse, rootDecision.Reason);
+            }
+
+            return new RepairAssemblyPreflightResult(
+                currentLibrary,
+                rootDecision,
+                destinationDecision
+            );
         }
 
         string? destinationDirectory = Path.GetDirectoryName(destination);

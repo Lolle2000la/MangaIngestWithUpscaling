@@ -1,4 +1,5 @@
 using System.IO.Compression;
+using System.Security.Cryptography;
 using System.Text.Json;
 using AutoRegisterInject;
 using MangaIngestWithUpscaling.Data;
@@ -89,8 +90,8 @@ public class SplitApplicationService(
             .Where(root => !string.IsNullOrWhiteSpace(root))
             .ToArray();
 
-        // Create temp directories under system temp later, only after validation/evaluation
-        // succeeds and the mutation is marked, so a refusal leaves no stray directory behind.
+        // The private temp directories are created during staging; the finally below reclaims the
+        // temp root on every outcome, so a refusal or cancellation leaves no stray directory.
         var tempRoot = Path.Combine(
             Path.GetTempPath(),
             "mangaingest_split_apply",
@@ -100,10 +101,12 @@ public class SplitApplicationService(
         var newOriginalDir = Path.Combine(tempRoot, "new_original");
 
         // The replacement is built beside the file it replaces and moved onto it, so the swap is a
-        // rename. Lock order is library roots (session) -> chapter path gate/permit; the library
-        // mutation session loads and validates a fresh complete versioned original archive index
-        // under the held library gate and publishes the mutation version while still holding it,
-        // including on partial failures after the mutation starts.
+        // rename. Staging (extract/split/repack) runs under the chapter path gate/permit only; the
+        // library session is then acquired briefly to revalidate the source fingerprint and the
+        // protected-original snapshot under the gates and to mark/commit/publish. Lock order stays
+        // library roots (session) -> chapter path gate/permit, and every gate is released before
+        // the post-commit work (repair enqueue and OnSplitsAppliedAsync) so a slow queue or
+        // coordinator cannot hold the library gate.
         LibraryMutationSession? librarySession = null;
         IDisposable? originalGate = null;
         IDisposable? originalPermit = null;
@@ -111,56 +114,37 @@ public class SplitApplicationService(
 
         try
         {
-            librarySession = await LibraryMutationSession.TryAcquireAsync(
-                libraryRoots,
-                snapshot: null,
-                freshOriginalsLoader: ct =>
-                    OriginalArchiveIndex.LoadForLibraryAsync(dbContext, library, ct),
-                logger,
-                cancellationToken
-            );
-            if (librarySession is null)
-            {
-                const string reason =
-                    "a current complete versioned original archive index could not be loaded under the library mutation gate";
-                logger.LogWarning(
-                    "Refusing to apply splits to chapter {ChapterId}: {Reason}. The original archive was preserved.",
-                    chapterId,
-                    reason
-                );
-                throw new InvalidOperationException(
-                    $"Refusing to apply splits to chapter {chapterId}: {reason}. The original archive was preserved."
-                );
-            }
-
-            ApproveOriginalArchivePath(
-                librarySession.Index,
-                chapter,
-                originalCbzPath,
-                "under the library mutation gate"
-            );
-
-            // The exclusive alias-aware chapter gate plus a permit for nested writes is held while
-            // the replacement is prepared and published, because a copy-rename publish does not
-            // lock the chapter.
+            // Phase A: stage under the chapter gate only — no library gate is held while the
+            // extraction, split, ComicInfo copy and repack run.
             originalGate = await ChapterArchiveWriteGate.AcquireExclusiveAsync(
                 [originalCbzPath],
                 cancellationToken
             );
             originalPermit = ArchiveMutationPermit.CreateScope([originalCbzPath]);
 
-            // Re-evaluate under the held library + chapter gates/permit immediately before the
-            // first filesystem write/temp cleanup; a race that changed the indexed original path
-            // must refuse without overwriting a protected archive.
-            ApproveOriginalArchivePath(
-                librarySession.Index,
-                chapter,
-                originalCbzPath,
-                "under the held library and chapter gates"
-            );
-
-            librarySession.MarkMutationStarting();
-            librarySession.Index.Invalidate();
+            // The staged replacement is built from the source bytes as they are now; the publish
+            // recheck below compares the source against this probe and fails closed if it changed.
+            // The probe samples length, timestamps and a head+tail (≤ 8 KiB) hash — the same
+            // sampled-fingerprint tradeoff the mutation boundary's staged publish accepts.
+            if (
+                !TryProbeSourceArchive(
+                    originalCbzPath,
+                    out SourceProbeState stagedSourceState,
+                    out string probeReason
+                )
+            )
+            {
+                string refusal =
+                    $"the original archive '{originalCbzPath}' could not be probed before staging: {probeReason}";
+                logger.LogWarning(
+                    "Refusing to apply splits to chapter {ChapterId}: {Reason}. The original archive was preserved.",
+                    chapterId,
+                    refusal
+                );
+                throw new InvalidOperationException(
+                    $"Refusing to apply splits to chapter {chapterId}: {refusal}. The original archive was preserved."
+                );
+            }
 
             // These directories hold the chapter's private page bytes; create them owner-only rather
             // than letting Directory.CreateDirectory honour the process umask.
@@ -217,8 +201,124 @@ public class SplitApplicationService(
             // Repack Original
             ZipFile.CreateFromDirectory(newOriginalDir, originalReplacement.TempPath);
 
+            // A cancellation that landed during staging must not slip past the publish: nothing was
+            // marked or committed, and the finally below reclaims the staged temp and the private
+            // temp root without touching the archive or the version.
             cancellationToken.ThrowIfCancellationRequested();
+
+            // Release the chapter gate/permit before the library session is acquired: the library
+            // gate must never be taken while a chapter gate is held, and the publish below
+            // re-acquires both in the library -> chapter -> permit order.
+            originalPermit?.Dispose();
+            originalPermit = null;
+            originalGate?.Dispose();
+            originalGate = null;
+
+            // Phase B: acquire the library session briefly, revalidate the source fingerprint and
+            // the protected-original snapshot under the gates, then mark/commit/publish. Session
+            // disposal remains the publication fallback for failures after the mutation is marked.
+            librarySession = await LibraryMutationSession.TryAcquireAsync(
+                libraryRoots,
+                snapshot: null,
+                freshOriginalsLoader: ct =>
+                    OriginalArchiveIndex.LoadForLibraryAsync(dbContext, library, ct),
+                logger,
+                cancellationToken
+            );
+            if (librarySession is null)
+            {
+                const string reason =
+                    "a current complete versioned original archive index could not be loaded under the library mutation gate";
+                logger.LogWarning(
+                    "Refusing to apply splits to chapter {ChapterId}: {Reason}. The original archive was preserved.",
+                    chapterId,
+                    reason
+                );
+                throw new InvalidOperationException(
+                    $"Refusing to apply splits to chapter {chapterId}: {reason}. The original archive was preserved."
+                );
+            }
+
+            ApproveOriginalArchivePath(
+                librarySession.Index,
+                chapter,
+                originalCbzPath,
+                "under the library mutation gate"
+            );
+
+            // The exclusive alias-aware chapter gate plus a permit for nested writes is held while
+            // the replacement is published, because a copy-rename publish does not lock the chapter.
+            originalGate = await ChapterArchiveWriteGate.AcquireExclusiveAsync(
+                [originalCbzPath],
+                cancellationToken
+            );
+            originalPermit = ArchiveMutationPermit.CreateScope([originalCbzPath]);
+
+            // Re-evaluate under the held library + chapter gates/permit immediately before the
+            // commit; a race that changed the indexed original path must refuse without
+            // overwriting a protected archive.
+            ApproveOriginalArchivePath(
+                librarySession.Index,
+                chapter,
+                originalCbzPath,
+                "under the held library and chapter gates"
+            );
+
+            // The source must still be exactly what staging saw; anything else fails closed rather
+            // than publishing a split built from stale bytes over a concurrently rewritten
+            // original.
+            if (
+                !TryProbeSourceArchive(
+                    originalCbzPath,
+                    out SourceProbeState publishState,
+                    out string publishReason
+                )
+            )
+            {
+                string refusal =
+                    $"the original archive '{originalCbzPath}' could not be revalidated before publishing the staged replacement: {publishReason}";
+                logger.LogWarning(
+                    "Refusing to apply splits to chapter {ChapterId}: {Reason}. The original archive was preserved.",
+                    chapterId,
+                    refusal
+                );
+                throw new InvalidOperationException(
+                    $"Refusing to apply splits to chapter {chapterId}: {refusal}. The original archive was preserved."
+                );
+            }
+
+            if (publishState != stagedSourceState)
+            {
+                string refusal =
+                    $"the original archive '{originalCbzPath}' changed between staging and publishing; the staged replacement was not published";
+                logger.LogWarning(
+                    "Refusing to apply splits to chapter {ChapterId}: {Reason}. The original archive was preserved.",
+                    chapterId,
+                    refusal
+                );
+                throw new InvalidOperationException(
+                    $"Refusing to apply splits to chapter {chapterId}: {refusal}. The original archive was preserved."
+                );
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            librarySession.MarkMutationStarting();
+            librarySession.Index.Invalidate();
             originalReplacement.Commit(fileSystem);
+
+            // Every file modification is complete. Publish the mutation version while the library
+            // gate is still held, then release the replacement (a committed replacement has nothing
+            // left to clean up), the chapter gate/permit and the library session before the
+            // post-commit work below (repair enqueue and OnSplitsAppliedAsync), so a slow or
+            // failing queue or coordinator cannot hold the library gate.
+            librarySession.PublishMutationVersion();
+            originalReplacement = null;
+            originalPermit?.Dispose();
+            originalPermit = null;
+            originalGate?.Dispose();
+            originalGate = null;
+            librarySession.Dispose();
+            librarySession = null;
 
             // 2. An already-upscaled chapter is repaired by a RepairUpscaleTask, never upscaled here.
             // This apply runs on the standard task processor, concurrently with the ML loop
@@ -336,6 +436,88 @@ public class SplitApplicationService(
             // We could update metadata here if needed.
             // Since the file now exists, WriteComicInfoAsync would work if we wanted to ensure consistency.
             // For now, simply copying preserves the original metadata including fields we don't track.
+        }
+    }
+
+    /// <summary>
+    ///     Sampled fingerprint of the source archive captured at staging time: length, write and
+    ///     creation timestamps plus a head+tail (≤ 8 KiB) sample hash. The same sampling the
+    ///     mutation boundary's staged-publish recheck uses: a same-length, same-timestamp mid-file
+    ///     change could slip through, and the sampled tradeoff is accepted there and here alike.
+    /// </summary>
+    private readonly record struct SourceProbeState(
+        long Length,
+        DateTime LastWriteTimeUtc,
+        DateTime CreationTimeUtc,
+        string Fingerprint
+    );
+
+    private static bool TryProbeSourceArchive(
+        string path,
+        out SourceProbeState state,
+        out string reason
+    )
+    {
+        state = default;
+        reason = string.Empty;
+        try
+        {
+            if (Directory.Exists(path))
+            {
+                reason = "the path is a directory, not an archive file";
+                return false;
+            }
+
+            if (!File.Exists(path))
+            {
+                reason = "the archive file does not exist";
+                return false;
+            }
+
+            var info = new FileInfo(path);
+            using FileStream stream = new(
+                path,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete,
+                bufferSize: 4096,
+                FileOptions.SequentialScan
+            );
+            long length = stream.Length;
+            int sampleLength = (int)Math.Min(length, 8192);
+            byte[] sample = new byte[sampleLength];
+            if (sampleLength > 0)
+            {
+                int headLength = Math.Min(sampleLength, 4096);
+                stream.ReadAtLeast(
+                    sample.AsSpan(0, headLength),
+                    headLength,
+                    throwOnEndOfStream: false
+                );
+                int tailLength = sampleLength - headLength;
+                if (tailLength > 0)
+                {
+                    stream.Seek(length - tailLength, SeekOrigin.Begin);
+                    stream.ReadAtLeast(
+                        sample.AsSpan(headLength, tailLength),
+                        tailLength,
+                        throwOnEndOfStream: false
+                    );
+                }
+            }
+
+            state = new SourceProbeState(
+                length,
+                info.LastWriteTimeUtc,
+                info.CreationTimeUtc,
+                Convert.ToHexString(SHA256.HashData(sample))
+            );
+            return true;
+        }
+        catch (Exception ex)
+        {
+            reason = ex.Message;
+            return false;
         }
     }
 }

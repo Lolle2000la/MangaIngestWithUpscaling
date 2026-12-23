@@ -73,4 +73,10 @@
   <data name="Button_Save" xml:space="preserve">
     <value>保存</value>
   </data>
+  <data name="Error_SaveFailed" xml:space="preserve">
+    <value>アップスケーラー プロファイルの保存に失敗しました。もう一度お試しください。</value>
+  </data>
+  <data name="Error_ProfileNotFound" xml:space="preserve">
+    <value>アップスケーラー プロファイルは存在しません。</value>
+  </data>
 </root>

@@ -310,11 +310,23 @@ public class TaskQueue : ITaskQueue, IHostedService
         using var scope = _scopeFactory.CreateScope();
         var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
 
+        // Atomic conditional update: a concurrently removed row affects no rows instead of making
+        // SaveChanges throw DbUpdateConcurrencyException. Only mirror the new order in memory after
+        // the row actually changed, so a missing row cannot leave a ghost entry in the sorted set.
+        int affected = await TrySetOrderAsync(dbContext, task.Id, newOrder);
+
+        if (affected == 0)
+        {
+            _logger.LogDebug("Task {TaskId} was not reordered; it no longer exists.", task.Id);
+            return;
+        }
+
         // Determine which set to modify
         (SortedSet<PersistedTask> tasks, object lockObj) = IsUpscaleTask(task.Data)
             ? (_upscaleTasks, _upscaleTasksLock)
             : (_standardTasks, _standardTasksLock);
 
+        PersistedTask updatedTask;
         lock (lockObj)
         {
             // Find the task in the set by ID
@@ -324,27 +336,24 @@ public class TaskQueue : ITaskQueue, IHostedService
             {
                 // Remove and re-add to update sorting
                 tasks.Remove(taskInSet);
-                taskInSet.Order = newOrder; // Update order in the tracked object
+                taskInSet.Order = newOrder;
                 tasks.Add(taskInSet);
+                updatedTask = taskInSet;
             }
+            else
+            {
+                updatedTask = task;
+            }
+
+            task.Order = newOrder;
         }
-
-        // Fetch the task from the database to ensure we have the latest version
-        PersistedTask? existingTask = await dbContext.PersistedTasks.FirstOrDefaultAsync(t =>
-            t.Id == task.Id
-        );
-
-        if (existingTask == null)
-        {
-            return;
-        }
-
-        // Update the order and persist changes
-        existingTask.Order = newOrder;
-        await dbContext.SaveChangesAsync();
 
         // Notify listeners about the change
-        TaskEnqueuedOrChanged?.Invoke(existingTask);
+        var enqueuedHandler = TaskEnqueuedOrChanged;
+        if (enqueuedHandler != null)
+        {
+            await enqueuedHandler.Invoke(updatedTask);
+        }
     }
 
     public async Task MoveToFrontAsync(
@@ -569,9 +578,22 @@ public class TaskQueue : ITaskQueue, IHostedService
         using var scope = _scopeFactory.CreateScope();
         var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
 
+        // Conditional update instead of tracking the passed entity: a concurrent delete is a no-op
+        // rather than a DbUpdateConcurrencyException, and a row that is already Completed must not
+        // be resurrected. Failed and Canceled are both retryable from the task table UI. Only
+        // mirror the change in memory after the row actually transitioned.
+        int affected = await TryRetryAsync(dbContext, task.Id);
+
+        if (affected == 0)
+        {
+            _logger.LogDebug(
+                "Task {TaskId} was not retried; it no longer exists or is not in a retryable state.",
+                task.Id
+            );
+            return;
+        }
+
         task.Status = PersistedTaskStatus.Pending;
-        dbContext.Update(task);
-        await dbContext.SaveChangesAsync();
 
         if (IsUpscaleTask(task.Data))
         {
@@ -598,7 +620,11 @@ public class TaskQueue : ITaskQueue, IHostedService
             }
         }
 
-        TaskEnqueuedOrChanged?.Invoke(task);
+        var enqueuedHandler = TaskEnqueuedOrChanged;
+        if (enqueuedHandler != null)
+        {
+            await enqueuedHandler.Invoke(task);
+        }
     }
 
     /// <summary>
@@ -644,73 +670,100 @@ public class TaskQueue : ITaskQueue, IHostedService
         var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
 
         // Only consider Pending and retryable Failed tasks here; we will explicitly recover stranded Processing elsewhere
-        // Filter by Status in DB to avoid full table scan
+        // Filter by Status in DB to avoid full table scan. The candidates are detached so a
+        // concurrent status change or delete cannot make SaveChanges roll back the whole replay.
         var candidateTasks = await dbContext
-            .PersistedTasks.Where(t =>
+            .PersistedTasks.AsNoTracking()
+            .Where(t =>
                 t.Status == PersistedTaskStatus.Pending || t.Status == PersistedTaskStatus.Failed
             )
             .OrderBy(t => t.Order)
             .ToListAsync(cancellationToken);
 
-        var pendingTasks = candidateTasks
+        var eligibleTasks = candidateTasks
             .Where(t =>
                 t.Status == PersistedTaskStatus.Pending
                 || (t.Status == PersistedTaskStatus.Failed && t.RetryCount < t.Data.RetryFor)
             )
             .ToList();
 
-        // Load tasks into sorted sets and signal their presence
-        bool dbChanged = false;
-        var changedTasks = new List<PersistedTask>();
-        foreach (var task in pendingTasks)
+        // Mirror each task into the in-memory queues as soon as it is eligible. A Failed task is
+        // only transitioned if the conditional update still matches its row, so a row that was
+        // deleted or changed to a terminal state concurrently is neither resurrected nor enqueued.
+        // Enqueueing/signaling immediately after each successful transition (instead of batching
+        // after the loop) ensures a mid-loop cancellation or database error cannot orphan a row
+        // that is already Pending in the database. The status is persisted before the task is
+        // enqueued/signaled so a processor cannot observe the old 'Failed' state.
+        foreach (var task in eligibleTasks)
         {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            bool transitioned = false;
             if (task.Status == PersistedTaskStatus.Failed)
             {
+                int affected = await TryTransitionStatusAsync(
+                    dbContext,
+                    task.Id,
+                    PersistedTaskStatus.Failed,
+                    PersistedTaskStatus.Pending,
+                    cancellationToken
+                );
+
+                if (affected == 0)
+                {
+                    _logger.LogDebug(
+                        "Skipping replay of task {TaskId}; it was removed or changed concurrently.",
+                        task.Id
+                    );
+                    continue;
+                }
+
                 task.Status = PersistedTaskStatus.Pending;
-                dbContext.Update(task);
-                dbChanged = true;
-                changedTasks.Add(task);
+                transitioned = true;
+            }
+
+            EnqueueInMemory(task);
+
+            if (transitioned)
+            {
+                // Notify listeners (TaskRegistry/UI) that this Failed task is now Pending.
+                var enqueuedHandler = TaskEnqueuedOrChanged;
+                if (enqueuedHandler != null)
+                {
+                    await enqueuedHandler.Invoke(task);
+                }
             }
         }
+    }
 
-        if (dbChanged)
+    /// <summary>
+    ///     Adds a replayed task to its in-memory sorted set and signals the matching channel when
+    ///     the set accepted it. Does not touch the database.
+    /// </summary>
+    private void EnqueueInMemory(PersistedTask task)
+    {
+        if (IsUpscaleTask(task.Data))
         {
-            // Save status changes before they are added to the in-memory queue and signaled.
-            // This prevents a processor from seeing the old 'Failed' status if it wakes up immediately.
-            await dbContext.SaveChangesAsync(cancellationToken);
-
-            // Notify listeners (TaskRegistry/UI) that Failed tasks are now Pending
-            foreach (var task in changedTasks)
+            bool added;
+            lock (_upscaleTasksLock)
             {
-                TaskEnqueuedOrChanged?.Invoke(task);
+                added = _upscaleTasks.Add(task);
+            }
+            if (added)
+            {
+                _upscaleChannel.Writer.TryWrite(Signal);
             }
         }
-
-        foreach (var task in pendingTasks)
+        else
         {
-            if (IsUpscaleTask(task.Data))
+            bool added;
+            lock (_standardTasksLock)
             {
-                bool added;
-                lock (_upscaleTasksLock)
-                {
-                    added = _upscaleTasks.Add(task);
-                }
-                if (added)
-                {
-                    _upscaleChannel.Writer.TryWrite(Signal);
-                }
+                added = _standardTasks.Add(task);
             }
-            else
+            if (added)
             {
-                bool added;
-                lock (_standardTasksLock)
-                {
-                    added = _standardTasks.Add(task);
-                }
-                if (added)
-                {
-                    _standardChannel.Writer.TryWrite(Signal);
-                }
+                _standardChannel.Writer.TryWrite(Signal);
             }
         }
     }
@@ -752,6 +805,153 @@ public class TaskQueue : ITaskQueue, IHostedService
     public event Func<PersistedTask, Task>? TaskRemoved;
 
     private static int? GetChapterId(BaseTask data) => TaskClassifier.GetChapterId(data);
+
+    /// <summary>
+    ///     Compare-and-set status transition. Relational providers use a single guarded
+    ///     <c>UPDATE</c> so a concurrent delete or status change affects zero rows instead of
+    ///     throwing on <c>SaveChanges</c>. The EF in-memory provider (used by some tests) does not
+    ///     implement <c>ExecuteUpdate</c>, so it falls back to an equivalent tracked conditional
+    ///     update.
+    /// </summary>
+    private static async Task<int> TryTransitionStatusAsync(
+        ApplicationDbContext dbContext,
+        int taskId,
+        PersistedTaskStatus requiredStatus,
+        PersistedTaskStatus newStatus,
+        CancellationToken cancellationToken = default
+    )
+    {
+        if (dbContext.Database.IsRelational())
+        {
+            return await dbContext
+                .PersistedTasks.Where(t => t.Id == taskId && t.Status == requiredStatus)
+                .ExecuteUpdateAsync(
+                    setters => setters.SetProperty(t => t.Status, newStatus),
+                    cancellationToken
+                );
+        }
+
+        PersistedTask? row = await dbContext.PersistedTasks.FirstOrDefaultAsync(
+            t => t.Id == taskId && t.Status == requiredStatus,
+            cancellationToken
+        );
+        if (row is null)
+        {
+            return 0;
+        }
+
+        row.Status = newStatus;
+        try
+        {
+            await dbContext.SaveChangesAsync(cancellationToken);
+            return 1;
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            dbContext.ChangeTracker.Clear();
+            return 0;
+        }
+    }
+
+    /// <summary>
+    ///     Compare-and-set retry transition. <see cref="PersistedTaskStatus.Failed" /> and
+    ///     <see cref="PersistedTaskStatus.Canceled" /> are retryable (both expose Retry in the task
+    ///     table UI); a row in any other state — notably
+    ///     <see cref="PersistedTaskStatus.Completed" /> — is left untouched and affects zero rows.
+    ///     Uses the same relational/in-memory split as
+    ///     <see cref="TryTransitionStatusAsync" />.
+    /// </summary>
+    private static async Task<int> TryRetryAsync(
+        ApplicationDbContext dbContext,
+        int taskId,
+        CancellationToken cancellationToken = default
+    )
+    {
+        if (dbContext.Database.IsRelational())
+        {
+            return await dbContext
+                .PersistedTasks.Where(t =>
+                    t.Id == taskId
+                    && (
+                        t.Status == PersistedTaskStatus.Failed
+                        || t.Status == PersistedTaskStatus.Canceled
+                    )
+                )
+                .ExecuteUpdateAsync(
+                    setters => setters.SetProperty(t => t.Status, PersistedTaskStatus.Pending),
+                    cancellationToken
+                );
+        }
+
+        PersistedTask? row = await dbContext.PersistedTasks.FirstOrDefaultAsync(
+            t =>
+                t.Id == taskId
+                && (
+                    t.Status == PersistedTaskStatus.Failed
+                    || t.Status == PersistedTaskStatus.Canceled
+                ),
+            cancellationToken
+        );
+        if (row is null)
+        {
+            return 0;
+        }
+
+        row.Status = PersistedTaskStatus.Pending;
+        try
+        {
+            await dbContext.SaveChangesAsync(cancellationToken);
+            return 1;
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            dbContext.ChangeTracker.Clear();
+            return 0;
+        }
+    }
+
+    /// <summary>
+    ///     Compare-and-set order update. See <see cref="TryTransitionStatusAsync" /> for the
+    ///     relational/in-memory split.
+    /// </summary>
+    private static async Task<int> TrySetOrderAsync(
+        ApplicationDbContext dbContext,
+        int taskId,
+        int newOrder,
+        CancellationToken cancellationToken = default
+    )
+    {
+        if (dbContext.Database.IsRelational())
+        {
+            return await dbContext
+                .PersistedTasks.Where(t => t.Id == taskId)
+                .ExecuteUpdateAsync(
+                    setters => setters.SetProperty(t => t.Order, newOrder),
+                    cancellationToken
+                );
+        }
+
+        PersistedTask? row = await dbContext.PersistedTasks.FirstOrDefaultAsync(
+            t => t.Id == taskId,
+            cancellationToken
+        );
+        if (row is null)
+        {
+            return 0;
+        }
+
+        row.Order = newOrder;
+        try
+        {
+            await dbContext.SaveChangesAsync(cancellationToken);
+            return 1;
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            dbContext.ChangeTracker.Clear();
+            return 0;
+        }
+    }
 
     private static int CompareChapters(Chapter a, Chapter b)
     {

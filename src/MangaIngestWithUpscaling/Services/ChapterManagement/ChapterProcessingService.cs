@@ -21,7 +21,8 @@ public partial class ChapterProcessingService(
     IUpscalerJsonHandlingService upscalerJsonHandlingService,
     IFileSystem fileSystem,
     IStringLocalizer<ChapterProcessingService> localizer,
-    ILogger<ChapterProcessingService> logger
+    ILogger<ChapterProcessingService> logger,
+    IDbContextFactory<ApplicationDbContext>? dbContextFactory = null
 ) : IChapterProcessingService
 {
     /// <summary>
@@ -286,9 +287,10 @@ public partial class ChapterProcessingService(
             {
                 LibraryMutationSession session = LibraryMutationSession.Acquire(
                     roots,
-                    snapshot: null,
+                    snapshot: protectedOriginals,
                     freshOriginalsLoader: () => LoadOriginalIndex(library, cancellationToken),
-                    logger
+                    logger,
+                    reuseValidatedSnapshot: true
                 );
                 using (session)
                 {
@@ -337,9 +339,26 @@ public partial class ChapterProcessingService(
     {
         // This API is synchronous and can be reached from a synchronisation context; run the async
         // index load off it so an EF continuation cannot be posted back to a blocked dispatcher.
-        return Task.Run(() =>
-                OriginalArchiveIndex.LoadForLibraryAsync(dbContext, library, cancellationToken)
-            )
+        // When the factory is available (production DI always supplies it) the load uses a
+        // short-lived context owned exclusively by this call instead of the shared scoped context.
+        // The optional parameter keeps existing direct constructor call sites source compatible;
+        // those fall back to the supplied context.
+        return Task.Run(async () =>
+            {
+                if (dbContextFactory is null)
+                {
+                    return await OriginalArchiveIndex
+                        .LoadForLibraryAsync(dbContext, library, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+
+                await using ApplicationDbContext indexContext = await dbContextFactory
+                    .CreateDbContextAsync(cancellationToken)
+                    .ConfigureAwait(false);
+                return await OriginalArchiveIndex
+                    .LoadForLibraryAsync(indexContext, library, cancellationToken)
+                    .ConfigureAwait(false);
+            })
             .ConfigureAwait(false)
             .GetAwaiter()
             .GetResult();

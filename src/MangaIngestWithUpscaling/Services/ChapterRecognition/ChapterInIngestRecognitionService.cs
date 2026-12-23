@@ -15,7 +15,8 @@ namespace MangaIngestWithUpscaling.Services.ChapterRecognition;
 public class ChapterInIngestRecognitionService(
     IMetadataHandlingService metadataExtractionService,
     ILibraryFilteringService filteringService,
-    ILogger<ChapterInIngestRecognitionService> logger
+    ILogger<ChapterInIngestRecognitionService> logger,
+    int? maxDegreeOfParallelism = null
 ) : IChapterInIngestRecognitionService
 {
     private const string IgnoredNoComicInfo =
@@ -23,6 +24,16 @@ public class ChapterInIngestRecognitionService(
 
     private const string IgnoredEmptySeries =
         "ComicInfo.xml has no <Series> and no parent folder to derive one from";
+
+    /// <summary>
+    ///     How many candidates may be inspected (archive open + metadata read) at once. Uncapped
+    ///     parallelism let a large library open every CBZ simultaneously; the default stays within
+    ///     the processor count and a configured value is never allowed below one.
+    /// </summary>
+    private readonly int _maxDegreeOfParallelism = Math.Max(
+        1,
+        maxDegreeOfParallelism ?? Math.Clamp(Environment.ProcessorCount, 1, 8)
+    );
 
     /// <inheritdoc />
     public async IAsyncEnumerable<FoundChapter> FindAllChaptersAt(
@@ -47,6 +58,7 @@ public class ChapterInIngestRecognitionService(
                     var parallelOptions = new ParallelOptions
                     {
                         CancellationToken = cancellationToken,
+                        MaxDegreeOfParallelism = _maxDegreeOfParallelism,
                     };
 
                     await Parallel.ForEachAsync(

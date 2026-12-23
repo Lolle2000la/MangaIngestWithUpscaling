@@ -3,6 +3,7 @@
 @using MangaIngestWithUpscaling.Data.LibraryManagement
 @using MangaIngestWithUpscaling.Services.MetadataHandling
 @using MangaIngestWithUpscaling.Shared.Data.LibraryManagement
+@using Microsoft.EntityFrameworkCore.ChangeTracking
 
 @inject ApplicationDbContext DbContext
 @inject IMangaMetadataChanger MetadataChanger
@@ -50,9 +51,10 @@
                         </MudItem>
 
                         <MudItem xs="12">
-                            <MudTextField Label="@Loc["Label_PrimaryTitle"]" @bind-Value="manga.PrimaryTitle"
+                            <MudTextField Label="@Loc["Label_PrimaryTitle"]" @bind-Value="editPrimaryTitle"
                                 Immediate="true" Variant="Variant.Outlined"
-                                HelperText="@Loc["Helper_PrimaryTitle"]" Required Disabled="@Rename.IsRenaming" />
+                                HelperText="@Loc["Helper_PrimaryTitle"]" Required
+                                Disabled="@(Rename.IsRenaming || _isSaving)" />
                             <MudCheckBox T="bool" Label="@Loc["Label_AddOldTitle"]"
                                 @bind-Value="addOldTitleToOtherTitles" Size="Size.Small" Class="mt-2"
                                 Disabled="@Rename.IsRenaming" />
@@ -60,9 +62,9 @@
 
                         <MudItem md="6" xs="12">
                             <MudSelect T="int?" Label="@Loc["Label_UpscalerProfile"]"
-                                @bind-Value="manga.UpscalerProfilePreferenceId"
+                                @bind-Value="editUpscalerProfilePreferenceId"
                                 HelperText="@Loc["Helper_UpscalerProfile"]" Variant="Variant.Outlined"
-                                Disabled="@Rename.IsRenaming">
+                                Disabled="@(Rename.IsRenaming || _isSaving)">
                                 <MudSelectItem T="int?" Value="@((int?)null)">@Loc["Option_None"]</MudSelectItem>
                                 @foreach (var profile in upscalerProfiles)
                                 {
@@ -73,8 +75,8 @@
 
                         <MudItem md="6" xs="12">
                             <MudSelect T="bool?" Label="@Loc["Label_ChapterMerging"]"
-                                @bind-Value="manga.MergeChapterParts" HelperText="@Loc["Helper_ChapterMerging"]"
-                                Variant="Variant.Outlined" Disabled="@Rename.IsRenaming">
+                                @bind-Value="editMergeChapterParts" HelperText="@Loc["Helper_ChapterMerging"]"
+                                Variant="Variant.Outlined" Disabled="@(Rename.IsRenaming || _isSaving)">
                                 <MudSelectItem T="bool?" Value="@((bool?)null)">@Loc["Option_Default"]
                                 </MudSelectItem>
                                 <MudSelectItem T="bool?" Value="@true">@Loc["Option_AlwaysMerge"]</MudSelectItem>
@@ -121,7 +123,7 @@
                                         HelperText="@Loc["Helper_AltTitle"]" />
                                     <MudButton StartIcon="@Icons.Material.Filled.Add" Variant="Variant.Filled"
                                         Color="Color.Primary"
-                                        Disabled="@(string.IsNullOrWhiteSpace(newTitle) || Rename.IsRenaming)"
+                                        Disabled="@(string.IsNullOrWhiteSpace(newTitle) || Rename.IsRenaming || _isSaving)"
                                         OnClick="_ => AddAlternativeTitle()" Class="flex-shrink-0">
                                         @Loc["Button_AddTitle"]
                                     </MudButton>
@@ -131,7 +133,7 @@
 
                         <MudItem xs="12">
                             <MudText Typo="Typo.h6" Class="mb-3">@Loc["Header_CurrentTitles"]</MudText>
-                            @if (!manga.OtherTitles.Any())
+                            @if (!draftAlternativeTitles.Any())
                             {
                                 <MudPaper Elevation="0" Class="pa-4 text-center"
                                     Style="border: 2px dashed var(--mud-palette-lines-inputs);">
@@ -145,8 +147,8 @@
                             }
                             else
                             {
-                                <MudList T="MangaAlternativeTitle" @ref="titlesList" @bind-SelectedValues="selectedTitles">
-                                    @foreach (var title in manga.OtherTitles.OrderBy(t => t.Title))
+                                <MudList T="AltTitleDraft" @ref="titlesList" @bind-SelectedValues="selectedTitles">
+                                    @foreach (var title in draftAlternativeTitles.OrderBy(t => t.Title))
                                     {
                                         <MudListItem Value="@title">
                                             <MudPaper Elevation="1" Class="pa-3">
@@ -157,8 +159,8 @@
                                                     <MudTooltip Text="@Loc["Tooltip_RemoveTitle"]">
                                                         <MudIconButton Icon="@Icons.Material.Filled.Delete" Color="Color.Error"
                                                             Size="Size.Small"
-                                                            OnClick="() => manga.OtherTitles.Remove(title)"
-                                                            Disabled="@Rename.IsRenaming" />
+                                                            OnClick="() => RemoveAlternativeTitle(title)"
+                                                            Disabled="@(Rename.IsRenaming || _isSaving)" />
                                                     </MudTooltip>
                                                 </MudStack>
                                             </MudPaper>
@@ -207,6 +209,7 @@
                     <MudStack Row="true" AlignItems="AlignItems.Center" Spacing="2">
                         <MudText Typo="Typo.caption" Color="Color.Info">@Rename.Status</MudText>
                         <MudButton Variant="Variant.Text" Color="Color.Warning" Size="Size.Small"
+                            Class="rename-cancel-button"
                             StartIcon="@Icons.Material.Filled.Cancel" OnClick="Rename.CancelRename"
                             Disabled="@Rename.IsCancelling">
                             @RenameLoc["Rename_Cancel"]
@@ -231,13 +234,14 @@
                 </MudText>
 
                 <MudStack Row="true" Spacing="2">
-                    <MudButton Href="mangas" StartIcon="@Icons.Material.Filled.Cancel" Variant="Variant.Text"
-                        Color="Color.Default" Disabled="@Rename.IsRenaming">
+                    <MudButton StartIcon="@Icons.Material.Filled.Cancel" Variant="Variant.Text"
+                        Color="Color.Default" OnClick="Cancel"
+                        Disabled="@(Rename.IsRenaming || _isSaving)">
                         @Loc["Button_Cancel"]
                     </MudButton>
                     <MudButton StartIcon="@Icons.Material.Filled.Save" Variant="Variant.Filled" Color="Color.Primary"
                         OnClick="Save"
-                        Disabled="@(!isTouched || !isValid || Rename.IsRenaming || _renameStateUncertain)">
+                        Disabled="@(!isTouched || !isValid || Rename.IsRenaming || _renameStateUncertain || _isSaving)">
                         @Loc["Button_SaveChanges"]
                     </MudButton>
                 </MudStack>
@@ -261,16 +265,35 @@ else
     private bool addOldTitleToOtherTitles = true;
     private List<UpscalerProfile> upscalerProfiles = [];
 
+    // Editable fields live in local drafts until Save applies them, so cancelling or navigating
+    // away never leaves a dirty tracked entity on the circuit-scoped context.
+    private string editPrimaryTitle = string.Empty;
+    private int? editUpscalerProfilePreferenceId;
+    private bool? editMergeChapterParts;
+    private List<AltTitleDraft> draftAlternativeTitles = [];
+
     private RenameProgressState? _rename;
     private RenameProgressState Rename => _rename ??= new RenameProgressState(RenameLoc, RefreshAsync);
 
     private bool _renameStateUncertain;
+    private bool _isSaving;
 
-    private IReadOnlyCollection<MangaAlternativeTitle>? selectedTitles;
+    private IReadOnlyCollection<AltTitleDraft>? selectedTitles;
 
     private MudForm form = default!;
-    private MudList<MangaAlternativeTitle> titlesList = default!;
+    private MudList<AltTitleDraft> titlesList = default!;
     private MudTextField<string> newTitleField = default!;
+
+    private sealed record AltTitleDraft(string Title);
+
+    private sealed class EditSnapshot
+    {
+        public required string PrimaryTitle { get; init; }
+        public int? UpscalerProfilePreferenceId { get; init; }
+        public bool? MergeChapterParts { get; init; }
+        public required List<MangaAlternativeTitle> ExistingTitles { get; init; }
+        public List<MangaAlternativeTitle> AddedTitles { get; } = [];
+    }
 
     protected override async Task OnInitializedAsync()
     {
@@ -289,23 +312,43 @@ else
         }
 
         originalTitle = manga.PrimaryTitle;
+        InitializeDraftsFromManga();
         upscalerProfiles = await DbContext.UpscalerProfiles.ToListAsync();
+    }
+
+    private void InitializeDraftsFromManga()
+    {
+        if (manga is null)
+        {
+            return;
+        }
+
+        editPrimaryTitle = manga.PrimaryTitle;
+        editUpscalerProfilePreferenceId = manga.UpscalerProfilePreferenceId;
+        editMergeChapterParts = manga.MergeChapterParts;
+        draftAlternativeTitles = manga
+            .OtherTitles.Select(title => new AltTitleDraft(title.Title))
+            .ToList();
+        selectedTitles = null;
     }
 
     private void AddAlternativeTitle()
     {
         if (!string.IsNullOrEmpty(newTitle) && manga is not null)
         {
-            manga.OtherTitles.Add(new MangaAlternativeTitle
+            if (!draftAlternativeTitles.Any(title => title.Title == newTitle))
             {
-                Title = newTitle,
-                MangaId = manga.Id,
-                Manga = manga
-            });
+                draftAlternativeTitles.Add(new AltTitleDraft(newTitle));
+            }
             newTitle = string.Empty; // Clear the input field
         }
     }
 
+    private void RemoveAlternativeTitle(AltTitleDraft title)
+    {
+        draftAlternativeTitles.Remove(title);
+        selectedTitles = null;
+    }
 
     private async Task RefreshAsync()
     {
@@ -373,7 +416,7 @@ else
 
             manga = reloaded;
             originalTitle = manga.PrimaryTitle;
-            selectedTitles = null;
+            InitializeDraftsFromManga();
             return true;
         }
         catch (Exception ex)
@@ -387,28 +430,55 @@ else
         }
     }
 
+    private Task Cancel()
+    {
+        if (manga is null || _isSaving || Rename.IsRenaming)
+        {
+            return Task.CompletedTask;
+        }
+
+        // Drafts are the only edited state; resetting them discards the edits while the tracked
+        // entity stays untouched, then return to the list.
+        InitializeDraftsFromManga();
+        newTitle = string.Empty;
+        NavigationManager.NavigateTo("/mangas");
+        return Task.CompletedTask;
+    }
+
     private async Task Save()
     {
-        if (manga is null || Rename.IsRenaming || _renameStateUncertain)
+        if (manga is null || _isSaving || Rename.IsRenaming || _renameStateUncertain)
         {
             return;
         }
 
-        await form.ValidateAsync();
-        if (!isValid)
-        {
-            Snackbar.Add(Loc["Error_FormValidation"], Severity.Error);
-            return;
-        }
-
+        // Set and render the busy state before validation: validating awaits, and a double click
+        // during that window would otherwise start a second save/rename.
+        _isSaving = true;
+        EditSnapshot? snapshot = null;
         try
         {
-            if (manga.PrimaryTitle != originalTitle)
+            await RefreshAsync();
+
+            await form.ValidateAsync();
+            if (!isValid)
             {
-                var newTitle = manga.PrimaryTitle;
+                Snackbar.Add(Loc["Error_FormValidation"], Severity.Error);
+                return;
+            }
+
+            bool willRename = editPrimaryTitle != originalTitle;
+            snapshot = ApplyDraftsToTrackedManga(willRename);
+
+            if (willRename)
+            {
+                string targetTitle = editPrimaryTitle;
+                // ChangeMangaTitle adds the tracked PrimaryTitle (the original) to alternative
+                // titles and removes the target title from them, so the tracked title must still
+                // be the original at this point.
                 manga.PrimaryTitle = originalTitle;
 
-                Rename.BeginRename(string.Format(RenameLoc["Rename_Started"], newTitle));
+                Rename.BeginRename(string.Format(RenameLoc["Rename_Started"], targetTitle));
                 // Render the progress bar and status before the changer can block on the library
                 // mutation gate or index.
                 await RefreshAsync();
@@ -421,7 +491,7 @@ else
                 {
                     result = await MetadataChanger.ChangeMangaTitle(
                         manga,
-                        newTitle,
+                        targetTitle,
                         addOldTitleToOtherTitles,
                         cancellationToken: renameToken,
                         progress: renameProgress
@@ -445,9 +515,16 @@ else
 
                 if (result is not RenameResult.Ok)
                 {
+                    RestoreSnapshot(manga, snapshot);
                     Snackbar.Add(Loc["Error_ChangeTitle"], Severity.Error);
                     return;
                 }
+
+                originalTitle = manga.PrimaryTitle;
+            }
+            else
+            {
+                manga.PrimaryTitle = editPrimaryTitle;
             }
 
             await DbContext.SaveChangesAsync();
@@ -457,8 +534,137 @@ else
         }
         catch (Exception e)
         {
+            if (snapshot is not null)
+            {
+                RestoreSnapshot(manga, snapshot);
+            }
             Snackbar.Add($"Error: {e.Message}", Severity.Error);
-            Logger.LogError(e, Loc["Error_Saving"], manga.Id);
+            Logger.LogError(e, Loc["Error_Saving"], manga?.Id);
+        }
+        finally
+        {
+            _isSaving = false;
+            await RefreshAsync();
+        }
+    }
+
+    private EditSnapshot ApplyDraftsToTrackedManga(bool willRename)
+    {
+        Manga tracked = manga!;
+        var snapshot = new EditSnapshot
+        {
+            PrimaryTitle = tracked.PrimaryTitle,
+            UpscalerProfilePreferenceId = tracked.UpscalerProfilePreferenceId,
+            MergeChapterParts = tracked.MergeChapterParts,
+            ExistingTitles = tracked.OtherTitles.ToList(),
+        };
+
+        tracked.UpscalerProfilePreferenceId = editUpscalerProfilePreferenceId;
+        tracked.MergeChapterParts = editMergeChapterParts;
+
+        List<string> desiredTitles = draftAlternativeTitles
+            .Select(title => title.Title)
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+        var desired = desiredTitles.ToHashSet(StringComparer.Ordinal);
+
+        foreach (MangaAlternativeTitle existing in snapshot.ExistingTitles)
+        {
+            if (desired.Contains(existing.Title))
+            {
+                continue;
+            }
+            if (willRename && addOldTitleToOtherTitles && existing.Title == originalTitle)
+            {
+                // The rename keeps the old title; removing it here would also collide with the
+                // row ChangePrimaryTitle creates for the same composite key.
+                continue;
+            }
+
+            DbContext.MangaAlternativeTitles.Remove(existing);
+            tracked.OtherTitles.Remove(existing);
+        }
+
+        foreach (string title in desiredTitles)
+        {
+            if (tracked.OtherTitles.Any(existing => existing.Title == title))
+            {
+                continue;
+            }
+
+            var added = new MangaAlternativeTitle
+            {
+                Title = title,
+                MangaId = tracked.Id,
+                Manga = tracked,
+            };
+            tracked.OtherTitles.Add(added);
+            snapshot.AddedTitles.Add(added);
+        }
+
+        return snapshot;
+    }
+
+    /// <summary>
+    ///     Undoes the tracked mutations applied by a failed save so no dirty state is left on the
+    ///     circuit-scoped context for an unrelated SaveChangesAsync to persist later.
+    /// </summary>
+    private void RestoreSnapshot(Manga tracked, EditSnapshot snapshot)
+    {
+        tracked.PrimaryTitle = snapshot.PrimaryTitle;
+        tracked.UpscalerProfilePreferenceId = snapshot.UpscalerProfilePreferenceId;
+        tracked.MergeChapterParts = snapshot.MergeChapterParts;
+
+        var existing = new HashSet<MangaAlternativeTitle>(snapshot.ExistingTitles);
+
+        foreach (
+            MangaAlternativeTitle title in snapshot
+                .AddedTitles.Concat(tracked.OtherTitles.ToList())
+                .Distinct()
+                .ToList()
+        )
+        {
+            if (existing.Contains(title))
+            {
+                continue;
+            }
+            if (tracked.OtherTitles.Contains(title))
+            {
+                tracked.OtherTitles.Remove(title);
+            }
+            EntityEntry<MangaAlternativeTitle> entry = DbContext.Entry(title);
+            if (entry.State != EntityState.Detached)
+            {
+                entry.State = EntityState.Detached;
+            }
+        }
+
+        foreach (MangaAlternativeTitle existingTitle in snapshot.ExistingTitles)
+        {
+            if (!tracked.OtherTitles.Contains(existingTitle))
+            {
+                tracked.OtherTitles.Add(existingTitle);
+            }
+            EntityEntry<MangaAlternativeTitle> entry = DbContext.Entry(existingTitle);
+            if (entry.State != EntityState.Unchanged && entry.State != EntityState.Detached)
+            {
+                entry.State = EntityState.Unchanged;
+            }
+        }
+
+        // Detach any alternative title the rename added that is no longer reachable from the
+        // collection; otherwise it would stay queued as Added for the next SaveChangesAsync.
+        foreach (
+            EntityEntry<MangaAlternativeTitle> entry in DbContext
+                .ChangeTracker.Entries<MangaAlternativeTitle>()
+                .Where(e => e.Entity.MangaId == tracked.Id && !existing.Contains(e.Entity))
+                .ToList()
+        )
+        {
+            if (entry.State != EntityState.Detached)
+            {
+                entry.State = EntityState.Detached;
+            }
         }
     }
 }

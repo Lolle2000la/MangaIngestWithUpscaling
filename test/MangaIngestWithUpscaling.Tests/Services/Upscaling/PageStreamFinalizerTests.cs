@@ -325,6 +325,57 @@ public class PageStreamFinalizerTests
 
     [Fact]
     [Trait("Category", "Unit")]
+    public async Task FinalizeAsync_WhenTheFinalizeIsCancelled_ReturnsTransientFailureAndKeepsTheSpoolRetryable()
+    {
+        var spool = Complete();
+        PageStreamSession session = Session();
+        var dropped = new List<(PageStreamSession Session, PageSpoolState State)>();
+        var failures = new List<(int TaskId, string Message)>();
+        PageStreamFinalizer finalizer = Finalizer(spool);
+
+        PageStreamFinalizeOutcome outcome = await finalizer.FinalizeAsync(
+            session,
+            session.Identity,
+            () => throw new OperationCanceledException("request cancelled"),
+            (droppedSession, state) => dropped.Add((droppedSession, state)),
+            (taskId, message) =>
+            {
+                failures.Add((taskId, message));
+                return Task.CompletedTask;
+            },
+            Texts
+        );
+
+        Assert.Equal(PageStreamFinalizeStatus.TransientFailure, outcome.Status);
+        Assert.False(outcome.ResetSpool);
+        Assert.Equal("request cancelled", outcome.Message);
+        Assert.Empty(dropped);
+        Assert.Empty(failures);
+        spool.DidNotReceive().ForgetMissingPages(Arg.Any<PageStreamSession>());
+        spool.Received(1).EndAssembly(session);
+
+        // The claim was released and the spool kept, so a later retry can finalize the session.
+        PageStreamFinalizeOutcome retry = await finalizer.FinalizeAsync(
+            session,
+            session.Identity,
+            () => Task.CompletedTask,
+            (droppedSession, state) => dropped.Add((droppedSession, state)),
+            (taskId, message) =>
+            {
+                failures.Add((taskId, message));
+                return Task.CompletedTask;
+            },
+            Texts
+        );
+
+        Assert.Equal(PageStreamFinalizeStatus.FinalizedSuccessfully, retry.Status);
+        Assert.Equal(new[] { (session, PageSpoolState.Published) }, dropped);
+        Assert.Empty(failures);
+        spool.Received(2).EndAssembly(session);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public async Task FinalizeAsync_OnAResetRestart_SealsAbandonedAndKeepsTheDirectory()
     {
         string spoolDirectory = Directory.CreateTempSubdirectory("finalizer_spool_reset").FullName;
@@ -381,6 +432,40 @@ public class PageStreamFinalizerTests
                 // Best-effort cleanup of the per-test temp directory.
             }
         }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task FinalizeAsync_WhenAnAggregateWrapsACancellation_ReturnsTransientFailureWithoutFailingTheTask()
+    {
+        var spool = Complete();
+        PageStreamSession session = Session();
+        var dropped = new List<(PageStreamSession Session, PageSpoolState State)>();
+        var failures = new List<(int TaskId, string Message)>();
+        var aggregate = new AggregateException(
+            new InvalidOperationException("permanent"),
+            new OperationCanceledException("cancelled")
+        );
+
+        PageStreamFinalizeOutcome outcome = await Finalizer(spool)
+            .FinalizeAsync(
+                session,
+                session.Identity,
+                () => throw aggregate,
+                (droppedSession, state) => dropped.Add((droppedSession, state)),
+                (taskId, message) =>
+                {
+                    failures.Add((taskId, message));
+                    return Task.CompletedTask;
+                },
+                Texts
+            );
+
+        Assert.Equal(PageStreamFinalizeStatus.TransientFailure, outcome.Status);
+        Assert.False(outcome.ResetSpool);
+        Assert.Empty(dropped);
+        Assert.Empty(failures);
+        spool.Received(1).EndAssembly(session);
     }
 
     private static PageStreamFinalizer Finalizer(IPageSpoolStore spool) =>

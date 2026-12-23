@@ -7,12 +7,15 @@
 @using Humanizer
 @using System.Globalization
 
+@implements IDisposable
 
-@inject ApplicationDbContext DbContext
+@inject IDbContextFactory<ApplicationDbContext> DbContextFactory
 @inject IDialogService DialogService
+@inject ISnackbar Snackbar
 @inject TaskQueue TaskQueue
 @inject IStringLocalizer<Libraries> Loc
 @inject IStringLocalizer<SharedResource> SharedLoc
+@inject ILogger<Libraries> Logger
 
 <PageTitle>@Loc["PageTitle"]</PageTitle>
 
@@ -189,7 +192,8 @@
 
                                 <MudTooltip Text="@Loc["Tooltip_Delete"]">
                                     <MudIconButton Icon="@Icons.Material.Filled.Delete" Color="Color.Error"
-                                        Size="Size.Small" OnClick="@(e => OnDeleteLibraryEntry(context))" />
+                                        Size="Size.Small" Disabled="@_isDeleting"
+                                        OnClick="@(e => OnDeleteLibraryEntry(context))" />
                                 </MudTooltip>
                             </MudStack>
                         </MudTd>
@@ -202,6 +206,8 @@
 
 @code {
     private IReadOnlyCollection<Library> LoadedLibraries { get; set; } = new List<Library>();
+    private bool _isDeleting;
+    private bool _disposed;
 
     private static string GetIngestPathsDisplay(Library library)
     {
@@ -224,14 +230,19 @@
 
     private async Task LoadLibrariesAsync()
     {
-        LoadedLibraries = await DbContext.Libraries
-        .Include(x => x.IngestPaths)
-        .Include(x => x.UpscalerProfile)
-        .Include(x => x.MangaSeries)
-        .ThenInclude(x => x.UpscalerProfilePreference)
-        .Include(x => x.MangaSeries)
-        .ThenInclude(x => x.Chapters)
-        .ToListAsync();
+        // Each load uses a short-lived context and detached entities: no tracked graph is shared
+        // with the circuit-scoped context or across operations, so a failed save elsewhere cannot
+        // flush stale deletions and a reload cannot return stale tracked instances.
+        await using ApplicationDbContext dbContext = await DbContextFactory.CreateDbContextAsync();
+        LoadedLibraries = await dbContext
+            .Libraries.AsNoTracking()
+            .Include(x => x.IngestPaths)
+            .Include(x => x.UpscalerProfile)
+            .Include(x => x.MangaSeries)
+            .ThenInclude(x => x.UpscalerProfilePreference)
+            .Include(x => x.MangaSeries)
+            .ThenInclude(x => x.Chapters)
+            .ToListAsync();
     }
 
     private async Task OnLibraryChanged()
@@ -250,25 +261,68 @@
 
     protected async Task OnDeleteLibraryEntry(Library library)
     {
-        var result = await DialogService.ShowMessageBoxAsync(
-        Loc["DeleteDialog_Title"],
-        Loc["DeleteDialog_Content"],
-        SharedLoc["Generic_OK"], cancelText: SharedLoc["Generic_Cancel"],
-        options: new DialogOptions
+        if (_isDeleting)
         {
-            CloseButton = true,
-            BackdropClick = true,
-            CloseOnEscapeKey = true
-        });
-
-        if (result.HasValue && result.Value)
-        {
-            DbContext.Libraries.Remove(library);
-            await DbContext.SaveChangesAsync();
-            LibraryIntegrityRecoveryScheduler.ForgetLibrary(library.Id);
+            return;
         }
 
-        await OnLibraryChanged();
+        _isDeleting = true;
+        StateHasChanged();
+        try
+        {
+            var result = await DialogService.ShowMessageBoxAsync(
+            Loc["DeleteDialog_Title"],
+            Loc["DeleteDialog_Content"],
+            SharedLoc["Generic_OK"], cancelText: SharedLoc["Generic_Cancel"],
+            options: new DialogOptions
+            {
+                CloseButton = true,
+                BackdropClick = true,
+                CloseOnEscapeKey = true
+            });
+
+            if (result.HasValue && result.Value)
+            {
+                try
+                {
+                    await using ApplicationDbContext dbContext =
+                        await DbContextFactory.CreateDbContextAsync();
+                    Library? existing = await dbContext.Libraries.FindAsync(library.Id);
+                    if (existing is not null)
+                    {
+                        dbContext.Libraries.Remove(existing);
+                        try
+                        {
+                            await dbContext.SaveChangesAsync();
+                        }
+                        catch (DbUpdateConcurrencyException ex)
+                        {
+                            // A concurrent delete already reached the desired end state.
+                            Logger.LogDebug(
+                                ex,
+                                "Library {LibraryId} was already deleted by a concurrent operation.",
+                                library.Id
+                            );
+                        }
+                    }
+
+                    LibraryIntegrityRecoveryScheduler.ForgetLibrary(library.Id);
+                }
+                catch (Exception ex)
+                {
+                    Logger.LogError(ex, "Failed to delete library {LibraryId}.", library.Id);
+                    Snackbar.Add(Loc["Error_DeleteLibrary", ex.Message], Severity.Error);
+                }
+            }
+        }
+        finally
+        {
+            _isDeleting = false;
+            if (!_disposed)
+            {
+                await OnLibraryChanged();
+            }
+        }
     }
 
     protected async Task OnUpscaleLibrary(Library library)
@@ -304,5 +358,10 @@
     protected async Task OnCheckIntegrity(Library library)
     {
         await TaskQueue.EnqueueAsync(new LibraryIntegrityCheckTask(library));
+    }
+
+    public void Dispose()
+    {
+        _disposed = true;
     }
 }

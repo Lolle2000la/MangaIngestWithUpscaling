@@ -264,6 +264,14 @@ public class ImageFilterService : IImageFilterService
         OriginalArchiveIndex? evaluationIndex = null;
         IDisposable? chapterGate = null;
         IDisposable? permit = null;
+        LibraryIndexWorkspace? originalsWorkspace = scope.OriginalsWorkspace;
+        string? originalsSlot = scope.OriginalsWorkspaceSlot;
+        LibraryRootSet? originalsRoots = scope.OriginalsWorkspaceRoots;
+        bool useOriginalsWorkspace =
+            originalsWorkspace is not null
+            && originalsSlot is not null
+            && originalsRoots is not null
+            && scope.HeldLibraryMutationBatch is null;
         try
         {
             LibraryMutationBatch effectiveBatch;
@@ -308,10 +316,29 @@ public class ImageFilterService : IImageFilterService
             }
             else
             {
+                FreshOriginalArchiveIndexLoader? freshOriginalsLoader = scope.FreshOriginalsLoader;
+                if (useOriginalsWorkspace)
+                {
+                    if (freshOriginalsLoader is null)
+                    {
+                        RefuseFilterMutation(
+                            result,
+                            "an originals workspace requires a fresh original archive index loader"
+                        );
+                        return;
+                    }
+
+                    freshOriginalsLoader = originalsWorkspace!.CreateFreshLoaderAdapter(
+                        originalsSlot!,
+                        originalsRoots!,
+                        freshOriginalsLoader
+                    );
+                }
+
                 ownedSession = await LibraryMutationSession.TryAcquireAsync(
                     roots,
                     scope.Originals,
-                    scope.FreshOriginalsLoader,
+                    freshOriginalsLoader,
                     _logger,
                     cancellationToken
                 );
@@ -413,12 +440,58 @@ public class ImageFilterService : IImageFilterService
                 upscaledCleanupScope,
                 result
             );
+
+            if (useOriginalsWorkspace && ownedSession is not null)
+            {
+                await SettleOriginalsWorkspaceAsync(
+                    originalsWorkspace!,
+                    originalsSlot!,
+                    originalsRoots!,
+                    ownedSession,
+                    cancellationToken
+                );
+            }
         }
         finally
         {
             permit?.Dispose();
             chapterGate?.Dispose();
             ownedSession?.Dispose();
+        }
+    }
+
+    /// <summary>
+    ///     Publishes the chapter's marked mutation version while the session still holds the
+    ///     library gate and settles the operation workspace snapshot against that exact +1
+    ///     publication. A failed settlement drops the slot; the next chapter then reloads fresh
+    ///     fail-closed.
+    /// </summary>
+    private async Task SettleOriginalsWorkspaceAsync(
+        LibraryIndexWorkspace workspace,
+        string slotKey,
+        LibraryRootSet roots,
+        LibraryMutationSession session,
+        CancellationToken cancellationToken
+    )
+    {
+        if (!session.Batch.MutationStarted)
+        {
+            return;
+        }
+
+        if (!session.Batch.MutationVersionPublished)
+        {
+            session.PublishMutationVersion();
+        }
+
+        bool settled = await workspace
+            .SettleAsync(slotKey, roots, null, session.Batch, cancellationToken)
+            .ConfigureAwait(false);
+        if (!settled)
+        {
+            _logger.LogWarning(
+                "The image filter workspace snapshot could not be settled after publishing the chapter mutation; the next chapter will reload the original archive index."
+            );
         }
     }
 
@@ -431,51 +504,53 @@ public class ImageFilterService : IImageFilterService
         ImageFilterResult result
     )
     {
-        foreach (var imageToRemove in imagesToRemove)
+        // Remove from original CBZ: one batched rewrite publishes every matched image at once
+        // instead of one scratch copy/rewrite/publish per image.
+        try
         {
-            // Remove from original CBZ
-            try
-            {
-                if (
-                    await CbzCleanupHelpers.TryRemoveImageByNameAsync(
-                        originalCbzPath,
-                        imageToRemove,
-                        _fileSystem,
-                        originalCleanupScope,
-                        _logger
-                    )
-                )
-                {
-                    result.FilteredCount++;
-                }
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(
-                    ex,
-                    "Error removing filtered image {ImageName} from original {CbzPath}",
-                    imageToRemove,
-                    originalCbzPath
+            CbzCleanupRemovalOutcome originalOutcome =
+                await CbzCleanupHelpers.RemoveImagesByNameAsync(
+                    originalCbzPath,
+                    imagesToRemove,
+                    _fileSystem,
+                    originalCleanupScope,
+                    _logger
                 );
+            result.FilteredCount += originalOutcome.Removed.Count;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(
+                ex,
+                "Error removing filtered images from original {CbzPath}",
+                originalCbzPath
+            );
+            foreach (var imageToRemove in imagesToRemove)
+            {
                 result.ErrorMessages.Add(
                     $"Error removing {imageToRemove} from original: {ex.Message}"
                 );
             }
+        }
 
-            // Remove from upscaled CBZ if provided (using base name to handle format changes)
-            if (!string.IsNullOrEmpty(upscaledCbzPath))
+        // Remove from upscaled CBZ if provided (using base name to handle format changes), with
+        // the same single batched rewrite.
+        if (!string.IsNullOrEmpty(upscaledCbzPath))
+        {
+            try
             {
-                try
+                CbzCleanupRemovalOutcome upscaledOutcome =
+                    await CbzCleanupHelpers.RemoveImagesByBaseNameAsync(
+                        upscaledCbzPath,
+                        imagesToRemove,
+                        _fileSystem,
+                        upscaledCleanupScope!,
+                        _logger
+                    );
+                HashSet<string> removedNames = new(upscaledOutcome.Removed, StringComparer.Ordinal);
+                foreach (var imageToRemove in imagesToRemove)
                 {
-                    if (
-                        await CbzCleanupHelpers.TryRemoveImageByBaseNameAsync(
-                            upscaledCbzPath,
-                            imageToRemove,
-                            _fileSystem,
-                            upscaledCleanupScope!,
-                            _logger
-                        )
-                    )
+                    if (removedNames.Contains(imageToRemove))
                     {
                         _logger.LogInformation(
                             "Removed corresponding upscaled image for {ImageName} from {UpscaledCbzPath}",
@@ -492,14 +567,16 @@ public class ImageFilterService : IImageFilterService
                         );
                     }
                 }
-                catch (Exception ex)
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(
+                    ex,
+                    "Error removing filtered images from upscaled {CbzPath}",
+                    upscaledCbzPath
+                );
+                foreach (var imageToRemove in imagesToRemove)
                 {
-                    _logger.LogError(
-                        ex,
-                        "Error removing filtered image {ImageName} from upscaled {CbzPath}",
-                        imageToRemove,
-                        upscaledCbzPath
-                    );
                     result.ErrorMessages.Add(
                         $"Error removing {imageToRemove} from upscaled: {ex.Message}"
                     );

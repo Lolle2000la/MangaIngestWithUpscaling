@@ -58,7 +58,14 @@ public sealed class ChapterMergeWriteRequest
     public required string TargetRelativePath { get; init; }
     public required string TargetFileName { get; init; }
     public required ExtractedMetadata TargetMetadata { get; init; }
-    public required LibraryMutationSession Session { get; init; }
+
+    /// <summary>
+    ///     The library mutation session held for the publish phase. Required by
+    ///     <see cref="WriteAsync" />; a staged request may leave it unset because
+    ///     <see cref="StageAsync" /> runs without a library gate and <see cref="PublishAsync" />
+    ///     receives the session explicitly.
+    /// </summary>
+    public LibraryMutationSession? Session { get; init; }
     public IFileSystem? FileSystem { get; init; }
     public bool RequestUpscaled { get; init; }
     public bool ClearUpscaled { get; init; }
@@ -124,7 +131,7 @@ public sealed class ChapterMergeWriteResult
 /// </summary>
 public static class ChapterMergeJournaledWriter
 {
-    private sealed class SourceDescriptor
+    internal sealed class SourceDescriptor
     {
         public required ChapterMergePlannedMember Member { get; init; }
         public required OriginalChapterPart PlannedPart { get; init; }
@@ -254,7 +261,191 @@ public static class ChapterMergeJournaledWriter
         public void Dispose() => BeforeFinalSourceRecheckHookForTest.Value = previous;
     }
 
+    private static readonly AsyncLocal<Action<ChapterMergeWriteRequest>?> AfterStagingHookForTest =
+        new();
+
+    /// <summary>
+    ///     Test-only hook fired at the end of <see cref="StageAsync" /> after the merged archives
+    ///     were staged into private sibling temps and before the publish phase starts. It runs with
+    ///     no library mutation gate held, so a test can swap a source, target or upscaled target
+    ///     between staging and publishing.
+    /// </summary>
+    internal static IDisposable BeginAfterStagingHookForTest(Action<ChapterMergeWriteRequest> hook)
+    {
+        ArgumentNullException.ThrowIfNull(hook);
+        Action<ChapterMergeWriteRequest>? previous = AfterStagingHookForTest.Value;
+        AfterStagingHookForTest.Value = hook;
+        return new AfterStagingHookScope(previous);
+    }
+
+    private sealed class AfterStagingHookScope(Action<ChapterMergeWriteRequest>? previous)
+        : IDisposable
+    {
+        public void Dispose() => AfterStagingHookForTest.Value = previous;
+    }
+
+    private static readonly AsyncLocal<Action<ChapterMergeWriteRequest>?> AfterTargetCommitHookForTest =
+        new();
+
+    /// <summary>
+    ///     Test-only error injection point that runs after the normal target archive has been
+    ///     committed exclusively and before its post-publish verification and phase advance, so
+    ///     tests can reproduce a failure between publish and the <c>Published</c> phase update.
+    /// </summary>
+    internal static IDisposable BeginAfterTargetCommitHookForTest(
+        Action<ChapterMergeWriteRequest> hook
+    )
+    {
+        ArgumentNullException.ThrowIfNull(hook);
+        Action<ChapterMergeWriteRequest>? previous = AfterTargetCommitHookForTest.Value;
+        AfterTargetCommitHookForTest.Value = hook;
+        return new AfterTargetCommitHookScope(previous);
+    }
+
+    private sealed class AfterTargetCommitHookScope(Action<ChapterMergeWriteRequest>? previous)
+        : IDisposable
+    {
+        public void Dispose() => AfterTargetCommitHookForTest.Value = previous;
+    }
+
+    /// <summary>
+    ///     Result of the staging phase: the merged archives are built at private sibling temp paths
+    ///     and every fact the publish phase needs (snapshot facts, post hashes, the prepared journal
+    ///     record) is captured while no journal, backup or target has been written. The owner must
+    ///     either publish it via <see cref="PublishAsync" /> or dispose it; disposing removes the
+    ///     staged temps and any empty directories staging created, so a failed or cancelled run
+    ///     leaves no orphan temp or unversioned destination directory behind while a successfully
+    ///     published target keeps its (non-empty) directory.
+    /// </summary>
+    internal sealed class StagedWrite : IDisposable
+    {
+        private bool _disposed;
+
+        internal required ChapterMergePlan Plan { get; init; }
+        internal required ILogger Logger { get; init; }
+        internal required IReadOnlyList<string> CreatedDirectories { get; set; }
+        internal required bool ExistingMergedTarget { get; init; }
+        internal required string TargetFullPath { get; init; }
+        internal required string? UpscaledTargetFullPath { get; init; }
+        internal required bool TargetEntryExists { get; init; }
+        internal required string? TargetPreHash { get; init; }
+        internal required string TargetPostHash { get; init; }
+        internal required string? UpscaledPostHash { get; init; }
+        internal required bool BuildUpscaled { get; init; }
+        internal required bool ClearUpscaled { get; init; }
+        internal required bool UpscaledTargetPreExisted { get; init; }
+        internal required UpscaledTargetSnapshot? UpscaledTargetSnapshot { get; init; }
+        internal required string StagingTempPath { get; init; }
+        internal required string? UpscaledStagingTempPath { get; init; }
+        internal required string? BackupPath { get; init; }
+        internal required string? UpscaledBackupPath { get; init; }
+        internal required string JournalPath { get; init; }
+        internal required List<OriginalChapterPart> ResultingParts { get; init; }
+        internal required List<ChapterMergeJournalConsumedFile> ConsumedFiles { get; init; }
+        internal required List<ChapterMergeJournalConsumedFile> ConsumedUpscaledFiles { get; init; }
+        internal required List<SourceDescriptor> Descriptors { get; init; }
+        internal required ChapterMergeJournalRecord JournalRecord { get; init; }
+        internal AtomicFileReplacement? NormalReplacement { get; set; }
+        internal AtomicFileReplacement? UpscaledReplacement { get; set; }
+
+        /// <summary>
+        ///     Removes the staged temps and any empty directories staging created when the write is
+        ///     disposed. The created-directory cleanup only removes empty directories, so a
+        ///     successfully published target keeps its directory while a post-publish rollback
+        ///     (where journal recovery removed the target) removes the now-empty destination.
+        ///     Best-effort: a cleanup failure must not mask the original failure, which
+        ///     <see cref="AtomicFileReplacement" /> already guarantees.
+        /// </summary>
+        /// <summary>
+        ///     Adds directories that sibling plans in the same staging batch created, so each
+        ///     sibling journal and staged cleanup can remove a shared newly created destination
+        ///     directory once the last target, journal and staging temp in it are gone.
+        /// </summary>
+        internal void MergeCreatedDirectories(IEnumerable<string> sharedDirectories)
+        {
+            List<string> merged = ChapterMergeStagingDirectories.MergeTrackedDirectories(
+                CreatedDirectories.Concat(sharedDirectories)
+            );
+            if (merged.Count == 0)
+            {
+                return;
+            }
+
+            CreatedDirectories = merged;
+            JournalRecord.CreatedDirectories = merged;
+        }
+
+        public void Dispose()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            NormalReplacement?.Dispose();
+            UpscaledReplacement?.Dispose();
+            // Confine cleanup to the journal's configured roots: a recorded entry outside them
+            // (or a root/ancestor itself) must never be removed by staged-write disposal.
+            ChapterMergeStagingDirectories.TryRemoveCreatedEmptyDirectories(
+                CreatedDirectories,
+                Logger,
+                [JournalRecord.LibraryRoot, JournalRecord.UpscaledLibraryRoot]
+            );
+        }
+    }
+
+    /// <summary>
+    ///     Runs the whole journaled write under the caller's held library mutation session: the
+    ///     merge is staged under the chapter gate only (this method never acquires a library gate),
+    ///     then published under the supplied session. Callers that want the packing to run outside
+    ///     the library gate stage and publish in two phases with
+    ///     <see cref="StageAsync" /> / <see cref="PublishAsync" />.
+    /// </summary>
     public static async Task<ChapterMergeWriteResult> WriteAsync(
+        ChapterMergeWriteRequest request,
+        IMetadataHandlingService metadataHandling,
+        ILogger logger,
+        CancellationToken cancellationToken
+    )
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(metadataHandling);
+        LibraryMutationSession session = request.Session
+            ?? throw new InvalidOperationException(
+                "Refusing to merge: no library mutation session was supplied for the journaled write."
+            );
+        // Invalid additional roots (volume root or a root aliasing the library root) fail before
+        // the snapshot guard so the caller is told about the root, not a missing index for it.
+        NormalizeAdditionalRoots(request);
+        // Fail closed on the caller's snapshot before any staging temp is created; the publish
+        // phase validates the same snapshot again under the held gate.
+        EnsureFreshWriteIndex(request, session);
+        using StagedWrite staged = await StageAsync(
+            request,
+            metadataHandling,
+            logger,
+            cancellationToken
+        );
+        return await PublishAsync(
+            request,
+            staged,
+            session,
+            metadataHandling,
+            logger,
+            cancellationToken
+        );
+    }
+
+    /// <summary>
+    ///     Phase A of the journaled merge: preflight the sources, pack the merged archives into
+    ///     private sibling temps, validate them and compute their page/hash facts. Runs under the
+    ///     chapter write gate only — no library gate is held and no journal, backup or target is
+    ///     written, so the expensive copy/ZIP work no longer holds the library gate. The returned
+    ///     <see cref="StagedWrite" /> owns the staged temps and must be disposed when it is not
+    ///     published.
+    /// </summary>
+    internal static async Task<StagedWrite> StageAsync(
         ChapterMergeWriteRequest request,
         IMetadataHandlingService metadataHandling,
         ILogger logger,
@@ -375,15 +566,7 @@ public static class ChapterMergeJournaledWriter
             );
         }
 
-        OriginalArchiveIndex freshOriginals = EnsureFreshWriteIndex(request);
-        ValidatePublishPathsAgainstProtectedOriginals(
-            request,
-            plan,
-            freshOriginals,
-            targetFullPath,
-            upscaledTargetFullPath,
-            logger
-        );
+        ValidatePublishPathContainment(request, targetFullPath, upscaledTargetFullPath);
 
         List<SourceDescriptor> descriptors = await PreflightNormalSourcesAsync(
             request,
@@ -517,12 +700,12 @@ public static class ChapterMergeJournaledWriter
             );
 
         string directory = Path.GetDirectoryName(targetFullPath)!;
-        string backupPath = targetEntryExists
+        string? backupPath = targetEntryExists
             ? Path.Combine(
                 directory,
                 $"{TempSiblingPath.BackupSafetyPrefix}{Guid.NewGuid():N}{Path.GetExtension(targetFullPath)}"
             )
-            : string.Empty;
+            : null;
         string stagingTempPath = TempSiblingPath.For(targetFullPath, "merge");
 
         string? upscaledBackupPath = null;
@@ -545,72 +728,32 @@ public static class ChapterMergeJournaledWriter
             targetFullPath,
             request.OperationId
         );
-        var upsaltedJournal =
-            buildUpscaled && upscaledTargetFullPath is not null
-                ? new ChapterMergeJournalUpscaledFiles
-                {
-                    TargetPreExisted = upscaledTargetPreExisted,
-                    TargetFullPath = upscaledTargetFullPath,
-                    BackupPath = upscaledBackupPath,
-                    StagingTempPath = upscaledStagingTempPath,
-                    TargetPreHash = upscaledPreHash,
-                    ConsumedFiles = consumedUpscaledFiles.ToList(),
-                }
-            : consumedUpscaledFiles.Count > 0
-                ? new ChapterMergeJournalUpscaledFiles
-                {
-                    TargetPreExisted = false,
-                    TargetFullPath = null,
-                    BackupPath = null,
-                    StagingTempPath = null,
-                    TargetPreHash = null,
-                    ConsumedFiles = consumedUpscaledFiles.ToList(),
-                }
-            : null;
 
-        var record = new ChapterMergeJournalRecord
-        {
-            SchemaVersion = ChapterMergeJournal.CurrentSchemaVersion,
-            OperationId = request.OperationId,
-            Kind = ChapterMergeJournalKind.Merge,
-            LibraryId = request.LibraryId,
-            MangaId = request.MangaId,
-            TargetChapterId = plan.TargetChapterId ?? request.TargetChapterId,
-            LibraryRoot = request.LibraryRoot,
-            AdditionalRoots = additionalRoots.Count > 0 ? additionalRoots.ToList() : null,
-            UpscaledLibraryRoot = request.UpscaledLibraryRoot,
-            TargetFullPath = targetFullPath,
-            TargetRelativePath = request.TargetRelativePath,
-            TargetPreExisted = targetEntryExists,
-            BackupPath = targetEntryExists ? backupPath : null,
-            StagingTempPath = stagingTempPath,
-            TargetPreHash = targetPreHash,
-            TargetPostHash = null,
-            ExpectedPageCount = plan.ExpectedPageCount,
-            ExpectedPageNames = plan.ExpectedMergedPageNames.ToList(),
-            ResultingOriginalParts = resultingParts.ToList(),
-            ConsumedFiles = consumedFiles.ToList(),
-            Upscaled = upsaltedJournal,
-            Phase = ChapterMergeJournalPhase.Prepared,
-            CreatedAtUtc = DateTime.UtcNow,
-            UpdatedAtUtc = DateTime.UtcNow,
-        };
-
-        request.Session.MarkMutationStarting();
-        Directory.CreateDirectory(directory);
-        if (!string.IsNullOrWhiteSpace(upscaledTargetFullPath))
-        {
-            Directory.CreateDirectory(Path.GetDirectoryName(upscaledTargetFullPath)!);
-        }
-
-        await ChapterMergeJournal.WriteAsync(journalPath, record, cancellationToken);
-        bool journalCreated = true;
-        bool publishPhaseStarted = false;
+        // The staging temps are private siblings of the target archives so publishing is a
+        // same-directory rename. Creating the target's directory (a series directory) is not a
+        // target, backup or journal write; no journal, backup or target is touched here. Any
+        // directory created here is tracked so an under-gate refusal, cancellation or failure
+        // removes it again instead of leaving an unversioned empty directory behind.
+        var createdDirectories = new List<string>();
+        string?[] allowedCreatedDirectoryRoots = [request.LibraryRoot, request.UpscaledLibraryRoot];
         AtomicFileReplacement? normalReplacement = null;
         AtomicFileReplacement? upscaledReplacement = null;
         try
         {
-            AfterJournaledSourcePreflightHookForTest.Value?.Invoke(request);
+            ChapterMergeStagingDirectories.CreateDirectoryTracked(
+                directory,
+                createdDirectories,
+                allowedCreatedDirectoryRoots
+            );
+            if (!string.IsNullOrWhiteSpace(upscaledTargetFullPath))
+            {
+                ChapterMergeStagingDirectories.CreateDirectoryTracked(
+                    Path.GetDirectoryName(upscaledTargetFullPath)!,
+                    createdDirectories,
+                    allowedCreatedDirectoryRoots
+                );
+            }
+
             normalReplacement = AtomicFileReplacement.BeginWithTempPath(
                 targetFullPath,
                 stagingTempPath,
@@ -672,55 +815,226 @@ public static class ChapterMergeJournaledWriter
                 );
             }
 
-            await VerifyTargetArchiveAfterBuildAsync(
+            // Verify the live targets still match the facts staging read: a target or upscaled
+            // target that appeared, disappeared, changed or became a symbolic link during staging
+            // is refused here, before the publish phase can write a journal, backup or target.
+            await VerifyTargetArchivesUnchangedAsync(
                 targetFullPath,
                 targetEntryExists,
                 targetPreHash,
-                upscaled: false,
+                upscaledTargetFullPath,
+                upscaledTargetSnapshot,
                 cancellationToken
             );
-            if (upscaledTargetFullPath is not null && upscaledTargetSnapshot is not null)
-            {
-                // Build, downgrade and clear plans all leave the live upscaled target untouched
-                // until publish, so the live entry must still match the immutable snapshot; a
-                // mismatch means the target appeared, disappeared, changed or became a symbolic
-                // link after capture and the merge must refuse before UpdatePhase/backup/publish.
-                await VerifyTargetArchiveAfterBuildAsync(
-                    upscaledTargetFullPath,
-                    upscaledTargetSnapshot.Exists,
-                    upscaledTargetSnapshot.PreHash,
-                    upscaled: true,
-                    cancellationToken
-                );
-            }
 
-            BeforeFinalSourceRecheckHookForTest.Value?.Invoke(request);
-            await VerifyBuildSourcesUnchangedAsync(descriptors, buildUpscaled, cancellationToken);
+            AfterStagingHookForTest.Value?.Invoke(request);
 
-            await ChapterMergeJournal.UpdatePhaseAsync(
-                journalPath,
-                ChapterMergeJournalPhase.Prepared,
-                error: null,
-                mutate: r =>
-                {
-                    r.ExpectedPageCount = plan.ExpectedPageCount;
-                    r.ExpectedPageNames = plan.ExpectedMergedPageNames.ToList();
-                    r.ResultingOriginalParts = resultingParts.ToList();
-                    r.ConsumedFiles = consumedFiles.ToList();
-                    r.TargetPostHash = targetPostHash;
-                    if (r.Upscaled is not null)
+            ChapterMergeJournalUpscaledFiles? upscaledJournal =
+                buildUpscaled && upscaledTargetFullPath is not null
+                    ? new ChapterMergeJournalUpscaledFiles
                     {
-                        r.Upscaled.ConsumedFiles = consumedUpscaledFiles.ToList();
-                        r.Upscaled.TargetPostHash = upscaledPostHash;
+                        TargetPreExisted = upscaledTargetPreExisted,
+                        TargetFullPath = upscaledTargetFullPath,
+                        BackupPath = upscaledBackupPath,
+                        StagingTempPath = upscaledStagingTempPath,
+                        TargetPreHash = upscaledPreHash,
+                        TargetPostHash = upscaledPostHash,
+                        ConsumedFiles = consumedUpscaledFiles.ToList(),
                     }
-                },
-                cancellationToken: cancellationToken
+                : consumedUpscaledFiles.Count > 0
+                    ? new ChapterMergeJournalUpscaledFiles
+                    {
+                        TargetPreExisted = false,
+                        TargetFullPath = null,
+                        BackupPath = null,
+                        StagingTempPath = null,
+                        TargetPreHash = null,
+                        ConsumedFiles = consumedUpscaledFiles.ToList(),
+                    }
+                : null;
+
+            var record = new ChapterMergeJournalRecord
+            {
+                SchemaVersion = ChapterMergeJournal.CurrentSchemaVersion,
+                OperationId = request.OperationId,
+                Kind = ChapterMergeJournalKind.Merge,
+                LibraryId = request.LibraryId,
+                MangaId = request.MangaId,
+                TargetChapterId = plan.TargetChapterId ?? request.TargetChapterId,
+                LibraryRoot = request.LibraryRoot,
+                AdditionalRoots = additionalRoots.Count > 0 ? additionalRoots.ToList() : null,
+                UpscaledLibraryRoot = request.UpscaledLibraryRoot,
+                TargetFullPath = targetFullPath,
+                TargetRelativePath = request.TargetRelativePath,
+                TargetPreExisted = targetEntryExists,
+                BackupPath = backupPath,
+                StagingTempPath = stagingTempPath,
+                TargetPreHash = targetPreHash,
+                TargetPostHash = targetPostHash,
+                ExpectedPageCount = plan.ExpectedPageCount,
+                ExpectedPageNames = plan.ExpectedMergedPageNames.ToList(),
+                ResultingOriginalParts = resultingParts.ToList(),
+                ConsumedFiles = consumedFiles.ToList(),
+                Upscaled = upscaledJournal,
+                CreatedDirectories =
+                    createdDirectories.Count > 0 ? createdDirectories.ToList() : null,
+                Phase = ChapterMergeJournalPhase.Prepared,
+                CreatedAtUtc = DateTime.UtcNow,
+                UpdatedAtUtc = DateTime.UtcNow,
+            };
+
+            return new StagedWrite
+            {
+                Plan = plan,
+                Logger = logger,
+                CreatedDirectories = createdDirectories,
+                ExistingMergedTarget = existingMergedTarget,
+                TargetFullPath = targetFullPath,
+                UpscaledTargetFullPath = upscaledTargetFullPath,
+                TargetEntryExists = targetEntryExists,
+                TargetPreHash = targetPreHash,
+                TargetPostHash = targetPostHash,
+                UpscaledPostHash = upscaledPostHash,
+                BuildUpscaled = buildUpscaled,
+                ClearUpscaled = clearUpscaled,
+                UpscaledTargetPreExisted = upscaledTargetPreExisted,
+                UpscaledTargetSnapshot = upscaledTargetSnapshot,
+                StagingTempPath = stagingTempPath,
+                UpscaledStagingTempPath = upscaledStagingTempPath,
+                BackupPath = backupPath,
+                UpscaledBackupPath = upscaledBackupPath,
+                JournalPath = journalPath,
+                ResultingParts = resultingParts,
+                ConsumedFiles = consumedFiles,
+                ConsumedUpscaledFiles = consumedUpscaledFiles,
+                Descriptors = descriptors,
+                JournalRecord = record,
+                NormalReplacement = normalReplacement,
+                UpscaledReplacement = upscaledReplacement,
+            };
+        }
+        catch
+        {
+            normalReplacement?.Dispose();
+            upscaledReplacement?.Dispose();
+            ChapterMergeStagingDirectories.TryRemoveCreatedEmptyDirectories(
+                createdDirectories,
+                logger,
+                allowedCreatedDirectoryRoots
+            );
+            throw;
+        }
+    }
+
+    /// <summary>
+    ///     Phase B of the journaled merge, run under the held library mutation session (and the
+    ///     caller's chapter gate and permit): revalidate the protected-original snapshot, target
+    ///     and upscaled-target facts and every source archive against what staging read, mark the
+    ///     mutation, write the prepared journal, back up the existing targets, publish the staged
+    ///     archives, post-verify and advance the journal phases. Nothing is journaled, backed up
+    ///     or published unless the under-gate validation passes; any later failure rolls the
+    ///     journal back and disposes the unpublished staged temps.
+    /// </summary>
+    internal static async Task<ChapterMergeWriteResult> PublishAsync(
+        ChapterMergeWriteRequest request,
+        StagedWrite staged,
+        LibraryMutationSession session,
+        IMetadataHandlingService metadataHandling,
+        ILogger logger,
+        CancellationToken cancellationToken
+    )
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(staged);
+        ArgumentNullException.ThrowIfNull(session);
+        ArgumentNullException.ThrowIfNull(metadataHandling);
+        ChapterMergePlan plan = request.Plan;
+        string targetFullPath = staged.TargetFullPath;
+        string? upscaledTargetFullPath = staged.UpscaledTargetFullPath;
+        bool buildUpscaled = staged.BuildUpscaled;
+        bool targetEntryExists = staged.TargetEntryExists;
+        string? targetPreHash = staged.TargetPreHash;
+        string targetPostHash = staged.TargetPostHash;
+        string? upscaledPostHash = staged.UpscaledPostHash;
+        bool upscaledTargetPreExisted = staged.UpscaledTargetPreExisted;
+        UpscaledTargetSnapshot? upscaledTargetSnapshot = staged.UpscaledTargetSnapshot;
+        string stagingTempPath = staged.StagingTempPath;
+        string? upscaledStagingTempPath = staged.UpscaledStagingTempPath;
+        string? backupPath = staged.BackupPath;
+        string? upscaledBackupPath = staged.UpscaledBackupPath;
+        string journalPath = staged.JournalPath;
+
+        // Under-gate validation before any journal, backup or target write.
+        OriginalArchiveIndex freshOriginals = EnsureFreshWriteIndex(request, session);
+        ValidatePublishPathsAgainstProtectedOriginals(
+            request,
+            plan,
+            freshOriginals,
+            targetFullPath,
+            upscaledTargetFullPath,
+            logger
+        );
+        await VerifyTargetArchivesUnchangedAsync(
+            targetFullPath,
+            targetEntryExists,
+            targetPreHash,
+            upscaledTargetFullPath,
+            upscaledTargetSnapshot,
+            cancellationToken
+        );
+        BeforeFinalSourceRecheckHookForTest.Value?.Invoke(request);
+        await VerifyBuildSourcesUnchangedAsync(
+            staged.Descriptors,
+            buildUpscaled,
+            cancellationToken
+        );
+        await VerifyStagedWriteArchivesAsync(
+            plan,
+            staged,
+            targetPostHash,
+            upscaledPostHash,
+            cancellationToken
+        );
+
+        session.MarkMutationStarting();
+        await ChapterMergeJournal.WriteAsync(journalPath, staged.JournalRecord, cancellationToken);
+        bool journalCreated = true;
+        bool publishPhaseStarted = false;
+        try
+        {
+            AfterJournaledSourcePreflightHookForTest.Value?.Invoke(request);
+            // Revalidate after the hook: nothing between the journal write and the backup/publish
+            // may change a staged input (a swapped input would publish stale staged bytes).
+            await VerifyTargetArchivesUnchangedAsync(
+                targetFullPath,
+                targetEntryExists,
+                targetPreHash,
+                upscaledTargetFullPath,
+                upscaledTargetSnapshot,
+                cancellationToken
+            );
+            await VerifyBuildSourcesUnchangedAsync(
+                staged.Descriptors,
+                buildUpscaled,
+                cancellationToken
+            );
+            await VerifyStagedWriteArchivesAsync(
+                plan,
+                staged,
+                targetPostHash,
+                upscaledPostHash,
+                cancellationToken
             );
 
             publishPhaseStarted = true;
             if (targetEntryExists)
             {
-                MoveFileToBackup(request.FileSystem, targetFullPath, backupPath, cancellationToken);
+                MoveFileToBackup(
+                    request.FileSystem,
+                    targetFullPath,
+                    backupPath!,
+                    cancellationToken
+                );
             }
             else if (PathEntryExists(targetFullPath))
             {
@@ -754,8 +1068,9 @@ public static class ChapterMergeJournaledWriter
                 cancellationToken: cancellationToken
             );
 
-            CommitExclusive(normalReplacement, request.FileSystem);
-            normalReplacement = null;
+            CommitExclusive(staged.NormalReplacement, request.FileSystem);
+            staged.NormalReplacement = null;
+            AfterTargetCommitHookForTest.Value?.Invoke(request);
             VerifyPublishedArchive(
                 targetFullPath,
                 targetPostHash,
@@ -771,8 +1086,8 @@ public static class ChapterMergeJournaledWriter
                 && upscaledStagingTempPath is not null
             )
             {
-                CommitExclusive(upscaledReplacement, request.FileSystem);
-                upscaledReplacement = null;
+                CommitExclusive(staged.UpscaledReplacement, request.FileSystem);
+                staged.UpscaledReplacement = null;
                 VerifyPublishedArchive(
                     upscaledTargetFullPath,
                     upscaledPostHash,
@@ -789,6 +1104,10 @@ public static class ChapterMergeJournaledWriter
                 cancellationToken: cancellationToken
             );
 
+            List<OriginalChapterPart> resultingParts = staged.ResultingParts;
+            List<ChapterMergeJournalConsumedFile> consumedFiles = staged.ConsumedFiles;
+            List<ChapterMergeJournalConsumedFile> consumedUpscaledFiles =
+                staged.ConsumedUpscaledFiles;
             return new ChapterMergeWriteResult
             {
                 Plan = plan,
@@ -803,7 +1122,7 @@ public static class ChapterMergeJournaledWriter
                 StagingTempPath = stagingTempPath,
                 TargetPostHash = targetPostHash,
                 UpscaledWritten = buildUpscaled,
-                UpscaledCleared = clearUpscaled && !buildUpscaled,
+                UpscaledCleared = staged.ClearUpscaled && !buildUpscaled,
                 UpscaledTargetFullPath = upscaledTargetFullPath,
                 UpscaledBackupPath = upscaledBackupPath,
                 UpscaledTargetPostHash = upscaledPostHash,
@@ -816,14 +1135,13 @@ public static class ChapterMergeJournaledWriter
         }
         catch (Exception ex)
         {
-            normalReplacement?.Dispose();
-            upscaledReplacement?.Dispose();
+            staged.Dispose();
             if (journalCreated)
             {
                 // Rollback must not be skipped just because the caller cancelled: the files were
                 // already mutated (backup/staging/published target), so clean them up with a
                 // non-cancelled token instead of throwing at the recovery entry.
-                OriginalArchiveIndex sessionIndex = request.Session.Index;
+                OriginalArchiveIndex sessionIndex = session.Index;
                 int? rollbackTargetChapterId = plan.TargetChapterId ?? request.TargetChapterId;
                 bool rollbackTargetIsExistingMerged =
                     plan.TargetIsExistingMerged
@@ -895,18 +1213,24 @@ public static class ChapterMergeJournaledWriter
                 var rollbackGuard = new ChapterMergeRecoveryMutationGuard(
                     (requiredRoots, _) =>
                     {
+                        // Re-stamp the session index with the required roots' mutation versions
+                        // while sharing its entry storage instead of rebuilding every entry. A
+                        // stale or incomplete session index is handed back unchanged, and a null
+                        // refresh (empty roots or a concurrent invalidation) keeps the full
+                        // rebuild below, exactly as before.
                         OriginalArchiveIndex snapshot =
                             sessionIndex.IsComplete && !sessionIndex.IsStale
-                                ? OriginalArchiveIndex.FromEntries(
-                                    sessionIndex.Entries,
-                                    isComplete: true,
-                                    failureReason: null,
-                                    libraryRoots: requiredRoots
-                                )
+                                ? sessionIndex.RefreshMutationVersionBaseline(requiredRoots)
+                                    ?? OriginalArchiveIndex.FromEntries(
+                                        sessionIndex.Entries,
+                                        isComplete: true,
+                                        failureReason: null,
+                                        libraryRoots: requiredRoots
+                                    )
                                 : sessionIndex;
                         return Task.FromResult(snapshot);
                     },
-                    request.Session.Batch,
+                    session.Batch,
                     logger,
                     allowedLibraryRoots: [request.LibraryRoot],
                     allowedAdditionalRoots: request.AdditionalSourceRoots,
@@ -922,7 +1246,7 @@ public static class ChapterMergeJournaledWriter
                     await ChapterMergeJournalRecovery.RecoverAsync(
                         journalPath,
                         (_, _) => Task.FromResult(ChapterMergeDbCommitState.NotCommitted),
-                        request.Session.Batch,
+                        session.Batch,
                         logger,
                         CancellationToken.None,
                         mutationGuard: rollbackGuard
@@ -946,6 +1270,12 @@ public static class ChapterMergeJournaledWriter
                         try
                         {
                             ChapterMergeJournal.Delete(journalPath);
+                            // The journal lived inside the staging-created target directory; once
+                            // it is gone that directory (and any created ancestor) may be empty.
+                            ChapterMergeJournalRecovery.CleanupRecordedCreatedEmptyDirectories(
+                                staged.JournalRecord,
+                                logger
+                            );
                         }
                         catch (Exception deleteEx)
                         {
@@ -976,12 +1306,47 @@ public static class ChapterMergeJournaledWriter
         }
     }
 
-    private static OriginalArchiveIndex EnsureFreshWriteIndex(ChapterMergeWriteRequest request)
+    private static async Task VerifyTargetArchivesUnchangedAsync(
+        string targetFullPath,
+        bool targetEntryExists,
+        string? targetPreHash,
+        string? upscaledTargetFullPath,
+        UpscaledTargetSnapshot? upscaledTargetSnapshot,
+        CancellationToken cancellationToken
+    )
     {
-        ArgumentNullException.ThrowIfNull(request.Session);
-        OriginalArchiveIndex? index = request.Session.Index;
+        await VerifyTargetArchiveAfterBuildAsync(
+            targetFullPath,
+            targetEntryExists,
+            targetPreHash,
+            upscaled: false,
+            cancellationToken
+        );
+        if (upscaledTargetFullPath is not null && upscaledTargetSnapshot is not null)
+        {
+            // Build, downgrade and clear plans all leave the live upscaled target untouched
+            // until publish, so the live entry must still match the immutable snapshot; a
+            // mismatch means the target appeared, disappeared, changed or became a symbolic
+            // link after capture and the merge must refuse before UpdatePhase/backup/publish.
+            await VerifyTargetArchiveAfterBuildAsync(
+                upscaledTargetFullPath,
+                upscaledTargetSnapshot.Exists,
+                upscaledTargetSnapshot.PreHash,
+                upscaled: true,
+                cancellationToken
+            );
+        }
+    }
+
+    private static OriginalArchiveIndex EnsureFreshWriteIndex(
+        ChapterMergeWriteRequest request,
+        LibraryMutationSession session
+    )
+    {
+        ArgumentNullException.ThrowIfNull(session);
+        OriginalArchiveIndex? index = session.Index;
         var requiredRoots = new List<string?>();
-        foreach (string? root in request.Session.LibraryRoots)
+        foreach (string? root in session.LibraryRoots)
         {
             requiredRoots.Add(root);
         }
@@ -997,7 +1362,7 @@ public static class ChapterMergeJournaledWriter
             !LibraryMutationValidation.TryValidateVersionedSnapshot(
                 index,
                 requiredRoots,
-                request.Session.Batch,
+                session.Batch,
                 out string? reason
             )
         )
@@ -1009,7 +1374,7 @@ public static class ChapterMergeJournaledWriter
 
         foreach (string? root in requiredRoots)
         {
-            if (!string.IsNullOrWhiteSpace(root) && !request.Session.CoversRoot(root))
+            if (!string.IsNullOrWhiteSpace(root) && !session.CoversRoot(root))
             {
                 throw new InvalidOperationException(
                     $"Refusing to merge '{request.TargetFullPath}': the held library mutation gate does not cover root '{root}'. No files were changed."
@@ -1020,13 +1385,15 @@ public static class ChapterMergeJournaledWriter
         return index!;
     }
 
-    private static void ValidatePublishPathsAgainstProtectedOriginals(
+    /// <summary>
+    ///     Path-only half of the publish-path validation (containment and target distinctness):
+    ///     needs no protected-original index, so the staging phase runs it before any temp is
+    ///     written.
+    /// </summary>
+    private static void ValidatePublishPathContainment(
         ChapterMergeWriteRequest request,
-        ChapterMergePlan plan,
-        OriginalArchiveIndex protectedOriginals,
         string targetFullPath,
-        string? upscaledTargetFullPath,
-        ILogger logger
+        string? upscaledTargetFullPath
     )
     {
         ValidateContainedWithoutDirectoryAlias(
@@ -1054,6 +1421,18 @@ public static class ChapterMergeJournaledWriter
                 );
             }
         }
+    }
+
+    private static void ValidatePublishPathsAgainstProtectedOriginals(
+        ChapterMergeWriteRequest request,
+        ChapterMergePlan plan,
+        OriginalArchiveIndex protectedOriginals,
+        string targetFullPath,
+        string? upscaledTargetFullPath,
+        ILogger logger
+    )
+    {
+        ValidatePublishPathContainment(request, targetFullPath, upscaledTargetFullPath);
 
         int? targetChapterId = plan.TargetChapterId ?? request.TargetChapterId;
         var ownerChapterIds = new HashSet<int>();
@@ -1648,7 +2027,7 @@ public static class ChapterMergeJournaledWriter
     ///     build plans it comes from the strict planning validation, for clear/downgrade plans from
     ///     a plain hash read so a corrupt-but-unchanged outdated archive can still be cleared.
     /// </summary>
-    private sealed record UpscaledTargetSnapshot(bool Exists, bool IsSymlink, string? PreHash);
+    internal sealed record UpscaledTargetSnapshot(bool Exists, bool IsSymlink, string? PreHash);
 
     private sealed record UpscaledPreflightResult(
         bool BuildUpscaled,
@@ -3298,6 +3677,100 @@ public static class ChapterMergeJournaledWriter
                 $"The {label} '{path}' could not be read: {ex.Message}",
                 ex
             );
+        }
+    }
+
+    /// <summary>
+    /// Verifies each staged temp still carries the bytes and pages staging recorded for it before
+    /// the publish phase overwrites any target: the staged temp is a sibling that may be tampered
+    /// with between staging and publishing, and committing it without this check would replace the
+    /// target with unverified bytes. The pre-journal call fails closed before marking the mutation
+    /// or writing the journal; the post-hook call repeats the check under the written journal
+    /// before any backup or target write.
+    /// </summary>
+    private static async Task VerifyStagedWriteArchivesAsync(
+        ChapterMergePlan plan,
+        StagedWrite staged,
+        string targetPostHash,
+        string? upscaledPostHash,
+        CancellationToken cancellationToken
+    )
+    {
+        await VerifyStagedArchiveAsync(
+            staged.StagingTempPath,
+            targetPostHash,
+            plan.ExpectedMergedPageNames,
+            plan.ExpectedPageCount,
+            "target",
+            cancellationToken
+        );
+
+        if (
+            staged.BuildUpscaled
+            && staged.UpscaledTargetFullPath is not null
+            && staged.UpscaledStagingTempPath is not null
+        )
+        {
+            await VerifyStagedArchiveAsync(
+                staged.UpscaledStagingTempPath,
+                upscaledPostHash,
+                expectedPageNames: null,
+                plan.ExpectedPageCount,
+                "upscaled target",
+                cancellationToken
+            );
+        }
+    }
+
+    private static async Task VerifyStagedArchiveAsync(
+        string stagingTempPath,
+        string? expectedHash,
+        IReadOnlyList<string>? expectedPageNames,
+        int expectedPageCount,
+        string label,
+        CancellationToken cancellationToken
+    )
+    {
+        if (!File.Exists(stagingTempPath) || new FileInfo(stagingTempPath).LinkTarget is not null)
+        {
+            throw new InvalidOperationException(
+                $"Refusing to publish the staged {label} archive '{stagingTempPath}': the staging temp is missing or a symbolic link. No target, backup or journal was changed."
+            );
+        }
+
+        string actualHash = await ContentHash.ComputeSha256HexAsync(
+            stagingTempPath,
+            cancellationToken
+        );
+        if (!ContentHash.Matches(expectedHash, actualHash))
+        {
+            throw new InvalidOperationException(
+                $"Refusing to publish the staged {label} archive '{stagingTempPath}': the staged temp changed after staging (expected hash {expectedHash ?? "<missing>"}, actual {actualHash}). No target, backup or journal was changed."
+            );
+        }
+
+        List<string> actualPages = ValidateReadableArchive(stagingTempPath, $"staged {label}");
+        if (expectedPageCount > 0 && actualPages.Count != expectedPageCount)
+        {
+            throw new InvalidOperationException(
+                $"Refusing to publish the staged {label} archive '{stagingTempPath}': it has {actualPages.Count} pages but {expectedPageCount} were expected. No target, backup or journal was changed."
+            );
+        }
+
+        if (expectedPageNames is not null && expectedPageNames.Count > 0)
+        {
+            string[] actualSorted = actualPages
+                .OrderBy(name => name, new NaturalStringComparer())
+                .ToArray();
+            string[] expectedSorted = expectedPageNames
+                .OrderBy(name => name, new NaturalStringComparer())
+                .ToArray();
+            if (!actualSorted.SequenceEqual(expectedSorted, StringComparer.Ordinal))
+            {
+                throw new InvalidOperationException(
+                    $"Refusing to publish the staged {label} archive '{stagingTempPath}': its page set does not match the staged page set. No target, backup or journal was changed."
+                );
+            }
         }
     }
 

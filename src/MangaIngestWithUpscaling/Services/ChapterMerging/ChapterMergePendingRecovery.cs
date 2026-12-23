@@ -263,6 +263,22 @@ public static class ChapterMergePendingRecovery
             }
         }
 
+        // Run a second, batch-wide cleanup after every journal in the batch has been recovered and
+        // deleted: a sibling journal (for example an older one without CreatedDirectories) may
+        // remove the last target or journal from a directory created by another journal in this
+        // batch, leaving the creator's recorded directories removable only now. Empty-only and
+        // strictly-under-root rules still apply, so non-empty or pre-existing directories stay.
+        foreach (ChapterMergeRecoveryResult recovery in results)
+        {
+            if (recovery.Outcome == ChapterMergeRecoveryOutcome.RolledBack)
+            {
+                ChapterMergeJournalRecovery.CleanupRecordedCreatedEmptyDirectories(
+                    recovery.JournalRead.Record,
+                    logger
+                );
+            }
+        }
+
         return new ChapterMergePendingRecoverySummary(
             changed,
             conflicts.Count > 0,
@@ -515,6 +531,16 @@ public static class ChapterMergePendingRecovery
             return loaded;
         }
 
+        // The load is complete and current here, so re-stamp it with the required roots'
+        // mutation versions while sharing its entry storage instead of rebuilding every entry.
+        // A null refresh (concurrent invalidation or empty roots) keeps the full rebuild below,
+        // exactly as before.
+        OriginalArchiveIndex? restamped = loaded.RefreshMutationVersionBaseline(requiredRoots);
+        if (restamped is not null)
+        {
+            return restamped;
+        }
+
         return OriginalArchiveIndex.FromEntries(
             loaded.Entries,
             isComplete: loaded.IsComplete,
@@ -694,6 +720,20 @@ public static class ChapterMergePendingRecovery
                 );
                 needsAttention = true;
                 conflicts.Add($"library {library.Id}: {ex.Message}");
+            }
+        }
+
+        // Belt-and-suspenders batch cleanup across every library recovered above, matching the
+        // per-library batch pass so a shared created directory is reclaimed after all journals and
+        // targets are gone regardless of recovery order.
+        foreach (ChapterMergeRecoveryResult recovery in results)
+        {
+            if (recovery.Outcome == ChapterMergeRecoveryOutcome.RolledBack)
+            {
+                ChapterMergeJournalRecovery.CleanupRecordedCreatedEmptyDirectories(
+                    recovery.JournalRead.Record,
+                    logger
+                );
             }
         }
 

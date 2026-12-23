@@ -157,7 +157,7 @@ public static class TestDatabaseFactory
 
     private static async Task<PostgreSqlContainer> StartContainer()
     {
-        var container = new PostgreSqlBuilder("postgres:17")
+        var container = new PostgreSqlBuilder("postgres:19")
             .WithUsername("postgres")
             .WithPassword("postgres")
             .WithDatabase("postgres")

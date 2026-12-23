@@ -1288,6 +1288,59 @@ public static class ChapterMergeJournalRecovery
         );
 
     /// <summary>
+    ///     Removes staging-created destination directories recorded in the journal after a rollback.
+    ///     Only directories proven strictly under the journal's allowed library roots
+    ///     (<see cref="ChapterMergeJournalRecord.LibraryRoot" /> or
+    ///     <see cref="ChapterMergeJournalRecord.UpscaledLibraryRoot" />) are considered; invalid,
+    ///     relative, out-of-root, symlinked and root paths are ignored. Removal is deepest-first,
+    ///     non-recursive and only when still empty, so pre-existing, non-empty or concurrently
+    ///     populated directories are preserved. Best-effort with a warning; never fails recovery.
+    ///     Exposed internally so batch recovery and the journaled writer share the exact safety
+    ///     rules instead of duplicating them.
+    ///     <para>
+    ///         Sibling journals that create a shared directory rely on the batch-wide second cleanup
+    ///         pass after every journal in the batch has recovered: the creator's cleanup alone
+    ///         still sees the sibling target/journal and keeps the directory, and the batch pass
+    ///         removes it once all are gone. A cross-run split where the creator journal is
+    ///         recovered and deleted while a sibling journal remains, and the sibling (for example
+    ///         an old record without <see cref="ChapterMergeJournalRecord.CreatedDirectories" />)
+    ///         is recovered alone in a later run, leaves the shared created directory retained: the
+    ///         creator's recorded directories are gone with its journal and the sibling has none to
+    ///         replay. That residual leak is intentional over retaining deleted-journal state.
+    ///     </para>
+    /// </summary>
+    internal static void CleanupRecordedCreatedEmptyDirectories(
+        ChapterMergeJournalRecord? record,
+        ILogger? logger
+    )
+    {
+        if (record?.CreatedDirectories is null || record.CreatedDirectories.Count == 0)
+        {
+            return;
+        }
+
+        var allowedRoots = new List<string>();
+        foreach (string? root in new[] { record.LibraryRoot, record.UpscaledLibraryRoot })
+        {
+            if (ChapterMergeRootRules.TryNormalizeRoot(root, out string normalizedRoot))
+            {
+                allowedRoots.Add(normalizedRoot);
+            }
+        }
+
+        if (allowedRoots.Count == 0)
+        {
+            return;
+        }
+
+        ChapterMergeStagingDirectories.TryRemoveCreatedEmptyDirectories(
+            record.CreatedDirectories,
+            logger,
+            allowedRoots
+        );
+    }
+
+    /// <summary>
     ///     Reads, decides and applies recovery for one journal file. Malformed or foreign journals are
     ///     reported and left untouched. Pass <paramref name="heldBatch" /> when the caller already owns
     ///     the library mutation gate; the recovery marks the first destructive write on it but never
@@ -1571,6 +1624,16 @@ public static class ChapterMergeJournalRecovery
                 errors.Add($"could not remove journal '{journalPath}': {ex.Message}");
                 removeJournal = false;
             }
+        }
+
+        if (removeJournal && decision.Outcome == ChapterMergeRecoveryOutcome.RolledBack)
+        {
+            // Runs after the journal was removed so a journal that lived inside a created target
+            // directory no longer makes that directory look non-empty. It is not gated on this
+            // pass deleting the published target: a pre-publish rollback (no target yet) or a
+            // retry after a crash between target deletion and journal removal still owns the
+            // staging-created directories. A failed journal delete keeps the gate and journal.
+            CleanupRecordedCreatedEmptyDirectories(read.Record, logger);
         }
 
         ChapterMergeRecoveryOutcome outcome = decision.Outcome;
