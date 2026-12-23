@@ -379,6 +379,141 @@ public class IngestMutationGateTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
+    public async Task UpscaledIngestMatch_WhenChapterRenamedBeforeGuard_LeavesFreshRowUnmarkedPreservesFilesAndSchedulesRecovery()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (
+            Library library,
+            Manga manga,
+            string regularRoot,
+            _,
+            _,
+            string upscaledSourcePath,
+            string targetPath
+        ) = await SeedUpscaledOnlyLibraryAsync("upscaled-match-renamed");
+        Chapter tracked = await _dbContext.Chapters.SingleAsync(c => c.MangaId == manga.Id, ct);
+        string originalPath = Path.Combine(regularRoot, "Series", "Chapter 1.cbz");
+        byte[] originalBytes = await File.ReadAllBytesAsync(originalPath, ct);
+        byte[] publishedBytes = await File.ReadAllBytesAsync(upscaledSourcePath, ct);
+        bool mutated = false;
+        var fileSystem = new HookedFileSystem
+        {
+            BeforeMove = (_, destination, _) =>
+            {
+                if (!PathEquals(destination, targetPath) || mutated)
+                {
+                    return;
+                }
+
+                mutated = true;
+                using ApplicationDbContext concurrent = _database.CreateContext();
+                Chapter row = concurrent.Chapters.Single(c => c.Id == tracked.Id);
+                row.FileName = "Chapter 1-renamed.cbz";
+                row.RelativePath = Path.Combine("Series", "Chapter 1-renamed.cbz");
+                concurrent.SaveChanges();
+            },
+        };
+        IngestSetup setup = BuildIngestProcessor(
+            _dbContext,
+            library,
+            manga,
+            ingestRoot: library.IngestPaths.Single().Path,
+            upscaledRoot: library.IngestPaths.Single().Path,
+            isUpscaled: true,
+            fileSystem
+        );
+
+        await setup.Processor.ProcessAsync(library, ct).WaitAsync(TimeSpan.FromSeconds(30), ct);
+
+        Assert.True(mutated);
+        Assert.True(File.Exists(targetPath));
+        Assert.Equal(publishedBytes, await File.ReadAllBytesAsync(targetPath, ct));
+        Assert.True(File.Exists(originalPath));
+        Assert.Equal(originalBytes, await File.ReadAllBytesAsync(originalPath, ct));
+
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Chapter stored = await verify
+            .Chapters.AsNoTracking()
+            .SingleAsync(c => c.Id == tracked.Id, ct);
+        Assert.Equal("Chapter 1-renamed.cbz", stored.FileName);
+        Assert.Equal(Path.Combine("Series", "Chapter 1-renamed.cbz"), stored.RelativePath);
+        Assert.False(stored.IsUpscaled);
+        Assert.Null(stored.UpscalerProfileId);
+        List<PersistedTask> tasks = await verify.PersistedTasks.AsNoTracking().ToListAsync(ct);
+        Assert.Contains(tasks, task =>
+            task.Data is LibraryIntegrityCheckTask integrity && integrity.LibraryId == library.Id
+        );
+        Assert.Contains(setup.Logger.Entries, entry =>
+            entry.Message.Contains("changed concurrently", StringComparison.Ordinal)
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task UpscaledIngestMatch_WhenChapterDeletedBeforeGuard_PreservesFilesSchedulesRecoveryAndDoesNotThrow()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (
+            Library library,
+            Manga manga,
+            string regularRoot,
+            _,
+            _,
+            string upscaledSourcePath,
+            string targetPath
+        ) = await SeedUpscaledOnlyLibraryAsync("upscaled-match-deleted");
+        Chapter tracked = await _dbContext.Chapters.SingleAsync(c => c.MangaId == manga.Id, ct);
+        string originalPath = Path.Combine(regularRoot, "Series", "Chapter 1.cbz");
+        byte[] originalBytes = await File.ReadAllBytesAsync(originalPath, ct);
+        byte[] publishedBytes = await File.ReadAllBytesAsync(upscaledSourcePath, ct);
+        bool mutated = false;
+        var fileSystem = new HookedFileSystem
+        {
+            BeforeMove = (_, destination, _) =>
+            {
+                if (!PathEquals(destination, targetPath) || mutated)
+                {
+                    return;
+                }
+
+                mutated = true;
+                using ApplicationDbContext concurrent = _database.CreateContext();
+                Chapter row = concurrent.Chapters.Single(c => c.Id == tracked.Id);
+                concurrent.Chapters.Remove(row);
+                concurrent.SaveChanges();
+            },
+        };
+        IngestSetup setup = BuildIngestProcessor(
+            _dbContext,
+            library,
+            manga,
+            ingestRoot: library.IngestPaths.Single().Path,
+            upscaledRoot: library.IngestPaths.Single().Path,
+            isUpscaled: true,
+            fileSystem
+        );
+
+        await setup.Processor.ProcessAsync(library, ct).WaitAsync(TimeSpan.FromSeconds(30), ct);
+
+        Assert.True(mutated);
+        Assert.True(File.Exists(targetPath));
+        Assert.Equal(publishedBytes, await File.ReadAllBytesAsync(targetPath, ct));
+        Assert.True(File.Exists(originalPath));
+        Assert.Equal(originalBytes, await File.ReadAllBytesAsync(originalPath, ct));
+
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Assert.False(await verify.Chapters.AnyAsync(c => c.Id == tracked.Id, ct));
+        List<PersistedTask> tasks = await verify.PersistedTasks.AsNoTracking().ToListAsync(ct);
+        Assert.Contains(tasks, task =>
+            task.Data is LibraryIntegrityCheckTask integrity && integrity.LibraryId == library.Id
+        );
+        Assert.Contains(setup.Logger.Entries, entry =>
+            entry.Message.Contains("deleted concurrently", StringComparison.Ordinal)
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
     public async Task DuplicateCleanup_WhenSourceReplacedAfterPublish_PreservesSourceAndTarget()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;

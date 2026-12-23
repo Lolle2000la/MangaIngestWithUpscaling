@@ -348,6 +348,54 @@ public class ChapterRowWriteGuardTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
+    public async Task TryMarkUpscaledAsync_TimestampOnlyConcurrentChange_IsNotPartOfGuardAndUpdatesNormally()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        int chapterId;
+        int profileId;
+        DateTime originalCreatedAt;
+        DateTime concurrentCreatedAt = new(2024, 1, 2, 3, 4, 5, DateTimeKind.Utc);
+        await using (ApplicationDbContext seed = await _database.CreateContextAsync(ct))
+        {
+            (Chapter chapter, UpscalerProfile profile) = await SeedChapterAsync(
+                seed,
+                DateTime.UtcNow.AddMinutes(-5),
+                cancellationToken: ct
+            );
+            chapterId = chapter.Id;
+            profileId = profile.Id;
+            originalCreatedAt = chapter.CreatedAt;
+        }
+
+        Assert.NotEqual(concurrentCreatedAt, originalCreatedAt);
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        Chapter tracked = await db.Chapters.SingleAsync(c => c.Id == chapterId, ct);
+        await using (ApplicationDbContext concurrent = await _database.CreateContextAsync(ct))
+        {
+            Chapter row = await concurrent.Chapters.SingleAsync(c => c.Id == chapterId, ct);
+            row.CreatedAt = concurrentCreatedAt;
+            await concurrent.SaveChangesAsync(ct);
+        }
+
+        ChapterMarkUpscaledOutcome outcome = await ChapterRowWriteGuard.TryMarkUpscaledAsync(
+            db,
+            tracked,
+            profileId,
+            ct
+        );
+
+        Assert.Equal(ChapterMarkUpscaledOutcome.Updated, outcome);
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Chapter fresh = await verify
+            .Chapters.AsNoTracking()
+            .SingleAsync(c => c.Id == chapterId, ct);
+        Assert.True(fresh.IsUpscaled);
+        Assert.Equal(profileId, fresh.UpscalerProfileId);
+        Assert.Equal(concurrentCreatedAt, fresh.CreatedAt);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
     public async Task TryMarkUpscaledAsync_NullTargetProfile_PreservesNullProfileAcrossPredicateAndSetter()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;

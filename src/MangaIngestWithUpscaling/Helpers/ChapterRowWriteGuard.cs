@@ -30,26 +30,94 @@ internal enum ChapterMarkUpscaledOutcome
 ///         opaque 0-row concurrency error only after files were already published).
 ///     </para>
 ///     <para>
-///         All validation here is fail-closed and reads fresh <c>AsNoTracking</c> rows under the
-///         caller's held library mutation gate, so it runs before any database write and never
-///         mutates the change tracker on failure. Callers keep their existing journal/recovery
-///         witness semantics: the save failure is reported through the channel each flow already
-///         understands (recovery + rethrow for merge plans, pre-commit rollback/unknown-witness
-///         preservation for reverts), and no outer transaction is introduced that would change
-///         EF's <c>SaveChanges</c> commit semantics or the existing commit-then-throw witness tests.
+///         All validation here is fail-closed and reads fresh <c>AsNoTracking</c> rows, so it runs
+///         before any database write and never mutates the change tracker on failure. The
+///         conditional update in <see cref="TryMarkUpscaledAsync" /> and the validation in
+///         <see cref="ValidateTrackedChapterRowsAsync" /> are only serialised against other
+///         library writers while the caller holds the library mutation gate for the affected
+///         library roots: <see cref="TryMarkUpscaledAsync" /> callers acquire that gate
+///         themselves (for example a <see cref="LibraryMutationBatch" />), and guarded save
+///         callers reach it through <see cref="LibraryGraphMutationVersioning.SaveGraphChangesAsync" />
+///         (which acquires the gate whenever a guarded chapter field or row is pending). Callers
+///         keep their existing journal/recovery witness semantics: the save failure is reported
+///         through the channel each flow already understands (recovery + rethrow for merge plans,
+///         pre-commit rollback/unknown-witness preservation for reverts), and no outer transaction
+///         is introduced that would change EF's <c>SaveChanges</c> commit semantics or the
+///         existing commit-then-throw witness tests.
+///     </para>
+///     <para>
+///         The guarded snapshot is the six row-identity/upscale columns <see cref="Chapter.Id" />,
+///         <see cref="Chapter.MangaId" />, <see cref="Chapter.FileName" />,
+///         <see cref="Chapter.RelativePath" />, <see cref="Chapter.IsUpscaled" /> and
+///         <see cref="Chapter.UpscalerProfileId" />. Timestamps (<see cref="Chapter.CreatedAt" />,
+///         <see cref="Chapter.ModifiedAt" />) and navigation properties are deliberately not part
+///         of the guard predicate. <see cref="TryMarkUpscaledAsync" /> resets the tracked chapter
+///         entry to <c>Unchanged</c> with the committed guarded values, which discards any pending
+///         edits on that tracked instance (including non-guarded columns); callers must not hold
+///         unrelated pending edits on the same tracked chapter.
 ///     </para>
 /// </remarks>
 internal static class ChapterRowWriteGuard
 {
     /// <summary>
+    ///     Builds the equality query over the guarded chapter snapshot columns
+    ///     (<see cref="Chapter.Id" />, <see cref="Chapter.MangaId" />,
+    ///     <see cref="Chapter.FileName" />, <see cref="Chapter.RelativePath" />,
+    ///     <see cref="Chapter.IsUpscaled" /> and <see cref="Chapter.UpscalerProfileId" />). This is
+    ///     shared with <c>LibraryIntegrityChecker.PersistChapterMutationsAsync</c>, which keeps its
+    ///     own tracked-state detachment, updated-column set and failure channel. Timestamps are not
+    ///     guarded.
+    /// </summary>
+    internal static IQueryable<Chapter> BuildGuardedRowQuery(
+        ApplicationDbContext dbContext,
+        int guardId,
+        int guardMangaId,
+        string guardFileName,
+        string guardRelativePath,
+        bool guardIsUpscaled,
+        int? guardUpscalerProfileId
+    )
+    {
+        ArgumentNullException.ThrowIfNull(dbContext);
+
+        // Nullable profile predicates must be separate branches: equality against a captured null
+        // does not translate to IS NULL reliably across SQLite and PostgreSQL.
+        if (guardUpscalerProfileId is { } guardProfileId)
+        {
+            return dbContext.Chapters.Where(c =>
+                c.Id == guardId
+                && c.MangaId == guardMangaId
+                && c.FileName == guardFileName
+                && c.RelativePath == guardRelativePath
+                && c.IsUpscaled == guardIsUpscaled
+                && c.UpscalerProfileId == guardProfileId
+            );
+        }
+
+        return dbContext.Chapters.Where(c =>
+            c.Id == guardId
+            && c.MangaId == guardMangaId
+            && c.FileName == guardFileName
+            && c.RelativePath == guardRelativePath
+            && c.IsUpscaled == guardIsUpscaled
+            && c.UpscalerProfileId == null
+        );
+    }
+
+    /// <summary>
     ///     Atomically marks <paramref name="expected" />'s chapter row upscaled with
-    ///     <paramref name="upscalerProfileId" /> using a single conditional update guarded on every
-    ///     mutable field of the snapshot the caller last committed. Returns
-    ///     <see cref="ChapterMarkUpscaledOutcome.Deleted" /> when the row no longer exists and
-    ///     <see cref="ChapterMarkUpscaledOutcome.Changed" /> when it exists but any guarded field
+    ///     <paramref name="upscalerProfileId" /> using a single conditional update guarded on the
+    ///     guarded graph/upscale snapshot columns (<see cref="Chapter.Id" />,
+    ///     <see cref="Chapter.MangaId" />, <see cref="Chapter.FileName" />,
+    ///     <see cref="Chapter.RelativePath" />, <see cref="Chapter.IsUpscaled" /> and
+    ///     <see cref="Chapter.UpscalerProfileId" />; timestamps are not part of the predicate).
+    ///     The caller must hold the library mutation gate covering the chapter's library roots.
+    ///     Returns <see cref="ChapterMarkUpscaledOutcome.Deleted" /> when the row no longer exists
+    ///     and <see cref="ChapterMarkUpscaledOutcome.Changed" /> when it exists but any guarded field
     ///     changed; on a conflict the tracked entity and database are untouched. On success the
     ///     tracked chapter is synchronised with the committed values and left <c>Unchanged</c> so
-    ///     no pending <c>Modified</c> entry remains for a later save to write stale values.
+    ///     no pending <c>Modified</c> entry remains for a later save to write stale values; any
+    ///     other pending edits on that tracked chapter instance are discarded.
     /// </summary>
     public static async Task<ChapterMarkUpscaledOutcome> TryMarkUpscaledAsync(
         ApplicationDbContext dbContext,
@@ -69,31 +137,15 @@ internal static class ChapterRowWriteGuard
         bool guardIsUpscaled = expected.IsUpscaled;
         int? guardUpscalerProfileId = expected.UpscalerProfileId;
 
-        // Nullable profile predicates must be separate branches: equality against a captured null
-        // does not translate to IS NULL reliably across SQLite and PostgreSQL.
-        IQueryable<Chapter> guardedRows;
-        if (guardUpscalerProfileId is { } guardProfileId)
-        {
-            guardedRows = dbContext.Chapters.Where(c =>
-                c.Id == guardId
-                && c.MangaId == guardMangaId
-                && c.FileName == guardFileName
-                && c.RelativePath == guardRelativePath
-                && c.IsUpscaled == guardIsUpscaled
-                && c.UpscalerProfileId == guardProfileId
-            );
-        }
-        else
-        {
-            guardedRows = dbContext.Chapters.Where(c =>
-                c.Id == guardId
-                && c.MangaId == guardMangaId
-                && c.FileName == guardFileName
-                && c.RelativePath == guardRelativePath
-                && c.IsUpscaled == guardIsUpscaled
-                && c.UpscalerProfileId == null
-            );
-        }
+        IQueryable<Chapter> guardedRows = BuildGuardedRowQuery(
+            dbContext,
+            guardId,
+            guardMangaId,
+            guardFileName,
+            guardRelativePath,
+            guardIsUpscaled,
+            guardUpscalerProfileId
+        );
 
         bool alreadyMatchesTarget = guardIsUpscaled && guardUpscalerProfileId == upscalerProfileId;
         if (alreadyMatchesTarget)
@@ -157,8 +209,11 @@ internal static class ChapterRowWriteGuard
     ///     Validates every tracked <see cref="Chapter" /> that is about to be saved (<c>Modified</c>
     ///     or <c>Deleted</c>) against a fresh <c>AsNoTracking</c> row before any write. Throws
     ///     <see cref="DbUpdateConcurrencyException" /> when the live row was removed or any guarded
-    ///     field differs from the values the tracked entity was loaded with. The change tracker is
-    ///     left untouched on failure.
+    ///     field differs from the values the tracked entity was loaded with. The guarded fields
+    ///     are <see cref="Chapter.MangaId" />, <see cref="Chapter.FileName" />,
+    ///     <see cref="Chapter.RelativePath" />, <see cref="Chapter.IsUpscaled" /> and
+    ///     <see cref="Chapter.UpscalerProfileId" />; timestamps are not compared. The change tracker
+    ///     is left untouched on failure.
     /// </summary>
     public static async Task ValidateTrackedChapterRowsAsync(
         ApplicationDbContext dbContext,
@@ -212,7 +267,10 @@ internal static class ChapterRowWriteGuard
     ///     Runs <see cref="ValidateTrackedChapterRowsAsync" /> and only then saves. This is the
     ///     save callback for chapter-merging/revert flows whose files and journal are already
     ///     published: a concurrent row change fails closed before any database write rather than
-    ///     committing a stale overwrite or a 0-row edge update.
+    ///     committing a stale overwrite or a 0-row edge update. The caller must hold the library
+    ///     mutation gate covering every library root whose guarded chapter rows are saved;
+    ///     <see cref="LibraryGraphMutationVersioning.SaveGraphChangesAsync" /> establishes that
+    ///     hold whenever a guarded chapter field or row is pending.
     /// </summary>
     public static async Task GuardedSaveChangesAsync(
         ApplicationDbContext dbContext,

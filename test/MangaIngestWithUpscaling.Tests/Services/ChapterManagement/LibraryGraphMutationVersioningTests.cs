@@ -3,6 +3,7 @@ using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
+using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.EntityFrameworkCore;
@@ -131,6 +132,76 @@ public class LibraryGraphMutationVersioningTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
+    public async Task SaveGraphChanges_GuardedSaveCallbackWithProfileOnlyChange_HoldsGateAndPublishesVersion()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var gateObservation = new GateObservationInterceptor(_root);
+        await using ApplicationDbContext db = MutationGateTestSupport.CreateContextWithInterceptor(
+            _database,
+            gateObservation
+        );
+        await db.Database.EnsureCreatedAsync(ct);
+        (Library library, Manga manga) = await SeedAsync(db, ct);
+        var oldProfile = new UpscalerProfile
+        {
+            Name = "Old Profile",
+            ScalingFactor = ScaleFactor.TwoX,
+            CompressionFormat = CompressionFormat.Png,
+            Quality = 80,
+        };
+        var newProfile = new UpscalerProfile
+        {
+            Name = "New Profile",
+            ScalingFactor = ScaleFactor.TwoX,
+            CompressionFormat = CompressionFormat.Png,
+            Quality = 90,
+        };
+        db.UpscalerProfiles.AddRange(oldProfile, newProfile);
+        await db.SaveChangesAsync(ct);
+        var chapter = new Chapter
+        {
+            FileName = "Chapter 1.cbz",
+            RelativePath = Path.Combine("Series", "Chapter 1.cbz"),
+            Manga = manga,
+            MangaId = manga.Id,
+            UpscalerProfileId = oldProfile.Id,
+        };
+        manga.Chapters.Add(chapter);
+        await db.SaveChangesAsync(ct);
+
+        long versionBefore = MutationGateTestSupport.Version(_root);
+        int expectedIncrement = LibraryArchiveMutationGate
+            .GetGateKeysForRoots([library.NotUpscaledLibraryPath])
+            .Count;
+        gateObservation.Enabled = true;
+
+        // Profile-only modification: HasGraphChanges must still make the legacy guarded callback
+        // path acquire the library gate before validation and save.
+        chapter.UpscalerProfileId = newProfile.Id;
+        await LibraryGraphMutationVersioning.SaveGraphChangesAsync(
+            db,
+            LibraryGraphMutationVersioning.ConfiguredRoots(library),
+            token => ChapterRowWriteGuard.GuardedSaveChangesAsync(db, token),
+            ct
+        );
+
+        Assert.True(
+            gateObservation.GateReferencesDuringValidationSelect >= 1,
+            $"validation SELECT observed {gateObservation.GateReferencesDuringValidationSelect} gate references"
+        );
+        Assert.True(
+            gateObservation.GateReferencesDuringUpdate >= 1,
+            $"profile UPDATE observed {gateObservation.GateReferencesDuringUpdate} gate references"
+        );
+        Assert.Equal(versionBefore + expectedIncrement, MutationGateTestSupport.Version(_root));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(_root));
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Chapter stored = await verify.Chapters.AsNoTracking().SingleAsync(ct);
+        Assert.Equal(newProfile.Id, stored.UpscalerProfileId);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
     public async Task SaveGraphChanges_WithUpscaledFlagAlreadySet_DoesNotBumpVersion()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
@@ -213,6 +284,85 @@ public class LibraryGraphMutationVersioningTests : IAsyncDisposable
         db.MangaSeries.Add(manga);
         await db.SaveChangesAsync(cancellationToken);
         return (library, manga);
+    }
+
+    private sealed class GateObservationInterceptor(string root) : DbCommandInterceptor
+    {
+        public bool Enabled { get; set; }
+
+        public int GateReferencesDuringValidationSelect { get; private set; }
+
+        public int GateReferencesDuringUpdate { get; private set; }
+
+        public override InterceptionResult<DbDataReader> ReaderExecuting(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<DbDataReader> result
+        )
+        {
+            Record(command, isUpdate: false);
+            return result;
+        }
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<DbDataReader> result,
+            CancellationToken cancellationToken = default
+        )
+        {
+            Record(command, isUpdate: false);
+            return ValueTask.FromResult(result);
+        }
+
+        public override InterceptionResult<int> NonQueryExecuting(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<int> result
+        )
+        {
+            Record(command, isUpdate: true);
+            return result;
+        }
+
+        public override ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<int> result,
+            CancellationToken cancellationToken = default
+        )
+        {
+            Record(command, isUpdate: true);
+            return ValueTask.FromResult(result);
+        }
+
+        private void Record(DbCommand command, bool isUpdate)
+        {
+            if (!Enabled)
+            {
+                return;
+            }
+
+            string text = command.CommandText;
+            if (!text.Contains("Chapters", StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            int references = LibraryArchiveMutationGate.ReferencesFor(root);
+            string trimmed = text.TrimStart();
+            if (isUpdate || trimmed.StartsWith("UPDATE", StringComparison.OrdinalIgnoreCase))
+            {
+                GateReferencesDuringUpdate = Math.Max(GateReferencesDuringUpdate, references);
+            }
+            else if (trimmed.StartsWith("SELECT", StringComparison.OrdinalIgnoreCase))
+            {
+                GateReferencesDuringValidationSelect = Math.Max(
+                    GateReferencesDuringValidationSelect,
+                    references
+                );
+            }
+        }
     }
 
     private sealed class ThrowingInsertInterceptor : DbCommandInterceptor

@@ -15,6 +15,7 @@ using MangaIngestWithUpscaling.Services.ChapterRecognition;
 using MangaIngestWithUpscaling.Services.ImageFiltering;
 using MangaIngestWithUpscaling.Services.Integrations;
 using MangaIngestWithUpscaling.Services.LibraryFiltering;
+using MangaIngestWithUpscaling.Services.LibraryIntegrity;
 using MangaIngestWithUpscaling.Shared.Constants;
 using MangaIngestWithUpscaling.Shared.Data.Analysis;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
@@ -2909,19 +2910,94 @@ public partial class IngestProcessor(
                     cancellationToken
                 );
 
-                nonUpscaledChapter.IsUpscaled = true;
-                if (profileToUse != null)
+                // The row may have been added earlier in this same sweep (still only reachable via
+                // the manga's chapter collection until change detection runs) and not persisted
+                // yet; its insert carries the upscale mark, so no guarded update applies.
+                dbContext.ChangeTracker.DetectChanges();
+                if (dbContext.Entry(nonUpscaledChapter).State == EntityState.Added)
                 {
-                    nonUpscaledChapter.UpscalerProfileId = profileToUse.Id;
-                    nonUpscaledChapter.UpscalerProfile = profileToUse;
+                    nonUpscaledChapter.IsUpscaled = true;
+                    if (profileToUse != null)
+                    {
+                        nonUpscaledChapter.UpscalerProfileId = profileToUse.Id;
+                        nonUpscaledChapter.UpscalerProfile = profileToUse;
+                    }
+
+                    logger.LogInformation(
+                        "Published ingest upscaled chapter {FileName} to {TargetPath} through the archive mutation boundary.",
+                        renamedUpscaled.FileName,
+                        upscaleTargetPath
+                    );
+                    return nonUpscaledChapter;
                 }
 
-                logger.LogInformation(
-                    "Published ingest upscaled chapter {FileName} to {TargetPath} through the archive mutation boundary.",
+                ChapterMarkUpscaledOutcome markOutcome;
+                await using (
+                    LibraryMutationBatch markBatch =
+                        await LibraryArchiveMutationGate.AcquireBatchAsync(
+                            LibraryGraphMutationVersioning.ConfiguredRoots(library),
+                            cancellationToken
+                        )
+                )
+                {
+                    // The verified upscaled archive has already been published under a library root,
+                    // so the mutation version must advance while this gate is held even when the
+                    // guarded row update classifies a concurrent delete/rename conflict.
+                    markBatch.MarkMutationStarting();
+
+                    if (
+                        profileToUse is not null
+                        && dbContext.Entry(profileToUse).State == EntityState.Added
+                    )
+                    {
+                        // A profile created from ingest metadata only has a temporary key until it
+                        // is inserted; persist it so the guarded update writes its real foreign key.
+                        await dbContext.SaveChangesAsync(cancellationToken);
+                    }
+
+                    markOutcome = await ChapterRowWriteGuard.TryMarkUpscaledAsync(
+                        dbContext,
+                        nonUpscaledChapter,
+                        profileToUse?.Id,
+                        cancellationToken
+                    );
+                }
+
+                // The guarded row write (or the archive publication that preceded a conflict)
+                // advanced the library mutation version, so an earlier workspace snapshot is stale.
+                originalsWorkspace.Drop(OperationOriginalsSlot);
+
+                if (markOutcome == ChapterMarkUpscaledOutcome.Updated)
+                {
+                    if (profileToUse != null)
+                    {
+                        nonUpscaledChapter.UpscalerProfile = profileToUse;
+                    }
+
+                    logger.LogInformation(
+                        "Published ingest upscaled chapter {FileName} to {TargetPath} through the archive mutation boundary and marked chapter {ChapterId} upscaled.",
+                        renamedUpscaled.FileName,
+                        upscaleTargetPath,
+                        nonUpscaledChapter.Id
+                    );
+                    return nonUpscaledChapter;
+                }
+
+                logger.LogWarning(
+                    "Refusing to mark ingest upscaled chapter {FileName} (chapter {ChapterId}) upscaled after publishing {TargetPath}: the chapter row was {Outcome} concurrently. The published upscaled archive and the original archive were preserved and library integrity recovery was scheduled.",
                     renamedUpscaled.FileName,
-                    upscaleTargetPath
+                    nonUpscaledChapter.Id,
+                    upscaleTargetPath,
+                    markOutcome == ChapterMarkUpscaledOutcome.Deleted ? "deleted" : "changed"
                 );
-                return nonUpscaledChapter;
+                await LibraryIntegrityRecoveryScheduler.TryEnqueueAsync(
+                    dbContext,
+                    taskQueue,
+                    library,
+                    logger,
+                    cancellationToken
+                );
+                return null;
             }
 
             logger.LogWarning(

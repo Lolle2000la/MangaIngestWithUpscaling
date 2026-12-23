@@ -35,6 +35,8 @@ public class LibraryIndexAndGateArchitectureGuardTests
         "src/MangaIngestWithUpscaling/Services/ChapterMerging/ChapterPartMerger.cs";
     private const string LibraryIntegrityCheckerRelativePath =
         "src/MangaIngestWithUpscaling/Services/LibraryIntegrity/LibraryIntegrityChecker.cs";
+    private const string ChapterRowWriteGuardRelativePath =
+        "src/MangaIngestWithUpscaling/Helpers/ChapterRowWriteGuard.cs";
     private const string JournalRecoveryRelativePath =
         "src/MangaIngestWithUpscaling/Services/ChapterMerging/ChapterMergeJournalRecovery.cs";
     private const string StagingDirectoriesRelativePath =
@@ -562,6 +564,24 @@ public class LibraryIndexAndGateArchitectureGuardTests
         string body = text[start..end];
 
         Assert.Contains("ExecuteUpdateAsync(", body, StringComparison.Ordinal);
+        Assert.Contains(
+            "ChapterRowWriteGuard.BuildGuardedRowQuery(",
+            body,
+            StringComparison.Ordinal
+        );
+        string guardText = ReadSource(repositoryRoot, ChapterRowWriteGuardRelativePath);
+        int helperStart = guardText.IndexOf(
+            "internal static IQueryable<Chapter> BuildGuardedRowQuery(",
+            StringComparison.Ordinal
+        );
+        Assert.True(helperStart >= 0, "BuildGuardedRowQuery is missing");
+        int helperEnd = guardText.IndexOf(
+            "\n    public static async Task<ChapterMarkUpscaledOutcome> TryMarkUpscaledAsync(",
+            helperStart,
+            StringComparison.Ordinal
+        );
+        Assert.True(helperEnd > helperStart, "could not locate the end of BuildGuardedRowQuery");
+        string guardBody = guardText[helperStart..helperEnd];
         foreach (
             string guardField in new[]
             {
@@ -575,7 +595,7 @@ public class LibraryIndexAndGateArchitectureGuardTests
             }
         )
         {
-            Assert.Contains(guardField, body, StringComparison.Ordinal);
+            Assert.Contains(guardField, guardBody, StringComparison.Ordinal);
         }
 
         Assert.Contains("if (affected != 1)", body, StringComparison.Ordinal);
