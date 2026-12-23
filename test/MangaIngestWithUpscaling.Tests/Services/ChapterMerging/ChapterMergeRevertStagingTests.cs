@@ -815,6 +815,291 @@ public class ChapterMergeRevertStagingTests : IAsyncDisposable
         Assert.Equal(versionsBefore, versionsAfter);
     }
 
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task MergedChapterRowRenamedDuringStaging_RefusesWithZeroJournalBackupDbAndVersionChange()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (_, Manga manga, Chapter chapter) = await SeedMergedAsync(ct);
+        string seriesDir = Path.Combine(_notUpscaledRoot, "Test Manga");
+        string mergedPath = Path.Combine(seriesDir, "Chapter 20.cbz");
+        string restored1 = Path.Combine(seriesDir, "Chapter 20.1.cbz");
+        string restored2 = Path.Combine(seriesDir, "Chapter 20.2.cbz");
+        CreateCbz(
+            mergedPath,
+            ("0000.png", Encoding.UTF8.GetBytes("page-0")),
+            ("0001.png", Encoding.UTF8.GetBytes("page-1"))
+        );
+        byte[] mergedBefore = await File.ReadAllBytesAsync(mergedPath, ct);
+        IReadOnlyDictionary<string, long> versionsBefore =
+            LibraryArchiveMutationGate.GetMutationVersions([_notUpscaledRoot]);
+
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        Chapter loaded = await LoadChapterAsync(db, chapter.Id, ct);
+        ChapterMergeRevertService service = CreateService(db);
+
+        const string renamedFileName = "Chapter 20-renamed.cbz";
+        string renamedRelativePath = Path.Combine("Test Manga", renamedFileName);
+        bool hookInvoked = false;
+        using (
+            ChapterMergeRevertService.BeginAfterStagingHookForTest(_ =>
+            {
+                if (hookInvoked)
+                {
+                    return;
+                }
+
+                hookInvoked = true;
+                using ApplicationDbContext concurrent = _database.CreateContext();
+                Chapter row = concurrent.Chapters.Single(c => c.Id == chapter.Id);
+                row.FileName = renamedFileName;
+                row.RelativePath = renamedRelativePath;
+                concurrent.SaveChanges();
+            })
+        )
+        {
+            InvalidOperationException ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                service.RevertMergedChapterAsync(loaded, ct)
+            );
+            Assert.Contains(
+                "changed after the revert was staged",
+                ex.Message,
+                StringComparison.Ordinal
+            );
+            Assert.Contains($"chapter row {chapter.Id}", ex.Message, StringComparison.Ordinal);
+        }
+
+        Assert.True(hookInvoked);
+        Assert.Equal(mergedBefore, await File.ReadAllBytesAsync(mergedPath, ct));
+        Assert.False(File.Exists(restored1));
+        Assert.False(File.Exists(restored2));
+        Assert.Empty(ChapterMergeJournal.EnumerateJournalFiles(_notUpscaledRoot));
+        AssertNoTempOrStagingEntries(seriesDir);
+        AssertVersionsUnchanged(versionsBefore, [_notUpscaledRoot]);
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Chapter fresh = await verify.Chapters.SingleAsync(c => c.Id == chapter.Id, ct);
+        Assert.Equal(renamedFileName, fresh.FileName);
+        Assert.Equal(renamedRelativePath, fresh.RelativePath);
+        Assert.Equal(1, await verify.Chapters.CountAsync(c => c.MangaId == manga.Id, ct));
+        Assert.True(await verify.MergedChapterInfos.AnyAsync(m => m.ChapterId == chapter.Id, ct));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task MergedChapterRowDeletedDuringStaging_RefusesWithZeroJournalBackupDbAndVersionChange()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (_, Manga manga, Chapter chapter) = await SeedMergedAsync(ct);
+        string seriesDir = Path.Combine(_notUpscaledRoot, "Test Manga");
+        string mergedPath = Path.Combine(seriesDir, "Chapter 20.cbz");
+        string restored1 = Path.Combine(seriesDir, "Chapter 20.1.cbz");
+        string restored2 = Path.Combine(seriesDir, "Chapter 20.2.cbz");
+        CreateCbz(
+            mergedPath,
+            ("0000.png", Encoding.UTF8.GetBytes("page-0")),
+            ("0001.png", Encoding.UTF8.GetBytes("page-1"))
+        );
+        byte[] mergedBefore = await File.ReadAllBytesAsync(mergedPath, ct);
+        IReadOnlyDictionary<string, long> versionsBefore =
+            LibraryArchiveMutationGate.GetMutationVersions([_notUpscaledRoot]);
+
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        Chapter loaded = await LoadChapterAsync(db, chapter.Id, ct);
+        ChapterMergeRevertService service = CreateService(db);
+
+        bool hookInvoked = false;
+        using (
+            ChapterMergeRevertService.BeginAfterStagingHookForTest(_ =>
+            {
+                if (hookInvoked)
+                {
+                    return;
+                }
+
+                hookInvoked = true;
+                using ApplicationDbContext concurrent = _database.CreateContext();
+                concurrent.MergedChapterInfos.RemoveRange(
+                    concurrent.MergedChapterInfos.Where(m => m.ChapterId == chapter.Id)
+                );
+                concurrent.Chapters.Remove(concurrent.Chapters.Single(c => c.Id == chapter.Id));
+                concurrent.SaveChanges();
+            })
+        )
+        {
+            InvalidOperationException ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                service.RevertMergedChapterAsync(loaded, ct)
+            );
+            Assert.Contains(
+                "removed after the revert was staged",
+                ex.Message,
+                StringComparison.Ordinal
+            );
+            Assert.Contains($"chapter row {chapter.Id}", ex.Message, StringComparison.Ordinal);
+        }
+
+        Assert.True(hookInvoked);
+        Assert.Equal(mergedBefore, await File.ReadAllBytesAsync(mergedPath, ct));
+        Assert.False(File.Exists(restored1));
+        Assert.False(File.Exists(restored2));
+        Assert.Empty(ChapterMergeJournal.EnumerateJournalFiles(_notUpscaledRoot));
+        AssertNoTempOrStagingEntries(seriesDir);
+        AssertVersionsUnchanged(versionsBefore, [_notUpscaledRoot]);
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Assert.False(await verify.Chapters.AnyAsync(c => c.MangaId == manga.Id, ct));
+        Assert.False(await verify.MergedChapterInfos.AnyAsync(m => m.ChapterId == chapter.Id, ct));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task MergedChapterRowRenamedAfterPublish_SaveGuardRejectsBeforeSaveAndPreservesJournalAndRestore()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (_, Manga manga, Chapter chapter) = await SeedMergedAsync(ct);
+        string seriesDir = Path.Combine(_notUpscaledRoot, "Test Manga");
+        string mergedPath = Path.Combine(seriesDir, "Chapter 20.cbz");
+        string restored1 = Path.Combine(seriesDir, "Chapter 20.1.cbz");
+        string restored2 = Path.Combine(seriesDir, "Chapter 20.2.cbz");
+        CreateCbz(
+            mergedPath,
+            ("0000.png", Encoding.UTF8.GetBytes("page-0")),
+            ("0001.png", Encoding.UTF8.GetBytes("page-1"))
+        );
+        byte[] mergedBefore = await File.ReadAllBytesAsync(mergedPath, ct);
+        long versionBefore = MutationGateTestSupport.Version(_notUpscaledRoot);
+
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        Chapter loaded = await LoadChapterAsync(db, chapter.Id, ct);
+        ChapterMergeRevertService service = CreateService(db);
+
+        const string renamedFileName = "Chapter 20-renamed.cbz";
+        string renamedRelativePath = Path.Combine("Test Manga", renamedFileName);
+        bool hookInvoked = false;
+        using (
+            ChapterMergeRevertService.BeginAfterPublishHookForTest(_ =>
+            {
+                if (hookInvoked)
+                {
+                    return;
+                }
+
+                hookInvoked = true;
+                using ApplicationDbContext concurrent = _database.CreateContext();
+                Chapter row = concurrent.Chapters.Single(c => c.Id == chapter.Id);
+                row.FileName = renamedFileName;
+                row.RelativePath = renamedRelativePath;
+                concurrent.SaveChanges();
+            })
+        )
+        {
+            await Assert.ThrowsAsync<DbUpdateConcurrencyException>(() =>
+                service.RevertMergedChapterAsync(loaded, ct)
+            );
+        }
+
+        Assert.True(hookInvoked);
+        // The concurrent rename survives; the save guard rejected the revert before overwriting
+        // or deleting the merged row. The pre-commit rollback is refused by the recovery guard
+        // because the persisted target row no longer matches the journal, so the journal and the
+        // published restored parts stay untouched for recovery rather than being silently lost.
+        Assert.Single(ChapterMergeJournal.EnumerateJournalFiles(_notUpscaledRoot));
+        Assert.Equal(mergedBefore, await File.ReadAllBytesAsync(mergedPath, ct));
+        Assert.True(File.Exists(restored1));
+        Assert.True(File.Exists(restored2));
+        AssertNoTempOrStagingArtifactsExceptJournal(seriesDir);
+        Assert.Equal(
+            versionBefore + ChapterMergeMutationTestSupport.VersionIncrement([_notUpscaledRoot]),
+            MutationGateTestSupport.Version(_notUpscaledRoot)
+        );
+        using (
+            LibraryMutationBatch? batch = LibraryArchiveMutationGate.TryAcquireBatch([
+                _notUpscaledRoot,
+            ])
+        )
+        {
+            Assert.NotNull(batch);
+        }
+
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Chapter fresh = await verify.Chapters.SingleAsync(c => c.Id == chapter.Id, ct);
+        Assert.Equal(renamedFileName, fresh.FileName);
+        Assert.Equal(renamedRelativePath, fresh.RelativePath);
+        Assert.Equal(1, await verify.Chapters.CountAsync(c => c.MangaId == manga.Id, ct));
+        Assert.True(await verify.MergedChapterInfos.AnyAsync(m => m.ChapterId == chapter.Id, ct));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task MergedChapterRowDeletedAfterPublish_SaveGuardRejectsAndLeavesJournalAndRestoreForRecovery()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (_, Manga manga, Chapter chapter) = await SeedMergedAsync(ct);
+        string seriesDir = Path.Combine(_notUpscaledRoot, "Test Manga");
+        string mergedPath = Path.Combine(seriesDir, "Chapter 20.cbz");
+        string restored1 = Path.Combine(seriesDir, "Chapter 20.1.cbz");
+        string restored2 = Path.Combine(seriesDir, "Chapter 20.2.cbz");
+        CreateCbz(
+            mergedPath,
+            ("0000.png", Encoding.UTF8.GetBytes("page-0")),
+            ("0001.png", Encoding.UTF8.GetBytes("page-1"))
+        );
+        byte[] mergedBefore = await File.ReadAllBytesAsync(mergedPath, ct);
+        long versionBefore = MutationGateTestSupport.Version(_notUpscaledRoot);
+
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        Chapter loaded = await LoadChapterAsync(db, chapter.Id, ct);
+        ChapterMergeRevertService service = CreateService(db);
+
+        bool hookInvoked = false;
+        using (
+            ChapterMergeRevertService.BeginAfterPublishHookForTest(_ =>
+            {
+                if (hookInvoked)
+                {
+                    return;
+                }
+
+                hookInvoked = true;
+                using ApplicationDbContext concurrent = _database.CreateContext();
+                concurrent.MergedChapterInfos.RemoveRange(
+                    concurrent.MergedChapterInfos.Where(m => m.ChapterId == chapter.Id)
+                );
+                concurrent.Chapters.Remove(concurrent.Chapters.Single(c => c.Id == chapter.Id));
+                concurrent.SaveChanges();
+            })
+        )
+        {
+            await Assert.ThrowsAsync<DbUpdateConcurrencyException>(() =>
+                service.RevertMergedChapterAsync(loaded, ct)
+            );
+        }
+
+        Assert.True(hookInvoked);
+        // The commit witness is ambiguous (the merged row vanished before the save), so the
+        // journal and published restored parts must stay untouched for recovery and the merged
+        // row must not be resurrected.
+        Assert.Single(ChapterMergeJournal.EnumerateJournalFiles(_notUpscaledRoot));
+        Assert.Equal(mergedBefore, await File.ReadAllBytesAsync(mergedPath, ct));
+        Assert.True(File.Exists(restored1));
+        Assert.True(File.Exists(restored2));
+        AssertNoTempOrStagingArtifactsExceptJournal(seriesDir);
+        Assert.Equal(
+            versionBefore + ChapterMergeMutationTestSupport.VersionIncrement([_notUpscaledRoot]),
+            MutationGateTestSupport.Version(_notUpscaledRoot)
+        );
+        using (
+            LibraryMutationBatch? batch = LibraryArchiveMutationGate.TryAcquireBatch([
+                _notUpscaledRoot,
+            ])
+        )
+        {
+            Assert.NotNull(batch);
+        }
+
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Assert.False(await verify.Chapters.AnyAsync(c => c.MangaId == manga.Id, ct));
+        Assert.False(await verify.MergedChapterInfos.AnyAsync(m => m.ChapterId == chapter.Id, ct));
+    }
+
     private async Task<(Library Library, Manga Manga, Chapter Chapter)> SeedMergedAsync(
         CancellationToken ct,
         bool upscaled = false,
@@ -979,6 +1264,19 @@ public class ChapterMergeRevertStagingTests : IAsyncDisposable
             Assert.True(after.ContainsKey(key), $"mutation version key '{key}' disappeared");
             Assert.Equal(version, after[key]);
         }
+    }
+
+    private static void AssertNoTempOrStagingArtifactsExceptJournal(string directory)
+    {
+        Assert.DoesNotContain(Directory.GetFiles(directory), path =>
+            path.EndsWith(".tmp", StringComparison.Ordinal)
+            || (
+                Path.GetFileName(path)
+                    .StartsWith(TempSiblingPath.SafetyTempPrefix, StringComparison.Ordinal)
+                && !Path.GetFileName(path)
+                    .StartsWith(TempSiblingPath.MergeJournalPrefix, StringComparison.Ordinal)
+            )
+        );
     }
 
     private static void AssertNoTempOrStagingEntries(string directory, string? allowFile = null)

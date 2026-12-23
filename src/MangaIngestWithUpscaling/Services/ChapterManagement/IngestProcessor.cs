@@ -54,6 +54,18 @@ public partial class IngestProcessor(
 {
     public async Task ProcessAsync(Library library, CancellationToken cancellationToken)
     {
+        ArgumentNullException.ThrowIfNull(library);
+
+        // Every caller (PeriodicIngestWatcher, ScanIngestTask, tests) serializes per library here;
+        // the lease is released on every early return, exception or cancellation.
+        using IDisposable lease = await LibraryIngestGate
+            .AcquireAsync(library.Id, cancellationToken)
+            .ConfigureAwait(false);
+        await ProcessAsyncCore(library, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task ProcessAsyncCore(Library library, CancellationToken cancellationToken)
+    {
         if (library.Id != 0 && dbContext.Entry(library).State == EntityState.Detached)
         {
             Library? trackedLibrary = await dbContext
@@ -1483,7 +1495,7 @@ public partial class IngestProcessor(
                         {
                             try
                             {
-                                var filterResult =
+                                ImageFilterResult? filterResult =
                                     await imageFilterService.ApplyFiltersToChapterAsync(
                                         targetPath,
                                         null,
@@ -1500,7 +1512,8 @@ public partial class IngestProcessor(
                                         },
                                         cancellationToken
                                     );
-                                if (filterResult.FilteredCount > 0)
+                                RecordFilterMatchStatistics(library, filterResult);
+                                if (filterResult is { FilteredCount: > 0 })
                                 {
                                     logger.LogInformation(
                                         "Filtered {Count} images from chapter {FileName} during ingest",
@@ -2504,7 +2517,7 @@ public partial class IngestProcessor(
                         .FirstOrDefault(root =>
                             ArchiveFileSafety.IsStrictlyUnderDirectory(cbzPath, root!)
                         );
-                    ImageFilterResult filterResult;
+                    ImageFilterResult? filterResult;
                     if (owningLibraryRoot is null)
                     {
                         // The ingest source is under an ingest root outside every configured
@@ -2566,7 +2579,8 @@ public partial class IngestProcessor(
                         }
                     }
 
-                    if (filterResult.FilteredCount > 0)
+                    RecordFilterMatchStatistics(library, filterResult);
+                    if (filterResult is { FilteredCount: > 0 })
                     {
                         logger.LogInformation(
                             "Filtered {Count} images from upscaled chapter {FileName} during ingest",
@@ -2980,6 +2994,36 @@ public partial class IngestProcessor(
             }
 
             return null;
+        }
+    }
+
+    /// <summary>
+    ///     Persists the per-filter match counts returned by the filter service onto the owning
+    ///     library's tracked <see cref="FilteredImage" /> entities on the calling thread. The service
+    ///     returns counts instead of mutating the shared entities so parallel chapter workers do not
+    ///     touch them; only a filter instance owned by <paramref name="library" /> by reference
+    ///     identity is updated, so a stray or foreign instance in the result cannot alter a row.
+    /// </summary>
+    private static void RecordFilterMatchStatistics(Library library, ImageFilterResult? result)
+    {
+        if (result is null || result.FilterMatchCounts.Count == 0)
+        {
+            return;
+        }
+
+        var ownedFilters = new HashSet<FilteredImage>(
+            library.FilteredImages,
+            ReferenceEqualityComparer.Instance
+        );
+        foreach ((FilteredImage filter, int count) in result.FilterMatchCounts)
+        {
+            if (count <= 0 || !ownedFilters.Contains(filter))
+            {
+                continue;
+            }
+
+            filter.OccurrenceCount += count;
+            filter.LastMatchedAt = DateTime.UtcNow;
         }
     }
 

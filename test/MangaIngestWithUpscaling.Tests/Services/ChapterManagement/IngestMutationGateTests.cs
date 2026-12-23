@@ -1,5 +1,6 @@
 using System.IO.Compression;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text.Json;
 using MangaIngestWithUpscaling.Data;
@@ -951,6 +952,170 @@ public class IngestMutationGateTests : IAsyncDisposable
         Assert.Equal(versionsBefore + 2, MutationGateTestSupport.Version(regularRoot));
         Assert.False(LibraryArchiveMutationGate.IsTracked(regularRoot));
         Assert.Equal(1, await _dbContext.Chapters.CountAsync(c => c.MangaId == manga.Id, ct));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task OriginalPlacement_FilterMatchCounts_IncrementsOwnedFilterAndSetsLastMatchedAt()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (Library library, Manga manga, string ingestRoot, _) = await SeedSingleOriginalLibraryAsync(
+            "placement-filter-stats"
+        );
+        var filter = new FilteredImage
+        {
+            Library = library,
+            OriginalFileName = "blocked.jpg",
+            ContentHash = "blocked-content-hash",
+        };
+        library.FilteredImages.Add(filter);
+        await _dbContext.SaveChangesAsync(ct);
+        string sourcePath = Path.Combine(ingestRoot, "Series", "Chapter 1.cbz");
+        await CreateArchiveAsync(sourcePath, 1, ct);
+        var filterResult = new ImageFilterResult { FilteredCount = 3 };
+        filterResult.FilterMatchCounts[filter] = 3;
+        var imageFilter = Substitute.For<IImageFilterService>();
+        imageFilter
+            .ApplyFiltersToChapterAsync(
+                Arg.Any<string>(),
+                Arg.Any<string?>(),
+                Arg.Any<IEnumerable<FilteredImage>>(),
+                Arg.Any<ImageFilterLibraryMutationScope>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(Task.FromResult(filterResult));
+        IngestSetup setup = BuildIngestProcessor(
+            _dbContext,
+            library,
+            manga,
+            ingestRoot,
+            upscaledRoot: null,
+            isUpscaled: false,
+            new HookedFileSystem(),
+            imageFilterService: imageFilter
+        );
+
+        await setup.Processor.ProcessAsync(library, ct).WaitAsync(TimeSpan.FromSeconds(30), ct);
+
+        Assert.Equal(1, await _dbContext.Chapters.CountAsync(c => c.MangaId == manga.Id, ct));
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        FilteredImage persisted = await verify
+            .FilteredImages.AsNoTracking()
+            .SingleAsync(f => f.Id == filter.Id, ct);
+        Assert.Equal(3, persisted.OccurrenceCount);
+        Assert.NotNull(persisted.LastMatchedAt);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task OriginalPlacement_FilterMatchCounts_IgnoresFilterNotOwnedByLibrary()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (Library library, Manga manga, string ingestRoot, _) = await SeedSingleOriginalLibraryAsync(
+            "placement-filter-foreign"
+        );
+        var owned = new FilteredImage
+        {
+            Library = library,
+            OriginalFileName = "owned.jpg",
+            ContentHash = "owned-content-hash",
+        };
+        library.FilteredImages.Add(owned);
+        await _dbContext.SaveChangesAsync(ct);
+        string sourcePath = Path.Combine(ingestRoot, "Series", "Chapter 1.cbz");
+        await CreateArchiveAsync(sourcePath, 1, ct);
+        var foreign = new FilteredImage
+        {
+            Library = library,
+            OriginalFileName = "foreign.jpg",
+            ContentHash = "foreign-content-hash",
+        };
+        var filterResult = new ImageFilterResult { FilteredCount = 5 };
+        filterResult.FilterMatchCounts[foreign] = 5;
+        var imageFilter = Substitute.For<IImageFilterService>();
+        imageFilter
+            .ApplyFiltersToChapterAsync(
+                Arg.Any<string>(),
+                Arg.Any<string?>(),
+                Arg.Any<IEnumerable<FilteredImage>>(),
+                Arg.Any<ImageFilterLibraryMutationScope>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(Task.FromResult(filterResult));
+        IngestSetup setup = BuildIngestProcessor(
+            _dbContext,
+            library,
+            manga,
+            ingestRoot,
+            upscaledRoot: null,
+            isUpscaled: false,
+            new HookedFileSystem(),
+            imageFilterService: imageFilter
+        );
+
+        await setup.Processor.ProcessAsync(library, ct).WaitAsync(TimeSpan.FromSeconds(30), ct);
+
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        FilteredImage persisted = await verify
+            .FilteredImages.AsNoTracking()
+            .SingleAsync(f => f.Id == owned.Id, ct);
+        Assert.Equal(0, persisted.OccurrenceCount);
+        Assert.Null(persisted.LastMatchedAt);
+        Assert.Equal(0, foreign.OccurrenceCount);
+        Assert.Null(foreign.LastMatchedAt);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task UpscaledIngest_FilterMatchCounts_IncrementsOwnedFilterAndSetsLastMatchedAt()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (Library library, Manga manga, _, _, _, _, string targetPath) =
+            await SeedUpscaledOnlyLibraryAsync("upscaled-filter-stats");
+        var filter = new FilteredImage
+        {
+            Library = library,
+            OriginalFileName = "blocked.jpg",
+            ContentHash = "blocked-content-hash",
+        };
+        library.FilteredImages.Add(filter);
+        await _dbContext.SaveChangesAsync(ct);
+        var filterResult = new ImageFilterResult { FilteredCount = 2 };
+        filterResult.FilterMatchCounts[filter] = 2;
+        var imageFilter = Substitute.For<IImageFilterService>();
+        imageFilter
+            .ApplyFiltersToChapterAsync(
+                Arg.Any<string>(),
+                Arg.Any<string?>(),
+                Arg.Any<IEnumerable<FilteredImage>>(),
+                Arg.Any<ImageFilterLibraryMutationScope>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(Task.FromResult(filterResult));
+        IngestSetup setup = BuildIngestProcessor(
+            _dbContext,
+            library,
+            manga,
+            ingestRoot: library.IngestPaths.Single().Path,
+            upscaledRoot: library.IngestPaths.Single().Path,
+            isUpscaled: true,
+            new HookedFileSystem(),
+            imageFilterService: imageFilter
+        );
+
+        await setup.Processor.ProcessAsync(library, ct).WaitAsync(TimeSpan.FromSeconds(30), ct);
+
+        Assert.True(File.Exists(targetPath));
+        Chapter stored = await _dbContext
+            .Chapters.AsNoTracking()
+            .SingleAsync(c => c.MangaId == manga.Id, ct);
+        Assert.True(stored.IsUpscaled);
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        FilteredImage persisted = await verify
+            .FilteredImages.AsNoTracking()
+            .SingleAsync(f => f.Id == filter.Id, ct);
+        Assert.Equal(2, persisted.OccurrenceCount);
+        Assert.NotNull(persisted.LastMatchedAt);
     }
 
     [Fact]
@@ -3212,6 +3377,210 @@ public class IngestMutationGateTests : IAsyncDisposable
         );
     }
 
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ProcessAsync_ConcurrentSweepsForSameLibrary_SerializeAndBothRun()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (Library library, Manga manga, string ingestRoot, string regularRoot) =
+            await SeedSingleOriginalLibraryAsync("ingest-gate-serialize");
+        // Keep one persisted chapter and archive to prove a serialized sweep does not lose rows or
+        // files while another sweep is waiting to run.
+        var chapter = new Chapter
+        {
+            FileName = "Chapter 1.cbz",
+            RelativePath = Path.Combine("Series", "Chapter 1.cbz"),
+            Manga = manga,
+            MangaId = manga.Id,
+            IsUpscaled = false,
+        };
+        _dbContext.Chapters.Add(chapter);
+        await _dbContext.SaveChangesAsync(ct);
+        string existingPath = Path.Combine(regularRoot, "Series", "Chapter 1.cbz");
+        await CreateArchiveAsync(existingPath, 1, ct);
+
+        var recognition = new GatedChapterRecognition();
+        await using ApplicationDbContext db1 = await _database.CreateContextAsync(ct);
+        await using ApplicationDbContext db2 = await _database.CreateContextAsync(ct);
+        Library lib1 = await db1
+            .Libraries.AsNoTracking()
+            .Include(l => l.IngestPaths)
+            .SingleAsync(l => l.Id == library.Id, ct);
+        Library lib2 = await db2
+            .Libraries.AsNoTracking()
+            .Include(l => l.IngestPaths)
+            .SingleAsync(l => l.Id == library.Id, ct);
+        IngestSetup setup1 = BuildIngestProcessor(
+            db1,
+            lib1,
+            manga,
+            ingestRoot,
+            upscaledRoot: null,
+            isUpscaled: false,
+            new HookedFileSystem(),
+            chapterRecognitionService: recognition
+        );
+        IngestSetup setup2 = BuildIngestProcessor(
+            db2,
+            lib2,
+            manga,
+            ingestRoot,
+            upscaledRoot: null,
+            isUpscaled: false,
+            new HookedFileSystem(),
+            chapterRecognitionService: recognition
+        );
+
+        Task first = setup1.Processor.ProcessAsync(lib1, ct);
+        Task? second = null;
+        try
+        {
+            await recognition.Entered.WaitAsync(TimeSpan.FromSeconds(10), ct);
+            second = setup2.Processor.ProcessAsync(lib2, ct);
+
+            // The second call queues synchronously behind the gate: it must not reach chapter
+            // recognition while the first sweep holds the library.
+            Assert.Equal(1, recognition.Calls);
+            Assert.False(second.IsCompleted);
+
+            recognition.Release();
+            await Task.WhenAll(first, second).WaitAsync(TimeSpan.FromSeconds(30), ct);
+        }
+        finally
+        {
+            recognition.Release();
+            if (second is not null)
+            {
+                try
+                {
+                    await Task.WhenAll(first, second)
+                        .WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+                }
+                catch (Exception)
+                {
+                    // Best-effort cleanup when an assertion above failed.
+                }
+            }
+        }
+
+        // Waiting sweeps are not coalesced: both run in order, neither is dropped.
+        Assert.Equal(2, recognition.Calls);
+        Assert.Equal(1, await db1.Chapters.CountAsync(c => c.MangaId == manga.Id, ct));
+        Assert.True(File.Exists(existingPath));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ProcessAsync_CancelledWaiterWhileAnotherSweepHoldsGate_ThrowsWithoutRunningSweep()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (Library library, Manga manga, string ingestRoot, _) = await SeedSingleOriginalLibraryAsync(
+            "ingest-gate-cancel"
+        );
+        var recognition = new GatedChapterRecognition();
+        await using ApplicationDbContext db1 = await _database.CreateContextAsync(ct);
+        await using ApplicationDbContext db2 = await _database.CreateContextAsync(ct);
+        Library lib1 = await db1
+            .Libraries.AsNoTracking()
+            .Include(l => l.IngestPaths)
+            .SingleAsync(l => l.Id == library.Id, ct);
+        Library lib2 = await db2
+            .Libraries.AsNoTracking()
+            .Include(l => l.IngestPaths)
+            .SingleAsync(l => l.Id == library.Id, ct);
+        IngestSetup setup1 = BuildIngestProcessor(
+            db1,
+            lib1,
+            manga,
+            ingestRoot,
+            upscaledRoot: null,
+            isUpscaled: false,
+            new HookedFileSystem(),
+            chapterRecognitionService: recognition
+        );
+        IngestSetup setup2 = BuildIngestProcessor(
+            db2,
+            lib2,
+            manga,
+            ingestRoot,
+            upscaledRoot: null,
+            isUpscaled: false,
+            new HookedFileSystem(),
+            chapterRecognitionService: recognition
+        );
+
+        Task first = setup1.Processor.ProcessAsync(lib1, ct);
+        try
+        {
+            await recognition.Entered.WaitAsync(TimeSpan.FromSeconds(10), ct);
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            Task second = setup2.Processor.ProcessAsync(lib2, cts.Token);
+            Assert.Equal(1, recognition.Calls);
+            Assert.False(second.IsCompleted);
+
+            await cts.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                second.WaitAsync(TimeSpan.FromSeconds(5), ct)
+            );
+            Assert.Equal(1, recognition.Calls);
+
+            recognition.Release();
+            await first.WaitAsync(TimeSpan.FromSeconds(30), ct);
+        }
+        finally
+        {
+            recognition.Release();
+            try
+            {
+                await first.WaitAsync(
+                    TimeSpan.FromSeconds(5),
+                    TestContext.Current.CancellationToken
+                );
+            }
+            catch (Exception)
+            {
+                // Best-effort cleanup when an assertion above failed.
+            }
+        }
+
+        // The cancelled waiter left no held gate: a later sweep runs normally.
+        await setup2.Processor.ProcessAsync(lib2, ct).WaitAsync(TimeSpan.FromSeconds(30), ct);
+        Assert.Equal(2, recognition.Calls);
+    }
+
+    private sealed class GatedChapterRecognition : IChapterInIngestRecognitionService
+    {
+        private readonly TaskCompletionSource _entered = new(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        private readonly TaskCompletionSource _release = new(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        private int _calls;
+
+        public int Calls => Volatile.Read(ref _calls);
+
+        public Task Entered => _entered.Task;
+
+        public void Release() => _release.TrySetResult();
+
+        public IAsyncEnumerable<FoundChapter> FindAllChaptersAt(
+            string ingestPath,
+            IReadOnlyList<LibraryFilterRule>? libraryFilterRules = null,
+            CancellationToken cancellationToken = default
+        ) => FindCore(cancellationToken);
+
+        private async IAsyncEnumerable<FoundChapter> FindCore(
+            [EnumeratorCancellation] CancellationToken cancellationToken
+        )
+        {
+            Interlocked.Increment(ref _calls);
+            _entered.TrySetResult();
+            await _release.Task.WaitAsync(cancellationToken);
+            yield break;
+        }
+    }
+
     private static IngestSetup BuildIngestProcessor(
         ApplicationDbContext db,
         Library library,
@@ -3224,10 +3593,12 @@ public class IngestMutationGateTests : IAsyncDisposable
         FoundChapter? foundChapter = null,
         IImageFilterService? imageFilterService = null,
         ICbzConverter? cbzConverter = null,
-        IReadOnlyList<FoundChapter>? foundChapters = null
+        IReadOnlyList<FoundChapter>? foundChapters = null,
+        IChapterInIngestRecognitionService? chapterRecognitionService = null
     )
     {
-        var chapterRecognition = Substitute.For<IChapterInIngestRecognitionService>();
+        var chapterRecognition = chapterRecognitionService
+            ?? Substitute.For<IChapterInIngestRecognitionService>();
         var renaming = Substitute.For<ILibraryRenamingService>();
         ICbzConverter cbz = cbzConverter ?? Substitute.For<ICbzConverter>();
         var logger = new CapturingLogger<IngestProcessor>();
@@ -3301,23 +3672,30 @@ public class IngestMutationGateTests : IAsyncDisposable
             Substitute.For<IStringLocalizer<IngestProcessor>>()
         );
 
-        FoundChapter found = foundChapter
-            ?? new(
-                "Chapter 1.cbz",
-                Path.Combine("Series", "Chapter 1.cbz"),
-                ChapterStorageType.Cbz,
-                new ExtractedMetadata("Series", "Chapter 1", "1")
-            );
-        IReadOnlyList<FoundChapter> recognizedChapters = foundChapters
-            ?? (IReadOnlyList<FoundChapter>)new List<FoundChapter> { found };
-        chapterRecognition
-            .FindAllChaptersAt(ingestRoot, library.FilterRules, Arg.Any<CancellationToken>())
-            .Returns(recognizedChapters.ToAsyncEnumerable());
-        if (upscaledRoot is not null && !PathEquals(upscaledRoot, ingestRoot))
+        if (chapterRecognitionService is null)
         {
+            FoundChapter found = foundChapter
+                ?? new(
+                    "Chapter 1.cbz",
+                    Path.Combine("Series", "Chapter 1.cbz"),
+                    ChapterStorageType.Cbz,
+                    new ExtractedMetadata("Series", "Chapter 1", "1")
+                );
+            IReadOnlyList<FoundChapter> recognizedChapters = foundChapters
+                ?? (IReadOnlyList<FoundChapter>)new List<FoundChapter> { found };
             chapterRecognition
-                .FindAllChaptersAt(upscaledRoot, library.FilterRules, Arg.Any<CancellationToken>())
-                .Returns(Array.Empty<FoundChapter>().ToAsyncEnumerable());
+                .FindAllChaptersAt(ingestRoot, library.FilterRules, Arg.Any<CancellationToken>())
+                .Returns(recognizedChapters.ToAsyncEnumerable());
+            if (upscaledRoot is not null && !PathEquals(upscaledRoot, ingestRoot))
+            {
+                chapterRecognition
+                    .FindAllChaptersAt(
+                        upscaledRoot,
+                        library.FilterRules,
+                        Arg.Any<CancellationToken>()
+                    )
+                    .Returns(Array.Empty<FoundChapter>().ToAsyncEnumerable());
+            }
         }
 
         renaming

@@ -135,9 +135,10 @@ public class ImageFilterService : IImageFilterService
                             imagesToRemove.Add(entry.FullName);
                             result.FilteredImageNames.Add(entry.FullName);
 
-                            // Update occurrence count
-                            matchingFilter.IncrementOccurrenceCountThreadSafe();
-                            matchingFilter.LastMatchedAt = DateTime.UtcNow;
+                            // Record the match on the per-call result; the caller persists it on
+                            // the owning tracked entities on its own thread.
+                            result.FilterMatchCounts[matchingFilter] =
+                                result.FilterMatchCounts.GetValueOrDefault(matchingFilter) + 1;
                         }
                         else
                         {

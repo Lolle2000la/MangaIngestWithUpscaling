@@ -471,7 +471,7 @@ public class ChapterMergeRevertService(
                     dbContext,
                     libraryRoots,
                     revertSession,
-                    ct => dbContext.SaveChangesAsync(ct),
+                    ct => ChapterRowWriteGuard.GuardedSaveChangesAsync(dbContext, ct),
                     cancellationToken
                 );
                 dbCommitted = true;
@@ -1208,6 +1208,40 @@ public class ChapterMergeRevertService(
         {
             throw new InvalidOperationException(
                 $"Refusing to revert merged chapter {chapter.FileName}: the protected-original archive index is incomplete, stale or pre-epoch. No files or database rows were changed."
+            );
+        }
+
+        // Fresh-row validation under the held gate: a concurrent delete or rename after staging
+        // must fail closed before the journal write, so the merged row is never resurrected
+        // or overwritten and no staged/restored file is published against a stale snapshot.
+        Chapter? freshMergedChapter = await dbContext
+            .Chapters.AsNoTracking()
+            .FirstOrDefaultAsync(c => c.Id == chapter.Id, cancellationToken);
+        if (freshMergedChapter is null)
+        {
+            throw new InvalidOperationException(
+                $"Refusing to revert merged chapter '{chapter.FileName}' (chapter row {chapter.Id}): the merged chapter row was removed after the revert was staged. No files or database rows were changed."
+            );
+        }
+
+        if (
+            freshMergedChapter.MangaId != chapter.MangaId
+            || !string.Equals(
+                freshMergedChapter.FileName,
+                chapter.FileName,
+                StringComparison.Ordinal
+            )
+            || !string.Equals(
+                freshMergedChapter.RelativePath,
+                chapter.RelativePath,
+                StringComparison.Ordinal
+            )
+            || freshMergedChapter.IsUpscaled != chapter.IsUpscaled
+            || freshMergedChapter.UpscalerProfileId != chapter.UpscalerProfileId
+        )
+        {
+            throw new InvalidOperationException(
+                $"Refusing to revert merged chapter '{chapter.FileName}' (chapter row {chapter.Id}): the merged chapter row changed after the revert was staged (current FileName '{freshMergedChapter.FileName}', current RelativePath '{freshMergedChapter.RelativePath}'). No files or database rows were changed."
             );
         }
 

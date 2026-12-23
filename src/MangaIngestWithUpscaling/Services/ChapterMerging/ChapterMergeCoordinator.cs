@@ -276,7 +276,7 @@ public class ChapterMergeCoordinator(
             await LibraryGraphMutationVersioning.SaveGraphChangesAsync(
                 dbContext,
                 ChapterMergeLibraryMutation.Roots(library),
-                ct => dbContext.SaveChangesAsync(ct),
+                ct => ChapterRowWriteGuard.GuardedSaveChangesAsync(dbContext, ct),
                 cancellationToken
             );
 
@@ -308,6 +308,11 @@ public class ChapterMergeCoordinator(
         }
         catch (Exception ex)
         {
+            // A chapter-row guard conflict surfaces here before SaveChanges runs, so no database
+            // change was committed and the post-save file deletion below never executed: the
+            // input parts stay intact. The tracker is deliberately not cleared, because this
+            // legacy path shares the caller's context and may also hold unrelated caller edits;
+            // callers that need to retry must use a fresh context or clear their own changes.
             logger.LogError(
                 ex,
                 "Error during chapter part merging for series {SeriesTitle}",
@@ -528,7 +533,7 @@ public class ChapterMergeCoordinator(
             await LibraryGraphMutationVersioning.SaveGraphChangesAsync(
                 dbContext,
                 ChapterMergeLibraryMutation.Roots(library),
-                ct => dbContext.SaveChangesAsync(ct),
+                ct => ChapterRowWriteGuard.GuardedSaveChangesAsync(dbContext, ct),
                 cancellationToken
             );
 
@@ -816,7 +821,7 @@ public class ChapterMergeCoordinator(
         await LibraryGraphMutationVersioning.SaveGraphChangesAsync(
             dbContext,
             ChapterMergeLibraryMutation.Roots(library),
-            ct => dbContext.SaveChangesAsync(ct),
+            ct => ChapterRowWriteGuard.GuardedSaveChangesAsync(dbContext, ct),
             cancellationToken
         );
 
@@ -6101,7 +6106,7 @@ public class ChapterMergeCoordinator(
                     dbContext,
                     roots,
                     publish,
-                    ct => dbContext.SaveChangesAsync(ct),
+                    ct => ChapterRowWriteGuard.GuardedSaveChangesAsync(dbContext, ct),
                     cancellationToken
                 );
                 dbCommitted = true;
@@ -6523,6 +6528,16 @@ public class ChapterMergeCoordinator(
             List<Chapter> consumedRows = await dbContext
                 .Chapters.Where(chapter => removeIds.Contains(chapter.Id))
                 .ToListAsync(cancellationToken);
+            if (consumedRows.Count != removeIds.Count)
+            {
+                List<int> missingIds = removeIds
+                    .Where(id => consumedRows.All(chapter => chapter.Id != id))
+                    .ToList();
+                throw new DbUpdateConcurrencyException(
+                    $"Refusing to apply merge for base {plan.BaseChapterNumber}: consumed chapter row(s) {string.Join(", ", missingIds)} were removed concurrently after the merge plan was built."
+                );
+            }
+
             dbContext.Chapters.RemoveRange(consumedRows);
         }
 
