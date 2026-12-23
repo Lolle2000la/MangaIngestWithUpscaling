@@ -7174,7 +7174,7 @@ public partial class LibraryIntegrityChecker(
             try
             {
                 epoch.Batch.MarkMutationStarting();
-                chapterProcessingService.MoveUpscaledFileToLibrary(
+                await chapterProcessingService.MoveUpscaledFileToLibraryAsync(
                     sourcePath,
                     library,
                     targetRelativePath,

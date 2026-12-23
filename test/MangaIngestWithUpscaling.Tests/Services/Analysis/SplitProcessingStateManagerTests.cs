@@ -22,7 +22,7 @@ public class SplitProcessingStateManagerTests : IAsyncDisposable
         _testDb = TestDatabaseHelper.CreateDatabase();
         _dbContext = _testDb.Context;
         _stateManager = new SplitProcessingStateManager(
-            _dbContext,
+            _testDb.CreateFactory(),
             Substitute.For<ILogger<SplitProcessingStateManager>>()
         );
     }
@@ -32,10 +32,19 @@ public class SplitProcessingStateManagerTests : IAsyncDisposable
         await _testDb.DisposeAsync();
     }
 
+    private static int _nextIsolatedChapterId;
+
+    /// <summary>
+    /// The state gates are process-wide and keyed by chapter id, while every test database starts
+    /// its chapter ids at 1. A negative id unique to one test keeps its gate-cleanup assertion from
+    /// observing a gate another test class is legitimately holding in parallel.
+    /// </summary>
+    private static int NextIsolatedChapterId() => Interlocked.Decrement(ref _nextIsolatedChapterId);
+
     /// <summary>
     /// The state row has a foreign key to <see cref="Chapter"/>, so every test needs a real one.
     /// </summary>
-    private async Task<int> CreateChapterAsync()
+    private async Task<int> CreateChapterAsync(int? id = null)
     {
         var library = new Library { Name = "Test Library", NotUpscaledLibraryPath = "/test/path" };
         _dbContext.Libraries.Add(library);
@@ -46,6 +55,11 @@ public class SplitProcessingStateManagerTests : IAsyncDisposable
         await _dbContext.SaveChangesAsync(TestContext.Current.CancellationToken);
 
         var chapter = new Chapter { FileName = "chapter1.cbz", Manga = manga };
+        if (id is not null)
+        {
+            chapter.Id = id.Value;
+        }
+
         _dbContext.Chapters.Add(chapter);
         await _dbContext.SaveChangesAsync(TestContext.Current.CancellationToken);
 
@@ -222,5 +236,91 @@ public class SplitProcessingStateManagerTests : IAsyncDisposable
         Assert.Null(state.FailedDetectorVersion);
         Assert.Null(state.FailureMessage);
         Assert.Null(state.FailedFileSignature);
+    }
+
+    [Fact]
+    public async Task GetOrCreateStateAsync_ConcurrentCallsOnSameChapter_CreateExactlyOneRow()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var chapterId = await CreateChapterAsync(NextIsolatedChapterId());
+        var factory = _testDb.CreateFactory();
+        var manager = new SplitProcessingStateManager(
+            factory,
+            Substitute.For<ILogger<SplitProcessingStateManager>>()
+        );
+
+        ChapterSplitProcessingState[] states = await Task.WhenAll(
+            Enumerable
+                .Range(0, 8)
+                .Select(_ => manager.GetOrCreateStateAsync(chapterId, cancellationToken: ct))
+        );
+
+        Assert.All(states, state => Assert.Equal(chapterId, state.ChapterId));
+        Assert.True(factory.CreatedCount >= 8);
+        await using ApplicationDbContext verify = _testDb.CreateContext();
+        Assert.Equal(
+            1,
+            await verify.ChapterSplitProcessingStates.CountAsync(s => s.ChapterId == chapterId, ct)
+        );
+        Assert.False(SplitProcessingStateManager.IsStateGateTracked(chapterId));
+    }
+
+    [Fact]
+    public async Task ConcurrentTransitions_OnSameChapter_AreSerializedWithoutLostLatestOutcome()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var chapterId = await CreateChapterAsync(NextIsolatedChapterId());
+        var manager = new SplitProcessingStateManager(
+            _testDb.CreateFactory(),
+            Substitute.For<ILogger<SplitProcessingStateManager>>()
+        );
+
+        await Task.WhenAll(
+            manager.SetDetectedAsync(chapterId, 1, cancellationToken: ct),
+            manager.SetNoSplitsFoundAsync(chapterId, 2, cancellationToken: ct)
+        );
+
+        await using ApplicationDbContext verify = _testDb.CreateContext();
+        ChapterSplitProcessingState state = await verify.ChapterSplitProcessingStates.SingleAsync(
+            s => s.ChapterId == chapterId,
+            ct
+        );
+        // Without the per-chapter gate both fresh contexts could read the same row/version and the
+        // later writer's outcome would be paired with the earlier writer's version.
+        Assert.True(
+            (
+                state.Status == SplitProcessingStatus.Detected
+                && state.LastProcessedDetectorVersion == 1
+            )
+                || (
+                    state.Status == SplitProcessingStatus.NoSplitsFound
+                    && state.LastProcessedDetectorVersion == 2
+                ),
+            $"Unexpected state {state.Status} at version {state.LastProcessedDetectorVersion}."
+        );
+        Assert.False(SplitProcessingStateManager.IsStateGateTracked(chapterId));
+    }
+
+    [Fact]
+    public async Task StateManager_UsesFreshFactoryContextOnlyWhenNoContextIsSupplied()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var chapterId = await CreateChapterAsync(NextIsolatedChapterId());
+        var factory = _testDb.CreateFactory();
+        var manager = new SplitProcessingStateManager(
+            factory,
+            Substitute.For<ILogger<SplitProcessingStateManager>>()
+        );
+        await using ApplicationDbContext supplied = _testDb.CreateContext();
+        await using ApplicationDbContext observer = _testDb.CreateContext();
+
+        await manager.SetDetectedAsync(chapterId, 4, null, ct);
+        int afterFresh = factory.CreatedCount;
+        Assert.True(afterFresh >= 1);
+        Assert.Empty(observer.ChangeTracker.Entries());
+
+        await manager.SetProcessingAsync(chapterId, 5, supplied, ct);
+        Assert.Equal(afterFresh, factory.CreatedCount);
+        Assert.False(SplitProcessingStateManager.IsStateGateTracked(chapterId));
     }
 }

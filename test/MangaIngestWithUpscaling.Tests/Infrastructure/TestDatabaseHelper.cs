@@ -42,6 +42,12 @@ public static class TestDatabaseHelper
         /// </summary>
         public ApplicationDbContext CreateContext() => _database.CreateContext();
 
+        /// <summary>
+        /// Creates a factory that produces short-lived contexts against the same database, for
+        /// services whose constructors take an <see cref="Microsoft.EntityFrameworkCore.IDbContextFactory{TContext}" />.
+        /// </summary>
+        public TestDbContextFactory CreateFactory() => new(_database);
+
         public async ValueTask DisposeAsync()
         {
             // Drop the database before disposing the context. Dropping it terminates the context's

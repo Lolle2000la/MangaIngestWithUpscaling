@@ -42,10 +42,13 @@ public class SplitProcessingServiceTests : IAsyncDisposable
         _taskQueue = Substitute.For<ITaskQueue>();
         _fileSystem = Substitute.For<IFileSystem>();
         _stateManagerLogger = Substitute.For<ILogger<SplitProcessingStateManager>>();
-        _stateManager = new SplitProcessingStateManager(_dbContext, _stateManagerLogger);
+        _stateManager = new SplitProcessingStateManager(
+            _testDb.CreateFactory(),
+            _stateManagerLogger
+        );
 
         _service = new SplitProcessingService(
-            _dbContext,
+            _testDb.CreateFactory(),
             _logger,
             _taskQueue,
             _fileSystem,
@@ -644,5 +647,152 @@ public class SplitProcessingServiceTests : IAsyncDisposable
         // dropped: it no longer exists by the time anyone reads this.
         Assert.Equal("The detector could not process 001.jpg.", state.FailureMessage);
         Assert.DoesNotContain(libraryPath, state.FailureMessage);
+    }
+
+    [Fact]
+    public async Task ProcessDetectionResultsAsync_UsesFreshFactoryContextAndReplacesExistingFindings()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var library = new Library
+        {
+            Name = "Fresh Context Library",
+            NotUpscaledLibraryPath = "/test/path",
+            StripDetectionMode = StripDetectionMode.DetectOnly,
+        };
+        _dbContext.Libraries.Add(library);
+        await _dbContext.SaveChangesAsync(ct);
+        var manga = new Manga
+        {
+            PrimaryTitle = "Fresh Context Manga",
+            Library = library,
+            LibraryId = library.Id,
+        };
+        _dbContext.MangaSeries.Add(manga);
+        await _dbContext.SaveChangesAsync(ct);
+        var chapter = new Chapter
+        {
+            FileName = "chapter1.cbz",
+            RelativePath = "manga/chapter1.cbz",
+            Manga = manga,
+            MangaId = manga.Id,
+        };
+        _dbContext.Chapters.Add(chapter);
+        await _dbContext.SaveChangesAsync(ct);
+
+        var factory = _testDb.CreateFactory();
+        var service = new SplitProcessingService(
+            factory,
+            _logger,
+            _taskQueue,
+            _fileSystem,
+            _stateManager
+        );
+        await using ApplicationDbContext observer = _testDb.CreateContext();
+
+        await service.ProcessDetectionResultsAsync(
+            chapter.Id,
+            [
+                new SplitDetectionResult
+                {
+                    ImagePath = "/test/page1.png",
+                    OriginalHeight = 1000,
+                    OriginalWidth = 500,
+                    Splits = [new DetectedSplit { YOriginal = 500, Confidence = 0.9 }],
+                    Count = 1,
+                },
+            ],
+            1,
+            ct
+        );
+        int afterFirst = factory.CreatedCount;
+        Assert.True(afterFirst >= 1);
+        int beforeSecond = factory.CreatedCount;
+
+        await service.ProcessDetectionResultsAsync(
+            chapter.Id,
+            [
+                new SplitDetectionResult
+                {
+                    ImagePath = "/test/page2.png",
+                    OriginalHeight = 1000,
+                    OriginalWidth = 500,
+                    Splits = [new DetectedSplit { YOriginal = 600, Confidence = 0.9 }],
+                    Count = 1,
+                },
+            ],
+            2,
+            ct
+        );
+
+        Assert.True(factory.CreatedCount > beforeSecond);
+        await using ApplicationDbContext verify = _testDb.CreateContext();
+        List<StripSplitFinding> findings = await verify
+            .StripSplitFindings.Where(f => f.ChapterId == chapter.Id)
+            .ToListAsync(ct);
+        StripSplitFinding finding = Assert.Single(findings);
+        Assert.Equal("page2", finding.PageFileName);
+        Assert.Equal(2, finding.DetectorVersion);
+        Assert.Empty(observer.ChangeTracker.Entries());
+    }
+
+    [Fact]
+    public async Task GetSplitFindingsAsync_CreatesFreshContextAndHonorsCancellation()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var library = new Library
+        {
+            Name = "Findings Library",
+            NotUpscaledLibraryPath = "/test/path",
+        };
+        _dbContext.Libraries.Add(library);
+        await _dbContext.SaveChangesAsync(ct);
+        var manga = new Manga
+        {
+            PrimaryTitle = "Findings Manga",
+            Library = library,
+            LibraryId = library.Id,
+        };
+        _dbContext.MangaSeries.Add(manga);
+        await _dbContext.SaveChangesAsync(ct);
+        var chapter = new Chapter
+        {
+            FileName = "chapter1.cbz",
+            RelativePath = "manga/chapter1.cbz",
+            Manga = manga,
+            MangaId = manga.Id,
+        };
+        _dbContext.Chapters.Add(chapter);
+        await _dbContext.SaveChangesAsync(ct);
+        _dbContext.StripSplitFindings.Add(
+            new StripSplitFinding
+            {
+                ChapterId = chapter.Id,
+                PageFileName = "page1",
+                SplitJson = "{}",
+                DetectorVersion = 1,
+                CreatedAt = DateTime.UtcNow,
+            }
+        );
+        await _dbContext.SaveChangesAsync(ct);
+
+        var factory = _testDb.CreateFactory();
+        var service = new SplitProcessingService(
+            factory,
+            _logger,
+            _taskQueue,
+            _fileSystem,
+            _stateManager
+        );
+
+        List<StripSplitFinding> findings = await service.GetSplitFindingsAsync(chapter.Id, ct);
+        Assert.Single(findings);
+        Assert.Equal("page1", findings[0].PageFileName);
+        Assert.True(factory.CreatedCount >= 1);
+
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            service.GetSplitFindingsAsync(chapter.Id, cancelled.Token)
+        );
     }
 }

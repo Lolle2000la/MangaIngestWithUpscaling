@@ -17,7 +17,7 @@ namespace MangaIngestWithUpscaling.Services.Analysis;
 
 [RegisterScoped]
 public class SplitProcessingCoordinator(
-    ApplicationDbContext dbContext,
+    IDbContextFactory<ApplicationDbContext> dbContextFactory,
     ITaskQueue taskQueue,
     IChapterChangedNotifier chapterChangedNotifier,
     IFileSystem fileSystem,
@@ -37,7 +37,10 @@ public class SplitProcessingCoordinator(
             return false;
         }
 
-        var db = context ?? dbContext;
+        await using ApplicationDbContext? owned = context is null
+            ? await dbContextFactory.CreateDbContextAsync(cancellationToken)
+            : null;
+        var db = context ?? owned!;
         var state = await db
             .ChapterSplitProcessingStates.AsNoTracking()
             .FirstOrDefaultAsync(s => s.ChapterId == chapterId, cancellationToken);
@@ -75,7 +78,7 @@ public class SplitProcessingCoordinator(
                     await stateManager.SetNoSplitsFoundAsync(
                         chapterId,
                         SplitDetectionService.CURRENT_DETECTOR_VERSION,
-                        context,
+                        db,
                         cancellationToken
                     );
                     return false;
@@ -182,7 +185,10 @@ public class SplitProcessingCoordinator(
             chapterId,
             cancellationToken
         );
-        var db = context ?? dbContext;
+        await using ApplicationDbContext? owned = context is null
+            ? await dbContextFactory.CreateDbContextAsync(cancellationToken)
+            : null;
+        var db = context ?? owned!;
         var chapter = await db
             .Chapters.Include(c => c.Manga)
                 .ThenInclude(m => m.Library)
@@ -203,12 +209,14 @@ public class SplitProcessingCoordinator(
             await stateManager.SetNoSplitsFoundAsync(
                 chapterId,
                 SplitDetectionService.CURRENT_DETECTOR_VERSION,
-                context,
+                db,
                 cancellationToken
             );
 
             // Clear any existing findings since we decided there are none
-            var existingFindings = db.StripSplitFindings.Where(f => f.ChapterId == chapterId);
+            var existingFindings = await db
+                .StripSplitFindings.Where(f => f.ChapterId == chapterId)
+                .ToListAsync(cancellationToken);
             db.StripSplitFindings.RemoveRange(existingFindings);
             await db.SaveChangesAsync(cancellationToken);
             logger.LogInformation(
@@ -227,7 +235,7 @@ public class SplitProcessingCoordinator(
             return true;
         }
 
-        await EnqueueDetectionCoreAsync(chapterId, context, cancellationToken);
+        await EnqueueDetectionCoreAsync(chapterId, db, cancellationToken);
         return true;
     }
 
@@ -244,18 +252,21 @@ public class SplitProcessingCoordinator(
             chapterId,
             cancellationToken
         );
-        await EnqueueDetectionCoreAsync(chapterId, context, cancellationToken);
+        await using ApplicationDbContext? owned = context is null
+            ? await dbContextFactory.CreateDbContextAsync(cancellationToken)
+            : null;
+        var db = context ?? owned!;
+        await EnqueueDetectionCoreAsync(chapterId, db, cancellationToken);
     }
 
     private async Task EnqueueDetectionCoreAsync(
         int chapterId,
-        ApplicationDbContext? context,
+        ApplicationDbContext db,
         CancellationToken cancellationToken
     )
     {
-        // Callers running in parallel (see LibraryIntegrityChecker) pass their own context; the
-        // shared scoped context must not be used from multiple workers at once.
-        var db = context ?? dbContext;
+        // Callers running in parallel (see LibraryIntegrityChecker) pass their own per-worker
+        // context; callers without one get a short-lived factory context above.
         if (await HasExistingDetectionTaskAsync(db, chapterId, cancellationToken))
         {
             logger.LogInformation(
@@ -311,7 +322,10 @@ public class SplitProcessingCoordinator(
             SplitDetectionService.CURRENT_DETECTOR_VERSION
         );
 
-        var db = context ?? dbContext;
+        await using ApplicationDbContext? owned = context is null
+            ? await dbContextFactory.CreateDbContextAsync(cancellationToken)
+            : null;
+        var db = context ?? owned!;
         var chapters = await db
             .Chapters.Include(c => c.Manga)
             .Where(c => ids.Contains(c.Id))
@@ -319,6 +333,19 @@ public class SplitProcessingCoordinator(
 
         foreach (var id in ids)
         {
+            using IDisposable chapterGate = await AcquireDetectionEnqueueGateAsync(
+                id,
+                cancellationToken
+            );
+            if (await HasExistingDetectionTaskAsync(db, id, cancellationToken))
+            {
+                logger.LogInformation(
+                    "Split detection is already pending for chapter {ChapterId}; skipping duplicate enqueue.",
+                    id
+                );
+                continue;
+            }
+
             if (chapters.TryGetValue(id, out var chapter))
             {
                 await taskQueue.EnqueueAsync(
@@ -454,7 +481,10 @@ public class SplitProcessingCoordinator(
         CancellationToken cancellationToken = default
     )
     {
-        var db = context ?? dbContext;
+        await using ApplicationDbContext? owned = context is null
+            ? await dbContextFactory.CreateDbContextAsync(cancellationToken)
+            : null;
+        var db = context ?? owned!;
         return await PersistedTaskQueries
             .ForTaskTypeAndChapter<ApplySplitsTask>(
                 db,
@@ -470,14 +500,18 @@ public class SplitProcessingCoordinator(
         CancellationToken cancellationToken = default
     )
     {
+        await using ApplicationDbContext db = await dbContextFactory.CreateDbContextAsync(
+            cancellationToken
+        );
+
         // Update state to Applied
-        await stateManager.SetAppliedAsync(chapterId, detectorVersion, null, cancellationToken);
+        await stateManager.SetAppliedAsync(chapterId, detectorVersion, db, cancellationToken);
 
         // Load chapter with all necessary navigation properties for upscale task creation
         // UpscalerProfilePreference is required for EffectiveUpscalerProfile to work correctly
         // Note: We need two separate .Include(c => c.Manga) calls because EF Core requires a new
         // Include statement for each branch when loading nested navigation properties
-        var chapter = await dbContext
+        var chapter = await db
             .Chapters.Include(c => c.Manga)
                 .ThenInclude(m => m.Library)
                     .ThenInclude(l => l.UpscalerProfile)

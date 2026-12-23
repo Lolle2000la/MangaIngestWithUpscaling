@@ -11,19 +11,30 @@ namespace MangaIngestWithUpscaling.Services.Analysis;
 /// </summary>
 [RegisterScoped]
 public class SplitProcessingStateManager(
-    ApplicationDbContext dbContext,
+    IDbContextFactory<ApplicationDbContext> dbContextFactory,
     ILogger<SplitProcessingStateManager> logger
 ) : ISplitProcessingStateManager
 {
-    private ApplicationDbContext GetContext(ApplicationDbContext? context) => context ?? dbContext;
-
     public async Task<ChapterSplitProcessingState> GetOrCreateStateAsync(
         int chapterId,
         ApplicationDbContext? context = null,
         CancellationToken cancellationToken = default
     )
     {
-        var ctx = GetContext(context);
+        using IDisposable gate = await AcquireStateGateAsync(chapterId, cancellationToken);
+        await using ApplicationDbContext? owned = context is null
+            ? await dbContextFactory.CreateDbContextAsync(cancellationToken)
+            : null;
+        var ctx = context ?? owned!;
+        return await GetOrCreateStateCoreAsync(chapterId, ctx, cancellationToken);
+    }
+
+    private async Task<ChapterSplitProcessingState> GetOrCreateStateCoreAsync(
+        int chapterId,
+        ApplicationDbContext ctx,
+        CancellationToken cancellationToken
+    )
+    {
         var state = await ctx.ChapterSplitProcessingStates.FirstOrDefaultAsync(
             s => s.ChapterId == chapterId,
             cancellationToken
@@ -58,8 +69,12 @@ public class SplitProcessingStateManager(
         CancellationToken cancellationToken = default
     )
     {
-        var ctx = GetContext(context);
-        var state = await GetOrCreateStateAsync(chapterId, context, cancellationToken);
+        using IDisposable gate = await AcquireStateGateAsync(chapterId, cancellationToken);
+        await using ApplicationDbContext? owned = context is null
+            ? await dbContextFactory.CreateDbContextAsync(cancellationToken)
+            : null;
+        var ctx = context ?? owned!;
+        var state = await GetOrCreateStateCoreAsync(chapterId, ctx, cancellationToken);
 
         state.LastProcessedDetectorVersion = detectorVersion;
         state.Status = SplitProcessingStatus.Detected;
@@ -83,8 +98,12 @@ public class SplitProcessingStateManager(
         CancellationToken cancellationToken = default
     )
     {
-        var ctx = GetContext(context);
-        var state = await GetOrCreateStateAsync(chapterId, context, cancellationToken);
+        using IDisposable gate = await AcquireStateGateAsync(chapterId, cancellationToken);
+        await using ApplicationDbContext? owned = context is null
+            ? await dbContextFactory.CreateDbContextAsync(cancellationToken)
+            : null;
+        var ctx = context ?? owned!;
+        var state = await GetOrCreateStateCoreAsync(chapterId, ctx, cancellationToken);
 
         state.LastProcessedDetectorVersion = detectorVersion;
         state.Status = SplitProcessingStatus.NoSplitsFound;
@@ -108,8 +127,12 @@ public class SplitProcessingStateManager(
         CancellationToken cancellationToken = default
     )
     {
-        var ctx = GetContext(context);
-        var state = await GetOrCreateStateAsync(chapterId, context, cancellationToken);
+        using IDisposable gate = await AcquireStateGateAsync(chapterId, cancellationToken);
+        await using ApplicationDbContext? owned = context is null
+            ? await dbContextFactory.CreateDbContextAsync(cancellationToken)
+            : null;
+        var ctx = context ?? owned!;
+        var state = await GetOrCreateStateCoreAsync(chapterId, ctx, cancellationToken);
 
         // Ensure LastProcessedDetectorVersion is set if not already
         if (state.LastProcessedDetectorVersion == 0)
@@ -141,8 +164,12 @@ public class SplitProcessingStateManager(
         CancellationToken cancellationToken = default
     )
     {
-        var ctx = GetContext(context);
-        var state = await GetOrCreateStateAsync(chapterId, context, cancellationToken);
+        using IDisposable gate = await AcquireStateGateAsync(chapterId, cancellationToken);
+        await using ApplicationDbContext? owned = context is null
+            ? await dbContextFactory.CreateDbContextAsync(cancellationToken)
+            : null;
+        var ctx = context ?? owned!;
+        var state = await GetOrCreateStateCoreAsync(chapterId, ctx, cancellationToken);
 
         state.Status = SplitProcessingStatus.Failed;
         state.FailedDetectorVersion = detectorVersion;
@@ -194,8 +221,12 @@ public class SplitProcessingStateManager(
         CancellationToken cancellationToken = default
     )
     {
-        var ctx = GetContext(context);
-        var state = await GetOrCreateStateAsync(chapterId, context, cancellationToken);
+        using IDisposable gate = await AcquireStateGateAsync(chapterId, cancellationToken);
+        await using ApplicationDbContext? owned = context is null
+            ? await dbContextFactory.CreateDbContextAsync(cancellationToken)
+            : null;
+        var ctx = context ?? owned!;
+        var state = await GetOrCreateStateCoreAsync(chapterId, ctx, cancellationToken);
 
         state.LastProcessedDetectorVersion = detectorVersion;
         state.Status = SplitProcessingStatus.Processing;
@@ -217,7 +248,10 @@ public class SplitProcessingStateManager(
         CancellationToken cancellationToken = default
     )
     {
-        var ctx = GetContext(context);
+        await using ApplicationDbContext? owned = context is null
+            ? await dbContextFactory.CreateDbContextAsync(cancellationToken)
+            : null;
+        var ctx = context ?? owned!;
         return await ctx.ChapterSplitProcessingStates.FirstOrDefaultAsync(
             s => s.ChapterId == chapterId,
             cancellationToken
@@ -231,8 +265,12 @@ public class SplitProcessingStateManager(
         CancellationToken cancellationToken = default
     )
     {
-        var ctx = GetContext(context);
-        var state = await GetOrCreateStateAsync(chapterId, context, cancellationToken);
+        using IDisposable gate = await AcquireStateGateAsync(chapterId, cancellationToken);
+        await using ApplicationDbContext? owned = context is null
+            ? await dbContextFactory.CreateDbContextAsync(cancellationToken)
+            : null;
+        var ctx = context ?? owned!;
+        var state = await GetOrCreateStateCoreAsync(chapterId, ctx, cancellationToken);
 
         state.Status = newStatus;
         state.ModifiedAt = DateTime.UtcNow;
@@ -253,8 +291,12 @@ public class SplitProcessingStateManager(
         CancellationToken cancellationToken = default
     )
     {
-        var ctx = GetContext(context);
-        var state = await GetOrCreateStateAsync(chapterId, context, cancellationToken);
+        using IDisposable gate = await AcquireStateGateAsync(chapterId, cancellationToken);
+        await using ApplicationDbContext? owned = context is null
+            ? await dbContextFactory.CreateDbContextAsync(cancellationToken)
+            : null;
+        var ctx = context ?? owned!;
+        var state = await GetOrCreateStateCoreAsync(chapterId, ctx, cancellationToken);
 
         state.Status = SplitProcessingStatus.Pending;
         state.LastProcessedDetectorVersion = 0;
@@ -277,7 +319,11 @@ public class SplitProcessingStateManager(
         CancellationToken cancellationToken = default
     )
     {
-        var ctx = GetContext(context);
+        using IDisposable gate = await AcquireStateGateAsync(chapterId, cancellationToken);
+        await using ApplicationDbContext? owned = context is null
+            ? await dbContextFactory.CreateDbContextAsync(cancellationToken)
+            : null;
+        var ctx = context ?? owned!;
         var state = await ctx.ChapterSplitProcessingStates.FirstOrDefaultAsync(
             s => s.ChapterId == chapterId,
             cancellationToken
@@ -289,6 +335,99 @@ public class SplitProcessingStateManager(
             await ctx.SaveChangesAsync(cancellationToken);
 
             logger.LogDebug("Deleted split processing state for chapter {ChapterId}", chapterId);
+        }
+    }
+
+    private sealed class StateGateEntry
+    {
+        public SemaphoreSlim Semaphore { get; } = new(1, 1);
+        public int References { get; set; }
+    }
+
+    private static readonly object StateGatesSync = new();
+    private static readonly Dictionary<int, StateGateEntry> StateGates = new();
+
+    internal static bool IsStateGateTracked(int chapterId)
+    {
+        lock (StateGatesSync)
+        {
+            return StateGates.ContainsKey(chapterId);
+        }
+    }
+
+    /// <summary>
+    ///     Process-wide per-chapter gate serialising the read-modify-write of a chapter's state row
+    ///     across all state manager instances. Two concurrent operations with fresh contexts would
+    ///     otherwise both miss the row and insert duplicates, or both read the same version and lose
+    ///     the later transition. Different chapters never contend; cancellation while waiting throws
+    ///     without holding the gate.
+    /// </summary>
+    private static async Task<IDisposable> AcquireStateGateAsync(
+        int chapterId,
+        CancellationToken cancellationToken
+    )
+    {
+        StateGateEntry entry;
+        lock (StateGatesSync)
+        {
+            if (!StateGates.TryGetValue(chapterId, out entry!))
+            {
+                entry = new StateGateEntry();
+                StateGates[chapterId] = entry;
+            }
+
+            entry.References++;
+        }
+
+        bool waited = false;
+        try
+        {
+            await entry.Semaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
+            waited = true;
+        }
+        finally
+        {
+            if (!waited)
+            {
+                ReturnStateGate(chapterId, entry);
+            }
+        }
+
+        return new StateGateReleaser(chapterId, entry);
+    }
+
+    private static void ReturnStateGate(int chapterId, StateGateEntry entry)
+    {
+        lock (StateGatesSync)
+        {
+            entry.References--;
+            if (entry.References > 0)
+            {
+                return;
+            }
+
+            if (
+                StateGates.TryGetValue(chapterId, out StateGateEntry? current)
+                && ReferenceEquals(current, entry)
+            )
+            {
+                StateGates.Remove(chapterId);
+                entry.Semaphore.Dispose();
+            }
+        }
+    }
+
+    private sealed class StateGateReleaser(int chapterId, StateGateEntry entry) : IDisposable
+    {
+        private int _released;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _released, 1) == 0)
+            {
+                entry.Semaphore.Release();
+                ReturnStateGate(chapterId, entry);
+            }
         }
     }
 }

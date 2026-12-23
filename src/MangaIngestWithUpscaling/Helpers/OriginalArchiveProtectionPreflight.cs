@@ -834,13 +834,28 @@ internal static class OriginalArchiveProtectionPreflight
         CancellationToken cancellationToken
     )
     {
+        // Read the current row through this context rather than reloading the caller's tracked
+        // instance: the preflight runs on a dedicated fresh context, where the resolved library
+        // objects are detached, and a root edit need not publish a mutation version.
+        Library? freshLibrary = await dbContext
+            .Libraries.AsNoTracking()
+            .FirstOrDefaultAsync(candidate => candidate.Id == library.Id, cancellationToken)
+            .ConfigureAwait(false);
+        if (freshLibrary is null)
+        {
+            return true;
+        }
+
+        string?[] currentRoots = LibraryMutationValidation.ConfiguredRoots(freshLibrary);
+        bool rootsChanged = !LibraryRootSet.Create(currentRoots).Equals(requiredRoots);
         if (dbContext.Entry(library).State != EntityState.Detached)
         {
+            // Preserve the tracked-instance refresh contract for callers whose resolve callback
+            // returns the same tracked entity (it observes the current roots on the next attempt).
             await dbContext.Entry(library).ReloadAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        string?[] currentRoots = LibraryMutationValidation.ConfiguredRoots(library);
-        return !LibraryRootSet.Create(currentRoots).Equals(requiredRoots);
+        return rootsChanged;
     }
 
     private static List<Library>? BuildDistinctLibraries(IReadOnlyCollection<Library>? libraries)

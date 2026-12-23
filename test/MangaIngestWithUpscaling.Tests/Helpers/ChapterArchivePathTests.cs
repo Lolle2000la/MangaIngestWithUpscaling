@@ -413,7 +413,7 @@ public class ChapterArchivePathTests
                 Options.Create(new IntegrityCheckerConfig { MaxParallelism = 1 }),
                 Substitute.For<ISplitProcessingCoordinator>(),
                 new SplitProcessingStateManager(
-                    db,
+                    new SingleDatabaseContextFactory(database),
                     NullLogger<SplitProcessingStateManager>.Instance
                 ),
                 Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()

@@ -4,6 +4,7 @@ using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.ChapterMerging;
 using MangaIngestWithUpscaling.Services.MetadataHandling;
+using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Localization;
@@ -36,6 +37,28 @@ public class RenameUpscaledChaptersSeriesTask : BaseTask, IChapterTask
 
     public string NewTitle { get; set; } = string.Empty;
 
+    /// <summary>
+    ///     Test seam invoked after the read-lease preflight succeeds and before the held preflight
+    ///     session is acquired, so tests can simulate a concurrent library-root change.
+    /// </summary>
+    internal Action? AfterPreflightValidatedForTests { get; set; }
+
+    private sealed record SeriesTaskPreflightValue(
+        OriginalArchiveIndex? Index,
+        string? RefusalReason
+    );
+
+    private static ApplicationDbContext CreateFreshContext(ApplicationDbContext dbContext) =>
+        ChapterMergePendingRecovery.TryCreateFreshDbContext(dbContext)
+        ?? throw new InvalidOperationException(
+            "A fresh ApplicationDbContext could not be created for the rename upscaled chapter task; refusing fail-closed instead of using the shared context."
+        );
+
+    private static bool RootsEqual(Library left, Library right) =>
+        LibraryRootSet
+            .Create(LibraryMutationValidation.ConfiguredRoots(left))
+            .Equals(LibraryRootSet.Create(LibraryMutationValidation.ConfiguredRoots(right)));
+
     public override async Task ProcessAsync(
         IServiceProvider services,
         CancellationToken cancellationToken
@@ -48,10 +71,15 @@ public class RenameUpscaledChaptersSeriesTask : BaseTask, IChapterTask
         var fileSystem = services.GetRequiredService<IFileSystem>();
 
         var dbContext = services.GetRequiredService<ApplicationDbContext>();
-        Chapter? chapter = await dbContext
-            .Chapters.Include(c => c.Manga)
-                .ThenInclude(m => m.Library)
-            .FirstOrDefaultAsync(c => c.Id == ChapterId, cancellationToken);
+        Chapter? chapter;
+        await using (ApplicationDbContext initialReadContext = CreateFreshContext(dbContext))
+        {
+            chapter = await initialReadContext
+                .Chapters.AsNoTracking()
+                .Include(c => c.Manga)
+                    .ThenInclude(m => m.Library)
+                .FirstOrDefaultAsync(c => c.Id == ChapterId, cancellationToken);
+        }
 
         if (chapter == null)
         {
@@ -95,14 +123,17 @@ public class RenameUpscaledChaptersSeriesTask : BaseTask, IChapterTask
             )
         )
         {
-            ChapterMergePendingRecoverySummary journalRecovery =
-                await ChapterMergePendingRecovery.RecoverLibraryAsync(
-                    dbContext,
+            ChapterMergePendingRecoverySummary journalRecovery;
+            await using (ApplicationDbContext recoveryContext = CreateFreshContext(dbContext))
+            {
+                journalRecovery = await ChapterMergePendingRecovery.RecoverLibraryAsync(
+                    recoveryContext,
                     currentLibrary,
                     logger,
                     cancellationToken,
                     postCommitRecovery is null ? null : postCommitRecovery.HandleAsync
                 );
+            }
             if (journalRecovery.NeedsAttention)
             {
                 string refusal =
@@ -118,63 +149,149 @@ public class RenameUpscaledChaptersSeriesTask : BaseTask, IChapterTask
             throw new InvalidOperationException(localizer["Error_ChapterFileNotFound"]);
         }
 
-        OriginalArchiveIndex protectedOriginals = await OriginalArchiveIndex.LoadForLibraryAsync(
-            dbContext,
-            currentLibrary,
-            cancellationToken
-        );
-
         // A library move or merge enqueues this task with the upscaled archive still at its old
-        // library's upscaled path while the chapter row already points at the new library. Include
-        // the old library's originals in the protection index so an internal symlink there to
-        // another old-library original is refused before any mutation (Apply re-resolves the same
-        // source root for the actual relocation).
-        string? currentUpscaledRoot = currentLibrary.UpscaledLibraryPath;
+        // library's upscaled path while the chapter row already points at the new library. The
+        // preflight resolves both the current and any source library freshly and combines only
+        // validated snapshots taken under the shared read lease, so a stale or incomplete index
+        // fails closed instead of authorizing a mutation.
         MangaMetadataChanger.UscaledSourceLibrary? sourceLibrary = null;
-        if (
-            !string.IsNullOrWhiteSpace(currentUpscaledRoot)
-            && !ArchiveFileSafety.IsStrictlyUnderDirectory(origChapterPath, currentUpscaledRoot)
-        )
+        OriginalArchivePreflightEvaluation<SeriesTaskPreflightValue> preflightEvaluation;
+        await using (ApplicationDbContext preflightContext = CreateFreshContext(dbContext))
         {
-            sourceLibrary = await MangaMetadataChanger.TryResolveUpscaledSourceLibraryAsync(
-                dbContext,
-                currentLibrary,
-                origChapterPath,
+            preflightEvaluation = await OriginalArchiveProtectionPreflight.EvaluateManyAsync(
+                preflightContext,
+                async ct =>
+                {
+                    await using ApplicationDbContext resolveContext = CreateFreshContext(dbContext);
+                    Chapter? freshChapter = await resolveContext
+                        .Chapters.AsNoTracking()
+                        .Include(c => c.Manga)
+                            .ThenInclude(m => m.Library)
+                        .FirstOrDefaultAsync(c => c.Id == chapter.Id, ct);
+                    Library? freshLibrary = freshChapter?.Manga?.Library;
+                    if (freshLibrary is null)
+                    {
+                        return Array.Empty<Library>();
+                    }
+
+                    MangaMetadataChanger.UscaledSourceLibrary? resolvedSource = null;
+                    if (
+                        !string.IsNullOrWhiteSpace(freshLibrary.UpscaledLibraryPath)
+                        && !ArchiveFileSafety.IsStrictlyUnderDirectory(
+                            origChapterPath,
+                            freshLibrary.UpscaledLibraryPath
+                        )
+                    )
+                    {
+                        resolvedSource =
+                            await MangaMetadataChanger.TryResolveUpscaledSourceLibraryAsync(
+                                resolveContext,
+                                freshLibrary,
+                                origChapterPath,
+                                ct
+                            );
+                    }
+
+                    currentLibrary = freshLibrary;
+                    sourceLibrary = resolvedSource;
+                    return resolvedSource is null
+                        ? new[] { freshLibrary }
+                        : new[] { freshLibrary, resolvedSource.Library };
+                },
+                logger,
+                (indexes, _) =>
+                {
+                    Library current = currentLibrary;
+                    MangaMetadataChanger.UscaledSourceLibrary? source = sourceLibrary;
+                    if (!indexes.TryGetValue(current.Id, out OriginalArchiveIndex? currentIndex))
+                    {
+                        return Task.FromResult(
+                            new SeriesTaskPreflightValue(
+                                null,
+                                "the current library original archive index could not be loaded"
+                            )
+                        );
+                    }
+
+                    if (source is null)
+                    {
+                        if (!currentIndex.IsComplete)
+                        {
+                            return Task.FromResult(
+                                new SeriesTaskPreflightValue(
+                                    null,
+                                    $"the original archive index for the current library is incomplete ({currentIndex.FailureReason ?? "unknown"})"
+                                )
+                            );
+                        }
+
+                        return Task.FromResult(new SeriesTaskPreflightValue(currentIndex, null));
+                    }
+
+                    if (
+                        !indexes.TryGetValue(
+                            source.Library.Id,
+                            out OriginalArchiveIndex? sourceIndex
+                        )
+                    )
+                    {
+                        return Task.FromResult(
+                            new SeriesTaskPreflightValue(
+                                null,
+                                $"the source library {source.Library.Id} original archive index could not be loaded"
+                            )
+                        );
+                    }
+
+                    string?[] combinedRoots = LibraryMutationValidation
+                        .ConfiguredRoots(current)
+                        .Concat(LibraryMutationValidation.ConfiguredRoots(source.Library))
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .ToArray();
+                    OriginalArchiveIndex combinedOriginals = OriginalArchiveIndex.Combine(
+                        currentIndex,
+                        sourceIndex,
+                        combinedRoots
+                    );
+                    if (
+                        !currentIndex.IsComplete
+                        || !sourceIndex.IsComplete
+                        || !combinedOriginals.IsComplete
+                    )
+                    {
+                        return Task.FromResult(
+                            new SeriesTaskPreflightValue(
+                                null,
+                                $"the combined original archive index for the cross-library source '{source.Root}' is incomplete (current: {currentIndex.FailureReason ?? "complete"}, source: {sourceIndex.FailureReason ?? "complete"}, combined: {combinedOriginals.FailureReason ?? "complete"})"
+                            )
+                        );
+                    }
+
+                    return Task.FromResult(new SeriesTaskPreflightValue(combinedOriginals, null));
+                },
                 cancellationToken
             );
-            if (sourceLibrary is not null)
-            {
-                OriginalArchiveIndex sourceLibraryOriginals =
-                    await OriginalArchiveIndex.LoadForLibraryAsync(
-                        dbContext,
-                        sourceLibrary.Library,
-                        cancellationToken
-                    );
-                string?[] combinedRoots = LibraryMutationValidation
-                    .ConfiguredRoots(currentLibrary)
-                    .Concat(LibraryMutationValidation.ConfiguredRoots(sourceLibrary.Library))
-                    .Distinct(StringComparer.OrdinalIgnoreCase)
-                    .ToArray();
-                OriginalArchiveIndex combinedOriginals = OriginalArchiveIndex.Combine(
-                    protectedOriginals,
-                    sourceLibraryOriginals,
-                    combinedRoots
-                );
-                if (
-                    !protectedOriginals.IsComplete
-                    || !sourceLibraryOriginals.IsComplete
-                    || !combinedOriginals.IsComplete
-                )
-                {
-                    string message =
-                        $"Refusing to rename upscaled chapter {chapter.Id} ({chapter.FileName}) to title '{NewTitle}': the combined original archive index for the cross-library source '{sourceLibrary.Root}' is incomplete (current: {protectedOriginals.FailureReason ?? "complete"}, source: {sourceLibraryOriginals.FailureReason ?? "complete"}, combined: {combinedOriginals.FailureReason ?? "complete"}). No files were moved or deleted.";
-                    logger.LogError(message);
-                    throw new InvalidOperationException(message);
-                }
-
-                protectedOriginals = combinedOriginals;
-            }
         }
+
+        if (!preflightEvaluation.Succeeded || preflightEvaluation.Value.Index is null)
+        {
+            string? refusalReason = preflightEvaluation.Value?.RefusalReason;
+            string message =
+                refusalReason is not null
+                && refusalReason.StartsWith(
+                    "the combined original archive index",
+                    StringComparison.Ordinal
+                )
+                    ? $"Refusing to rename upscaled chapter {chapter.Id} ({chapter.FileName}) to title '{NewTitle}': {refusalReason}. No files were moved or deleted."
+                    : $"Refusing to rename upscaled chapter {chapter.Id} ({chapter.FileName}) to title '{NewTitle}': no complete fresh versioned original archive index is available under the library mutation gate for pre-flight validation. No files were moved or deleted.";
+            logger.LogError(message);
+            throw new InvalidOperationException(message);
+        }
+
+        OriginalArchiveIndex protectedOriginals = preflightEvaluation.Value.Index;
+        AfterPreflightValidatedForTests?.Invoke();
+        chapter.Manga!.Library = currentLibrary;
+        chapter.Manga.LibraryId = currentLibrary.Id;
 
         // Pre-flight evaluation must run against an index freshly loaded and validated under the
         // held library mutation gate. A snapshot captured before a completed mutation is replaced by
@@ -195,23 +312,35 @@ public class RenameUpscaledChaptersSeriesTask : BaseTask, IChapterTask
                 snapshot: protectedOriginals,
                 freshOriginalsLoader: async ct =>
                 {
-                    OriginalArchiveIndex currentOriginals =
-                        await OriginalArchiveIndex.LoadForLibraryAsync(
-                            dbContext,
+                    OriginalArchiveIndex currentOriginals;
+                    await using (
+                        ApplicationDbContext currentLoadContext = CreateFreshContext(dbContext)
+                    )
+                    {
+                        currentOriginals = await OriginalArchiveIndex.LoadForLibraryAsync(
+                            currentLoadContext,
                             currentLibrary,
                             ct
                         );
+                    }
+
                     if (sourceLibrary is null)
                     {
                         return currentOriginals;
                     }
 
-                    OriginalArchiveIndex sourceOriginals =
-                        await OriginalArchiveIndex.LoadForLibraryAsync(
-                            dbContext,
+                    OriginalArchiveIndex sourceOriginals;
+                    await using (
+                        ApplicationDbContext sourceLoadContext = CreateFreshContext(dbContext)
+                    )
+                    {
+                        sourceOriginals = await OriginalArchiveIndex.LoadForLibraryAsync(
+                            sourceLoadContext,
                             sourceLibrary.Library,
                             ct
                         );
+                    }
+
                     string?[] combinedRoots = LibraryMutationValidation
                         .ConfiguredRoots(currentLibrary)
                         .Concat(LibraryMutationValidation.ConfiguredRoots(sourceLibrary.Library))
@@ -248,10 +377,8 @@ public class RenameUpscaledChaptersSeriesTask : BaseTask, IChapterTask
         OriginalArchiveIndex preflightOriginals;
         await using (LibraryMutationSession preflightSession = acquiredPreflightSession)
         {
-            await using ApplicationDbContext? freshReadContext =
-                ChapterMergePendingRecovery.TryCreateFreshDbContext(dbContext);
-            ApplicationDbContext freshQueryContext = freshReadContext ?? dbContext;
-            Chapter? freshChapter = await freshQueryContext
+            await using ApplicationDbContext freshReadContext = CreateFreshContext(dbContext);
+            Chapter? freshChapter = await freshReadContext
                 .Chapters.AsNoTracking()
                 .FirstOrDefaultAsync(c => c.Id == chapter.Id, cancellationToken);
             if (
@@ -268,6 +395,59 @@ public class RenameUpscaledChaptersSeriesTask : BaseTask, IChapterTask
             {
                 string refusal =
                     $"Refusing to rename upscaled chapter {chapter.Id} ({chapter.FileName}) to title '{NewTitle}': the chapter row changed or disappeared while waiting for the library mutation gate. No files were moved or deleted.";
+                logger.LogError(refusal);
+                throw new InvalidOperationException(refusal);
+            }
+
+            Manga? freshManga = await freshReadContext
+                .MangaSeries.AsNoTracking()
+                .Include(m => m.Library)
+                .FirstOrDefaultAsync(m => m.Id == freshChapter.MangaId, cancellationToken);
+            Library? freshLibrary = freshManga?.Library;
+            if (
+                freshManga is null
+                || freshLibrary is null
+                || freshManga.LibraryId != currentLibrary.Id
+                || !RootsEqual(freshLibrary, currentLibrary)
+            )
+            {
+                string refusal =
+                    $"Refusing to rename upscaled chapter {chapter.Id} ({chapter.FileName}) to title '{NewTitle}': the library roots changed while waiting for the library mutation gate. No files were moved or deleted.";
+                logger.LogError(refusal);
+                throw new InvalidOperationException(refusal);
+            }
+
+            MangaMetadataChanger.UscaledSourceLibrary? freshSourceLibrary = null;
+            if (
+                !string.IsNullOrWhiteSpace(freshLibrary.UpscaledLibraryPath)
+                && !ArchiveFileSafety.IsStrictlyUnderDirectory(
+                    origChapterPath,
+                    freshLibrary.UpscaledLibraryPath
+                )
+            )
+            {
+                freshSourceLibrary =
+                    await MangaMetadataChanger.TryResolveUpscaledSourceLibraryAsync(
+                        freshReadContext,
+                        freshLibrary,
+                        origChapterPath,
+                        cancellationToken
+                    );
+            }
+
+            bool sourceMatches = sourceLibrary is null
+                ? freshSourceLibrary is null
+                : freshSourceLibrary is not null
+                    && freshSourceLibrary.Library.Id == sourceLibrary.Library.Id
+                    && ArchiveFileSafety.PathsAreExactlyEqual(
+                        freshSourceLibrary.Root,
+                        sourceLibrary.Root
+                    )
+                    && RootsEqual(freshSourceLibrary.Library, sourceLibrary.Library);
+            if (!sourceMatches)
+            {
+                string refusal =
+                    $"Refusing to rename upscaled chapter {chapter.Id} ({chapter.FileName}) to title '{NewTitle}': the source library roots changed while waiting for the library mutation gate. No files were moved or deleted.";
                 logger.LogError(refusal);
                 throw new InvalidOperationException(refusal);
             }
