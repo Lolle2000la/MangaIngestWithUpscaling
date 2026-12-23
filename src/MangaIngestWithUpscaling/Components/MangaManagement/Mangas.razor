@@ -181,6 +181,19 @@
     private CircuitDbContextGate _dbGate { get; set; } = default!;
 
     private Manga? mangaBeforeEdit;
+    private RowEditSnapshot? rowEditSnapshot;
+
+    private sealed record RowEditPropertyState(
+        object? CurrentValue,
+        object? OriginalValue,
+        bool IsModified
+    );
+
+    private sealed class RowEditSnapshot
+    {
+        public required EntityState State { get; init; }
+        public required Dictionary<string, RowEditPropertyState> Properties { get; init; }
+    }
 
     private CompositeDisposable disposables = new();
 
@@ -510,52 +523,154 @@
 
     private void BackupBeforeEdit(object manga)
     {
-        mangaBeforeEdit = ((Manga)manga).Clone();
+        var source = (Manga)manga;
+        mangaBeforeEdit = source.Clone();
+
+        var entry = DbContext.Entry(source);
+        rowEditSnapshot =
+            entry.State is EntityState.Detached or EntityState.Added or EntityState.Deleted
+                ? null
+                : new RowEditSnapshot
+                {
+                    State = entry.State,
+                    Properties = entry
+                        .Properties.Where(property =>
+                            !property.Metadata.IsKey() && property.Metadata.PropertyInfo != null
+                        )
+                        .ToDictionary(
+                            property => property.Metadata.Name,
+                            property => new RowEditPropertyState(
+                                property.CurrentValue,
+                                property.OriginalValue,
+                                property.IsModified
+                            )
+                        ),
+                };
+    }
+
+    private void RestoreRowEditState(Manga manga)
+    {
+        if (mangaBeforeEdit != null)
+        {
+            manga.PrimaryTitle = mangaBeforeEdit.PrimaryTitle;
+            manga.LibraryId = mangaBeforeEdit.LibraryId;
+            manga.ShouldUpscale = mangaBeforeEdit.ShouldUpscale;
+        }
+
+        if (rowEditSnapshot == null)
+        {
+            return;
+        }
+
+        var entry = DbContext.Entry(manga);
+        if (entry.State is EntityState.Detached or EntityState.Added or EntityState.Deleted)
+        {
+            return;
+        }
+
+        foreach (var (name, state) in rowEditSnapshot.Properties)
+        {
+            var property = entry.Property(name);
+            property.CurrentValue = state.CurrentValue;
+            property.OriginalValue = state.OriginalValue;
+            property.IsModified = state.IsModified;
+        }
+
+        if (
+            rowEditSnapshot.State == EntityState.Unchanged
+            && entry.State == EntityState.Modified
+            && !entry.Properties.Any(property => property.IsModified)
+        )
+        {
+            entry.State = EntityState.Unchanged;
+        }
     }
 
     private void RestoreOnCancel(object manga)
     {
         if (mangaBeforeEdit == null) return;
-        var mangaToRestore = (Manga)manga;
-        mangaToRestore.PrimaryTitle = mangaBeforeEdit.PrimaryTitle;
-        mangaToRestore.LibraryId = mangaBeforeEdit.LibraryId;
-        mangaToRestore.ShouldUpscale = mangaBeforeEdit.ShouldUpscale;
+        RestoreRowEditState((Manga)manga);
+        mangaBeforeEdit = null;
+        rowEditSnapshot = null;
     }
 
     private async Task OnCommitEdit(object m)
     {
-        Manga manga = (Manga)m;
-        RenameResult? collisionResolution = null;
-        if (
-            !_isProcessing
-            && mangaBeforeEdit != null
-            && manga.PrimaryTitle != mangaBeforeEdit.PrimaryTitle
-        )
+        var manga = (Manga)m;
+        try
         {
-            // Resolve the title-collision prompt before taking the circuit-wide gate: awaiting the
-            // user while holding it would block every other gated operation on the circuit. The
-            // service revalidates the title inside the gate before applying the rename.
-            collisionResolution = await MangaMetadataChanger.ResolveTitleCollisionAsync(
-                manga.Id,
-                manga.PrimaryTitle.Trim(),
-                CancellationToken.None
-            );
+            RenameResult? collisionResolution = null;
+            if (
+                !_isProcessing
+                && mangaBeforeEdit != null
+                && manga.PrimaryTitle != mangaBeforeEdit.PrimaryTitle
+            )
+            {
+                // Resolve the title-collision prompt before taking the circuit-wide gate: awaiting the
+                // user while holding it would block every other gated operation on the circuit. The
+                // service revalidates the title inside the gate before applying the rename.
+                collisionResolution = await MangaMetadataChanger.ResolveTitleCollisionAsync(
+                    manga.Id,
+                    manga.PrimaryTitle.Trim(),
+                    CancellationToken.None
+                );
+            }
+
+            bool reload = false;
+            await _dbGate.RunAsync(async () =>
+            {
+                reload = await OnCommitEditCore(m, collisionResolution);
+            });
+
+            if (!reload)
+            {
+                return;
+            }
+
+            // Reload outside the gate: ReloadServerData re-enters GetMangas, which takes the gate, so
+            // it must not run while this handler still holds it (the gate is not re-entrant).
+            // RowEditCommit is Action<object?>, so this runs fire-and-forget; catches handle disposal
+            // on navigation.
+            await ReloadTableAsync();
         }
-
-        bool reload = false;
-        await _dbGate.RunAsync(async () =>
+        catch (OperationCanceledException)
         {
-            reload = await OnCommitEditCore(m, collisionResolution);
-        });
-
-        if (!reload)
-        {
-            return;
+            await CleanupFailedRowEditAsync(manga);
+            Snackbar.Add(RenameLoc["Rename_Cancelled"], Severity.Warning);
+            await ReloadTableAsync();
         }
+        catch (Exception e)
+        {
+            await CleanupFailedRowEditAsync(manga);
+            Snackbar.Add($"Error: {e.Message}", Severity.Error);
+            Logger.LogError(e, Loc["Error_ChangingTitle"], manga.Id, manga.PrimaryTitle);
+            await ReloadTableAsync();
+        }
+        finally
+        {
+            mangaBeforeEdit = null;
+            rowEditSnapshot = null;
+        }
+    }
 
-        // Reload outside the gate: ReloadServerData re-enters GetMangas, which takes the gate, so it
-        // must not run while this handler still holds it (the gate is not re-entrant). RowEditCommit
-        // is Action<object?>, so this runs fire-and-forget; catches handle disposal on navigation.
+    private async Task CleanupFailedRowEditAsync(Manga manga)
+    {
+        try
+        {
+            await _dbGate.RunAsync(() =>
+            {
+                RestoreRowEditState(manga);
+                return Task.CompletedTask;
+            });
+        }
+        catch (Exception e)
+        {
+            Logger.LogError(e, "Failed to restore row edit state for manga {MangaId}", manga.Id);
+        }
+    }
+
+    private async Task ReloadTableAsync()
+    {
         try
         {
             await table.ReloadServerData();
@@ -583,10 +698,11 @@
 
                 if (collisionResolution is not null)
                 {
-                    // Restoring the row's pre-edit title leaves the tracked property marked
-                    // modified even when its value matches the original; clear the pending edit
-                    // so a later unrelated save cannot persist it.
-                    DbContext.Entry(manga).Property(m => m.PrimaryTitle).IsModified = false;
+                    // Restoring only the title left the other row-edit fields (ShouldUpscale)
+                    // tracked as modified; restore every scalar property and its flags from the
+                    // pre-edit snapshot so a later unrelated save cannot persist the cancelled row
+                    // edit.
+                    RestoreRowEditState(manga);
 
                     switch (collisionResolution)
                     {
@@ -643,12 +759,14 @@
 
                     if (renameResult is not RenameResult.Ok)
                     {
+                        RestoreRowEditState(manga);
                         return true;
                     }
                 }
                 catch (OperationCanceledException)
                 {
                     stopwatch.Stop();
+                    RestoreRowEditState(manga);
                     Snackbar.Add(RenameLoc["Rename_Cancelled"], Severity.Warning);
                     // The changer may have committed a partial rename; reload the table so the
                     // UI reflects the persisted state instead of the in-memory guess.
@@ -657,8 +775,10 @@
                 catch (Exception e)
                 {
                     stopwatch.Stop();
+                    RestoreRowEditState(manga);
                     Snackbar.Add($"Error: {e.Message}", Severity.Error);
                     Logger.LogError(e, Loc["Error_ChangingTitle"], manga.Id, newTitle);
+                    return true;
                 }
                 finally
                 {
