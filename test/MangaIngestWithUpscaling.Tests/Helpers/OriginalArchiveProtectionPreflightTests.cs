@@ -390,6 +390,44 @@ public class OriginalArchiveProtectionPreflightTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
+    public async Task EvaluateAsync_WhenSecondResolveReturnsNull_FailsClosedWithUnavailableReasonWithoutRetry()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (Library library, _, _, _, _) = await SeedAsync(ct);
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        int resolveCalls = 0;
+        int evaluateCalls = 0;
+        OriginalArchivePreflightEvaluation<int> evaluation =
+            await OriginalArchiveProtectionPreflight.EvaluateAsync(
+                db,
+                _ =>
+                {
+                    int call = Interlocked.Increment(ref resolveCalls);
+                    return Task.FromResult<Library?>(call == 1 ? library : null);
+                },
+                NullLogger.Instance,
+                (_, _, _) =>
+                {
+                    Interlocked.Increment(ref evaluateCalls);
+                    return Task.FromResult(1);
+                },
+                ct
+            );
+
+        Assert.False(evaluation.Succeeded);
+        Assert.Equal(
+            OriginalArchiveProtectionPreflight.SessionUnavailableRefusalReason,
+            evaluation.RefusalReason
+        );
+        Assert.Equal(2, resolveCalls);
+        Assert.Equal(0, evaluateCalls);
+        Assert.Empty(evaluation.Indexes);
+        Assert.Null(evaluation.Index);
+        Assert.False(LibraryArchiveMutationGate.IsTracked(library.NotUpscaledLibraryPath));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
     public async Task EvaluateAsync_WhenCancelledWhileQueuedForReadLease_ReleasesGateReferences()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;

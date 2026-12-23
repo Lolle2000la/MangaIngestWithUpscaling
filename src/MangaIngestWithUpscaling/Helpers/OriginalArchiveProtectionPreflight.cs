@@ -122,11 +122,11 @@ internal static class OriginalArchiveProtectionPreflight
     ///     database. It is invoked twice per attempt and must be idempotent and read-only: once
     ///     before the index load and once after the index load before evaluation, so a mutation
     ///     committed between the first refresh and the index stamp capture cannot leave tracked rows
-    ///     stale while the loaded index/stamp already observes it. Returning null on the first call
-    ///     fails closed as unavailable; returning null on the second call invalidates the index and
-    ///     retries bounded, failing closed with the canonical stale reason on exhaustion. A changed
-    ///     library id or configured-root set on the second call also invalidates the index and
-    ///     retries bounded, failing closed with the canonical stale reason.
+    ///     stale while the loaded index/stamp already observes it. Returning null on either call
+    ///     fails closed as unavailable without retrying; the second call also invalidates the
+    ///     loaded index first. A changed library id or configured-root set on the second call
+    ///     invalidates the index and retries bounded, failing closed with the canonical stale reason
+    ///     on exhaustion.
     /// </param>
     /// <param name="evaluateAsync">
     ///     Evaluates source/target protection decisions against the freshly loaded index and the
