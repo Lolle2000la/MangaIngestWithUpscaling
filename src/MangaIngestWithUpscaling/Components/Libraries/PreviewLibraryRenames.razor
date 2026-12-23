@@ -114,6 +114,8 @@
     private CancellationTokenSource? lastPreviewGeneration;
     private readonly object _generationSync = new();
     private volatile bool _disposed;
+    private int _activeGenerations;
+    private TaskCompletionSource? _generationsCompleted;
 
     private SourceList<SeriesPreview> _seriesPreviewSource = new();
     private ReadOnlyObservableCollection<SeriesPreview> seriesPreviews = default!;
@@ -216,6 +218,32 @@
         return Task.CompletedTask;
     }
 
+    /// <summary>
+    /// Completes when every preview generation started so far has finished, including cancelled
+    /// and superseded ones. Previews are generated fire-and-forget so the dialog never blocks on
+    /// them; tests use this to keep a generation's database work from outliving the test.
+    /// </summary>
+    public Task WaitForPreviewGenerationsAsync(CancellationToken cancellationToken = default)
+    {
+        Task completion;
+        lock (_generationSync)
+        {
+            if (_activeGenerations == 0)
+            {
+                return Task.CompletedTask;
+            }
+
+            _generationsCompleted ??= new TaskCompletionSource(
+                TaskCreationOptions.RunContinuationsAsynchronously
+            );
+            completion = _generationsCompleted.Task;
+        }
+
+        return cancellationToken.CanBeCanceled
+            ? completion.WaitAsync(cancellationToken)
+            : completion;
+    }
+
     private void StartPreviewGeneration(CancellationToken callerCancellationToken = default)
     {
         CancellationTokenSource? previous;
@@ -247,50 +275,73 @@
 
     private async Task RunPreviewGenerationAsync(CancellationTokenSource generation)
     {
-        CancellationToken cancellationToken = generation.Token;
+        lock (_generationSync)
+        {
+            _activeGenerations++;
+        }
+
         try
         {
-            await GeneratePreviews(cancellationToken);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            // Superseded by a newer preview request or the component was disposed.
-        }
-        catch (ObjectDisposedException) when (_disposed)
-        {
-            // The renderer or its services were disposed while the preview was running.
-        }
-        catch (Exception ex)
-        {
-            Logger.LogError(ex, "Error generating previews");
-            await TryInvokeAsync(() =>
+            CancellationToken cancellationToken = generation.Token;
+            try
             {
-                Snackbar.Add(
-                    "Error generating previews: " + ex.GetBaseException().Message,
-                    Severity.Error
-                );
-            });
+                await GeneratePreviews(cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                // Superseded by a newer preview request or the component was disposed.
+            }
+            catch (ObjectDisposedException) when (_disposed)
+            {
+                // The renderer or its services were disposed while the preview was running.
+            }
+            catch (Exception ex)
+            {
+                Logger.LogError(ex, "Error generating previews");
+                await TryInvokeAsync(() =>
+                {
+                    Snackbar.Add(
+                        "Error generating previews: " + ex.GetBaseException().Message,
+                        Severity.Error
+                    );
+                });
+            }
+            finally
+            {
+                // Swap/dispose under the same lock as Start/Dispose so an old generation's finally
+                // can neither null a newly assigned generation nor dispose a source a concurrent
+                // Cancel is about to use (Cancel catches ObjectDisposedException instead).
+                lock (_generationSync)
+                {
+                    if (ReferenceEquals(lastPreviewGeneration, generation))
+                    {
+                        lastPreviewGeneration = null;
+                    }
+
+                    generation.Dispose();
+                }
+            }
+
+            // Always refresh the UI after the generation ends, even when it was cancelled: the
+            // original continuation received the cancellation token and was itself cancelled,
+            // which could suppress this cleanup.
+            await TryInvokeAsync(StateHasChanged);
         }
         finally
         {
-            // Swap/dispose under the same lock as Start/Dispose so an old generation's finally can
-            // neither null a newly assigned generation nor dispose a source a concurrent Cancel is
-            // about to use (Cancel catches ObjectDisposedException instead).
+            TaskCompletionSource? completed;
             lock (_generationSync)
             {
-                if (ReferenceEquals(lastPreviewGeneration, generation))
+                _activeGenerations--;
+                completed = _activeGenerations == 0 ? _generationsCompleted : null;
+                if (completed is not null)
                 {
-                    lastPreviewGeneration = null;
+                    _generationsCompleted = null;
                 }
-
-                generation.Dispose();
             }
-        }
 
-        // Always refresh the UI after the generation ends, even when it was cancelled: the original
-        // continuation received the cancellation token and was itself cancelled, which could
-        // suppress this cleanup.
-        await TryInvokeAsync(StateHasChanged);
+            completed?.TrySetResult();
+        }
     }
 
     private async Task TryInvokeAsync(Action action)

@@ -183,6 +183,13 @@ public class PreviewLibraryRenamesTests : BunitContext
     private static List<string> CellTexts(IRenderedComponent<PreviewLibraryRenames> component) =>
         component.FindAll("td").Select(cell => cell.TextContent.Trim()).ToList();
 
+    private static Task WaitForGenerationsAsync(
+        IRenderedComponent<PreviewLibraryRenames> component
+    ) =>
+        component
+            .Instance.WaitForPreviewGenerationsAsync(Xunit.TestContext.Current.CancellationToken)
+            .WaitAsync(TimeSpan.FromSeconds(10), Xunit.TestContext.Current.CancellationToken);
+
     [Fact]
     public async Task PreviewLibraryRenames_RendersSeriesChapterAndFilePreviews()
     {
@@ -222,6 +229,7 @@ public class PreviewLibraryRenamesTests : BunitContext
             parameters => parameters.Add(p => p.Library, library)
         );
         await ExpandAllPanelsAsync(component);
+        await WaitForGenerationsAsync(component);
 
         // Assert: original and renamed series, chapter title and file name all reach the tables.
         component.WaitForAssertion(
@@ -295,6 +303,7 @@ public class PreviewLibraryRenamesTests : BunitContext
                 parameters => parameters.Add(p => p.Library, library)
             );
             await ExpandAllPanelsAsync(component);
+            await WaitForGenerationsAsync(component);
 
             string expectedSourcePath = Path.Combine(ingestRoot, "Old Series/Old Chapter.cbz");
             component.WaitForAssertion(
@@ -398,7 +407,7 @@ public class PreviewLibraryRenamesTests : BunitContext
             );
 
             firstMetadataGate.TrySetResult(new ExtractedMetadata("Old Series", "Old Chapter", "1"));
-            await component.InvokeAsync(() => { });
+            await WaitForGenerationsAsync(component);
 
             component.WaitForAssertion(
                 () =>
@@ -420,6 +429,7 @@ public class PreviewLibraryRenamesTests : BunitContext
         finally
         {
             firstMetadataGate.TrySetResult(new ExtractedMetadata("Old Series", "Old Chapter", "1"));
+            await WaitForGenerationsAsync(component);
         }
     }
 
@@ -463,7 +473,7 @@ public class PreviewLibraryRenamesTests : BunitContext
                 TimeSpan.FromSeconds(10),
                 Xunit.TestContext.Current.CancellationToken
             );
-            await Task.Yield();
+            await WaitForGenerationsAsync(component);
 
             _snackbar
                 .DidNotReceive()
@@ -473,6 +483,7 @@ public class PreviewLibraryRenamesTests : BunitContext
         finally
         {
             metadataGate.TrySetResult(new ExtractedMetadata("Old Series", "Old Chapter", "1"));
+            await WaitForGenerationsAsync(component);
         }
     }
 
