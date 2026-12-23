@@ -138,7 +138,7 @@
     />
     <!-- The 10.0.16 parents still pull this transitively at a vulnerable patch version; pin it to
          10.0.16 so the NuGet audit stays clean under /warnaserror. -->
-    <PackageReference Include="Microsoft.Bcl.Cryptography" Version="10.0.16" />
+    <PackageReference Include="Microsoft.Bcl.Cryptography" Version="11.0.1" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\MangaIngestWithUpscaling.Shared\MangaIngestWithUpscaling.Shared.csproj" />
