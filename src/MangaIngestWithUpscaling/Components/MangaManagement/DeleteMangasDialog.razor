@@ -11,7 +11,7 @@
 @inject ISnackbar Snackbar
 @inject ILogger<DeleteMangasDialog> Logger
 
-<MudDialog Options="NonDismissibleOptions">
+<MudDialog Options="NonDismissibleDialogOptions.Default">
     <DialogContent>
         <MudStack>
             <MudText>@(Mangas.Count > 1 ? string.Format(Loc["Title_Multiple"], Mangas.Count) :
@@ -31,17 +31,6 @@
 
 @code {
     [CascadingParameter] private IMudDialogInstance MudDialog { get; set; } = default!;
-    // Default options so direct callers cannot dismiss the dialog while a mutation is in flight.
-    private static DialogOptions NonDismissibleOptions =>
-        new()
-        {
-            BackdropClick = false,
-            CloseOnEscapeKey = false,
-            CloseButton = false,
-        };
-
-
-
     [Parameter] public required IReadOnlyCollection<Manga> Mangas { get; set; }
 
     private bool DeleteOriginalFiles { get; set; }

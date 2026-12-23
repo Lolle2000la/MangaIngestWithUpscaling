@@ -1353,10 +1353,12 @@ public static class UpscaledChapterFileHelper
     /// metadata (series, title, number), a valid recognized <c>upscaler.json</c> profile marker,
     /// page stems matching the original archive, target ownership/protected-original distinctness,
     /// and a strict structural page check over the target archive (bounded streamed ZIP
-    /// central-directory CRC32 over every supported image entry plus recognized image container
-    /// framing: non-empty, completely readable within the shared entry/archive size bounds, CRC32
-    /// matching, and structurally valid for its extension; non-image entries are skipped and at
-    /// least one supported image page must exist). This is not a codec/image decode or semantic
+    /// central-directory CRC32 over every supported image entry; the extension selects which
+    /// entries are pages, each page's format is sniffed from its leading content header and
+    /// validated for that recognized container framing: non-empty, completely readable within the
+    /// shared entry/archive size bounds, CRC32 matching, and structurally valid for the sniffed
+    /// format; non-image entries are skipped and at least one supported image page must exist).
+    /// This is not a codec/image decode or semantic
     /// pixel validation: a structurally framed payload whose ZIP CRC32 matches can still pass
     /// when its inner codec data is corrupt. Cheap metadata and profile-marker checks run before
     /// page stems and the streamed structural/CRC validation; <paramref name="cancellationToken" />

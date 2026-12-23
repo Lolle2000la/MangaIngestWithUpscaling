@@ -326,19 +326,6 @@
         }
     }
 
-    /// <summary>
-    ///     These dialogs mutate data while their Submit is in flight, so backdrop clicks, Escape and
-    ///     the header close button must not dismiss them out from under the running mutation. The
-    ///     dialog components also declare the same defaults for callers that show them directly.
-    /// </summary>
-    private static DialogOptions CreateNonDismissibleDialogOptions() =>
-        new()
-        {
-            BackdropClick = false,
-            CloseOnEscapeKey = false,
-            CloseButton = false,
-        };
-
     private async Task OnMergeSelected()
     {
         if (_isProcessing || selectedMangas == null || !selectedMangas.Any()) return;
@@ -353,7 +340,7 @@
             var dialog = await DialogService.ShowAsync<MergeMangaDialog>(
                 Loc["Dialog_Merge_Title"],
                 parameters,
-                CreateNonDismissibleDialogOptions());
+                NonDismissibleDialogOptions.Create());
             var result = await dialog.Result;
 
             if (result is { Canceled: false })
@@ -386,7 +373,7 @@
             var dialog = await DialogService.ShowAsync<MoveMangasToLibraryDialog>(
                 Loc["Dialog_Move_Title"],
                 parameters,
-                CreateNonDismissibleDialogOptions());
+                NonDismissibleDialogOptions.Create());
             var result = await dialog.Result;
             if (result is { Canceled: false })
             {
@@ -421,7 +408,7 @@
             var dialog = await DialogService.ShowAsync<DeleteMangasDialog>(
                 Loc["Dialog_Delete_Title"],
                 parameters,
-                CreateNonDismissibleDialogOptions());
+                NonDismissibleDialogOptions.Create());
             var result = await dialog.Result;
 
             if (result is { Canceled: false })
@@ -454,7 +441,7 @@
                 {
                     { x => x.Mangas, new List<Manga> { manga } }
                 },
-                CreateNonDismissibleDialogOptions());
+                NonDismissibleDialogOptions.Create());
             var result = await dialog.Result;
             if (result is { Canceled: false })
             {

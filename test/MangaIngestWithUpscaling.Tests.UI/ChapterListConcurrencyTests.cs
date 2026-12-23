@@ -549,6 +549,7 @@ public class ChapterListConcurrencyTests : BunitContext
             Assert.False(capturedOptions.CloseButton);
             Assert.False(capturedOptions.BackdropClick);
             Assert.False(capturedOptions.CloseOnEscapeKey);
+            Assert.False(capturedOptions.CloseOnNavigation);
             Task pending = component.Instance.WaitForPendingOperationsAsync(ct);
             Assert.False(pending.IsCompleted);
 

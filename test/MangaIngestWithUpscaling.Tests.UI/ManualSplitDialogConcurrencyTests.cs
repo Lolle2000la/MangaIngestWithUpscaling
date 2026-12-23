@@ -393,6 +393,7 @@ public class ManualSplitDialogConcurrencyTests : BunitContext
             DialogOptions effective = dialogInstance.Options;
             Assert.False(effective.BackdropClick ?? true);
             Assert.False(effective.CloseOnEscapeKey ?? true);
+            Assert.False(effective.CloseOnNavigation ?? true);
             Assert.False(effective.CloseButton ?? true);
             Assert.Empty(harness.Provider.FindAll(".mud-button-close"));
 
