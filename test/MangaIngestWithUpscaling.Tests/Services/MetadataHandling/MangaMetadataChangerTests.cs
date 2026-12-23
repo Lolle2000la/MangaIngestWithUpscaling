@@ -310,7 +310,7 @@ public class MangaMetadataChangerTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Unit")]
-    public async Task ChangeMangaTitle_ToExistingTitle_ShouldPromptForMerge()
+    public async Task ResolveTitleCollision_ToExistingTitle_ShouldPromptForMerge()
     {
         // Arrange
         var library = CreateTestLibrary();
@@ -332,8 +332,8 @@ public class MangaMetadataChangerTests : IAsyncDisposable
             .Returns(Task.FromResult<bool?>(true));
 
         // Act
-        var result = await _metadataChanger.ChangeMangaTitle(
-            currentManga,
+        var result = await _metadataChanger.ResolveTitleCollisionAsync(
+            currentManga.Id,
             "Existing Title",
             cancellationToken: TestContext.Current.CancellationToken
         );
@@ -353,7 +353,7 @@ public class MangaMetadataChangerTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Unit")]
-    public async Task ChangeMangaTitle_ToExistingTitleWithCancelledMerge_ShouldReturnCancelled()
+    public async Task ResolveTitleCollision_ToExistingTitleWithCancelledMerge_ShouldReturnCancelled()
     {
         // Arrange
         var library = CreateTestLibrary();
@@ -375,8 +375,8 @@ public class MangaMetadataChangerTests : IAsyncDisposable
             .Returns(Task.FromResult<bool?>(false));
 
         // Act
-        var result = await _metadataChanger.ChangeMangaTitle(
-            currentManga,
+        var result = await _metadataChanger.ResolveTitleCollisionAsync(
+            currentManga.Id,
             "Existing Title",
             cancellationToken: TestContext.Current.CancellationToken
         );
@@ -386,6 +386,41 @@ public class MangaMetadataChangerTests : IAsyncDisposable
 
         // Verify no merge task was enqueued
         await _mockTaskQueue.DidNotReceive().EnqueueAsync(Arg.Any<MergeMangaTask>());
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task ChangeMangaTitle_WhenTitleClaimedAfterPreflight_RefusesWithoutPrompting()
+    {
+        // Arrange
+        var library = CreateTestLibrary();
+        var existingManga = CreateTestManga(library, "Existing Title");
+        var currentManga = CreateTestManga(library, "Current Title");
+
+        await _dbContext.Libraries.AddAsync(library, TestContext.Current.CancellationToken);
+        await _dbContext.MangaSeries.AddRangeAsync(existingManga, currentManga);
+        await _dbContext.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        // Act: the collision preflight ran earlier (or was skipped in a test); applying under the
+        // caller's gate must revalidate the fresh rows and refuse rather than prompt.
+        var result = await _metadataChanger.ChangeMangaTitle(
+            currentManga,
+            "Existing Title",
+            cancellationToken: TestContext.Current.CancellationToken
+        );
+
+        // Assert
+        Assert.Equal(RenameResult.Cancelled, result);
+        Assert.Equal("Current Title", currentManga.PrimaryTitle);
+        await _mockTaskQueue.DidNotReceive().EnqueueAsync(Arg.Any<MergeMangaTask>());
+        await _mockDialogService
+            .DidNotReceive()
+            .ShowMessageBoxAsync(
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                cancelText: Arg.Any<string>()
+            );
     }
 
     [Fact]

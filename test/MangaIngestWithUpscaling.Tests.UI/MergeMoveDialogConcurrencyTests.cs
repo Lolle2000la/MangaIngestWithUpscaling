@@ -8,6 +8,7 @@ using System.Threading.Tasks;
 using MangaIngestWithUpscaling.Components.MangaManagement;
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.MangaManagement;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.AspNetCore.Components.Web;
@@ -48,6 +49,7 @@ public class MergeMoveDialogConcurrencyTests : BunitContext
         Services.AddSingleton(_merger);
         Services.AddSingleton(_mover);
         Services.AddSingleton(_dbContext);
+        Services.AddSingleton(new CircuitDbContextGate());
 
         JSInterop.Mode = JSRuntimeMode.Loose;
         JSInterop.SetupVoid("mudPopover.initialize").SetVoidResult();

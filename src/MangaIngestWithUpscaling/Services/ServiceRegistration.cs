@@ -1,4 +1,5 @@
-﻿using MangaIngestWithUpscaling.Services.Background;
+﻿using MangaIngestWithUpscaling.Helpers;
+using MangaIngestWithUpscaling.Services.Background;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.ChapterMerging;
 using MangaIngestWithUpscaling.Services.Integrations;
@@ -16,6 +17,7 @@ public static class ServiceRegistration
     {
         services.RegisterSharedServices();
         services.AutoRegister();
+        services.AddScoped<CircuitDbContextGate>();
 
         // AutoRegisterInject only registers directly implemented interfaces, so the class is
         // registered as IChapterPartMergerGuarded while callers inject the base IChapterPartMerger.

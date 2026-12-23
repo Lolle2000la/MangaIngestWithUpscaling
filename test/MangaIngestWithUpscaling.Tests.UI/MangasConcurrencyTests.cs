@@ -51,6 +51,7 @@ public class MangasConcurrencyTests : BunitContext
         Services.AddSingleton(_taskQueue);
         Services.AddSingleton(_dialogService);
         Services.AddSingleton(_snackbar);
+        Services.AddSingleton(new CircuitDbContextGate());
 
         JSInterop.Mode = JSRuntimeMode.Loose;
         JSInterop.SetupVoid("mudPopover.initialize").SetVoidResult();
@@ -129,7 +130,7 @@ public class MangasConcurrencyTests : BunitContext
         Manga detached = mangas[1];
         _dbContext.Entry(detached).State = EntityState.Detached;
 
-        AsyncGate gate = (AsyncGate)GetPrivateField(component.Instance, "_dbGate");
+        CircuitDbContextGate gate = Services.GetRequiredService<CircuitDbContextGate>();
         var selected = (HashSet<Manga>)GetPrivateField(component.Instance, "selectedMangas");
         Assert.Contains(tracked, selected);
         Assert.Contains(detached, selected);
@@ -140,11 +141,14 @@ public class MangasConcurrencyTests : BunitContext
         var releaseGate = new TaskCompletionSource<bool>(
             TaskCreationOptions.RunContinuationsAsynchronously
         );
-        Task holder = gate.RunAsync(async () =>
-        {
-            gateHeld.TrySetResult(true);
-            await releaseGate.Task;
-        });
+        Task holder = gate.RunAsync(
+            async () =>
+            {
+                gateHeld.TrySetResult(true);
+                await releaseGate.Task;
+            },
+            CancellationToken.None
+        );
         await gateHeld.Task.WaitAsync(TimeSpan.FromSeconds(5), CancellationToken.None);
 
         MethodInfo pruneMethod = typeof(Mangas).GetMethod(

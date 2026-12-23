@@ -436,7 +436,8 @@ public class MangaMetadataChanger(
 
                 chapter.RelativePath = targetRelativePath;
                 chapter.ModifiedAt = committedModifiedAt;
-                MarkTrackedPropertiesClean(
+                TrackedEntityState.MarkPropertiesClean(
+                    dbContext,
                     chapter,
                     nameof(Chapter.RelativePath),
                     nameof(Chapter.ModifiedAt)
@@ -476,6 +477,47 @@ public class MangaMetadataChanger(
     }
 
     /// <inheritdoc/>
+    public async Task<RenameResult?> ResolveTitleCollisionAsync(
+        int mangaId,
+        string newTitle,
+        CancellationToken cancellationToken = default
+    )
+    {
+        Manga? possibleCurrent;
+        await using (ApplicationDbContext duplicateQueryContext = CreateFreshDbContext())
+        {
+            possibleCurrent = await duplicateQueryContext.MangaSeries.FirstOrDefaultAsync(
+                m =>
+                    m.Id != mangaId
+                    && // prevent accidental self-merge
+                    (m.PrimaryTitle == newTitle || m.OtherTitles.Any(t => t.Title == newTitle)),
+                cancellationToken: cancellationToken
+            );
+        }
+
+        if (possibleCurrent == null)
+        {
+            return null;
+        }
+
+        bool? consentToMerge = await dialogService.ShowMessageBoxAsync(
+            loc["Dialog_MergeManga_Title"],
+            loc["Dialog_MergeManga_Content"],
+            yesText: loc["Dialog_MergeManga_Merge"],
+            cancelText: loc["Dialog_MergeManga_Cancel"]
+        );
+        if (consentToMerge == true)
+        {
+            await taskQueue.EnqueueAsync(
+                new MergeMangaTask(possibleCurrent, [new Manga { Id = mangaId }])
+            );
+            return RenameResult.Merged;
+        }
+
+        return RenameResult.Cancelled;
+    }
+
+    /// <inheritdoc/>
     public async Task<RenameResult> ChangeMangaTitle(
         Manga manga,
         string newTitle,
@@ -484,6 +526,9 @@ public class MangaMetadataChanger(
         IProgress<MangaRenameProgress>? progress = null
     )
     {
+        // Revalidate the collision state after the caller's preflight prompt: another manga may
+        // have claimed the title while the user was deciding. This method runs under the caller's
+        // circuit gate, so it refuses instead of prompting for a merge here.
         Manga? possibleCurrent;
         await using (ApplicationDbContext duplicateQueryContext = CreateFreshDbContext())
         {
@@ -498,18 +543,13 @@ public class MangaMetadataChanger(
 
         if (possibleCurrent != null)
         {
-            bool? consentToMerge = await dialogService.ShowMessageBoxAsync(
-                loc["Dialog_MergeManga_Title"],
-                loc["Dialog_MergeManga_Content"],
-                yesText: loc["Dialog_MergeManga_Merge"],
-                cancelText: loc["Dialog_MergeManga_Cancel"]
+            logger.LogWarning(
+                "Refusing to rename manga {MangaId} ({PrimaryTitle}) to '{NewTitle}' because another manga ({ExistingMangaId}) now uses that title after the collision preflight. No database or file changes were made.",
+                manga.Id,
+                manga.PrimaryTitle,
+                newTitle,
+                possibleCurrent.Id
             );
-            if (consentToMerge == true)
-            {
-                await taskQueue.EnqueueAsync(new MergeMangaTask(possibleCurrent, [manga]));
-                return RenameResult.Merged;
-            }
-
             return RenameResult.Cancelled;
         }
 
@@ -3972,7 +4012,8 @@ public class MangaMetadataChanger(
     {
         chapter.RelativePath = relativePath;
         chapter.ModifiedAt = modifiedAt;
-        MarkTrackedPropertiesClean(
+        TrackedEntityState.MarkPropertiesClean(
+            dbContext,
             chapter,
             nameof(Chapter.RelativePath),
             nameof(Chapter.ModifiedAt)
@@ -4353,7 +4394,7 @@ public class MangaMetadataChanger(
             manga
                 .OtherTitles.Select(t => new TrackedAlternativeTitleSnapshot(
                     t,
-                    TryGetTrackedEntityState(dbContext, t)
+                    TrackedEntityState.GetState(dbContext, t)
                 ))
                 .ToList(),
             renameOperations
@@ -4398,7 +4439,7 @@ public class MangaMetadataChanger(
                 )
             )
             {
-                TrySetTrackedEntityState(dbContext, current, EntityState.Detached);
+                TrackedEntityState.SetState(dbContext, current, EntityState.Detached);
             }
         }
 
@@ -4406,7 +4447,7 @@ public class MangaMetadataChanger(
         foreach (TrackedAlternativeTitleSnapshot captured in snapshot.AlternativeTitles)
         {
             manga.OtherTitles.Add(captured.Title);
-            TrySetTrackedEntityState(dbContext, captured.Title, captured.State);
+            TrackedEntityState.SetState(dbContext, captured.Title, captured.State);
         }
 
         RestoreTrackedEntitySnapshot(manga, snapshot.Manga);
@@ -4424,7 +4465,7 @@ public class MangaMetadataChanger(
         {
             if (entry.State != EntityState.Detached)
             {
-                TrySetTrackedEntityState(dbContext, entity, EntityState.Detached);
+                TrackedEntityState.SetState(dbContext, entity, EntityState.Detached);
             }
 
             return;
@@ -4455,38 +4496,6 @@ public class MangaMetadataChanger(
             propertyEntry.OriginalValue = property.OriginalValue;
             propertyEntry.CurrentValue = property.CurrentValue;
             propertyEntry.IsModified = property.IsModified;
-        }
-    }
-
-    private static EntityState TryGetTrackedEntityState(
-        ApplicationDbContext dbContext,
-        object entity
-    )
-    {
-        try
-        {
-            return dbContext.Entry(entity).State;
-        }
-        catch (InvalidOperationException)
-        {
-            // The entity is not tracked by this context; there is no tracker state to restore.
-            return EntityState.Detached;
-        }
-    }
-
-    private static void TrySetTrackedEntityState(
-        ApplicationDbContext dbContext,
-        object entity,
-        EntityState state
-    )
-    {
-        try
-        {
-            dbContext.Entry(entity).State = state;
-        }
-        catch (InvalidOperationException)
-        {
-            // The entity left the tracker meanwhile; there is nothing to restore.
         }
     }
 
@@ -5437,7 +5446,12 @@ public class MangaMetadataChanger(
 
             manga.PrimaryTitle = freshManga.PrimaryTitle;
             manga.ModifiedAt = freshManga.ModifiedAt;
-            MarkTrackedPropertiesClean(manga, nameof(Manga.PrimaryTitle), nameof(Manga.ModifiedAt));
+            TrackedEntityState.MarkPropertiesClean(
+                dbContext,
+                manga,
+                nameof(Manga.PrimaryTitle),
+                nameof(Manga.ModifiedAt)
+            );
 
             var committedChaptersById = freshManga.Chapters.ToDictionary(c => c.Id);
             var operationChapterIds = new HashSet<int>();
@@ -5489,213 +5503,12 @@ public class MangaMetadataChanger(
 
     private void ReconcileCommittedAlternativeTitles(Manga manga, Manga freshManga)
     {
-        int mangaId = freshManga.Id;
-        var committedTitles = new Dictionary<string, MangaAlternativeTitle>(StringComparer.Ordinal);
-        foreach (MangaAlternativeTitle committedTitle in freshManga.OtherTitles)
-        {
-            committedTitles[committedTitle.Title] = committedTitle;
-        }
-
-        List<MangaAlternativeTitle> callerTitles = manga.OtherTitles.ToList();
-        var trackedEntries = dbContext
-            .ChangeTracker.Entries<MangaAlternativeTitle>()
-            .Where(entry =>
-                entry.Entity.MangaId == mangaId
-                || ReferenceEquals(entry.Entity.Manga, manga)
-                || callerTitles.Contains(entry.Entity)
-            )
-            .ToList();
-
-        var mapped = new List<MangaAlternativeTitle>();
-        foreach (MangaAlternativeTitle committedTitle in committedTitles.Values)
-        {
-            MangaAlternativeTitle? instance = callerTitles.FirstOrDefault(candidate =>
-                string.Equals(candidate.Title, committedTitle.Title, StringComparison.Ordinal)
-                && !IsTrackedDeleted(candidate)
-                && (
-                    candidate.MangaId == mangaId
-                    || candidate.MangaId == 0
-                    || ReferenceEquals(candidate.Manga, manga)
-                )
-            );
-            instance ??= trackedEntries
-                .Where(entry =>
-                    entry.State
-                        is EntityState.Unchanged
-                            or EntityState.Modified
-                            or EntityState.Added
-                    && string.Equals(
-                        entry.Entity.Title,
-                        committedTitle.Title,
-                        StringComparison.Ordinal
-                    )
-                    && (
-                        entry.Entity.MangaId == mangaId
-                        || entry.Entity.MangaId == 0
-                        || ReferenceEquals(entry.Entity.Manga, manga)
-                    )
-                )
-                .Select(entry => entry.Entity)
-                .FirstOrDefault();
-
-            // A tracked Deleted (or duplicate same-key) row for the same title would collide with
-            // the committed row's (MangaId, Title) key when it is attached/handled.
-            foreach (
-                var conflicting in trackedEntries.Where(entry =>
-                    !ReferenceEquals(entry.Entity, instance)
-                    && (
-                        (
-                            string.Equals(
-                                entry.Entity.Title,
-                                committedTitle.Title,
-                                StringComparison.Ordinal
-                            )
-                            && (
-                                entry.Entity.MangaId == mangaId
-                                || entry.Entity.MangaId == 0
-                                || ReferenceEquals(entry.Entity.Manga, manga)
-                            )
-                        )
-                        || (
-                            entry.State == EntityState.Deleted
-                            && string.Equals(
-                                entry.Entity.Title,
-                                committedTitle.Title,
-                                StringComparison.Ordinal
-                            )
-                        )
-                    )
-                )
-            )
-            {
-                TrySetTrackedEntityState(dbContext, conflicting.Entity, EntityState.Detached);
-            }
-
-            if (instance is null)
-            {
-                instance = new MangaAlternativeTitle
-                {
-                    Title = committedTitle.Title,
-                    MangaId = mangaId,
-                    Manga = manga,
-                    CreatedAt = committedTitle.CreatedAt,
-                };
-                dbContext.MangaAlternativeTitles.Attach(instance);
-            }
-            else
-            {
-                instance.Title = committedTitle.Title;
-                instance.MangaId = mangaId;
-                instance.Manga = manga;
-                instance.CreatedAt = committedTitle.CreatedAt;
-                var entry = dbContext.Entry(instance);
-                if (entry.State == EntityState.Detached)
-                {
-                    dbContext.MangaAlternativeTitles.Attach(instance);
-                }
-                else if (entry.State == EntityState.Added)
-                {
-                    entry.State = EntityState.Unchanged;
-                }
-            }
-
-            var instanceEntry = dbContext.Entry(instance);
-            if (instanceEntry.State != EntityState.Unchanged)
-            {
-                instanceEntry.State = EntityState.Unchanged;
-            }
-
-            MarkTrackedPropertiesClean(
-                instance,
-                nameof(MangaAlternativeTitle.Title),
-                nameof(MangaAlternativeTitle.MangaId),
-                nameof(MangaAlternativeTitle.CreatedAt)
-            );
-            mapped.Add(instance);
-        }
-
-        var finalTitles = new List<MangaAlternativeTitle>();
-        foreach (MangaAlternativeTitle existing in callerTitles)
-        {
-            if (mapped.Contains(existing))
-            {
-                if (!finalTitles.Contains(existing))
-                {
-                    finalTitles.Add(existing);
-                }
-
-                continue;
-            }
-
-            if (committedTitles.ContainsKey(existing.Title))
-            {
-                // A conflicting tracked row for a committed title that could not represent it.
-                TrySetTrackedEntityState(dbContext, existing, EntityState.Detached);
-                continue;
-            }
-
-            EntityState state = TryGetTrackedEntityState(dbContext, existing);
-            if (state is EntityState.Unchanged or EntityState.Modified or EntityState.Deleted)
-            {
-                // An existing persisted row removed from the committed graph: detach it so it is
-                // not saved as a stale deletion. Pending Added/Detached drafts are preserved.
-                TrySetTrackedEntityState(dbContext, existing, EntityState.Detached);
-                continue;
-            }
-
-            if (!finalTitles.Contains(existing))
-            {
-                finalTitles.Add(existing);
-            }
-        }
-
-        // Tracked existing rows of this manga that are no longer in the committed graph and are not
-        // in the caller navigation list (for example a pending deletion) must not linger.
-        foreach (var entry in trackedEntries)
-        {
-            if (mapped.Contains(entry.Entity))
-            {
-                continue;
-            }
-
-            if (entry.State == EntityState.Detached || entry.State == EntityState.Added)
-            {
-                continue;
-            }
-
-            if (committedTitles.ContainsKey(entry.Entity.Title))
-            {
-                continue;
-            }
-
-            if (entry.Entity.MangaId == mangaId || ReferenceEquals(entry.Entity.Manga, manga))
-            {
-                TrySetTrackedEntityState(dbContext, entry.Entity, EntityState.Detached);
-            }
-        }
-
-        foreach (MangaAlternativeTitle title in mapped)
-        {
-            if (!finalTitles.Contains(title))
-            {
-                finalTitles.Add(title);
-            }
-        }
-
-        manga.OtherTitles.Clear();
-        manga.OtherTitles.AddRange(finalTitles);
-    }
-
-    private bool IsTrackedDeleted(MangaAlternativeTitle title)
-    {
-        try
-        {
-            return dbContext.Entry(title).State == EntityState.Deleted;
-        }
-        catch (InvalidOperationException)
-        {
-            return false;
-        }
+        AlternativeTitleTrackerReconciler.Reconcile(
+            dbContext,
+            manga,
+            freshManga,
+            preservePendingCallerEdits: false
+        );
     }
 
     private async Task<OriginalArchiveIndex> LoadFreshOriginalArchiveIndexAsync(
@@ -5914,8 +5727,9 @@ public class MangaMetadataChanger(
 
     private void MarkRenameCallerGraphClean(Manga manga, Chapter chapter)
     {
-        MarkTrackedPropertiesClean(manga, nameof(Manga.PrimaryTitle));
-        MarkTrackedPropertiesClean(
+        TrackedEntityState.MarkPropertiesClean(dbContext, manga, nameof(Manga.PrimaryTitle));
+        TrackedEntityState.MarkPropertiesClean(
+            dbContext,
             chapter,
             nameof(Chapter.FileName),
             nameof(Chapter.RelativePath),
@@ -5923,58 +5737,5 @@ public class MangaMetadataChanger(
             nameof(Chapter.UpscalerProfileId),
             nameof(Chapter.ModifiedAt)
         );
-    }
-
-    /// <summary>
-    ///     Marks only the committed properties as clean (OriginalValue = CurrentValue, IsModified =
-    ///     false) while leaving unrelated pending edits on the caller's tracked entity intact.
-    /// </summary>
-    private void MarkTrackedPropertiesClean(object entity, params string[] propertyNames)
-    {
-        if (propertyNames.Length == 0)
-        {
-            return;
-        }
-
-        var entry = dbContext.Entry(entity);
-        if (entry.State is EntityState.Detached or EntityState.Added or EntityState.Deleted)
-        {
-            return;
-        }
-
-        var names = new HashSet<string>(propertyNames, StringComparer.Ordinal);
-        bool otherModified = false;
-        foreach (var property in entry.Properties)
-        {
-            if (names.Contains(property.Metadata.Name))
-            {
-                continue;
-            }
-
-            if (property.IsModified)
-            {
-                otherModified = true;
-                break;
-            }
-        }
-
-        foreach (string name in propertyNames)
-        {
-            var property = entry.Property(name);
-            if (property.Metadata.IsKey())
-            {
-                // Key properties are never marked modified; touching them can break identity.
-                property.IsModified = false;
-                continue;
-            }
-
-            property.OriginalValue = property.CurrentValue;
-            property.IsModified = false;
-        }
-
-        if (entry.State == EntityState.Modified && !otherModified)
-        {
-            entry.State = EntityState.Unchanged;
-        }
     }
 }

@@ -1,9 +1,11 @@
 ﻿@using MangaIngestWithUpscaling.Data.LibraryManagement
+@using MangaIngestWithUpscaling.Helpers
 @using MangaIngestWithUpscaling.Shared.Data.LibraryManagement
 
 @page "/libraries/create"
 
 @inject ApplicationDbContext DbContext
+@inject CircuitDbContextGate _dbGate
 @inject NavigationManager NavigationManager
 @inject IStringLocalizer<CreateLibrary> Loc
 
@@ -35,7 +37,7 @@
     <MudCardActions>
         <MudSpacer />
         <MudButton StartIcon="@Icons.Material.Filled.Save" Variant="Variant.Filled" Color="Color.Primary"
-            Disabled="@(!IsValid || _loading)" OnClick="OnCreateLibrary">@Loc["CreateButton"]</MudButton>
+            Disabled="@(!IsValid || _loading || _isSubmitting)" OnClick="OnCreateLibrary">@Loc["CreateButton"]</MudButton>
     </MudCardActions>
 </MudCard>
 
@@ -49,22 +51,39 @@
     public bool IsValid { get; set; } = false;
 
     private bool _loading = true;
+    private bool _isSubmitting;
     private List<UpscalerProfile> upscalerProfiles = new();
 
     protected override async Task OnInitializedAsync()
     {
         // The form is rendered only after the profiles are available: rendering it while this query
         // is in flight would let its children (or a save) use the same scoped DbContext concurrently.
-        upscalerProfiles = await DbContext.UpscalerProfiles.AsNoTracking().ToListAsync();
+        await _dbGate.RunAsync(async () =>
+        {
+            upscalerProfiles = await DbContext.UpscalerProfiles.AsNoTracking().ToListAsync();
+        });
         _loading = false;
     }
 
     private async Task OnCreateLibrary()
     {
-        if (_loading) return;
+        if (_loading || _isSubmitting) return;
 
-        DbContext.Libraries.Add(Library);
-        await DbContext.SaveChangesAsync();
+        _isSubmitting = true;
+        try
+        {
+            await InvokeAsync(StateHasChanged);
+            await _dbGate.RunAsync(async () =>
+            {
+                DbContext.Libraries.Add(Library);
+                await DbContext.SaveChangesAsync();
+            });
+        }
+        finally
+        {
+            _isSubmitting = false;
+        }
+
         NavigationManager.NavigateTo("/libraries");
     }
 }

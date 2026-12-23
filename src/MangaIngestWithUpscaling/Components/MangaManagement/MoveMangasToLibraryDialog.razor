@@ -1,8 +1,10 @@
 ﻿@using MangaIngestWithUpscaling.Data.LibraryManagement
+@using MangaIngestWithUpscaling.Helpers
 @using MangaIngestWithUpscaling.Shared.Data.LibraryManagement
 @using MangaIngestWithUpscaling.Services.MangaManagement
 @using Microsoft.Extensions.Localization
 @inject ApplicationDbContext DbContext
+@inject CircuitDbContextGate _dbGate
 @inject IMangaLibraryMover MangaMover
 @inject IStringLocalizer<MoveMangasToLibraryDialog> Loc
 @inject ISnackbar Snackbar
@@ -50,7 +52,10 @@
         {
             // Materialize once: enumerating the DbSet in the render tree runs a synchronous query.
             // A query failure must not leave the dialog stuck: report it and show no libraries.
-            libraries = await DbContext.Libraries.AsNoTracking().ToListAsync();
+            await _dbGate.RunAsync(async () =>
+            {
+                libraries = await DbContext.Libraries.AsNoTracking().ToListAsync();
+            });
         }
         catch (Exception e)
         {
@@ -77,10 +82,13 @@
             // Render the disabled buttons before awaiting the move so a double-click cannot start
             // a second move of the same mangas.
             await InvokeAsync(StateHasChanged);
-            foreach (var manga in Mangas)
+            await _dbGate.RunAsync(async () =>
             {
-                await MangaMover.MoveMangaAsync(manga, selected);
-            }
+                foreach (var manga in Mangas)
+                {
+                    await MangaMover.MoveMangaAsync(manga, selected!);
+                }
+            });
             MudDialog.Close(DialogResult.Ok(true));
         }
         catch (Exception e)
