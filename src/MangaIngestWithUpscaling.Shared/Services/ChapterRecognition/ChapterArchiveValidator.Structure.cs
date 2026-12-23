@@ -5,6 +5,8 @@ namespace MangaIngestWithUpscaling.Shared.Services.ChapterRecognition;
 
 public static partial class ChapterArchiveValidator
 {
+    // Must stay >= ImageConstants.MaxFtypBoxBytes so the sniffed leading buffer covers a full
+    // AVIF ftyp compatible-brand scan before the parser is selected from the content header.
     internal const int PageReadBufferSize = 81920;
 
     private static readonly uint[] Crc32Table = CreateCrc32Table();
@@ -42,7 +44,8 @@ public static partial class ChapterArchiveValidator
     {
         // Structural container/framing validation only: no image codec is invoked and pixels are
         // not decoded. A payload whose codec data is corrupt can still pass when its framing is
-        // well formed and the entry's ZIP CRC32 matches.
+        // well formed and the entry's ZIP CRC32 matches. Callers pass the format sniffed from the
+        // decompressed content header, never the ZIP entry extension.
         switch (format)
         {
             case ImageFormat.Png:

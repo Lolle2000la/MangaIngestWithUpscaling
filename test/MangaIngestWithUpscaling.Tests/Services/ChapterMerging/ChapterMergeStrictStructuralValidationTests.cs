@@ -71,6 +71,27 @@ public class ChapterMergeStrictStructuralValidationTests : IDisposable
 
     [Fact]
     [Trait("Category", "Unit")]
+    public void Probe_WithMislabeledSyntheticWebpPages_ReportsValidArchive()
+    {
+        // Merge planning must accept pages whose content format differs from the entry extension,
+        // as long as the sniffed content passes its own structural validation.
+        string path = Path.Combine(_root, "mislabeled-webp.cbz");
+        CreateArchiveWithEntries(
+            path,
+            ("001.jpg", StructuralImageFixtures.Webp()),
+            ("002.jpg", StructuralImageFixtures.Png())
+        );
+
+        ChapterMergeFileFacts facts = ChapterMergeFileProbe.Probe(path, "mislabeled-webp.cbz");
+
+        Assert.True(facts.IsValidArchive);
+        Assert.Null(facts.Problem);
+        Assert.Equal(2, facts.PageCount);
+        Assert.Equal(["001.jpg", "002.jpg"], facts.PageNames);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public async Task Writer_WhenSourceArchiveIsStructurallyInvalid_RefusesBeforeJournalTargetOrTempChanges()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;

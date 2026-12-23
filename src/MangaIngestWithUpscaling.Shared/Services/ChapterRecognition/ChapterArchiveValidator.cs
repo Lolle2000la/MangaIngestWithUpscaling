@@ -32,7 +32,11 @@ public enum ChapterArchiveValidationResult
 /// <remarks>
 /// A structurally valid ZIP can still hold no page a reader could open. Non-image entries
 /// (for example <c>ComicInfo.xml</c>, <c>upscaler.json</c> or any unsupported extension) are
-/// skipped rather than validated.
+/// skipped rather than validated. Strict validation
+/// (<see cref="TryValidateAllUsablePages(string, out string)"/>) uses the supported image
+/// extension only to decide which entries are pages; it selects the format parser by sniffing the
+/// decompressed content header, so a page whose content is a different supported format than its
+/// extension still validates under the detected format.
 /// </remarks>
 public static partial class ChapterArchiveValidator
 {
@@ -89,16 +93,20 @@ public static partial class ChapterArchiveValidator
     /// <summary>
     /// Strict positive structural validation for callers that are about to trust an archive as a
     /// preserved or canonical copy. Unlike <see cref="Validate" /> (which is lenient and fails
-    /// open), every entry with a supported image extension must be non-empty, completely readable
-    /// within the shared entry/archive size ceilings, pass a streamed standard IEEE CRC32 check
-    /// against the central directory, and pass a format-specific container/framing check for the
-    /// extension's <see cref="ImageFormat"/> (signature, required headers/chunks/boxes and
-    /// framing). Non-image entries such as <c>ComicInfo.xml</c> and <c>upscaler.json</c> are
-    /// skipped, and at least one supported image page must exist. No full image decode or semantic
-    /// pixel validation is performed: a payload whose container framing is valid and whose ZIP
-    /// CRC32 matches can still pass even when its inner codec data is corrupt. Empty/unreadable
-    /// entries, truncated streams, CRC32 mismatches, unrecognized magic, malformed framing and
-    /// oversized entries fail closed, and cancellation propagates as
+    /// open), every entry with a supported image extension is treated as a page and must be
+    /// non-empty, completely readable within the shared entry/archive size ceilings, pass a
+    /// streamed standard IEEE CRC32 check against the central directory, and pass a
+    /// format-specific container/framing check (signature, required headers/chunks/boxes and
+    /// framing). The parser format is selected by sniffing the decompressed content header
+    /// (<c>ImageConstants.DetectImageFormatFromHeader</c>) rather than by the ZIP entry extension,
+    /// so valid WebP or PNG content mislabelled as <c>.jpg</c> passes while corrupt content still
+    /// fails under its detected format; the extension only decides which entries are pages.
+    /// Non-image entries such as <c>ComicInfo.xml</c> and <c>upscaler.json</c> are skipped, and at
+    /// least one supported image page must exist. No full image decode or semantic pixel
+    /// validation is performed: a payload whose container framing is valid and whose ZIP CRC32
+    /// matches can still pass even when its inner codec data is corrupt. Empty/unreadable entries,
+    /// truncated streams, CRC32 mismatches, unrecognized magic, malformed framing and oversized
+    /// entries fail closed, and cancellation propagates as
     /// <see cref="OperationCanceledException"/> rather than a false result.
     /// </summary>
     /// <param name="archivePath">Path to the archive to inspect.</param>
@@ -135,7 +143,9 @@ public static partial class ChapterArchiveValidator
     /// before opening, and enforces both the per-entry and cumulative declared and actual
     /// decompressed byte ceilings. When <paramref name="telemetry"/> is supplied it records the
     /// reader's per-call counters (underlying stream reads, byte/span reads and buffered
-    /// consumes) so tests can prove the scan is chunked rather than byte-at-a-time.
+    /// consumes) so tests can prove the scan is chunked rather than byte-at-a-time. Format
+    /// sniffing reads the first buffered chunk once without consuming it before selecting the
+    /// parser.
     /// </summary>
     internal static bool TryValidateAllUsablePages(
         string archivePath,
@@ -188,7 +198,7 @@ public static partial class ChapterArchiveValidator
                 }
 
                 pageCount++;
-                if (!ImageConstants.TryGetFormatForExtension(extension, out ImageFormat format))
+                if (!ImageConstants.TryGetFormatForExtension(extension, out _))
                 {
                     failureReason =
                         $"page entry '{fullName}' has no supported image format mapping";
@@ -216,6 +226,7 @@ public static partial class ChapterArchiveValidator
                 }
 
                 long archiveBytesBeforeEntry = archiveBytes;
+                ImageFormat detectedFormat = default;
                 try
                 {
                     uint expectedCrc = entry.Crc32;
@@ -232,7 +243,26 @@ public static partial class ChapterArchiveValidator
                         readBuffer,
                         telemetry
                     );
-                    ValidateImageStructure(format, reader);
+
+                    // Select the parser from the decompressed content header rather than the ZIP
+                    // entry extension: real archives mislabel WebP or PNG pages as .jpg.
+                    // TryGetBuffered fills and exposes the leading buffer without consuming it, so
+                    // the parser starts at byte 0 and the CRC32 still covers each byte once.
+                    if (!reader.TryGetBuffered(out ReadOnlySpan<byte> pageHeader))
+                    {
+                        throw new NotRecognizedImageHeaderException();
+                    }
+
+                    ImageFormat? sniffedFormat = ImageConstants.DetectImageFormatFromHeader(
+                        pageHeader
+                    );
+                    if (sniffedFormat is null)
+                    {
+                        throw new NotRecognizedImageHeaderException();
+                    }
+
+                    detectedFormat = sniffedFormat.Value;
+                    ValidateImageStructure(detectedFormat, reader);
                     reader.DrainRemaining();
                     if (reader.TotalRead != entry.Length)
                     {
@@ -261,7 +291,7 @@ public static partial class ChapterArchiveValidator
                 catch (ImageStructureException ex)
                 {
                     failureReason =
-                        $"page entry '{fullName}' is not a structurally valid {FormatDisplayName(format)} image: {ex.Message}";
+                        $"page entry '{fullName}' is not a structurally valid {FormatDisplayName(detectedFormat)} image: {ex.Message}";
                     return false;
                 }
                 catch (EntryReadException)
