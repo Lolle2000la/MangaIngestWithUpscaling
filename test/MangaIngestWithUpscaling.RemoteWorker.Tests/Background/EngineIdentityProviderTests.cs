@@ -96,6 +96,55 @@ public class EngineIdentityProviderTests
     }
 
     /// <summary>
+    /// The AVIF encoder and GPU chroma settings change the encoded bytes but are worker-local, so two
+    /// workers differing only in them must not share an upscaler identity while the detector identity
+    /// stays unchanged.
+    /// </summary>
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void Upscaler_ChangesWithAvifEncoderAndGpuChromaButDetectorDoesNot()
+    {
+        string directory = Directory.CreateTempSubdirectory("engine_provider_avif").FullName;
+        try
+        {
+            UpscalerConfig baselineConfig = new()
+            {
+                ModelsDirectory = directory,
+                PreferredGpuBackend = GpuBackend.Auto,
+            };
+
+            var baseline = new EngineIdentityProvider(Options.Create(baselineConfig));
+            var same = new EngineIdentityProvider(Options.Create(baselineConfig));
+            Assert.Equal(baseline.Upscaler, same.Upscaler);
+            Assert.Equal(baseline.Detector, same.Detector);
+
+            UpscalerConfig encoderConfig = new()
+            {
+                ModelsDirectory = directory,
+                PreferredGpuBackend = GpuBackend.Auto,
+                AvifEncoder = AvifEncoder.NetVips,
+            };
+            var encoder = new EngineIdentityProvider(Options.Create(encoderConfig));
+            Assert.NotEqual(baseline.Upscaler, encoder.Upscaler);
+            Assert.Equal(baseline.Detector, encoder.Detector);
+
+            UpscalerConfig chromaConfig = new()
+            {
+                ModelsDirectory = directory,
+                PreferredGpuBackend = GpuBackend.Auto,
+                AvifGpuChroma = AvifGpuChroma.Yuv420,
+            };
+            var chroma = new EngineIdentityProvider(Options.Create(chromaConfig));
+            Assert.NotEqual(baseline.Upscaler, chroma.Upscaler);
+            Assert.Equal(baseline.Detector, chroma.Detector);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    /// <summary>
     /// The identity is recomputed when the resolved backend changes. GetEffectiveBackend is
     /// deliberately not final — a CPU resolution produced by a transient probe failure is retried
     /// every 60 s — so memoizing the identity forever let pages run on the recovered GPU under an

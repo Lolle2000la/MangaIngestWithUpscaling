@@ -77,6 +77,40 @@ public class EngineIdentityTests
 
     [Fact]
     [Trait("Category", "Unit")]
+    public void ForUpscaler_ChangesWithTheAvifEncoderAndGpuChroma()
+    {
+        // The encoder path (NetVips on CPU vs the GPU av1gpu encoder) and the GPU chroma
+        // subsampling both change the encoded AVIF bytes, and they are worker-local settings not
+        // in the job request, so two workers differing in either must not share an identity.
+        UpscalerConfig baseline = Config();
+        UpscalerConfig explicitAuto = Config();
+        explicitAuto.AvifEncoder = AvifEncoder.Auto;
+        explicitAuto.AvifGpuChroma = AvifGpuChroma.Auto;
+        Assert.Equal(
+            EngineIdentity.ForUpscaler(baseline),
+            EngineIdentity.ForUpscaler(explicitAuto)
+        );
+        Assert.Equal(EngineIdentity.ForUpscaler(baseline), EngineIdentity.ForUpscaler(baseline));
+
+        UpscalerConfig netVips = Config();
+        netVips.AvifEncoder = AvifEncoder.NetVips;
+        UpscalerConfig av1Gpu = Config();
+        av1Gpu.AvifEncoder = AvifEncoder.Av1Gpu;
+        Assert.NotEqual(EngineIdentity.ForUpscaler(baseline), EngineIdentity.ForUpscaler(netVips));
+        Assert.NotEqual(EngineIdentity.ForUpscaler(baseline), EngineIdentity.ForUpscaler(av1Gpu));
+        Assert.NotEqual(EngineIdentity.ForUpscaler(netVips), EngineIdentity.ForUpscaler(av1Gpu));
+
+        UpscalerConfig yuv420 = Config();
+        yuv420.AvifGpuChroma = AvifGpuChroma.Yuv420;
+        UpscalerConfig yuv444 = Config();
+        yuv444.AvifGpuChroma = AvifGpuChroma.Yuv444;
+        Assert.NotEqual(EngineIdentity.ForUpscaler(baseline), EngineIdentity.ForUpscaler(yuv420));
+        Assert.NotEqual(EngineIdentity.ForUpscaler(baseline), EngineIdentity.ForUpscaler(yuv444));
+        Assert.NotEqual(EngineIdentity.ForUpscaler(yuv420), EngineIdentity.ForUpscaler(yuv444));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public void ForUpscaler_HashesTheTilePlanConfiguration()
     {
         // A manual TileSize decides the grid and overlapping tiles are half-sine blended, so two

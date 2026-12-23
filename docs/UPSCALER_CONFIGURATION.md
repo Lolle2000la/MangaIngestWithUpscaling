@@ -113,6 +113,8 @@ Only AVIF pages are affected; every other format uses the libvips writer regardl
 
 The GPU path accumulates every tile's inference output in device memory and encodes the page on the GPU inside the inference lease; a setup failure before the first tile retries the whole page on the CPU tiler, an encode failure after a complete page re-encodes the downloaded RGB with NetVips, an out-of-memory joins the existing halve-and-retry descent, and a CUDA fault from the encoder disables the GPU path for the rest of the process (pages fall back to NetVips; the session itself is not condemned — an encoder failure is never read as a model fault). While the GPU path is active, ~1280 MiB of the page's memory budget is reserved for the accumulator. The native library (`libavifgpu`, built from `native/av1gpu/`) is optional: a host without it simply never qualifies for the GPU path.
 
+Both `AvifEncoder` and `AvifGpuChroma` are hashed into `EngineIdentity.ForUpscaler` as configured values (they are worker-local settings not sent in the job request, and they change the encoded bytes), so changing either invalidates existing spools and two workers *configured* differently do not share a chapter. The hash is conservative: it applies across every output format and encoder path (changing these settings for a WebP/PNG/JPG job or a NetVips worker also invalidates its spool). The runtime resolution of `Auto` is not separately hashed — a worker without the native `libavifgpu` library, a page that exceeds the encoder's size limits, or a worker after the sticky CUDA encoder fault can fall back to NetVips per page under the same configured identity (a config-level limitation like the auto tile plan).
+
 #### `PreferredGpuBackend` values
 
 | Value | Backend |

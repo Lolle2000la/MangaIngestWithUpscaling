@@ -4,13 +4,13 @@ using System.Threading.Channels;
 using Google.Protobuf;
 using Grpc.Core;
 using MangaIngestWithUpscaling.Api.Upscaling;
-using MangaIngestWithUpscaling.RemoteWorker.Configuration;
 using MangaIngestWithUpscaling.Shared.Configuration;
 using MangaIngestWithUpscaling.Shared.Data.Analysis;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Services.Analysis;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.ImageProcessing;
+using MangaIngestWithUpscaling.Shared.Services.Inference;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling.Spool;
 using Microsoft.Extensions.DependencyInjection;
@@ -30,9 +30,13 @@ public sealed class PageStreamClient(
     IServiceScopeFactory scopeFactory,
     IOptions<UpscalerConfig> upscalerConfig,
     IEngineIdentityProvider engineIdentity,
-    ILogger<PageStreamClient> logger
+    ILogger<PageStreamClient> logger,
+    IOnnxSessionFactory? sessionFactory = null
 )
 {
+    /// <summary>Test seam exposing the optionally injected session factory.</summary>
+    internal IOnnxSessionFactory? SessionFactory => sessionFactory;
+
     private const int ChunkSizeBytes = 1024 * 1024;
 
     private static readonly TimeSpan PageTimeout = TimeSpan.FromMinutes(10);
@@ -89,7 +93,9 @@ public sealed class PageStreamClient(
     /// <summary>
     /// Resolves the preprocessing the server wants for a chapter. The server owns
     /// <c>MaxDimensionBeforeUpscaling</c> / format-conversion / smart-downscale, so its options win; an
-    /// older server that does not send them makes the worker fall back to its own configuration.
+    /// older server that does not send them makes the worker fall back to its own configuration. A
+    /// non-empty payload that cannot be parsed must fail the task rather than silently preprocess
+    /// under a different configuration than the server hashed into the chapter identity.
     /// </summary>
     private ImagePreprocessingOptions ResolvePreprocessing(PageManifestResponse manifest)
     {
@@ -100,20 +106,36 @@ public sealed class PageStreamClient(
 
         try
         {
-            // Deserialize through the source-generated context rather than reflection-based metadata.
-            return JsonSerializer.Deserialize(
+            // Deserialize through the shared source-generated context rather than reflection-based
+            // metadata, so server and worker use the same contract.
+            ImagePreprocessingOptions? options = JsonSerializer.Deserialize(
                 manifest.PreprocessingJson,
-                WorkerJsonContext.Default.ImagePreprocessingOptions
-            ) ?? ImagePreprocessingOptions.FromConfig(upscalerConfig.Value);
+                SharedJsonContext.Default.ImagePreprocessingOptions
+            );
+            if (options is null)
+            {
+                logger.LogError(
+                    "The server's preprocessing options for task {TaskId} were null.",
+                    manifest.TaskId
+                );
+                throw new InvalidOperationException(
+                    $"The server's preprocessing options for task {manifest.TaskId} were null."
+                );
+            }
+
+            return options;
         }
         catch (JsonException ex)
         {
-            logger.LogWarning(
+            logger.LogError(
                 ex,
-                "Could not parse the server's preprocessing options for task {TaskId}; using the worker's own configuration.",
+                "Could not parse the server's preprocessing options for task {TaskId}.",
                 manifest.TaskId
             );
-            return ImagePreprocessingOptions.FromConfig(upscalerConfig.Value);
+            throw new InvalidOperationException(
+                $"Could not parse the server's preprocessing options for task {manifest.TaskId}.",
+                ex
+            );
         }
     }
 
@@ -778,7 +800,12 @@ public sealed class PageStreamClient(
         // cache still keys the next page's session correctly regardless of the planned order. Both
         // this window plan and the local engine's whole-chapter plan go through the same shared
         // PagePlanBuilder and PagePlanTracker, so the key/order/replan logic cannot drift.
-        PagePlanContext planContext = CreatePlanContext(effectiveProfile);
+        PagePlanContext planContext = CreatePlanContext(
+            effectiveProfile,
+            upscalerConfig.Value,
+            sessionFactory,
+            logger
+        );
         for (int offset = 0; offset < missingPages.Count; offset += lookahead)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -828,26 +855,39 @@ public sealed class PageStreamClient(
     }
 
     /// <summary>
-    ///     Builds the shared planning context for one chapter: the profile's scale and format, the
-    ///     configured precision and backend, and the provisional model-hint resolver derived from the
-    ///     worker's models directory (the same resolver the local engine uses, so equal inputs produce
-    ///     equal plan keys). When the models directory is unavailable the resolver degrades to a null
-    ///     hint.
+    ///     Builds the shared planning context for one chapter: the profile's scale and canonical
+    ///     output extension, the resolved backend and effective precision (matching the local engine's
+    ///     <c>PagePlanContext</c>), and the provisional model-hint resolver derived from the worker's
+    ///     models directory (the same resolver the local engine uses, so equal inputs produce equal
+    ///     plan keys). When the models directory is unavailable the resolver degrades to a null hint.
     /// </summary>
-    private PagePlanContext CreatePlanContext(UpscalerProfile effectiveProfile)
+    internal static PagePlanContext CreatePlanContext(
+        UpscalerProfile effectiveProfile,
+        UpscalerConfig cfg,
+        IOnnxSessionFactory? sessionFactory,
+        ILogger logger
+    )
     {
         int scale = (int)effectiveProfile.ScalingFactor;
-        bool useFp16 = upscalerConfig.Value.UseFp16 ?? false;
+        GpuBackend resolvedBackend = sessionFactory?.GetEffectiveBackend()
+            ?? cfg.PreferredGpuBackend;
+        // Production injects the session factory, so the resolved backend answers the fp16 question
+        // exactly as the local engine resolves it. Without a factory (tests or a host with no
+        // session) fall back to the explicit setting only: ResolveUseFp16 would probe host GPU/Vulkan
+        // capability, which is non-deterministic and unrelated to the backend token.
+        bool useFp16 = sessionFactory is not null
+            ? cfg.ResolveUseFp16(resolvedBackend)
+            : cfg.UseFp16 ?? false;
         return new PagePlanContext(
             scale,
-            effectiveProfile.CompressionFormat.ToString(),
+            MangaJaNaiWorkerClient.ToExtension(effectiveProfile.CompressionFormat),
             useFp16,
-            upscalerConfig.Value.PreferredGpuBackend.ToString(),
+            resolvedBackend.ToString(),
             ProvisionalModelHintResolver.Create(
-                upscalerConfig.Value.ResolvedModelsDirectory,
+                cfg.ResolvedModelsDirectory,
                 scale,
                 useFp16,
-                upscalerConfig.Value.PreferredModelArchitectures,
+                cfg.PreferredModelArchitectures,
                 logger
             )
         );

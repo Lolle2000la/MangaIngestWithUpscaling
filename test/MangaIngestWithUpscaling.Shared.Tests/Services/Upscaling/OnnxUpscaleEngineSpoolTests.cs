@@ -555,6 +555,128 @@ public class OnnxUpscaleEngineSpoolTests : IDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
+    public async Task UpscaleCbzAsync_AvifEncoderChange_StartsFreshAttempt()
+    {
+        string source = CreateImageCbz(
+            "avif-encoder-mismatch.cbz",
+            ("1.png", 20, 30),
+            ("2.png", 24, 32),
+            ("3.png", 28, 36)
+        );
+        string finalTarget = Path.Combine(_workDir, "avif-encoder-mismatch-final.cbz");
+        string firstOutput = Path.Combine(_workDir, "avif-encoder-mismatch-run1.cbz");
+        string secondOutput = Path.Combine(_workDir, "avif-encoder-mismatch-run2.cbz");
+        PageUpscaleSpoolContext context = CreateContext("chapter-112", source, finalTarget);
+        UpscalerConfig firstConfig = CreateConfig();
+        UpscalerConfig secondConfig = CreateConfig();
+        secondConfig.AvifEncoder = AvifEncoder.NetVips;
+
+        var (engine1, _) = CreateEngine(firstConfig, tilerFault: call =>
+            call == 2 ? new IOException("interrupt") : null
+        );
+        await Assert.ThrowsAsync<IOException>(() =>
+            engine1.UpscaleCbzAsync(
+                source,
+                firstOutput,
+                2,
+                CompressionFormat.Webp,
+                80,
+                null,
+                context,
+                TestContext.Current.CancellationToken
+            )
+        );
+
+        var (engine2, _) = CreateEngine(secondConfig);
+        await engine2.UpscaleCbzAsync(
+            source,
+            secondOutput,
+            2,
+            CompressionFormat.Webp,
+            80,
+            null,
+            context,
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.Equal(3, engine2.TilerCalls);
+        string taskDir = Path.Combine(_spoolDir, "k-chapter-112");
+        string[] attempts = Directory.GetDirectories(taskDir, "attempt-*");
+        Assert.Equal(2, attempts.Length);
+        Assert.Single(attempts, attempt => ReadState(attempt) == "Abandoned");
+        Assert.Single(attempts, attempt => ReadState(attempt) == "Published");
+        string abandonedDir = attempts.Single(attempt => ReadState(attempt) == "Abandoned");
+        string publishedDir = attempts.Single(attempt => ReadState(attempt) == "Published");
+        string firstIdentity = EngineIdentity.ForUpscaler(firstConfig, GpuBackend.CPU);
+        string secondIdentity = EngineIdentity.ForUpscaler(secondConfig, GpuBackend.CPU);
+        Assert.NotEqual(firstIdentity, secondIdentity);
+        Assert.Equal(firstIdentity, ReadManifest(abandonedDir).EngineIdentity);
+        Assert.Equal(secondIdentity, ReadManifest(publishedDir).EngineIdentity);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task UpscaleCbzAsync_AvifGpuChromaChange_StartsFreshAttempt()
+    {
+        string source = CreateImageCbz(
+            "avif-chroma-mismatch.cbz",
+            ("1.png", 20, 30),
+            ("2.png", 24, 32),
+            ("3.png", 28, 36)
+        );
+        string finalTarget = Path.Combine(_workDir, "avif-chroma-mismatch-final.cbz");
+        string firstOutput = Path.Combine(_workDir, "avif-chroma-mismatch-run1.cbz");
+        string secondOutput = Path.Combine(_workDir, "avif-chroma-mismatch-run2.cbz");
+        PageUpscaleSpoolContext context = CreateContext("chapter-113", source, finalTarget);
+        UpscalerConfig firstConfig = CreateConfig();
+        UpscalerConfig secondConfig = CreateConfig();
+        secondConfig.AvifGpuChroma = AvifGpuChroma.Yuv420;
+
+        var (engine1, _) = CreateEngine(firstConfig, tilerFault: call =>
+            call == 2 ? new IOException("interrupt") : null
+        );
+        await Assert.ThrowsAsync<IOException>(() =>
+            engine1.UpscaleCbzAsync(
+                source,
+                firstOutput,
+                2,
+                CompressionFormat.Webp,
+                80,
+                null,
+                context,
+                TestContext.Current.CancellationToken
+            )
+        );
+
+        var (engine2, _) = CreateEngine(secondConfig);
+        await engine2.UpscaleCbzAsync(
+            source,
+            secondOutput,
+            2,
+            CompressionFormat.Webp,
+            80,
+            null,
+            context,
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.Equal(3, engine2.TilerCalls);
+        string taskDir = Path.Combine(_spoolDir, "k-chapter-113");
+        string[] attempts = Directory.GetDirectories(taskDir, "attempt-*");
+        Assert.Equal(2, attempts.Length);
+        Assert.Single(attempts, attempt => ReadState(attempt) == "Abandoned");
+        Assert.Single(attempts, attempt => ReadState(attempt) == "Published");
+        string abandonedDir = attempts.Single(attempt => ReadState(attempt) == "Abandoned");
+        string publishedDir = attempts.Single(attempt => ReadState(attempt) == "Published");
+        string firstIdentity = EngineIdentity.ForUpscaler(firstConfig, GpuBackend.CPU);
+        string secondIdentity = EngineIdentity.ForUpscaler(secondConfig, GpuBackend.CPU);
+        Assert.NotEqual(firstIdentity, secondIdentity);
+        Assert.Equal(firstIdentity, ReadManifest(abandonedDir).EngineIdentity);
+        Assert.Equal(secondIdentity, ReadManifest(publishedDir).EngineIdentity);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
     public async Task UpscaleCbzAsync_GroupingSettingsChange_StillAdoptsAttempt()
     {
         // PageGrouping and PreloadSessions are output-neutral scheduling settings and must not make
@@ -733,6 +855,7 @@ public class OnnxUpscaleEngineSpoolTests : IDisposable
         Assert.Equal(Path.GetFullPath(output), manifest.DestinationIdentity);
         Assert.False(string.IsNullOrEmpty(manifest.PipelineFingerprint));
         Assert.False(string.IsNullOrEmpty(manifest.EngineIdentity));
+        Assert.Equal(EngineIdentity.ForUpscaler(config, GpuBackend.CPU), manifest.EngineIdentity);
         Assert.Equal("Published", ReadState(attemptDir));
     }
 
@@ -1014,6 +1137,11 @@ public class OnnxUpscaleEngineSpoolTests : IDisposable
 
     private static string ReadState(string attemptDir) =>
         File.ReadAllText(Path.Combine(attemptDir, "STATE")).Trim();
+
+    private static PageSpoolManifest ReadManifest(string attemptDir) =>
+        JsonSerializer.Deserialize<PageSpoolManifest>(
+            File.ReadAllText(Path.Combine(attemptDir, "manifest.json"))
+        )!;
 
     private string CreateImageCbz(
         string fileName,

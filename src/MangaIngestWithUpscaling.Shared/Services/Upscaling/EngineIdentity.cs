@@ -45,8 +45,9 @@ public static class EngineIdentity
 
     /// <summary>
     /// Identity of the upscaler: the effective compute mode (CPU vs GPU) and accelerator backend, the
-    /// engine code version, the app build, and the model files under
-    /// <see cref="UpscalerConfig.ModelsDirectory"/>. Preprocessing is deliberately excluded: the
+    /// engine code version, the app build, the model files under
+    /// <see cref="UpscalerConfig.ModelsDirectory"/>, and the AVIF encoder and GPU chroma settings.
+    /// Preprocessing is deliberately excluded: the
     /// server owns it and folds the effective options into the content identity instead, so the worker
     /// hashes only what it controls. The specific GPU index is deliberately excluded so a hand-off
     /// between two GPUs of the same backend keeps the spool; that assumes the same models produce the
@@ -108,6 +109,26 @@ public static class EngineIdentity
             .Append("prefer_nhwc=")
             .Append(config.CudaPreferNhwc ? 1 : 0)
             .Append('|')
+            // The AVIF encoder path (NetVips on CPU vs the GPU av1gpu encoder) and the GPU chroma
+            // subsampling both change the encoded AVIF bytes, so two workers configured differently
+            // must not share an identity and mix a chapter's pages. They are worker-local settings
+            // that do not travel in the job request, so the job cannot tell the server they differ;
+            // hashing them here (for every backend, so the material stays deterministic) is what
+            // separates the two workers' spools.
+            //
+            // These are the *configured* values, not the resolved encoder. AvifEncoder.Auto chooses
+            // at runtime per worker/page (CUDA backend + native libavifgpu availability + page-size
+            // limits + the sticky CUDA fault), so two Auto workers with different native availability
+            // can still differ under one identity, and a per-page fallback to NetVips is not captured
+            // by this config-level identity — the same category of documented limitation as the
+            // auto-derived tile plan. Hashing is deliberately unconditional across every backend and
+            // output format (conservative over-invalidation: changing these settings for a
+            // Webp/Png/Jpg job or a NetVips worker still invalidates its spool), accepted for safety
+            // and simplicity.
+            .Append(config.AvifEncoder)
+            .Append('|')
+            .Append(config.AvifGpuChroma)
+            .Append('|')
             // The architecture preference order, because it decides *which weights run* for a page
             // (OnnxUpscaleEngine.SelectModelCandidates): two workers with the same models directory
             // but a different order produce different pixels. It is worker-local configuration and
@@ -162,6 +183,11 @@ public static class EngineIdentity
     /// different execution provider or runtime can shift those peaks. Two workers that share the
     /// detector file but run it differently would otherwise report under one identity and have their
     /// findings blended into a single chapter.
+    /// </para>
+    /// <para>
+    /// The encoder settings (<see cref="UpscalerConfig.AvifEncoder"/> and
+    /// <see cref="UpscalerConfig.AvifGpuChroma"/>) are deliberately excluded: the detector only
+    /// locates page breaks and does not encode an AVIF, so they cannot change its output.
     /// </para>
     /// </summary>
     /// <param name="modelsDirectory">

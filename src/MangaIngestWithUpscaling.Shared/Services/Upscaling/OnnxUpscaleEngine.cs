@@ -1,7 +1,6 @@
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.IO.Compression;
-using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -771,19 +770,11 @@ public class OnnxUpscaleEngine(
             UpscalerConfig cfg = config.Value;
             GpuBackend resolvedBackend = sessionFactory.GetEffectiveBackend();
             bool useFp16 = cfg.ResolveUseFp16(resolvedBackend);
-            string engineIdentity = ComputeEngineIdentity(cfg, resolvedBackend);
+            string engineIdentity = EngineIdentity.ForUpscaler(cfg, resolvedBackend);
             string pipelineFingerprint = spoolContext?.PipelineFingerprint
                 is { Length: > 0 } suppliedPipeline
                 ? suppliedPipeline
-                : ComputePipelineFingerprint(
-                    cfg,
-                    resolvedBackend,
-                    useFp16,
-                    engineIdentity,
-                    scale,
-                    format,
-                    quality
-                );
+                : ComputePipelineFingerprint(cfg, engineIdentity, scale, format, quality);
 
             string sourceFingerprint = spoolContext?.SourceFingerprint
                 is { Length: > 0 } suppliedSource
@@ -1352,10 +1343,11 @@ public class OnnxUpscaleEngine(
     );
 
     /// <summary>
-    /// Resolves the source archive's image entries into spool page descriptors: supported, safe
-    /// image entries in natural name order, first occurrence of a duplicate entry name winning,
-    /// with same-stem output-name collisions disambiguated exactly as the whole-CBZ and streamed
-    /// paths do.
+    /// Resolves the source archive's image entries into spool page descriptors using the shared
+    /// <see cref="ArchivePageEnumerator"/> selection/naming rules also used by the streamed manifest
+    /// path: supported, safe image entries in natural name order, first occurrence of a duplicate
+    /// entry name winning, with same-stem output-name collisions disambiguated through the shared
+    /// helper.
     /// </summary>
     private List<PlannedPage> BuildPagePlan(
         ZipArchive inArchive,
@@ -1363,44 +1355,18 @@ public class OnnxUpscaleEngine(
         string inputCbzPath
     )
     {
-        var seenNames = new HashSet<string>(StringComparer.Ordinal);
-        var imageEntries = new List<ZipArchiveEntry>();
-        foreach (ZipArchiveEntry entry in inArchive.Entries)
-        {
-            if (string.IsNullOrEmpty(entry.Name))
-            {
-                continue;
-            }
-
-            // An entry name that escapes the archive (absolute or parent-traversing) must never be
-            // written into the output.
-            if (!ArchiveEntryNameGuard.IsSafeEntryName(entry.FullName))
-            {
+        // Shared selection/order/naming with the server's streamed manifest builders; an entry name
+        // that escapes the archive (absolute or parent-traversing) must never be written into the
+        // output.
+        List<ZipArchiveEntry> ordered = ArchivePageEnumerator.SelectOrderedImageEntries(
+            inArchive,
+            entryName =>
                 logger.LogWarning(
                     "Skipping archive entry {Entry} of {InputPath}: its name could escape the output archive.",
-                    entry.FullName,
+                    entryName,
                     Path.GetFileName(inputCbzPath)
-                );
-                continue;
-            }
-
-            // First occurrence wins, matching the streamed path.
-            if (!seenNames.Add(entry.FullName))
-            {
-                continue;
-            }
-
-            if (ImageConstants.IsSupportedImageExtension(Path.GetExtension(entry.FullName)))
-            {
-                imageEntries.Add(entry);
-            }
-        }
-
-        // Natural order, not ordinal: page order is content-critical and an ordinal comparison
-        // would place "10" before "2".
-        List<ZipArchiveEntry> ordered = imageEntries
-            .OrderBy(entry => entry.FullName, NaturalEntryNameComparer.Instance)
-            .ToList();
+                )
+        );
 
         var outputNames = new HashSet<string>(StringComparer.Ordinal);
         var pages = new List<PlannedPage>(ordered.Count);
@@ -1410,19 +1376,10 @@ public class OnnxUpscaleEngine(
             // Resolve the output name per entry, preserving the entry's folder. Two entries in
             // one folder can share a stem (001.jpg + 001.png) and thus an output name; disambiguate
             // so both pages survive.
-            string outputName = Path.ChangeExtension(entry.FullName, targetExt);
-            if (!outputNames.Add(outputName))
-            {
-                string suffix = Path.GetExtension(outputName);
-                string stem = outputName[..^suffix.Length];
-                int n = 1;
-                string candidate;
-                do
-                {
-                    candidate = $"{stem}_{n++}{suffix}";
-                } while (!outputNames.Add(candidate));
-                outputName = candidate;
-            }
+            string outputName = ArchivePageEnumerator.UniqueOutputName(
+                ArchivePageEnumerator.ReplaceExtension(entry.FullName, targetExt),
+                outputNames
+            );
 
             pages.Add(
                 new PlannedPage(
@@ -1698,19 +1655,8 @@ public class OnnxUpscaleEngine(
         return budget >= estimatedBytes;
     }
 
-    private string ComputeEngineIdentity(UpscalerConfig cfg, GpuBackend resolvedBackend)
-    {
-        var material = new StringBuilder("local-engine|v1|");
-        material.Append(EngineIdentity.ForUpscaler(cfg, resolvedBackend));
-        material.Append("|avifEncoder=").Append(cfg.AvifEncoder);
-        material.Append("|avifGpuChroma=").Append(cfg.AvifGpuChroma);
-        return Sha256Hex(material.ToString());
-    }
-
     private static string ComputePipelineFingerprint(
         UpscalerConfig cfg,
-        GpuBackend resolvedBackend,
-        bool useFp16,
         string engineIdentity,
         int scale,
         CompressionFormat format,
@@ -1727,70 +1673,17 @@ public class OnnxUpscaleEngine(
             .Append("quality=")
             .Append(quality?.ToString(CultureInfo.InvariantCulture) ?? "default")
             .Append('|');
+        // Preprocessing is deliberately separate from the engine identity: the local whole-CBZ path
+        // owns preprocessing while the worker engine identity excludes server-owned preprocessing.
         material
             .Append("preprocessing=")
-            .Append(PreprocessingFingerprint(preprocessing))
+            .Append(ImagePreprocessingFingerprint.Compute(preprocessing))
             .Append('|');
-        material.Append("backend=").Append(resolvedBackend).Append('|');
-        material.Append("useFp16=").Append(useFp16).Append('|');
-        material
-            .Append("tileSize=")
-            .Append(cfg.TileSize.ToString(CultureInfo.InvariantCulture))
-            .Append('|');
-        material
-            .Append("architectures=")
-            .Append(
-                string.Join(
-                    ',',
-                    ModelArchitecturePreference.Resolve(cfg.PreferredModelArchitectures)
-                )
-            )
-            .Append('|');
-        material
-            .Append("memoryBudget=")
-            .Append(cfg.ResolvedMemoryBudgetBytes.ToString(CultureInfo.InvariantCulture))
-            .Append('|');
-        material.Append("avifEncoder=").Append(cfg.AvifEncoder).Append('|');
-        material.Append("avifGpuChroma=").Append(cfg.AvifGpuChroma).Append('|');
-        material.Append("models=").Append(cfg.ResolvedModelsDirectory).Append('|');
-        material.Append("assembly=").Append(EngineAssemblyInformationalVersion()).Append('|');
+        // Everything engine-specific (backend, precision, tiling, architectures, memory budget,
+        // AVIF encoder/chroma, models/build/runtime and CudaPreferNhwc) comes from the canonical
+        // engine identity so these inputs cannot drift from what a worker hashes.
         material.Append("engineIdentity=").Append(engineIdentity);
         return Sha256Hex(material.ToString());
-    }
-
-    private static string PreprocessingFingerprint(ImagePreprocessingOptions options)
-    {
-        var material = new StringBuilder();
-        material
-            .Append(
-                options.MaxDimension is null or 0
-                    ? "-"
-                    : options.MaxDimension.Value.ToString(CultureInfo.InvariantCulture)
-            )
-            .Append('|')
-            .Append(options.EnableSmartDownscale)
-            .Append('|');
-        if (options.EnableSmartDownscale)
-        {
-            material
-                .Append(options.SmartDownscaleThreshold.ToString("R", CultureInfo.InvariantCulture))
-                .Append('|')
-                .Append(options.SmartDownscaleFactor.ToString("R", CultureInfo.InvariantCulture))
-                .Append('|');
-        }
-
-        foreach (ImageFormatConversionRule rule in options.FormatConversionRules ?? [])
-        {
-            material
-                .Append(rule.FromFormat)
-                .Append('>')
-                .Append(rule.ToFormat)
-                .Append('@')
-                .Append(rule.Quality?.ToString(CultureInfo.InvariantCulture) ?? "-")
-                .Append(',');
-        }
-
-        return material.ToString();
     }
 
     private static string ComputeSpoolIdentity(
@@ -1814,13 +1707,6 @@ public class OnnxUpscaleEngine(
         material.Append("pages=").Append(pageCount.ToString(CultureInfo.InvariantCulture));
         return Sha256Hex(material.ToString());
     }
-
-    private static string EngineAssemblyInformationalVersion() =>
-        typeof(OnnxUpscaleEngine)
-            .Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()
-            ?.InformationalVersion
-        ?? typeof(OnnxUpscaleEngine).Assembly.GetName().Version?.ToString()
-        ?? "unknown";
 
     private static string NormalizeSpoolPath(string path)
     {

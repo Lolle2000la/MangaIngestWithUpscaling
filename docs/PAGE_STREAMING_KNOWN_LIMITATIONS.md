@@ -204,6 +204,13 @@ The page-streaming design itself is described in [REMOTE_WORKER.md](REMOTE_WORKE
   the header says one band / Bw / Grey16; anything else is low-confidence and stays a singleton).
   The key and order are built with the same `PagePlanBuilder`/`PagePlanTracker` and
   `ProvisionalModelHintResolver` as the local engine, so equal metadata/context produce equal keys.
+  The worker plan context uses the resolved backend (`IOnnxSessionFactory.GetEffectiveBackend()`)
+  and `ResolveUseFp16(resolvedBackend)` exactly like the local planner when the injected session
+  factory is available (production registers/injects `IOnnxSessionFactory`), and the canonical
+  extension token from `MangaJaNaiWorkerClient.ToExtension` (e.g. `.webp`, not the enum name
+  `Webp`), so equal backend/precision/format produce equal plan keys on both paths. Without a
+  factory (used only in tests) it falls back to the configured backend and `UseFp16 ?? false`
+  without probing host GPU/Vulkan capability.
   `PageGrouping=false`, `PageLookahead=1`, or an old server that does not advertise durable spool
   support (manifest `DurableSpool` flag or negotiated capability) keeps the legacy single `GetPages`
   stream in manifest order. There is no server-issued scheduling control plane; a failure or
@@ -363,10 +370,24 @@ Done:
 7. **Typed engine identity + one profile mapper.** Assessed and left as-is. The profile is mapped in
    two places (`ToProtoProfile` on the server, `GetProfileFromResponse` on the worker), but they are
    inverses that *fail loudly* on divergence — the server maps an unknown enum to `Unspecified` and
-   the worker throws on `Unspecified` — so the "must agree" hazard is limited. Sharing the protobuf
-   types in `MangaIngestWithUpscaling.Shared` would work (compile the proto once with
-   `GrpcServices="Both"`, which pulls the ASP.NET Core gRPC server stack into Shared and moves the
-   generated types across assemblies), but it would also *remove* a property the integration tests
-   currently rely on: the server and client types are generated independently and exercised against
-   each other (`remote::` aliases), which is a real wire-compatibility guard. A typed identity value
-   object would be a modest readability win at broad churn. Not worth the coupling here.
+   the worker throws on `Unspecified` — so the "must agree" hazard is limited. A contract test
+   (`UpscalerProfileWireMappingTests`) now drives the server mapper through real protobuf bytes into
+   the worker mapper for every format, scale and method; the mappers remain intentionally separate
+   because their generated protobuf types live in separate assemblies (sharing them would need
+   compiling the proto once with `GrpcServices="Both"`, pulling the ASP.NET Core gRPC server stack
+   into Shared and removing the cross-assembly wire-compatibility guard the integration tests
+   rely on). A typed identity value object would be a modest readability win at broad churn. Not
+   worth the coupling here.
+8. **Shared preprocessing fingerprint and JSON contract.** The preprocessing fingerprint material
+   moved into `ImagePreprocessingFingerprint` (used by both the server streamed manifest identity and
+   the local whole-CBZ pipeline) and `SharedJsonContext` now owns `ImagePreprocessingOptions` for
+   both server serialization and worker deserialization (`WorkerJsonContext` removed). A non-empty
+   malformed `preprocessing_json` now fails the task loudly instead of silently preprocessing under
+   the worker's own config; an empty/missing field still falls back for legacy servers.
+9. **Shared archive page selection and output naming.** `ArchivePageEnumerator` owns the
+   supported/safe/unique/natural-order entry selection, folder-preserving extension replacement and
+   `stem_1.ext` collision disambiguation used by the server's upscale/detection manifests and the
+   local whole-CBZ planner. Repair keeps its own flat-stem, case-insensitive semantics.
+
+The timeout floor and failure classifications remain deliberately separate; they were not unified
+here.

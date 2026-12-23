@@ -306,7 +306,8 @@ public partial class UpscalingDistributionService
             // The server owns the preprocessing settings; send them so the streamed chapter is
             // preprocessed with the operator's intent rather than the worker's own config.
             PreprocessingJson = JsonSerializer.Serialize(
-                ImagePreprocessingOptions.FromConfig(_upscalerConfig)
+                ImagePreprocessingOptions.FromConfig(_upscalerConfig),
+                SharedJsonContext.Default.ImagePreprocessingOptions
             ),
             // The worker echoes the attempt id back on uploads so a page produced against a
             // superseded attempt is rejected instead of being committed into the current one.
@@ -2856,7 +2857,7 @@ public partial class UpscalingDistributionService
     private static TaskType ToProtoTaskType(PageContextKind kind) =>
         kind == PageContextKind.Detect ? TaskType.SplitDetection : TaskType.Upscale;
 
-    private static UpscalerProfile ToProtoProfile(SharedUpscalerProfile profile) =>
+    internal static UpscalerProfile ToProtoProfile(SharedUpscalerProfile profile) =>
         new()
         {
             Name = profile.Name,

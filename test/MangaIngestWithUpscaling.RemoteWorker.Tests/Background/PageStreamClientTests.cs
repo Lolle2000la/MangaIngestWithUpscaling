@@ -5,7 +5,6 @@ using Google.Protobuf;
 using Grpc.Core;
 using MangaIngestWithUpscaling.Api.Upscaling;
 using MangaIngestWithUpscaling.RemoteWorker.Background;
-using MangaIngestWithUpscaling.RemoteWorker.Configuration;
 using MangaIngestWithUpscaling.Shared.Configuration;
 using MangaIngestWithUpscaling.Shared.Constants;
 using MangaIngestWithUpscaling.Shared.Data.Analysis;
@@ -143,7 +142,7 @@ public class PageStreamClientTests
             {
                 PreprocessingJson = JsonSerializer.Serialize(
                     new ImagePreprocessingOptions { MaxDimension = 1234 },
-                    WorkerJsonContext.Default.ImagePreprocessingOptions
+                    SharedJsonContext.Default.ImagePreprocessingOptions
                 ),
             };
             var client = server.CreateClient();
@@ -163,6 +162,109 @@ public class PageStreamClientTests
                     Arg.Is<ImagePreprocessingOptions>(o => o.MaxDimension == 1234),
                     Arg.Any<CancellationToken>()
                 );
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RunAsync_RoundTripsFullServerPreprocessingOptions()
+    {
+        // The server serializes through SharedJsonContext and the worker deserializes through the
+        // same source-generated contract; conversions and smart downscale must survive intact.
+        string directory = Directory.CreateTempSubdirectory("page_stream_preprocess_full").FullName;
+        try
+        {
+            string source = CreateSourceCbz(directory);
+            string destination = Path.Combine(directory, "out.cbz");
+            var options = new ImagePreprocessingOptions
+            {
+                MaxDimension = 1234,
+                EnableSmartDownscale = true,
+                SmartDownscaleThreshold = 22.5,
+                SmartDownscaleFactor = 0.5,
+                FormatConversionRules =
+                [
+                    new ImageFormatConversionRule
+                    {
+                        FromFormat = ".png",
+                        ToFormat = ".webp",
+                        Quality = 88,
+                    },
+                ],
+            };
+            var server = new FakePageServer(source, destination)
+            {
+                PreprocessingJson = JsonSerializer.Serialize(
+                    options,
+                    SharedJsonContext.Default.ImagePreprocessingOptions
+                ),
+            };
+            var client = server.CreateClient();
+            var resize = Substitute.For<IImageResizeService>();
+            var sut = CreateClient(
+                new FakeWorkerClient(),
+                CreateScopeFactory(resize),
+                new UpscalerConfig { ImageFormatConversionRules = [] }
+            );
+
+            await sut.RunAsync(client, 1, Profile, TestContext.Current.CancellationToken);
+
+            await resize
+                .Received(server.Pages.Count)
+                .PreprocessImageInPlaceWithMetadataAsync(
+                    Arg.Any<string>(),
+                    Arg.Is<ImagePreprocessingOptions>(o =>
+                        o.MaxDimension == 1234
+                        && o.EnableSmartDownscale
+                        && o.SmartDownscaleThreshold == 22.5
+                        && o.SmartDownscaleFactor == 0.5
+                        && o.FormatConversionRules.Count == 1
+                        && o.FormatConversionRules[0].FromFormat == ".png"
+                        && o.FormatConversionRules[0].ToFormat == ".webp"
+                        && o.FormatConversionRules[0].Quality == 88
+                    ),
+                    Arg.Any<CancellationToken>()
+                );
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RunAsync_MalformedPreprocessingJson_FailsInsteadOfUsingWorkerConfig()
+    {
+        // A non-empty payload that cannot be parsed must not silently fall back to the worker's own
+        // preprocessing: the server hashed its options into the chapter identity, so preprocessing
+        // under different options would produce pages it did not describe.
+        string directory = Directory.CreateTempSubdirectory("page_stream_preprocess_bad").FullName;
+        try
+        {
+            string source = CreateSourceCbz(directory);
+            string destination = Path.Combine(directory, "out.cbz");
+            var server = new FakePageServer(source, destination)
+            {
+                PreprocessingJson = "{ not valid json",
+            };
+            var client = server.CreateClient();
+            var resize = Substitute.For<IImageResizeService>();
+            var sut = CreateClient(
+                new FakeWorkerClient(),
+                CreateScopeFactory(resize),
+                new UpscalerConfig { ImageFormatConversionRules = [] }
+            );
+
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                sut.RunAsync(client, 1, Profile, TestContext.Current.CancellationToken)
+            );
+
+            Assert.Empty(resize.ReceivedCalls());
         }
         finally
         {
