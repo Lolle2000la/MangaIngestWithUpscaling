@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Linq;
+using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using AngleSharp.Dom;
@@ -1053,6 +1054,553 @@ public class MangasRenameTests : BunitContext
 
         Assert.False(_dbContext.ChangeTracker.HasChanges());
     }
+
+    [Fact]
+    public async Task Mangas_RowEditCancelQueued_SameRowReEditAndCancelLeavesTrackerClean()
+    {
+        await SeedMangaAsync(shouldUpscale: false);
+
+        IRenderedComponent<Mangas> component = RenderMangas();
+        await OpenRowEditorAsync(component, "Old Title");
+        await component.InvokeAsync(() =>
+            component
+                .FindComponents<MudTextField<string>>()
+                .Last()
+                .Instance.ValueChanged.InvokeAsync("New Title")
+        );
+        await component.InvokeAsync(() =>
+            component
+                .FindComponents<MudCheckBox<bool?>>()
+                .Last()
+                .Instance.ValueChanged.InvokeAsync(true)
+        );
+
+        CancellationToken ct = Xunit.TestContext.Current.CancellationToken;
+        CircuitDbContextGate gate = Services.GetRequiredService<CircuitDbContextGate>();
+        (Task holder, TaskCompletionSource<bool> releaseGate) = await HoldGateAsync(gate, ct);
+        try
+        {
+            IElement? firstCancelButton = FindCancelEditButton(component);
+            Assert.NotNull(firstCancelButton);
+            await component.InvokeAsync(() => firstCancelButton!.Click(new MouseEventArgs()));
+
+            // The restore is queued behind the held gate, so the row still shows the
+            // cancelled edit's values.
+            Manga tracked = _dbContext.MangaSeries.Local.Single(m => m.Id == 1);
+            Assert.Equal("New Title", tracked.PrimaryTitle);
+
+            // Re-open the same row while the restore is still queued, change the editor, then
+            // cancel this second session before the first restore can run.
+            await OpenRowEditorAsync(component, "New Title");
+            await component.InvokeAsync(() =>
+                component
+                    .FindComponents<MudTextField<string>>()
+                    .Last()
+                    .Instance.ValueChanged.InvokeAsync("Third Title")
+            );
+            IElement? secondCancelButton = FindCancelEditButton(component);
+            Assert.NotNull(secondCancelButton);
+            await component.InvokeAsync(() => secondCancelButton!.Click(new MouseEventArgs()));
+        }
+        finally
+        {
+            releaseGate.TrySetResult(true);
+        }
+
+        await holder.WaitAsync(TimeSpan.FromSeconds(10), ct);
+        component.WaitForAssertion(
+            () =>
+            {
+                Manga tracked = _dbContext.MangaSeries.Local.Single(m => m.Id == 1);
+                Assert.Equal("Old Title", tracked.PrimaryTitle);
+                Assert.False(tracked.ShouldUpscale);
+                Assert.False(_dbContext.ChangeTracker.HasChanges());
+                Assert.Contains(component.FindAll("td"), td =>
+                    td.TextContent.Contains("Old Title")
+                );
+            },
+            TimeSpan.FromSeconds(10)
+        );
+
+        await using ApplicationDbContext verify = _testDb.CreateContext();
+        Manga persisted = await verify.MangaSeries.AsNoTracking().SingleAsync(m => m.Id == 1, ct);
+        Assert.Equal("Old Title", persisted.PrimaryTitle);
+        Assert.False(persisted.ShouldUpscale);
+    }
+
+    [Fact]
+    public async Task Mangas_RowEditCancelQueued_SameRowReEditKeepsNewEditsUntilCancel()
+    {
+        await SeedMangaAsync(shouldUpscale: false);
+
+        IRenderedComponent<Mangas> component = RenderMangas();
+        await OpenRowEditorAsync(component, "Old Title");
+        await component.InvokeAsync(() =>
+            component
+                .FindComponents<MudTextField<string>>()
+                .Last()
+                .Instance.ValueChanged.InvokeAsync("New Title")
+        );
+        await component.InvokeAsync(() =>
+            component
+                .FindComponents<MudCheckBox<bool?>>()
+                .Last()
+                .Instance.ValueChanged.InvokeAsync(true)
+        );
+
+        CancellationToken ct = Xunit.TestContext.Current.CancellationToken;
+        CircuitDbContextGate gate = Services.GetRequiredService<CircuitDbContextGate>();
+        (Task holder, TaskCompletionSource<bool> releaseGate) = await HoldGateAsync(gate, ct);
+        try
+        {
+            IElement? firstCancelButton = FindCancelEditButton(component);
+            Assert.NotNull(firstCancelButton);
+            await component.InvokeAsync(() => firstCancelButton!.Click(new MouseEventArgs()));
+
+            await OpenRowEditorAsync(component, "New Title");
+            await component.InvokeAsync(() =>
+                component
+                    .FindComponents<MudTextField<string>>()
+                    .Last()
+                    .Instance.ValueChanged.InvokeAsync("Third Title")
+            );
+        }
+        finally
+        {
+            releaseGate.TrySetResult(true);
+        }
+
+        await holder.WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+        // The queued restore must not overwrite the field the newer editor changed, while restoring
+        // the newer editor's untouched field from the cancelled edit's baseline.
+        component.WaitForAssertion(
+            () =>
+            {
+                Manga tracked = _dbContext.MangaSeries.Local.Single(m => m.Id == 1);
+                Assert.Equal("Third Title", tracked.PrimaryTitle);
+                Assert.False(tracked.ShouldUpscale);
+                Assert.True(_dbContext.Entry(tracked).Property(m => m.PrimaryTitle).IsModified);
+                Assert.False(_dbContext.Entry(tracked).Property(m => m.ShouldUpscale).IsModified);
+            },
+            TimeSpan.FromSeconds(10)
+        );
+
+        IElement? secondCancelButton = FindCancelEditButton(component);
+        Assert.NotNull(secondCancelButton);
+        await component.InvokeAsync(() => secondCancelButton!.Click(new MouseEventArgs()));
+
+        component.WaitForAssertion(
+            () =>
+            {
+                Manga tracked = _dbContext.MangaSeries.Local.Single(m => m.Id == 1);
+                Assert.Equal("Old Title", tracked.PrimaryTitle);
+                Assert.False(tracked.ShouldUpscale);
+                Assert.False(_dbContext.ChangeTracker.HasChanges());
+            },
+            TimeSpan.FromSeconds(10)
+        );
+    }
+
+    [Fact]
+    public async Task Mangas_RowRename_PreflightThrowsAfterSameRowReEdit_ReconcilesReplacedSession()
+    {
+        await SeedMangaAsync(shouldUpscale: false);
+
+        var promptStarted = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var promptRelease = new TaskCompletionSource<RenameResult?>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        _metadataChanger
+            .ResolveTitleCollisionAsync(
+                Arg.Any<int>(),
+                Arg.Any<string>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(call =>
+            {
+                promptStarted.TrySetResult(true);
+                return promptRelease.Task;
+            });
+
+        IRenderedComponent<Mangas> component = RenderMangas();
+        try
+        {
+            await BeginRenameAsync(component, "New Title", toggleShouldUpscaleTo: true);
+            await promptStarted.Task.WaitAsync(
+                TimeSpan.FromSeconds(10),
+                Xunit.TestContext.Current.CancellationToken
+            );
+
+            // Start a newer edit on the same row while the first commit is still awaiting its
+            // preflight prompt, then fail that preflight.
+            await OpenRowEditorAsync(component, "New Title");
+            promptRelease.TrySetException(new InvalidOperationException("preflight boom"));
+
+            component.WaitForAssertion(
+                () =>
+                {
+                    _snackbar.Received(1).Add("Error: preflight boom", Severity.Error);
+                    Manga tracked = _dbContext.MangaSeries.Local.Single(m => m.Id == 1);
+                    Assert.Equal("Old Title", tracked.PrimaryTitle);
+                    Assert.False(tracked.ShouldUpscale);
+                    Assert.False(_dbContext.ChangeTracker.HasChanges());
+                },
+                TimeSpan.FromSeconds(10)
+            );
+        }
+        finally
+        {
+            if (!promptRelease.Task.IsCompleted)
+            {
+                promptRelease.TrySetException(
+                    new InvalidOperationException("test teardown preflight failure")
+                );
+            }
+        }
+
+        await using ApplicationDbContext verify = _testDb.CreateContext();
+        Manga persisted = await verify
+            .MangaSeries.AsNoTracking()
+            .SingleAsync(m => m.Id == 1, CancellationToken.None);
+        Assert.Equal("Old Title", persisted.PrimaryTitle);
+        Assert.False(persisted.ShouldUpscale);
+    }
+
+    [Fact]
+    public async Task Mangas_RowRename_PreCommitFailure_PreservesPendingAlternativeTitleEdits()
+    {
+        await SeedMangaAsync(shouldUpscale: false);
+        _dbContext.MangaAlternativeTitles.Add(
+            new MangaAlternativeTitle { MangaId = 1, Title = "Existing Alt" }
+        );
+        await _dbContext.SaveChangesAsync(CancellationToken.None);
+        _dbContext.ChangeTracker.Clear();
+
+        CancellationToken ct = Xunit.TestContext.Current.CancellationToken;
+        Manga tracked = await _dbContext
+            .MangaSeries.Include(m => m.OtherTitles)
+            .SingleAsync(m => m.Id == 1, ct);
+        MangaAlternativeTitle toDelete = tracked.OtherTitles.Single(t => t.Title == "Existing Alt");
+        tracked.OtherTitles.Remove(toDelete);
+        var draft = new MangaAlternativeTitle
+        {
+            Title = "Unsaved Draft",
+            Manga = tracked,
+            MangaId = tracked.Id,
+        };
+        tracked.OtherTitles.Add(draft);
+        _dbContext.ChangeTracker.DetectChanges();
+        Assert.Equal(EntityState.Deleted, _dbContext.Entry(toDelete).State);
+        Assert.Equal(EntityState.Added, _dbContext.Entry(draft).State);
+
+        _metadataChanger
+            .ResolveTitleCollisionAsync(
+                Arg.Any<int>(),
+                Arg.Any<string>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(call =>
+                Task.FromException<RenameResult?>(new InvalidOperationException("preflight boom"))
+            );
+
+        IRenderedComponent<Mangas> component = RenderMangas();
+        await BeginRenameAsync(component, "New Title", toggleShouldUpscaleTo: true);
+
+        component.WaitForAssertion(
+            () =>
+            {
+                _snackbar.Received(1).Add("Error: preflight boom", Severity.Error);
+                Assert.Equal("Old Title", tracked.PrimaryTitle);
+                Assert.False(tracked.ShouldUpscale);
+                Assert.Equal(EntityState.Unchanged, _dbContext.Entry(tracked).State);
+            },
+            TimeSpan.FromSeconds(10)
+        );
+
+        // The failed row rename did not touch the title transaction, so pending alternative-title
+        // drafts and deletions on the shared context survive intact.
+        Assert.Contains(draft, tracked.OtherTitles);
+        Assert.Equal(EntityState.Added, _dbContext.Entry(draft).State);
+        Assert.DoesNotContain(toDelete, tracked.OtherTitles);
+        Assert.Equal(EntityState.Deleted, _dbContext.Entry(toDelete).State);
+        Assert.False(_dbContext.Entry(tracked).Property(m => m.PrimaryTitle).IsModified);
+        Assert.False(_dbContext.Entry(tracked).Property(m => m.ShouldUpscale).IsModified);
+
+        await using ApplicationDbContext verify = _testDb.CreateContext();
+        List<string> persistedTitles = await verify
+            .MangaAlternativeTitles.AsNoTracking()
+            .Where(t => t.MangaId == 1)
+            .Select(t => t.Title)
+            .ToListAsync(ct);
+        Assert.Equal(["Existing Alt"], persistedTitles);
+    }
+
+    [Fact]
+    public async Task Mangas_RowRename_PostCommitFailure_ReconcilesCommittedAlternativeTitlesAndKeepsDraft()
+    {
+        await SeedMangaAsync(shouldUpscale: false);
+        await SeedChapterAsync();
+        _dbContext.ChangeTracker.Clear();
+
+        CancellationToken ct = Xunit.TestContext.Current.CancellationToken;
+        Manga tracked = await _dbContext
+            .MangaSeries.Include(m => m.OtherTitles)
+            .SingleAsync(m => m.Id == 1, ct);
+        var draft = new MangaAlternativeTitle
+        {
+            Title = "Unsaved Draft",
+            Manga = tracked,
+            MangaId = tracked.Id,
+        };
+        tracked.OtherTitles.Add(draft);
+        _dbContext.ChangeTracker.DetectChanges();
+        Assert.Equal(EntityState.Added, _dbContext.Entry(draft).State);
+
+        StubPostCommitFailure(new OperationCanceledException("post-commit cancellation"));
+
+        IRenderedComponent<Mangas> component = RenderMangas();
+        await BeginRenameAsync(component, "New Title", toggleShouldUpscaleTo: true);
+
+        component.WaitForAssertion(
+            () =>
+            {
+                _snackbar.Received(1).Add("Rename cancelled", Severity.Warning);
+                Assert.Equal("New Title", tracked.PrimaryTitle);
+                Assert.False(tracked.ShouldUpscale);
+                Assert.False(_dbContext.Entry(tracked).Property(m => m.PrimaryTitle).IsModified);
+                Assert.False(_dbContext.Entry(tracked).Property(m => m.ShouldUpscale).IsModified);
+            },
+            TimeSpan.FromSeconds(10)
+        );
+
+        Assert.Contains(draft, tracked.OtherTitles);
+        Assert.Equal(EntityState.Added, _dbContext.Entry(draft).State);
+        MangaAlternativeTitle committedOldTitle = tracked.OtherTitles.Single(t =>
+            t.Title == "Old Title"
+        );
+        Assert.Equal(EntityState.Unchanged, _dbContext.Entry(committedOldTitle).State);
+        Assert.False(_dbContext.Entry(committedOldTitle).Property(t => t.Title).IsModified);
+        Assert.Equal(EntityState.Unchanged, _dbContext.Entry(tracked).State);
+    }
+
+    [Fact]
+    public async Task Mangas_RowRename_RowDeletedDuringOperation_DetachesTrackedRowAndSelection()
+    {
+        await SeedMangaAsync(shouldUpscale: false);
+
+        async Task<RenameResult> DeleteRowThenThrowAsync()
+        {
+            await Task.Run(async () =>
+            {
+                await using ApplicationDbContext backend = _testDb.CreateContext();
+                Manga? persisted = await backend.MangaSeries.SingleOrDefaultAsync(
+                    m => m.Id == 1,
+                    CancellationToken.None
+                );
+                if (persisted is not null)
+                {
+                    backend.MangaSeries.Remove(persisted);
+                    await backend.SaveChangesAsync(CancellationToken.None);
+                }
+            });
+            throw new InvalidOperationException("row deleted during rename");
+        }
+
+        _metadataChanger
+            .ChangeMangaTitle(
+                Arg.Any<Manga>(),
+                Arg.Any<string>(),
+                Arg.Any<bool>(),
+                Arg.Any<CancellationToken>(),
+                Arg.Any<IProgress<MangaRenameProgress>>()
+            )
+            .Returns(_ => DeleteRowThenThrowAsync());
+
+        IRenderedComponent<Mangas> component = RenderMangas();
+        component.WaitForAssertion(
+            () =>
+            {
+                var selected =
+                    (HashSet<Manga>)GetPrivateField(component.Instance, "selectedMangas");
+                selected.Add(_dbContext.MangaSeries.Local.Single(m => m.Id == 1));
+            },
+            TimeSpan.FromSeconds(10)
+        );
+
+        await BeginRenameAsync(component, "New Title", toggleShouldUpscaleTo: true);
+
+        component.WaitForAssertion(
+            () =>
+            {
+                _snackbar.Received(1).Add("Error: row deleted during rename", Severity.Error);
+                Assert.DoesNotContain(_dbContext.MangaSeries.Local, m => m.Id == 1);
+                Assert.False(_dbContext.ChangeTracker.HasChanges());
+                Assert.DoesNotContain(component.FindAll("td"), td =>
+                    td.TextContent.Contains("Old Title") || td.TextContent.Contains("New Title")
+                );
+                var selected =
+                    (HashSet<Manga>)GetPrivateField(component.Instance, "selectedMangas");
+                Assert.DoesNotContain(selected, m => m.Id == 1);
+            },
+            TimeSpan.FromSeconds(10)
+        );
+
+        await using ApplicationDbContext verify = _testDb.CreateContext();
+        Assert.Null(
+            await verify
+                .MangaSeries.AsNoTracking()
+                .SingleOrDefaultAsync(m => m.Id == 1, CancellationToken.None)
+        );
+    }
+
+    [Fact]
+    public async Task Mangas_RowRename_PostCommitFailure_RefreshesExternallyModifiedScalars()
+    {
+        await SeedMangaAsync(shouldUpscale: false);
+
+        async Task<RenameResult> ModifyScalarsThenThrowAsync()
+        {
+            await Task.Run(async () =>
+            {
+                await using ApplicationDbContext backend = _testDb.CreateContext();
+                Manga persisted = await backend.MangaSeries.SingleAsync(
+                    m => m.Id == 1,
+                    CancellationToken.None
+                );
+                persisted.ShouldUpscale = true;
+                persisted.Author = "External Author";
+                await backend.SaveChangesAsync(CancellationToken.None);
+            });
+            throw new InvalidOperationException("external edit failure");
+        }
+
+        _metadataChanger
+            .ChangeMangaTitle(
+                Arg.Any<Manga>(),
+                Arg.Any<string>(),
+                Arg.Any<bool>(),
+                Arg.Any<CancellationToken>(),
+                Arg.Any<IProgress<MangaRenameProgress>>()
+            )
+            .Returns(_ => ModifyScalarsThenThrowAsync());
+
+        IRenderedComponent<Mangas> component = RenderMangas();
+        await BeginRenameAsync(component, "New Title", toggleShouldUpscaleTo: true);
+
+        component.WaitForAssertion(
+            () =>
+            {
+                _snackbar.Received(1).Add("Error: external edit failure", Severity.Error);
+                Manga tracked = _dbContext.MangaSeries.Local.Single(m => m.Id == 1);
+                Assert.Equal("Old Title", tracked.PrimaryTitle);
+                Assert.True(tracked.ShouldUpscale);
+                Assert.Equal("External Author", tracked.Author);
+                Assert.False(_dbContext.ChangeTracker.HasChanges());
+                Assert.Contains(component.FindAll("td"), td => td.TextContent.Trim() == "True");
+            },
+            TimeSpan.FromSeconds(10)
+        );
+
+        await using ApplicationDbContext verify = _testDb.CreateContext();
+        Manga persisted = await verify
+            .MangaSeries.AsNoTracking()
+            .SingleAsync(m => m.Id == 1, CancellationToken.None);
+        Assert.Equal("Old Title", persisted.PrimaryTitle);
+        Assert.True(persisted.ShouldUpscale);
+        Assert.Equal("External Author", persisted.Author);
+    }
+
+    [Fact]
+    public async Task Mangas_RowRename_PostCommitTitleWithRolledBackChapter_ReconcilesPersistedChapter()
+    {
+        await SeedMangaAsync(shouldUpscale: false);
+        await SeedChapterAsync();
+
+        async Task<RenameResult> CommitTitleOnlyThenThrowAsync(string newTitle)
+        {
+            await Task.Run(async () =>
+            {
+                await using ApplicationDbContext backend = _testDb.CreateContext();
+                Manga persisted = await backend
+                    .MangaSeries.Include(m => m.OtherTitles)
+                    .SingleAsync(m => m.Id == 1, CancellationToken.None);
+                persisted.ChangePrimaryTitle(newTitle, true);
+                await backend.SaveChangesAsync(CancellationToken.None);
+            });
+            throw new OperationCanceledException("chapter phase rolled back");
+        }
+
+        _metadataChanger
+            .ChangeMangaTitle(
+                Arg.Any<Manga>(),
+                Arg.Any<string>(),
+                Arg.Any<bool>(),
+                Arg.Any<CancellationToken>(),
+                Arg.Any<IProgress<MangaRenameProgress>>()
+            )
+            .Returns(call => CommitTitleOnlyThenThrowAsync(call.ArgAt<string>(1)));
+
+        IRenderedComponent<Mangas> component = RenderMangas();
+        await BeginRenameAsync(component, "New Title", toggleShouldUpscaleTo: true);
+
+        component.WaitForAssertion(
+            () =>
+            {
+                _snackbar.Received(1).Add("Rename cancelled", Severity.Warning);
+                Manga tracked = _dbContext.MangaSeries.Local.Single(m => m.Id == 1);
+                Assert.Equal("New Title", tracked.PrimaryTitle);
+                Assert.False(tracked.ShouldUpscale);
+                Chapter trackedChapter = _dbContext.Chapters.Local.Single(c => c.Id == 1);
+                Assert.Equal("Old Title/Chapter 1.cbz", trackedChapter.RelativePath);
+                Assert.False(_dbContext.ChangeTracker.HasChanges());
+                Assert.Contains(component.FindAll("td"), td =>
+                    td.TextContent.Contains("New Title")
+                );
+            },
+            TimeSpan.FromSeconds(10)
+        );
+
+        await using ApplicationDbContext verify = _testDb.CreateContext();
+        Chapter persistedChapter = await verify
+            .Chapters.AsNoTracking()
+            .SingleAsync(c => c.Id == 1, CancellationToken.None);
+        Assert.Equal("Old Title/Chapter 1.cbz", persistedChapter.RelativePath);
+    }
+
+    private static async Task<(Task Holder, TaskCompletionSource<bool> Release)> HoldGateAsync(
+        CircuitDbContextGate gate,
+        CancellationToken ct
+    )
+    {
+        var gateHeld = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var releaseGate = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        Task holder = Task.Run(
+            async () =>
+            {
+                await gate.RunAsync(async () =>
+                {
+                    gateHeld.TrySetResult(true);
+                    await releaseGate.Task;
+                });
+            },
+            ct
+        );
+        await gateHeld.Task.WaitAsync(TimeSpan.FromSeconds(10), ct);
+        return (holder, releaseGate);
+    }
+
+    private static object GetPrivateField(object target, string name) =>
+        target
+            .GetType()
+            .GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(target)!;
 
     protected override async ValueTask DisposeAsyncCore()
     {
