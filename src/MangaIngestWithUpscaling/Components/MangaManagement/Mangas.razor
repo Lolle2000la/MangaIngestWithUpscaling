@@ -524,10 +524,28 @@
 
     private async Task OnCommitEdit(object m)
     {
+        Manga manga = (Manga)m;
+        RenameResult? collisionResolution = null;
+        if (
+            !_isProcessing
+            && mangaBeforeEdit != null
+            && manga.PrimaryTitle != mangaBeforeEdit.PrimaryTitle
+        )
+        {
+            // Resolve the title-collision prompt before taking the circuit-wide gate: awaiting the
+            // user while holding it would block every other gated operation on the circuit. The
+            // service revalidates the title inside the gate before applying the rename.
+            collisionResolution = await MangaMetadataChanger.ResolveTitleCollisionAsync(
+                manga.Id,
+                manga.PrimaryTitle.Trim(),
+                CancellationToken.None
+            );
+        }
+
         bool reload = false;
         await _dbGate.RunAsync(async () =>
         {
-            reload = await OnCommitEditCore(m);
+            reload = await OnCommitEditCore(m, collisionResolution);
         });
 
         if (!reload)
@@ -546,7 +564,7 @@
         catch (InvalidOperationException) { }
     }
 
-    private async Task<bool> OnCommitEditCore(object m)
+    private async Task<bool> OnCommitEditCore(object m, RenameResult? collisionResolution)
     {
         if (_isProcessing) return false;
         _isProcessing = true;
@@ -562,6 +580,26 @@
                 await DbContext.Entry(manga).Collection(x => x.OtherTitles).LoadAsync();
                 var newTitle = manga.PrimaryTitle.Trim();
                 manga.PrimaryTitle = mangaBeforeEdit.PrimaryTitle;
+
+                if (collisionResolution is not null)
+                {
+                    // Restoring the row's pre-edit title leaves the tracked property marked
+                    // modified even when its value matches the original; clear the pending edit
+                    // so a later unrelated save cannot persist it.
+                    DbContext.Entry(manga).Property(m => m.PrimaryTitle).IsModified = false;
+
+                    switch (collisionResolution)
+                    {
+                        case RenameResult.Merged:
+                            Snackbar.Add(Loc["Rename_Merged"], Severity.Info);
+                            break;
+                        case RenameResult.Cancelled:
+                            Snackbar.Add(RenameLoc["Rename_Cancelled"], Severity.Warning);
+                            break;
+                    }
+
+                    return true;
+                }
 
                 Rename.BeginRename(string.Format(RenameLoc["Rename_Started"], newTitle));
                 // Render the progress bar, status and cancel button before awaiting the changer:

@@ -2344,10 +2344,11 @@
     private void ViewSplits(Chapter chapter)
     {
         if (IsInteractionDisabled) return;
-        // The dialog stays open while the user edits, so it is not wrapped in the gate. Its
-        // initial load currently reads findings through SplitProcessingService, which uses the
-        // circuit-scoped DbContext, so this path is not gate-isolated yet; re-verify once that
-        // service moves to a fresh IDbContextFactory.
+        // The dialog stays open while the user edits, so it is not wrapped in the gate. Opening
+        // and loading it does not touch the shared circuit DbContext: SplitProcessingService and
+        // the split-processing helpers read findings through short-lived IDbContextFactory
+        // contexts, so the editor can stay open without holding the gate or blocking other gated
+        // circuit work.
         RunDetached(() => ViewSplitsCore(chapter));
     }
 

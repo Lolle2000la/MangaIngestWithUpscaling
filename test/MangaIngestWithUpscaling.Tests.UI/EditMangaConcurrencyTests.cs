@@ -423,6 +423,92 @@ public class EditMangaConcurrencyTests : BunitContext
         Assert.Equal(["Remove Me"], persisted.OtherTitles.Select(t => t.Title).ToArray());
     }
 
+    [Theory]
+    [InlineData(RenameResult.Merged)]
+    [InlineData(RenameResult.Cancelled)]
+    public async Task EditManga_Save_TitleCollisionPromptRunsOutsideCircuitGateAndDoesNotApplyDrafts(
+        RenameResult collisionResolution
+    )
+    {
+        await SeedMangaAsync("Old Title");
+
+        CancellationToken ct = Xunit.TestContext.Current.CancellationToken;
+        var promptStarted = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var promptRelease = new TaskCompletionSource<RenameResult?>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        _metadataChanger
+            .ResolveTitleCollisionAsync(
+                Arg.Any<int>(),
+                Arg.Any<string>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(call =>
+            {
+                promptStarted.TrySetResult(true);
+                return promptRelease.Task;
+            });
+
+        IRenderedComponent<EditManga> component = RenderEditManga();
+        await SetPrimaryTitleAsync(component, "New Title");
+        await OpenAlternativeTitlesTabAsync(component);
+        await AddAlternativeTitleAsync(component, "New Alt");
+
+        IRenderedComponent<MudButton> saveButton = component
+            .FindComponents<MudButton>()
+            .First(button => button.Markup.Contains("Save Changes"));
+        try
+        {
+            await component.InvokeAsync(() =>
+            {
+                _ = saveButton.Instance.OnClick.InvokeAsync(new MouseEventArgs());
+            });
+            await promptStarted.Task.WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+            // While the collision prompt is open, a gated operation on the circuit must proceed:
+            // the component must not be holding the circuit-wide gate across the prompt.
+            CircuitDbContextGate gate = Services.GetRequiredService<CircuitDbContextGate>();
+            await gate.RunAsync(() => Task.CompletedTask, ct)
+                .WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+            promptRelease.TrySetResult(collisionResolution);
+
+            component.WaitForAssertion(
+                () => _snackbar.Received(1).Add("Failed to change manga title.", Severity.Error),
+                TimeSpan.FromSeconds(10)
+            );
+
+            _ = _metadataChanger
+                .DidNotReceive()
+                .ChangeMangaTitle(
+                    Arg.Any<Manga>(),
+                    Arg.Any<string>(),
+                    Arg.Any<bool>(),
+                    Arg.Any<CancellationToken>(),
+                    Arg.Any<IProgress<MangaRenameProgress>>()
+                );
+
+            // Drafts were never applied to the tracked graph or persisted.
+            Manga trackedManga = _dbContext.MangaSeries.Local.Single(m => m.Id == 1);
+            Assert.Equal("Old Title", trackedManga.PrimaryTitle);
+            Assert.False(_dbContext.ChangeTracker.HasChanges());
+
+            await using ApplicationDbContext verify = _testDb.CreateContext();
+            Manga persisted = await verify
+                .MangaSeries.AsNoTracking()
+                .Include(m => m.OtherTitles)
+                .SingleAsync(m => m.Id == 1, CancellationToken.None);
+            Assert.Equal("Old Title", persisted.PrimaryTitle);
+            Assert.Empty(persisted.OtherTitles);
+        }
+        finally
+        {
+            promptRelease.TrySetResult(collisionResolution);
+        }
+    }
+
     protected override async ValueTask DisposeAsyncCore()
     {
         await Task.Run(DisposeCoreAsync).ConfigureAwait(false);

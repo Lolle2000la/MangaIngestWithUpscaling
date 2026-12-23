@@ -476,6 +476,47 @@ public class MangaMetadataChanger(
     }
 
     /// <inheritdoc/>
+    public async Task<RenameResult?> ResolveTitleCollisionAsync(
+        int mangaId,
+        string newTitle,
+        CancellationToken cancellationToken = default
+    )
+    {
+        Manga? possibleCurrent;
+        await using (ApplicationDbContext duplicateQueryContext = CreateFreshDbContext())
+        {
+            possibleCurrent = await duplicateQueryContext.MangaSeries.FirstOrDefaultAsync(
+                m =>
+                    m.Id != mangaId
+                    && // prevent accidental self-merge
+                    (m.PrimaryTitle == newTitle || m.OtherTitles.Any(t => t.Title == newTitle)),
+                cancellationToken: cancellationToken
+            );
+        }
+
+        if (possibleCurrent == null)
+        {
+            return null;
+        }
+
+        bool? consentToMerge = await dialogService.ShowMessageBoxAsync(
+            loc["Dialog_MergeManga_Title"],
+            loc["Dialog_MergeManga_Content"],
+            yesText: loc["Dialog_MergeManga_Merge"],
+            cancelText: loc["Dialog_MergeManga_Cancel"]
+        );
+        if (consentToMerge == true)
+        {
+            await taskQueue.EnqueueAsync(
+                new MergeMangaTask(possibleCurrent, [new Manga { Id = mangaId }])
+            );
+            return RenameResult.Merged;
+        }
+
+        return RenameResult.Cancelled;
+    }
+
+    /// <inheritdoc/>
     public async Task<RenameResult> ChangeMangaTitle(
         Manga manga,
         string newTitle,
@@ -484,6 +525,9 @@ public class MangaMetadataChanger(
         IProgress<MangaRenameProgress>? progress = null
     )
     {
+        // Revalidate the collision state after the caller's preflight prompt: another manga may
+        // have claimed the title while the user was deciding. This method runs under the caller's
+        // circuit gate, so it refuses instead of prompting for a merge here.
         Manga? possibleCurrent;
         await using (ApplicationDbContext duplicateQueryContext = CreateFreshDbContext())
         {
@@ -498,18 +542,13 @@ public class MangaMetadataChanger(
 
         if (possibleCurrent != null)
         {
-            bool? consentToMerge = await dialogService.ShowMessageBoxAsync(
-                loc["Dialog_MergeManga_Title"],
-                loc["Dialog_MergeManga_Content"],
-                yesText: loc["Dialog_MergeManga_Merge"],
-                cancelText: loc["Dialog_MergeManga_Cancel"]
+            logger.LogWarning(
+                "Refusing to rename manga {MangaId} ({PrimaryTitle}) to '{NewTitle}' because another manga ({ExistingMangaId}) now uses that title after the collision preflight. No database or file changes were made.",
+                manga.Id,
+                manga.PrimaryTitle,
+                newTitle,
+                possibleCurrent.Id
             );
-            if (consentToMerge == true)
-            {
-                await taskQueue.EnqueueAsync(new MergeMangaTask(possibleCurrent, [manga]));
-                return RenameResult.Merged;
-            }
-
             return RenameResult.Cancelled;
         }
 

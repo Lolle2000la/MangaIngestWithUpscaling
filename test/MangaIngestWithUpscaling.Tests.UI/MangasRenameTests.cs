@@ -14,6 +14,8 @@ using MangaIngestWithUpscaling.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.AspNetCore.Components;
 using Microsoft.AspNetCore.Components.Web;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging;
 using MudBlazor;
@@ -354,6 +356,91 @@ public class MangasRenameTests : BunitContext
         _snackbar
             .DidNotReceive()
             .Add(Arg.Any<string>(), Severity.Error, Arg.Any<Action<SnackbarOptions>?>());
+    }
+
+    [Theory]
+    [InlineData(
+        RenameResult.Merged,
+        "A manga with this title already exists; merge queued",
+        Severity.Info
+    )]
+    [InlineData(RenameResult.Cancelled, "Rename cancelled", Severity.Warning)]
+    public async Task Mangas_RowRename_TitleCollisionPromptRunsOutsideCircuitGateAndKeepsPersistedState(
+        RenameResult collisionResolution,
+        string expectedMessage,
+        Severity expectedSeverity
+    )
+    {
+        await SeedMangaAsync();
+
+        CancellationToken ct = Xunit.TestContext.Current.CancellationToken;
+        var promptStarted = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var promptRelease = new TaskCompletionSource<RenameResult?>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        _metadataChanger
+            .ResolveTitleCollisionAsync(
+                Arg.Any<int>(),
+                Arg.Any<string>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(call =>
+            {
+                promptStarted.TrySetResult(true);
+                return promptRelease.Task;
+            });
+
+        IRenderedComponent<Mangas> component = RenderMangas();
+        try
+        {
+            await BeginRenameAsync(component, "New Title");
+            await promptStarted.Task.WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+            // While the collision prompt is open, a gated operation on the circuit must proceed:
+            // the component must not be holding the circuit-wide gate across the prompt.
+            CircuitDbContextGate gate = Services.GetRequiredService<CircuitDbContextGate>();
+            await gate.RunAsync(() => Task.CompletedTask, ct)
+                .WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+            promptRelease.TrySetResult(collisionResolution);
+
+            component.WaitForAssertion(
+                () =>
+                {
+                    _snackbar.Received(1).Add(expectedMessage, expectedSeverity);
+                    Assert.Contains(component.FindAll("td"), td =>
+                        td.TextContent.Contains("Old Title")
+                    );
+                },
+                TimeSpan.FromSeconds(10)
+            );
+
+            _ = _metadataChanger
+                .DidNotReceive()
+                .ChangeMangaTitle(
+                    Arg.Any<Manga>(),
+                    Arg.Any<string>(),
+                    Arg.Any<bool>(),
+                    Arg.Any<CancellationToken>(),
+                    Arg.Any<IProgress<MangaRenameProgress>>()
+                );
+
+            Manga trackedManga = _dbContext.MangaSeries.Local.Single(m => m.Id == 1);
+            Assert.Equal("Old Title", trackedManga.PrimaryTitle);
+            Assert.False(_dbContext.ChangeTracker.HasChanges());
+
+            await using ApplicationDbContext verify = _testDb.CreateContext();
+            Manga persisted = await verify
+                .MangaSeries.AsNoTracking()
+                .SingleAsync(m => m.Id == 1, CancellationToken.None);
+            Assert.Equal("Old Title", persisted.PrimaryTitle);
+        }
+        finally
+        {
+            promptRelease.TrySetResult(collisionResolution);
+        }
     }
 
     protected override async ValueTask DisposeAsyncCore()

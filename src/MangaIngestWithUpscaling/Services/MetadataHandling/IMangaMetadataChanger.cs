@@ -10,8 +10,29 @@ namespace MangaIngestWithUpscaling.Services.MetadataHandling;
 public interface IMangaMetadataChanger
 {
     /// <summary>
+    /// Checks whether another manga already uses <paramref name="newTitle"/> and, when one does,
+    /// asks the user whether to merge into it. Returns <c>null</c> when the rename can proceed,
+    /// otherwise <see cref="RenameResult.Merged"/> (a merge task was queued) or
+    /// <see cref="RenameResult.Cancelled"/>.
+    /// </summary>
+    /// <remarks>
+    /// This awaits an interactive confirmation dialog, so callers holding the circuit-scoped
+    /// <c>CircuitDbContextGate</c> must run this check before acquiring that gate. The state is
+    /// revalidated by <see cref="ChangeMangaTitle"/> when the rename is applied.
+    /// </remarks>
+    Task<RenameResult?> ResolveTitleCollisionAsync(
+        int mangaId,
+        string newTitle,
+        CancellationToken cancellationToken = default
+    );
+
+    /// <summary>
     /// Changes the primary title of a manga series.
     /// This also moves all the files into new directories and changes the metadata in the chapter files accordingly.
+    /// Call <see cref="ResolveTitleCollisionAsync"/> outside any circuit-wide DbContext gate first;
+    /// this method revalidates that the title is still free and returns
+    /// <see cref="RenameResult.Cancelled"/> without prompting or modifying data if another manga
+    /// claimed it in the meantime.
     /// </summary>
     /// <param name="manga">The manga of which to change the title.</param>
     /// <param name="newTitle">The new title to change the manga title to.</param>

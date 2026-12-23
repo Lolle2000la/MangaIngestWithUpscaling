@@ -13,6 +13,7 @@ using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Services.Analysis;
 using MangaIngestWithUpscaling.Shared.Data.Analysis;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
+using MangaIngestWithUpscaling.Tests.UI.Helpers;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Localization;
@@ -30,6 +31,7 @@ public class SplitEditorDialogConcurrencyTests : BunitContext
     private readonly TestDatabase _database = TestDatabaseFactory.Create();
     private readonly TestDbContextFactory _factory;
     private readonly ApplicationDbContext _observerContext;
+    private readonly BlockingQueryInterceptor _observerInterceptor = new();
     private readonly int _chapterId;
     private readonly ISnackbar _snackbar = Substitute.For<ISnackbar>();
     private readonly GatedSplitProcessingService _splitService;
@@ -64,7 +66,10 @@ public class SplitEditorDialogConcurrencyTests : BunitContext
             _chapterId = chapter.Id;
         }
 
-        _observerContext = _database.CreateContext();
+        var observerOptions = new DbContextOptionsBuilder<ApplicationDbContext>();
+        _database.Configure(observerOptions);
+        observerOptions.AddInterceptors(_observerInterceptor);
+        _observerContext = new ApplicationDbContext(observerOptions.Options);
         var stateManager = new SplitProcessingStateManager(
             _factory,
             NullLogger<SplitProcessingStateManager>.Instance
@@ -285,6 +290,67 @@ public class SplitEditorDialogConcurrencyTests : BunitContext
         }
         finally
         {
+            if (!harness.Reference.Result.IsCompleted)
+            {
+                await harness.Provider.InvokeAsync(() => InvokeCancel(harness.Dialog.Instance));
+                await harness.Reference.Result.WaitAsync(TimeSpan.FromSeconds(10), ct);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task SplitEditorDialog_WhileSharedCircuitContextHasInFlightQuery_InitializesWithoutTouchingIt()
+    {
+        CancellationToken ct = Xunit.TestContext.Current.CancellationToken;
+        using (ApplicationDbContext seed = _database.CreateContext())
+        {
+            seed.StripSplitFindings.Add(
+                new StripSplitFinding
+                {
+                    ChapterId = _chapterId,
+                    PageFileName = "001",
+                    SplitJson =
+                        """{"ImagePath":"/pages/001.png","OriginalHeight":1000,"OriginalWidth":500,"Splits":[],"Count":0}""",
+                    DetectorVersion = 1,
+                    CreatedAt = DateTime.UtcNow,
+                }
+            );
+            seed.SaveChanges();
+        }
+
+        // Hold a query in flight on the circuit-scoped context. The split editor must initialize
+        // through its service's factory contexts without touching or waiting on the shared one.
+        QueryGate sharedGate = _observerInterceptor.Block(_ => true);
+        Task<List<Chapter>> sharedQuery = _observerContext.Chapters.AsNoTracking().ToListAsync(ct);
+        await sharedGate.Started.WaitAsync(TimeSpan.FromSeconds(10), ct);
+        _observerInterceptor.ResetObservedQueries();
+
+        DialogHarness harness = await OpenDialogAsync(ct);
+        IRenderedComponent<SplitEditorDialog> component = harness.Dialog;
+        try
+        {
+            component.WaitForAssertion(
+                () =>
+                {
+                    bool isLoading = GetField<bool>(component.Instance, "_isLoading");
+                    List<StripSplitFinding> findings = GetField<List<StripSplitFinding>>(
+                        component.Instance,
+                        "_findings"
+                    );
+                    Assert.True(!isLoading && findings.Count == 1);
+                },
+                TimeSpan.FromSeconds(10)
+            );
+
+            Assert.False(sharedQuery.IsCompleted);
+            Assert.Equal(0, _observerInterceptor.QueryCount);
+            Assert.Empty(_observerContext.ChangeTracker.Entries());
+            Assert.True(_factory.CreatedCount >= 1);
+        }
+        finally
+        {
+            sharedGate.Release();
+            await sharedQuery.WaitAsync(TimeSpan.FromSeconds(10), ct);
             if (!harness.Reference.Result.IsCompleted)
             {
                 await harness.Provider.InvokeAsync(() => InvokeCancel(harness.Dialog.Instance));

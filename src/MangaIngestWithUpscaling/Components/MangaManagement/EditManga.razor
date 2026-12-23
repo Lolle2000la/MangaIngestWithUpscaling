@@ -483,6 +483,22 @@ else
             }
 
             bool navigate = false;
+
+            if (editPrimaryTitle != originalTitle)
+            {
+                // Resolve the title-collision prompt before taking the circuit-wide gate: awaiting
+                // the user while holding it would block every other gated operation on the circuit.
+                RenameResult? collision = await MetadataChanger.ResolveTitleCollisionAsync(
+                    manga.Id,
+                    editPrimaryTitle
+                );
+                if (collision is not null)
+                {
+                    Snackbar.Add(Loc["Error_ChangeTitle"], Severity.Error);
+                    return;
+                }
+            }
+
             await _dbGate.RunAsync(async () =>
             {
                 navigate = await SaveCore();
