@@ -6780,7 +6780,10 @@ public partial class LibraryIntegrityChecker(
     /// queries: the write is a single conditional update whose predicate matches every guarded
     /// field of the row at this worker's last committed state, so a concurrent change between
     /// persists is never overwritten. A null guard means the chapter is tracked by the caller's
-    /// context (single-chapter scan paths), which keeps the plain save.
+    /// context (single-chapter scan paths), which keeps the plain save. The guarded predicate
+    /// is shared with <see cref="ChapterRowWriteGuard.BuildGuardedRowQuery" />; tracked-state
+    /// handling, the updated column set and the failure channel stay specific to integrity
+    /// recovery.
     /// </summary>
     internal async Task PersistChapterMutationsAsync(
         ApplicationDbContext context,
@@ -6808,46 +6811,28 @@ public partial class LibraryIntegrityChecker(
             tracked.State = EntityState.Detached;
         }
 
-        // Capture the guard state into locals so the predicate is translatable by every provider.
-        int guardId = rowGuard.Id;
-        int guardMangaId = rowGuard.MangaId;
-        string guardFileName = rowGuard.FileName;
-        string guardRelativePath = rowGuard.RelativePath;
-        bool guardIsUpscaled = rowGuard.IsUpscaled;
-        int? guardUpscalerProfileId = rowGuard.UpscalerProfileId;
-
-        IQueryable<Chapter> guardedRows;
-        if (guardUpscalerProfileId is { } guardProfileId)
-        {
-            guardedRows = context.Chapters.Where(c =>
-                c.Id == guardId
-                && c.MangaId == guardMangaId
-                && c.FileName == guardFileName
-                && c.RelativePath == guardRelativePath
-                && c.IsUpscaled == guardIsUpscaled
-                && c.UpscalerProfileId == guardProfileId
-            );
-        }
-        else
-        {
-            guardedRows = context.Chapters.Where(c =>
-                c.Id == guardId
-                && c.MangaId == guardMangaId
-                && c.FileName == guardFileName
-                && c.RelativePath == guardRelativePath
-                && c.IsUpscaled == guardIsUpscaled
-                && c.UpscalerProfileId == null
-            );
-        }
+        // The shared helper keeps this six-field predicate identical to the worker mark guard;
+        // this path still differs intentionally: it detaches stale tracked copies above, updates
+        // RelativePath/IsUpscaled/UpscalerProfileId, and reports conflicts as an
+        // InvalidOperationException through RefuseChapterRowWriteAsync.
+        IQueryable<Chapter> guardedRows = ChapterRowWriteGuard.BuildGuardedRowQuery(
+            context,
+            rowGuard.Id,
+            rowGuard.MangaId,
+            rowGuard.FileName,
+            rowGuard.RelativePath,
+            rowGuard.IsUpscaled,
+            rowGuard.UpscalerProfileId
+        );
 
         string targetRelativePath = chapter.RelativePath;
         bool targetIsUpscaled = chapter.IsUpscaled;
         int? targetUpscalerProfileId = chapter.UpscalerProfileId;
 
         bool noOp =
-            string.Equals(targetRelativePath, guardRelativePath, StringComparison.Ordinal)
-            && targetIsUpscaled == guardIsUpscaled
-            && targetUpscalerProfileId == guardUpscalerProfileId;
+            string.Equals(targetRelativePath, rowGuard.RelativePath, StringComparison.Ordinal)
+            && targetIsUpscaled == rowGuard.IsUpscaled
+            && targetUpscalerProfileId == rowGuard.UpscalerProfileId;
 
         if (noOp)
         {
@@ -7174,7 +7159,7 @@ public partial class LibraryIntegrityChecker(
             try
             {
                 epoch.Batch.MarkMutationStarting();
-                chapterProcessingService.MoveUpscaledFileToLibrary(
+                await chapterProcessingService.MoveUpscaledFileToLibraryAsync(
                     sourcePath,
                     library,
                     targetRelativePath,

@@ -145,7 +145,10 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             NullLogger<LibraryIntegrityChecker>.Instance,
             _options,
             _splitCoordinator,
-            new SplitProcessingStateManager(ctx, NullLogger<SplitProcessingStateManager>.Instance),
+            new SplitProcessingStateManager(
+                _factory,
+                NullLogger<SplitProcessingStateManager>.Instance
+            ),
             Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()
         );
 
@@ -223,7 +226,10 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             NullLogger<LibraryIntegrityChecker>.Instance,
             _options,
             _splitCoordinator,
-            new SplitProcessingStateManager(ctx, NullLogger<SplitProcessingStateManager>.Instance),
+            new SplitProcessingStateManager(
+                _factory,
+                NullLogger<SplitProcessingStateManager>.Instance
+            ),
             Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()
         );
 
@@ -314,7 +320,10 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             NullLogger<LibraryIntegrityChecker>.Instance,
             _options,
             _splitCoordinator,
-            new SplitProcessingStateManager(ctx, NullLogger<SplitProcessingStateManager>.Instance),
+            new SplitProcessingStateManager(
+                _factory,
+                NullLogger<SplitProcessingStateManager>.Instance
+            ),
             Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()
         );
 
@@ -383,7 +392,10 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             NullLogger<LibraryIntegrityChecker>.Instance,
             _options,
             _splitCoordinator,
-            new SplitProcessingStateManager(ctx, NullLogger<SplitProcessingStateManager>.Instance),
+            new SplitProcessingStateManager(
+                _factory,
+                NullLogger<SplitProcessingStateManager>.Instance
+            ),
             Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()
         );
 
@@ -460,7 +472,10 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             NullLogger<LibraryIntegrityChecker>.Instance,
             _options,
             _splitCoordinator,
-            new SplitProcessingStateManager(ctx, NullLogger<SplitProcessingStateManager>.Instance),
+            new SplitProcessingStateManager(
+                _factory,
+                NullLogger<SplitProcessingStateManager>.Instance
+            ),
             Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()
         );
 
@@ -540,7 +555,10 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             NullLogger<LibraryIntegrityChecker>.Instance,
             _options,
             _splitCoordinator,
-            new SplitProcessingStateManager(ctx, NullLogger<SplitProcessingStateManager>.Instance),
+            new SplitProcessingStateManager(
+                _factory,
+                NullLogger<SplitProcessingStateManager>.Instance
+            ),
             Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()
         );
 
@@ -645,7 +663,10 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             NullLogger<LibraryIntegrityChecker>.Instance,
             _options,
             _splitCoordinator,
-            new SplitProcessingStateManager(ctx, NullLogger<SplitProcessingStateManager>.Instance),
+            new SplitProcessingStateManager(
+                _factory,
+                NullLogger<SplitProcessingStateManager>.Instance
+            ),
             Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()
         );
 
@@ -726,7 +747,10 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             NullLogger<LibraryIntegrityChecker>.Instance,
             _options,
             _splitCoordinator,
-            new SplitProcessingStateManager(ctx, NullLogger<SplitProcessingStateManager>.Instance),
+            new SplitProcessingStateManager(
+                _factory,
+                NullLogger<SplitProcessingStateManager>.Instance
+            ),
             Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()
         );
 
@@ -824,7 +848,10 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             NullLogger<LibraryIntegrityChecker>.Instance,
             _options,
             _splitCoordinator,
-            new SplitProcessingStateManager(ctx, NullLogger<SplitProcessingStateManager>.Instance),
+            new SplitProcessingStateManager(
+                _factory,
+                NullLogger<SplitProcessingStateManager>.Instance
+            ),
             Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()
         );
 
@@ -918,7 +945,10 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             NullLogger<LibraryIntegrityChecker>.Instance,
             _options,
             _splitCoordinator,
-            new SplitProcessingStateManager(ctx, NullLogger<SplitProcessingStateManager>.Instance),
+            new SplitProcessingStateManager(
+                _factory,
+                NullLogger<SplitProcessingStateManager>.Instance
+            ),
             Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()
         );
 
@@ -989,7 +1019,10 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             NullLogger<LibraryIntegrityChecker>.Instance,
             _options,
             _splitCoordinator,
-            new SplitProcessingStateManager(ctx, NullLogger<SplitProcessingStateManager>.Instance),
+            new SplitProcessingStateManager(
+                _factory,
+                NullLogger<SplitProcessingStateManager>.Instance
+            ),
             Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()
         );
 
@@ -1080,7 +1113,10 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             NullLogger<LibraryIntegrityChecker>.Instance,
             _options,
             _splitCoordinator,
-            new SplitProcessingStateManager(ctx, NullLogger<SplitProcessingStateManager>.Instance),
+            new SplitProcessingStateManager(
+                _factory,
+                NullLogger<SplitProcessingStateManager>.Instance
+            ),
             Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()
         );
 
@@ -1149,7 +1185,10 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             NullLogger<LibraryIntegrityChecker>.Instance,
             _options,
             _splitCoordinator,
-            new SplitProcessingStateManager(ctx, NullLogger<SplitProcessingStateManager>.Instance),
+            new SplitProcessingStateManager(
+                _factory,
+                NullLogger<SplitProcessingStateManager>.Instance
+            ),
             Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()
         );
 
@@ -1313,7 +1352,10 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             NullLogger<LibraryIntegrityChecker>.Instance,
             _options,
             _splitCoordinator,
-            new SplitProcessingStateManager(ctx, NullLogger<SplitProcessingStateManager>.Instance),
+            new SplitProcessingStateManager(
+                _factory,
+                NullLogger<SplitProcessingStateManager>.Instance
+            ),
             Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()
         );
 
@@ -1450,7 +1492,10 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             NullLogger<LibraryIntegrityChecker>.Instance,
             _options,
             _splitCoordinator,
-            new SplitProcessingStateManager(ctx, NullLogger<SplitProcessingStateManager>.Instance),
+            new SplitProcessingStateManager(
+                _factory,
+                NullLogger<SplitProcessingStateManager>.Instance
+            ),
             Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()
         );
 
@@ -1687,7 +1732,10 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             NullLogger<LibraryIntegrityChecker>.Instance,
             _options,
             _splitCoordinator,
-            new SplitProcessingStateManager(ctx, NullLogger<SplitProcessingStateManager>.Instance),
+            new SplitProcessingStateManager(
+                _factory,
+                NullLogger<SplitProcessingStateManager>.Instance
+            ),
             Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()
         );
 
@@ -1824,7 +1872,10 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             NullLogger<LibraryIntegrityChecker>.Instance,
             _options,
             _splitCoordinator,
-            new SplitProcessingStateManager(ctx, NullLogger<SplitProcessingStateManager>.Instance),
+            new SplitProcessingStateManager(
+                _factory,
+                NullLogger<SplitProcessingStateManager>.Instance
+            ),
             Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()
         );
 
@@ -1917,7 +1968,10 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             NullLogger<LibraryIntegrityChecker>.Instance,
             _options,
             _splitCoordinator,
-            new SplitProcessingStateManager(ctx, NullLogger<SplitProcessingStateManager>.Instance),
+            new SplitProcessingStateManager(
+                _factory,
+                NullLogger<SplitProcessingStateManager>.Instance
+            ),
             Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()
         );
 
@@ -2013,7 +2067,10 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             NullLogger<LibraryIntegrityChecker>.Instance,
             _options,
             _splitCoordinator,
-            new SplitProcessingStateManager(ctx, NullLogger<SplitProcessingStateManager>.Instance),
+            new SplitProcessingStateManager(
+                _factory,
+                NullLogger<SplitProcessingStateManager>.Instance
+            ),
             Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()
         );
 
@@ -2129,7 +2186,10 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             NullLogger<LibraryIntegrityChecker>.Instance,
             _options,
             _splitCoordinator,
-            new SplitProcessingStateManager(ctx, NullLogger<SplitProcessingStateManager>.Instance),
+            new SplitProcessingStateManager(
+                _factory,
+                NullLogger<SplitProcessingStateManager>.Instance
+            ),
             Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()
         );
 
@@ -2223,7 +2283,10 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             NullLogger<LibraryIntegrityChecker>.Instance,
             _options,
             _splitCoordinator,
-            new SplitProcessingStateManager(ctx, NullLogger<SplitProcessingStateManager>.Instance),
+            new SplitProcessingStateManager(
+                _factory,
+                NullLogger<SplitProcessingStateManager>.Instance
+            ),
             Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()
         );
 
@@ -2325,7 +2388,10 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             NullLogger<LibraryIntegrityChecker>.Instance,
             _options,
             _splitCoordinator,
-            new SplitProcessingStateManager(ctx, NullLogger<SplitProcessingStateManager>.Instance),
+            new SplitProcessingStateManager(
+                _factory,
+                NullLogger<SplitProcessingStateManager>.Instance
+            ),
             Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()
         );
 
@@ -2425,7 +2491,10 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             NullLogger<LibraryIntegrityChecker>.Instance,
             _options,
             _splitCoordinator,
-            new SplitProcessingStateManager(ctx, NullLogger<SplitProcessingStateManager>.Instance),
+            new SplitProcessingStateManager(
+                _factory,
+                NullLogger<SplitProcessingStateManager>.Instance
+            ),
             Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()
         );
 
@@ -2510,7 +2579,10 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             NullLogger<LibraryIntegrityChecker>.Instance,
             _options,
             _splitCoordinator,
-            new SplitProcessingStateManager(ctx, NullLogger<SplitProcessingStateManager>.Instance),
+            new SplitProcessingStateManager(
+                _factory,
+                NullLogger<SplitProcessingStateManager>.Instance
+            ),
             Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()
         );
 
@@ -2587,7 +2659,10 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             effectiveLogger,
             options ?? _options,
             _splitCoordinator,
-            new SplitProcessingStateManager(ctx, NullLogger<SplitProcessingStateManager>.Instance),
+            new SplitProcessingStateManager(
+                _factory,
+                NullLogger<SplitProcessingStateManager>.Instance
+            ),
             Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>(),
             postCommitRecoveryService: null,
             archiveInspector: archiveInspector

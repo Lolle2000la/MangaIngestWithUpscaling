@@ -1,5 +1,6 @@
 extern alias remote;
 
+using System.Data.Common;
 using System.Globalization;
 using System.IO.Compression;
 using System.Security.Claims;
@@ -36,6 +37,7 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -87,6 +89,7 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
     private ISplitProcessingService _splitProcessing = null!;
     private IMetadataHandlingService _metadata = null!;
     private MutableFileSystem _fileSystem = null!;
+    private readonly GuardedChapterUpdateInterceptor _chapterRowUpdate = new();
 
     // Fixed engine identities so the raw-RPC manifest requests, the manual spool seeding and the
     // real PageStreamClient all agree on the engine.
@@ -181,7 +184,11 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
         }
 
         builder.Services.AddSingleton<IOptions<UpscalerConfig>>(Options.Create(upscalerConfig));
-        builder.Services.AddDbContext<ApplicationDbContext>(o => _database.Configure(o));
+        builder.Services.AddDbContext<ApplicationDbContext>(o =>
+        {
+            _database.Configure(o);
+            o.AddInterceptors(_chapterRowUpdate);
+        });
         builder.Services.AddSingleton<TaskQueue>();
         builder.Services.AddScoped<IQueueCleanup, QueueCleanup>();
         builder.Services.AddSingleton<ITaskPersistenceService, TaskPersistenceService>();
@@ -414,6 +421,136 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
             TestContext.Current.CancellationToken
         );
         Assert.Equal(PersistedTaskStatus.Completed, task.Status);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ChapterRowDeletedBeforeGuardedMark_PreservesPublishedOutputAndEnqueuesIntegrityRecovery()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        int libraryId = await GetLibraryIdAsync(ct);
+
+        _chapterRowUpdate.Arm(async () =>
+        {
+            await using ApplicationDbContext concurrent = await _database.CreateContextAsync(ct);
+            Chapter row = await concurrent.Chapters.SingleAsync(c => c.Id == _chapterId, ct);
+            concurrent.Chapters.Remove(row);
+            await concurrent.SaveChangesAsync(ct);
+        });
+
+        var client = new RemoteUpscalingServiceClient(_channel);
+        var worker = new FakeWorkerClient();
+        var sut = CreatePageStreamClient(worker);
+
+        await sut.RunAsync(client, _taskId, _profile, ct);
+
+        Assert.Equal(1, _chapterRowUpdate.TriggeredCount);
+        // The already-published output is preserved; the deleted row is not resurrected or marked.
+        Assert.True(File.Exists(_upscaledPath));
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Assert.False(await verify.Chapters.AnyAsync(c => c.Id == _chapterId, ct));
+        PersistedTask task = await verify.PersistedTasks.FirstAsync(t => t.Id == _taskId, ct);
+        Assert.Equal(PersistedTaskStatus.Completed, task.Status);
+        List<PersistedTask> allTasks = await verify.PersistedTasks.AsNoTracking().ToListAsync(ct);
+        Assert.Contains(allTasks, t =>
+            t.Data is LibraryIntegrityCheckTask check
+            && check.LibraryId == libraryId
+            && t.Status == PersistedTaskStatus.Pending
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ChapterRowRenamedBeforeGuardedMark_PreservesRenameAndPublishedOutputAndEnqueuesIntegrityRecovery()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        int libraryId = await GetLibraryIdAsync(ct);
+        const string renamedSeries = "Renamed Series";
+        string renamedRelative = Path.Combine(renamedSeries, "Chapter 1-renamed.cbz");
+
+        _chapterRowUpdate.Arm(async () =>
+        {
+            await using ApplicationDbContext concurrent = await _database.CreateContextAsync(ct);
+            Chapter row = await concurrent.Chapters.SingleAsync(c => c.Id == _chapterId, ct);
+            row.FileName = "Chapter 1-renamed.cbz";
+            row.RelativePath = renamedRelative;
+            await concurrent.SaveChangesAsync(ct);
+        });
+
+        var client = new RemoteUpscalingServiceClient(_channel);
+        var worker = new FakeWorkerClient();
+        var sut = CreatePageStreamClient(worker);
+
+        await sut.RunAsync(client, _taskId, _profile, ct);
+
+        Assert.Equal(1, _chapterRowUpdate.TriggeredCount);
+        Assert.True(File.Exists(_upscaledPath));
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Chapter chapter = await verify
+            .Chapters.Include(c => c.Manga)
+            .SingleAsync(c => c.Id == _chapterId, ct);
+        Assert.Equal(renamedRelative, chapter.RelativePath);
+        Assert.Equal("Chapter 1-renamed.cbz", chapter.FileName);
+        Assert.False(chapter.IsUpscaled);
+        Assert.Null(chapter.UpscalerProfileId);
+        PersistedTask task = await verify.PersistedTasks.FirstAsync(t => t.Id == _taskId, ct);
+        Assert.Equal(PersistedTaskStatus.Completed, task.Status);
+        List<PersistedTask> allTasks = await verify.PersistedTasks.AsNoTracking().ToListAsync(ct);
+        Assert.Contains(allTasks, t =>
+            t.Data is LibraryIntegrityCheckTask check
+            && check.LibraryId == libraryId
+            && t.Status == PersistedTaskStatus.Pending
+        );
+    }
+
+    private async Task<int> GetLibraryIdAsync(CancellationToken ct)
+    {
+        await using ApplicationDbContext context = await _database.CreateContextAsync(ct);
+        return await context
+            .Libraries.Where(l => l.MangaSeries.Any(m => m.Chapters.Any(c => c.Id == _chapterId)))
+            .Select(l => l.Id)
+            .FirstAsync(ct);
+    }
+
+    private sealed class GuardedChapterUpdateInterceptor : DbCommandInterceptor
+    {
+        private int _armed;
+        private Func<Task>? _beforeUpdate;
+
+        public int TriggeredCount { get; private set; }
+
+        public void Arm(Func<Task> beforeUpdate)
+        {
+            _beforeUpdate = beforeUpdate;
+            Volatile.Write(ref _armed, 1);
+        }
+
+        public override async ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<int> result,
+            CancellationToken cancellationToken = default
+        )
+        {
+            string text = command.CommandText;
+            if (
+                Volatile.Read(ref _armed) == 1
+                && text.Contains("UPDATE \"Chapters\"", StringComparison.Ordinal)
+                && text.Contains("\"IsUpscaled\"", StringComparison.Ordinal)
+                && text.Contains("\"UpscalerProfileId\"", StringComparison.Ordinal)
+                && Interlocked.Exchange(ref _armed, 0) == 1
+            )
+            {
+                TriggeredCount++;
+                Func<Task>? beforeUpdate = _beforeUpdate;
+                if (beforeUpdate is not null)
+                {
+                    await beforeUpdate();
+                }
+            }
+
+            return result;
+        }
     }
 
     [Fact]
@@ -2239,6 +2376,145 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
 
     [Fact]
     [Trait("Category", "Integration")]
+    public async Task AssemblyCancellation_KeepsTheSpoolAndLeavesTheTaskRetryable()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string destinationDirectory = Path.GetDirectoryName(_upscaledPath)!;
+        Assert.False(Directory.Exists(destinationDirectory));
+        _fileSystem.OnCreateDirectory = path =>
+            string.Equals(path, destinationDirectory, StringComparison.Ordinal)
+                ? new OperationCanceledException("simulated assembly cancellation")
+                : null;
+
+        var client = new RemoteUpscalingServiceClient(_channel);
+        var worker = new FakeWorkerClient();
+        var sut = CreatePageStreamClient(worker);
+
+        // The final page's upload finalizes the chapter and enters assembly, where creating the
+        // destination directory is cancelled. The worker surfaces that as a non-terminal restart,
+        // not a failure that would discard the already-upscaled pages.
+        RemotePageStreamRestartException restart =
+            await Assert.ThrowsAsync<RemotePageStreamRestartException>(() =>
+                sut.RunAsync(client, _taskId, _profile, ct)
+            );
+        Assert.Contains("simulated assembly cancellation", restart.Message);
+
+        PageStreamSpool spool = _app.Services.GetRequiredService<PageStreamSpool>();
+        PageStreamSession? session = spool.TryGetSession(_taskId);
+        Assert.NotNull(session);
+        Assert.Equal(
+            new[] { 0, 1 },
+            spool.GetCompletedPages(session!).OrderBy(index => index).ToArray()
+        );
+
+        // Nothing was published or left behind by the cancelled assembly.
+        Assert.False(Directory.Exists(destinationDirectory));
+        Assert.False(File.Exists(_upscaledPath));
+        Assert.Empty(Directory.EnumerateFileSystemEntries(Path.Combine(_root, "upscaled")));
+
+        await using ApplicationDbContext context = await _database.CreateContextAsync(ct);
+        PersistedTask task = await context.PersistedTasks.FirstAsync(t => t.Id == _taskId, ct);
+        Assert.NotEqual(PersistedTaskStatus.Completed, task.Status);
+        Assert.NotEqual(PersistedTaskStatus.Failed, task.Status);
+        Assert.Equal(0, task.RetryCount);
+        Chapter chapter = await context.Chapters.FirstAsync(c => c.Id == _chapterId, ct);
+        Assert.False(chapter.IsUpscaled);
+        Assert.Null(chapter.UpscalerProfileId);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task UploadDetectionResult_WhenFinalizeIsCancelled_KeepsTheSpoolAndLeavesTheTaskRetryable()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var client = new RemoteUpscalingServiceClient(_channel);
+        RemotePageManifestResponse manifest = await client.GetPageManifestAsync(
+            new RemotePageManifestRequest
+            {
+                TaskId = _detectTaskId,
+                EngineIdentity = DetectorEngineIdentity,
+            },
+            deadline: DateTime.UtcNow.AddSeconds(30),
+            cancellationToken: ct
+        );
+        Assert.Equal(2, manifest.Pages.Count);
+
+        // Spool every detection result but the last, so the final upload is what triggers finalize.
+        var spool = _app.Services.GetRequiredService<PageStreamSpool>();
+        PageStreamSession session = spool.GetOrCreateSession(
+            _detectTaskId,
+            manifest.TaskIdentity,
+            DetectorEngineIdentity,
+            manifest.Pages.Count
+        );
+        var firstPage = manifest.Pages[0];
+        await spool.WritePageAsync(
+            session,
+            firstPage.Index,
+            new MemoryStream(
+                Encoding.UTF8.GetBytes(
+                    JsonSerializer.Serialize(
+                        new SplitDetectionResult { ImagePath = firstPage.SourceName, Count = 0 },
+                        SharedJsonContext.Default.SplitDetectionResult
+                    )
+                )
+            ),
+            ct
+        );
+
+        _splitProcessing
+            .ProcessDetectionResultsAsync(
+                Arg.Any<int>(),
+                Arg.Any<List<SplitDetectionResult>>(),
+                Arg.Any<int>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(ci =>
+                Task.FromException(new OperationCanceledException("simulated request cancellation"))
+            );
+
+        var lastPage = manifest.Pages[1];
+        RemoteUploadDetectionResultResponse response = await client.UploadPageDetectionAsync(
+            new RemoteUploadPageDetectionRequest
+            {
+                TaskId = _detectTaskId,
+                PageIndex = lastPage.Index,
+                ResultJson = JsonSerializer.Serialize(
+                    new SplitDetectionResult { ImagePath = lastPage.SourceName, Count = 0 },
+                    SharedJsonContext.Default.SplitDetectionResult
+                ),
+                TaskIdentity = manifest.TaskIdentity,
+                EngineIdentity = DetectorEngineIdentity,
+            },
+            cancellationToken: ct
+        );
+
+        // Cancellation is transient on the wire: the worker must retry, not drop the spool.
+        Assert.False(response.Success);
+        Assert.False(response.Terminal);
+        Assert.Contains("simulated request cancellation", response.Message);
+
+        PageStreamSession? kept = spool.TryGetSession(_detectTaskId);
+        Assert.NotNull(kept);
+        Assert.Equal(
+            new[] { 0, 1 },
+            spool.GetCompletedPages(kept!).OrderBy(index => index).ToArray()
+        );
+
+        await using ApplicationDbContext context = await _database.CreateContextAsync(ct);
+        PersistedTask task = await context.PersistedTasks.FirstAsync(
+            t => t.Id == _detectTaskId,
+            ct
+        );
+        Assert.NotEqual(PersistedTaskStatus.Completed, task.Status);
+        Assert.NotEqual(PersistedTaskStatus.Failed, task.Status);
+        Assert.Equal(0, task.RetryCount);
+        Chapter chapter = await context.Chapters.FirstAsync(c => c.Id == _chapterId, ct);
+        Assert.False(chapter.IsUpscaled);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
     public async Task UploadPageDetection_RejectsADifferentImageTerminally()
     {
         var client = new RemoteUpscalingServiceClient(_channel);
@@ -3361,9 +3637,20 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
 
         public Func<string, string, bool, Exception?>? OnMove { get; set; }
 
+        public Func<string, Exception?>? OnCreateDirectory { get; set; }
+
         public void ApplyPermissions(string path) => _inner.ApplyPermissions(path);
 
-        public void CreateDirectory(string path) => _inner.CreateDirectory(path);
+        public void CreateDirectory(string path)
+        {
+            Exception? exception = OnCreateDirectory?.Invoke(path);
+            if (exception is not null)
+            {
+                throw exception;
+            }
+
+            _inner.CreateDirectory(path);
+        }
 
         public void Move(string sourceFileName, string destFileName) =>
             Move(sourceFileName, destFileName, overwrite: false);

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
@@ -39,6 +40,9 @@ public class ApplyImageFiltersTask : BaseTask
         var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
         var imageFilterService = scope.ServiceProvider.GetRequiredService<IImageFilterService>();
         var logger = scope.ServiceProvider.GetRequiredService<ILogger<ApplyImageFiltersTask>>();
+        // Production registers a factory so each worker's fresh originals load can run against its
+        // own short-lived context instead of sharing the task's scoped context across pool threads.
+        var dbContextFactory = services.GetService<IDbContextFactory<ApplicationDbContext>>();
 
         // Load the library and its filtered images
         var library = await dbContext
@@ -66,9 +70,13 @@ public class ApplyImageFiltersTask : BaseTask
             library.FilteredImages.Count
         );
 
-        // Get all chapters in the library
+        // Get all chapters in the library. No-tracking with the full Manga -> Library include
+        // materializes immutable path/id snapshots for the workers without dependency on EF
+        // relationship fixup or tracked instances on worker threads.
         var chaptersQuery = dbContext
-            .Chapters.Include(c => c.Manga)
+            .Chapters.AsNoTracking()
+            .Include(c => c.Manga)
+                .ThenInclude(m => m.Library)
             .Where(c => c.Manga.LibraryId == LibraryId);
 
         var totalChapters = await chaptersQuery.CountAsync(cancellationToken);
@@ -87,9 +95,7 @@ public class ApplyImageFiltersTask : BaseTask
         int filteredImages = 0;
 
         // Materialize before the parallel loop: enumerating an EF async stream while the loop body
-        // runs concurrently uses the same DbContext from several threads, which EF forbids. Keep
-        // tracking on: relationship fixup fills in Manga.Library from the tracked library loaded
-        // above, and the path properties dereference Manga.Library.
+        // runs concurrently uses the same DbContext from several threads, which EF forbids.
         var chapters = await chaptersQuery.ToListAsync(cancellationToken);
 
         string?[] libraryRoots = new[]
@@ -102,8 +108,51 @@ public class ApplyImageFiltersTask : BaseTask
         string?[] originalLibraryRoots = [library.NotUpscaledLibraryPath];
         string?[] upscaledLibraryRoots = [library.UpscaledLibraryPath];
         FilteredImage[] libraryFilters = library.FilteredImages.ToArray();
+        var libraryFilterSet = new HashSet<FilteredImage>(
+            libraryFilters,
+            ReferenceEqualityComparer.Instance
+        );
         var originalsWorkspace = new LibraryIndexWorkspace();
         LibraryRootSet originalsRoots = LibraryRootSet.Create(libraryRoots);
+
+        // Without a factory, serialize loader calls on the task's scoped context: the EF context is
+        // not thread-safe, and parallel chapter workers (or a future held-batch path) can call the
+        // loader concurrently.
+        SemaphoreSlim? sharedContextLoaderGate = dbContextFactory is null
+            ? new SemaphoreSlim(1, 1)
+            : null;
+        async Task<OriginalArchiveIndex> LoadFreshOriginalsAsync(CancellationToken loaderToken)
+        {
+            if (dbContextFactory is not null)
+            {
+                await using ApplicationDbContext loaderContext =
+                    await dbContextFactory.CreateDbContextAsync(loaderToken);
+                return await OriginalArchiveIndex.LoadForLibraryAsync(
+                    loaderContext,
+                    library,
+                    loaderToken
+                );
+            }
+
+            await sharedContextLoaderGate!.WaitAsync(loaderToken);
+            try
+            {
+                return await OriginalArchiveIndex.LoadForLibraryAsync(
+                    dbContext,
+                    library,
+                    loaderToken
+                );
+            }
+            finally
+            {
+                sharedContextLoaderGate.Release();
+            }
+        }
+
+        // Aggregated on worker completion, applied to the tracked entities on the main thread below.
+        var filterMatchCounts = new ConcurrentDictionary<FilteredImage, int>(
+            ReferenceEqualityComparer.Instance
+        );
 
         ParallelOptions parallelOptions = new()
         {
@@ -142,12 +191,7 @@ public class ApplyImageFiltersTask : BaseTask
                         LibraryRoots = libraryRoots,
                         OriginalLibraryRoots = originalLibraryRoots,
                         UpscaledLibraryRoots = upscaledLibraryRoots,
-                        FreshOriginalsLoader = loaderToken =>
-                            OriginalArchiveIndex.LoadForLibraryAsync(
-                                dbContext,
-                                library,
-                                loaderToken
-                            ),
+                        FreshOriginalsLoader = LoadFreshOriginalsAsync,
                         OriginalsWorkspace = originalsWorkspace,
                         OriginalsWorkspaceSlot = OriginalsWorkspaceSlot,
                         OriginalsWorkspaceRoots = originalsRoots,
@@ -170,8 +214,18 @@ public class ApplyImageFiltersTask : BaseTask
                         );
                     }
 
-                    // Atomically increment the total filtered images
+                    // Atomically increment the total filtered images and aggregate per-filter match
+                    // counts; the shared filter entities are only mutated on the main thread below.
                     Interlocked.Add(ref filteredImages, result.FilteredCount);
+                    foreach ((FilteredImage filter, int count) in result.FilterMatchCounts)
+                    {
+                        if (count > 0 && libraryFilterSet.Contains(filter))
+                        {
+                            filterMatchCounts.AddOrUpdate(filter, count, (_, existing) =>
+                                existing + count
+                            );
+                        }
+                    }
 
                     if (result.FilteredCount > 0)
                     {
@@ -210,13 +264,27 @@ public class ApplyImageFiltersTask : BaseTask
                     );
                 }
             }
+            catch (OperationCanceledException)
+                when (token.IsCancellationRequested || cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
             catch (Exception ex)
             {
                 logger.LogError(ex, "Error processing chapter {ChapterFile}", chapter.FileName);
             }
         });
 
-        // Update occurrence counts for filtered images
+        // Apply aggregated occurrence counts to the tracked filters on the main thread.
+        foreach ((FilteredImage filter, int count) in filterMatchCounts)
+        {
+            if (libraryFilterSet.Contains(filter))
+            {
+                filter.OccurrenceCount += count;
+            }
+        }
+
+        // Update last matched timestamps for filtered images
         foreach (var filteredImage in library.FilteredImages.Where(f => f.OccurrenceCount > 0))
         {
             filteredImage.LastMatchedAt = DateTime.UtcNow;

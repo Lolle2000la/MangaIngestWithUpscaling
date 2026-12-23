@@ -1423,16 +1423,28 @@ public class UpscaleTask : BaseTask, IChapterTask
 
         if (reconciliation is { IsSatisfied: true })
         {
-            chapter.IsUpscaled = true;
-            chapter.UpscalerProfileId = upscalerProfile.Id;
-            // Save the row while the library mutation gate is still held (the session covers the
-            // configured roots and was marked for the publish mutation); disposing the session then
-            // publishes the single mutation version while still holding the gate, so no rename can
-            // interleave between the publish and this commit. A nested SaveGraphChangesAsync would
-            // try to re-acquire the non-reentrant gate, so the commit is performed directly here.
+            // Record the publish mutation on the session before the guarded write so the mutation
+            // version is still published while the gate is held, including when the guarded write
+            // finds the row was deleted/changed concurrently (files were already published).
             session.MarkMutationStarting();
-            await dbContext.SaveChangesAsync(cancellationToken);
-            return PostComputeOutcome.Completed;
+            ChapterMarkUpscaledOutcome markOutcome =
+                await ChapterRowWriteGuard.TryMarkUpscaledAsync(
+                    dbContext,
+                    chapter,
+                    upscalerProfile.Id,
+                    cancellationToken
+                );
+            if (markOutcome == ChapterMarkUpscaledOutcome.Updated)
+            {
+                return PostComputeOutcome.Completed;
+            }
+
+            logger.LogWarning(
+                "Upscaled chapter {ChapterId} could not be marked upscaled because its row was {Outcome} concurrently; all published/reconciled files were preserved, the chapter was not overwritten, and integrity recovery was scheduled.",
+                chapter.Id,
+                markOutcome == ChapterMarkUpscaledOutcome.Deleted ? "deleted" : "changed"
+            );
+            return PostComputeOutcome.EnqueueRecovery;
         }
 
         // Never mark the chapter upscaled on an unverified/conflicting result. Reload the fresh row

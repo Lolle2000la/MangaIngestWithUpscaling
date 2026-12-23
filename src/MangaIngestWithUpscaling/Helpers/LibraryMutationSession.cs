@@ -85,7 +85,7 @@ public sealed class LibraryMutationSession : IDisposable, IAsyncDisposable
         LibraryMutationBatch batch = await LibraryArchiveMutationGate
             .AcquireBatchAsync(roots, cancellationToken)
             .ConfigureAwait(false);
-        return await ValidateOrReleaseAsync(
+        SessionValidationOutcome outcome = await ValidateOrReleaseAsync(
                 batch,
                 roots,
                 snapshot,
@@ -95,6 +95,55 @@ public sealed class LibraryMutationSession : IDisposable, IAsyncDisposable
                 reuseValidatedSnapshot
             )
             .ConfigureAwait(false);
+        return outcome.Session;
+    }
+
+    /// <summary>
+    ///     Asynchronous acquisition with the same validation, reuse and fresh-loader semantics as the
+    ///     synchronous <see cref="Acquire" /> overload. Returns the session when acquisition and
+    ///     snapshot validation succeed. When acquisition fails closed (loader failure, loader returning
+    ///     no task, or a stale, unversioned, incomplete, uncovered or non-reusable snapshot) the gate
+    ///     is released without bumping any version and <see cref="InvalidOperationException" /> is
+    ///     thrown with the same refusal message the synchronous overload would have used.
+    /// </summary>
+    public static async Task<LibraryMutationSession> AcquireAsync(
+        IEnumerable<string?> libraryRoots,
+        OriginalArchiveIndex? snapshot,
+        FreshOriginalArchiveIndexLoader? freshOriginalsLoader,
+        ILogger? logger = null,
+        CancellationToken cancellationToken = default,
+        bool reuseValidatedSnapshot = false
+    )
+    {
+        ArgumentNullException.ThrowIfNull(libraryRoots);
+        ILogger effectiveLogger = logger ?? NullLogger.Instance;
+        string?[] roots = libraryRoots.ToArray();
+        LibraryMutationBatch batch = await LibraryArchiveMutationGate
+            .AcquireBatchAsync(roots, cancellationToken)
+            .ConfigureAwait(false);
+        SessionValidationOutcome outcome = await ValidateOrReleaseAsync(
+                batch,
+                roots,
+                snapshot,
+                freshOriginalsLoader,
+                effectiveLogger,
+                cancellationToken,
+                reuseValidatedSnapshot
+            )
+            .ConfigureAwait(false);
+        if (outcome.Session is not null)
+        {
+            return outcome.Session;
+        }
+
+        string refusalReason = outcome.FailureReason
+            ?? "the original archive index snapshot could not be validated";
+        if (outcome.LoaderException is not null)
+        {
+            throw new InvalidOperationException(refusalReason, outcome.LoaderException);
+        }
+
+        throw new InvalidOperationException(refusalReason);
     }
 
     /// <summary>
@@ -300,7 +349,23 @@ public sealed class LibraryMutationSession : IDisposable, IAsyncDisposable
             invalidateProtectedOriginals
         );
 
-    private static async Task<LibraryMutationSession?> ValidateOrReleaseAsync(
+    private enum SessionValidationRefusal
+    {
+        None,
+        LoaderFailed,
+        LoaderReturnedNoTask,
+        ReuseFailed,
+        SnapshotFailed,
+    }
+
+    private readonly record struct SessionValidationOutcome(
+        LibraryMutationSession? Session,
+        string? FailureReason,
+        Exception? LoaderException,
+        SessionValidationRefusal Refusal
+    );
+
+    private static async Task<SessionValidationOutcome> ValidateOrReleaseAsync(
         LibraryMutationBatch batch,
         string?[] roots,
         OriginalArchiveIndex? snapshot,
@@ -325,7 +390,12 @@ public sealed class LibraryMutationSession : IDisposable, IAsyncDisposable
             && CanReuseValidatedSnapshot(snapshot, roots, batch)
         )
         {
-            return new LibraryMutationSession(batch, snapshot, roots);
+            return new SessionValidationOutcome(
+                new LibraryMutationSession(batch, snapshot, roots),
+                null,
+                null,
+                SessionValidationRefusal.None
+            );
         }
 
         OriginalArchiveIndex? index = snapshot;
@@ -348,7 +418,12 @@ public sealed class LibraryMutationSession : IDisposable, IAsyncDisposable
                     ex,
                     "Refusing library mutation session: the fresh original archive index loader failed"
                 );
-                return null;
+                return new SessionValidationOutcome(
+                    null,
+                    "the fresh original archive index loader failed",
+                    ex,
+                    SessionValidationRefusal.LoaderFailed
+                );
             }
 
             if (loadTask is null)
@@ -357,7 +432,12 @@ public sealed class LibraryMutationSession : IDisposable, IAsyncDisposable
                 logger.LogWarning(
                     "Refusing library mutation session: the fresh original archive index loader returned no task"
                 );
-                return null;
+                return new SessionValidationOutcome(
+                    null,
+                    "the fresh original archive index loader returned no task",
+                    null,
+                    SessionValidationRefusal.LoaderReturnedNoTask
+                );
             }
 
             try
@@ -376,7 +456,12 @@ public sealed class LibraryMutationSession : IDisposable, IAsyncDisposable
                     ex,
                     "Refusing library mutation session: the fresh original archive index loader failed"
                 );
-                return null;
+                return new SessionValidationOutcome(
+                    null,
+                    "the fresh original archive index loader failed",
+                    ex,
+                    SessionValidationRefusal.LoaderFailed
+                );
             }
         }
 
@@ -396,20 +481,40 @@ public sealed class LibraryMutationSession : IDisposable, IAsyncDisposable
                     "Refusing library mutation session: the original archive index snapshot is not reusable for the required roots: {Reason}.",
                     reuseFailureReason
                 );
-                return null;
+                return new SessionValidationOutcome(
+                    null,
+                    $"the original archive index snapshot is not reusable for the required roots: {reuseFailureReason}",
+                    null,
+                    SessionValidationRefusal.ReuseFailed
+                );
             }
 
-            return new LibraryMutationSession(batch, index!, roots);
+            return new SessionValidationOutcome(
+                new LibraryMutationSession(batch, index!, roots),
+                null,
+                null,
+                SessionValidationRefusal.None
+            );
         }
 
         if (!ValidateSnapshot(index, roots, batch, logger, out string? failureReason))
         {
             await batch.DisposeAsync().ConfigureAwait(false);
             logger.LogWarning("Refusing library mutation session: {Reason}.", failureReason);
-            return null;
+            return new SessionValidationOutcome(
+                null,
+                failureReason,
+                null,
+                SessionValidationRefusal.SnapshotFailed
+            );
         }
 
-        return new LibraryMutationSession(batch, index!, roots);
+        return new SessionValidationOutcome(
+            new LibraryMutationSession(batch, index!, roots),
+            null,
+            null,
+            SessionValidationRefusal.None
+        );
     }
 
     /// <summary>

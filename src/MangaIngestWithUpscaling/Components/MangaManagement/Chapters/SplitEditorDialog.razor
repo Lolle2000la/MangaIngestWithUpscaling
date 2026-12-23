@@ -4,6 +4,7 @@
 @using MangaIngestWithUpscaling.Shared.Data.Analysis
 @using System.Text.Json
 @using MudBlazor
+@implements IDisposable
 @inject ISplitProcessingService SplitProcessingService
 @inject IDialogService DialogService
 @inject ISnackbar Snackbar
@@ -63,7 +64,7 @@
     </DialogContent>
     <DialogActions>
         <MudButton OnClick="Cancel">@SharedLoc["Generic_Cancel"]</MudButton>
-        <MudButton Color="Color.Primary" OnClick="Save">@SharedLoc["Generic_Save"]</MudButton>
+        <MudButton Color="Color.Primary" OnClick="Save" Disabled="@_isLoading">@SharedLoc["Generic_Save"]</MudButton>
     </DialogActions>
 </MudDialog>
 
@@ -71,7 +72,9 @@
     [CascadingParameter] IMudDialogInstance MudDialog { get; set; } = default!;
     [Parameter] public int ChapterId { get; set; }
 
+    private readonly CancellationTokenSource _lifetimeCts = new();
     private bool _isLoading = true;
+    private bool _disposed;
     private List<StripSplitFinding> _findings = new();
 
     protected override async Task OnInitializedAsync()
@@ -84,11 +87,21 @@
         _isLoading = true;
         try
         {
-            _findings = await SplitProcessingService.GetSplitFindingsAsync(ChapterId);
+            _findings = await SplitProcessingService.GetSplitFindingsAsync(
+                ChapterId,
+                _lifetimeCts.Token
+            );
+        }
+        catch (OperationCanceledException) when (_disposed || _lifetimeCts.IsCancellationRequested)
+        {
+            // The dialog was closed while loading; do not report the cancellation as a failure.
         }
         catch (Exception ex)
         {
-            Snackbar.Add(string.Format(Loc["LoadDataFailure"], ex.Message), Severity.Error);
+            if (!_disposed)
+            {
+                Snackbar.Add(string.Format(Loc["LoadDataFailure"], ex.Message), Severity.Error);
+            }
         }
         finally
         {
@@ -118,7 +131,20 @@
 
     private void Save()
     {
+        // Refuse to return an empty/unloaded findings list while the initial load is in flight.
+        if (_isLoading || _disposed)
+        {
+            return;
+        }
+
         // Return the updated findings to the caller so they can be persisted.
         MudDialog.Close(DialogResult.Ok(_findings));
+    }
+
+    public void Dispose()
+    {
+        _disposed = true;
+        _lifetimeCts.Cancel();
+        _lifetimeCts.Dispose();
     }
 }

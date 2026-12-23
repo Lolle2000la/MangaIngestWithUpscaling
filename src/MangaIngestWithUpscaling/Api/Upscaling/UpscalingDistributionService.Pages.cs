@@ -1916,6 +1916,7 @@ public partial class UpscalingDistributionService
             }
 
             UpscaledFileReconciliationResult? reconciliation = null;
+            ChapterMarkUpscaledOutcome? markConflictOutcome = null;
             if (publishResult.IsSatisfied)
             {
                 string committedPath = publishResult.FinalPath ?? destination;
@@ -1960,36 +1961,69 @@ public partial class UpscalingDistributionService
 
                 if (reconciliation is { IsSatisfied: true })
                 {
-                    chapter.IsUpscaled = true;
-                    chapter.UpscalerProfileId = pageContext.Profile!.Id;
-                    await LibraryGraphMutationVersioning.SaveGraphChangesAsync(
-                        dbContext,
-                        LibraryGraphMutationVersioning.ConfiguredRoots(
-                            chapter.Manga?.Library ?? library
-                        ),
-                        token => dbContext.SaveChangesAsync(token),
-                        CancellationToken.None
+                    Library? markLibrary = chapter.Manga?.Library ?? library;
+                    await using LibraryMutationBatch markBatch =
+                        await LibraryArchiveMutationGate.AcquireBatchAsync(
+                            LibraryGraphMutationVersioning.ConfiguredRoots(markLibrary),
+                            CancellationToken.None
+                        );
+                    ChapterMarkUpscaledOutcome markOutcome =
+                        await ChapterRowWriteGuard.TryMarkUpscaledAsync(
+                            dbContext,
+                            chapter,
+                            pageContext.Profile!.Id,
+                            CancellationToken.None
+                        );
+                    if (markOutcome == ChapterMarkUpscaledOutcome.Updated)
+                    {
+                        markBatch.MarkMutationStarting();
+                        markBatch.PublishMutationVersion();
+                        await taskProcessor.TaskCompleted(pageContext.Task.Id);
+                        _ = chapterChangedNotifier.Notify(chapter, true);
+                        return;
+                    }
+
+                    markConflictOutcome = markOutcome;
+                    _logger.LogWarning(
+                        "Could not mark chapter {ChapterId} upscaled for task {TaskId}: its row was {Outcome} concurrently after reconciliation. All files were preserved, the chapter was not overwritten, and integrity recovery was scheduled.",
+                        chapter.Id,
+                        pageContext.Task.Id,
+                        markOutcome == ChapterMarkUpscaledOutcome.Deleted ? "deleted" : "changed"
                     );
-                    await taskProcessor.TaskCompleted(pageContext.Task.Id);
-                    _ = chapterChangedNotifier.Notify(chapter, true);
-                    return;
                 }
             }
 
             // Never falsely mark the chapter upscaled on a conflict/unreconciled/staged-only result. Keep
             // the database flags as they actually are, preserve every file, and hand it to integrity
             // recovery before completing the task without claiming success.
-            string nonSuccessReason = publishResult.IsSatisfied
-                ? reconciliation?.Reason ?? "the reconciliation helper returned no result"
+            string nonSuccessReason =
+                markConflictOutcome is { } conflictOutcome
+                    ? $"the chapter row was {(conflictOutcome == ChapterMarkUpscaledOutcome.Deleted ? "deleted" : "changed")} concurrently while marking the upscaled output"
+                : publishResult.IsSatisfied
+                    ? reconciliation?.Reason ?? "the reconciliation helper returned no result"
                 : publishResult.Reason ?? "the publish boundary did not complete the publish";
 
+            Library? recoveryLibrary = chapter.Manga?.Library ?? library;
             try
             {
-                await OriginalArchiveProtectionPreflight.ReloadChapterGraphAsync(
-                    dbContext,
-                    chapter,
-                    CancellationToken.None
-                );
+                Library? reloadedLibrary =
+                    await OriginalArchiveProtectionPreflight.ReloadChapterGraphAsync(
+                        dbContext,
+                        chapter,
+                        CancellationToken.None
+                    );
+                if (reloadedLibrary is null)
+                {
+                    _logger.LogWarning(
+                        "Chapter {ChapterId} or its manga/library row no longer exists after reconciliation did not complete for task {TaskId}; scheduling integrity recovery with the captured library.",
+                        chapter.Id,
+                        pageContext.Task.Id
+                    );
+                }
+                else
+                {
+                    recoveryLibrary = reloadedLibrary;
+                }
             }
             catch (Exception reloadEx)
             {
@@ -2006,7 +2040,7 @@ public partial class UpscalingDistributionService
                 pageContext.Task.Id,
                 nonSuccessReason
             );
-            await taskProcessor.EnqueueIntegrityRecoveryAsync(chapter.Manga?.Library);
+            await taskProcessor.EnqueueIntegrityRecoveryAsync(recoveryLibrary);
             await taskProcessor.TaskCompleted(pageContext.Task.Id);
             _ = chapterChangedNotifier.Notify(chapter, true);
         }

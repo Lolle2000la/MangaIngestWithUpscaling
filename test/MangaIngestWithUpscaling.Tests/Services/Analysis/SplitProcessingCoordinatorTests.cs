@@ -45,10 +45,13 @@ public class SplitProcessingCoordinatorTests : IAsyncDisposable
         _fileSystem = Substitute.For<IFileSystem>();
         _logger = Substitute.For<ILogger<SplitProcessingCoordinator>>();
         _stateManagerLogger = Substitute.For<ILogger<SplitProcessingStateManager>>();
-        _stateManager = new SplitProcessingStateManager(_dbContext, _stateManagerLogger);
+        _stateManager = new SplitProcessingStateManager(
+            _testDb.CreateFactory(),
+            _stateManagerLogger
+        );
 
         _coordinator = new SplitProcessingCoordinator(
-            _dbContext,
+            _testDb.CreateFactory(),
             _taskQueue,
             _chapterChangedNotifier,
             _fileSystem,
@@ -154,7 +157,7 @@ public class SplitProcessingCoordinatorTests : IAsyncDisposable
         var (chapter, _) = await CreateChapterWithFileAsync();
         var queue = new PersistingDelayTaskQueue(_dbContext, TimeSpan.FromMilliseconds(150));
         var coordinator = new SplitProcessingCoordinator(
-            _dbContext,
+            _testDb.CreateFactory(),
             queue,
             _chapterChangedNotifier,
             _fileSystem,
@@ -740,7 +743,7 @@ public class SplitProcessingCoordinatorTests : IAsyncDisposable
             .When(q => q.EnqueueAsync(Arg.Any<DetectSplitCandidatesTask>()))
             .Do(_ => throw new IOException("queue down"));
         var coordinator = new SplitProcessingCoordinator(
-            _dbContext,
+            _testDb.CreateFactory(),
             throwingQueue,
             _chapterChangedNotifier,
             _fileSystem,
@@ -767,7 +770,7 @@ public class SplitProcessingCoordinatorTests : IAsyncDisposable
         var (chapter, _) = await CreateChapterWithFileAsync();
         var delayQueue = new PersistingDelayTaskQueue(_dbContext, TimeSpan.FromMilliseconds(300));
         var coordinator = new SplitProcessingCoordinator(
-            _dbContext,
+            _testDb.CreateFactory(),
             delayQueue,
             _chapterChangedNotifier,
             _fileSystem,
@@ -794,7 +797,7 @@ public class SplitProcessingCoordinatorTests : IAsyncDisposable
         var (chapter, _) = await CreateChapterWithFileAsync();
         var delayQueue = new PersistingDelayTaskQueue(_dbContext, TimeSpan.FromMilliseconds(150));
         var coordinator = new SplitProcessingCoordinator(
-            _dbContext,
+            _testDb.CreateFactory(),
             delayQueue,
             _chapterChangedNotifier,
             _fileSystem,
@@ -864,5 +867,35 @@ public class SplitProcessingCoordinatorTests : IAsyncDisposable
             PersistedTask task,
             CancellationToken cancellationToken = default
         ) => throw new NotSupportedException();
+    }
+
+    [Fact]
+    public async Task ShouldProcessAsync_UsesSuppliedContextWithoutFactoryAndFreshContextOtherwise()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var (chapter, _) = await CreateChapterWithFileAsync();
+        var factory = _testDb.CreateFactory();
+        var coordinator = new SplitProcessingCoordinator(
+            factory,
+            _taskQueue,
+            _chapterChangedNotifier,
+            _fileSystem,
+            _logger,
+            _stateManager
+        );
+        await using ApplicationDbContext supplied = _testDb.CreateContext();
+        await using ApplicationDbContext observer = _testDb.CreateContext();
+
+        await coordinator.ShouldProcessAsync(
+            chapter.Id,
+            StripDetectionMode.DetectOnly,
+            supplied,
+            ct
+        );
+        Assert.Equal(0, factory.CreatedCount);
+
+        await coordinator.ShouldProcessAsync(chapter.Id, StripDetectionMode.DetectOnly, null, ct);
+        Assert.True(factory.CreatedCount >= 1);
+        Assert.Empty(observer.ChangeTracker.Entries());
     }
 }

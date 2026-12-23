@@ -1,4 +1,5 @@
 using System.IO.Compression;
+using System.Runtime.ExceptionServices;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -15,6 +16,7 @@ using MangaIngestWithUpscaling.Services.ChapterRecognition;
 using MangaIngestWithUpscaling.Services.ImageFiltering;
 using MangaIngestWithUpscaling.Services.Integrations;
 using MangaIngestWithUpscaling.Services.LibraryFiltering;
+using MangaIngestWithUpscaling.Services.LibraryIntegrity;
 using MangaIngestWithUpscaling.Shared.Constants;
 using MangaIngestWithUpscaling.Shared.Data.Analysis;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
@@ -53,6 +55,18 @@ public partial class IngestProcessor(
 ) : IIngestProcessor
 {
     public async Task ProcessAsync(Library library, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(library);
+
+        // Every caller (PeriodicIngestWatcher, ScanIngestTask, tests) serializes per library here;
+        // the lease is released on every early return, exception or cancellation.
+        using IDisposable lease = await LibraryIngestGate
+            .AcquireAsync(library.Id, cancellationToken)
+            .ConfigureAwait(false);
+        await ProcessAsyncCore(library, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task ProcessAsyncCore(Library library, CancellationToken cancellationToken)
     {
         if (library.Id != 0 && dbContext.Entry(library).State == EntityState.Detached)
         {
@@ -366,6 +380,10 @@ public partial class IngestProcessor(
             processedSeriesEntities.AddRange(resolvedGroups.Select(group => group.Manga));
         }
 
+        // Non-cancellation per-work-unit failures are accumulated so the remaining work units in
+        // the sweep still process and persist their chapters; the first failure is rethrown after
+        // the sweep's post-processing so it is never silently swallowed as a successful sweep.
+        var sweepFailures = new List<Exception>();
         for (int workUnitIndex = 0; workUnitIndex < workUnits.Count; workUnitIndex++)
         {
             IngestWorkUnit workUnit = workUnits[workUnitIndex];
@@ -380,6 +398,8 @@ public partial class IngestProcessor(
 
             List<ProcessedChapterInfo> finalProcessedItems = processedItems;
             ChapterMergeResult? mergeResult = null;
+            Exception? workUnitFailure = null;
+            OperationCanceledException? workUnitCancellation = null;
             var pendingIngestPartDeletions = new List<PendingIngestPartDeletion>();
             OriginalArchiveIndex? ingestMergeOriginals = null;
             ChapterMergeIngestMergeResult? ingestPlannerMerge = null;
@@ -1064,18 +1084,46 @@ public partial class IngestProcessor(
                         continue;
                     }
 
-                    // Pass both original and renamed info
-                    Chapter? foundMatch = await IngestUpscaledChapterIfMatchFound(
-                        originalChapter,
-                        renamedChapter,
-                        seriesEntity,
-                        library,
-                        pci.IngestRootPath,
-                        pci.UpscalerProfile,
-                        upscalerProfileCache,
-                        originalsWorkspace,
-                        cancellationToken
-                    );
+                    // Pass both original and renamed info. A post-publish failure here must not
+                    // abort the sweep before pending chapter rows placed earlier in this work unit
+                    // are saved; record it, keep going through the work-unit save below (which
+                    // persists the earlier rows), then surface the failure after the sweep.
+                    Chapter? foundMatch;
+                    try
+                    {
+                        foundMatch = await IngestUpscaledChapterIfMatchFound(
+                            originalChapter,
+                            renamedChapter,
+                            seriesEntity,
+                            library,
+                            pci.IngestRootPath,
+                            pci.UpscalerProfile,
+                            upscalerProfileCache,
+                            originalsWorkspace,
+                            cancellationToken
+                        );
+                    }
+                    catch (OperationCanceledException ex)
+                        when (cancellationToken.IsCancellationRequested)
+                    {
+                        workUnitCancellation = ex;
+                        break;
+                    }
+                    catch (Exception ex)
+                    {
+                        workUnitFailure ??= ex;
+                        // The upscaled ingest path logs its own post-publish attribution; this
+                        // outer record only states that the work unit failed and how the sweep
+                        // continues, so the two messages never contradict each other.
+                        logger.LogError(
+                            ex,
+                            "Ingest of upscaled chapter {FileName} for series {SeriesTitle} failed; recording the failure, saving pending chapter rows from this work unit and continuing the sweep before surfacing it.",
+                            renamedChapter.FileName,
+                            seriesEntity.PrimaryTitle
+                        );
+                        continue;
+                    }
+
                     if (foundMatch != null)
                     {
                         int chapterIndex = chaptersToUpscale.FindIndex(c => c.Id == foundMatch.Id);
@@ -1483,7 +1531,7 @@ public partial class IngestProcessor(
                         {
                             try
                             {
-                                var filterResult =
+                                ImageFilterResult? filterResult =
                                     await imageFilterService.ApplyFiltersToChapterAsync(
                                         targetPath,
                                         null,
@@ -1500,7 +1548,8 @@ public partial class IngestProcessor(
                                         },
                                         cancellationToken
                                     );
-                                if (filterResult.FilteredCount > 0)
+                                RecordFilterMatchStatistics(library, filterResult);
+                                if (filterResult is { FilteredCount: > 0 })
                                 {
                                     logger.LogInformation(
                                         "Filtered {Count} images from chapter {FileName} during ingest",
@@ -1705,25 +1754,173 @@ public partial class IngestProcessor(
                 }
             }
 
-            await LibraryGraphMutationVersioning.SaveGraphChangesAsync(
-                dbContext,
-                LibraryMutationValidation.ConfiguredRoots(library),
-                ct => dbContext.SaveChangesAsync(ct),
-                cancellationToken
-            );
+            // On cancellation raised by the upscaled ingest step the sweep token is already
+            // cancelled, but rows/files already placed earlier in this work unit must still be
+            // persisted; salvage with a non-cancelled token and report a salvage failure instead of
+            // losing the original exception. Scope: only an OperationCanceledException caught around
+            // the upscaled ingest call sets workUnitCancellation, so a cancellation raised during any
+            // other await in this work unit still propagates before this save (rows for files moved
+            // earlier in that unit then remain unsaved until library integrity recovery; extending
+            // the salvage to every work-unit await is a known residual).
+            CancellationToken saveToken = workUnitCancellation is null
+                ? cancellationToken
+                : CancellationToken.None;
+            Exception? saveFailure = null;
+            try
+            {
+                await LibraryGraphMutationVersioning.SaveGraphChangesAsync(
+                    dbContext,
+                    LibraryMutationValidation.ConfiguredRoots(library),
+                    ct => dbContext.SaveChangesAsync(ct),
+                    saveToken
+                );
+            }
+            catch (OperationCanceledException)
+                when (workUnitCancellation is null && cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception saveEx)
+            {
+                saveFailure = saveEx;
+            }
+
+            bool workUnitRowsSafelyPersisted = saveFailure is null;
+            if (saveFailure is not null)
+            {
+                int detachedEntryCount;
+                bool requiresIntegrityRecovery;
+                bool remainingRowsSaved;
+                Exception persistenceFailure;
+
+                // Isolate the entries that actually failed instead of leaving them in the shared
+                // change tracker: every later work unit's save would otherwise retry the same
+                // unsavable entity, throw, and abort the sweep after that unit already moved its
+                // files into the library. Remaining pending rows are saved per dependency group
+                // without discarding rows that were not shown to be unsavable; any placement whose
+                // row cannot be saved is handed to integrity recovery.
+                try
+                {
+                    WorkUnitSalvageOutcome outcome = await SalvageWorkUnitSaveAsync(
+                        library,
+                        seriesEntity,
+                        allProcessedChapters,
+                        chaptersToUpscale,
+                        upscalerProfileCache,
+                        saveToken,
+                        cancellationToken,
+                        saveFailure
+                    );
+                    detachedEntryCount = outcome.DetachedEntryCount;
+                    requiresIntegrityRecovery = outcome.RequiresIntegrityRecovery;
+                    remainingRowsSaved = outcome.RemainingRowsSaved;
+                    persistenceFailure = outcome.FinalFailure ?? saveFailure;
+                }
+                catch (OperationCanceledException)
+                    when (workUnitCancellation is null && cancellationToken.IsCancellationRequested)
+                {
+                    // SalvageWorkUnitSaveAsync scheduled integrity recovery for any detached or
+                    // still-unsaved placed chapter rows before propagating the cancellation.
+                    throw;
+                }
+
+                workUnitRowsSafelyPersisted = remainingRowsSaved && !requiresIntegrityRecovery;
+                bool saveFullyRecovered = workUnitRowsSafelyPersisted && detachedEntryCount == 0;
+
+                if (workUnitCancellation is null && !saveFullyRecovered)
+                {
+                    workUnitFailure ??= saveFailure;
+                }
+
+                if (requiresIntegrityRecovery)
+                {
+                    logger.LogError(
+                        persistenceFailure,
+                        "Failed to persist pending chapter rows for series {SeriesTitle} after a failed or cancelled ingest step; detached {DetachedCount} unsavable entity entry(ies) and placed files may lack chapter rows. Attempting to schedule library integrity recovery.",
+                        seriesEntity.PrimaryTitle,
+                        detachedEntryCount
+                    );
+                    if (workUnitCancellation is not null)
+                    {
+                        await TryScheduleLibraryIntegrityRecoveryForCancellationAsync(
+                            library,
+                            $"Scheduling library integrity recovery for pending chapter rows of series {seriesEntity.PrimaryTitle} that could not be persisted",
+                            reconciliationScope: "pending chapter rows and placed files from the failed ingest step with their database rows",
+                            unresolvedState: "placed files may remain without chapter rows"
+                        );
+                    }
+                    else
+                    {
+                        await TryScheduleLibraryIntegrityRecoveryBoundedAsync(
+                            library,
+                            $"Scheduling library integrity recovery for pending chapter rows of series {seriesEntity.PrimaryTitle} that could not be persisted",
+                            boundedWaitDescription: "integrity recovery scheduling grace period",
+                            reconciliationScope: "pending chapter rows and placed files from the failed ingest step with their database rows",
+                            unresolvedState: "placed files may remain without chapter rows"
+                        );
+                    }
+                }
+                else if (saveFullyRecovered)
+                {
+                    logger.LogWarning(
+                        saveFailure,
+                        "Initial persistence of pending chapter rows for series {SeriesTitle} failed transiently; retrying persisted all pending rows without detaching any entity entry.",
+                        seriesEntity.PrimaryTitle
+                    );
+                }
+                else if (remainingRowsSaved)
+                {
+                    logger.LogError(
+                        saveFailure,
+                        "Failed to persist pending chapter rows for series {SeriesTitle} after a failed or cancelled ingest step; detached {DetachedCount} unsavable entity entry(ies) and persisted the remaining pending rows.",
+                        seriesEntity.PrimaryTitle,
+                        detachedEntryCount
+                    );
+                }
+                else
+                {
+                    logger.LogError(
+                        saveFailure,
+                        "Failed to persist pending chapter rows for series {SeriesTitle} after a failed or cancelled ingest step; detached {DetachedCount} unsavable entity entry(ies) and no other pending rows remained to persist.",
+                        seriesEntity.PrimaryTitle,
+                        detachedEntryCount
+                    );
+                }
+            }
 
             // The save committed new/changed chapter rows (and published their version), so a
             // snapshot captured before it is not a valid view of the library any more: drop the
             // slot instead of serving it; the next acquisition reloads fail-closed.
             originalsWorkspace.Drop(OperationOriginalsSlot);
 
+            if (workUnitCancellation is not null)
+            {
+                ExceptionDispatchInfo.Capture(workUnitCancellation).Throw();
+            }
+
             // Only after the database changes persist may the merged ingest input parts be deleted.
-            await DeletePendingIngestPartFilesAsync(
-                pendingIngestPartDeletions,
-                library,
-                originalsWorkspace,
-                cancellationToken
-            );
+            if (workUnitRowsSafelyPersisted)
+            {
+                await DeletePendingIngestPartFilesAsync(
+                    pendingIngestPartDeletions,
+                    library,
+                    originalsWorkspace,
+                    cancellationToken
+                );
+            }
+            else if (pendingIngestPartDeletions.Count > 0)
+            {
+                logger.LogWarning(
+                    "Preserving {Count} merged ingest input part(s) for series {SeriesTitle} because pending chapter rows could not be persisted.",
+                    pendingIngestPartDeletions.Count,
+                    seriesEntity.PrimaryTitle
+                );
+            }
+
+            if (workUnitFailure is not null)
+            {
+                sweepFailures.Add(workUnitFailure);
+            }
         }
 
         var chaptersDeferredForSplit = new HashSet<int>();
@@ -1790,6 +1987,16 @@ public partial class IngestProcessor(
                 originalsWorkspace,
                 cancellationToken
             );
+        }
+
+        if (sweepFailures.Count > 0)
+        {
+            logger.LogError(
+                "Ingest sweep for library {LibraryName} completed with {FailureCount} failed work unit(s); the remaining work units were processed and their pending chapter rows were saved. Surfacing the first failure.",
+                library.Name,
+                sweepFailures.Count
+            );
+            ExceptionDispatchInfo.Capture(sweepFailures[0]).Throw();
         }
     }
 
@@ -2504,7 +2711,7 @@ public partial class IngestProcessor(
                         .FirstOrDefault(root =>
                             ArchiveFileSafety.IsStrictlyUnderDirectory(cbzPath, root!)
                         );
-                    ImageFilterResult filterResult;
+                    ImageFilterResult? filterResult;
                     if (owningLibraryRoot is null)
                     {
                         // The ingest source is under an ingest root outside every configured
@@ -2566,7 +2773,8 @@ public partial class IngestProcessor(
                         }
                     }
 
-                    if (filterResult.FilteredCount > 0)
+                    RecordFilterMatchStatistics(library, filterResult);
+                    if (filterResult is { FilteredCount: > 0 })
                     {
                         logger.LogInformation(
                             "Filtered {Count} images from upscaled chapter {FileName} during ingest",
@@ -2694,6 +2902,15 @@ public partial class IngestProcessor(
         }
 
         string stagedPath = validatedStagedPath;
+        // True only once the upscaled archive has been verified as published at its destination.
+        // From that point on a failure must never be reported as "no chapter state was changed":
+        // the archive is already in the library and needs integrity recovery to reconcile the row.
+        bool upscaledArchivePublished = false;
+        // The post-publish step currently running. Tracked so a cancellation/failure during
+        // workspace settlement or duplicate-source cleanup is not misreported as a database
+        // mark-up failure, and so no staged-source restore is attempted after publish consumed it.
+        string publishedPhaseGerund = "publishing";
+        string publishedPhaseAction = "publish";
         try
         {
             // Stage the ingest source as a sibling of the destination (so the publish is a
@@ -2843,29 +3060,6 @@ public partial class IngestProcessor(
                     cancellationToken
                 );
 
-            if (publishResult.Status == UpscaledReconciliationStatus.Success)
-            {
-                // The publish boundary published +1 for the upscaled root. Settle the workspace
-                // snapshot against that exact publication so the following duplicate-cleanup
-                // session reuses it instead of reloading the library index. A failed settle drops
-                // the slot (next acquisition reloads fresh fail-closed).
-                bool settled = await originalsWorkspace.SettleAsync(
-                    OperationOriginalsSlot,
-                    LibraryRootSet.Create([library.UpscaledLibraryPath]),
-                    null,
-                    heldBatch: null,
-                    cancellationToken
-                );
-                if (!settled)
-                {
-                    logger.LogWarning(
-                        "Could not settle the ingest workspace snapshot after publishing upscaled chapter {FileName} to {TargetPath}; the next acquisition will reload the original archive index.",
-                        renamedUpscaled.FileName,
-                        upscaleTargetPath
-                    );
-                }
-            }
-
             bool targetPresent =
                 PathEntryExists(upscaleTargetPath)
                 || FileSystemEntryExists(fileSystem, upscaleTargetPath);
@@ -2880,9 +3074,43 @@ public partial class IngestProcessor(
                 && targetReadable
             )
             {
+                // The publish boundary already returned Success with the destination verified and
+                // the staging path consumed. Mark the published state before any await so a
+                // cancellation or failure during settlement/cleanup/marking never enters the
+                // pre-publish branch (no staged-source restore, truthful published-archive error,
+                // integrity recovery scheduled).
+                upscaledArchivePublished = true;
+
+                // The publish boundary published +1 for the upscaled root. Settle the workspace
+                // snapshot against that exact publication so the following duplicate-cleanup
+                // session reuses it instead of reloading the library index. A failed settle drops
+                // the slot (next acquisition reloads fresh fail-closed).
+                publishedPhaseGerund = "settling the workspace snapshot after publishing";
+                publishedPhaseAction = "settle the workspace snapshot after publishing";
+                bool settled = await originalsWorkspace.SettleAsync(
+                    OperationOriginalsSlot,
+                    LibraryRootSet.Create([library.UpscaledLibraryPath]),
+                    null,
+                    heldBatch: null,
+                    cancellationToken
+                );
+                if (!settled)
+                {
+                    originalsWorkspace.Drop(OperationOriginalsSlot);
+                    logger.LogWarning(
+                        "Could not settle the ingest workspace snapshot after publishing upscaled chapter {FileName} to {TargetPath}; the next acquisition will reload the original archive index.",
+                        renamedUpscaled.FileName,
+                        upscaleTargetPath
+                    );
+                }
+
                 // The verified destination now holds the upscaled archive. Only a duplicate source
                 // that the staging move itself left behind, and that is still exactly that file,
                 // may be removed; a re-delivered source is preserved untouched.
+                publishedPhaseGerund =
+                    "removing the verified duplicate ingest source after publishing";
+                publishedPhaseAction =
+                    "remove the verified duplicate ingest source after publishing";
                 await RemoveVerifiedDuplicateIngestSourceAsync(
                     library,
                     cbzPath,
@@ -2895,19 +3123,97 @@ public partial class IngestProcessor(
                     cancellationToken
                 );
 
-                nonUpscaledChapter.IsUpscaled = true;
-                if (profileToUse != null)
+                publishedPhaseGerund = "marking";
+                publishedPhaseAction = "mark";
+
+                // The row may have been added earlier in this same sweep (still only reachable via
+                // the manga's chapter collection until change detection runs) and not persisted
+                // yet; its insert carries the upscale mark, so no guarded update applies.
+                dbContext.ChangeTracker.DetectChanges();
+                if (dbContext.Entry(nonUpscaledChapter).State == EntityState.Added)
                 {
-                    nonUpscaledChapter.UpscalerProfileId = profileToUse.Id;
-                    nonUpscaledChapter.UpscalerProfile = profileToUse;
+                    nonUpscaledChapter.IsUpscaled = true;
+                    if (profileToUse != null)
+                    {
+                        nonUpscaledChapter.UpscalerProfileId = profileToUse.Id;
+                        nonUpscaledChapter.UpscalerProfile = profileToUse;
+                    }
+
+                    logger.LogInformation(
+                        "Published ingest upscaled chapter {FileName} to {TargetPath} through the archive mutation boundary.",
+                        renamedUpscaled.FileName,
+                        upscaleTargetPath
+                    );
+                    return nonUpscaledChapter;
                 }
 
-                logger.LogInformation(
-                    "Published ingest upscaled chapter {FileName} to {TargetPath} through the archive mutation boundary.",
+                ChapterMarkUpscaledOutcome markOutcome;
+                await using (
+                    LibraryMutationBatch markBatch =
+                        await LibraryArchiveMutationGate.AcquireBatchAsync(
+                            LibraryGraphMutationVersioning.ConfiguredRoots(library),
+                            cancellationToken
+                        )
+                )
+                {
+                    // The verified upscaled archive has already been published under a library root,
+                    // so the mutation version must advance while this gate is held even when the
+                    // guarded row update classifies a concurrent delete/rename conflict.
+                    markBatch.MarkMutationStarting();
+
+                    if (
+                        profileToUse is not null
+                        && dbContext.Entry(profileToUse).State == EntityState.Added
+                    )
+                    {
+                        // A profile created from ingest metadata only has a temporary key until it
+                        // is inserted; persist it so the guarded update writes its real foreign key.
+                        await dbContext.SaveChangesAsync(cancellationToken);
+                    }
+
+                    markOutcome = await ChapterRowWriteGuard.TryMarkUpscaledAsync(
+                        dbContext,
+                        nonUpscaledChapter,
+                        profileToUse?.Id,
+                        cancellationToken
+                    );
+                }
+
+                // The guarded row write (or the archive publication that preceded a conflict)
+                // advanced the library mutation version, so an earlier workspace snapshot is stale.
+                originalsWorkspace.Drop(OperationOriginalsSlot);
+
+                if (markOutcome == ChapterMarkUpscaledOutcome.Updated)
+                {
+                    if (profileToUse != null)
+                    {
+                        nonUpscaledChapter.UpscalerProfile = profileToUse;
+                    }
+
+                    logger.LogInformation(
+                        "Published ingest upscaled chapter {FileName} to {TargetPath} through the archive mutation boundary and marked chapter {ChapterId} upscaled.",
+                        renamedUpscaled.FileName,
+                        upscaleTargetPath,
+                        nonUpscaledChapter.Id
+                    );
+                    return nonUpscaledChapter;
+                }
+
+                string markOutcomeDescription =
+                    markOutcome == ChapterMarkUpscaledOutcome.Deleted ? "deleted" : "changed";
+                logger.LogWarning(
+                    "Refusing to mark ingest upscaled chapter {FileName} (chapter {ChapterId}) upscaled after publishing {TargetPath}: the chapter row was {Outcome} concurrently. The published upscaled archive and the original archive were preserved.",
                     renamedUpscaled.FileName,
-                    upscaleTargetPath
+                    nonUpscaledChapter.Id,
+                    upscaleTargetPath,
+                    markOutcomeDescription
                 );
-                return nonUpscaledChapter;
+                await TryScheduleLibraryIntegrityRecoveryBoundedAsync(
+                    library,
+                    $"Scheduling library integrity recovery after a concurrently {markOutcomeDescription} chapter row for published ingest upscaled chapter {renamedUpscaled.FileName}",
+                    boundedWaitDescription: "integrity recovery scheduling grace period"
+                );
+                return null;
             }
 
             logger.LogWarning(
@@ -2945,6 +3251,25 @@ public partial class IngestProcessor(
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
+            if (upscaledArchivePublished)
+            {
+                // The publish consumed the staging path, so never attempt a staged-source restore;
+                // drop any workspace snapshot that the interrupted step left unsettled.
+                originalsWorkspace.Drop(OperationOriginalsSlot);
+                logger.LogError(
+                    "Cancellation interrupted {Phase} ingest upscaled chapter {FileName} (chapter {ChapterId}) after its upscaled archive was published to {TargetPath}. The published upscaled archive and the original archive are preserved; the chapter row remains unmarked.",
+                    publishedPhaseGerund,
+                    renamedUpscaled.FileName,
+                    nonUpscaledChapter.Id,
+                    upscaleTargetPath
+                );
+                await TryScheduleLibraryIntegrityRecoveryForCancellationAsync(
+                    library,
+                    $"Scheduling library integrity recovery for published but unmarked ingest upscaled chapter {renamedUpscaled.FileName} after cancellation during {publishedPhaseGerund}"
+                );
+                throw;
+            }
+
             if (!string.IsNullOrWhiteSpace(stagedPath))
             {
                 await TryRestoreIngestStagedSourceAsync(
@@ -2961,6 +3286,27 @@ public partial class IngestProcessor(
         }
         catch (Exception ex)
         {
+            if (upscaledArchivePublished)
+            {
+                originalsWorkspace.Drop(OperationOriginalsSlot);
+                logger.LogError(
+                    ex,
+                    "Failed to {Phase} ingest upscaled chapter {FileName} (chapter {ChapterId}) after its upscaled archive was published to {TargetPath}. The published upscaled archive and the original archive are preserved; the chapter row remains unmarked.",
+                    publishedPhaseAction,
+                    renamedUpscaled.FileName,
+                    nonUpscaledChapter.Id,
+                    upscaleTargetPath
+                );
+                await TryScheduleLibraryIntegrityRecoveryBoundedAsync(
+                    library,
+                    $"Scheduling library integrity recovery for published but unmarked ingest upscaled chapter {renamedUpscaled.FileName} after a failure during {publishedPhaseGerund}",
+                    boundedWaitDescription: "integrity recovery scheduling grace period"
+                );
+                // A published but unmarked archive is a failed sweep step, not a successful refusal:
+                // surface it instead of swallowing it as if no chapter state had changed.
+                throw;
+            }
+
             logger.LogError(
                 ex,
                 "Error publishing ingest upscaled chapter {FoundFileName} to target path {TargetPath}. The ingest source and target are preserved and no chapter state was changed.",
@@ -2980,6 +3326,840 @@ public partial class IngestProcessor(
             }
 
             return null;
+        }
+    }
+
+    private sealed class PendingSaveSnapshot
+    {
+        public PendingSaveSnapshot(EntityEntry entry)
+        {
+            Entity = entry.Entity;
+            EntityClrType = entry.Metadata.ClrType;
+            State = entry.State;
+            if (Entity is Chapter chapter)
+            {
+                CapturedUpscalerProfile = chapter.UpscalerProfile;
+                CapturedUpscalerProfileId = chapter.UpscalerProfileId;
+            }
+
+            if (State is EntityState.Modified or EntityState.Deleted)
+            {
+                OriginalValues = entry.Properties.ToDictionary(
+                    property => property.Metadata.Name,
+                    property => property.OriginalValue
+                );
+            }
+
+            ShadowCurrentValues = entry
+                .Properties.Where(property => property.Metadata.IsShadowProperty())
+                .ToDictionary(
+                    property => property.Metadata.Name,
+                    property => property.CurrentValue
+                );
+            if (State == EntityState.Modified)
+            {
+                ModifiedProperties = entry
+                    .Properties.Where(property => property.IsModified)
+                    .Select(property => property.Metadata.Name)
+                    .ToHashSet(StringComparer.Ordinal);
+            }
+        }
+
+        public object Entity { get; }
+        public Type EntityClrType { get; }
+        public EntityState State { get; }
+        public UpscalerProfile? CapturedUpscalerProfile { get; }
+        public int? CapturedUpscalerProfileId { get; }
+        public Dictionary<string, object?>? OriginalValues { get; }
+        public Dictionary<string, object?>? ShadowCurrentValues { get; }
+        public HashSet<string> ModifiedProperties { get; } = new(StringComparer.Ordinal);
+        public bool IsResolved { get; set; }
+        public bool IsTrackedPending { get; set; }
+
+        public void Detach(ApplicationDbContext context)
+        {
+            EntityEntry entry = context.Entry(Entity);
+            if (entry.State != EntityState.Detached)
+            {
+                entry.State = EntityState.Detached;
+            }
+
+            IsTrackedPending = false;
+        }
+
+        public EntityEntry Restore(ApplicationDbContext context)
+        {
+            EntityEntry entry = context.Entry(Entity);
+            entry.State = State;
+            if (ShadowCurrentValues is { Count: > 0 })
+            {
+                foreach (var property in entry.Properties)
+                {
+                    if (
+                        property.Metadata.IsShadowProperty()
+                        && ShadowCurrentValues.TryGetValue(
+                            property.Metadata.Name,
+                            out object? shadowValue
+                        )
+                    )
+                    {
+                        property.CurrentValue = shadowValue;
+                    }
+                }
+            }
+
+            if (OriginalValues is not null)
+            {
+                foreach (var property in entry.Properties)
+                {
+                    if (
+                        OriginalValues.TryGetValue(
+                            property.Metadata.Name,
+                            out object? originalValue
+                        )
+                    )
+                    {
+                        property.OriginalValue = originalValue;
+                    }
+                }
+            }
+
+            if (Entity is Chapter chapter && CapturedUpscalerProfile is { } capturedProfile)
+            {
+                // Detaching a newly added profile clears the dependent chapter's temporary FK, and
+                // the profile group is saved before the chapter group. Rebind to the persisted
+                // profile (with its real key) when it is still tracked; a discarded profile leaves
+                // the null references ClearProfileReferences already cleared.
+                if (context.Entry(capturedProfile).State != EntityState.Detached)
+                {
+                    chapter.UpscalerProfile = capturedProfile;
+                    if (capturedProfile.Id != 0)
+                    {
+                        chapter.UpscalerProfileId = capturedProfile.Id;
+                    }
+                    else if (CapturedUpscalerProfileId is int capturedProfileId)
+                    {
+                        chapter.UpscalerProfileId = capturedProfileId;
+                    }
+                }
+            }
+
+            if (State == EntityState.Modified)
+            {
+                foreach (var property in entry.Properties)
+                {
+                    bool changed = !Equals(property.OriginalValue, property.CurrentValue);
+                    property.IsModified =
+                        ModifiedProperties.Contains(property.Metadata.Name) && changed;
+                }
+            }
+
+            IsTrackedPending = true;
+            return entry;
+        }
+    }
+
+    private sealed class WorkUnitSalvageOutcome
+    {
+        public int DetachedEntryCount { get; set; }
+        public bool RequiresIntegrityRecovery { get; set; }
+        public bool RemainingRowsSaved { get; set; }
+        public Exception? FinalFailure { get; set; }
+    }
+
+    private sealed class UnattributableSaveFailureException : Exception
+    {
+        public UnattributableSaveFailureException(Exception inner)
+            : base("A save failure could not be attributed to a pending entity.", inner) { }
+    }
+
+    private sealed record SaveAttemptResult(
+        bool Succeeded,
+        Exception? Failure,
+        bool Unattributable
+    );
+
+    /// <summary>
+    ///     Salvages a failed work-unit save without discarding salvageable rows: captures the
+    ///     pending entries, detaches them, then restores and saves them one dependency group at a
+    ///     time (profiles before chapters before dependent merge-info rows). A failing group is
+    ///     bisected so only entries that fail on their own are discarded; single-entry leaves and
+    ///     transient non-<see cref="DbUpdateException" /> failures get bounded retries first.
+    /// </summary>
+    private async Task<WorkUnitSalvageOutcome> SalvageWorkUnitSaveAsync(
+        Library library,
+        Manga seriesEntity,
+        List<Chapter> allProcessedChapters,
+        List<Chapter> chaptersToUpscale,
+        Dictionary<UpscalerProfileJsonDto, UpscalerProfile> upscalerProfileCache,
+        CancellationToken saveToken,
+        CancellationToken cancellationToken,
+        Exception initialFailure
+    )
+    {
+        var outcome = new WorkUnitSalvageOutcome { FinalFailure = initialFailure };
+        List<PendingSaveSnapshot> snapshots = CapturePendingSaveSnapshots();
+        if (snapshots.Count == 0)
+        {
+            outcome.RemainingRowsSaved = false;
+            return outcome;
+        }
+
+        bool pendingChapterWorkAtRisk = snapshots.Any(snapshot =>
+            snapshot.Entity is Chapter
+            && snapshot.State is EntityState.Added or EntityState.Modified
+        );
+        foreach (PendingSaveSnapshot snapshot in snapshots)
+        {
+            snapshot.Detach(dbContext);
+        }
+
+        List<(Type EntityType, List<PendingSaveSnapshot> Snapshots)> groups =
+            BuildDependencyOrderedSaveGroups(snapshots);
+        try
+        {
+            foreach (List<PendingSaveSnapshot> group in groups.Select(entry => entry.Snapshots))
+            {
+                List<PendingSaveSnapshot> toRestore = group
+                    .Where(snapshot => !snapshot.IsResolved)
+                    .ToList();
+                if (toRestore.Count == 0)
+                {
+                    continue;
+                }
+
+                foreach (PendingSaveSnapshot snapshot in toRestore)
+                {
+                    snapshot.Restore(dbContext);
+                }
+
+                await SalvageSaveGroupAsync(
+                    library,
+                    seriesEntity,
+                    allProcessedChapters,
+                    chaptersToUpscale,
+                    upscalerProfileCache,
+                    snapshots,
+                    outcome,
+                    toRestore,
+                    saveToken,
+                    cancellationToken
+                );
+            }
+
+            outcome.RemainingRowsSaved = true;
+            return outcome;
+        }
+        catch (OperationCanceledException)
+        {
+            List<PendingSaveSnapshot> unresolved = snapshots
+                .Where(snapshot => !snapshot.IsResolved)
+                .ToList();
+            bool unresolvedChapterRisk =
+                pendingChapterWorkAtRisk
+                || unresolved.Any(snapshot =>
+                    snapshot.Entity is Chapter
+                    && snapshot.State is EntityState.Added or EntityState.Modified
+                );
+            DiscardPendingSaveSnapshots(
+                unresolved,
+                seriesEntity,
+                allProcessedChapters,
+                chaptersToUpscale,
+                upscalerProfileCache,
+                snapshots,
+                outcome
+            );
+            outcome.RemainingRowsSaved = false;
+            if (outcome.RequiresIntegrityRecovery || unresolvedChapterRisk)
+            {
+                await TryScheduleLibraryIntegrityRecoveryForCancellationAsync(
+                    library,
+                    $"Scheduling library integrity recovery for pending chapter rows of series {seriesEntity.PrimaryTitle} after cancellation interrupted saving the failed work-unit rows",
+                    reconciliationScope: "pending chapter rows and placed files from the failed ingest step with their database rows",
+                    unresolvedState: "placed files may remain without chapter rows"
+                );
+            }
+
+            throw;
+        }
+        catch (UnattributableSaveFailureException ex)
+        {
+            List<PendingSaveSnapshot> unresolved = snapshots
+                .Where(snapshot => !snapshot.IsResolved)
+                .ToList();
+            DiscardPendingSaveSnapshots(
+                unresolved,
+                seriesEntity,
+                allProcessedChapters,
+                chaptersToUpscale,
+                upscalerProfileCache,
+                snapshots,
+                outcome
+            );
+            outcome.RemainingRowsSaved = false;
+            outcome.FinalFailure = ex.InnerException ?? ex;
+            return outcome;
+        }
+    }
+
+    private async Task SalvageSaveGroupAsync(
+        Library library,
+        Manga seriesEntity,
+        List<Chapter> allProcessedChapters,
+        List<Chapter> chaptersToUpscale,
+        Dictionary<UpscalerProfileJsonDto, UpscalerProfile> upscalerProfileCache,
+        IReadOnlyList<PendingSaveSnapshot> allSnapshots,
+        WorkUnitSalvageOutcome outcome,
+        List<PendingSaveSnapshot> entries,
+        CancellationToken saveToken,
+        CancellationToken cancellationToken
+    )
+    {
+        if (entries.Count == 0)
+        {
+            return;
+        }
+
+        SaveAttemptResult attempt = await TrySaveSnapshotEntriesAsync(
+            library,
+            entries,
+            saveToken,
+            cancellationToken
+        );
+        if (attempt.Succeeded)
+        {
+            foreach (PendingSaveSnapshot snapshot in entries)
+            {
+                snapshot.IsTrackedPending = false;
+                snapshot.IsResolved = true;
+            }
+
+            return;
+        }
+
+        if (attempt.Unattributable)
+        {
+            throw new UnattributableSaveFailureException(attempt.Failure!);
+        }
+
+        outcome.FinalFailure = attempt.Failure;
+        if (entries.Count == 1)
+        {
+            DiscardPendingSaveSnapshots(
+                [entries[0]],
+                seriesEntity,
+                allProcessedChapters,
+                chaptersToUpscale,
+                upscalerProfileCache,
+                allSnapshots,
+                outcome
+            );
+            return;
+        }
+
+        int midpoint = entries.Count / 2;
+        List<PendingSaveSnapshot> left = entries.GetRange(0, midpoint);
+        List<PendingSaveSnapshot> right = entries.GetRange(midpoint, entries.Count - midpoint);
+        foreach (PendingSaveSnapshot snapshot in right)
+        {
+            if (snapshot.IsTrackedPending)
+            {
+                snapshot.Detach(dbContext);
+            }
+        }
+
+        await SalvageSaveGroupAsync(
+            library,
+            seriesEntity,
+            allProcessedChapters,
+            chaptersToUpscale,
+            upscalerProfileCache,
+            allSnapshots,
+            outcome,
+            left,
+            saveToken,
+            cancellationToken
+        );
+
+        List<PendingSaveSnapshot> remainingRight = [];
+        foreach (PendingSaveSnapshot snapshot in right)
+        {
+            if (snapshot.IsResolved)
+            {
+                continue;
+            }
+
+            snapshot.Restore(dbContext);
+            remainingRight.Add(snapshot);
+        }
+
+        await SalvageSaveGroupAsync(
+            library,
+            seriesEntity,
+            allProcessedChapters,
+            chaptersToUpscale,
+            upscalerProfileCache,
+            allSnapshots,
+            outcome,
+            remainingRight,
+            saveToken,
+            cancellationToken
+        );
+    }
+
+    private async Task<SaveAttemptResult> TrySaveSnapshotEntriesAsync(
+        Library library,
+        IReadOnlyList<PendingSaveSnapshot> entries,
+        CancellationToken saveToken,
+        CancellationToken cancellationToken
+    )
+    {
+        // A single remaining entity is retried once so a transient provider/DbUpdateException
+        // does not discard a row that would save; multi-entity failures are narrowed by bisection
+        // instead. A non-DbUpdateException identifies no entity at all, so retry it a bounded
+        // number of times before giving up on the salvage as unattributable.
+        int leafRetriesRemaining = entries.Count == 1 ? 1 : 0;
+        int nonDbUpdateAttemptsRemaining = 3;
+        while (true)
+        {
+            try
+            {
+                await LibraryGraphMutationVersioning.SaveGraphChangesAsync(
+                    dbContext,
+                    LibraryMutationValidation.ConfiguredRoots(library),
+                    ct => dbContext.SaveChangesAsync(ct),
+                    saveToken
+                );
+                return new SaveAttemptResult(true, null, false);
+            }
+            catch (OperationCanceledException)
+                when (cancellationToken.IsCancellationRequested || saveToken.IsCancellationRequested
+                )
+            {
+                throw;
+            }
+            catch (DbUpdateException ex)
+            {
+                if (leafRetriesRemaining > 0)
+                {
+                    leafRetriesRemaining--;
+                    continue;
+                }
+
+                return new SaveAttemptResult(false, ex, false);
+            }
+            catch (Exception ex)
+            {
+                nonDbUpdateAttemptsRemaining--;
+                if (nonDbUpdateAttemptsRemaining > 0)
+                {
+                    continue;
+                }
+
+                return new SaveAttemptResult(false, ex, true);
+            }
+        }
+    }
+
+    private List<PendingSaveSnapshot> CapturePendingSaveSnapshots()
+    {
+        dbContext.ChangeTracker.DetectChanges();
+        return dbContext
+            .ChangeTracker.Entries()
+            .Where(entry =>
+                entry.State is EntityState.Added or EntityState.Modified or EntityState.Deleted
+            )
+            .Select(entry => new PendingSaveSnapshot(entry))
+            .ToList();
+    }
+
+    private List<(
+        Type EntityType,
+        List<PendingSaveSnapshot> Snapshots
+    )> BuildDependencyOrderedSaveGroups(List<PendingSaveSnapshot> snapshots)
+    {
+        var order = new List<Type>();
+        var byType = new Dictionary<Type, List<PendingSaveSnapshot>>();
+        foreach (PendingSaveSnapshot snapshot in snapshots)
+        {
+            if (!byType.TryGetValue(snapshot.EntityClrType, out List<PendingSaveSnapshot>? list))
+            {
+                list = [];
+                byType[snapshot.EntityClrType] = list;
+                order.Add(snapshot.EntityClrType);
+            }
+
+            list.Add(snapshot);
+        }
+
+        var dependencies = new Dictionary<Type, HashSet<Type>>();
+        foreach (Type entityType in order)
+        {
+            var requiredTypes = new HashSet<Type>();
+            var metadata = dbContext.Model.FindEntityType(entityType);
+            if (metadata is not null)
+            {
+                foreach (var foreignKey in metadata.GetForeignKeys())
+                {
+                    Type principalType = foreignKey.PrincipalEntityType.ClrType;
+                    if (principalType != entityType && byType.ContainsKey(principalType))
+                    {
+                        requiredTypes.Add(principalType);
+                    }
+                }
+            }
+
+            dependencies[entityType] = requiredTypes;
+        }
+
+        var remaining = new HashSet<Type>(order);
+        var result = new List<(Type EntityType, List<PendingSaveSnapshot> Snapshots)>();
+        while (remaining.Count > 0)
+        {
+            Type? next = order.FirstOrDefault(type =>
+                remaining.Contains(type)
+                && dependencies[type].All(principal => !remaining.Contains(principal))
+            );
+            // A metadata cycle is unexpected for ingest rows; fall back to the capture order so
+            // salvage still makes progress instead of looping.
+            next ??= order.First(type => remaining.Contains(type));
+            result.Add((next, byType[next]));
+            remaining.Remove(next);
+        }
+
+        return result;
+    }
+
+    private void DiscardPendingSaveSnapshots(
+        IEnumerable<PendingSaveSnapshot> snapshotsToDiscard,
+        Manga seriesEntity,
+        List<Chapter> allProcessedChapters,
+        List<Chapter> chaptersToUpscale,
+        Dictionary<UpscalerProfileJsonDto, UpscalerProfile> upscalerProfileCache,
+        IReadOnlyList<PendingSaveSnapshot> allSnapshots,
+        WorkUnitSalvageOutcome outcome
+    )
+    {
+        var discarded = new HashSet<PendingSaveSnapshot>(snapshotsToDiscard);
+        foreach (PendingSaveSnapshot candidate in discarded.ToList())
+        {
+            if (candidate.Entity is not Chapter failedChapter)
+            {
+                continue;
+            }
+
+            foreach (PendingSaveSnapshot other in allSnapshots)
+            {
+                if (
+                    other.IsResolved
+                    || discarded.Contains(other)
+                    || other.Entity is not MergedChapterInfo mergedInfo
+                )
+                {
+                    continue;
+                }
+
+                if (RefersToChapter(mergedInfo, failedChapter))
+                {
+                    discarded.Add(other);
+                }
+            }
+        }
+
+        foreach (PendingSaveSnapshot snapshot in discarded)
+        {
+            if (snapshot.IsResolved)
+            {
+                continue;
+            }
+
+            if (snapshot.IsTrackedPending)
+            {
+                snapshot.Detach(dbContext);
+            }
+
+            snapshot.IsResolved = true;
+            outcome.DetachedEntryCount++;
+            switch (snapshot.Entity)
+            {
+                case Chapter chapter:
+                    if (snapshot.State is EntityState.Added or EntityState.Modified)
+                    {
+                        outcome.RequiresIntegrityRecovery = true;
+                    }
+
+                    seriesEntity.Chapters.Remove(chapter);
+                    allProcessedChapters.Remove(chapter);
+                    chaptersToUpscale.Remove(chapter);
+                    break;
+                case UpscalerProfile profile:
+                    foreach (
+                        UpscalerProfileJsonDto key in upscalerProfileCache
+                            .Where(pair => ReferenceEquals(pair.Value, profile))
+                            .Select(pair => pair.Key)
+                            .ToList()
+                    )
+                    {
+                        upscalerProfileCache.Remove(key);
+                    }
+
+                    if (
+                        ClearProfileReferences(
+                            profile,
+                            seriesEntity,
+                            allProcessedChapters,
+                            chaptersToUpscale,
+                            allSnapshots
+                        )
+                    )
+                    {
+                        outcome.RequiresIntegrityRecovery = true;
+                    }
+
+                    break;
+                case MergedChapterInfo:
+                    // A lost merge-info row leaves its merged chapter without durable merge
+                    // provenance (and without which the consumed source parts are not safe to
+                    // delete), so integrity recovery must run and the source parts must be kept.
+                    outcome.RequiresIntegrityRecovery = true;
+                    break;
+                default:
+                    // Any other discarded pending work-unit row may leave placed files or merged
+                    // chapters without their database row; err on the side of requiring recovery.
+                    outcome.RequiresIntegrityRecovery = true;
+                    break;
+            }
+        }
+    }
+
+    private static bool RefersToChapter(MergedChapterInfo mergedInfo, Chapter chapter) =>
+        ReferenceEquals(mergedInfo.Chapter, chapter)
+        || (chapter.Id != 0 && mergedInfo.ChapterId == chapter.Id);
+
+    private static bool ClearProfileReferences(
+        UpscalerProfile profile,
+        Manga seriesEntity,
+        List<Chapter> allProcessedChapters,
+        List<Chapter> chaptersToUpscale,
+        IReadOnlyList<PendingSaveSnapshot> allSnapshots
+    )
+    {
+        bool cleared = false;
+        var seen = new HashSet<Chapter>(ReferenceEqualityComparer.Instance);
+        foreach (
+            Chapter chapter in allSnapshots
+                .Select(snapshot => snapshot.Entity)
+                .OfType<Chapter>()
+                .Concat(seriesEntity.Chapters)
+                .Concat(allProcessedChapters)
+                .Concat(chaptersToUpscale)
+        )
+        {
+            if (!seen.Add(chapter))
+            {
+                continue;
+            }
+
+            bool refersToProfile = ReferenceEquals(chapter.UpscalerProfile, profile);
+            if (!refersToProfile && profile.Id != 0 && chapter.UpscalerProfileId == profile.Id)
+            {
+                refersToProfile = true;
+            }
+
+            if (!refersToProfile)
+            {
+                continue;
+            }
+
+            chapter.UpscalerProfileId = null;
+            chapter.UpscalerProfile = null;
+            cleared = true;
+        }
+
+        foreach (PendingSaveSnapshot snapshot in allSnapshots)
+        {
+            if (snapshot.Entity is not Chapter chapter)
+            {
+                continue;
+            }
+
+            bool capturedReference =
+                ReferenceEquals(snapshot.CapturedUpscalerProfile, profile)
+                || (
+                    profile.Id != 0
+                    && snapshot.CapturedUpscalerProfileId is int capturedProfileId
+                    && capturedProfileId == profile.Id
+                );
+            if (!capturedReference)
+            {
+                continue;
+            }
+
+            chapter.UpscalerProfileId = null;
+            chapter.UpscalerProfile = null;
+            cleared = true;
+        }
+
+        return cleared;
+    }
+
+    /// <summary>
+    ///     Schedules a persisted library integrity recovery check after an upscaled archive was
+    ///     published but its chapter row could not be marked (or placed rows could not be saved), and
+    ///     logs the outcome truthfully: <see cref="LibraryIntegrityRecoveryScheduler.TryEnqueueAsync" />
+    ///     returns <c>false</c> both when a check is already pending and when enqueueing failed, so the
+    ///     caller must not claim a recovery check was scheduled without checking that result. Scheduling
+    ///     never throws for a non-cancellation failure so the original failure can still propagate.
+    /// </summary>
+    private async Task<bool> TryScheduleLibraryIntegrityRecoveryAsync(
+        Library library,
+        string context,
+        CancellationToken cancellationToken,
+        string reconciliationScope = "the published upscaled archive with its chapter row",
+        string unresolvedState = "the published upscaled archive remains unmarked"
+    )
+    {
+        bool enqueued;
+        try
+        {
+            enqueued = await LibraryIntegrityRecoveryScheduler.TryEnqueueAsync(
+                dbContext,
+                taskQueue,
+                library,
+                logger,
+                cancellationToken
+            );
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(
+                ex,
+                "{Context}. The library integrity recovery check could not be arranged; {UnresolvedState}.",
+                context,
+                unresolvedState
+            );
+            return false;
+        }
+
+        if (enqueued)
+        {
+            logger.LogWarning(
+                "{Context}. A library integrity recovery check was scheduled to reconcile {ReconciliationScope}.",
+                context,
+                reconciliationScope
+            );
+        }
+        else
+        {
+            logger.LogWarning(
+                "{Context}. No new library integrity recovery check was enqueued (a check may already be pending or enqueueing failed); {UnresolvedState} until library integrity recovery runs.",
+                context,
+                unresolvedState
+            );
+        }
+
+        return enqueued;
+    }
+
+    /// <summary>
+    ///     Best-effort variant used on the cancellation/shutdown path: bounds the whole recovery
+    ///     enqueue call with a short timeout (including a task queue that ignores cancellation and
+    ///     blocks in its enqueue semaphore or SaveChanges) and logs when it does not complete, so a
+    ///     contended scheduler, queue or database cannot delay shutdown while still preserving
+    ///     truthful reporting.
+    /// </summary>
+    private Task TryScheduleLibraryIntegrityRecoveryForCancellationAsync(
+        Library library,
+        string context,
+        string reconciliationScope = "the published upscaled archive with its chapter row",
+        string unresolvedState = "the published upscaled archive remains unmarked"
+    ) =>
+        TryScheduleLibraryIntegrityRecoveryBoundedAsync(
+            library,
+            context,
+            boundedWaitDescription: "shutdown grace period",
+            reconciliationScope,
+            unresolvedState
+        );
+
+    /// <summary>
+    ///     Bounds a recovery scheduling attempt with a short timeout on any path where the scheduler
+    ///     could be blocked by a task queue that ignores cancellation, so neither shutdown nor a
+    ///     failed ingest work unit can wait indefinitely while still reporting truthfully when the
+    ///     recovery check was not arranged.
+    /// </summary>
+    private async Task TryScheduleLibraryIntegrityRecoveryBoundedAsync(
+        Library library,
+        string context,
+        string boundedWaitDescription,
+        string reconciliationScope = "the published upscaled archive with its chapter row",
+        string unresolvedState = "the published upscaled archive remains unmarked"
+    )
+    {
+        using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        Task<bool> scheduling = TryScheduleLibraryIntegrityRecoveryAsync(
+            library,
+            context,
+            timeoutCts.Token,
+            reconciliationScope,
+            unresolvedState
+        );
+        try
+        {
+            await scheduling.WaitAsync(timeoutCts.Token);
+        }
+        catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested)
+        {
+            logger.LogWarning(
+                "{Context}. The library integrity recovery check could not be arranged within the {BoundedWaitDescription}; {UnresolvedState}.",
+                context,
+                boundedWaitDescription,
+                unresolvedState
+            );
+            // The enqueue task may complete faulted after the caller stopped waiting; observe its
+            // exception so it is not left unobserved.
+            _ = scheduling.ContinueWith(
+                static task => _ = task.Exception,
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted
+                    | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default
+            );
+        }
+    }
+
+    /// <summary>
+    ///     Persists the per-filter match counts returned by the filter service onto the owning
+    ///     library's tracked <see cref="FilteredImage" /> entities on the calling thread. The service
+    ///     returns counts instead of mutating the shared entities so parallel chapter workers do not
+    ///     touch them; only a filter instance owned by <paramref name="library" /> by reference
+    ///     identity is updated, so a stray or foreign instance in the result cannot alter a row.
+    /// </summary>
+    private static void RecordFilterMatchStatistics(Library library, ImageFilterResult? result)
+    {
+        if (result is null || result.FilterMatchCounts.Count == 0)
+        {
+            return;
+        }
+
+        var ownedFilters = new HashSet<FilteredImage>(
+            library.FilteredImages,
+            ReferenceEqualityComparer.Instance
+        );
+        foreach ((FilteredImage filter, int count) in result.FilterMatchCounts)
+        {
+            if (count <= 0 || !ownedFilters.Contains(filter))
+            {
+                continue;
+            }
+
+            filter.OccurrenceCount += count;
+            filter.LastMatchedAt = DateTime.UtcNow;
         }
     }
 
@@ -3214,6 +4394,10 @@ public partial class IngestProcessor(
                     );
                 }
             }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {

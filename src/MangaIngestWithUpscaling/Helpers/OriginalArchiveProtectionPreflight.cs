@@ -647,9 +647,20 @@ internal static class OriginalArchiveProtectionPreflight
     ///     evaluation use the current graph instead of stale navigation references. A chapter merge
     ///     (<see cref="Chapter.MangaId" /> changed) or library move
     ///     (<see cref="Manga.LibraryId" /> changed) is therefore observed on the next attempt.
-    ///     Read/planning only: never publishes a mutation and leaves the refreshed tracked rows in
-    ///     <see cref="EntityState.Unchanged" />. Returns the current library, or null when the
-    ///     chapter or its manga/library row no longer exists (callers fail closed).
+    ///     Also reloads the tracked Manga/Library rows and refreshes their
+    ///     <see cref="Manga.OtherTitles" /> collection through the tracked/attached rows
+    ///     (detaching stale titles, attaching current ones).
+    ///     <para>
+    ///         Because reloading overwrites those tracked Chapter/Manga/Library/OtherTitles instances,
+    ///         any pending unsaved edits on them are discarded; callers must not hold pending edits
+    ///         across a reload.
+    ///     </para>
+    ///     Read/planning only: never marks a library mutation and never publishes a mutation version,
+    ///     and leaves every refreshed tracked row in <see cref="EntityState.Unchanged" />. Repeated
+    ///     calls with unchanged database state are idempotent for tracked values and the
+    ///     ChangeTracker (all rows <see cref="EntityState.Unchanged" />, no Added/Modified/Deleted
+    ///     entries). Returns the current library, or null when the chapter, its manga or its library
+    ///     row no longer exists; callers must fail closed on null.
     /// </summary>
     internal static async Task<Library?> ReloadChapterGraphAsync(
         ApplicationDbContext dbContext,
@@ -834,13 +845,28 @@ internal static class OriginalArchiveProtectionPreflight
         CancellationToken cancellationToken
     )
     {
+        // Read the current row through this context rather than reloading the caller's tracked
+        // instance: the preflight runs on a dedicated fresh context, where the resolved library
+        // objects are detached, and a root edit need not publish a mutation version.
+        Library? freshLibrary = await dbContext
+            .Libraries.AsNoTracking()
+            .FirstOrDefaultAsync(candidate => candidate.Id == library.Id, cancellationToken)
+            .ConfigureAwait(false);
+        if (freshLibrary is null)
+        {
+            return true;
+        }
+
+        string?[] currentRoots = LibraryMutationValidation.ConfiguredRoots(freshLibrary);
+        bool rootsChanged = !LibraryRootSet.Create(currentRoots).Equals(requiredRoots);
         if (dbContext.Entry(library).State != EntityState.Detached)
         {
+            // Preserve the tracked-instance refresh contract for callers whose resolve callback
+            // returns the same tracked entity (it observes the current roots on the next attempt).
             await dbContext.Entry(library).ReloadAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        string?[] currentRoots = LibraryMutationValidation.ConfiguredRoots(library);
-        return !LibraryRootSet.Create(currentRoots).Equals(requiredRoots);
+        return rootsChanged;
     }
 
     private static List<Library>? BuildDistinctLibraries(IReadOnlyCollection<Library>? libraries)

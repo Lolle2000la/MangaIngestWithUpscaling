@@ -1035,7 +1035,10 @@ public class ChapterMergeJournalIntegrityTests : IAsyncDisposable
             logger,
             _options,
             _splitCoordinator,
-            new SplitProcessingStateManager(ctx, NullLogger<SplitProcessingStateManager>.Instance),
+            new SplitProcessingStateManager(
+                new TestDbContextFactory(_database),
+                NullLogger<SplitProcessingStateManager>.Instance
+            ),
             Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()
         );
 

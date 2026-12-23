@@ -12,6 +12,15 @@ public class ImageFilterResult
     public int FilteredCount { get; set; }
     public List<string> FilteredImageNames { get; set; } = [];
     public List<string> ErrorMessages { get; set; } = [];
+
+    /// <summary>
+    /// Number of images matched by each <see cref="FilteredImage" /> during this call, keyed by
+    /// reference identity (the filter instances passed to the service). The service never mutates
+    /// the shared filter entities; the caller is responsible for persisting these occurrence-count
+    /// increments on the owning tracked entities.
+    /// </summary>
+    public Dictionary<FilteredImage, int> FilterMatchCounts { get; } =
+        new(ReferenceEqualityComparer.Instance);
 }
 
 /// <summary>
@@ -139,13 +148,18 @@ public interface IImageFilterService
     /// validating the original archive index and path containment under that gate, or proving the
     /// targets are ingest scratch strictly outside every configured library root. There is no
     /// un-scoped destructive overload.
+    /// Per-filter match counts are returned on <see cref="ImageFilterResult.FilterMatchCounts" />
+    /// for the caller to persist; this service does not mutate the shared <see cref="FilteredImage" />
+    /// entities.
     /// </summary>
     /// <param name="originalCbzPath">Path to the original CBZ file</param>
     /// <param name="upscaledCbzPath">Path to the upscaled CBZ file (optional)</param>
     /// <param name="filters">List of filtered images to apply</param>
     /// <param name="libraryMutationScope">Library mutation context for the rewrite</param>
     /// <param name="cancellationToken">Cancellation token</param>
-    /// <returns>Result containing information about filtered images</returns>
+    /// <returns>
+    /// Result containing filtered image names/counts and per-filter match counts to persist.
+    /// </returns>
     Task<ImageFilterResult> ApplyFiltersToChapterAsync(
         string originalCbzPath,
         string? upscaledCbzPath,

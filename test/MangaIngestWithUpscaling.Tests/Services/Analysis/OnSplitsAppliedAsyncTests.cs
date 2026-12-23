@@ -24,6 +24,7 @@ public class OnSplitsAppliedAsyncTests : IAsyncDisposable
     private readonly ILogger<SplitProcessingCoordinator> _logger;
     private readonly ISplitProcessingStateManager _stateManager;
     private readonly ILogger<SplitProcessingStateManager> _stateManagerLogger;
+    private readonly TestDbContextFactory _factory;
     private readonly SplitProcessingCoordinator _coordinator;
 
     public OnSplitsAppliedAsyncTests()
@@ -36,10 +37,11 @@ public class OnSplitsAppliedAsyncTests : IAsyncDisposable
         _fileSystem = Substitute.For<IFileSystem>();
         _logger = Substitute.For<ILogger<SplitProcessingCoordinator>>();
         _stateManagerLogger = Substitute.For<ILogger<SplitProcessingStateManager>>();
-        _stateManager = new SplitProcessingStateManager(_dbContext, _stateManagerLogger);
+        _factory = _testDb.CreateFactory();
+        _stateManager = new SplitProcessingStateManager(_factory, _stateManagerLogger);
 
         _coordinator = new SplitProcessingCoordinator(
-            _dbContext,
+            _factory,
             _taskQueue,
             _chapterChangedNotifier,
             _fileSystem,
@@ -185,5 +187,25 @@ public class OnSplitsAppliedAsyncTests : IAsyncDisposable
         // Assert
         // UpscaleTask should be enqueued with the manga's specific profile
         await _taskQueue.Received(1).EnqueueAsync(Arg.Any<UpscaleTask>());
+    }
+
+    [Fact]
+    public async Task OnSplitsAppliedAsync_UsesFreshFactoryContext()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var library = new Library { Name = "No upscale library" };
+        _dbContext.Libraries.Add(library);
+        await _dbContext.SaveChangesAsync(ct);
+        var manga = new Manga { PrimaryTitle = "Manga", Library = library };
+        _dbContext.MangaSeries.Add(manga);
+        await _dbContext.SaveChangesAsync(ct);
+        var chapter = new Chapter { FileName = "ch1.cbz", Manga = manga };
+        _dbContext.Chapters.Add(chapter);
+        await _dbContext.SaveChangesAsync(ct);
+        int before = _factory.CreatedCount;
+
+        await _coordinator.OnSplitsAppliedAsync(chapter.Id, 1, ct);
+
+        Assert.True(_factory.CreatedCount > before);
     }
 }

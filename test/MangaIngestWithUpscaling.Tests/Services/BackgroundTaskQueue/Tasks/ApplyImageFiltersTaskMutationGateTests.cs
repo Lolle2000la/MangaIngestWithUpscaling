@@ -276,6 +276,53 @@ public class ApplyImageFiltersTaskMutationGateTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
+    public async Task ProcessAsync_AggregatesOccurrenceCountsAndLastMatchedAt()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        LibraryFixture fixture = await SeedLibraryAsync(
+            "occurrence-aggregation",
+            chapterCount: 3,
+            upscaled: true
+        );
+        string root = fixture.Library.NotUpscaledLibraryPath;
+        string upscaledRoot = fixture.Library.UpscaledLibraryPath!;
+        long before = MutationGateTestSupport.Version(root);
+        long beforeUpscaled = MutationGateTestSupport.Version(upscaledRoot);
+        DateTime startedAt = DateTime.UtcNow;
+        await using ServiceProvider provider = BuildProvider();
+
+        await CreateTask(fixture.Library)
+            .ProcessAsync(provider, ct)
+            .WaitAsync(TimeSpan.FromSeconds(30), ct);
+        DateTime finishedAt = DateTime.UtcNow;
+
+        foreach (ChapterArchive archive in fixture.Archives)
+        {
+            Assert.Equal([archive.KeepOriginalEntry], ReadEntryNames(archive.OriginalPath));
+            Assert.Equal([archive.KeepUpscaledEntry!], ReadEntryNames(archive.UpscaledPath!));
+        }
+
+        await using ApplicationDbContext verify = _database.CreateContext();
+        FilteredImage filter = await verify.FilteredImages.SingleAsync(
+            image => image.LibraryId == fixture.Library.Id,
+            ct
+        );
+        Assert.Equal(fixture.Archives.Count, filter.OccurrenceCount);
+        Assert.NotNull(filter.LastMatchedAt);
+        Assert.InRange(
+            filter.LastMatchedAt!.Value,
+            startedAt.AddSeconds(-1),
+            finishedAt.AddSeconds(1)
+        );
+        Assert.Equal(before + fixture.Archives.Count, MutationGateTestSupport.Version(root));
+        Assert.Equal(
+            beforeUpscaled + fixture.Archives.Count,
+            MutationGateTestSupport.Version(upscaledRoot)
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
     public async Task ProcessAsync_WhenNoImageMatches_DoesNotTakeGateOrBumpVersion()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
