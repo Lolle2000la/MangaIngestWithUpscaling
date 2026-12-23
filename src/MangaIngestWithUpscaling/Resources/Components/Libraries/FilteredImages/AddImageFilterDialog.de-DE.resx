@@ -103,4 +103,7 @@
   <data name="Error_SaveFailed" xml:space="preserve">
     <value>Der Bildfilter konnte nicht hinzugefügt werden. Bitte erneut versuchen.</value>
   </data>
+  <data name="Error_NoImage" xml:space="preserve">
+    <value>Der Bildfilter konnte nicht aus dem ausgewählten Bild erstellt werden. Bitte wählen Sie das Bild erneut aus.</value>
+  </data>
 </root>

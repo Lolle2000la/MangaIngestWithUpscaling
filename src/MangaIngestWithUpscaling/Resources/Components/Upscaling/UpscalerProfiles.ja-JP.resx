@@ -106,4 +106,7 @@
   <data name="Error_DeleteFailed" xml:space="preserve">
     <value>アップスケーラー プロファイルの削除に失敗しました。もう一度お試しください。</value>
   </data>
+  <data name="Error_RefreshFailed" xml:space="preserve">
+    <value>変更は保存されましたが、一覧を更新できませんでした。現在の状態を表示するにはページを再読み込みしてください。</value>
+  </data>
 </root>

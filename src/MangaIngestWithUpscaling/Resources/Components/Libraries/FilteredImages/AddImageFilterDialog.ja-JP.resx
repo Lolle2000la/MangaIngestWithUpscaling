@@ -103,4 +103,7 @@
   <data name="Error_SaveFailed" xml:space="preserve">
     <value>画像フィルターの追加に失敗しました。もう一度お試しください。</value>
   </data>
+  <data name="Error_NoImage" xml:space="preserve">
+    <value>選択した画像から画像フィルターを作成できませんでした。画像をもう一度選択してください。</value>
+  </data>
 </root>

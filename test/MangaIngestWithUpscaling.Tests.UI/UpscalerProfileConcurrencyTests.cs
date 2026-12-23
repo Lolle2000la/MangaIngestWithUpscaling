@@ -655,6 +655,48 @@ public class UpscalerProfileConcurrencyTests : BunitContext
         Assert.False(row.Deleted);
     }
 
+    [Fact]
+    public async Task UpscalerProfiles_DeleteReloadFailure_StillReportsSuccessWithoutMutationError()
+    {
+        int profileId = await SeedProfileAsync("Alpha Profile");
+        var failing = new FailingCommandInterceptor();
+        var arming = new BlockingSaveInterceptor
+        {
+            // Arm after the delete's own row read: the next SELECT is the post-delete reload.
+            OnSavingAsync = (_, _) =>
+            {
+                failing.FailWhen = cmd =>
+                    cmd.CommandText.Contains("SELECT", StringComparison.OrdinalIgnoreCase);
+                return Task.CompletedTask;
+            },
+        };
+        UseFactory(failing, arming);
+        ConfirmDeleteDialogReturns(true);
+
+        IRenderedComponent<UpscalerProfiles> component = Render<UpscalerProfiles>();
+        component.WaitForAssertion(() => Assert.Contains("Alpha Profile", component.Markup));
+
+        await component.InvokeAsync(() =>
+            DeleteButton(component).Instance.OnClick.InvokeAsync(new MouseEventArgs())
+        );
+
+        component.WaitForAssertion(
+            () =>
+            {
+                _snackbar.Received(1).Add("Snackbar_Deleted", Severity.Success);
+                _snackbar.Received(1).Add("Error_RefreshFailed", Severity.Error);
+            },
+            TimeSpan.FromSeconds(10)
+        );
+        _snackbar.DidNotReceive().Add("Error_DeleteFailed", Severity.Error);
+
+        await using ApplicationDbContext db = await _database.CreateContextAsync(Ct);
+        UpscalerProfile deleted = await db
+            .UpscalerProfiles.IgnoreQueryFilters()
+            .SingleAsync(p => p.Id == profileId, Ct);
+        Assert.True(deleted.Deleted);
+    }
+
     protected override async ValueTask DisposeAsyncCore()
     {
         await Task.Run(DisposeCoreAsync).ConfigureAwait(false);

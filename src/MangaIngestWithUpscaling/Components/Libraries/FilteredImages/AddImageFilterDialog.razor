@@ -266,7 +266,8 @@
 
     private bool CanSubmit()
     {
-        return selectedFile != null || !string.IsNullOrEmpty(selectedCbzImageName);
+        return selectedFile != null
+            || (!string.IsNullOrEmpty(selectedCbzImageName) && !string.IsNullOrEmpty(cbzPath));
     }
 
     private async Task Submit()
@@ -327,20 +328,26 @@
                 }
             }
 
-            if (filteredImage != null)
+            if (filteredImage is null)
             {
-                Logger.LogInformation("Saving filtered image to database - OriginalFileName: {OriginalFileName}, ContentHash: {ContentHash}",
-                filteredImage.OriginalFileName, filteredImage.ContentHash);
-
-                await using ApplicationDbContext db = await DbFactory.CreateDbContextAsync();
-                // The service attaches the (detached) Library to the new entity. Drop that navigation
-                // before adding it to the fresh context so EF inserts only the FilteredImage row and
-                // references the library by its LibraryId instead of re-inserting the parent.
-                filteredImage.Library = null!;
-                db.FilteredImages.Add(filteredImage);
-                await db.SaveChangesAsync();
-                Logger.LogInformation("Successfully saved filtered image to database");
+                // Neither branch produced an image (for example the service returned null, or a
+                // CBZ selection lost its path). Never report success when nothing was saved.
+                Logger.LogWarning("Image filter submission produced no filtered image");
+                Snackbar.Add(Loc["Error_NoImage"], Severity.Error);
+                return;
             }
+
+            Logger.LogInformation("Saving filtered image to database - OriginalFileName: {OriginalFileName}, ContentHash: {ContentHash}",
+            filteredImage.OriginalFileName, filteredImage.ContentHash);
+
+            await using ApplicationDbContext db = await DbFactory.CreateDbContextAsync();
+            // The service attaches the (detached) Library to the new entity. Drop that navigation
+            // before adding it to the fresh context so EF inserts only the FilteredImage row and
+            // references the library by its LibraryId instead of re-inserting the parent.
+            filteredImage.Library = null!;
+            db.FilteredImages.Add(filteredImage);
+            await db.SaveChangesAsync();
+            Logger.LogInformation("Successfully saved filtered image to database");
 
             Logger.LogInformation("Closing dialog with success");
             DialogReference?.Close(DialogResult.Ok(true));

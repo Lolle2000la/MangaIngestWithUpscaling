@@ -63,6 +63,21 @@
         Profiles = await db.UpscalerProfiles.AsNoTracking().ToListAsync();
     }
 
+    private async Task ReloadProfilesBestEffortAsync()
+    {
+        // The delete already committed, so a refresh failure must not be reported as a failed
+        // delete (the user would retry and see a misleading error).
+        try
+        {
+            await ReloadProfilesAsync();
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "Failed to reload upscaler profiles");
+            Snackbar.Add(Loc["Error_RefreshFailed"], Severity.Error);
+        }
+    }
+
     private async Task OnDeleteProfile(UpscalerProfile profile)
     {
         // One delete flow at a time: the dialog and the save below both await, so without the guard
@@ -102,8 +117,8 @@
                     await db.SaveChangesAsync();
                 }
 
-                await ReloadProfilesAsync();
                 Snackbar.Add(Loc["Snackbar_Deleted"], Severity.Success);
+                await ReloadProfilesBestEffortAsync();
             }
         }
         catch (Exception ex)

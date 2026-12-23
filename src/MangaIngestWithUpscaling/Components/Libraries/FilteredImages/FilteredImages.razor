@@ -215,6 +215,21 @@
         }
     }
 
+    private async Task ReloadAfterMutationBestEffortAsync()
+    {
+        // The mutation already committed, so a refresh failure must not be reported as a failed
+        // add/edit/delete (the user would retry and create a duplicate).
+        try
+        {
+            await ReloadAfterMutationAsync();
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "Failed to reload filtered images for library {LibraryId}", LibraryId);
+            Snackbar.Add(Loc["Error_RefreshFailed"], Severity.Error);
+        }
+    }
+
     private Task<TableData<FilteredImage>> LoadFilteredImages(TableState state, CancellationToken cancellationToken)
     {
         if (Library == null) return Task.FromResult(new TableData<FilteredImage> { Items = [], TotalItems = 0 });
@@ -272,8 +287,8 @@
             // a cancel or an error-closed dialog (Ok(false)) must not look like a save.
             if (result is not null && !result.Canceled && result.Data is true)
             {
-                await ReloadAfterMutationAsync();
                 Snackbar.Add(Loc["Snackbar_FilterAdded"], Severity.Success);
+                await ReloadAfterMutationBestEffortAsync();
             }
         }
         catch (Exception ex)
@@ -325,14 +340,14 @@
             {
                 if (result.Data is true)
                 {
-                    await ReloadAfterMutationAsync();
                     Snackbar.Add(Loc["Snackbar_FilterUpdated"], Severity.Success);
+                    await ReloadAfterMutationBestEffortAsync();
                 }
                 else
                 {
                     // The dialog closed without saving (for example the row is gone): refresh the
                     // table so the stale row disappears, but do not report success.
-                    await ReloadAfterMutationAsync();
+                    await ReloadAfterMutationBestEffortAsync();
                 }
             }
         }
@@ -383,8 +398,8 @@
                     }
                 }
 
-                await ReloadAfterMutationAsync();
                 Snackbar.Add(Loc["Snackbar_FilterDeleted"], Severity.Success);
+                await ReloadAfterMutationBestEffortAsync();
             }
         }
         catch (Exception ex)

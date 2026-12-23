@@ -1,9 +1,11 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using AngleSharp.Dom;
 using MangaIngestWithUpscaling.Components.Libraries.FilteredImages;
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
@@ -112,6 +114,15 @@ public class FilteredImagesConcurrencyTests : BunitContext
         IRenderedComponent<MudTextField<string>> field = component
             .FindComponents<MudTextField<string>>()
             .Single(f => f.Instance.Label == "Label_Description");
+        await component.InvokeAsync(() => field.Instance.ValueChanged.InvokeAsync(value));
+    }
+
+    private static async Task SetCbzPathAsync<T>(IRenderedComponent<T> component, string value)
+        where T : class, Microsoft.AspNetCore.Components.IComponent
+    {
+        IRenderedComponent<MudTextField<string>> field = component
+            .FindComponents<MudTextField<string>>()
+            .Single(f => f.Instance.Label == "Label_CbzPath");
         await component.InvokeAsync(() => field.Instance.ValueChanged.InvokeAsync(value));
     }
 
@@ -595,6 +606,124 @@ public class FilteredImagesConcurrencyTests : BunitContext
         );
     }
 
+    [Fact]
+    public async Task AddImageFilterDialog_CbzImageWithClearedCbzPath_DoesNotSubmitOrSave()
+    {
+        SeededLibrary seed = await SeedLibraryWithFilteredImageAsync();
+        TestDbContextFactory factory = UseFactory();
+        SetupImageFilterService();
+        var library = new Library { Id = seed.LibraryId, Name = "Filter Library" };
+        var (provider, dialog) = await ShowDialogAsync<AddImageFilterDialog>(
+            new DialogParameters { ["Library"] = library }
+        );
+
+        string cbzPath = Path.Combine(Path.GetTempPath(), $"cbz-{Guid.NewGuid():N}.cbz");
+        try
+        {
+            using (ZipArchive archive = ZipFile.Open(cbzPath, ZipArchiveMode.Create))
+            {
+                ZipArchiveEntry entry = archive.CreateEntry("page.png");
+                using Stream stream = entry.Open();
+                stream.Write([1, 2, 3]);
+            }
+
+            IRenderedComponent<MudTabs> tabs = provider.FindComponent<MudTabs>();
+            await provider.InvokeAsync(() => tabs.Instance.ActivatePanelAsync(1));
+            await SetCbzPathAsync(provider, cbzPath);
+            provider.WaitForAssertion(() =>
+                Assert.False(ButtonByText(provider, "Button_LoadCbzImages").Instance.Disabled)
+            );
+            await provider.InvokeAsync(() =>
+                ButtonByText(provider, "Button_LoadCbzImages")
+                    .Instance.OnClick.InvokeAsync(new MouseEventArgs())
+            );
+            provider.WaitForAssertion(() => Assert.Contains("page.png", provider.Markup));
+
+            // Select the CBZ image by clicking its card.
+            IElement card = provider
+                .FindAll(".mud-card")
+                .First(e => e.TextContent.Contains("page.png"));
+            await provider.InvokeAsync(() => card.Click());
+            provider.WaitForAssertion(() =>
+                Assert.False(ButtonByText(provider, "Button_AddFilter").Instance.Disabled)
+            );
+
+            // Clearing the CBZ path removes the source: submit must be disabled, and invoking the
+            // handler directly must neither save nor close the dialog with success.
+            await SetCbzPathAsync(provider, "");
+            provider.WaitForAssertion(() =>
+                Assert.True(ButtonByText(provider, "Button_AddFilter").Instance.Disabled)
+            );
+            await provider.InvokeAsync(() =>
+                ButtonByText(provider, "Button_AddFilter")
+                    .Instance.OnClick.InvokeAsync(new MouseEventArgs())
+            );
+
+            Assert.False(dialog.Result.IsCompleted);
+            Assert.Equal(0, factory.CreatedCount);
+            Assert.DoesNotContain(_snackbar.ReceivedCalls(), call =>
+                call.GetMethodInfo().Name == nameof(ISnackbar.Add)
+            );
+            await using ApplicationDbContext db = await _database.CreateContextAsync(Ct);
+            Assert.Equal(
+                0,
+                await db.FilteredImages.CountAsync(f => f.OriginalFileName == "page.png", Ct)
+            );
+        }
+        finally
+        {
+            if (File.Exists(cbzPath))
+            {
+                File.Delete(cbzPath);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task AddImageFilterDialog_ServiceReturnsNull_ReportsErrorAndStaysOpen()
+    {
+        SeededLibrary seed = await SeedLibraryWithFilteredImageAsync();
+        TestDbContextFactory factory = UseFactory();
+        _imageFilterService.CalculateContentHash(Arg.Any<byte[]>()).Returns("hash1");
+        _imageFilterService
+            .GenerateThumbnailBase64Async(Arg.Any<byte[]>(), Arg.Any<int>())
+            .Returns("thumb");
+        _imageFilterService
+            .CreateFilteredImageFromBytesAsync(
+                Arg.Any<byte[]>(),
+                Arg.Any<string>(),
+                Arg.Any<Library>(),
+                Arg.Any<string>(),
+                Arg.Any<string>()
+            )
+            .Returns(Task.FromResult<FilteredImage>(null!));
+        var library = new Library { Id = seed.LibraryId, Name = "Filter Library" };
+        var (provider, dialog) = await ShowDialogAsync<AddImageFilterDialog>(
+            new DialogParameters { ["Library"] = library }
+        );
+
+        await SelectFileAsync(provider, "bad2.png", [1, 2, 3]);
+        provider.WaitForAssertion(() =>
+            Assert.False(ButtonByText(provider, "Button_AddFilter").Instance.Disabled)
+        );
+        await provider.InvokeAsync(() =>
+            ButtonByText(provider, "Button_AddFilter")
+                .Instance.OnClick.InvokeAsync(new MouseEventArgs())
+        );
+
+        provider.WaitForAssertion(
+            () => _snackbar.Received(1).Add("Error_NoImage", Severity.Error),
+            TimeSpan.FromSeconds(10)
+        );
+        Assert.False(dialog.Result.IsCompleted);
+        Assert.Equal(0, factory.CreatedCount);
+        await using ApplicationDbContext db = await _database.CreateContextAsync(Ct);
+        Assert.Equal(
+            0,
+            await db.FilteredImages.CountAsync(f => f.OriginalFileName == "bad2.png", Ct)
+        );
+    }
+
     // ----- FilteredImages page -----
 
     [Fact]
@@ -827,6 +956,48 @@ public class FilteredImagesConcurrencyTests : BunitContext
             TimeSpan.FromSeconds(10)
         );
         Assert.True(factory.CreatedCount > contextsAfterLoad);
+    }
+
+    [Fact]
+    public async Task FilteredImages_DeleteReloadFailure_StillReportsSuccessWithoutMutationError()
+    {
+        SeededLibrary seed = await SeedLibraryWithFilteredImageAsync();
+        var failing = new FailingCommandInterceptor();
+        var arming = new BlockingSaveInterceptor
+        {
+            // Arm after the delete's own row read: the next SELECT is the post-delete reload.
+            OnSavingAsync = (_, _) =>
+            {
+                failing.FailWhen = cmd =>
+                    cmd.CommandText.Contains("SELECT", StringComparison.OrdinalIgnoreCase);
+                return Task.CompletedTask;
+            },
+        };
+        UseFactory(failing, arming);
+        ConfirmDeleteDialogReturns(true);
+
+        IRenderedComponent<FilteredImages> component = Render<FilteredImages>(parameters =>
+            parameters.Add(p => p.LibraryId, seed.LibraryId)
+        );
+        component.WaitForAssertion(() => Assert.Contains("bad.png", component.Markup));
+
+        await component.InvokeAsync(() =>
+            RowButton(component, Icons.Material.Filled.Delete)
+                .Instance.OnClick.InvokeAsync(new MouseEventArgs())
+        );
+
+        component.WaitForAssertion(
+            () =>
+            {
+                _snackbar.Received(1).Add("Snackbar_FilterDeleted", Severity.Success);
+                _snackbar.Received(1).Add("Error_RefreshFailed", Severity.Error);
+            },
+            TimeSpan.FromSeconds(10)
+        );
+        _snackbar.DidNotReceive().Add("Error_DeleteFailed", Severity.Error);
+
+        await using ApplicationDbContext db = await _database.CreateContextAsync(Ct);
+        Assert.Equal(0, await db.FilteredImages.CountAsync(Ct));
     }
 
     protected override async ValueTask DisposeAsyncCore()
