@@ -229,20 +229,22 @@ public class MangaMetadataChanger(
             {
                 if (!ReferenceEquals(trackedCurrentLibrary, currentLibrary))
                 {
-                    SyncTrackedScalarFromFresh(
+                    EnsureTrackedLibraryRootsHaveNoConflictingPendingEdits(
                         trackedCurrentLibrary,
-                        nameof(Library.NotUpscaledLibraryPath),
-                        currentLibrary.NotUpscaledLibraryPath
+                        currentLibrary
                     );
-                    SyncTrackedScalarFromFresh(
-                        trackedCurrentLibrary,
-                        nameof(Library.UpscaledLibraryPath),
-                        currentLibrary.UpscaledLibraryPath
-                    );
+                    SyncTrackedLibraryRootsFromFresh(trackedCurrentLibrary, currentLibrary);
                 }
             }
             else
             {
+                Manga callerManga = chapter.Manga!;
+                EnsureCallerLibraryAssignmentHasNoConflictingPendingEdit(
+                    callerManga,
+                    trackedCurrentLibrary,
+                    currentLibrary
+                );
+
                 Library? trackedResolvedLibrary = dbContext.Libraries.Local.FirstOrDefault(
                     library => library.Id == currentLibrary.Id
                 );
@@ -258,8 +260,19 @@ public class MangaMetadataChanger(
                         resolvedEntry.State = EntityState.Unchanged;
                     }
                 }
+                else
+                {
+                    // A resolved library already tracked locally may be stale or carry pending root
+                    // edits. Sync its roots from the fresh row when there is no conflicting pending
+                    // edit so the move helper (which reads roots from chapter.Manga.Library) and the
+                    // applied path plan agree; fail closed rather than discard pending root edits.
+                    EnsureTrackedLibraryRootsHaveNoConflictingPendingEdits(
+                        trackedResolvedLibrary,
+                        currentLibrary
+                    );
+                    SyncTrackedLibraryRootsFromFresh(trackedResolvedLibrary, currentLibrary);
+                }
 
-                Manga callerManga = chapter.Manga!;
                 callerManga.Library = trackedResolvedLibrary;
                 var mangaEntry = dbContext.Entry(callerManga);
                 if (mangaEntry.State == EntityState.Detached)
@@ -4732,6 +4745,99 @@ public class MangaMetadataChanger(
         else
         {
             manga.Library = freshManga.Library;
+        }
+    }
+
+    /// <summary>
+    ///     Synchronises the configured roots of a tracked library from the freshly resolved library
+    ///     row without discarding pending edits to unrelated properties.
+    /// </summary>
+    private void SyncTrackedLibraryRootsFromFresh(Library trackedLibrary, Library freshLibrary)
+    {
+        SyncTrackedScalarFromFresh(
+            trackedLibrary,
+            nameof(Library.NotUpscaledLibraryPath),
+            freshLibrary.NotUpscaledLibraryPath
+        );
+        SyncTrackedScalarFromFresh(
+            trackedLibrary,
+            nameof(Library.UpscaledLibraryPath),
+            freshLibrary.UpscaledLibraryPath
+        );
+    }
+
+    /// <summary>
+    ///     Fails closed when a tracked library about to be bound has a pending edit to a configured
+    ///     root that differs from the freshly resolved row. Applying the fresh-root path plan while
+    ///     the caller graph kept pending roots would make the move helper and the plan disagree, and
+    ///     overwriting the pending edit would silently discard the caller's change.
+    /// </summary>
+    private void EnsureTrackedLibraryRootsHaveNoConflictingPendingEdits(
+        Library trackedLibrary,
+        Library freshLibrary
+    )
+    {
+        var entry = dbContext.Entry(trackedLibrary);
+        if (entry.State == EntityState.Detached)
+        {
+            return;
+        }
+
+        if (entry.State is EntityState.Added or EntityState.Deleted)
+        {
+            throw new InvalidOperationException(
+                $"Refusing to apply a manga title to an upscaled chapter because library {trackedLibrary.Id} is tracked in pending state {entry.State} that conflicts with the freshly resolved library row. No files or metadata were changed."
+            );
+        }
+
+        foreach (
+            (string propertyName, object? freshValue) in new[]
+            {
+                (nameof(Library.NotUpscaledLibraryPath), freshLibrary.NotUpscaledLibraryPath),
+                (nameof(Library.UpscaledLibraryPath), freshLibrary.UpscaledLibraryPath),
+            }
+        )
+        {
+            var propertyEntry = entry.Property(propertyName);
+            if (propertyEntry.IsModified && !Equals(propertyEntry.CurrentValue, freshValue))
+            {
+                throw new InvalidOperationException(
+                    $"Refusing to apply a manga title to an upscaled chapter because library {trackedLibrary.Id} has a pending edit to {propertyName} that conflicts with the freshly resolved library roots. No files or metadata were changed."
+                );
+            }
+        }
+    }
+
+    /// <summary>
+    ///     Fails closed when the caller's tracked manga has an unsaved library assignment that
+    ///     conflicts with the freshly resolved library row. Silently rebinding would overwrite the
+    ///     user's pending edit while the applied path follows the fresh library.
+    /// </summary>
+    private void EnsureCallerLibraryAssignmentHasNoConflictingPendingEdit(
+        Manga callerManga,
+        Library trackedCurrentLibrary,
+        Library freshLibrary
+    )
+    {
+        var mangaEntry = dbContext.Entry(callerManga);
+        if (mangaEntry.State is EntityState.Detached or EntityState.Added or EntityState.Deleted)
+        {
+            return;
+        }
+
+        var libraryIdProperty = mangaEntry.Property(nameof(Manga.LibraryId));
+        int originalLibraryId = Convert.ToInt32(libraryIdProperty.OriginalValue);
+        int currentLibraryId = Convert.ToInt32(libraryIdProperty.CurrentValue);
+        bool pendingScalarEdit =
+            libraryIdProperty.IsModified && currentLibraryId != originalLibraryId;
+        bool pendingNavigationEdit =
+            trackedCurrentLibrary.Id != originalLibraryId
+            && trackedCurrentLibrary.Id != freshLibrary.Id;
+        if ((pendingScalarEdit && currentLibraryId != freshLibrary.Id) || pendingNavigationEdit)
+        {
+            throw new InvalidOperationException(
+                $"Refusing to apply a manga title to an upscaled chapter because manga {callerManga.Id} has a pending library assignment that conflicts with the freshly resolved library {freshLibrary.Id}. No files or metadata were changed."
+            );
         }
     }
 
