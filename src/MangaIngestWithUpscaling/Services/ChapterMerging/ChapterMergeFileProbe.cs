@@ -423,9 +423,10 @@ public static class ChapterMergeFileProbe
             CurrentMetrics?.RecordStructuralValidation(fullPath);
             // Every archive the merge planner or writer trusts must pass the same strict structural
             // validation upstream #580 applies to preserved/canonical archives: supported pages must
-            // be non-empty, CRC32-valid and structurally framed for their extension, and at least
-            // one usable page must exist. A lenient check here would let a merge publish or consume
-            // pages upstream validation refuses.
+            // be non-empty, CRC32-valid and structurally framed for their detected content format
+            // (the extension only selects which entries are pages), and at least one usable page
+            // must exist. A lenient check here would let a merge publish or consume pages upstream
+            // validation refuses.
             if (
                 !ChapterArchiveValidator.TryValidateAllUsablePages(
                     fullPath,
