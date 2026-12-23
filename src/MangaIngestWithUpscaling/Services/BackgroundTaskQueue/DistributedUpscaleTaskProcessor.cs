@@ -15,6 +15,7 @@ using MangaIngestWithUpscaling.Services.Upscaling;
 using MangaIngestWithUpscaling.Shared.Configuration;
 using MangaIngestWithUpscaling.Shared.Data.Analysis;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.Analysis;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
@@ -900,15 +901,47 @@ public class DistributedUpscaleTaskProcessor(
                                     continue;
                                 }
 
-                                chapter.IsUpscaled = true;
-                                await LibraryGraphMutationVersioning.SaveGraphChangesAsync(
-                                    dbContext,
-                                    LibraryGraphMutationVersioning.ConfiguredRoots(
-                                        chapter.Manga?.Library
-                                    ),
-                                    token => dbContext.SaveChangesAsync(token),
-                                    linkedCts.Token
-                                );
+                                ChapterMarkUpscaledOutcome markOutcome;
+                                await using (
+                                    LibraryMutationBatch markBatch =
+                                        await LibraryArchiveMutationGate.AcquireBatchAsync(
+                                            LibraryGraphMutationVersioning.ConfiguredRoots(
+                                                chapter.Manga?.Library
+                                            ),
+                                            linkedCts.Token
+                                        )
+                                )
+                                {
+                                    markOutcome = await ChapterRowWriteGuard.TryMarkUpscaledAsync(
+                                        dbContext,
+                                        chapter,
+                                        chapter.UpscalerProfileId,
+                                        linkedCts.Token
+                                    );
+                                    if (markOutcome == ChapterMarkUpscaledOutcome.Updated)
+                                    {
+                                        markBatch.MarkMutationStarting();
+                                        markBatch.PublishMutationVersion();
+                                    }
+                                }
+
+                                if (markOutcome != ChapterMarkUpscaledOutcome.Updated)
+                                {
+                                    logger.LogWarning(
+                                        "Refusing to mark existing target {TargetPath} upscaled for chapter {ChapterId} on task {TaskId}: the chapter row was {Outcome} concurrently. The verified target was preserved, the chapter was not overwritten, and integrity recovery was scheduled.",
+                                        chapter.UpscaledFullPath,
+                                        chapter.Id,
+                                        task.Id,
+                                        markOutcome == ChapterMarkUpscaledOutcome.Deleted
+                                            ? "deleted"
+                                            : "changed"
+                                    );
+                                    await EnqueueIntegrityRecoveryAsync(chapter.Manga?.Library);
+                                    await PersistFailedAsync(task, serviceStoppingToken);
+                                    claimedTask = null;
+                                    continue;
+                                }
+
                                 await PersistCompletedAsync(task, serviceStoppingToken);
                                 claimedTask = null;
                                 logger.LogInformation(

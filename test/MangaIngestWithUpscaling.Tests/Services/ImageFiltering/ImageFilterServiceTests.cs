@@ -278,6 +278,52 @@ public class ImageFilterServiceTests : IDisposable
 
     [Fact]
     [Trait("Category", "Unit")]
+    public async Task ApplyFiltersToChapterAsync_ReturnsFilterMatchCountsWithoutMutatingFilters()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        byte[] blockedBytes = [0x11, 0x22, 0x33, 0x44];
+        byte[] keepBytes = CreateTestImageBytes(differentContent: true);
+        string libraryRoot = Path.Combine(_tempDir, "counts-library");
+        string scratchDir = Path.Combine(_tempDir, "counts-scratch");
+        Directory.CreateDirectory(libraryRoot);
+        Directory.CreateDirectory(scratchDir);
+        string cbzPath = Path.Combine(scratchDir, "chapter1.cbz");
+        CreateCbzWithEntries(
+            cbzPath,
+            ("blocked1.jpg", blockedBytes),
+            ("blocked2.jpg", blockedBytes),
+            ("keep.jpg", keepBytes)
+        );
+        var filter = new FilteredImage
+        {
+            OriginalFileName = "blocked1.jpg",
+            ContentHash = _service.CalculateContentHash(blockedBytes),
+            Library = CreateTestLibrary(),
+        };
+
+        ImageFilterResult result = await _service.ApplyFiltersToChapterAsync(
+            cbzPath,
+            null,
+            [filter],
+            new ImageFilterLibraryMutationScope
+            {
+                Mode = ImageFilterMutationScopeMode.ScratchOutsideLibraryRoots,
+                LibraryRoots = [libraryRoot],
+            },
+            ct
+        );
+
+        Assert.Equal(2, result.FilteredCount);
+        Assert.Equal(2, result.FilterMatchCounts[filter]);
+        Assert.Single(result.FilterMatchCounts);
+        // The service records matches on the result only; the caller persists the counts on the
+        // owning tracked entities so parallel chapter workers never mutate shared filter objects.
+        Assert.Equal(0, filter.OccurrenceCount);
+        Assert.Null(filter.LastMatchedAt);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public void CalculateContentHash_WithValidImageBytes_ShouldReturnConsistentHash()
     {
         // Arrange

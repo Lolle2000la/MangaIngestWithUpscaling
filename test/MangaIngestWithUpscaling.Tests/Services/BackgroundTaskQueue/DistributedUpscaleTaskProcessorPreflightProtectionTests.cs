@@ -600,10 +600,102 @@ public class DistributedUpscaleTaskProcessorPreflightProtectionTests : IAsyncDis
         Assert.False(LibraryArchiveMutationGate.IsTracked(_upscaledRoot));
     }
 
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task GetTask_WhenChapterRowDeletedBeforeGuardedSkipMark_PreservesTargetEnqueuesRecoveryAndFailsTask()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (int chapterId, int profileId, string relativePath) = await SeedSingleChapterAsync(ct);
+        string originalPath = Path.Combine(_notRoot, relativePath);
+        string targetPath = Path.Combine(_upscaledRoot, relativePath);
+        string comicInfo = ComicInfoXml("Series", "Ch1", "1");
+        CreateValidCbz(originalPath, comicInfo);
+        CreateValidCbz(targetPath, comicInfo, ValidUpscalerJson);
+        byte[] originalBytes = await File.ReadAllBytesAsync(originalPath, ct);
+        byte[] targetBytes = await File.ReadAllBytesAsync(targetPath, ct);
+        int libraryId;
+        await using (ApplicationDbContext context = await _database.CreateContextAsync(ct))
+        {
+            libraryId = await context
+                .Libraries.Where(l =>
+                    l.MangaSeries.Any(m => m.Chapters.Any(c => c.Id == chapterId))
+                )
+                .Select(l => l.Id)
+                .FirstAsync(ct);
+        }
+
+        IMetadataHandlingService realMetadata = new MetadataHandlingService(
+            Substitute.For<ILogger<MetadataHandlingService>>(),
+            new GenericFileSystem()
+        );
+        IMetadataHandlingService metadata = Substitute.For<IMetadataHandlingService>();
+        metadata
+            .PagesEqualAsync(Arg.Any<string?>(), Arg.Any<string?>())
+            .Returns(callInfo =>
+                realMetadata.PagesEqualAsync(callInfo.ArgAt<string?>(0), callInfo.ArgAt<string?>(1))
+            );
+        metadata
+            .ReadComicInfoAsync(Arg.Any<string>())
+            .Returns(callInfo => realMetadata.ReadComicInfoAsync(callInfo.ArgAt<string>(0)));
+        var indexInterceptor = new IndexLoadMutationInterceptor(_ => { });
+        var chapterRowInterceptor = new ChapterUpdateInterceptor(async () =>
+        {
+            await using ApplicationDbContext concurrent = await _database.CreateContextAsync(ct);
+            Chapter row = await concurrent.Chapters.SingleAsync(c => c.Id == chapterId, ct);
+            concurrent.Chapters.Remove(row);
+            await concurrent.SaveChangesAsync(ct);
+        });
+        chapterRowInterceptor.Arm();
+        await using ServiceProvider provider = BuildProvider(
+            indexInterceptor,
+            metadata,
+            chapterRowInterceptor: chapterRowInterceptor
+        );
+        (TaskQueue taskQueue, DistributedUpscaleTaskProcessor processor) = CreateProcessor(
+            provider
+        );
+        int taskId = await EnqueueUpscaleTaskAsync(taskQueue, chapterId, profileId, ct);
+        await taskQueue.EnqueueAsync(new DetectSplitCandidatesTask(999_994, 1));
+
+        var serviceCts = new CancellationTokenSource();
+        await processor.StartAsync(serviceCts.Token);
+        try
+        {
+            PersistedTask? sentinel = await processor
+                .GetTask(ct)
+                .WaitAsync(TimeSpan.FromSeconds(30), ct);
+
+            Assert.NotNull(sentinel);
+            Assert.IsType<DetectSplitCandidatesTask>(sentinel!.Data);
+        }
+        finally
+        {
+            await serviceCts.CancelAsync();
+            await processor.StopAsync(CancellationToken.None);
+        }
+
+        Assert.Equal(1, chapterRowInterceptor.TriggeredCount);
+        Assert.Equal(PersistedTaskStatus.Failed, await GetStatusAsync(taskId, ct));
+        // The verified existing target and original archive are preserved untouched; the deleted
+        // chapter row is not resurrected and the task did not complete as a successful adoption.
+        Assert.Equal(originalBytes, await File.ReadAllBytesAsync(originalPath, ct));
+        Assert.Equal(targetBytes, await File.ReadAllBytesAsync(targetPath, ct));
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Assert.False(await verify.Chapters.AnyAsync(c => c.Id == chapterId, ct));
+        Assert.Contains(await verify.PersistedTasks.AsNoTracking().ToListAsync(ct), t =>
+            t.Data is LibraryIntegrityCheckTask check
+            && check.LibraryId == libraryId
+            && t.Status == PersistedTaskStatus.Pending
+        );
+        Assert.False(LibraryArchiveMutationGate.IsTracked(_notRoot));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(_upscaledRoot));
+    }
+
     private ServiceProvider BuildProvider(
         IInterceptor interceptor,
         IMetadataHandlingService? metadata,
-        ILogger<DistributedUpscaleTaskProcessor>? processorLogger = null
+        ILogger<DistributedUpscaleTaskProcessor>? processorLogger = null,
+        IInterceptor? chapterRowInterceptor = null
     )
     {
         var services = new ServiceCollection();
@@ -616,6 +708,10 @@ public class DistributedUpscaleTaskProcessorPreflightProtectionTests : IAsyncDis
         {
             _database.Configure(options);
             options.AddInterceptors(interceptor);
+            if (chapterRowInterceptor is not null)
+            {
+                options.AddInterceptors(chapterRowInterceptor);
+            }
         });
         var cleanup = Substitute.For<IQueueCleanup>();
         cleanup.CleanupAsync().Returns(Task.FromResult<IReadOnlyList<int>>(Array.Empty<int>()));
@@ -822,6 +918,42 @@ public class DistributedUpscaleTaskProcessorPreflightProtectionTests : IAsyncDis
             {
                 _messages.Add(formatter(state, exception));
             }
+        }
+    }
+
+    private sealed class ChapterUpdateInterceptor(Func<Task>? beforeUpdate = null)
+        : DbCommandInterceptor
+    {
+        private int _armed;
+
+        public int TriggeredCount { get; private set; }
+
+        public void Arm() => Volatile.Write(ref _armed, 1);
+
+        public override async ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<int> result,
+            CancellationToken cancellationToken = default
+        )
+        {
+            string text = command.CommandText;
+            if (
+                Volatile.Read(ref _armed) == 1
+                && text.Contains("UPDATE \"Chapters\"", StringComparison.Ordinal)
+                && text.Contains("\"IsUpscaled\"", StringComparison.Ordinal)
+                && text.Contains("\"UpscalerProfileId\"", StringComparison.Ordinal)
+                && Interlocked.Exchange(ref _armed, 0) == 1
+            )
+            {
+                TriggeredCount++;
+                if (beforeUpdate is not null)
+                {
+                    await beforeUpdate();
+                }
+            }
+
+            return result;
         }
     }
 

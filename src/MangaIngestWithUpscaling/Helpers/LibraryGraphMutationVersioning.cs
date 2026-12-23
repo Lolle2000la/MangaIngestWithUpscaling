@@ -69,11 +69,15 @@ internal static class LibraryGraphMutationVersioning
             switch (entry.Entity)
             {
                 case Chapter:
+                    // These are the fields ChapterRowWriteGuard validates/saves; a change to any
+                    // of them must take the library mutation gate so guarded validation and the
+                    // save cannot race another library writer.
                     if (
                         entry.Property(nameof(Chapter.RelativePath)).IsModified
                         || entry.Property(nameof(Chapter.FileName)).IsModified
                         || entry.Property(nameof(Chapter.IsUpscaled)).IsModified
                         || entry.Property(nameof(Chapter.MangaId)).IsModified
+                        || entry.Property(nameof(Chapter.UpscalerProfileId)).IsModified
                     )
                     {
                         return true;

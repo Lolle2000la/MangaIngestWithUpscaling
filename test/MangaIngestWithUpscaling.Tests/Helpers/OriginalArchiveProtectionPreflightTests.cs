@@ -805,10 +805,72 @@ public class OriginalArchiveProtectionPreflightTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
+    public async Task ReloadChapterGraphAsync_RepeatedCallsWithUnchangedState_AreIdempotentAndPublishNoMutation()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (Library library, int chapterId, _, _, string?[] roots) = await SeedAsync(ct);
+        await using (ApplicationDbContext seedTitle = await _database.CreateContextAsync(ct))
+        {
+            int mangaId = await seedTitle
+                .Chapters.Where(c => c.Id == chapterId)
+                .Select(c => c.MangaId)
+                .SingleAsync(ct);
+            seedTitle.MangaAlternativeTitles.Add(
+                new MangaAlternativeTitle { MangaId = mangaId, Title = "Alias" }
+            );
+            await seedTitle.SaveChangesAsync(ct);
+        }
+
+        long versionBefore = MutationGateTestSupport.Version(roots);
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        Chapter tracked = await db
+            .Chapters.Include(c => c.Manga)
+                .ThenInclude(m => m.Library)
+            .FirstAsync(c => c.Id == chapterId, ct);
+
+        Library? first = await OriginalArchiveProtectionPreflight.ReloadChapterGraphAsync(
+            db,
+            tracked,
+            ct
+        );
+        Assert.NotNull(first);
+        Assert.Equal(library.Id, first!.Id);
+        Assert.Same(first, tracked.Manga.Library);
+        Manga mangaAfterFirst = tracked.Manga;
+        Assert.Contains(tracked.Manga.OtherTitles, title => title.Title == "Alias");
+
+        Library? second = await OriginalArchiveProtectionPreflight.ReloadChapterGraphAsync(
+            db,
+            tracked,
+            ct
+        );
+
+        // Idempotent for the tracked graph and ChangeTracker, with no mutation publication.
+        Assert.NotNull(second);
+        Assert.Same(first, second);
+        Assert.Same(mangaAfterFirst, tracked.Manga);
+        Assert.Same(second, tracked.Manga.Library);
+        MangaAlternativeTitle alias = Assert.Single(tracked.Manga.OtherTitles, title =>
+            title.Title == "Alias"
+        );
+        Assert.Equal(EntityState.Unchanged, db.Entry(alias).State);
+        Assert.Equal(EntityState.Unchanged, db.Entry(tracked).State);
+        Assert.Equal(EntityState.Unchanged, db.Entry(tracked.Manga).State);
+        Assert.Equal(EntityState.Unchanged, db.Entry(tracked.Manga.Library).State);
+        Assert.False(db.ChangeTracker.HasChanges());
+        Assert.All(db.ChangeTracker.Entries(), entry =>
+            Assert.Equal(EntityState.Unchanged, entry.State)
+        );
+        Assert.Equal(versionBefore, MutationGateTestSupport.Version(roots));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
     public async Task ReloadChapterGraphAsync_WhenChapterRowIsMissing_ReturnsNull()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        (_, int chapterId, _, _, _) = await SeedAsync(ct);
+        (_, int chapterId, _, _, string?[] roots) = await SeedAsync(ct);
+        long versionBefore = MutationGateTestSupport.Version(roots);
         await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
         Chapter tracked = await db
             .Chapters.Include(c => c.Manga)
@@ -829,6 +891,21 @@ public class OriginalArchiveProtectionPreflightTests : IAsyncDisposable
         );
 
         Assert.Null(resolved);
+        Assert.False(db.ChangeTracker.HasChanges());
+        Assert.All(db.ChangeTracker.Entries(), entry =>
+            Assert.Equal(EntityState.Unchanged, entry.State)
+        );
+        Assert.Equal(versionBefore, MutationGateTestSupport.Version(roots));
+
+        // A repeated call on the already-missing row stays a clean null, adding no pending writes.
+        Assert.Null(
+            await OriginalArchiveProtectionPreflight.ReloadChapterGraphAsync(db, tracked, ct)
+        );
+        Assert.False(db.ChangeTracker.HasChanges());
+        Assert.All(db.ChangeTracker.Entries(), entry =>
+            Assert.Equal(EntityState.Unchanged, entry.State)
+        );
+        Assert.Equal(versionBefore, MutationGateTestSupport.Version(roots));
     }
 
     [Fact]
