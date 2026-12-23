@@ -1,4 +1,5 @@
 using System.IO.Compression;
+using System.Runtime.ExceptionServices;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -379,6 +380,10 @@ public partial class IngestProcessor(
             processedSeriesEntities.AddRange(resolvedGroups.Select(group => group.Manga));
         }
 
+        // Non-cancellation per-work-unit failures are accumulated so the remaining work units in
+        // the sweep still process and persist their chapters; the first failure is rethrown after
+        // the sweep's post-processing so it is never silently swallowed as a successful sweep.
+        var sweepFailures = new List<Exception>();
         for (int workUnitIndex = 0; workUnitIndex < workUnits.Count; workUnitIndex++)
         {
             IngestWorkUnit workUnit = workUnits[workUnitIndex];
@@ -393,6 +398,8 @@ public partial class IngestProcessor(
 
             List<ProcessedChapterInfo> finalProcessedItems = processedItems;
             ChapterMergeResult? mergeResult = null;
+            Exception? workUnitFailure = null;
+            OperationCanceledException? workUnitCancellation = null;
             var pendingIngestPartDeletions = new List<PendingIngestPartDeletion>();
             OriginalArchiveIndex? ingestMergeOriginals = null;
             ChapterMergeIngestMergeResult? ingestPlannerMerge = null;
@@ -1077,18 +1084,43 @@ public partial class IngestProcessor(
                         continue;
                     }
 
-                    // Pass both original and renamed info
-                    Chapter? foundMatch = await IngestUpscaledChapterIfMatchFound(
-                        originalChapter,
-                        renamedChapter,
-                        seriesEntity,
-                        library,
-                        pci.IngestRootPath,
-                        pci.UpscalerProfile,
-                        upscalerProfileCache,
-                        originalsWorkspace,
-                        cancellationToken
-                    );
+                    // Pass both original and renamed info. A post-publish failure here must not
+                    // abort the sweep before pending chapter rows placed earlier in this work unit
+                    // are saved; record it, keep going through the work-unit save below (which
+                    // persists the earlier rows), then surface the failure after the sweep.
+                    Chapter? foundMatch;
+                    try
+                    {
+                        foundMatch = await IngestUpscaledChapterIfMatchFound(
+                            originalChapter,
+                            renamedChapter,
+                            seriesEntity,
+                            library,
+                            pci.IngestRootPath,
+                            pci.UpscalerProfile,
+                            upscalerProfileCache,
+                            originalsWorkspace,
+                            cancellationToken
+                        );
+                    }
+                    catch (OperationCanceledException ex)
+                        when (cancellationToken.IsCancellationRequested)
+                    {
+                        workUnitCancellation = ex;
+                        break;
+                    }
+                    catch (Exception ex)
+                    {
+                        workUnitFailure ??= ex;
+                        logger.LogError(
+                            ex,
+                            "Failed to publish ingest upscaled chapter {FileName} for series {SeriesTitle}; saving pending chapter rows from this work unit and continuing the sweep before surfacing the failure.",
+                            renamedChapter.FileName,
+                            seriesEntity.PrimaryTitle
+                        );
+                        continue;
+                    }
+
                     if (foundMatch != null)
                     {
                         int chapterIndex = chaptersToUpscale.FindIndex(c => c.Id == foundMatch.Id);
@@ -1719,17 +1751,44 @@ public partial class IngestProcessor(
                 }
             }
 
-            await LibraryGraphMutationVersioning.SaveGraphChangesAsync(
-                dbContext,
-                LibraryMutationValidation.ConfiguredRoots(library),
-                ct => dbContext.SaveChangesAsync(ct),
-                cancellationToken
-            );
+            // On cancellation the sweep token is already cancelled, but rows/files already placed
+            // earlier in this work unit must still be persisted; salvage with a non-cancelled token
+            // and report a salvage failure instead of losing the original exception.
+            CancellationToken saveToken = workUnitCancellation is null
+                ? cancellationToken
+                : CancellationToken.None;
+            try
+            {
+                await LibraryGraphMutationVersioning.SaveGraphChangesAsync(
+                    dbContext,
+                    LibraryMutationValidation.ConfiguredRoots(library),
+                    ct => dbContext.SaveChangesAsync(ct),
+                    saveToken
+                );
+            }
+            catch (Exception saveEx)
+                when (workUnitCancellation is not null || workUnitFailure is not null)
+            {
+                logger.LogError(
+                    saveEx,
+                    "Failed to persist pending chapter rows for series {SeriesTitle} after a failed or cancelled ingest step; rows placed earlier in this work unit may need library integrity recovery.",
+                    seriesEntity.PrimaryTitle
+                );
+                if (workUnitCancellation is null)
+                {
+                    workUnitFailure ??= saveEx;
+                }
+            }
 
             // The save committed new/changed chapter rows (and published their version), so a
             // snapshot captured before it is not a valid view of the library any more: drop the
             // slot instead of serving it; the next acquisition reloads fail-closed.
             originalsWorkspace.Drop(OperationOriginalsSlot);
+
+            if (workUnitCancellation is not null)
+            {
+                ExceptionDispatchInfo.Capture(workUnitCancellation).Throw();
+            }
 
             // Only after the database changes persist may the merged ingest input parts be deleted.
             await DeletePendingIngestPartFilesAsync(
@@ -1738,6 +1797,11 @@ public partial class IngestProcessor(
                 originalsWorkspace,
                 cancellationToken
             );
+
+            if (workUnitFailure is not null)
+            {
+                sweepFailures.Add(workUnitFailure);
+            }
         }
 
         var chaptersDeferredForSplit = new HashSet<int>();
@@ -1804,6 +1868,16 @@ public partial class IngestProcessor(
                 originalsWorkspace,
                 cancellationToken
             );
+        }
+
+        if (sweepFailures.Count > 0)
+        {
+            logger.LogError(
+                "Ingest sweep for library {LibraryName} completed with {FailureCount} failed work unit(s); the remaining work units were processed and their pending chapter rows were saved. Surfacing the first failure.",
+                library.Name,
+                sweepFailures.Count
+            );
+            ExceptionDispatchInfo.Capture(sweepFailures[0]).Throw();
         }
     }
 
@@ -2713,6 +2787,11 @@ public partial class IngestProcessor(
         // From that point on a failure must never be reported as "no chapter state was changed":
         // the archive is already in the library and needs integrity recovery to reconcile the row.
         bool upscaledArchivePublished = false;
+        // The post-publish step currently running. Tracked so a cancellation/failure during
+        // workspace settlement or duplicate-source cleanup is not misreported as a database
+        // mark-up failure, and so no staged-source restore is attempted after publish consumed it.
+        string publishedPhaseGerund = "publishing";
+        string publishedPhaseAction = "publish";
         try
         {
             // Stage the ingest source as a sibling of the destination (so the publish is a
@@ -2862,29 +2941,6 @@ public partial class IngestProcessor(
                     cancellationToken
                 );
 
-            if (publishResult.Status == UpscaledReconciliationStatus.Success)
-            {
-                // The publish boundary published +1 for the upscaled root. Settle the workspace
-                // snapshot against that exact publication so the following duplicate-cleanup
-                // session reuses it instead of reloading the library index. A failed settle drops
-                // the slot (next acquisition reloads fresh fail-closed).
-                bool settled = await originalsWorkspace.SettleAsync(
-                    OperationOriginalsSlot,
-                    LibraryRootSet.Create([library.UpscaledLibraryPath]),
-                    null,
-                    heldBatch: null,
-                    cancellationToken
-                );
-                if (!settled)
-                {
-                    logger.LogWarning(
-                        "Could not settle the ingest workspace snapshot after publishing upscaled chapter {FileName} to {TargetPath}; the next acquisition will reload the original archive index.",
-                        renamedUpscaled.FileName,
-                        upscaleTargetPath
-                    );
-                }
-            }
-
             bool targetPresent =
                 PathEntryExists(upscaleTargetPath)
                 || FileSystemEntryExists(fileSystem, upscaleTargetPath);
@@ -2899,10 +2955,43 @@ public partial class IngestProcessor(
                 && targetReadable
             )
             {
+                // The publish boundary already returned Success with the destination verified and
+                // the staging path consumed. Mark the published state before any await so a
+                // cancellation or failure during settlement/cleanup/marking never enters the
+                // pre-publish branch (no staged-source restore, truthful published-archive error,
+                // integrity recovery scheduled).
                 upscaledArchivePublished = true;
+
+                // The publish boundary published +1 for the upscaled root. Settle the workspace
+                // snapshot against that exact publication so the following duplicate-cleanup
+                // session reuses it instead of reloading the library index. A failed settle drops
+                // the slot (next acquisition reloads fresh fail-closed).
+                publishedPhaseGerund = "settling the workspace snapshot after publishing";
+                publishedPhaseAction = "settle the workspace snapshot after publishing";
+                bool settled = await originalsWorkspace.SettleAsync(
+                    OperationOriginalsSlot,
+                    LibraryRootSet.Create([library.UpscaledLibraryPath]),
+                    null,
+                    heldBatch: null,
+                    cancellationToken
+                );
+                if (!settled)
+                {
+                    originalsWorkspace.Drop(OperationOriginalsSlot);
+                    logger.LogWarning(
+                        "Could not settle the ingest workspace snapshot after publishing upscaled chapter {FileName} to {TargetPath}; the next acquisition will reload the original archive index.",
+                        renamedUpscaled.FileName,
+                        upscaleTargetPath
+                    );
+                }
+
                 // The verified destination now holds the upscaled archive. Only a duplicate source
                 // that the staging move itself left behind, and that is still exactly that file,
                 // may be removed; a re-delivered source is preserved untouched.
+                publishedPhaseGerund =
+                    "removing the verified duplicate ingest source after publishing";
+                publishedPhaseAction =
+                    "remove the verified duplicate ingest source after publishing";
                 await RemoveVerifiedDuplicateIngestSourceAsync(
                     library,
                     cbzPath,
@@ -2914,6 +3003,9 @@ public partial class IngestProcessor(
                     originalsWorkspace,
                     cancellationToken
                 );
+
+                publishedPhaseGerund = "marking";
+                publishedPhaseAction = "mark";
 
                 // The row may have been added earlier in this same sweep (still only reachable via
                 // the manga's chapter collection until change detection runs) and not persisted
@@ -3042,16 +3134,19 @@ public partial class IngestProcessor(
         {
             if (upscaledArchivePublished)
             {
+                // The publish consumed the staging path, so never attempt a staged-source restore;
+                // drop any workspace snapshot that the interrupted step left unsettled.
+                originalsWorkspace.Drop(OperationOriginalsSlot);
                 logger.LogError(
-                    "Cancellation interrupted marking ingest upscaled chapter {FileName} (chapter {ChapterId}) upscaled after its upscaled archive was published to {TargetPath}. The published upscaled archive and the original archive are preserved; the chapter row remains unmarked.",
+                    "Cancellation interrupted {Phase} ingest upscaled chapter {FileName} (chapter {ChapterId}) after its upscaled archive was published to {TargetPath}. The published upscaled archive and the original archive are preserved; the chapter row remains unmarked.",
+                    publishedPhaseGerund,
                     renamedUpscaled.FileName,
                     nonUpscaledChapter.Id,
                     upscaleTargetPath
                 );
-                await TryScheduleLibraryIntegrityRecoveryAsync(
+                await TryScheduleLibraryIntegrityRecoveryForCancellationAsync(
                     library,
-                    $"Scheduling library integrity recovery for published but unmarked ingest upscaled chapter {renamedUpscaled.FileName} after cancellation",
-                    CancellationToken.None
+                    $"Scheduling library integrity recovery for published but unmarked ingest upscaled chapter {renamedUpscaled.FileName} after cancellation during {publishedPhaseGerund}"
                 );
                 throw;
             }
@@ -3074,16 +3169,18 @@ public partial class IngestProcessor(
         {
             if (upscaledArchivePublished)
             {
+                originalsWorkspace.Drop(OperationOriginalsSlot);
                 logger.LogError(
                     ex,
-                    "Failed to mark ingest upscaled chapter {FileName} (chapter {ChapterId}) upscaled after its upscaled archive was published to {TargetPath}. The published upscaled archive and the original archive are preserved; the chapter row remains unmarked.",
+                    "Failed to {Phase} ingest upscaled chapter {FileName} (chapter {ChapterId}) after its upscaled archive was published to {TargetPath}. The published upscaled archive and the original archive are preserved; the chapter row remains unmarked.",
+                    publishedPhaseAction,
                     renamedUpscaled.FileName,
                     nonUpscaledChapter.Id,
                     upscaleTargetPath
                 );
                 await TryScheduleLibraryIntegrityRecoveryAsync(
                     library,
-                    $"Scheduling library integrity recovery for published but unmarked ingest upscaled chapter {renamedUpscaled.FileName} after a database failure",
+                    $"Scheduling library integrity recovery for published but unmarked ingest upscaled chapter {renamedUpscaled.FileName} after a failure during {publishedPhaseGerund}",
                     CancellationToken.None
                 );
                 // A published but unmarked archive is a failed sweep step, not a successful refusal:
@@ -3168,6 +3265,30 @@ public partial class IngestProcessor(
         }
 
         return enqueued;
+    }
+
+    /// <summary>
+    ///     Best-effort variant used on the cancellation/shutdown path: bounds the recovery enqueue
+    ///     with a short timeout and logs when it does not complete, so a contended scheduler or
+    ///     database cannot delay shutdown while still preserving truthful reporting.
+    /// </summary>
+    private async Task TryScheduleLibraryIntegrityRecoveryForCancellationAsync(
+        Library library,
+        string context
+    )
+    {
+        using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        try
+        {
+            await TryScheduleLibraryIntegrityRecoveryAsync(library, context, timeoutCts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            logger.LogWarning(
+                "{Context}. The library integrity recovery check could not be arranged within the shutdown grace period; the published upscaled archive remains unmarked.",
+                context
+            );
+        }
     }
 
     /// <summary>
@@ -3431,6 +3552,10 @@ public partial class IngestProcessor(
                     );
                 }
             }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
