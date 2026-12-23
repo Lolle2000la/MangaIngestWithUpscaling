@@ -112,13 +112,29 @@ public static class LibraryIntegrityRecoveryScheduler
                 );
             }
 
+            Task? enqueueTask = null;
             try
             {
-                await taskQueue.EnqueueAsync(new LibraryIntegrityCheckTask(library));
+                enqueueTask = taskQueue.EnqueueAsync(new LibraryIntegrityCheckTask(library));
+                // ITaskQueue.EnqueueAsync takes no token and may block on its enqueue semaphore or
+                // a hung database; bound it with the caller's token so a shutdown/cancellation grace
+                // period still releases the per-library gate instead of holding it forever.
+                await enqueueTask.WaitAsync(cancellationToken);
                 return true;
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
+                if (enqueueTask is not null)
+                {
+                    _ = enqueueTask.ContinueWith(
+                        static task => _ = task.Exception,
+                        CancellationToken.None,
+                        TaskContinuationOptions.OnlyOnFaulted
+                            | TaskContinuationOptions.ExecuteSynchronously,
+                        TaskScheduler.Default
+                    );
+                }
+
                 throw;
             }
             catch (Exception ex)

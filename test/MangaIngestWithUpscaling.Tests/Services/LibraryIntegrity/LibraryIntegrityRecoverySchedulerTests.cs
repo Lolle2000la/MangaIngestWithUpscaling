@@ -250,6 +250,47 @@ public class LibraryIntegrityRecoverySchedulerTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Unit")]
+    public async Task TryEnqueueAsync_WhenEnqueueIgnoresCancellationAndBlocks_ReleasesGateOnCancellation()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var library = new Library { Id = 4343, Name = "Library" };
+        var neverCompletes = new TaskCompletionSource<object?>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var hangingQueue = Substitute.For<ITaskQueue>();
+        hangingQueue
+            .EnqueueAsync(Arg.Any<LibraryIntegrityCheckTask>())
+            .Returns(_ => neverCompletes.Task);
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
+        try
+        {
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                LibraryIntegrityRecoveryScheduler
+                    .TryEnqueueAsync(_testDb.Context, hangingQueue, library, _logger, cts.Token)
+                    .WaitAsync(TimeSpan.FromSeconds(5), ct)
+            );
+
+            var immediateQueue = Substitute.For<ITaskQueue>();
+            immediateQueue
+                .EnqueueAsync(Arg.Any<LibraryIntegrityCheckTask>())
+                .Returns(Task.CompletedTask);
+            bool enqueued = await LibraryIntegrityRecoveryScheduler
+                .TryEnqueueAsync(_testDb.Context, immediateQueue, library, _logger, ct)
+                .WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+            Assert.True(enqueued);
+            await immediateQueue
+                .Received(1)
+                .EnqueueAsync(Arg.Is<LibraryIntegrityCheckTask>(t => t.LibraryId == 4343));
+        }
+        finally
+        {
+            LibraryIntegrityRecoveryScheduler.ForgetLibrary(library.Id);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public async Task TryEnqueueAsync_WhenLibraryIsNull_ReturnsFalseWithoutEnqueueing()
     {
         bool enqueued = await LibraryIntegrityRecoveryScheduler.TryEnqueueAsync(

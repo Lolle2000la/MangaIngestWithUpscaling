@@ -1112,9 +1112,12 @@ public partial class IngestProcessor(
                     catch (Exception ex)
                     {
                         workUnitFailure ??= ex;
+                        // The upscaled ingest path logs its own post-publish attribution; this
+                        // outer record only states that the work unit failed and how the sweep
+                        // continues, so the two messages never contradict each other.
                         logger.LogError(
                             ex,
-                            "Failed to publish ingest upscaled chapter {FileName} for series {SeriesTitle}; saving pending chapter rows from this work unit and continuing the sweep before surfacing the failure.",
+                            "Ingest of upscaled chapter {FileName} for series {SeriesTitle} failed; recording the failure, saving pending chapter rows from this work unit and continuing the sweep before surfacing it.",
                             renamedChapter.FileName,
                             seriesEntity.PrimaryTitle
                         );
@@ -1751,12 +1754,18 @@ public partial class IngestProcessor(
                 }
             }
 
-            // On cancellation the sweep token is already cancelled, but rows/files already placed
-            // earlier in this work unit must still be persisted; salvage with a non-cancelled token
-            // and report a salvage failure instead of losing the original exception.
+            // On cancellation raised by the upscaled ingest step the sweep token is already
+            // cancelled, but rows/files already placed earlier in this work unit must still be
+            // persisted; salvage with a non-cancelled token and report a salvage failure instead of
+            // losing the original exception. Scope: only an OperationCanceledException caught around
+            // the upscaled ingest call sets workUnitCancellation, so a cancellation raised during any
+            // other await in this work unit still propagates before this save (rows for files moved
+            // earlier in that unit then remain unsaved until library integrity recovery; extending
+            // the salvage to every work-unit await is a known residual).
             CancellationToken saveToken = workUnitCancellation is null
                 ? cancellationToken
                 : CancellationToken.None;
+            Exception? saveFailure = null;
             try
             {
                 await LibraryGraphMutationVersioning.SaveGraphChangesAsync(
@@ -1766,17 +1775,140 @@ public partial class IngestProcessor(
                     saveToken
                 );
             }
-            catch (Exception saveEx)
-                when (workUnitCancellation is not null || workUnitFailure is not null)
+            catch (OperationCanceledException)
+                when (workUnitCancellation is null && cancellationToken.IsCancellationRequested)
             {
-                logger.LogError(
-                    saveEx,
-                    "Failed to persist pending chapter rows for series {SeriesTitle} after a failed or cancelled ingest step; rows placed earlier in this work unit may need library integrity recovery.",
-                    seriesEntity.PrimaryTitle
-                );
+                throw;
+            }
+            catch (Exception saveEx)
+            {
+                saveFailure = saveEx;
+            }
+
+            bool workUnitRowsSafelyPersisted = saveFailure is null;
+            if (saveFailure is not null)
+            {
+                int detachedEntryCount = 0;
+                bool requiresIntegrityRecovery = false;
+                bool remainingRowsSaved = false;
+                Exception persistenceFailure = saveFailure;
+                const int maxSaveRetryAttempts = 8;
+
+                // Detach the entries that actually failed instead of leaving them in the shared
+                // change tracker: every later work unit's save would otherwise retry the same
+                // unsavable entity, throw, and abort the sweep after that unit already moved its
+                // files into the library. Then salvage the remaining pending rows with a bounded
+                // retry; any placement whose row cannot be saved is handed to integrity recovery.
+                for (int attempt = 0; ; attempt++)
+                {
+                    List<(EntityEntry Entry, EntityState PreviousState)> detached =
+                        DetachFailedSaveEntries(persistenceFailure);
+                    detachedEntryCount += detached.Count;
+                    requiresIntegrityRecovery |= RemoveDetachedEntriesFromWorkUnit(
+                        detached,
+                        seriesEntity,
+                        allProcessedChapters,
+                        chaptersToUpscale,
+                        upscalerProfileCache
+                    );
+
+                    if (!dbContext.ChangeTracker.HasChanges())
+                    {
+                        break;
+                    }
+
+                    if (attempt >= maxSaveRetryAttempts)
+                    {
+                        requiresIntegrityRecovery = true;
+                        List<(EntityEntry Entry, EntityState PreviousState)> remaining =
+                            DetachAllPendingEntries();
+                        detachedEntryCount += remaining.Count;
+                        requiresIntegrityRecovery |= RemoveDetachedEntriesFromWorkUnit(
+                            remaining,
+                            seriesEntity,
+                            allProcessedChapters,
+                            chaptersToUpscale,
+                            upscalerProfileCache
+                        );
+                        break;
+                    }
+
+                    try
+                    {
+                        await LibraryGraphMutationVersioning.SaveGraphChangesAsync(
+                            dbContext,
+                            LibraryMutationValidation.ConfiguredRoots(library),
+                            ct => dbContext.SaveChangesAsync(ct),
+                            saveToken
+                        );
+                        remainingRowsSaved = true;
+                        break;
+                    }
+                    catch (OperationCanceledException)
+                        when (workUnitCancellation is null
+                            && cancellationToken.IsCancellationRequested
+                        )
+                    {
+                        throw;
+                    }
+                    catch (Exception retryEx)
+                    {
+                        persistenceFailure = retryEx;
+                    }
+                }
+
+                workUnitRowsSafelyPersisted = remainingRowsSaved && !requiresIntegrityRecovery;
+
                 if (workUnitCancellation is null)
                 {
-                    workUnitFailure ??= saveEx;
+                    workUnitFailure ??= saveFailure;
+                }
+
+                if (requiresIntegrityRecovery)
+                {
+                    logger.LogError(
+                        persistenceFailure,
+                        "Failed to persist pending chapter rows for series {SeriesTitle} after a failed or cancelled ingest step; detached {DetachedCount} unsavable entity entry(ies) and placed files may lack chapter rows. Attempting to schedule library integrity recovery.",
+                        seriesEntity.PrimaryTitle,
+                        detachedEntryCount
+                    );
+                    if (workUnitCancellation is not null)
+                    {
+                        await TryScheduleLibraryIntegrityRecoveryForCancellationAsync(
+                            library,
+                            $"Scheduling library integrity recovery for pending chapter rows of series {seriesEntity.PrimaryTitle} that could not be persisted",
+                            reconciliationScope: "pending chapter rows and placed files from the failed ingest step with their database rows",
+                            unresolvedState: "placed files may remain without chapter rows"
+                        );
+                    }
+                    else
+                    {
+                        await TryScheduleLibraryIntegrityRecoveryAsync(
+                            library,
+                            $"Scheduling library integrity recovery for pending chapter rows of series {seriesEntity.PrimaryTitle} that could not be persisted",
+                            CancellationToken.None,
+                            reconciliationScope: "pending chapter rows and placed files from the failed ingest step with their database rows",
+                            unresolvedState: "placed files may remain without chapter rows"
+                        );
+                    }
+                }
+                else if (remainingRowsSaved)
+                {
+                    logger.LogError(
+                        saveFailure,
+                        "Failed to persist pending chapter rows for series {SeriesTitle} after a failed or cancelled ingest step; detached {DetachedCount} unsavable entity entry(ies) and persisted the remaining pending rows.",
+                        seriesEntity.PrimaryTitle,
+                        detachedEntryCount
+                    );
+                }
+                else
+                {
+                    logger.LogError(
+                        saveFailure,
+                        "Failed to persist pending chapter rows for series {SeriesTitle} after a failed or cancelled ingest step; detached {DetachedCount} unsavable entity entry(ies) and no other pending rows remained to persist.",
+                        seriesEntity.PrimaryTitle,
+                        detachedEntryCount
+                    );
                 }
             }
 
@@ -1791,12 +1923,23 @@ public partial class IngestProcessor(
             }
 
             // Only after the database changes persist may the merged ingest input parts be deleted.
-            await DeletePendingIngestPartFilesAsync(
-                pendingIngestPartDeletions,
-                library,
-                originalsWorkspace,
-                cancellationToken
-            );
+            if (workUnitRowsSafelyPersisted)
+            {
+                await DeletePendingIngestPartFilesAsync(
+                    pendingIngestPartDeletions,
+                    library,
+                    originalsWorkspace,
+                    cancellationToken
+                );
+            }
+            else if (pendingIngestPartDeletions.Count > 0)
+            {
+                logger.LogWarning(
+                    "Preserving {Count} merged ingest input part(s) for series {SeriesTitle} because pending chapter rows could not be persisted.",
+                    pendingIngestPartDeletions.Count,
+                    seriesEntity.PrimaryTitle
+                );
+            }
 
             if (workUnitFailure is not null)
             {
@@ -3211,17 +3354,124 @@ public partial class IngestProcessor(
     }
 
     /// <summary>
+    ///     Detaches the change-tracker entries involved in a failed <see cref="DbContext.SaveChangesAsync" />
+    ///     (all pending entries when the exception does not identify any), so a persistent per-entity
+    ///     save failure cannot poison later work units' saves in the shared context.
+    /// </summary>
+    private List<(EntityEntry Entry, EntityState PreviousState)> DetachFailedSaveEntries(
+        Exception saveEx
+    )
+    {
+        if (saveEx is DbUpdateException { Entries.Count: > 0 } dbUpdate)
+        {
+            // A provider may batch several commands into the failing round trip (for example
+            // Npgsql), so Entries can name more than one entity even when only one is unsavable.
+            // Detach one candidate per retry, preferring non-chapter entries: a chapter entry
+            // represents a file already in the library, so it is kept until it is actually shown
+            // to be the unsavable one.
+            EntityEntry? candidate = dbUpdate
+                .Entries.Where(entry => entry.State != EntityState.Detached)
+                .OrderBy(entry => entry.Entity is Chapter ? 1 : 0)
+                .FirstOrDefault();
+            return candidate is null ? [] : DetachEntries([candidate]);
+        }
+
+        return DetachEntries(
+            dbContext
+                .ChangeTracker.Entries()
+                .Where(entry => entry.State != EntityState.Unchanged)
+                .ToList()
+        );
+    }
+
+    private List<(EntityEntry Entry, EntityState PreviousState)> DetachAllPendingEntries() =>
+        DetachEntries(
+            dbContext
+                .ChangeTracker.Entries()
+                .Where(entry => entry.State != EntityState.Unchanged)
+                .ToList()
+        );
+
+    private List<(EntityEntry Entry, EntityState PreviousState)> DetachEntries(
+        IEnumerable<EntityEntry> entries
+    )
+    {
+        var detached = new List<(EntityEntry Entry, EntityState PreviousState)>();
+        foreach (EntityEntry entry in entries)
+        {
+            if (entry.State is EntityState.Detached or EntityState.Unchanged)
+            {
+                continue;
+            }
+
+            EntityState previousState = entry.State;
+            entry.State = EntityState.Detached;
+            detached.Add((entry, previousState));
+        }
+
+        return detached;
+    }
+
+    /// <summary>
+    ///     Removes references to detached work-unit entities from the sweep's in-memory lists and the
+    ///     upscaler profile cache. Returns <c>true</c> when a placed/published chapter row was
+    ///     discarded (Added or Modified), meaning a library file may now lack its matching row.
+    /// </summary>
+    private static bool RemoveDetachedEntriesFromWorkUnit(
+        IEnumerable<(EntityEntry Entry, EntityState PreviousState)> detachedEntries,
+        Manga seriesEntity,
+        List<Chapter> allProcessedChapters,
+        List<Chapter> chaptersToUpscale,
+        Dictionary<UpscalerProfileJsonDto, UpscalerProfile> upscalerProfileCache
+    )
+    {
+        bool requiresIntegrityRecovery = false;
+        foreach ((EntityEntry entry, EntityState previousState) in detachedEntries)
+        {
+            switch (entry.Entity)
+            {
+                case Chapter chapter:
+                    if (previousState is EntityState.Added or EntityState.Modified)
+                    {
+                        requiresIntegrityRecovery = true;
+                    }
+
+                    seriesEntity.Chapters.Remove(chapter);
+                    allProcessedChapters.Remove(chapter);
+                    chaptersToUpscale.Remove(chapter);
+                    break;
+                case UpscalerProfile profile:
+                    foreach (
+                        UpscalerProfileJsonDto key in upscalerProfileCache
+                            .Where(pair => ReferenceEquals(pair.Value, profile))
+                            .Select(pair => pair.Key)
+                            .ToList()
+                    )
+                    {
+                        upscalerProfileCache.Remove(key);
+                    }
+
+                    break;
+            }
+        }
+
+        return requiresIntegrityRecovery;
+    }
+
+    /// <summary>
     ///     Schedules a persisted library integrity recovery check after an upscaled archive was
-    ///     published but its chapter row could not be marked, and logs the outcome truthfully:
-    ///     <see cref="LibraryIntegrityRecoveryScheduler.TryEnqueueAsync" /> returns <c>false</c>
-    ///     both when a check is already pending and when enqueueing failed, so the caller must not
-    ///     claim a recovery check was scheduled without checking that result. Scheduling never
-    ///     throws for a non-cancellation failure so the original failure can still propagate.
+    ///     published but its chapter row could not be marked (or placed rows could not be saved), and
+    ///     logs the outcome truthfully: <see cref="LibraryIntegrityRecoveryScheduler.TryEnqueueAsync" />
+    ///     returns <c>false</c> both when a check is already pending and when enqueueing failed, so the
+    ///     caller must not claim a recovery check was scheduled without checking that result. Scheduling
+    ///     never throws for a non-cancellation failure so the original failure can still propagate.
     /// </summary>
     private async Task<bool> TryScheduleLibraryIntegrityRecoveryAsync(
         Library library,
         string context,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        string reconciliationScope = "the published upscaled archive with its chapter row",
+        string unresolvedState = "the published upscaled archive remains unmarked"
     )
     {
         bool enqueued;
@@ -3243,8 +3493,9 @@ public partial class IngestProcessor(
         {
             logger.LogError(
                 ex,
-                "{Context}. The library integrity recovery check could not be arranged; the published upscaled archive remains unmarked.",
-                context
+                "{Context}. The library integrity recovery check could not be arranged; {UnresolvedState}.",
+                context,
+                unresolvedState
             );
             return false;
         }
@@ -3252,15 +3503,17 @@ public partial class IngestProcessor(
         if (enqueued)
         {
             logger.LogWarning(
-                "{Context}. A library integrity recovery check was scheduled to reconcile the published upscaled archive with its chapter row.",
-                context
+                "{Context}. A library integrity recovery check was scheduled to reconcile {ReconciliationScope}.",
+                context,
+                reconciliationScope
             );
         }
         else
         {
             logger.LogWarning(
-                "{Context}. No new library integrity recovery check was enqueued (a check may already be pending or enqueueing failed); the published upscaled archive remains unmarked until library integrity recovery runs.",
-                context
+                "{Context}. No new library integrity recovery check was enqueued (a check may already be pending or enqueueing failed); {UnresolvedState} until library integrity recovery runs.",
+                context,
+                unresolvedState
             );
         }
 
@@ -3268,25 +3521,46 @@ public partial class IngestProcessor(
     }
 
     /// <summary>
-    ///     Best-effort variant used on the cancellation/shutdown path: bounds the recovery enqueue
-    ///     with a short timeout and logs when it does not complete, so a contended scheduler or
-    ///     database cannot delay shutdown while still preserving truthful reporting.
+    ///     Best-effort variant used on the cancellation/shutdown path: bounds the whole recovery
+    ///     enqueue call with a short timeout (including a task queue that ignores cancellation and
+    ///     blocks in its enqueue semaphore or SaveChanges) and logs when it does not complete, so a
+    ///     contended scheduler, queue or database cannot delay shutdown while still preserving
+    ///     truthful reporting.
     /// </summary>
     private async Task TryScheduleLibraryIntegrityRecoveryForCancellationAsync(
         Library library,
-        string context
+        string context,
+        string reconciliationScope = "the published upscaled archive with its chapter row",
+        string unresolvedState = "the published upscaled archive remains unmarked"
     )
     {
         using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        Task<bool> scheduling = TryScheduleLibraryIntegrityRecoveryAsync(
+            library,
+            context,
+            timeoutCts.Token,
+            reconciliationScope,
+            unresolvedState
+        );
         try
         {
-            await TryScheduleLibraryIntegrityRecoveryAsync(library, context, timeoutCts.Token);
+            await scheduling.WaitAsync(timeoutCts.Token);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested)
         {
             logger.LogWarning(
-                "{Context}. The library integrity recovery check could not be arranged within the shutdown grace period; the published upscaled archive remains unmarked.",
-                context
+                "{Context}. The library integrity recovery check could not be arranged within the shutdown grace period; {UnresolvedState}.",
+                context,
+                unresolvedState
+            );
+            // The enqueue task may complete faulted after the caller stopped waiting; observe its
+            // exception so it is not left unobserved.
+            _ = scheduling.ContinueWith(
+                static task => _ = task.Exception,
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted
+                    | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default
             );
         }
     }
