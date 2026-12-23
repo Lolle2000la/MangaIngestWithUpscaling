@@ -119,23 +119,19 @@ public class TaskQueueStatusConcurrencyTests : IAsyncDisposable
         Assert.Null(await FindTaskAsync(id, ct));
     }
 
-    [Theory]
-    [InlineData(PersistedTaskStatus.Completed)]
-    [InlineData(PersistedTaskStatus.Canceled)]
+    [Fact]
     [Trait("Category", "Unit")]
-    public async Task RetryAsync_WhenRowIsTerminal_DoesNotResurrectIt(
-        PersistedTaskStatus terminalStatus
-    )
+    public async Task RetryAsync_WhenRowIsCompleted_DoesNotResurrectIt()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        int id = await SeedTaskAsync(terminalStatus, ct);
+        int id = await SeedTaskAsync(PersistedTaskStatus.Completed, ct);
         // Simulate a stale UI object that still believes the task is Failed.
         var stale = new PersistedTask
         {
             Id = id,
             Order = 1,
             Status = PersistedTaskStatus.Failed,
-            Data = new LoggingTask { Message = "terminal", RetryFor = 1 },
+            Data = new LoggingTask { Message = "completed", RetryFor = 1 },
         };
 
         var notified = new List<PersistedTask>();
@@ -148,11 +144,36 @@ public class TaskQueueStatusConcurrencyTests : IAsyncDisposable
         Exception? exception = await Record.ExceptionAsync(() => _taskQueue.RetryAsync(stale));
 
         Assert.Null(exception);
-        Assert.Equal(terminalStatus, await GetStatusAsync(id, ct));
+        Assert.Equal(PersistedTaskStatus.Completed, await GetStatusAsync(id, ct));
         Assert.Equal(PersistedTaskStatus.Failed, stale.Status);
         Assert.Empty(notified);
         Assert.Empty(_taskQueue.GetStandardSnapshot());
         Assert.False(_taskQueue.StandardReader.TryRead(out _));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RetryAsync_WhenRowIsCanceled_ResetsToPendingSignalsAndNotifies()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        int id = await SeedTaskAsync(PersistedTaskStatus.Canceled, ct);
+        PersistedTask detached = await LoadDetachedAsync(id, ct);
+        var notified = new List<PersistedTask>();
+        _taskQueue.TaskEnqueuedOrChanged += task =>
+        {
+            notified.Add(task);
+            return Task.CompletedTask;
+        };
+
+        await _taskQueue.RetryAsync(detached);
+
+        Assert.Equal(PersistedTaskStatus.Pending, await GetStatusAsync(id, ct));
+        Assert.Equal(PersistedTaskStatus.Pending, detached.Status);
+        Assert.Contains(_taskQueue.GetStandardSnapshot(), t => t.Id == id);
+        Assert.True(_taskQueue.StandardReader.TryRead(out _));
+        PersistedTask raised = Assert.Single(notified);
+        Assert.Equal(id, raised.Id);
+        Assert.Equal(PersistedTaskStatus.Pending, raised.Status);
     }
 
     [Fact]
