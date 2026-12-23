@@ -295,8 +295,31 @@
     public Action<Action>? AfterChapterRenameBusyRenderForTests { get; set; }
 
 
+    private List<ChapterItem> ResolveCurrentChapterItems(IEnumerable<int> chapterIds)
+    {
+        var ids = chapterIds.ToHashSet();
+        if (ids.Count == 0)
+        {
+            return [];
+        }
+
+        return chapterItems.Where(ci => ids.Contains(ci.Chapter.Id)).ToList();
+    }
+
+    private async Task<ChapterItem?> ResolveCurrentChapterItemAsync(int chapterId)
+    {
+        ChapterItem? item = chapterItems.FirstOrDefault(ci => ci.Chapter.Id == chapterId);
+        if (item is null)
+        {
+            Snackbar.Add(Loc["Snackbar_ChaptersNoLongerExist"], Severity.Info);
+            await RefreshAsync();
+        }
+        return item;
+    }
+
     private async Task DeleteSelected()
     {
+        var selectedChapterIds = selectedChapters.Select(c => c.Chapter.Id).ToList();
         var result = await DialogService.ShowMessageBoxAsync(Loc["Dialog_DeleteSelected_Title"],
             Loc["Dialog_DeleteSelected_Content"], yesText: SharedLoc["Yes"], cancelText: SharedLoc["No"]);
         if (result != true)
@@ -311,7 +334,15 @@
                 return;
             }
 
-            var chaptersToDelete = selectedChapters.ToList();
+            // The prompt released the gate; a reload may have replaced the tracked graph. Resolve
+            // the targets by stable id from the current rows instead of reusing the pre-await items.
+            var chaptersToDelete = ResolveCurrentChapterItems(selectedChapterIds);
+            if (selectedChapterIds.Count > 0 && chaptersToDelete.Count == 0)
+            {
+                await ResolveCurrentChapterItemAsync(selectedChapterIds[0]);
+                return;
+            }
+
             foreach (var c in chaptersToDelete)
             {
                 await DeleteChapterCore(c.Chapter);
@@ -342,6 +373,7 @@
 
     private async Task DeleteSelectedUpscaled()
     {
+        var selectedChapterIds = selectedChapters.Select(c => c.Chapter.Id).ToList();
         var result = await DialogService.ShowMessageBoxAsync(Loc["Dialog_DeleteUpscaledSelected_Title"],
             Loc["Dialog_DeleteUpscaledSelected_Content"], SharedLoc["Yes"], cancelText: SharedLoc["No"]);
         if (result != true)
@@ -356,9 +388,16 @@
                 return;
             }
 
+            var resolvedItems = ResolveCurrentChapterItems(selectedChapterIds);
+            if (selectedChapterIds.Count > 0 && resolvedItems.Count == 0)
+            {
+                await ResolveCurrentChapterItemAsync(selectedChapterIds[0]);
+                return;
+            }
+
             // Only marked-upscaled chapters have an upscaled archive to delete; skipping the rest
             // keeps mixed selections from emitting path errors or no-op service calls per row.
-            var chaptersToProcess = selectedChapters.Where(c => c.Chapter.IsUpscaled).ToList();
+            var chaptersToProcess = resolvedItems.Where(c => c.Chapter.IsUpscaled).ToList();
             foreach (var c in chaptersToProcess)
             {
                 await DeleteUpscaledCore(c.Chapter);
@@ -368,10 +407,14 @@
 
     private async Task RevertSelectedMergedChapters()
     {
-        // Filter to only merged chapters from the selection
-        var mergedChapters = selectedChapters.Where(c => c.IsMerged).ToList();
+        // Capture stable ids before the prompt; the full items are re-resolved after the gate is
+        // re-acquired because a reload may have replaced the tracked graph while the prompt was open.
+        var selectedMergedChapterIds = selectedChapters
+            .Where(c => c.IsMerged)
+            .Select(c => c.Chapter.Id)
+            .ToList();
 
-        if (!mergedChapters.Any())
+        if (!selectedMergedChapterIds.Any())
         {
             Snackbar.Add(Loc["Snackbar_NoMergedSelected"], Severity.Warning);
             return;
@@ -380,7 +423,7 @@
         var result = await DialogService.ShowMessageBoxAsync(
             Loc["Dialog_RevertSelectedMerged_Title"],
             string.Format(Loc["Dialog_RevertSelectedMerged_Content"],
-                Loc["Word_MergedChapter"].Value.ToLocalizedQuantity(mergedChapters.Count, CultureInfo.CurrentUICulture)),
+                Loc["Word_MergedChapter"].Value.ToLocalizedQuantity(selectedMergedChapterIds.Count, CultureInfo.CurrentUICulture)),
             SharedLoc["Yes"],
             cancelText: SharedLoc["No"]);
 
@@ -393,6 +436,16 @@
         {
             if (_disposed)
             {
+                return;
+            }
+
+            var mergedChapters = ResolveCurrentChapterItems(selectedMergedChapterIds)
+                .Where(c => c.IsMerged)
+                .ToList();
+            if (mergedChapters.Count == 0)
+            {
+                Snackbar.Add(Loc["Snackbar_NoMergedSelected"], Severity.Warning);
+                await RefreshAsync();
                 return;
             }
 
@@ -430,6 +483,7 @@
 
     private async Task DeleteChapterConfirm(Chapter chapter)
     {
+        int chapterId = chapter.Id;
         var result = await DialogService.ShowMessageBoxAsync(Loc["Dialog_DeleteChapter_Title"], Loc["Dialog_DeleteChapter_Content"],
             yesText: SharedLoc["Yes"], cancelText: SharedLoc["No"]);
         if (result != true)
@@ -444,12 +498,19 @@
                 return;
             }
 
-            await DeleteChapterCore(chapter);
+            ChapterItem? current = await ResolveCurrentChapterItemAsync(chapterId);
+            if (current is null)
+            {
+                return;
+            }
+
+            await DeleteChapterCore(current.Chapter);
         });
     }
 
     private async Task RevertMergedChapterConfirm(Chapter chapter)
     {
+        int chapterId = chapter.Id;
         var result = await DialogService.ShowMessageBoxAsync(
             Loc["Dialog_RevertMergedChapter_Title"],
             Loc["Dialog_RevertMergedChapter_Content"],
@@ -468,7 +529,13 @@
                 return;
             }
 
-            await RevertMergedChapterCore(chapter);
+            ChapterItem? current = await ResolveCurrentChapterItemAsync(chapterId);
+            if (current is null)
+            {
+                return;
+            }
+
+            await RevertMergedChapterCore(current.Chapter);
         });
     }
 
@@ -761,7 +828,7 @@
 
         if (result.RowRemoved)
         {
-            ChapterItem? chapterItem = chapterItems.FirstOrDefault(ci => ci.Chapter == chapter);
+            ChapterItem? chapterItem = chapterItems.FirstOrDefault(ci => ci.Chapter.Id == chapter.Id);
             if (chapterItem != null)
             {
                 chapters.Remove(chapterItem);
@@ -792,7 +859,7 @@
         }
 
         Manga.Chapters?.Remove(chapter);
-        selectedChapters.RemoveWhere(ci => ReferenceEquals(ci.Chapter, chapter));
+        selectedChapters.RemoveWhere(ci => ci.Chapter.Id == chapter.Id);
     }
 
     private Task UpscaleChapter(Chapter chapter) =>
@@ -835,6 +902,7 @@
 
     private async Task DeleteUpscaledConfirm(Chapter chapter)
     {
+        int chapterId = chapter.Id;
         var result = await DialogService.ShowMessageBoxAsync(Loc["Dialog_DeleteUpscaledChapter_Title"],
             Loc["Dialog_DeleteUpscaledChapter_Content"], yesText: SharedLoc["Yes"], cancelText: SharedLoc["No"]);
         if (result != true)
@@ -849,7 +917,13 @@
                 return;
             }
 
-            await DeleteUpscaledCore(chapter);
+            ChapterItem? current = await ResolveCurrentChapterItemAsync(chapterId);
+            if (current is null)
+            {
+                return;
+            }
+
+            await DeleteUpscaledCore(current.Chapter);
         });
     }
 
@@ -1730,10 +1804,14 @@
             return;
         }
 
-        // Filter to only non-merged chapters from the selection
-        var selectedChapterList = selectedChapters.Where(c => !c.IsMerged).Select(ci => ci.Chapter).ToList();
+        // Capture stable ids before acquiring the gate: the gate may queue behind a reload that
+        // replaces the tracked chapter graph, and the user prompt later releases it again.
+        var selectedChapterIds = selectedChapters
+            .Where(c => !c.IsMerged)
+            .Select(ci => ci.Chapter.Id)
+            .ToList();
 
-        if (!selectedChapterList.Any())
+        if (!selectedChapterIds.Any())
         {
             Snackbar.Add(Loc["Snackbar_NoNonMergedSelected"], Severity.Warning);
             return;
@@ -1746,6 +1824,18 @@
         {
             if (_disposed)
             {
+                proceed = false;
+                return;
+            }
+
+            var selectedChapterList = ResolveCurrentChapterItems(selectedChapterIds)
+                .Where(ci => !ci.IsMerged)
+                .Select(ci => ci.Chapter)
+                .ToList();
+            if (!selectedChapterList.Any())
+            {
+                Snackbar.Add(Loc["Snackbar_NoNonMergedSelected"], Severity.Warning);
+                await RefreshAsync();
                 proceed = false;
                 return;
             }
@@ -1803,7 +1893,19 @@
                 return;
             }
 
-            // State may have changed while the dialog was open; recompute before merging.
+            // State may have changed while the dialog was open; resolve the selected rows again
+            // from the current tracked graph before recomputing merge actions.
+            var selectedChapterList = ResolveCurrentChapterItems(selectedChapterIds)
+                .Where(ci => !ci.IsMerged)
+                .Select(ci => ci.Chapter)
+                .ToList();
+            if (!selectedChapterList.Any())
+            {
+                Snackbar.Add(Loc["Snackbar_NoNonMergedSelected"], Severity.Warning);
+                await RefreshAsync();
+                return;
+            }
+
             var mergeActionsWithLatest = await ChapterMergeCoordinator.GetPossibleMergeActionsAsync(
                 selectedChapterList,
                 includeLatestChapters: true);
@@ -1820,6 +1922,7 @@
 
     private async Task MergeChapterConfirm(Chapter chapter)
     {
+        int chapterId = chapter.Id;
         bool needsLatestPrompt = false;
         bool handled = false;
         string? mergeType = null;
@@ -1833,7 +1936,14 @@
                 return;
             }
 
-            var action = await ResolveChapterMergeActionAsync(chapter);
+            ChapterItem? current = await ResolveCurrentChapterItemAsync(chapterId);
+            if (current is null)
+            {
+                handled = true;
+                return;
+            }
+
+            var action = await ResolveChapterMergeActionAsync(current.Chapter);
             if (action == null)
             {
                 handled = true;
@@ -1874,8 +1984,15 @@
                 return;
             }
 
-            // State may have changed while the dialog was open; recompute before merging.
-            var action = await ResolveChapterMergeActionAsync(chapter);
+            // State may have changed while the dialog was open; resolve the row again from the
+            // current tracked graph before recomputing the merge action.
+            ChapterItem? current = await ResolveCurrentChapterItemAsync(chapterId);
+            if (current is null)
+            {
+                return;
+            }
+
+            var action = await ResolveChapterMergeActionAsync(current.Chapter);
             if (action == null)
             {
                 return;
@@ -2227,8 +2344,10 @@
     private void ViewSplits(Chapter chapter)
     {
         if (IsInteractionDisabled) return;
-        // Showing the editor dialog does not touch the shared DbContext, so it must not hold the gate
-        // while the dialog stays open.
+        // The dialog stays open while the user edits, so it is not wrapped in the gate. Its
+        // initial load currently reads findings through SplitProcessingService, which uses the
+        // circuit-scoped DbContext, so this path is not gate-isolated yet; re-verify once that
+        // service moves to a fresh IDbContextFactory.
         RunDetached(() => ViewSplitsCore(chapter));
     }
 
@@ -2262,6 +2381,7 @@
 
     private async Task ApplySplitsCore(Chapter chapter)
     {
+        int chapterId = chapter.Id;
         try
         {
             var result = await DialogService.ShowMessageBoxAsync(
@@ -2282,11 +2402,18 @@
                     return;
                 }
 
-                var splitState = await SplitStateManager.GetStateAsync(chapter.Id, null, CancellationToken.None);
+                ChapterItem? current = await ResolveCurrentChapterItemAsync(chapterId);
+                if (current is null)
+                {
+                    return;
+                }
+                Chapter currentChapter = current.Chapter;
+
+                var splitState = await SplitStateManager.GetStateAsync(currentChapter.Id, null, CancellationToken.None);
 
                 var latestFindingDetectorVersion = await DbContext
                     .Set<StripSplitFinding>()
-                    .Where(f => f.ChapterId == chapter.Id)
+                    .Where(f => f.ChapterId == currentChapter.Id)
                     .OrderByDescending(f => f.DetectorVersion)
                     .Select(f => (int?)f.DetectorVersion)
                     .FirstOrDefaultAsync(CancellationToken.None);
@@ -2298,7 +2425,7 @@
 
                 if (
                     await SplitProcessingCoordinator.HasExistingApplyTaskAsync(
-                        chapter.Id,
+                        currentChapter.Id,
                         null,
                         CancellationToken.None
                     )
@@ -2307,7 +2434,7 @@
                     // A double-click (or the integrity checker) already queued this apply; skip the
                     // duplicate instead of creating a second row for the same chapter.
                     Snackbar.Add(
-                        string.Format(Loc["Snackbar_SplitApplicationQueued"], chapter.FileName),
+                        string.Format(Loc["Snackbar_SplitApplicationQueued"], currentChapter.FileName),
                         Severity.Info
                     );
                     return;
@@ -2317,14 +2444,14 @@
                 // that keeps ApplySplitsTask from rewriting the original CBZ while a same-chapter
                 // upscale/repair/detect is running (the merge manager can only cancel PersistedTasks,
                 // so an inline apply is invisible to it).
-                await TaskQueue.EnqueueAsync(new ApplySplitsTask(chapter, detectorVersion));
+                await TaskQueue.EnqueueAsync(new ApplySplitsTask(currentChapter, detectorVersion));
                 await SplitStateManager.SetProcessingAsync(
-                    chapter.Id,
+                    currentChapter.Id,
                     detectorVersion,
                     null,
                     CancellationToken.None
                 );
-                Snackbar.Add(string.Format(Loc["Snackbar_SplitApplicationQueued"], chapter.FileName), Severity.Success);
+                Snackbar.Add(string.Format(Loc["Snackbar_SplitApplicationQueued"], currentChapter.FileName), Severity.Success);
 
                 await LoadChapters();
                 StateHasChanged();
@@ -2332,7 +2459,7 @@
         }
         catch (Exception ex)
         {
-            Logger.LogError(ex, "Failed to apply splits for chapter {ChapterId}", chapter.Id);
+            Logger.LogError(ex, "Failed to apply splits for chapter {ChapterId}", chapterId);
             Snackbar.Add(string.Format(Loc["Snackbar_SplitApplicationFailure"], ex.Message), Severity.Error);
         }
     }

@@ -277,6 +277,9 @@
   <data name="Snackbar_NoChaptersSelected" xml:space="preserve">
     <value>チャプターが選択されていません。</value>
   </data>
+  <data name="Snackbar_ChaptersNoLongerExist" xml:space="preserve">
+    <value>選択したチャプターはリストにありません。チャプターリストを更新しました。</value>
+  </data>
   <data name="Snackbar_NoMergeOperationsForChapter" xml:space="preserve">
     <value>このチャプターに対して可能な結合操作はありません。</value>
   </data>

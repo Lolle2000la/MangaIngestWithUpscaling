@@ -898,6 +898,468 @@ public class ChapterListConcurrencyTests : BunitContext
         }
     }
 
+    private static List<Chapter> GetCurrentTrackedChapters(
+        IRenderedComponent<ChapterList> component
+    )
+    {
+        var result = new List<Chapter>();
+        foreach (
+            object item in (System.Collections.IEnumerable)GetPrivateField(
+                component.Instance,
+                "chapterItems"
+            )
+        )
+        {
+            result.Add((Chapter)item.GetType().GetProperty("Chapter")!.GetValue(item)!);
+        }
+        return result;
+    }
+
+    private static void SelectChapterItems(
+        IRenderedComponent<ChapterList> component,
+        params int[] chapterIds
+    )
+    {
+        object selected = GetPrivateField(component.Instance, "selectedChapters");
+        MethodInfo add = selected.GetType().GetMethod("Add")!;
+        var wanted = chapterIds.ToHashSet();
+        foreach (
+            object item in (System.Collections.IEnumerable)GetPrivateField(
+                component.Instance,
+                "chapterItems"
+            )
+        )
+        {
+            var chapter = (Chapter)item.GetType().GetProperty("Chapter")!.GetValue(item)!;
+            if (wanted.Contains(chapter.Id))
+            {
+                add.Invoke(selected, new[] { item });
+            }
+        }
+    }
+
+    [Fact]
+    public async Task DeleteChapterConfirm_WhenIntegrityReloadsRowsWhilePromptOpen_DeletesCurrentTrackedEntity()
+    {
+        CancellationToken ct = Xunit.TestContext.Current.CancellationToken;
+        (Manga manga, _, List<Chapter> chapters) = await CreateTestDataAsync();
+        Chapter original = chapters[0];
+        var checkStarted = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var allowReload = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        _subLibraryIntegrityChecker
+            .CheckIntegrity(Arg.Any<Manga>(), Arg.Any<CancellationToken?>())
+            .Returns(async _ =>
+            {
+                checkStarted.TrySetResult(true);
+                return await allowReload.Task;
+            });
+        var dialogStarted = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var dialogResult = new TaskCompletionSource<bool?>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        _subDialogService
+            .ShowMessageBoxAsync(
+                Arg.Any<string?>(),
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<string?>(),
+                Arg.Any<string?>(),
+                Arg.Any<DialogOptions?>()
+            )
+            .Returns(_ =>
+            {
+                dialogStarted.TrySetResult(true);
+                return dialogResult.Task;
+            });
+        Chapter? deletedChapter = null;
+        _subChapterDeletion
+            .DeleteChapterAsync(
+                Arg.Any<Chapter>(),
+                Arg.Any<bool>(),
+                Arg.Any<bool>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(call =>
+            {
+                deletedChapter = (Chapter)call[0];
+                return Task.FromResult(
+                    new ChapterDeletionResult(
+                        deletedChapter.Id,
+                        true,
+                        Array.Empty<ChapterFileDeletionResult>()
+                    )
+                );
+            });
+
+        IRenderedComponent<ChapterList> component = RenderChapterList(manga);
+        try
+        {
+            await checkStarted.Task.WaitAsync(TimeSpan.FromSeconds(10), ct);
+            component.WaitForAssertion(
+                () =>
+                    Assert.Contains("Chapter 1.1.cbz", component.Markup, StringComparison.Ordinal),
+                TimeSpan.FromSeconds(10)
+            );
+
+            Task confirm = component.InvokeAsync(() =>
+                InvokePrivateTask(component.Instance, "DeleteChapterConfirm", original)
+            );
+            await dialogStarted.Task.WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+            // The integrity path runs while the prompt is open and replaces the tracked graph.
+            allowReload.TrySetResult(true);
+            await component
+                .Instance.WaitForIntegrityGenerationsAsync(ct)
+                .WaitAsync(TimeSpan.FromSeconds(10), ct);
+            Assert.Equal(EntityState.Detached, _dbContext.Entry(original).State);
+
+            dialogResult.TrySetResult(true);
+            await confirm.WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+            Assert.NotNull(deletedChapter);
+            Assert.Equal(original.Id, deletedChapter!.Id);
+            Assert.NotSame(original, deletedChapter);
+            // The deletion used the reloaded row, so reconciliation detached that row and removed
+            // it from the current tracked collection instead of leaving the fresh row behind.
+            Assert.Equal(EntityState.Detached, _dbContext.Entry(deletedChapter).State);
+            Assert.DoesNotContain(deletedChapter, manga.Chapters);
+            Assert.DoesNotContain(GetCurrentTrackedChapters(component), c => c.Id == original.Id);
+            component.Render();
+            component.WaitForAssertion(
+                () =>
+                    Assert.DoesNotContain(component.FindAll("tr"), row =>
+                        row.TextContent.Contains("Chapter 1.1.cbz", StringComparison.Ordinal)
+                    ),
+                TimeSpan.FromSeconds(10)
+            );
+            Assert.DoesNotContain(_logger.Entries, entry => entry.Level == LogLevel.Error);
+        }
+        finally
+        {
+            allowReload.TrySetResult(false);
+            dialogResult.TrySetResult(false);
+            await component
+                .Instance.WaitForPendingOperationsAsync(ct)
+                .WaitAsync(TimeSpan.FromSeconds(10), ct);
+            await component
+                .Instance.WaitForIntegrityGenerationsAsync(ct)
+                .WaitAsync(TimeSpan.FromSeconds(10), ct);
+        }
+    }
+
+    [Fact]
+    public async Task DeleteChapterConfirm_WhenRowDisappearsWhilePromptOpen_ShowsInfoAndSkipsDeletion()
+    {
+        CancellationToken ct = Xunit.TestContext.Current.CancellationToken;
+        (Manga manga, _, List<Chapter> chapters) = await CreateTestDataAsync();
+        Chapter original = chapters[0];
+        var checkStarted = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var allowDelete = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        _subLibraryIntegrityChecker
+            .CheckIntegrity(Arg.Any<Manga>(), Arg.Any<CancellationToken?>())
+            .Returns(async _ =>
+            {
+                checkStarted.TrySetResult(true);
+                await allowDelete.Task;
+                await using ApplicationDbContext external = _testDb.CreateContext();
+                Chapter? deleted = await external
+                    .Chapters.Where(c => c.Id == original.Id)
+                    .FirstOrDefaultAsync(ct);
+                if (deleted is not null)
+                {
+                    external.Chapters.Remove(deleted);
+                    await external.SaveChangesAsync(ct);
+                }
+                return true;
+            });
+        var dialogStarted = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var dialogResult = new TaskCompletionSource<bool?>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        _subDialogService
+            .ShowMessageBoxAsync(
+                Arg.Any<string?>(),
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<string?>(),
+                Arg.Any<string?>(),
+                Arg.Any<DialogOptions?>()
+            )
+            .Returns(_ =>
+            {
+                dialogStarted.TrySetResult(true);
+                return dialogResult.Task;
+            });
+
+        IRenderedComponent<ChapterList> component = RenderChapterList(manga);
+        try
+        {
+            await checkStarted.Task.WaitAsync(TimeSpan.FromSeconds(10), ct);
+            component.WaitForAssertion(
+                () =>
+                    Assert.Contains("Chapter 1.1.cbz", component.Markup, StringComparison.Ordinal),
+                TimeSpan.FromSeconds(10)
+            );
+
+            Task confirm = component.InvokeAsync(() =>
+                InvokePrivateTask(component.Instance, "DeleteChapterConfirm", original)
+            );
+            await dialogStarted.Task.WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+            allowDelete.TrySetResult(true);
+            await component
+                .Instance.WaitForIntegrityGenerationsAsync(ct)
+                .WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+            dialogResult.TrySetResult(true);
+            await confirm.WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+            await _subChapterDeletion
+                .DidNotReceive()
+                .DeleteChapterAsync(
+                    Arg.Any<Chapter>(),
+                    Arg.Any<bool>(),
+                    Arg.Any<bool>(),
+                    Arg.Any<CancellationToken>()
+                );
+            _subSnackbar.Received().Add("Snackbar_ChaptersNoLongerExist", Severity.Info);
+            Assert.DoesNotContain(_logger.Entries, entry => entry.Level == LogLevel.Error);
+        }
+        finally
+        {
+            allowDelete.TrySetResult(false);
+            dialogResult.TrySetResult(false);
+            await component
+                .Instance.WaitForPendingOperationsAsync(ct)
+                .WaitAsync(TimeSpan.FromSeconds(10), ct);
+            await component
+                .Instance.WaitForIntegrityGenerationsAsync(ct)
+                .WaitAsync(TimeSpan.FromSeconds(10), ct);
+        }
+    }
+
+    [Fact]
+    public async Task RevertSelectedMergedChapters_WhenIntegrityReloadsRowsWhilePromptOpen_UsesCurrentTrackedEntities()
+    {
+        CancellationToken ct = Xunit.TestContext.Current.CancellationToken;
+        (Manga manga, _, List<Chapter> chapters) = await CreateTestDataAsync();
+        Chapter original = chapters[0];
+#pragma warning disable xUnit1051 // Calls to methods which accept CancellationToken should use Xunit.TestContext.Current.CancellationToken
+        _subRevertService.CanRevertChapterAsync(Arg.Any<Chapter>()).Returns(true);
+#pragma warning restore xUnit1051
+        var checkStarted = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var allowReload = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        _subLibraryIntegrityChecker
+            .CheckIntegrity(Arg.Any<Manga>(), Arg.Any<CancellationToken?>())
+            .Returns(async _ =>
+            {
+                checkStarted.TrySetResult(true);
+                return await allowReload.Task;
+            });
+        var dialogStarted = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var dialogResult = new TaskCompletionSource<bool?>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        _subDialogService
+            .ShowMessageBoxAsync(
+                Arg.Any<string?>(),
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<string?>(),
+                Arg.Any<string?>(),
+                Arg.Any<DialogOptions?>()
+            )
+            .Returns(_ =>
+            {
+                dialogStarted.TrySetResult(true);
+                return dialogResult.Task;
+            });
+        Chapter? reverted = null;
+        _subRevertService
+            .RevertMergedChapterAsync(Arg.Any<Chapter>(), Arg.Any<CancellationToken>())
+            .Returns(call =>
+            {
+                reverted = (Chapter)call[0];
+                return Task.FromResult(new List<Chapter>());
+            });
+
+        IRenderedComponent<ChapterList> component = RenderChapterList(manga);
+        try
+        {
+            await checkStarted.Task.WaitAsync(TimeSpan.FromSeconds(10), ct);
+            component.WaitForAssertion(
+                () =>
+                    Assert.Contains("Chapter 1.1.cbz", component.Markup, StringComparison.Ordinal),
+                TimeSpan.FromSeconds(10)
+            );
+            SelectChapterItems(component, original.Id);
+
+            Task revert = component.InvokeAsync(() =>
+                InvokePrivateTask(component.Instance, "RevertSelectedMergedChapters")
+            );
+            await dialogStarted.Task.WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+            allowReload.TrySetResult(true);
+            await component
+                .Instance.WaitForIntegrityGenerationsAsync(ct)
+                .WaitAsync(TimeSpan.FromSeconds(10), ct);
+            Assert.Equal(EntityState.Detached, _dbContext.Entry(original).State);
+
+            dialogResult.TrySetResult(true);
+            await revert.WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+            Chapter current = manga.Chapters.Single(c => c.Id == original.Id);
+            Assert.NotNull(reverted);
+            Assert.Equal(original.Id, reverted!.Id);
+            Assert.NotSame(original, reverted);
+            Assert.Same(current, reverted);
+            Assert.NotEqual(EntityState.Detached, _dbContext.Entry(reverted).State);
+            Assert.DoesNotContain(_logger.Entries, entry => entry.Level == LogLevel.Error);
+        }
+        finally
+        {
+            allowReload.TrySetResult(false);
+            dialogResult.TrySetResult(false);
+            await component
+                .Instance.WaitForPendingOperationsAsync(ct)
+                .WaitAsync(TimeSpan.FromSeconds(10), ct);
+            await component
+                .Instance.WaitForIntegrityGenerationsAsync(ct)
+                .WaitAsync(TimeSpan.FromSeconds(10), ct);
+        }
+    }
+
+    [Fact]
+    public async Task MergeSelectedChapters_WhenIntegrityReloadsRowsWhilePromptOpen_MergesCurrentTrackedEntities()
+    {
+        CancellationToken ct = Xunit.TestContext.Current.CancellationToken;
+        (Manga manga, _, List<Chapter> chapters) = await CreateTestDataAsync();
+        Chapter original1 = chapters[0];
+        Chapter original2 = chapters[1];
+        var checkStarted = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var allowReload = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        _subLibraryIntegrityChecker
+            .CheckIntegrity(Arg.Any<Manga>(), Arg.Any<CancellationToken?>())
+            .Returns(async _ =>
+            {
+                checkStarted.TrySetResult(true);
+                return await allowReload.Task;
+            });
+        var dialogStarted = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var dialogResult = new TaskCompletionSource<bool?>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        _subDialogService
+            .ShowMessageBoxAsync(
+                Arg.Any<string?>(),
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<string?>(),
+                Arg.Any<string?>(),
+                Arg.Any<DialogOptions?>()
+            )
+            .Returns(_ =>
+            {
+                dialogStarted.TrySetResult(true);
+                return dialogResult.Task;
+            });
+        List<Chapter>? mergedInput = null;
+#pragma warning disable xUnit1051 // Calls to methods which accept CancellationToken should use Xunit.TestContext.Current.CancellationToken
+        _subMergeCoordinator
+            .GetPossibleMergeActionsAsync(Arg.Any<List<Chapter>>(), Arg.Any<bool>())
+            .Returns(call =>
+            {
+                if (!call.ArgAt<bool>(1))
+                {
+                    return Task.FromResult(new MergeActionInfo());
+                }
+
+                var input = call.ArgAt<List<Chapter>>(0);
+                return Task.FromResult(new MergeActionInfo { NewMergeGroups = { { "1", input } } });
+            });
+        _subMergeCoordinator
+            .MergeSelectedChaptersAsync(Arg.Any<List<Chapter>>(), Arg.Any<bool>())
+            .Returns(call =>
+            {
+                mergedInput = call.ArgAt<List<Chapter>>(0);
+                return Task.FromResult(new List<MergeInfo>());
+            });
+#pragma warning restore xUnit1051
+
+        IRenderedComponent<ChapterList> component = RenderChapterList(manga);
+        try
+        {
+            await checkStarted.Task.WaitAsync(TimeSpan.FromSeconds(10), ct);
+            component.WaitForAssertion(
+                () =>
+                {
+                    Assert.Contains("Chapter 1.1.cbz", component.Markup, StringComparison.Ordinal);
+                    Assert.Contains("Chapter 1.2.cbz", component.Markup, StringComparison.Ordinal);
+                },
+                TimeSpan.FromSeconds(10)
+            );
+            SelectChapterItems(component, original1.Id, original2.Id);
+
+            Task merge = component.InvokeAsync(() =>
+                InvokePrivateTask(component.Instance, "MergeSelectedChapters")
+            );
+            await dialogStarted.Task.WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+            allowReload.TrySetResult(true);
+            await component
+                .Instance.WaitForIntegrityGenerationsAsync(ct)
+                .WaitAsync(TimeSpan.FromSeconds(10), ct);
+            Assert.Equal(EntityState.Detached, _dbContext.Entry(original1).State);
+            Assert.Equal(EntityState.Detached, _dbContext.Entry(original2).State);
+
+            dialogResult.TrySetResult(true);
+            await merge.WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+            List<Chapter> current = GetCurrentTrackedChapters(component);
+            Assert.NotNull(mergedInput);
+            Assert.Equal(2, mergedInput!.Count);
+            Assert.All(mergedInput, chapter => Assert.Contains(chapter, current));
+            Assert.DoesNotContain(mergedInput, chapter => ReferenceEquals(chapter, original1));
+            Assert.DoesNotContain(mergedInput, chapter => ReferenceEquals(chapter, original2));
+            Assert.DoesNotContain(_logger.Entries, entry => entry.Level == LogLevel.Error);
+        }
+        finally
+        {
+            allowReload.TrySetResult(false);
+            dialogResult.TrySetResult(false);
+            await component
+                .Instance.WaitForPendingOperationsAsync(ct)
+                .WaitAsync(TimeSpan.FromSeconds(10), ct);
+            await component
+                .Instance.WaitForIntegrityGenerationsAsync(ct)
+                .WaitAsync(TimeSpan.FromSeconds(10), ct);
+        }
+    }
+
     protected override async ValueTask DisposeAsyncCore()
     {
         await Task.Run(DisposeCoreAsync).ConfigureAwait(false);

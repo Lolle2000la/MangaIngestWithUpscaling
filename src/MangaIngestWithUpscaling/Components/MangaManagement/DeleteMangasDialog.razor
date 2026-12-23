@@ -56,7 +56,6 @@
             await InvokeAsync(StateHasChanged);
 
             bool allSucceeded = true;
-            var removedMangas = new List<Manga>();
             foreach (var manga in Mangas)
             {
                 current = manga;
@@ -68,9 +67,16 @@
                 if (result.RowRemoved)
                 {
                     // The service deleted the rows on its own short-lived context; the caller's
-                    // tracked graph still holds them. Reconcile even for partial results where
-                    // files were preserved, because the rows are gone either way.
-                    removedMangas.Add(manga);
+                    // tracked graph still holds them. Reconcile immediately, even for partial
+                    // results where files were preserved, because the rows are gone either way
+                    // and a later batch iteration can throw before the loop finishes.
+                    // Detaching touches the circuit-scoped DbContext's change tracker, so it
+                    // shares the gate with every other component operation on this circuit.
+                    await _dbGate.RunAsync(() =>
+                    {
+                        ReconcileDeletedManga(manga);
+                        return Task.CompletedTask;
+                    });
                 }
 
                 if (!result.Succeeded)
@@ -82,20 +88,6 @@
                         result);
                     allSucceeded = false;
                 }
-            }
-
-            if (removedMangas.Count > 0)
-            {
-                // Detaching touches the circuit-scoped DbContext's change tracker, so it shares
-                // the gate with every other component operation on this circuit.
-                await _dbGate.RunAsync(() =>
-                {
-                    foreach (var manga in removedMangas)
-                    {
-                        ReconcileDeletedManga(manga);
-                    }
-                    return Task.CompletedTask;
-                });
             }
 
             MudDialog.Close(DialogResult.Ok(allSucceeded));

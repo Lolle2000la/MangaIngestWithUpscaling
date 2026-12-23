@@ -6,8 +6,9 @@ namespace MangaIngestWithUpscaling.Helpers;
 /// </summary>
 /// <remarks>
 /// <para>
-/// Program.cs registers one scoped <see cref="CircuitDbContextGate"/> per circuit next to the
-/// circuit-scoped <c>ApplicationDbContext</c>. Every component operation that queries or mutates
+/// <c>ServiceRegistration.RegisterAppServices</c> registers one scoped
+/// <see cref="CircuitDbContextGate"/> per circuit next to the circuit-scoped
+/// <c>ApplicationDbContext</c>. Every component operation that queries or mutates
 /// that shared context acquires this gate for the whole operation, so two components cannot start
 /// overlapping EF commands ("A second operation was started on this context instance before a
 /// previous operation completed").
@@ -15,10 +16,13 @@ namespace MangaIngestWithUpscaling.Helpers;
 /// <para>
 /// The gate is intentionally <b>not</b> re-entrant. A component must not await a gated helper from
 /// inside a gated operation; internal helpers are ungated <c>*Core</c> methods called while the
-/// caller already holds the gate. Re-entrant or detached acquisition is rejected synchronously with
+/// caller already holds the gate. Re-entrant or detached acquisition is rejected with
 /// <see cref="InvalidOperationException"/> instead of deadlocking or letting inherited
 /// <see cref="AsyncLocal{T}"/> state bypass the semaphore, because async-flow state cannot tell an
-/// awaited continuation apart from work spawned by the holder. Fire-and-forget work must start
+/// awaited continuation apart from work spawned by the holder. Because the gated entry points are
+/// async methods, a rejected acquisition surfaces as an already-faulted task (the exception is
+/// thrown when that task is awaited) rather than a synchronous throw at the callsite; callers that
+/// start the returned task without awaiting it must observe faults. Fire-and-forget work must start
 /// after the gate has been released.
 /// </para>
 /// <para>
