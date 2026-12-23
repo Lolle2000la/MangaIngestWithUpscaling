@@ -842,6 +842,91 @@ public class PageSpoolStoreTests
     }
 
     [Fact]
+    public void OpenOrAdopt_PruneSubtractionIsAppliedUnderRootLock()
+    {
+        using var env = new SpoolTestEnvironment(softLimitBytes: "0");
+        string taskDir = Path.Combine(env.SpoolDirectory, "k-task-1");
+        for (int i = 0; i < 10; i++)
+        {
+            SeedAttempt(
+                taskDir,
+                $"attempt-{5000 + i:D18}",
+                "Abandoned",
+                DateTime.UtcNow,
+                pageBytes: 5
+            );
+        }
+
+        using var entered = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+        long observedBytes = -1;
+        env.Store.AfterPruneAccountingForTests = () =>
+        {
+            // Captured at the seam that runs between PruneTerminalAttempts and CreateNewAttempt,
+            // still inside the root-lock section.
+            observedBytes = env.Store.ApproxTotalBytes;
+            entered.Set();
+            Assert.True(
+                release.Wait(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken)
+            );
+        };
+
+        PageSpoolAttempt? opened = null;
+        Exception? openError = null;
+        var opener = new Thread(() =>
+        {
+            try
+            {
+                opened = env.Store.OpenOrAdopt(SpoolTestEnvironment.Request());
+            }
+            catch (Exception ex)
+            {
+                openError = ex;
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "open-prune-accounting",
+        };
+
+        try
+        {
+            opener.Start();
+            Assert.True(
+                entered.Wait(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken),
+                "Prune accounting seam was not reached."
+            );
+
+            // The seam runs while the root lock is still held, so another owner cannot enter the
+            // locked section; and the prune's byte subtraction has already happened (the reconciled
+            // 50 bytes minus the two pruned 5-byte attempts), not deferred until after the lock is
+            // released. Moving the subtraction outside the lock fails both assertions.
+            PageSpoolRootLock? unexpected = null;
+            Assert.Throws<PageSpoolContentionException>(() =>
+            {
+                unexpected = PageSpoolRootLock.Acquire(
+                    env.SpoolDirectory,
+                    TimeSpan.FromMilliseconds(200)
+                );
+            });
+            unexpected?.Dispose();
+            Assert.Equal(40, observedBytes);
+        }
+        finally
+        {
+            release.Set();
+            Assert.True(opener.Join(TimeSpan.FromSeconds(10)));
+            env.Store.AfterPruneAccountingForTests = null;
+        }
+
+        Assert.Null(openError);
+        Assert.NotNull(opened);
+        Assert.False(opened!.Adopted);
+        Assert.Equal(40, env.Store.ApproxTotalBytes);
+        Assert.Empty(Directory.GetDirectories(taskDir, "deleting-*"));
+    }
+
+    [Fact]
     public void OpenOrAdopt_PruneClampsAccountingWhenAnotherStoreCountedTheBytes()
     {
         using var env = new SpoolTestEnvironment(softLimitBytes: "0");
@@ -972,6 +1057,58 @@ public class PageSpoolStoreTests
             if (File.Exists(statePath))
             {
                 File.SetUnixFileMode(statePath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            }
+        }
+    }
+
+    [Fact]
+    public void TryProbe_InaccessibleLockFile_TreatedAsLockedAndSweepProtectsAttempt()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Skip("Unix file mode is required.");
+            return;
+        }
+
+        Assert.SkipWhen(
+            Environment.UserName == "root",
+            "root can read mode-000 files regardless of permissions."
+        );
+        using var env = new SpoolTestEnvironment(softLimitBytes: "0");
+        string taskDir = Path.Combine(env.SpoolDirectory, "k-task-1");
+        string attemptDir = SeedAttempt(
+            taskDir,
+            "attempt-1",
+            "Interrupted",
+            DateTime.UtcNow.AddHours(-48),
+            pageBytes: 7
+        );
+        string lockPath = Path.Combine(attemptDir, PageSpoolAttemptLock.LockFileName);
+        File.WriteAllText(lockPath, string.Empty);
+        File.SetUnixFileMode(lockPath, UnixFileMode.None);
+
+        try
+        {
+            // An inaccessible lock cannot be proven unlocked: probing must report it as locked
+            // instead of letting UnauthorizedAccessException abort the caller.
+            Assert.False(
+                PageSpoolAttemptLock.TryProbe(attemptDir, out PageSpoolAttemptLock? probe)
+            );
+            Assert.Null(probe);
+
+            // The sweep must likewise treat it conservatively as protected/active and complete;
+            // the stale attempt is not reclaimed and its bytes count as active.
+            PageSpoolSweepResult result = env.Store.Sweep(TimeSpan.FromHours(24));
+            Assert.True(Directory.Exists(attemptDir));
+            Assert.Equal(0, result.DeletedCount);
+            Assert.Equal(7, result.ActiveBytes);
+            Assert.Equal(7, result.RemainingBytes);
+        }
+        finally
+        {
+            if (File.Exists(lockPath))
+            {
+                File.SetUnixFileMode(lockPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
             }
         }
     }

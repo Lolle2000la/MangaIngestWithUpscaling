@@ -229,6 +229,15 @@ public sealed class OnnxSessionFactory(
     /// </summary>
     internal Func<string, InferenceSession>? PreloadSessionCreatorOverride { get; set; }
 
+    /// <summary>
+    /// Test seam: invoked with the CUDA provider options <see cref="TryConfigureCuda"/> is about to
+    /// apply, so a test can verify on a host without a CUDA device that the resolved options
+    /// (device id, arena strategy, <c>prefer_nhwc</c>) actually travel through the provider
+    /// configuration path rather than only through <see cref="BuildCudaProviderOptions"/>. Null in
+    /// production.
+    /// </summary>
+    internal Action<IReadOnlyDictionary<string, string>>? CudaProviderOptionsForTests { get; set; }
+
     private volatile bool _disposed;
 
     public IDisposable EnterInferenceScope()
@@ -1483,8 +1492,13 @@ public sealed class OnnxSessionFactory(
             // far more VRAM than it asks for. kSameAsRequested allocates what was requested; it is a
             // provider option, which is why it is passed here and not through
             // SessionOptions.AddSessionConfigEntry (see CreateSession).
+            Dictionary<string, string> providerOptions = BuildCudaProviderOptions(
+                config.Value,
+                deviceId
+            );
+            CudaProviderOptionsForTests?.Invoke(providerOptions);
             using var cudaOptions = new OrtCUDAProviderOptions();
-            cudaOptions.UpdateOptions(BuildCudaProviderOptions(config.Value, deviceId));
+            cudaOptions.UpdateOptions(providerOptions);
             options.AppendExecutionProvider_CUDA(cudaOptions);
             _cudaAvailable = true;
             return true;

@@ -73,6 +73,57 @@ public class OnnxSessionFactoryTests : IDisposable
         Assert.Equal("1", options["prefer_nhwc"]);
     }
 
+    [Theory]
+    [InlineData(true, "1")]
+    [InlineData(false, "0")]
+    public void TryConfigureCuda_AppliesResolvedPreferNhwcThroughProviderConfiguration(
+        bool preferNhwc,
+        string expected
+    )
+    {
+        // Exercises TryConfigureCuda itself (the path every detector/upscaler session takes), not
+        // only the options builder: if the method stopped building its provider options from the
+        // resolved config, the options handed to the CUDA provider would lose prefer_nhwc. This
+        // needs no CUDA device because the seam fires before the provider is appended.
+        var config = Options.Create(new UpscalerConfig { CudaPreferNhwc = preferNhwc });
+        using var factory = new OnnxSessionFactory(config, NullLogger<OnnxSessionFactory>.Instance);
+        Dictionary<string, string>? observed = null;
+        factory.CudaProviderOptionsForTests = options =>
+            observed = new Dictionary<string, string>(options);
+
+        FieldInfo cudaAvailable = typeof(OnnxSessionFactory).GetField(
+            "_cudaAvailable",
+            BindingFlags.Static | BindingFlags.NonPublic
+        )
+            ?? throw new InvalidOperationException(
+                "OnnxSessionFactory._cudaAvailable was not found; the test probe needs updating."
+            );
+        object? previous = cudaAvailable.GetValue(null);
+        // The static latch may have been set false by another test's probe on this no-GPU host.
+        cudaAvailable.SetValue(null, null);
+        try
+        {
+            using var sessionOptions = new SessionOptions();
+            MethodInfo method = typeof(OnnxSessionFactory).GetMethod(
+                "TryConfigureCuda",
+                BindingFlags.Instance | BindingFlags.NonPublic
+            )
+                ?? throw new InvalidOperationException(
+                    "OnnxSessionFactory.TryConfigureCuda was not found; the test probe needs updating."
+                );
+            _ = method.Invoke(factory, [sessionOptions, 3, "probe"]);
+        }
+        finally
+        {
+            cudaAvailable.SetValue(null, previous);
+        }
+
+        Assert.NotNull(observed);
+        Assert.Equal("3", observed!["device_id"]);
+        Assert.Equal("kSameAsRequested", observed["arena_extend_strategy"]);
+        Assert.Equal(expected, observed["prefer_nhwc"]);
+    }
+
     [Fact]
     [Trait("Category", "Unit")]
     public void CreateSession_WithMissingFile_ThrowsFileNotFoundException()

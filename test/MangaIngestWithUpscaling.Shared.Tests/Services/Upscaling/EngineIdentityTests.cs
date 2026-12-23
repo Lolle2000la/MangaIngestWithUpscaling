@@ -521,6 +521,34 @@ public class EngineIdentityTests
 
     [Fact]
     [Trait("Category", "Unit")]
+    public void ForDetector_ChangesWithCudaPreferNhwc()
+    {
+        // Detector sessions receive the CUDA provider's prefer_nhwc through the same session factory
+        // as upscaler sessions, and the option changes decoded pixels and memory footprint. Two CUDA
+        // workers differing only in it must not share a detector identity and blend their findings
+        // into one chapter.
+        WithDetectorRoot(() =>
+        {
+            WriteDetectorFiles(model: "model");
+
+            Assert.NotEqual(
+                EngineIdentity.ForDetector(cudaPreferNhwc: true),
+                EngineIdentity.ForDetector(cudaPreferNhwc: false)
+            );
+            // Omitted follows the UpscalerConfig default, so a default deployment keeps its identity.
+            Assert.Equal(
+                EngineIdentity.ForDetector(),
+                EngineIdentity.ForDetector(cudaPreferNhwc: true)
+            );
+            Assert.Equal(
+                EngineIdentity.ForDetector(cudaPreferNhwc: false),
+                EngineIdentity.ForDetector(cudaPreferNhwc: false)
+            );
+        });
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public void ForDetector_ChangesWithTheRuntimeVersion()
     {
         // The runtime turns the same detector graph into potentially different peaks, so it is folded

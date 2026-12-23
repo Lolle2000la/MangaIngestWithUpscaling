@@ -118,8 +118,16 @@ public sealed class PageSpoolAttemptLock : IDisposable
             probe = null;
             return true;
         }
-        catch (IOException)
+        catch (Exception ex)
+            when (ex
+                    is IOException
+                        or UnauthorizedAccessException
+                        or System.Security.SecurityException
+            )
         {
+            // An unreadable/denied lock file cannot be proven unlocked: treat it conservatively as
+            // locked so a sweep or open never deletes, quarantines or competes with an attempt it
+            // cannot inspect (and one inaccessible lock cannot abort the whole probe pass).
             probe = null;
             return false;
         }

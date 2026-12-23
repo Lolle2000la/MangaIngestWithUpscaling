@@ -431,12 +431,34 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
                     foreach (int index in current.Completed)
                     {
                         string path = current.PagePath(index);
-                        if (!File.Exists(path))
+                        byte[] bytes;
+                        try
+                        {
+                            bytes = File.ReadAllBytes(path);
+                        }
+                        catch (Exception ex)
+                            when (ex
+                                    is FileNotFoundException
+                                        or DirectoryNotFoundException
+                                        or IOException
+                            )
                         {
                             // A replaced session's attempt can be closed and pruned by a concurrent
-                            // identity change while the checker is between sampling the session and
-                            // reading its pages; a still-open session must never lose a page file.
-                            if (!current.Finalized && !current.Attempt.Closed)
+                            // identity change while the checker sampled the session: the old
+                            // session's attempt is closed (setting Attempt.Closed under its commit
+                            // gate) by the new open before the old session is marked Finalized, and
+                            // another opener or sweep can then remove the abandoned directory. The
+                            // read itself can also race that removal. Re-check the terminal state
+                            // synchronised (Finalized under the session gate already held, Closed
+                            // under the attempt commit gate) and accept a missing page only for a
+                            // finalized/closed session — a live session must never lose a page.
+                            bool closed;
+                            lock (current.Attempt.CommitGate)
+                            {
+                                closed = current.Attempt.Closed;
+                            }
+
+                            if (!current.Finalized && !closed)
                             {
                                 violations.Add(
                                     $"page {index} is recorded as completed but has no file (identity {current.Identity})"
@@ -446,7 +468,6 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
                             continue;
                         }
 
-                        byte[] bytes = File.ReadAllBytes(path);
                         if (bytes.Length == 0 || bytes[0] != expected)
                         {
                             violations.Add(

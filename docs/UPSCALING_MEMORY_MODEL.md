@@ -263,9 +263,15 @@ vertical split pays overlap, and the 8000x200 row is a stitched webtoon strip wh
 16 px overlap on both sides of the 286 px tiles (and the 200 px height aligning to 256) is a large
 fraction of the tile — unavoidable, and irrelevant because such strips are not the common case.
 
-This only reduces the **uniform tensor padding** for absent neighbours. The per-tile jobs still
-extract the same `DefaultTilePad = 16` px overlap on every edge that borders another tile, and the
-same overlap is passed to `TileBlender` / the AVIF GPU accumulator; seam blending is unchanged.
+This removes only the padding (and border context) for edges that border no neighbour; the overlap
+used to blend adjacent tiles is unchanged. The per-tile jobs still extract the same
+`DefaultTilePad = 16` px overlap on every edge that borders another tile, and the same overlap is
+passed to `TileBlender` / the AVIF GPU accumulator, so the seam blending overlap itself is unchanged.
+
+The decoded pixels at a page border are **not** guaranteed identical to the previous engine version,
+though: a tile on a page edge now runs its convolutions with a smaller border context than before, so
+its output can differ slightly. That is why `EngineIdentity.CurrentEngineVersion` was bumped from 1
+to 2: pages spooled under the old engine are not reused, and existing spools are invalidated.
 
 ### 2.2 What the budget counts, and when it is read
 

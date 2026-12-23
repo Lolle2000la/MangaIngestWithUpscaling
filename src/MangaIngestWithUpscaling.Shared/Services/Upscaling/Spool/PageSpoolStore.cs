@@ -283,6 +283,11 @@ public sealed class PageSpoolStore
                 // fresh one, so repeated identity churn cannot grow a task directory without bound.
                 PruneTerminalAttempts(preScan.PruneCandidates, renamedForDeletion);
 
+                // Test seam: runs while the root lock is still held, after the prune renamed its
+                // candidates and subtracted their bytes atomically, so a test can prove the
+                // subtraction happens under the lock rather than after it is released.
+                AfterPruneAccountingForTests?.Invoke();
+
                 // Create the fresh one under the same root lock, so a concurrent opener can never
                 // create a competing attempt beside it.
                 return CreateNewAttempt(taskDir, safeKey, request);
@@ -1896,6 +1901,14 @@ public sealed class PageSpoolStore
     ///     accounting happens under the lock.
     /// </summary>
     internal Action? BeforePruneByteInspectionForTests { get; set; }
+
+    /// <summary>
+    ///     Test seam: invoked inside the fresh open's root-lock section immediately after the prune
+    ///     has renamed and accounted its batch, so a test can prove the byte subtraction is already
+    ///     applied while the lock is still held (moving it outside the lock leaves the stale total
+    ///     observable here and fails the test). Null outside tests.
+    /// </summary>
+    internal Action? AfterPruneAccountingForTests { get; set; }
 
     private bool TryRenameForDeletion(string directory, List<string> renamed)
     {

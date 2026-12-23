@@ -176,10 +176,18 @@ public static class EngineIdentity
     /// <param name="runtimeVersion">
     /// Overrides <see cref="RuntimeVersion"/>; intended for tests. Production callers omit it.
     /// </param>
+    /// <param name="cudaPreferNhwc">
+    /// The resolved <see cref="UpscalerConfig.CudaPreferNhwc"/> the detector session is configured
+    /// with (detector sessions go through <c>OnnxSessionFactory.TryConfigureCuda</c> too). The option
+    /// changes the provider's decoded pixels and memory footprint, so two CUDA workers that differ
+    /// only in it must not share a detector identity. Defaults to the <see cref="UpscalerConfig"/>
+    /// default; production callers pass the configured value.
+    /// </param>
     public static string ForDetector(
         string? modelsDirectory = null,
         GpuBackend? resolvedBackend = null,
-        string? runtimeVersion = null
+        string? runtimeVersion = null,
+        bool cudaPreferNhwc = true
     )
     {
         var material = new StringBuilder("detector|");
@@ -187,6 +195,10 @@ public static class EngineIdentity
         // The execution provider the detector runs on, exactly as ForUpscaler hashes the upscaler's:
         // a CUDA/WebGPU/CPU hand-off must re-detect rather than blend peaks from two providers.
         material.Append(resolvedBackend?.ToString() ?? "unresolved").Append('|');
+        // The resolved CUDA NHWC preference is part of the detector session's configuration too, so
+        // it is hashed unconditionally like ForUpscaler's (non-CUDA providers ignore it, but hashing
+        // it in every case keeps the material deterministic for any config).
+        material.Append("prefer_nhwc=").Append(cudaPreferNhwc ? 1 : 0).Append('|');
         material.Append(BuildVersion()).Append('|');
         material.Append(runtimeVersion ?? RuntimeVersion()).Append('|');
         string modelPath = SplitDetectionLayout.ResolveModelPath(modelsDirectory);

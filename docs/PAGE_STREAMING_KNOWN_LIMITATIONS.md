@@ -65,8 +65,9 @@ The page-streaming design itself is described in [REMOTE_WORKER.md](REMOTE_WORKE
     selected attempt under a non-writing probe before renaming. Creating a fresh attempt prunes
     unlocked terminal attempts for the same task key beyond a small retained cap (8, newest first;
     internal policy constant), renaming at most 16 of the oldest excess per open (so a large backlog
-    never pins the root lock; later opens and the sweep finish the rest, and clearing a very large
-    backlog needs repeated opens/scans):
+    never pins the root lock; each later fresh open prunes at most 16 more of the oldest excess,
+    while the sweep only reclaims aged, over-limit, quarantine or `deleting-*` entries — a fresh
+    under-limit backlog is not swept, so clearing a very large one needs repeated fresh opens):
     `Active`/`Interrupted`/`Committed`, missing/unreadable `STATE` (which reads as `Active`), locked
     attempts and non-attempt names (including a `quarantine-*` or other sibling) are never touched.
     The rename and its precomputed byte subtraction happen atomically under the root lock, before a
