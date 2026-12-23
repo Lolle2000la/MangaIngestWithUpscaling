@@ -138,13 +138,15 @@ public class EditMangaConcurrencyTests : BunitContext
 
         // Flush the model's own change (an unrelated save) and verify the draft never lands.
         // First, discard via Cancel.
-        IElement cancelButton = component
-            .FindAll("button")
-            .First(button =>
-                button.TextContent.Trim() == "Cancel"
-                && !button.ClassList.Contains("rename-cancel-button")
-            );
-        await component.InvokeAsync(() => cancelButton.Click(new MouseEventArgs()));
+        await component.InvokeAsync(() =>
+            component
+                .FindAll("button")
+                .First(button =>
+                    button.TextContent.Trim() == "Cancel"
+                    && !button.ClassList.Contains("rename-cancel-button")
+                )
+                .ClickAsync(new MouseEventArgs())
+        );
 
         NavigationManager navigation = Services.GetRequiredService<NavigationManager>();
         component.WaitForAssertion(
@@ -422,10 +424,21 @@ public class EditMangaConcurrencyTests : BunitContext
 
     private static async Task OpenAlternativeTitlesTabAsync(IRenderedComponent<EditManga> component)
     {
-        IElement tab = component
-            .FindAll(".mud-tab")
-            .First(element => element.TextContent.Contains("Alternative Titles"));
-        await component.InvokeAsync(() => tab.ClickAsync(new MouseEventArgs()));
+        // The page renders only a loading label until the async manga load completes; on slower
+        // providers (Npgsql) the first render has no tabs yet, so wait for them before querying.
+        component.WaitForAssertion(
+            () =>
+                Assert.Contains(component.FindAll(".mud-tab"), element =>
+                    element.TextContent.Contains("Alternative Titles")
+                ),
+            TimeSpan.FromSeconds(10)
+        );
+        await component.InvokeAsync(() =>
+            component
+                .FindAll(".mud-tab")
+                .First(element => element.TextContent.Contains("Alternative Titles"))
+                .ClickAsync(new MouseEventArgs())
+        );
         component.WaitForAssertion(
             () =>
                 Assert.Contains(component.FindComponents<MudTextField<string>>(), field =>
@@ -457,12 +470,17 @@ public class EditMangaConcurrencyTests : BunitContext
         string title
     )
     {
-        IElement row = component
-            .FindAll(".mud-list-item")
-            .First(element => element.TextContent.Contains(title));
-        IElement removeButton = row.QuerySelector("button")
-            ?? throw new InvalidOperationException($"No remove button found for title '{title}'.");
-        await component.InvokeAsync(() => removeButton.Click(new MouseEventArgs()));
+        await component.InvokeAsync(() =>
+        {
+            IElement row = component
+                .FindAll(".mud-list-item")
+                .First(element => element.TextContent.Contains(title));
+            IElement removeButton = row.QuerySelector("button")
+                ?? throw new InvalidOperationException(
+                    $"No remove button found for title '{title}'."
+                );
+            return removeButton.ClickAsync(new MouseEventArgs());
+        });
     }
 
     private static async Task InvokeSaveAndAwaitAsync(IRenderedComponent<EditManga> component)
