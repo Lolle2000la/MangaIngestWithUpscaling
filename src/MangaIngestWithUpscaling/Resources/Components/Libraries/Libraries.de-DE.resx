@@ -148,4 +148,7 @@
   <data name="DeleteDialog_Content" xml:space="preserve">
     <value>Sind Sie sicher, dass Sie diese Bibliothek löschen möchten? Diese Aktion kann nicht rückgängig gemacht werden.</value>
   </data>
+  <data name="Error_DeleteLibrary" xml:space="preserve">
+    <value>Bibliothek konnte nicht gelöscht werden: {0}</value>
+  </data>
 </root>

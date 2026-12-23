@@ -197,7 +197,7 @@ public class TaskQueueTests : IDisposable
 
     [Fact]
     [Trait("Category", "Unit")]
-    public async Task RetryAsync_WithNonExistentTask_ShouldThrowDbUpdateConcurrencyException()
+    public async Task RetryAsync_WithNonExistentTask_ShouldNoOpWithoutSignalOrEvent()
     {
         // Arrange - Create a task that doesn't exist in the database
         var task = new PersistedTask
@@ -208,8 +208,22 @@ public class TaskQueueTests : IDisposable
             Data = new UpscaleTask { ChapterId = 1, UpscalerProfileId = 1 },
         };
 
-        // Act & Assert - Should throw exception when trying to update non-existent entity
-        await Assert.ThrowsAsync<DbUpdateConcurrencyException>(() => _taskQueue.RetryAsync(task));
+        var notified = new List<PersistedTask>();
+        _taskQueue.TaskEnqueuedOrChanged += changed =>
+        {
+            notified.Add(changed);
+            return Task.CompletedTask;
+        };
+
+        // Act - A concurrently removed row is a no-op, not a concurrency exception.
+        Exception? exception = await Record.ExceptionAsync(() => _taskQueue.RetryAsync(task));
+
+        // Assert
+        Assert.Null(exception);
+        Assert.Empty(notified);
+        Assert.False(_taskQueue.StandardReader.TryRead(out _));
+        Assert.False(_taskQueue.UpscaleReader.TryRead(out _));
+        Assert.Equal(PersistedTaskStatus.Failed, task.Status);
     }
 
     [Fact]
