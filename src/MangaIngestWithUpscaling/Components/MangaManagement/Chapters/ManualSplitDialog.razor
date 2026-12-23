@@ -28,7 +28,7 @@
 @inject IDbContextFactory<ApplicationDbContext> DbContextFactory
 @inject ISplitProcessingCoordinator SplitProcessingCoordinator
 
-<MudDialog>
+<MudDialog Options="@_dialogOptions">
     <TitleContent>@Loc["Dialog_ManualSplit_Title"]</TitleContent>
     <DialogContent>
         <MudContainer MaxWidth="MaxWidth.False" Style="height: 80vh; overflow-y: auto;">
@@ -172,6 +172,15 @@
 @code {
     [CascadingParameter] IMudDialogInstance MudDialog { get; set; } = default!;
     [Parameter] public int ChapterId { get; set; }
+
+    // Default options for direct callers: closing the dialog while a save runs would let the parent
+    // continue with a canceled result while the mutation is still in flight.
+    private static readonly DialogOptions _dialogOptions = new()
+    {
+        BackdropClick = false,
+        CloseOnEscapeKey = false,
+        CloseButton = false,
+    };
 
     private bool _isLoading = true;
     private bool _isSaving;

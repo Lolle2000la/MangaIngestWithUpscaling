@@ -142,13 +142,14 @@ public class ManualSplitDialogConcurrencyTests : BunitContext
         IDialogReference Reference
     );
 
-    private async Task<DialogHarness> OpenLoadedDialogAsync()
+    private async Task<DialogHarness> OpenLoadedDialogAsync(DialogOptions? options = null)
     {
         IRenderedComponent<MudDialogProvider> provider = Render<MudDialogProvider>();
         IDialogService dialogs = Services.GetRequiredService<IDialogService>();
         IDialogReference reference = await dialogs.ShowAsync<ManualSplitDialog>(
             null,
-            new DialogParameters { { "ChapterId", _chapterId } }
+            new DialogParameters { { "ChapterId", _chapterId } },
+            options ?? new DialogOptions()
         );
         provider.WaitForAssertion(
             () => Assert.NotEmpty(provider.FindComponents<ManualSplitDialog>()),
@@ -373,6 +374,140 @@ public class ManualSplitDialogConcurrencyTests : BunitContext
             await verify.StripSplitFindings.Where(f => f.ChapterId == _chapterId).ToListAsync(ct)
         );
         Assert.Empty(_observerContext.ChangeTracker.Entries());
+    }
+
+    [Fact]
+    public async Task ManualSplitDialog_DefaultsPreventDismissalAndHideHeaderCloseButton()
+    {
+        CancellationToken ct = Xunit.TestContext.Current.CancellationToken;
+        DialogHarness harness = await OpenLoadedDialogAsync(
+            new DialogOptions { MaxWidth = MaxWidth.ExtraLarge, FullWidth = true }
+        );
+        try
+        {
+            // A caller that only sets layout options must still get a non-dismissible dialog from
+            // the component's own default options.
+            IMudDialogInstance dialogInstance = harness
+                .Provider.FindComponent<MudDialogContainer>()
+                .Instance;
+            DialogOptions effective = dialogInstance.Options;
+            Assert.False(effective.BackdropClick ?? true);
+            Assert.False(effective.CloseOnEscapeKey ?? true);
+            Assert.False(effective.CloseButton ?? true);
+            Assert.Empty(harness.Provider.FindAll(".mud-button-close"));
+
+            // Cancel remains available while idle.
+            await harness.Provider.InvokeAsync(() => FindCancelButton(harness.Dialog).Click());
+            DialogResult? result = await harness.Reference.Result.WaitAsync(
+                TimeSpan.FromSeconds(10),
+                ct
+            );
+            Assert.NotNull(result);
+            Assert.True(result.Canceled);
+        }
+        finally
+        {
+            if (!harness.Reference.Result.IsCompleted)
+            {
+                await harness.Provider.InvokeAsync(() => FindCancelButton(harness.Dialog).Click());
+                await harness.Reference.Result.WaitAsync(TimeSpan.FromSeconds(10), ct);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task ManualSplitDialog_WhenApplyTaskAlreadyQueued_RejectsSaveWithoutMutatingState()
+    {
+        CancellationToken ct = Xunit.TestContext.Current.CancellationToken;
+        _coordinator
+            .HasExistingApplyTaskAsync(
+                Arg.Any<int>(),
+                Arg.Any<ApplicationDbContext?>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(true);
+        _taskQueue.EnqueueAsync(Arg.Any<ApplySplitsTask>()).Returns(Task.CompletedTask);
+
+        DialogHarness harness = await OpenLoadedDialogAsync();
+        IRenderedComponent<ManualSplitDialog> component = harness.Dialog;
+        try
+        {
+            SetImageDimensionsAndSplits(component.Instance, GetLoadedImagePath(component.Instance));
+            component.Render();
+
+            Task save = component.InvokeAsync(() => InvokeSave(component.Instance));
+            await save.WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+            _snackbar
+                .Received(1)
+                .Add(
+                    Arg.Is<string>(message =>
+                        message.Contains(
+                            "Info_SplitApplicationAlreadyQueued",
+                            StringComparison.Ordinal
+                        )
+                    ),
+                    Severity.Info,
+                    Arg.Any<Action<SnackbarOptions>?>()
+                );
+            await _taskQueue.DidNotReceive().EnqueueAsync(Arg.Any<ApplySplitsTask>());
+            await _stateManager
+                .DidNotReceive()
+                .SetProcessingAsync(
+                    Arg.Any<int>(),
+                    Arg.Any<int>(),
+                    Arg.Any<ApplicationDbContext?>(),
+                    Arg.Any<CancellationToken>()
+                );
+            Assert.False(harness.Reference.Result.IsCompleted);
+            Assert.NotEmpty(harness.Provider.FindComponents<ManualSplitDialog>());
+
+            await using (ApplicationDbContext verify = _database.CreateContext())
+            {
+                Assert.Empty(
+                    await verify
+                        .StripSplitFindings.Where(f => f.ChapterId == _chapterId)
+                        .ToListAsync(ct)
+                );
+            }
+
+            // The guard must be released again: Save is enabled and a retry after the existing task
+            // clears succeeds.
+            component.Render();
+            Assert.False(IsDisabled(FindSaveButton(component)));
+            _coordinator
+                .HasExistingApplyTaskAsync(
+                    Arg.Any<int>(),
+                    Arg.Any<ApplicationDbContext?>(),
+                    Arg.Any<CancellationToken>()
+                )
+                .Returns(false);
+
+            Task retry = component.InvokeAsync(() => InvokeSave(component.Instance));
+            await retry.WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+            DialogResult? closeResult = await harness.Reference.Result.WaitAsync(
+                TimeSpan.FromSeconds(10),
+                ct
+            );
+            Assert.NotNull(closeResult);
+            Assert.False(closeResult.Canceled);
+            await _taskQueue.Received(1).EnqueueAsync(Arg.Any<ApplySplitsTask>());
+            await using ApplicationDbContext verifyAfter = _database.CreateContext();
+            Assert.Single(
+                await verifyAfter
+                    .StripSplitFindings.Where(f => f.ChapterId == _chapterId)
+                    .ToListAsync(ct)
+            );
+        }
+        finally
+        {
+            if (!harness.Reference.Result.IsCompleted)
+            {
+                await harness.Provider.InvokeAsync(() => FindCancelButton(harness.Dialog).Click());
+                await harness.Reference.Result.WaitAsync(TimeSpan.FromSeconds(10), ct);
+            }
+        }
     }
 
     protected override async ValueTask DisposeAsyncCore()

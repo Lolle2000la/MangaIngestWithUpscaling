@@ -1926,7 +1926,16 @@
                 { "ChapterId", chapter.Id }
             };
 
-            var options = new DialogOptions { MaxWidth = MaxWidth.ExtraLarge, FullWidth = true, CloseButton = true };
+            // Saving writes findings and queues an apply task, so the dialog must not be dismissible
+            // by backdrop click, Escape, or the header close button while a save is running.
+            var options = new DialogOptions
+            {
+                MaxWidth = MaxWidth.ExtraLarge,
+                FullWidth = true,
+                CloseButton = false,
+                BackdropClick = false,
+                CloseOnEscapeKey = false
+            };
 
             var dialog = await DialogService.ShowAsync<ManualSplitDialog>(Loc["Dialog_ManualSplit_Title"], parameters, options);
             var result = await dialog.Result;

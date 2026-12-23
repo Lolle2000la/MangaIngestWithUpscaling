@@ -517,14 +517,16 @@ public class ChapterListConcurrencyTests : BunitContext
         );
         IDialogReference dialogReference = Substitute.For<IDialogReference>();
         dialogReference.Result.Returns(dialogResult.Task);
+        DialogOptions? capturedOptions = null;
         _subDialogService
             .ShowAsync<ManualSplitDialog>(
                 Arg.Any<string>(),
                 Arg.Any<DialogParameters>(),
                 Arg.Any<DialogOptions>()
             )
-            .Returns(_ =>
+            .Returns(call =>
             {
+                capturedOptions = call.ArgAt<DialogOptions>(2);
                 dialogStarted.TrySetResult(true);
                 return dialogReference;
             });
@@ -543,6 +545,10 @@ public class ChapterListConcurrencyTests : BunitContext
                 InvokePrivateVoid(component.Instance, "ManualSplit", chapter)
             );
             await dialogStarted.Task.WaitAsync(TimeSpan.FromSeconds(10), ct);
+            Assert.NotNull(capturedOptions);
+            Assert.False(capturedOptions.CloseButton);
+            Assert.False(capturedOptions.BackdropClick);
+            Assert.False(capturedOptions.CloseOnEscapeKey);
             Task pending = component.Instance.WaitForPendingOperationsAsync(ct);
             Assert.False(pending.IsCompleted);
 
