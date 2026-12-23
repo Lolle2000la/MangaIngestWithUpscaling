@@ -94,98 +94,57 @@ public class UpscaleTask : BaseTask, IChapterTask
             );
         }
 
-        if (string.IsNullOrWhiteSpace(chapter.Manga?.Library?.UpscaledLibraryPath))
-        {
-            throw new InvalidOperationException(
-                localizer[
-                    "Error_UpscaledLibraryPathNotSet",
-                    chapter.Manga?.Library?.Name ?? "Unknown",
-                    chapter.Manga?.Library?.Id ?? -1
-                ]
+        // A rename, merge or library move can commit while the preflight waits for the mutation
+        // gate. The preflight reloads the tracked chapter graph on each attempt and recomputes
+        // paths, root/identity checks and protection decisions from those refreshed rows; the
+        // refreshed values below are what the rest of the run uses.
+        OriginalArchivePreflightEvaluation<UpscalePreflightResult> evaluation =
+            await OriginalArchiveProtectionPreflight.EvaluateAsync(
+                dbContext,
+                token =>
+                    OriginalArchiveProtectionPreflight.ReloadChapterGraphAsync(
+                        dbContext,
+                        chapter,
+                        token
+                    ),
+                logger,
+                EvaluatePreflightAsync,
+                cancellationToken
             );
-        }
 
-        string upscaleTargetPath = Path.Combine(
-            chapter.Manga.Library.UpscaledLibraryPath,
-            chapter.RelativePath
-        );
-        string currentStoragePath = Path.Combine(
-            chapter.Manga.Library.NotUpscaledLibraryPath,
-            chapter.RelativePath
-        );
-        Library originalLibrary = chapter.Manga.Library;
-        bool targetExistedBeforeRun =
-            File.Exists(upscaleTargetPath) || fileSystem.FileExists(upscaleTargetPath);
-
-        ArchiveDecision rootDecision = await ArchiveFileSafety.EvaluateLibraryRootAliasesAsync(
-            chapter.Manga.Library.NotUpscaledLibraryPath,
-            chapter.Manga.Library.UpscaledLibraryPath,
-            logger,
-            cancellationToken
-        );
-        if (rootDecision.Action != ArchiveMutationDecision.Proceed)
+        if (!evaluation.Succeeded || evaluation.Index is null)
         {
+            string refusalReason = evaluation.RefusalReason
+                ?? OriginalArchiveProtectionPreflight.SessionUnavailableRefusalReason;
             string message =
-                $"Refusing to upscale chapter \"{chapter.FileName}\" of {chapter.Manga.PrimaryTitle}: {rootDecision.Reason}. The original archive must not be overwritten.";
+                $"Refusing to upscale chapter \"{chapter.FileName}\" of {chapter.Manga.PrimaryTitle}: the source or upscale target was refused by original archive protection: {refusalReason}. The original archive must not be overwritten.";
             logger.LogError(message);
             throw new InvalidOperationException(message);
         }
 
-        if (
-            ArchiveFileSafety.ClassifyPathIdentity(currentStoragePath, upscaleTargetPath)
-            != PathIdentity.Different
-        )
+        UpscalePreflightResult preflight = evaluation.Value;
+        OriginalArchiveIndex protectedOriginals = evaluation.Index;
+        Library originalLibrary = preflight.OriginalLibrary;
+        string currentStoragePath = preflight.CurrentStoragePath;
+        string upscaleTargetPath = preflight.UpscaleTargetPath;
+        bool targetExistedBeforeRun = preflight.TargetExistedBeforeRun;
+        ArchiveDecision sourceProtection = preflight.SourceProtection;
+        ArchiveDecision targetProtection = preflight.TargetProtection;
+
+        if (preflight.RootDecision.Action != ArchiveMutationDecision.Proceed)
+        {
+            string message =
+                $"Refusing to upscale chapter \"{chapter.FileName}\" of {chapter.Manga.PrimaryTitle}: {preflight.RootDecision.Reason}. The original archive must not be overwritten.";
+            logger.LogError(message);
+            throw new InvalidOperationException(message);
+        }
+
+        if (preflight.ChapterIdentity != PathIdentity.Different)
         {
             string message =
                 $"Refusing to upscale chapter \"{chapter.FileName}\" of {chapter.Manga.PrimaryTitle}: source {currentStoragePath} and target {upscaleTargetPath} resolve to the same physical file (equal, aliased or unverifiable paths). The original archive must not be overwritten.";
             logger.LogError(message);
             throw new InvalidOperationException(message);
-        }
-
-        // Load and evaluate the preflight protection index under the held library mutation gate so a
-        // completed mutation cannot stale it between capture and evaluation; the read-only session is
-        // disposed before preprocessing or inference, and later publish/snapshot sessions reload the
-        // index when it has gone stale meanwhile.
-        OriginalArchiveIndex? protectedOriginals = null;
-        ArchiveDecision sourceProtection;
-        ArchiveDecision targetProtection;
-        await using (
-            LibraryMutationSession? protectionSession =
-                await OriginalArchiveProtectionPreflight.TryAcquireAsync(
-                    dbContext,
-                    chapter.Manga.Library,
-                    logger,
-                    cancellationToken
-                )
-        )
-        {
-            if (protectionSession is null)
-            {
-                sourceProtection = new ArchiveDecision(
-                    ArchiveMutationDecision.Refuse,
-                    OriginalArchiveProtectionPreflight.SessionUnavailableRefusalReason
-                );
-                targetProtection = sourceProtection;
-            }
-            else
-            {
-                protectedOriginals = protectionSession.Index;
-                sourceProtection = protectedOriginals.Evaluate(
-                    currentStoragePath,
-                    chapter.Id,
-                    operationTargetsOwnOriginal: true,
-                    logger
-                );
-                targetProtection =
-                    sourceProtection.Action == ArchiveMutationDecision.Proceed
-                        ? protectedOriginals.Evaluate(
-                            upscaleTargetPath,
-                            chapter.Id,
-                            operationTargetsOwnOriginal: false,
-                            logger
-                        )
-                        : sourceProtection;
-            }
         }
 
         if (
@@ -201,6 +160,91 @@ public class UpscaleTask : BaseTask, IChapterTask
                 $"Refusing to upscale chapter \"{chapter.FileName}\" of {chapter.Manga.PrimaryTitle}: the source or upscale target was refused by original archive protection: {refusalReason}. The original archive must not be overwritten.";
             logger.LogError(message);
             throw new InvalidOperationException(message);
+        }
+
+        async Task<UpscalePreflightResult> EvaluatePreflightAsync(
+            OriginalArchiveIndex index,
+            Library refreshedLibrary,
+            CancellationToken token
+        )
+        {
+            token.ThrowIfCancellationRequested();
+            Library currentLibrary = chapter.Manga?.Library ?? refreshedLibrary;
+            if (string.IsNullOrWhiteSpace(currentLibrary.UpscaledLibraryPath))
+            {
+                throw new InvalidOperationException(
+                    localizer[
+                        "Error_UpscaledLibraryPathNotSet",
+                        currentLibrary.Name ?? "Unknown",
+                        currentLibrary.Id
+                    ]
+                );
+            }
+
+            string currentTargetPath = Path.Combine(
+                currentLibrary.UpscaledLibraryPath,
+                chapter.RelativePath
+            );
+            string currentSourcePath = Path.Combine(
+                currentLibrary.NotUpscaledLibraryPath,
+                chapter.RelativePath
+            );
+            bool currentTargetExisted =
+                File.Exists(currentTargetPath) || fileSystem.FileExists(currentTargetPath);
+            ArchiveDecision rootDecision = await ArchiveFileSafety.EvaluateLibraryRootAliasesAsync(
+                currentLibrary.NotUpscaledLibraryPath,
+                currentLibrary.UpscaledLibraryPath,
+                logger,
+                token
+            );
+            PathIdentity identity = ArchiveFileSafety.ClassifyPathIdentity(
+                currentSourcePath,
+                currentTargetPath
+            );
+            ArchiveDecision sourceDecision;
+            ArchiveDecision targetDecision;
+            if (
+                rootDecision.Action != ArchiveMutationDecision.Proceed
+                || identity != PathIdentity.Different
+            )
+            {
+                sourceDecision = new ArchiveDecision(
+                    ArchiveMutationDecision.Refuse,
+                    rootDecision.Action != ArchiveMutationDecision.Proceed
+                        ? rootDecision.Reason
+                        : "source and target paths are not verified as physically distinct"
+                );
+                targetDecision = sourceDecision;
+            }
+            else
+            {
+                sourceDecision = index.Evaluate(
+                    currentSourcePath,
+                    chapter.Id,
+                    operationTargetsOwnOriginal: true,
+                    logger
+                );
+                targetDecision =
+                    sourceDecision.Action == ArchiveMutationDecision.Proceed
+                        ? index.Evaluate(
+                            currentTargetPath,
+                            chapter.Id,
+                            operationTargetsOwnOriginal: false,
+                            logger
+                        )
+                        : sourceDecision;
+            }
+
+            return new UpscalePreflightResult(
+                currentLibrary,
+                currentSourcePath,
+                currentTargetPath,
+                currentTargetExisted,
+                rootDecision,
+                identity,
+                sourceDecision,
+                targetDecision
+            );
         }
 
         // Await any preprocessed input the prefetch pipeline produced for this chapter.
@@ -767,7 +811,11 @@ public class UpscaleTask : BaseTask, IChapterTask
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            await ReloadChapterContextAsync(dbContext, chapter, cancellationToken);
+            await OriginalArchiveProtectionPreflight.ReloadChapterGraphAsync(
+                dbContext,
+                chapter,
+                cancellationToken
+            );
             Library currentLibrary = chapter.Manga?.Library ?? originalLibrary;
             string? publishTarget = chapter.UpscaledFullPath;
             if (
@@ -816,7 +864,11 @@ public class UpscaleTask : BaseTask, IChapterTask
             {
                 // Re-read the row under the held gate: the chapter may have been renamed (or moved
                 // to another library) while waiting for the gate.
-                await ReloadChapterContextAsync(dbContext, chapter, cancellationToken);
+                await OriginalArchiveProtectionPreflight.ReloadChapterGraphAsync(
+                    dbContext,
+                    chapter,
+                    cancellationToken
+                );
                 Library publishLibrary = chapter.Manga?.Library ?? currentLibrary;
                 publishTarget = chapter.UpscaledFullPath;
                 string[] requiredRoots = BuildLibraryRoots(
@@ -961,7 +1013,11 @@ public class UpscaleTask : BaseTask, IChapterTask
             CancellationToken classifyToken
         )
         {
-            await ReloadChapterContextAsync(dbContext, chapter, classifyToken);
+            await OriginalArchiveProtectionPreflight.ReloadChapterGraphAsync(
+                dbContext,
+                chapter,
+                classifyToken
+            );
             string freshSeries = chapter.Manga?.PrimaryTitle ?? expectedSeries;
             Library currentPublishLibrary = chapter.Manga?.Library ?? publishLibrary;
             string[] classifierRoots = BuildLibraryRoots(
@@ -1179,7 +1235,11 @@ public class UpscaleTask : BaseTask, IChapterTask
                 // This run's publish produced or reported a durable recovery artifact: preserve
                 // everything, do not mark the chapter upscaled, and hand the preserved files to
                 // integrity recovery.
-                await ReloadChapterContextAsync(dbContext, chapter, cancellationToken);
+                await OriginalArchiveProtectionPreflight.ReloadChapterGraphAsync(
+                    dbContext,
+                    chapter,
+                    cancellationToken
+                );
                 logger.LogWarning(
                     "Upscaled chapter {ChapterId} was not marked upscaled because the publish did not complete: {Reason} This run's durable recovery artifact '{OwnDurableArtifact}' was preserved. All files were preserved for integrity recovery.",
                     chapter.Id,
@@ -1223,7 +1283,12 @@ public class UpscaleTask : BaseTask, IChapterTask
                 logger,
                 chapter,
                 committedPath,
-                token => ReloadChapterContextAsync(dbContext, chapter, token),
+                token =>
+                    OriginalArchiveProtectionPreflight.ReloadChapterGraphAsync(
+                        dbContext,
+                        chapter,
+                        token
+                    ),
                 cancellationToken,
                 publishOwnedTitles,
                 publishOriginals,
@@ -1250,7 +1315,11 @@ public class UpscaleTask : BaseTask, IChapterTask
             );
             try
             {
-                await ReloadChapterContextAsync(dbContext, chapter, cancellationToken);
+                await OriginalArchiveProtectionPreflight.ReloadChapterGraphAsync(
+                    dbContext,
+                    chapter,
+                    cancellationToken
+                );
             }
             catch (Exception reloadEx)
             {
@@ -1281,7 +1350,11 @@ public class UpscaleTask : BaseTask, IChapterTask
         // Never mark the chapter upscaled on an unverified/conflicting result. Reload the fresh row
         // (preserving whatever flags the database actually holds) and hand the preserved files to
         // integrity recovery.
-        await ReloadChapterContextAsync(dbContext, chapter, cancellationToken);
+        await OriginalArchiveProtectionPreflight.ReloadChapterGraphAsync(
+            dbContext,
+            chapter,
+            cancellationToken
+        );
         logger.LogWarning(
             "Upscaled chapter {ChapterId} was not marked upscaled after reconciliation failed: {Reason} All files were preserved for integrity recovery.",
             chapter.Id,
@@ -1314,7 +1387,11 @@ public class UpscaleTask : BaseTask, IChapterTask
         for (int attempt = 0; attempt < maxAttempts; attempt++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            await ReloadChapterContextAsync(dbContext, chapter, cancellationToken);
+            await OriginalArchiveProtectionPreflight.ReloadChapterGraphAsync(
+                dbContext,
+                chapter,
+                cancellationToken
+            );
             Library snapshotLibrary = chapter.Manga?.Library ?? originalLibrary;
             string[] libraryRoots = BuildLibraryRoots(
                 snapshotLibrary.NotUpscaledLibraryPath,
@@ -1352,7 +1429,11 @@ public class UpscaleTask : BaseTask, IChapterTask
             bool retry = false;
             try
             {
-                await ReloadChapterContextAsync(dbContext, chapter, cancellationToken);
+                await OriginalArchiveProtectionPreflight.ReloadChapterGraphAsync(
+                    dbContext,
+                    chapter,
+                    cancellationToken
+                );
                 Library currentLibrary = chapter.Manga?.Library ?? snapshotLibrary;
                 string[] currentRoots = BuildLibraryRoots(
                     currentLibrary.NotUpscaledLibraryPath,
@@ -1527,7 +1608,11 @@ public class UpscaleTask : BaseTask, IChapterTask
         for (int attempt = 0; attempt < maxAttempts; attempt++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            await ReloadChapterContextAsync(dbContext, chapter, cancellationToken);
+            await OriginalArchiveProtectionPreflight.ReloadChapterGraphAsync(
+                dbContext,
+                chapter,
+                cancellationToken
+            );
             Library snapshotLibrary = chapter.Manga?.Library ?? originalLibrary;
             string[] libraryRoots = BuildLibraryRoots(
                 snapshotLibrary.NotUpscaledLibraryPath,
@@ -1565,7 +1650,11 @@ public class UpscaleTask : BaseTask, IChapterTask
             bool retry = false;
             try
             {
-                await ReloadChapterContextAsync(dbContext, chapter, cancellationToken);
+                await OriginalArchiveProtectionPreflight.ReloadChapterGraphAsync(
+                    dbContext,
+                    chapter,
+                    cancellationToken
+                );
                 Library currentLibrary = chapter.Manga?.Library ?? snapshotLibrary;
                 string[] currentRoots = BuildLibraryRoots(
                     currentLibrary.NotUpscaledLibraryPath,
@@ -2033,31 +2122,16 @@ public class UpscaleTask : BaseTask, IChapterTask
         );
     }
 
-    private static async Task ReloadChapterContextAsync(
-        ApplicationDbContext dbContext,
-        Chapter chapter,
-        CancellationToken cancellationToken
-    )
-    {
-        await dbContext.Entry(chapter).ReloadAsync(cancellationToken);
-        if (chapter.Manga is null)
-        {
-            return;
-        }
-
-        if (dbContext.Entry(chapter.Manga).State != EntityState.Detached)
-        {
-            await dbContext.Entry(chapter.Manga).ReloadAsync(cancellationToken);
-        }
-
-        if (
-            chapter.Manga.Library is not null
-            && dbContext.Entry(chapter.Manga.Library).State != EntityState.Detached
-        )
-        {
-            await dbContext.Entry(chapter.Manga.Library).ReloadAsync(cancellationToken);
-        }
-    }
+    private sealed record UpscalePreflightResult(
+        Library OriginalLibrary,
+        string CurrentStoragePath,
+        string UpscaleTargetPath,
+        bool TargetExistedBeforeRun,
+        ArchiveDecision RootDecision,
+        PathIdentity ChapterIdentity,
+        ArchiveDecision SourceProtection,
+        ArchiveDecision TargetProtection
+    );
 
     private static async Task TryEnqueueIntegrityRecoveryAsync(
         IServiceProvider services,

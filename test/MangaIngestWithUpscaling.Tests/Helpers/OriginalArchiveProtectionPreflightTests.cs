@@ -9,10 +9,11 @@ using Microsoft.Extensions.Logging.Abstractions;
 namespace MangaIngestWithUpscaling.Tests.Helpers;
 
 /// <summary>
-///     Pins the read-only library-gated preflight helper: a mutation-version advance published
-///     during the index load is retried a bounded number of times, a permanently advancing stamp
-///     fails closed without ever evaluating the stale index, and disposing the preflight session
-///     never publishes a mutation version.
+///     Pins the optimistic read-only preflight helper: a mutation-version advance published while
+///     an index loads or while the caller evaluates is retried a bounded number of times under a
+///     brief shared read lease, a permanently advancing stamp fails closed with the canonical
+///     stale reason without ever evaluating the stale index, and the helper never publishes a
+///     mutation version.
 /// </summary>
 public class OriginalArchiveProtectionPreflightTests : IAsyncDisposable
 {
@@ -27,112 +28,6 @@ public class OriginalArchiveProtectionPreflightTests : IAsyncDisposable
         if (Directory.Exists(_tempRoot))
         {
             Directory.Delete(_tempRoot, true);
-        }
-    }
-
-    [Fact]
-    [Trait("Category", "Integration")]
-    public async Task TryAcquireAsync_WhenMutationAdvancesDuringFirstLoad_ReloadsOnceUnderGateEvaluatesProceedAndDoesNotPublishOnDispose()
-    {
-        CancellationToken ct = TestContext.Current.CancellationToken;
-        (
-            Library library,
-            int chapterId,
-            string originalPath,
-            string upscaledDistinctPath,
-            string?[] roots
-        ) = await SeedAsync(ct);
-        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
-        int hookCalls = 0;
-        int publications = 0;
-        OriginalArchiveIndex.SetAfterMutationStampCapturedHookForTests(db, () =>
-        {
-            Interlocked.Increment(ref hookCalls);
-            if (Interlocked.Exchange(ref publications, 1) == 0)
-            {
-                LibraryArchiveMutationGate.MarkLibraryMutated(roots);
-            }
-        });
-        try
-        {
-            long versionBeforeAcquire = MutationGateTestSupport.Version(roots);
-
-            await using LibraryMutationSession? session =
-                await OriginalArchiveProtectionPreflight.TryAcquireAsync(
-                    db,
-                    library,
-                    NullLogger.Instance,
-                    ct
-                );
-
-            Assert.NotNull(session);
-            long versionAfterAcquire = MutationGateTestSupport.Version(roots);
-            Assert.NotEqual(versionBeforeAcquire, versionAfterAcquire);
-            Assert.Equal(2, hookCalls);
-            Assert.Equal(1, publications);
-            OriginalArchiveIndex index = session!.Index;
-            Assert.True(index.IsComplete, index.FailureReason);
-            Assert.False(index.IsStale);
-            Assert.Null(index.GetMutationStaleReason());
-
-            ArchiveDecision ownOriginal = index.Evaluate(
-                originalPath,
-                chapterId,
-                operationTargetsOwnOriginal: true,
-                NullLogger.Instance
-            );
-            Assert.Equal(ArchiveMutationDecision.Proceed, ownOriginal.Action);
-            ArchiveDecision upscaledDistinct = index.Evaluate(
-                upscaledDistinctPath,
-                chapterId,
-                operationTargetsOwnOriginal: false,
-                NullLogger.Instance
-            );
-            Assert.Equal(ArchiveMutationDecision.Proceed, upscaledDistinct.Action);
-
-            long versionBeforeDispose = MutationGateTestSupport.Version(roots);
-            await session.DisposeAsync();
-            Assert.Equal(versionBeforeDispose, MutationGateTestSupport.Version(roots));
-            Assert.False(LibraryArchiveMutationGate.IsTracked(library.NotUpscaledLibraryPath));
-            Assert.False(LibraryArchiveMutationGate.IsTracked(library.UpscaledLibraryPath));
-        }
-        finally
-        {
-            OriginalArchiveIndex.SetAfterMutationStampCapturedHookForTests(db, null);
-        }
-    }
-
-    [Fact]
-    [Trait("Category", "Integration")]
-    public async Task TryAcquireAsync_WhenEveryLoadAdvancesMutation_StopsAfterMaxLoadAttemptsAndFailsClosed()
-    {
-        CancellationToken ct = TestContext.Current.CancellationToken;
-        (Library library, _, _, _, string?[] roots) = await SeedAsync(ct);
-        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
-        int hookCalls = 0;
-        OriginalArchiveIndex.SetAfterMutationStampCapturedHookForTests(db, () =>
-        {
-            Interlocked.Increment(ref hookCalls);
-            LibraryArchiveMutationGate.MarkLibraryMutated(roots);
-        });
-        try
-        {
-            LibraryMutationSession? session =
-                await OriginalArchiveProtectionPreflight.TryAcquireAsync(
-                    db,
-                    library,
-                    NullLogger.Instance,
-                    ct
-                );
-
-            Assert.Null(session);
-            Assert.Equal(OriginalArchiveProtectionPreflight.MaxLoadAttempts, hookCalls);
-            Assert.False(LibraryArchiveMutationGate.IsTracked(library.NotUpscaledLibraryPath));
-            Assert.False(LibraryArchiveMutationGate.IsTracked(library.UpscaledLibraryPath));
-        }
-        finally
-        {
-            OriginalArchiveIndex.SetAfterMutationStampCapturedHookForTests(db, null);
         }
     }
 
@@ -176,82 +71,218 @@ public class OriginalArchiveProtectionPreflightTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
-    public async Task TryLoadValidatedUnderHeldBatchAsync_WhenFirstLoadAdvancesMutation_RetriesUnderUnionBatchAndReturnsCurrentSnapshot()
+    public async Task EvaluateAsync_WhenMutationAdvancesDuringLoad_RetriesAndInvokesResolveAndEvaluateEachAttempt()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        (Library library, int chapterId, string originalPath, _, string?[] roots) = await SeedAsync(
-            ct
-        );
+        (Library library, _, _, _, string?[] roots) = await SeedAsync(ct);
         await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
-        string extraRoot = Path.Combine(_tempRoot, "extra-union-root");
-        Directory.CreateDirectory(extraRoot);
-        string?[] unionRoots = [.. roots, extraRoot];
-        LibraryMutationBatch heldBatch = await LibraryArchiveMutationGate.AcquireBatchAsync(
-            unionRoots,
-            ct
-        );
         int hookCalls = 0;
-        int publications = 0;
+        int resolveCalls = 0;
+        int evaluateCalls = 0;
+        long versionBefore = MutationGateTestSupport.Version(roots);
         OriginalArchiveIndex.SetAfterMutationStampCapturedHookForTests(db, () =>
         {
-            Interlocked.Increment(ref hookCalls);
-            if (Interlocked.Exchange(ref publications, 1) == 0)
+            if (Interlocked.Increment(ref hookCalls) == 1)
             {
                 LibraryArchiveMutationGate.MarkLibraryMutated(roots);
             }
         });
         try
         {
-            OriginalArchiveIndex? index =
-                await OriginalArchiveProtectionPreflight.TryLoadValidatedUnderHeldBatchAsync(
+            OriginalArchivePreflightEvaluation<int> evaluation =
+                await OriginalArchiveProtectionPreflight.EvaluateAsync(
                     db,
-                    library,
-                    heldBatch,
+                    _ =>
+                    {
+                        Interlocked.Increment(ref resolveCalls);
+                        return Task.FromResult<Library?>(library);
+                    },
                     NullLogger.Instance,
+                    (index, refreshed, _) =>
+                    {
+                        Assert.NotNull(index);
+                        Assert.Same(library, refreshed);
+                        return Task.FromResult(Interlocked.Increment(ref evaluateCalls));
+                    },
                     ct
                 );
 
-            Assert.NotNull(index);
+            Assert.True(evaluation.Succeeded);
+            Assert.Null(evaluation.RefusalReason);
             Assert.Equal(2, hookCalls);
-            Assert.Equal(1, publications);
-            Assert.True(index!.IsComplete, index.FailureReason);
-            Assert.False(index.IsStale);
-            Assert.Null(index.GetMutationStaleReason());
-            ArchiveDecision ownOriginal = index.Evaluate(
-                originalPath,
-                chapterId,
-                operationTargetsOwnOriginal: true,
-                NullLogger.Instance
-            );
-            Assert.Equal(ArchiveMutationDecision.Proceed, ownOriginal.Action);
-
-            long versionBeforeDispose = MutationGateTestSupport.Version(roots);
-            Assert.False(heldBatch.IsDisposed);
-            Assert.True(LibraryArchiveMutationGate.IsTracked(library.NotUpscaledLibraryPath));
-            heldBatch.Dispose();
-            Assert.Equal(versionBeforeDispose, MutationGateTestSupport.Version(roots));
+            Assert.Equal(2, resolveCalls);
+            Assert.Equal(1, evaluateCalls);
+            Assert.Equal(1, evaluation.Value);
+            Assert.Single(evaluation.Indexes);
+            Assert.True(evaluation.Indexes.ContainsKey(library.Id));
+            Assert.NotNull(evaluation.Index);
+            Assert.True(evaluation.Index!.IsComplete, evaluation.Index.FailureReason);
+            Assert.Null(evaluation.Index.GetMutationStaleReason());
+            Assert.True(MutationGateTestSupport.Version(roots) > versionBefore);
             Assert.False(LibraryArchiveMutationGate.IsTracked(library.NotUpscaledLibraryPath));
-            Assert.False(LibraryArchiveMutationGate.IsTracked(extraRoot));
+            Assert.False(LibraryArchiveMutationGate.IsTracked(library.UpscaledLibraryPath));
         }
         finally
         {
             OriginalArchiveIndex.SetAfterMutationStampCapturedHookForTests(db, null);
-            heldBatch.Dispose();
         }
     }
 
     [Fact]
     [Trait("Category", "Integration")]
-    public async Task TryLoadValidatedUnderHeldBatchAsync_WhenEveryLoadAdvancesMutation_ReturnsNullAfterMaxAttemptsWithoutPublishing()
+    public async Task EvaluateAsync_WithValidReusableSnapshot_ReusesWithoutLoading()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         (Library library, _, _, _, string?[] roots) = await SeedAsync(ct);
         await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
-        LibraryMutationBatch heldBatch = await LibraryArchiveMutationGate.AcquireBatchAsync(
-            roots,
+        OriginalArchiveIndex reusable = await OriginalArchiveIndex.LoadForLibraryAsync(
+            db,
+            library,
             ct
         );
+        long versionBefore = MutationGateTestSupport.Version(roots);
         int hookCalls = 0;
+        int evaluateCalls = 0;
+        OriginalArchiveIndex.SetAfterMutationStampCapturedHookForTests(db, () =>
+            Interlocked.Increment(ref hookCalls)
+        );
+        try
+        {
+            OriginalArchivePreflightEvaluation<int> evaluation =
+                await OriginalArchiveProtectionPreflight.EvaluateAsync(
+                    db,
+                    _ => Task.FromResult<Library?>(library),
+                    NullLogger.Instance,
+                    (index, _, _) =>
+                    {
+                        Assert.Same(reusable, index);
+                        return Task.FromResult(Interlocked.Increment(ref evaluateCalls));
+                    },
+                    ct,
+                    reusable
+                );
+
+            Assert.True(evaluation.Succeeded);
+            Assert.Equal(0, hookCalls);
+            Assert.Equal(1, evaluateCalls);
+            Assert.Same(reusable, evaluation.Index);
+            Assert.False(reusable.IsStale);
+            Assert.Equal(versionBefore, MutationGateTestSupport.Version(roots));
+            Assert.False(LibraryArchiveMutationGate.IsTracked(library.NotUpscaledLibraryPath));
+            Assert.False(LibraryArchiveMutationGate.IsTracked(library.UpscaledLibraryPath));
+            Assert.Equal(versionBefore, MutationGateTestSupport.Version(roots));
+            Assert.False(LibraryArchiveMutationGate.IsTracked(library.NotUpscaledLibraryPath));
+            Assert.False(LibraryArchiveMutationGate.IsTracked(library.UpscaledLibraryPath));
+        }
+        finally
+        {
+            OriginalArchiveIndex.SetAfterMutationStampCapturedHookForTests(db, null);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task EvaluateAsync_WithStaleReusableSnapshot_InvalidatesAndLoadsFresh()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (Library library, _, _, _, string?[] roots) = await SeedAsync(ct);
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        OriginalArchiveIndex reusable = await OriginalArchiveIndex.LoadForLibraryAsync(
+            db,
+            library,
+            ct
+        );
+        LibraryArchiveMutationGate.MarkLibraryMutated(roots);
+        int hookCalls = 0;
+        int evaluateCalls = 0;
+        OriginalArchiveIndex.SetAfterMutationStampCapturedHookForTests(db, () =>
+            Interlocked.Increment(ref hookCalls)
+        );
+        try
+        {
+            OriginalArchivePreflightEvaluation<int> evaluation =
+                await OriginalArchiveProtectionPreflight.EvaluateAsync(
+                    db,
+                    _ => Task.FromResult<Library?>(library),
+                    NullLogger.Instance,
+                    (index, _, _) =>
+                    {
+                        Assert.NotSame(reusable, index);
+                        return Task.FromResult(Interlocked.Increment(ref evaluateCalls));
+                    },
+                    ct,
+                    reusable
+                );
+
+            Assert.True(evaluation.Succeeded);
+            Assert.Equal(1, hookCalls);
+            Assert.Equal(1, evaluateCalls);
+            Assert.True(reusable.IsStale);
+            Assert.NotNull(evaluation.Index);
+            Assert.False(evaluation.Index!.IsStale);
+            Assert.Null(evaluation.Index.GetMutationStaleReason());
+        }
+        finally
+        {
+            OriginalArchiveIndex.SetAfterMutationStampCapturedHookForTests(db, null);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task EvaluateAsync_WhenMutationPublishesDuringEvaluate_PostValidationRetriesAndSucceeds()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (Library library, _, _, _, string?[] roots) = await SeedAsync(ct);
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        int hookCalls = 0;
+        int evaluateCalls = 0;
+        OriginalArchiveIndex.SetAfterMutationStampCapturedHookForTests(db, () =>
+            Interlocked.Increment(ref hookCalls)
+        );
+        try
+        {
+            OriginalArchivePreflightEvaluation<int> evaluation =
+                await OriginalArchiveProtectionPreflight.EvaluateAsync(
+                    db,
+                    _ => Task.FromResult<Library?>(library),
+                    NullLogger.Instance,
+                    (index, _, _) =>
+                    {
+                        int call = Interlocked.Increment(ref evaluateCalls);
+                        if (call == 1)
+                        {
+                            LibraryArchiveMutationGate.MarkLibraryMutated(roots);
+                        }
+
+                        return Task.FromResult(call);
+                    },
+                    ct
+                );
+
+            Assert.True(evaluation.Succeeded);
+            Assert.Equal(2, evaluateCalls);
+            Assert.Equal(2, hookCalls);
+            Assert.Equal(2, evaluation.Value);
+            Assert.NotNull(evaluation.Index);
+            Assert.Null(evaluation.Index!.GetMutationStaleReason());
+            Assert.False(LibraryArchiveMutationGate.IsTracked(library.NotUpscaledLibraryPath));
+        }
+        finally
+        {
+            OriginalArchiveIndex.SetAfterMutationStampCapturedHookForTests(db, null);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task EvaluateAsync_WhenEveryLoadAdvancesMutation_ReturnsCanonicalStaleReasonAfterMaxAttempts()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (Library library, _, _, _, string?[] roots) = await SeedAsync(ct);
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        int hookCalls = 0;
+        int evaluateCalls = 0;
         OriginalArchiveIndex.SetAfterMutationStampCapturedHookForTests(db, () =>
         {
             Interlocked.Increment(ref hookCalls);
@@ -259,34 +290,746 @@ public class OriginalArchiveProtectionPreflightTests : IAsyncDisposable
         });
         try
         {
-            long versionBeforeLoad = MutationGateTestSupport.Version(roots);
-            OriginalArchiveIndex? index =
-                await OriginalArchiveProtectionPreflight.TryLoadValidatedUnderHeldBatchAsync(
+            OriginalArchivePreflightEvaluation<int> evaluation =
+                await OriginalArchiveProtectionPreflight.EvaluateAsync(
                     db,
-                    library,
-                    heldBatch,
+                    _ => Task.FromResult<Library?>(library),
                     NullLogger.Instance,
+                    (_, _, _) =>
+                    {
+                        Interlocked.Increment(ref evaluateCalls);
+                        return Task.FromResult(1);
+                    },
                     ct
                 );
 
-            Assert.Null(index);
+            Assert.False(evaluation.Succeeded);
+            Assert.Equal(LibraryMutationStamp.StaleLibraryMutationReason, evaluation.RefusalReason);
             Assert.Equal(OriginalArchiveProtectionPreflight.MaxLoadAttempts, hookCalls);
-            long versionAfterLoad = MutationGateTestSupport.Version(roots);
-            Assert.Equal(
-                versionBeforeLoad
-                    + OriginalArchiveProtectionPreflight.MaxLoadAttempts * roots.Length,
-                versionAfterLoad
-            );
-            Assert.False(heldBatch.IsDisposed);
-            heldBatch.Dispose();
-            Assert.Equal(versionAfterLoad, MutationGateTestSupport.Version(roots));
+            Assert.Equal(0, evaluateCalls);
+            Assert.Empty(evaluation.Indexes);
+            Assert.Null(evaluation.Index);
+            Assert.False(LibraryArchiveMutationGate.IsTracked(library.NotUpscaledLibraryPath));
+            Assert.False(LibraryArchiveMutationGate.IsTracked(library.UpscaledLibraryPath));
+        }
+        finally
+        {
+            OriginalArchiveIndex.SetAfterMutationStampCapturedHookForTests(db, null);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task EvaluateAsync_WhenEveryPostValidationAdvancesMutation_ReturnsCanonicalStaleReasonAfterMaxAttempts()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (Library library, _, _, _, string?[] roots) = await SeedAsync(ct);
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        int hookCalls = 0;
+        int evaluateCalls = 0;
+        OriginalArchiveIndex.SetAfterMutationStampCapturedHookForTests(db, () =>
+            Interlocked.Increment(ref hookCalls)
+        );
+        try
+        {
+            OriginalArchivePreflightEvaluation<int> evaluation =
+                await OriginalArchiveProtectionPreflight.EvaluateAsync(
+                    db,
+                    _ => Task.FromResult<Library?>(library),
+                    NullLogger.Instance,
+                    (_, _, _) =>
+                    {
+                        LibraryArchiveMutationGate.MarkLibraryMutated(roots);
+                        return Task.FromResult(Interlocked.Increment(ref evaluateCalls));
+                    },
+                    ct
+                );
+
+            Assert.False(evaluation.Succeeded);
+            Assert.Equal(LibraryMutationStamp.StaleLibraryMutationReason, evaluation.RefusalReason);
+            Assert.Equal(OriginalArchiveProtectionPreflight.MaxLoadAttempts, evaluateCalls);
+            Assert.Equal(OriginalArchiveProtectionPreflight.MaxLoadAttempts, hookCalls);
+            Assert.Empty(evaluation.Indexes);
             Assert.False(LibraryArchiveMutationGate.IsTracked(library.NotUpscaledLibraryPath));
         }
         finally
         {
             OriginalArchiveIndex.SetAfterMutationStampCapturedHookForTests(db, null);
-            heldBatch.Dispose();
         }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task EvaluateAsync_WhenResolveReturnsNull_FailsClosedWithUnavailableReason()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (Library library, _, _, _, _) = await SeedAsync(ct);
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        int evaluateCalls = 0;
+        OriginalArchivePreflightEvaluation<int> evaluation =
+            await OriginalArchiveProtectionPreflight.EvaluateAsync(
+                db,
+                _ => Task.FromResult<Library?>(null),
+                NullLogger.Instance,
+                (_, _, _) =>
+                {
+                    Interlocked.Increment(ref evaluateCalls);
+                    return Task.FromResult(1);
+                },
+                ct
+            );
+
+        Assert.False(evaluation.Succeeded);
+        Assert.Equal(
+            OriginalArchiveProtectionPreflight.SessionUnavailableRefusalReason,
+            evaluation.RefusalReason
+        );
+        Assert.Equal(0, evaluateCalls);
+        Assert.False(LibraryArchiveMutationGate.IsTracked(library.NotUpscaledLibraryPath));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task EvaluateAsync_WhenCancelledWhileQueuedForReadLease_ReleasesGateReferences()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (Library library, _, _, _, string?[] roots) = await SeedAsync(ct);
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        using LibraryArchiveMutationLease writer = await LibraryArchiveMutationGate.AcquireAsync(
+            roots,
+            ct
+        );
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        Task<OriginalArchivePreflightEvaluation<int>> evaluationTask =
+            OriginalArchiveProtectionPreflight.EvaluateAsync(
+                db,
+                _ => Task.FromResult<Library?>(library),
+                NullLogger.Instance,
+                (_, _, _) => Task.FromResult(1),
+                cancellation.Token
+            );
+        await LibraryArchiveMutationGate
+            .WaitForReferencesAtLeastAsync(library.NotUpscaledLibraryPath, 2, ct)
+            .WaitAsync(TimeSpan.FromSeconds(5), ct);
+        Assert.False(evaluationTask.IsCompleted);
+
+        await cancellation.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => evaluationTask);
+        Assert.Equal(1, LibraryArchiveMutationGate.ReferencesFor(library.NotUpscaledLibraryPath));
+        Assert.Equal(1, LibraryArchiveMutationGate.ReferencesFor(library.UpscaledLibraryPath));
+        writer.Dispose();
+        Assert.False(LibraryArchiveMutationGate.IsTracked(library.NotUpscaledLibraryPath));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(library.UpscaledLibraryPath));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task EvaluateManyAsync_WhenMutationAdvancesDuringLoad_RetriesAndReturnsIndexes()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (Library library1, _, _, _, string?[] roots1) = await SeedAsync(ct);
+        (Library library2, _, _, _, string?[] roots2) = await SeedAdditionalLibraryAsync(
+            "second-library",
+            ct
+        );
+        string?[] allRoots = [.. roots1, .. roots2];
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        Library[] libraries = [library1, library2];
+        int hookCalls = 0;
+        int evaluateCalls = 0;
+        OriginalArchiveIndex.SetAfterMutationStampCapturedHookForTests(db, () =>
+        {
+            if (Interlocked.Increment(ref hookCalls) == 1)
+            {
+                LibraryArchiveMutationGate.MarkLibraryMutated(allRoots);
+            }
+        });
+        try
+        {
+            OriginalArchivePreflightEvaluation<int> evaluation =
+                await OriginalArchiveProtectionPreflight.EvaluateManyAsync(
+                    db,
+                    _ => Task.FromResult<IReadOnlyCollection<Library>>(libraries),
+                    NullLogger.Instance,
+                    (indexes, _) =>
+                    {
+                        Assert.Equal(2, indexes.Count);
+                        Assert.True(indexes.ContainsKey(library1.Id));
+                        Assert.True(indexes.ContainsKey(library2.Id));
+                        Assert.Null(indexes[library1.Id].GetMutationStaleReason());
+                        Assert.Null(indexes[library2.Id].GetMutationStaleReason());
+                        return Task.FromResult(Interlocked.Increment(ref evaluateCalls));
+                    },
+                    ct
+                );
+
+            Assert.True(evaluation.Succeeded);
+            Assert.Equal(1, evaluateCalls);
+            Assert.Equal(4, hookCalls);
+            Assert.Equal(2, evaluation.Indexes.Count);
+            Assert.Null(evaluation.Index);
+            Assert.False(LibraryArchiveMutationGate.IsTracked(library1.NotUpscaledLibraryPath));
+            Assert.False(LibraryArchiveMutationGate.IsTracked(library2.UpscaledLibraryPath));
+        }
+        finally
+        {
+            OriginalArchiveIndex.SetAfterMutationStampCapturedHookForTests(db, null);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task EvaluateManyAsync_WhenMutationPublishesDuringEvaluate_RetriesAndSucceeds()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (Library library1, _, _, _, string?[] roots1) = await SeedAsync(ct);
+        (Library library2, _, _, _, string?[] roots2) = await SeedAdditionalLibraryAsync(
+            "second-library-eval",
+            ct
+        );
+        string?[] allRoots = [.. roots1, .. roots2];
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        Library[] libraries = [library1, library2];
+        int evaluateCalls = 0;
+        OriginalArchivePreflightEvaluation<int> evaluation =
+            await OriginalArchiveProtectionPreflight.EvaluateManyAsync(
+                db,
+                _ => Task.FromResult<IReadOnlyCollection<Library>>(libraries),
+                NullLogger.Instance,
+                (indexes, _) =>
+                {
+                    int call = Interlocked.Increment(ref evaluateCalls);
+                    if (call == 1)
+                    {
+                        LibraryArchiveMutationGate.MarkLibraryMutated(allRoots);
+                    }
+
+                    return Task.FromResult(call);
+                },
+                ct
+            );
+
+        Assert.True(evaluation.Succeeded);
+        Assert.Equal(2, evaluateCalls);
+        Assert.Equal(2, evaluation.Indexes.Count);
+        Assert.False(LibraryArchiveMutationGate.IsTracked(library1.NotUpscaledLibraryPath));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(library2.NotUpscaledLibraryPath));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task EvaluateManyAsync_WhenEveryLoadAdvancesMutation_ReturnsCanonicalStaleReasonAfterMaxAttempts()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (Library library1, _, _, _, string?[] roots1) = await SeedAsync(ct);
+        (Library library2, _, _, _, string?[] roots2) = await SeedAdditionalLibraryAsync(
+            "second-library-stale",
+            ct
+        );
+        string?[] allRoots = [.. roots1, .. roots2];
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        Library[] libraries = [library1, library2];
+        int hookCalls = 0;
+        int evaluateCalls = 0;
+        OriginalArchiveIndex.SetAfterMutationStampCapturedHookForTests(db, () =>
+        {
+            Interlocked.Increment(ref hookCalls);
+            LibraryArchiveMutationGate.MarkLibraryMutated(allRoots);
+        });
+        try
+        {
+            OriginalArchivePreflightEvaluation<int> evaluation =
+                await OriginalArchiveProtectionPreflight.EvaluateManyAsync(
+                    db,
+                    _ => Task.FromResult<IReadOnlyCollection<Library>>(libraries),
+                    NullLogger.Instance,
+                    (_, _) =>
+                    {
+                        Interlocked.Increment(ref evaluateCalls);
+                        return Task.FromResult(1);
+                    },
+                    ct
+                );
+
+            Assert.False(evaluation.Succeeded);
+            Assert.Equal(LibraryMutationStamp.StaleLibraryMutationReason, evaluation.RefusalReason);
+            Assert.Equal(0, evaluateCalls);
+            Assert.Equal(
+                OriginalArchiveProtectionPreflight.MaxLoadAttempts * libraries.Length,
+                hookCalls
+            );
+            Assert.Empty(evaluation.Indexes);
+            Assert.Equal(2, evaluation.FailedLibraries.Count);
+            Assert.All(evaluation.FailedLibraries.Values, reason =>
+                Assert.Equal(LibraryMutationStamp.StaleLibraryMutationReason, reason)
+            );
+            Assert.False(LibraryArchiveMutationGate.IsTracked(library1.NotUpscaledLibraryPath));
+            Assert.False(LibraryArchiveMutationGate.IsTracked(library2.UpscaledLibraryPath));
+        }
+        finally
+        {
+            OriginalArchiveIndex.SetAfterMutationStampCapturedHookForTests(db, null);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task EvaluateManyAsync_WhenEveryPostValidationAdvancesMutation_ReturnsCanonicalStaleReasonAndFailedLibraries()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (Library library1, _, _, _, string?[] roots1) = await SeedAsync(ct);
+        (Library library2, _, _, _, string?[] roots2) = await SeedAdditionalLibraryAsync(
+            "second-library-poststale",
+            ct
+        );
+        string?[] allRoots = [.. roots1, .. roots2];
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        Library[] libraries = [library1, library2];
+        int hookCalls = 0;
+        int evaluateCalls = 0;
+        OriginalArchiveIndex.SetAfterMutationStampCapturedHookForTests(db, () =>
+            Interlocked.Increment(ref hookCalls)
+        );
+        try
+        {
+            OriginalArchivePreflightEvaluation<int> evaluation =
+                await OriginalArchiveProtectionPreflight.EvaluateManyAsync(
+                    db,
+                    _ => Task.FromResult<IReadOnlyCollection<Library>>(libraries),
+                    NullLogger.Instance,
+                    (_, _) =>
+                    {
+                        LibraryArchiveMutationGate.MarkLibraryMutated(allRoots);
+                        return Task.FromResult(Interlocked.Increment(ref evaluateCalls));
+                    },
+                    ct
+                );
+
+            Assert.False(evaluation.Succeeded);
+            Assert.Equal(LibraryMutationStamp.StaleLibraryMutationReason, evaluation.RefusalReason);
+            Assert.Equal(OriginalArchiveProtectionPreflight.MaxLoadAttempts, evaluateCalls);
+            Assert.Equal(
+                OriginalArchiveProtectionPreflight.MaxLoadAttempts * libraries.Length,
+                hookCalls
+            );
+            Assert.Empty(evaluation.Indexes);
+            Assert.Equal(2, evaluation.FailedLibraries.Count);
+            Assert.Equal(
+                LibraryMutationStamp.StaleLibraryMutationReason,
+                evaluation.FailedLibraries[library1.Id]
+            );
+            Assert.Equal(
+                LibraryMutationStamp.StaleLibraryMutationReason,
+                evaluation.FailedLibraries[library2.Id]
+            );
+            Assert.False(LibraryArchiveMutationGate.IsTracked(library1.NotUpscaledLibraryPath));
+            Assert.False(LibraryArchiveMutationGate.IsTracked(library2.NotUpscaledLibraryPath));
+        }
+        finally
+        {
+            OriginalArchiveIndex.SetAfterMutationStampCapturedHookForTests(db, null);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task EvaluateManyAsync_WhenCancelledWhileQueuedForReadLease_ReleasesGateReferences()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (Library library1, _, _, _, string?[] roots1) = await SeedAsync(ct);
+        (Library library2, _, _, _, string?[] roots2) = await SeedAdditionalLibraryAsync(
+            "second-library-cancel",
+            ct
+        );
+        string?[] allRoots = [.. roots1, .. roots2];
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        Library[] libraries = [library1, library2];
+        using LibraryArchiveMutationLease writer = await LibraryArchiveMutationGate.AcquireAsync(
+            allRoots,
+            ct
+        );
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        Task<OriginalArchivePreflightEvaluation<int>> evaluationTask =
+            OriginalArchiveProtectionPreflight.EvaluateManyAsync(
+                db,
+                _ => Task.FromResult<IReadOnlyCollection<Library>>(libraries),
+                NullLogger.Instance,
+                (_, _) => Task.FromResult(1),
+                cancellation.Token
+            );
+        await LibraryArchiveMutationGate
+            .WaitForReferencesAtLeastAsync(library1.NotUpscaledLibraryPath, 2, ct)
+            .WaitAsync(TimeSpan.FromSeconds(5), ct);
+        Assert.False(evaluationTask.IsCompleted);
+
+        await cancellation.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => evaluationTask);
+        Assert.Equal(1, LibraryArchiveMutationGate.ReferencesFor(library1.NotUpscaledLibraryPath));
+        Assert.Equal(1, LibraryArchiveMutationGate.ReferencesFor(library2.NotUpscaledLibraryPath));
+        writer.Dispose();
+        Assert.False(LibraryArchiveMutationGate.IsTracked(library1.NotUpscaledLibraryPath));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(library2.NotUpscaledLibraryPath));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task EvaluateManyAsync_WhenResolveReturnsEmpty_FailsClosedWithoutEvaluating()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        int evaluateCalls = 0;
+        OriginalArchivePreflightEvaluation<int> evaluation =
+            await OriginalArchiveProtectionPreflight.EvaluateManyAsync(
+                db,
+                _ => Task.FromResult<IReadOnlyCollection<Library>>(Array.Empty<Library>()),
+                NullLogger.Instance,
+                (_, _) =>
+                {
+                    Interlocked.Increment(ref evaluateCalls);
+                    return Task.FromResult(1);
+                },
+                ct
+            );
+
+        Assert.False(evaluation.Succeeded);
+        Assert.Equal(
+            OriginalArchiveProtectionPreflight.SessionUnavailableRefusalReason,
+            evaluation.RefusalReason
+        );
+        Assert.Equal(0, evaluateCalls);
+        Assert.Empty(evaluation.Indexes);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ReloadChapterGraphAsync_WhenChapterMangaAndLibraryChange_ResolvesCurrentPrincipalsAndLeavesRowsUnchanged()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (_, int chapterId, _, _, _) = await SeedAsync(ct);
+        (Library movedLibrary, int otherChapterId, _, _, string?[] movedRoots) =
+            await SeedAdditionalLibraryAsync("moved-library", ct);
+        const string movedRelativePath = "Moved/Ch1.cbz";
+        string movedOriginalPath = Path.Combine(movedRoots[0]!, movedRelativePath);
+        Directory.CreateDirectory(Path.GetDirectoryName(movedOriginalPath)!);
+        await File.WriteAllBytesAsync(movedOriginalPath, "moved"u8.ToArray(), ct);
+
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        Chapter tracked = await db
+            .Chapters.Include(c => c.Manga)
+                .ThenInclude(m => m.Library)
+            .FirstAsync(c => c.Id == chapterId, ct);
+
+        await using (ApplicationDbContext update = await _database.CreateContextAsync(ct))
+        {
+            Chapter other = await update
+                .Chapters.Include(c => c.Manga)
+                .FirstAsync(c => c.Id == otherChapterId, ct);
+            Manga targetManga = other.Manga;
+            targetManga.PrimaryTitle = "Moved Series";
+            targetManga.OtherTitles.Add(
+                new MangaAlternativeTitle
+                {
+                    Title = "Moved Alias",
+                    Manga = targetManga,
+                    MangaId = targetManga.Id,
+                }
+            );
+            Chapter moved = await update.Chapters.FirstAsync(c => c.Id == chapterId, ct);
+            moved.MangaId = targetManga.Id;
+            moved.RelativePath = movedRelativePath;
+            moved.FileName = "Ch1.cbz";
+            await update.SaveChangesAsync(ct);
+        }
+
+        Library? resolved = await OriginalArchiveProtectionPreflight.ReloadChapterGraphAsync(
+            db,
+            tracked,
+            ct
+        );
+
+        Assert.NotNull(resolved);
+        Assert.Equal(movedLibrary.Id, resolved!.Id);
+        Assert.Equal(movedLibrary.Id, tracked.Manga.Library.Id);
+        Assert.Equal("Moved Series", tracked.Manga.PrimaryTitle);
+        Assert.Contains(tracked.Manga.OtherTitles, title => title.Title == "Moved Alias");
+        Assert.Equal(movedRelativePath, tracked.RelativePath);
+        Assert.Equal("Ch1.cbz", tracked.FileName);
+        Assert.Equal(movedOriginalPath, tracked.NotUpscaledFullPath);
+        Assert.Equal(
+            Path.Combine(movedLibrary.UpscaledLibraryPath!, movedRelativePath),
+            tracked.UpscaledFullPath
+        );
+        Assert.Equal(EntityState.Unchanged, db.Entry(tracked).State);
+        Assert.Equal(EntityState.Unchanged, db.Entry(tracked.Manga).State);
+        Assert.Equal(EntityState.Unchanged, db.Entry(tracked.Manga.Library).State);
+        Assert.False(db.ChangeTracker.HasChanges());
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ReloadChapterGraphAsync_WhenChapterRowIsMissing_ReturnsNull()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (_, int chapterId, _, _, _) = await SeedAsync(ct);
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        Chapter tracked = await db
+            .Chapters.Include(c => c.Manga)
+                .ThenInclude(m => m.Library)
+            .FirstAsync(c => c.Id == chapterId, ct);
+
+        await using (ApplicationDbContext update = await _database.CreateContextAsync(ct))
+        {
+            Chapter toDelete = await update.Chapters.FirstAsync(c => c.Id == chapterId, ct);
+            update.Chapters.Remove(toDelete);
+            await update.SaveChangesAsync(ct);
+        }
+
+        Library? resolved = await OriginalArchiveProtectionPreflight.ReloadChapterGraphAsync(
+            db,
+            tracked,
+            ct
+        );
+
+        Assert.Null(resolved);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task EvaluateAsync_WhenChapterMovesToAnotherLibraryDuringIndexLoad_ReloadsGraphAndRetriesWithNewRoots()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (Library originalLibrary, int chapterId, _, _, string?[] originalRoots) = await SeedAsync(
+            ct
+        );
+        (Library movedLibrary, int otherChapterId, _, _, string?[] movedRoots) =
+            await SeedAdditionalLibraryAsync("fk-moved-library", ct);
+        const string movedRelativePath = "Moved/Ch1.cbz";
+        string movedOriginalPath = Path.Combine(movedRoots[0]!, movedRelativePath);
+        Directory.CreateDirectory(Path.GetDirectoryName(movedOriginalPath)!);
+        await File.WriteAllBytesAsync(movedOriginalPath, "moved"u8.ToArray(), ct);
+
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        Chapter tracked = await db
+            .Chapters.Include(c => c.Manga)
+                .ThenInclude(m => m.Library)
+            .FirstAsync(c => c.Id == chapterId, ct);
+        int targetMangaId = await db
+            .Chapters.Where(c => c.Id == otherChapterId)
+            .Select(c => c.MangaId)
+            .FirstAsync(ct);
+
+        int hookCalls = 0;
+        int resolveCalls = 0;
+        int evaluateCalls = 0;
+        OriginalArchiveIndex.SetAfterMutationStampCapturedHookForTests(db, () =>
+        {
+            if (Interlocked.Increment(ref hookCalls) != 1)
+            {
+                return;
+            }
+
+            using ApplicationDbContext update = _database.CreateContext();
+            Chapter moved = update.Chapters.First(c => c.Id == chapterId);
+            moved.MangaId = targetMangaId;
+            moved.RelativePath = movedRelativePath;
+            moved.FileName = "Ch1.cbz";
+            update.SaveChanges();
+            LibraryArchiveMutationGate.MarkLibraryMutated(originalRoots);
+        });
+        try
+        {
+            OriginalArchivePreflightEvaluation<int> evaluation =
+                await OriginalArchiveProtectionPreflight.EvaluateAsync(
+                    db,
+                    async token =>
+                    {
+                        Interlocked.Increment(ref resolveCalls);
+                        return await OriginalArchiveProtectionPreflight.ReloadChapterGraphAsync(
+                            db,
+                            tracked,
+                            token
+                        );
+                    },
+                    NullLogger.Instance,
+                    (index, refreshedLibrary, token) =>
+                    {
+                        token.ThrowIfCancellationRequested();
+                        Assert.Equal(movedLibrary.Id, refreshedLibrary.Id);
+                        Assert.Equal(movedLibrary.Id, tracked.Manga.Library.Id);
+                        Assert.Equal(movedRelativePath, tracked.RelativePath);
+                        Assert.Equal(movedOriginalPath, tracked.NotUpscaledFullPath);
+                        ArchiveDecision decision = index.Evaluate(
+                            tracked.NotUpscaledFullPath,
+                            tracked.Id,
+                            operationTargetsOwnOriginal: true,
+                            NullLogger.Instance
+                        );
+                        Assert.Equal(ArchiveMutationDecision.Proceed, decision.Action);
+                        return Task.FromResult(Interlocked.Increment(ref evaluateCalls));
+                    },
+                    ct
+                );
+
+            Assert.True(evaluation.Succeeded, evaluation.RefusalReason);
+            Assert.Equal(1, evaluation.Value);
+            Assert.Equal(1, evaluateCalls);
+            Assert.Equal(2, resolveCalls);
+            Assert.Equal(2, hookCalls);
+            Assert.NotNull(evaluation.Index);
+            Assert.Equal(movedLibrary.Id, Assert.Single(evaluation.Indexes).Key);
+            Assert.Equal(movedLibrary.Id, tracked.Manga.Library.Id);
+            Assert.NotEqual(originalLibrary.Id, tracked.Manga.Library.Id);
+            Assert.False(
+                LibraryArchiveMutationGate.IsTracked(originalLibrary.NotUpscaledLibraryPath)
+            );
+            Assert.False(LibraryArchiveMutationGate.IsTracked(movedLibrary.NotUpscaledLibraryPath));
+        }
+        finally
+        {
+            OriginalArchiveIndex.SetAfterMutationStampCapturedHookForTests(db, null);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task EvaluateAsync_WhenTrackedLibraryRootsChangeDuringEvaluate_RetriesAndSucceedsWithCurrentRoots()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (Library library, _, _, _, _) = await SeedAsync(ct);
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        Library tracked = await db.Libraries.FirstAsync(l => l.Id == library.Id, ct);
+        string notRoot = Path.Combine(_tempRoot, "fresh-roots-not");
+        string upscaledRoot = Path.Combine(_tempRoot, "fresh-roots-up");
+        Directory.CreateDirectory(notRoot);
+        Directory.CreateDirectory(upscaledRoot);
+        int evaluateCalls = 0;
+        int resolveCalls = 0;
+
+        OriginalArchivePreflightEvaluation<int> evaluation =
+            await OriginalArchiveProtectionPreflight.EvaluateAsync(
+                db,
+                _ =>
+                {
+                    Interlocked.Increment(ref resolveCalls);
+                    return Task.FromResult<Library?>(tracked);
+                },
+                NullLogger.Instance,
+                (_, refreshedLibrary, _) =>
+                {
+                    if (Interlocked.Increment(ref evaluateCalls) == 1)
+                    {
+                        using ApplicationDbContext update = _database.CreateContext();
+                        Library row = update.Libraries.First(l => l.Id == library.Id);
+                        row.NotUpscaledLibraryPath = notRoot;
+                        row.UpscaledLibraryPath = upscaledRoot;
+                        update.SaveChanges();
+                    }
+
+                    return Task.FromResult(evaluateCalls);
+                },
+                ct
+            );
+
+        Assert.True(evaluation.Succeeded, evaluation.RefusalReason);
+        Assert.Equal(2, evaluateCalls);
+        Assert.Equal(2, resolveCalls);
+        Assert.Equal(2, evaluation.Value);
+        Assert.Equal(notRoot, tracked.NotUpscaledLibraryPath);
+        Assert.Equal(upscaledRoot, tracked.UpscaledLibraryPath);
+        Assert.NotNull(evaluation.Index);
+        Assert.Contains(notRoot, evaluation.Index!.CapturedLibraryRoots);
+        Assert.False(LibraryArchiveMutationGate.IsTracked(notRoot));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(upscaledRoot));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task EvaluateAsync_WhenEveryAttemptChangesLibraryRoots_FailsClosedWithCanonicalStaleReason()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (Library library, _, _, _, _) = await SeedAsync(ct);
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        Library tracked = await db.Libraries.FirstAsync(l => l.Id == library.Id, ct);
+        int evaluateCalls = 0;
+
+        OriginalArchivePreflightEvaluation<int> evaluation =
+            await OriginalArchiveProtectionPreflight.EvaluateAsync(
+                db,
+                _ => Task.FromResult<Library?>(tracked),
+                NullLogger.Instance,
+                (_, _, _) =>
+                {
+                    int call = Interlocked.Increment(ref evaluateCalls);
+                    string notRoot = Path.Combine(_tempRoot, $"changing-{call}-not");
+                    string upscaledRoot = Path.Combine(_tempRoot, $"changing-{call}-up");
+                    Directory.CreateDirectory(notRoot);
+                    Directory.CreateDirectory(upscaledRoot);
+                    using ApplicationDbContext update = _database.CreateContext();
+                    Library row = update.Libraries.First(l => l.Id == library.Id);
+                    row.NotUpscaledLibraryPath = notRoot;
+                    row.UpscaledLibraryPath = upscaledRoot;
+                    update.SaveChanges();
+                    return Task.FromResult(call);
+                },
+                ct
+            );
+
+        Assert.False(evaluation.Succeeded);
+        Assert.Equal(LibraryMutationStamp.StaleLibraryMutationReason, evaluation.RefusalReason);
+        Assert.Equal(OriginalArchiveProtectionPreflight.MaxLoadAttempts, evaluateCalls);
+        Assert.Empty(evaluation.Indexes);
+        Assert.Null(evaluation.Index);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task EvaluateManyAsync_WhenTrackedLibraryRootsChangeDuringEvaluate_RetriesAndSucceedsWithCurrentRoots()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (Library library1, _, _, _, _) = await SeedAsync(ct);
+        (Library library2, _, _, _, _) = await SeedAdditionalLibraryAsync("many-roots-change", ct);
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        Library tracked1 = await db.Libraries.FirstAsync(l => l.Id == library1.Id, ct);
+        Library tracked2 = await db.Libraries.FirstAsync(l => l.Id == library2.Id, ct);
+        Library[] libraries = [tracked1, tracked2];
+        string notRoot = Path.Combine(_tempRoot, "many-fresh-not");
+        string upscaledRoot = Path.Combine(_tempRoot, "many-fresh-up");
+        Directory.CreateDirectory(notRoot);
+        Directory.CreateDirectory(upscaledRoot);
+        int evaluateCalls = 0;
+
+        OriginalArchivePreflightEvaluation<int> evaluation =
+            await OriginalArchiveProtectionPreflight.EvaluateManyAsync(
+                db,
+                _ => Task.FromResult<IReadOnlyCollection<Library>>(libraries),
+                NullLogger.Instance,
+                (indexes, _) =>
+                {
+                    if (Interlocked.Increment(ref evaluateCalls) == 1)
+                    {
+                        using ApplicationDbContext update = _database.CreateContext();
+                        Library row = update.Libraries.First(l => l.Id == library2.Id);
+                        row.NotUpscaledLibraryPath = notRoot;
+                        row.UpscaledLibraryPath = upscaledRoot;
+                        update.SaveChanges();
+                    }
+
+                    Assert.Equal(2, indexes.Count);
+                    return Task.FromResult(evaluateCalls);
+                },
+                ct
+            );
+
+        Assert.True(evaluation.Succeeded, evaluation.RefusalReason);
+        Assert.Equal(2, evaluateCalls);
+        Assert.Equal(2, evaluation.Value);
+        Assert.Equal(2, evaluation.Indexes.Count);
+        Assert.Equal(notRoot, tracked2.NotUpscaledLibraryPath);
+        Assert.Equal(upscaledRoot, tracked2.UpscaledLibraryPath);
+        Assert.Contains(notRoot, evaluation.Indexes[library2.Id].CapturedLibraryRoots);
+        Assert.Empty(evaluation.FailedLibraries);
+        Assert.False(LibraryArchiveMutationGate.IsTracked(notRoot));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(upscaledRoot));
     }
 
     private async Task<(
@@ -323,6 +1066,54 @@ public class OriginalArchiveProtectionPreflightTests : IAsyncDisposable
             UpscaledLibraryPath = upscaledRoot,
         };
         var manga = new Manga { PrimaryTitle = "Series", Library = library };
+        var chapter = new Chapter
+        {
+            Manga = manga,
+            FileName = "Ch1.cbz",
+            RelativePath = relativePath,
+            IsUpscaled = false,
+        };
+        manga.Chapters.Add(chapter);
+        library.MangaSeries.Add(manga);
+        seed.Libraries.Add(library);
+        await seed.SaveChangesAsync(cancellationToken);
+        return (library, chapter.Id, originalPath, upscaledDistinctPath, [notRoot, upscaledRoot]);
+    }
+
+    private async Task<(
+        Library Library,
+        int ChapterId,
+        string OriginalPath,
+        string UpscaledDistinctPath,
+        string?[] Roots
+    )> SeedAdditionalLibraryAsync(string name, CancellationToken cancellationToken)
+    {
+        string notRoot = Path.Combine(_tempRoot, name + "-not");
+        string upscaledRoot = Path.Combine(_tempRoot, name + "-up");
+        Directory.CreateDirectory(notRoot);
+        Directory.CreateDirectory(upscaledRoot);
+        const string relativePath = "Series/Ch1.cbz";
+        string originalPath = Path.Combine(notRoot, relativePath);
+        string upscaledDistinctPath = Path.Combine(upscaledRoot, "Series", "Distinct.cbz");
+        Directory.CreateDirectory(Path.GetDirectoryName(originalPath)!);
+        Directory.CreateDirectory(Path.GetDirectoryName(upscaledDistinctPath)!);
+        await File.WriteAllBytesAsync(originalPath, "original"u8.ToArray(), cancellationToken);
+        await File.WriteAllBytesAsync(
+            upscaledDistinctPath,
+            "upscaled"u8.ToArray(),
+            cancellationToken
+        );
+
+        await using ApplicationDbContext seed = await _database.CreateContextAsync(
+            cancellationToken
+        );
+        var library = new Library
+        {
+            Name = name,
+            NotUpscaledLibraryPath = notRoot,
+            UpscaledLibraryPath = upscaledRoot,
+        };
+        var manga = new Manga { PrimaryTitle = name, Library = library };
         var chapter = new Chapter
         {
             Manga = manga,

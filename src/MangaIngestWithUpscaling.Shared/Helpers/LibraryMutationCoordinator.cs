@@ -1,32 +1,68 @@
 namespace MangaIngestWithUpscaling.Shared.Helpers;
 
 /// <summary>
-///     The single owner of library gate semaphores, gate-entry reference counts and monotonic
-///     per-gate-key mutation generations. <see cref="LibraryArchiveMutationGate" /> and
+///     The single owner of library gate reader/writer state, gate-entry reference counts and
+///     monotonic per-gate-key mutation generations. <see cref="LibraryArchiveMutationGate" /> and
 ///     <see cref="LibraryMutationBatch" /> are thin facades over this coordinator; no parallel state
-///     is kept anywhere else.
+///     is kept anywhere else. Each gate key supports shared readers and one exclusive writer with a
+///     FIFO waiter queue; references count holders plus queued waiters and the entry is dropped when
+///     the count reaches zero.
 /// </summary>
 /// <remarks>
 ///     <para>
-///         The <see cref="Sync" /> lock only guards the dictionaries and the references-changed
-///         signal and is never held across filesystem resolution, semaphore waits, logging or
-///         callbacks. Gate keys must arrive pre-resolved (as <see cref="LibraryRootSet.GateKeys" />,
-///         already sorted case-insensitively) so concurrent callers cannot deadlock.
+///         The <see cref="Sync" /> lock guards the gate entries (reader/writer counts and queued
+///         waiters), the dictionaries and the references-changed signal and is never held across
+///         filesystem resolution, waiter awaits, logging or callbacks. Gate keys must arrive
+///         pre-resolved (as <see cref="LibraryRootSet.GateKeys" />, already sorted case-insensitively)
+///         so concurrent callers cannot deadlock.
 ///     </para>
 /// </remarks>
 public static class LibraryMutationCoordinator
 {
-    private sealed class Entry
+    private enum WaiterKind
     {
-        // Not disposed: a waiting or releasing holder can outlive any owner that would dispose it,
-        // and SemaphoreSlim only needs disposal when AvailableWaitHandle is used.
-        public SemaphoreSlim Semaphore { get; } = new(1, 1);
-
-        // Holders plus waiters; the entry is dropped from the dictionary when this reaches zero.
-        public int References { get; set; }
+        Reader,
+        Writer,
     }
 
-    private sealed class Scope((string Key, Entry Entry)[] acquired) : IDisposable
+    private enum WaiterState
+    {
+        Waiting,
+        Granted,
+        Cancelled,
+    }
+
+    private sealed class Waiter(
+        string key,
+        Entry entry,
+        WaiterKind kind,
+        CancellationToken cancellationToken
+    )
+    {
+        public string Key { get; } = key;
+        public Entry Entry { get; } = entry;
+        public WaiterKind Kind { get; } = kind;
+        public CancellationToken CancellationToken { get; } = cancellationToken;
+
+        public TaskCompletionSource<bool> Completion { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public LinkedListNode<Waiter>? Node { get; set; }
+        public WaiterState State { get; set; }
+    }
+
+    private sealed class Entry
+    {
+        // Holders plus queued waiters; the entry is dropped from the dictionary when this reaches zero.
+        public int References { get; set; }
+        public int ActiveReaders { get; set; }
+        public bool WriterActive { get; set; }
+        public LinkedList<Waiter> Waiters { get; } = new();
+    }
+
+    private readonly record struct HeldKey(string Key, Entry Entry, bool IsReader);
+
+    private sealed class Scope(HeldKey[] acquired) : IDisposable
     {
         private int _released;
 
@@ -40,8 +76,7 @@ public static class LibraryMutationCoordinator
             // Reverse of acquisition order keeps the release symmetric with the sorted acquire.
             for (int i = acquired.Length - 1; i >= 0; i--)
             {
-                acquired[i].Entry.Semaphore.Release();
-                Return(acquired[i].Key, acquired[i].Entry);
+                ReleaseKey(acquired[i].Key, acquired[i].Entry, acquired[i].IsReader);
             }
         }
     }
@@ -61,6 +96,14 @@ public static class LibraryMutationCoordinator
     // Test/diagnostic signal so tests can await a queued waiter deterministically instead of
     // sleeping. Replaced under Sync whenever a gate entry's reference count changes.
     private static TaskCompletionSource _referencesChanged = CreateReferencesChangedSignal();
+
+    /// <summary>
+    ///     Test-only hook invoked on a granted waiter's continuation after it resumes and before the
+    ///     post-grant cancellation check, so a test can deterministically cancel a waiter that was
+    ///     granted while it was cancelling. Receives the gate key. Cleared in the test's finally;
+    ///     null in production.
+    /// </summary>
+    internal static Action<string>? WaiterGrantedResumedForTests { get; set; }
 
     // Monotonic per-gate-key mutation generations guarded by Sync. Kept separately from Gates so a
     // generation survives after the last holder releases a gate entry. Publishing a root set
@@ -150,9 +193,26 @@ public static class LibraryMutationCoordinator
     ///     Waits for exclusive use of every gate key in <paramref name="rootSet" />, releasing every
     ///     already-acquired key in reverse on cancellation or failure.
     /// </summary>
-    internal static async Task<LibraryArchiveMutationLease> AcquireAsync(
+    internal static Task<LibraryArchiveMutationLease> AcquireAsync(
         LibraryRootSet rootSet,
         CancellationToken cancellationToken = default
+    ) => AcquireManyAsync(rootSet, isReader: false, cancellationToken);
+
+    /// <summary>
+    ///     Waits for shared read use of every gate key in <paramref name="rootSet" />, releasing every
+    ///     already-acquired key in reverse on cancellation or failure. Concurrent readers may hold the
+    ///     same gate key together; writers wait for every reader and readers queue behind a waiting
+    ///     writer so a queued writer cannot be starved by later readers.
+    /// </summary>
+    internal static Task<LibraryArchiveMutationLease> AcquireReadAsync(
+        LibraryRootSet rootSet,
+        CancellationToken cancellationToken = default
+    ) => AcquireManyAsync(rootSet, isReader: true, cancellationToken);
+
+    private static async Task<LibraryArchiveMutationLease> AcquireManyAsync(
+        LibraryRootSet rootSet,
+        bool isReader,
+        CancellationToken cancellationToken
     )
     {
         ArgumentNullException.ThrowIfNull(rootSet);
@@ -163,27 +223,16 @@ public static class LibraryMutationCoordinator
             return new LibraryArchiveMutationLease(NoOpScope.Instance);
         }
 
-        var acquired = new List<(string Key, Entry Entry)>(keys.Count);
+        var acquired = new List<HeldKey>(keys.Count);
         try
         {
+            cancellationToken.ThrowIfCancellationRequested();
             foreach (string key in keys)
             {
-                Entry entry = Rent(key);
-                bool waited = false;
-                try
-                {
-                    await entry.Semaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
-                    waited = true;
-                }
-                finally
-                {
-                    if (!waited)
-                    {
-                        Return(key, entry);
-                    }
-                }
-
-                acquired.Add((key, entry));
+                cancellationToken.ThrowIfCancellationRequested();
+                Entry entry = await AcquireKeyAsync(key, isReader, cancellationToken)
+                    .ConfigureAwait(false);
+                acquired.Add(new HeldKey(key, entry, isReader));
             }
 
             return new LibraryArchiveMutationLease(new Scope(acquired.ToArray()));
@@ -197,7 +246,7 @@ public static class LibraryMutationCoordinator
 
     /// <summary>
     ///     Blocking variant of <see cref="AcquireAsync(LibraryRootSet, CancellationToken)" />. Its
-    ///     wait is bounded by other in-process mutations holding the same gate keys.
+    ///     wait is bounded by other in-process mutations/readers holding the same gate keys.
     /// </summary>
     internal static LibraryArchiveMutationLease Acquire(LibraryRootSet rootSet)
     {
@@ -209,23 +258,13 @@ public static class LibraryMutationCoordinator
             return new LibraryArchiveMutationLease(NoOpScope.Instance);
         }
 
-        var acquired = new List<(string Key, Entry Entry)>(keys.Count);
+        var acquired = new List<HeldKey>(keys.Count);
         try
         {
             foreach (string key in keys)
             {
-                Entry entry = Rent(key);
-                try
-                {
-                    entry.Semaphore.Wait();
-                }
-                catch
-                {
-                    Return(key, entry);
-                    throw;
-                }
-
-                acquired.Add((key, entry));
+                Entry entry = AcquireKey(key, isReader: false);
+                acquired.Add(new HeldKey(key, entry, false));
             }
 
             return new LibraryArchiveMutationLease(new Scope(acquired.ToArray()));
@@ -239,8 +278,8 @@ public static class LibraryMutationCoordinator
 
     /// <summary>
     ///     Non-blocking variant of <see cref="Acquire(LibraryRootSet)" />: attempts every gate key
-    ///     with <c>Wait(0)</c>. Returns null when any key is busy, after releasing every partially
-    ///     acquired key in reverse. An empty root set yields an empty lease.
+    ///     immediately. Returns null when any key is busy (including one with queued waiters), after
+    ///     releasing every partially acquired key in reverse. An empty root set yields an empty lease.
     /// </summary>
     internal static LibraryArchiveMutationLease? TryAcquire(LibraryRootSet rootSet)
     {
@@ -252,41 +291,224 @@ public static class LibraryMutationCoordinator
             return new LibraryArchiveMutationLease(NoOpScope.Instance);
         }
 
-        var acquired = new List<(string Key, Entry Entry)>(keys.Count);
+        var acquired = new List<HeldKey>(keys.Count);
         foreach (string key in keys)
         {
             Entry entry = Rent(key);
             bool taken;
-            try
+            lock (Sync)
             {
-                taken = entry.Semaphore.Wait(0);
-            }
-            catch
-            {
-                Return(key, entry);
-                ReleaseAcquired(acquired);
-                return null;
+                taken = CanGrantDirectLocked(entry, isReader: false);
+                if (taken)
+                {
+                    entry.WriterActive = true;
+                }
+                else
+                {
+                    ReturnLocked(key, entry);
+                }
             }
 
             if (!taken)
             {
-                Return(key, entry);
                 ReleaseAcquired(acquired);
                 return null;
             }
 
-            acquired.Add((key, entry));
+            acquired.Add(new HeldKey(key, entry, false));
         }
 
         return new LibraryArchiveMutationLease(new Scope(acquired.ToArray()));
     }
 
-    private static void ReleaseAcquired(List<(string Key, Entry Entry)> acquired)
+    private static async Task<Entry> AcquireKeyAsync(
+        string key,
+        bool isReader,
+        CancellationToken cancellationToken
+    )
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        Entry entry = Rent(key);
+        Waiter? waiter = null;
+        bool granted = false;
+        lock (Sync)
+        {
+            if (CanGrantDirectLocked(entry, isReader))
+            {
+                GrantLocked(entry, isReader);
+                granted = true;
+            }
+            else
+            {
+                waiter = new Waiter(
+                    key,
+                    entry,
+                    isReader ? WaiterKind.Reader : WaiterKind.Writer,
+                    cancellationToken
+                )
+                {
+                    State = WaiterState.Waiting,
+                };
+                waiter.Node = entry.Waiters.AddLast(waiter);
+            }
+        }
+
+        if (granted)
+        {
+            return entry;
+        }
+
+        // Cancellation removes the queued waiter under Sync and returns its reference; a grant
+        // that wins the race with cancellation is detected after awaiting and released below.
+        using CancellationTokenRegistration registration = cancellationToken.Register(
+            static state => CancelWaiter((Waiter)state!),
+            waiter,
+            useSynchronizationContext: false
+        );
+        await waiter!.Completion.Task.ConfigureAwait(false);
+        WaiterGrantedResumedForTests?.Invoke(key);
+
+        if (cancellationToken.IsCancellationRequested)
+        {
+            ReleaseKey(key, entry, isReader);
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+
+        return entry;
+    }
+
+    private static Entry AcquireKey(string key, bool isReader)
+    {
+        Entry entry = Rent(key);
+        Waiter waiter;
+        lock (Sync)
+        {
+            if (CanGrantDirectLocked(entry, isReader))
+            {
+                GrantLocked(entry, isReader);
+                return entry;
+            }
+
+            waiter = new Waiter(
+                key,
+                entry,
+                isReader ? WaiterKind.Reader : WaiterKind.Writer,
+                CancellationToken.None
+            )
+            {
+                State = WaiterState.Waiting,
+            };
+            waiter.Node = entry.Waiters.AddLast(waiter);
+        }
+
+        // Completion is completed synchronously by the releasing holder under Sync, so blocking
+        // here is context-free (matching the previous SemaphoreSlim.Wait behavior).
+        waiter.Completion.Task.GetAwaiter().GetResult();
+        return entry;
+    }
+
+    private static bool CanGrantDirectLocked(Entry entry, bool isReader) =>
+        !entry.WriterActive && entry.Waiters.Count == 0 && (isReader || entry.ActiveReaders == 0);
+
+    private static void GrantLocked(Entry entry, bool isReader)
+    {
+        if (isReader)
+        {
+            entry.ActiveReaders++;
+        }
+        else
+        {
+            entry.WriterActive = true;
+        }
+    }
+
+    private static void CancelWaiter(Waiter waiter)
+    {
+        bool removed = false;
+        lock (Sync)
+        {
+            if (waiter.State != WaiterState.Waiting)
+            {
+                return;
+            }
+
+            waiter.State = WaiterState.Cancelled;
+            if (waiter.Node is not null)
+            {
+                waiter.Entry.Waiters.Remove(waiter.Node);
+                waiter.Node = null;
+            }
+
+            removed = true;
+            PumpWaitersLocked(waiter.Entry);
+            ReturnLocked(waiter.Key, waiter.Entry);
+        }
+
+        if (removed)
+        {
+            waiter.Completion.TrySetCanceled(waiter.CancellationToken);
+        }
+    }
+
+    private static void ReleaseKey(string key, Entry entry, bool isReader)
+    {
+        lock (Sync)
+        {
+            if (isReader)
+            {
+                entry.ActiveReaders--;
+            }
+            else
+            {
+                entry.WriterActive = false;
+            }
+
+            PumpWaitersLocked(entry);
+            ReturnLocked(key, entry);
+        }
+    }
+
+    private static void PumpWaitersLocked(Entry entry)
+    {
+        while (entry.Waiters.First is not null)
+        {
+            Waiter next = entry.Waiters.First.Value;
+            if (next.Kind == WaiterKind.Writer)
+            {
+                if (entry.WriterActive || entry.ActiveReaders > 0)
+                {
+                    return;
+                }
+
+                entry.Waiters.RemoveFirst();
+                next.Node = null;
+                next.State = WaiterState.Granted;
+                entry.WriterActive = true;
+                next.Completion.TrySetResult(true);
+                return;
+            }
+
+            if (entry.WriterActive)
+            {
+                return;
+            }
+
+            // Readers ahead of a queued writer are granted as one batch; readers queued behind that
+            // writer stay queued until it is granted and released, so a queued writer is never
+            // overtaken by later readers.
+            entry.Waiters.RemoveFirst();
+            next.Node = null;
+            next.State = WaiterState.Granted;
+            entry.ActiveReaders++;
+            next.Completion.TrySetResult(true);
+        }
+    }
+
+    private static void ReleaseAcquired(List<HeldKey> acquired)
     {
         for (int i = acquired.Count - 1; i >= 0; i--)
         {
-            acquired[i].Entry.Semaphore.Release();
-            Return(acquired[i].Key, acquired[i].Entry);
+            ReleaseKey(acquired[i].Key, acquired[i].Entry, acquired[i].IsReader);
         }
     }
 
@@ -389,17 +611,14 @@ public static class LibraryMutationCoordinator
         }
     }
 
-    private static void Return(string key, Entry entry)
+    private static void ReturnLocked(string key, Entry entry)
     {
-        lock (Sync)
+        if (--entry.References == 0)
         {
-            if (--entry.References == 0)
-            {
-                Gates.Remove(key);
-            }
-
-            SignalReferencesChangedLocked();
+            Gates.Remove(key);
         }
+
+        SignalReferencesChangedLocked();
     }
 
     /// <summary>
