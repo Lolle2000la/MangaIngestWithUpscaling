@@ -397,6 +397,72 @@ public class MergeMoveDialogConcurrencyTests : BunitContext
         );
     }
 
+    [Fact]
+    public async Task MergeMangaDialog_DeclaresNonDismissibleDefaultOptions()
+    {
+        IRenderedComponent<MudDialogProvider> provider = Render<MudDialogProvider>();
+        IDialogService dialogs = Services.GetRequiredService<IDialogService>();
+        IDialogReference dialog = await dialogs.ShowAsync<MergeMangaDialog>(
+            null,
+            new DialogParameters<MergeMangaDialog>
+            {
+                {
+                    x => x.Mangas,
+                    new List<Manga> { CreateManga(1, "First"), CreateManga(2, "Second") }
+                },
+            }
+        );
+        provider.WaitForAssertion(() =>
+            Assert.NotEmpty(provider.FindComponents<MudSelect<Manga>>())
+        );
+
+        MudDialog mudDialog = provider.FindComponents<MudDialog>().Single().Instance;
+        Assert.NotNull(mudDialog.Options);
+        Assert.False(mudDialog.Options.BackdropClick ?? true);
+        Assert.False(mudDialog.Options.CloseOnEscapeKey ?? true);
+        Assert.False(mudDialog.Options.CloseButton ?? true);
+
+        await provider.InvokeAsync(() =>
+            provider
+                .FindAll("button")
+                .First(button => button.TextContent.Trim() == "Cancel")
+                .Click(new MouseEventArgs())
+        );
+        DialogResult? result = await dialog.Result.WaitAsync(
+            TimeSpan.FromSeconds(5),
+            CancellationToken.None
+        );
+        Assert.NotNull(result);
+        Assert.True(result.Canceled);
+    }
+
+    [Fact]
+    public async Task MoveMangasToLibraryDialog_DeclaresNonDismissibleDefaultOptions()
+    {
+        await SeedLibraryAsync();
+        IRenderedComponent<MudDialogProvider> provider = Render<MudDialogProvider>();
+        IDialogService dialogs = Services.GetRequiredService<IDialogService>();
+        IDialogReference dialog = await dialogs.ShowAsync<MoveMangasToLibraryDialog>(
+            null,
+            new DialogParameters<MoveMangasToLibraryDialog>
+            {
+                {
+                    x => x.Mangas,
+                    new List<Manga> { CreateManga(1, "First") }
+                },
+            }
+        );
+        provider.WaitForAssertion(() =>
+            Assert.NotEmpty(provider.FindComponents<MudSelect<Library>>())
+        );
+
+        MudDialog mudDialog = provider.FindComponents<MudDialog>().Single().Instance;
+        Assert.NotNull(mudDialog.Options);
+        Assert.False(mudDialog.Options.BackdropClick ?? true);
+        Assert.False(mudDialog.Options.CloseOnEscapeKey ?? true);
+        Assert.False(mudDialog.Options.CloseButton ?? true);
+    }
+
     protected override async ValueTask DisposeAsyncCore()
     {
         await Task.Run(DisposeCoreAsync).ConfigureAwait(false);

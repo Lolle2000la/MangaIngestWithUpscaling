@@ -351,6 +351,72 @@ public class EditMangaConcurrencyTests : BunitContext
         Assert.Empty(persisted.OtherTitles);
     }
 
+    [Fact]
+    public async Task EditManga_Save_WhenRenameReturnsCancelled_RestoresRemovedAlternativeTitleAndLeavesContextClean()
+    {
+        await SeedMangaAsync("Old Title", "Remove Me");
+
+        _metadataChanger
+            .ChangeMangaTitle(
+                Arg.Any<Manga>(),
+                Arg.Any<string>(),
+                Arg.Any<bool>(),
+                Arg.Any<CancellationToken>(),
+                Arg.Any<IProgress<MangaRenameProgress>>()
+            )
+            .Returns(call => Task.FromResult(RenameResult.Cancelled));
+
+        IRenderedComponent<EditManga> component = RenderEditManga();
+        await SetPrimaryTitleAsync(component, "New Title");
+        await OpenAlternativeTitlesTabAsync(component);
+        await RemoveAlternativeTitleAsync(component, "Remove Me");
+        component.WaitForAssertion(
+            () => Assert.DoesNotContain("Remove Me", component.Markup),
+            TimeSpan.FromSeconds(10)
+        );
+
+        await InvokeSaveAndAwaitAsync(component);
+
+        component.WaitForAssertion(
+            () => _snackbar.Received(1).Add("Failed to change manga title.", Severity.Error),
+            TimeSpan.FromSeconds(10)
+        );
+        _ = _metadataChanger
+            .Received(1)
+            .ChangeMangaTitle(
+                Arg.Any<Manga>(),
+                "New Title",
+                Arg.Any<bool>(),
+                Arg.Any<CancellationToken>(),
+                Arg.Any<IProgress<MangaRenameProgress>>()
+            );
+
+        Manga trackedManga = _dbContext.MangaSeries.Local.Single(m => m.Id == 1);
+        Assert.Equal("Old Title", trackedManga.PrimaryTitle);
+        MangaAlternativeTitle restored = Assert.Single(trackedManga.OtherTitles, title =>
+            title.Title == "Remove Me"
+        );
+        Assert.Equal(EntityState.Unchanged, _dbContext.Entry(restored).State);
+        Assert.Equal(EntityState.Unchanged, _dbContext.Entry(trackedManga).State);
+        Assert.DoesNotContain(_dbContext.ChangeTracker.Entries<MangaAlternativeTitle>(), entry =>
+            entry.State != EntityState.Unchanged
+        );
+        Assert.DoesNotContain(_dbContext.ChangeTracker.Entries(), entry =>
+            entry.State == EntityState.Added
+            || entry.State == EntityState.Deleted
+            || entry.State == EntityState.Modified
+        );
+        Assert.False(_dbContext.ChangeTracker.HasChanges());
+
+        await using ApplicationDbContext verify = _testDb.CreateContext();
+        Manga persisted = await verify
+            .MangaSeries.AsNoTracking()
+            .Include(m => m.OtherTitles)
+            .SingleAsync(m => m.Id == 1, CancellationToken.None);
+        Assert.Equal("Old Title", persisted.PrimaryTitle);
+        Assert.Equal(["Remove Me"], persisted.OtherTitles.Select(t => t.Title).ToArray());
+    }
+
     protected override async ValueTask DisposeAsyncCore()
     {
         await Task.Run(DisposeCoreAsync).ConfigureAwait(false);

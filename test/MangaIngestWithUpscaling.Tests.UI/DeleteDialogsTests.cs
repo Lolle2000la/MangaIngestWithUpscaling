@@ -971,6 +971,42 @@ public class DeleteDialogsTests : BunitContext
         Assert.False(_dbContext.ChangeTracker.HasChanges());
     }
 
+    [Fact]
+    public async Task DeleteMangasDialog_DeclaresNonDismissibleDefaultOptionsAndCancelStillCloses()
+    {
+        Library library = CreateLibrary();
+        Manga manga = CreateManga(library);
+
+        IRenderedComponent<MudDialogProvider> provider = Render<MudDialogProvider>();
+        IDialogService dialogs = Services.GetRequiredService<IDialogService>();
+        IDialogReference dialog = await dialogs.ShowAsync<DeleteMangasDialog>(
+            null,
+            new DialogParameters<DeleteMangasDialog> { { x => x.Mangas, new[] { manga } } }
+        );
+        provider.WaitForAssertion(() =>
+            Assert.Equal(2, provider.FindComponents<MudCheckBox<bool>>().Count)
+        );
+
+        MudDialog mudDialog = provider.FindComponents<MudDialog>().Single().Instance;
+        Assert.NotNull(mudDialog.Options);
+        Assert.False(mudDialog.Options.BackdropClick ?? true);
+        Assert.False(mudDialog.Options.CloseOnEscapeKey ?? true);
+        Assert.False(mudDialog.Options.CloseButton ?? true);
+
+        await provider.InvokeAsync(() =>
+            provider
+                .FindAll("button")
+                .First(button => button.TextContent.Trim() == "Cancel")
+                .Click(new MouseEventArgs())
+        );
+        DialogResult? result = await dialog.Result.WaitAsync(
+            TimeSpan.FromSeconds(5),
+            CancellationToken.None
+        );
+        Assert.NotNull(result);
+        Assert.True(result.Canceled);
+    }
+
     protected override async ValueTask DisposeAsyncCore()
     {
         // Run the whole teardown on the thread pool: bUnit's service-provider disposal (which

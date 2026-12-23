@@ -8,7 +8,7 @@
 @inject ISnackbar Snackbar
 @inject ILogger<MergeMangaDialog> Logger
 
-<MudDialog>
+<MudDialog Options="NonDismissibleOptions">
     <DialogContent>
         <MudStack>
             <MudText>@(Mangas.Count > 1 ? Loc["Title_Multiple", Mangas.Count] :
@@ -30,6 +30,16 @@
 
 @code {
     [CascadingParameter] private IMudDialogInstance MudDialog { get; set; } = default!;
+    // Default options so direct callers cannot dismiss the dialog while a mutation is in flight.
+    private static DialogOptions NonDismissibleOptions =>
+        new()
+        {
+            BackdropClick = false,
+            CloseOnEscapeKey = false,
+            CloseButton = false,
+        };
+
+
 
     [Parameter] public required List<Manga> Mangas { get; set; }
 
