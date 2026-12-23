@@ -797,21 +797,133 @@ public class MangaLibraryMoverTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
-    public async Task MoveMangaAsync_WhenInitialSnapshotIsStale_RefusesBeforeAnyDirectoryOrFileChange()
+    public async Task MoveMangaAsync_WhenMutationAdvancesDuringPlanningIndexLoad_RetriesUnderHeldGateAndMoves()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         await using TestDatabase database = TestDatabaseFactory.Create();
         Library sourceLibrary = CreateTestLibrary("Stale Source");
         Library targetLibrary = CreateTestLibrary("Stale Target");
+        string?[] roots =
+        [
+            sourceLibrary.NotUpscaledLibraryPath,
+            sourceLibrary.UpscaledLibraryPath,
+            targetLibrary.NotUpscaledLibraryPath,
+            targetLibrary.UpscaledLibraryPath,
+        ];
+        bool competingBatchBlocked = false;
         var interceptor = new MutationGateTestSupport.LibraryVersionBumpInterceptor(
             () =>
+            {
+                LibraryMutationBatch? competing = LibraryArchiveMutationGate.TryAcquireBatch(roots);
+                competingBatchBlocked = competing is null;
+                competing?.Dispose();
                 LibraryArchiveMutationGate.MarkLibraryMutated([
                     sourceLibrary.NotUpscaledLibraryPath,
                     sourceLibrary.UpscaledLibraryPath,
-                ]),
+                ]);
+            },
             command =>
                 command.CommandText.Contains("MangaSeries", StringComparison.OrdinalIgnoreCase)
         );
+        await using ApplicationDbContext db = MutationGateTestSupport.CreateContextWithInterceptor(
+            database,
+            interceptor
+        );
+        await db.Database.EnsureCreatedAsync(ct);
+        Manga manga = CreateTestManga(sourceLibrary, "Test Manga");
+        Chapter chapter = CreateTestChapter(manga, "chapter1.cbz");
+        manga.Chapters.Add(chapter);
+        db.Libraries.AddRange(sourceLibrary, targetLibrary);
+        db.MangaSeries.Add(manga);
+        await db.SaveChangesAsync(ct);
+
+        string sourcePath = Path.Combine(
+            sourceLibrary.NotUpscaledLibraryPath,
+            chapter.RelativePath
+        );
+        Directory.CreateDirectory(Path.GetDirectoryName(sourcePath)!);
+        await File.WriteAllTextAsync(sourcePath, "chapter-content", ct);
+        string targetPath = Path.Combine(
+            targetLibrary.NotUpscaledLibraryPath,
+            ChapterArchivePath.Relative("Test Manga", chapter.FileName)
+        );
+        var mover = new MangaLibraryMover(
+            Substitute.For<ILogger<MangaLibraryMover>>(),
+            db,
+            Substitute.For<ITaskQueue>(),
+            new GenericFileSystem()
+        );
+        long beforeSourceNot = MutationGateTestSupport.Version(
+            sourceLibrary.NotUpscaledLibraryPath
+        );
+        long beforeSourceUpscaled = MutationGateTestSupport.Version(
+            sourceLibrary.UpscaledLibraryPath
+        );
+
+        interceptor.Enabled = true;
+        await mover.MoveMangaAsync(manga, targetLibrary, ct);
+
+        Assert.Equal(1, interceptor.TriggerCount);
+        Assert.True(
+            competingBatchBlocked,
+            "the planning index load must run while holding the library mutation gate so a concurrent gated mutation cannot acquire it"
+        );
+        Assert.Equal(targetLibrary.Id, manga.LibraryId);
+        Assert.Equal(Path.Combine("Test Manga", "chapter1.cbz"), chapter.RelativePath);
+        Assert.False(File.Exists(sourcePath));
+        Assert.True(File.Exists(targetPath));
+        Assert.True(
+            MutationGateTestSupport.Version(sourceLibrary.NotUpscaledLibraryPath) > beforeSourceNot
+        );
+        Assert.True(
+            MutationGateTestSupport.Version(sourceLibrary.UpscaledLibraryPath)
+                > beforeSourceUpscaled
+        );
+        await using ApplicationDbContext verify = await database.CreateContextAsync(ct);
+        Chapter stored = await verify.Chapters.SingleAsync(c => c.Id == chapter.Id, ct);
+        Assert.Equal(Path.Combine("Test Manga", "chapter1.cbz"), stored.RelativePath);
+        Assert.Equal(
+            targetLibrary.Id,
+            await verify
+                .MangaSeries.Where(m => m.Id == manga.Id)
+                .Select(m => m.LibraryId)
+                .SingleAsync(ct)
+        );
+        Assert.False(LibraryArchiveMutationGate.IsTracked(sourceLibrary.NotUpscaledLibraryPath));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(sourceLibrary.UpscaledLibraryPath));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(targetLibrary.NotUpscaledLibraryPath));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(targetLibrary.UpscaledLibraryPath));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task MoveMangaAsync_WhenEveryPlanningIndexLoadAdvancesMutation_FailsClosedWithoutMovesOrDirectories()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using TestDatabase database = TestDatabaseFactory.Create();
+        Library sourceLibrary = CreateTestLibrary("Advancing Source");
+        Library targetLibrary = CreateTestLibrary("Advancing Target");
+        string?[] sourceRoots =
+        [
+            sourceLibrary.NotUpscaledLibraryPath,
+            sourceLibrary.UpscaledLibraryPath,
+        ];
+        string?[] roots =
+        [
+            sourceLibrary.NotUpscaledLibraryPath,
+            sourceLibrary.UpscaledLibraryPath,
+            targetLibrary.NotUpscaledLibraryPath,
+            targetLibrary.UpscaledLibraryPath,
+        ];
+        bool competingBatchBlocked = true;
+        var interceptor = new IndexLoadCountInterceptor(() =>
+        {
+            LibraryMutationBatch? competing = LibraryArchiveMutationGate.TryAcquireBatch(roots);
+            competingBatchBlocked &= competing is null;
+            competing?.Dispose();
+            LibraryArchiveMutationGate.MarkLibraryMutated(sourceRoots);
+        });
+        interceptor.Enabled = false;
         await using ApplicationDbContext db = MutationGateTestSupport.CreateContextWithInterceptor(
             database,
             interceptor
@@ -850,26 +962,46 @@ public class MangaLibraryMoverTests : IAsyncDisposable
         long beforeSourceUpscaled = MutationGateTestSupport.Version(
             sourceLibrary.UpscaledLibraryPath
         );
+        long beforeTargetNot = MutationGateTestSupport.Version(
+            targetLibrary.NotUpscaledLibraryPath
+        );
+        long beforeTargetUpscaled = MutationGateTestSupport.Version(
+            targetLibrary.UpscaledLibraryPath
+        );
 
         interceptor.Enabled = true;
         await mover.MoveMangaAsync(manga, targetLibrary, ct);
 
-        Assert.True(interceptor.TriggerCount >= 1);
+        Assert.Equal(OriginalArchiveProtectionPreflight.MaxLoadAttempts, interceptor.Count);
+        Assert.True(
+            competingBatchBlocked,
+            "every planning index load retry must run while holding the library mutation gate"
+        );
         Assert.Equal(sourceLibrary.Id, manga.LibraryId);
         Assert.Equal(Path.Combine("Test Manga", "chapter1.cbz"), chapter.RelativePath);
         Assert.True(File.Exists(sourcePath));
         Assert.False(Directory.Exists(targetSeriesDirectory));
         Assert.False(Directory.Exists(targetUpscaledSeriesDirectory));
         Assert.Equal(
-            beforeSourceNot + 1,
+            beforeSourceNot + OriginalArchiveProtectionPreflight.MaxLoadAttempts,
             MutationGateTestSupport.Version(sourceLibrary.NotUpscaledLibraryPath)
         );
         Assert.Equal(
-            beforeSourceUpscaled + 1,
+            beforeSourceUpscaled + OriginalArchiveProtectionPreflight.MaxLoadAttempts,
             MutationGateTestSupport.Version(sourceLibrary.UpscaledLibraryPath)
         );
+        Assert.Equal(
+            beforeTargetNot,
+            MutationGateTestSupport.Version(targetLibrary.NotUpscaledLibraryPath)
+        );
+        Assert.Equal(
+            beforeTargetUpscaled,
+            MutationGateTestSupport.Version(targetLibrary.UpscaledLibraryPath)
+        );
         Assert.False(LibraryArchiveMutationGate.IsTracked(sourceLibrary.NotUpscaledLibraryPath));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(sourceLibrary.UpscaledLibraryPath));
         Assert.False(LibraryArchiveMutationGate.IsTracked(targetLibrary.NotUpscaledLibraryPath));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(targetLibrary.UpscaledLibraryPath));
     }
 
     [Fact]
@@ -1500,11 +1632,14 @@ public class MangaLibraryMoverTests : IAsyncDisposable
     ///     through reader interception, so their text can mention both tables without being
     ///     an index load.
     /// </summary>
-    private sealed class IndexLoadCountInterceptor : DbCommandInterceptor
+    private sealed class IndexLoadCountInterceptor(Action? onIndexLoad = null)
+        : DbCommandInterceptor
     {
         private int _count;
 
         public int Count => Volatile.Read(ref _count);
+
+        public bool Enabled { get; set; } = true;
 
         public override ValueTask<DbDataReader> ReaderExecutedAsync(
             DbCommand command,
@@ -1529,6 +1664,11 @@ public class MangaLibraryMoverTests : IAsyncDisposable
 
         private void CountIndexLoad(DbCommand command)
         {
+            if (!Enabled)
+            {
+                return;
+            }
+
             string text = command.CommandText;
             if (
                 text.AsSpan().TrimStart().StartsWith("SELECT", StringComparison.OrdinalIgnoreCase)
@@ -1538,6 +1678,7 @@ public class MangaLibraryMoverTests : IAsyncDisposable
             )
             {
                 Interlocked.Increment(ref _count);
+                onIndexLoad?.Invoke();
             }
         }
     }

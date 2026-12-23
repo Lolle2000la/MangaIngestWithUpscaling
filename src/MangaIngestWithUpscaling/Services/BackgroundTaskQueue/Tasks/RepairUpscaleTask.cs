@@ -133,26 +133,52 @@ public class RepairUpscaleTask : BaseTask, IChapterTask
             throw new InvalidOperationException(message);
         }
 
-        OriginalArchiveIndex protectedOriginals = await OriginalArchiveIndex.LoadForLibraryAsync(
-            dbContext,
-            chapter.Manga!.Library,
-            cancellationToken
-        );
-        ArchiveDecision sourceProtection = protectedOriginals.Evaluate(
-            currentStoragePath,
-            chapter.Id,
-            operationTargetsOwnOriginal: true,
-            logger
-        );
-        ArchiveDecision targetProtection =
-            sourceProtection.Action == ArchiveMutationDecision.Proceed
-                ? protectedOriginals.Evaluate(
-                    upscaleTargetPath,
-                    chapter.Id,
-                    operationTargetsOwnOriginal: false,
-                    logger
+        // Load and evaluate the preflight protection index under the held library mutation gate so a
+        // completed mutation cannot stale it between capture and evaluation; the read-only session is
+        // disposed before page analysis and inference, and MergeRepairResults re-validates/reloads
+        // the passed snapshot under its own gate.
+        OriginalArchiveIndex? protectedOriginals = null;
+        ArchiveDecision sourceProtection;
+        ArchiveDecision targetProtection;
+        await using (
+            LibraryMutationSession? protectionSession =
+                await OriginalArchiveProtectionPreflight.TryAcquireAsync(
+                    dbContext,
+                    chapter.Manga!.Library,
+                    logger,
+                    cancellationToken
                 )
-                : sourceProtection;
+        )
+        {
+            if (protectionSession is null)
+            {
+                sourceProtection = new ArchiveDecision(
+                    ArchiveMutationDecision.Refuse,
+                    OriginalArchiveProtectionPreflight.SessionUnavailableRefusalReason
+                );
+                targetProtection = sourceProtection;
+            }
+            else
+            {
+                protectedOriginals = protectionSession.Index;
+                sourceProtection = protectedOriginals.Evaluate(
+                    currentStoragePath,
+                    chapter.Id,
+                    operationTargetsOwnOriginal: true,
+                    logger
+                );
+                targetProtection =
+                    sourceProtection.Action == ArchiveMutationDecision.Proceed
+                        ? protectedOriginals.Evaluate(
+                            upscaleTargetPath,
+                            chapter.Id,
+                            operationTargetsOwnOriginal: false,
+                            logger
+                        )
+                        : sourceProtection;
+            }
+        }
+
         if (
             sourceProtection.Action != ArchiveMutationDecision.Proceed
             || targetProtection.Action != ArchiveMutationDecision.Proceed
@@ -241,7 +267,7 @@ public class RepairUpscaleTask : BaseTask, IChapterTask
                 differences,
                 logger,
                 cancellationToken,
-                protectedOriginals,
+                protectedOriginals!,
                 chapter.Id,
                 libraryRoots,
                 freshOriginalsLoader

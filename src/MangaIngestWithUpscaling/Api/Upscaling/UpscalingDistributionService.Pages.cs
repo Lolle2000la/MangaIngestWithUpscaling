@@ -1508,17 +1508,40 @@ public partial class UpscalingDistributionService
             return;
         }
 
-        OriginalArchiveIndex protectedOriginals = await OriginalArchiveIndex.LoadForLibraryAsync(
-            dbContext,
-            library,
-            CancellationToken.None
-        );
-        ArchiveDecision destinationProtection = protectedOriginals.Evaluate(
-            destination,
-            chapter.Id,
-            operationTargetsOwnOriginal: false,
-            _logger
-        );
+        // Load and evaluate the destination protection under the held library mutation gate so a
+        // completed mutation cannot stale the index between capture and evaluation; the read-only
+        // session is disposed before the staging batch or any chapter gate is acquired.
+        OriginalArchiveIndex? protectedOriginals = null;
+        ArchiveDecision destinationProtection;
+        await using (
+            LibraryMutationSession? protectionSession =
+                await OriginalArchiveProtectionPreflight.TryAcquireAsync(
+                    dbContext,
+                    library,
+                    _logger,
+                    CancellationToken.None
+                )
+        )
+        {
+            if (protectionSession is null)
+            {
+                destinationProtection = new ArchiveDecision(
+                    ArchiveMutationDecision.Refuse,
+                    OriginalArchiveProtectionPreflight.SessionUnavailableRefusalReason
+                );
+            }
+            else
+            {
+                protectedOriginals = protectionSession.Index;
+                destinationProtection = protectedOriginals.Evaluate(
+                    destination,
+                    chapter.Id,
+                    operationTargetsOwnOriginal: false,
+                    _logger
+                );
+            }
+        }
+
         if (destinationProtection.Action != ArchiveMutationDecision.Proceed)
         {
             string message =
@@ -1658,7 +1681,7 @@ public partial class UpscalingDistributionService
                 replacement.TempPath,
                 destination,
                 library.UpscaledLibraryPath!,
-                protectedOriginals,
+                protectedOriginals!,
                 chapter.Id,
                 ClassifyExistingTargetAsync,
                 FreshOriginalsLoader: token =>
@@ -1752,7 +1775,7 @@ public partial class UpscalingDistributionService
                             ReloadChapterContextAsync,
                             CancellationToken.None,
                             ownedSeriesTitles,
-                            protectedOriginals,
+                            protectedOriginals!,
                             token =>
                                 OriginalArchiveIndex.LoadForLibraryAsync(
                                     dbContext,
@@ -2378,17 +2401,38 @@ public partial class UpscalingDistributionService
         }
 
         string destination = repairState.UpscaledMissingPagesCbzPath;
-        OriginalArchiveIndex protectedOriginals = await OriginalArchiveIndex.LoadForLibraryAsync(
-            dbContext,
-            library,
-            CancellationToken.None
-        );
-        ArchiveDecision destinationProtection = protectedOriginals.Evaluate(
-            destination,
-            chapter.Id,
-            operationTargetsOwnOriginal: false,
-            _logger
-        );
+        // Load and evaluate the destination protection under the held library mutation gate so a
+        // completed mutation cannot stale the index between capture and evaluation; the read-only
+        // session is disposed before temp creation or any chapter gate is acquired.
+        ArchiveDecision destinationProtection;
+        await using (
+            LibraryMutationSession? protectionSession =
+                await OriginalArchiveProtectionPreflight.TryAcquireAsync(
+                    dbContext,
+                    library,
+                    _logger,
+                    CancellationToken.None
+                )
+        )
+        {
+            if (protectionSession is null)
+            {
+                destinationProtection = new ArchiveDecision(
+                    ArchiveMutationDecision.Refuse,
+                    OriginalArchiveProtectionPreflight.SessionUnavailableRefusalReason
+                );
+            }
+            else
+            {
+                destinationProtection = protectionSession.Index.Evaluate(
+                    destination,
+                    chapter.Id,
+                    operationTargetsOwnOriginal: false,
+                    _logger
+                );
+            }
+        }
+
         if (destinationProtection.Action != ArchiveMutationDecision.Proceed)
         {
             string message =

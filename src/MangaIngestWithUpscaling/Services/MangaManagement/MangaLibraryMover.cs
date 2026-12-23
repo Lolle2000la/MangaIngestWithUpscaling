@@ -199,53 +199,6 @@ public class MangaLibraryMover(
             return;
         }
 
-        OriginalArchiveIndex sourceOriginals = await OriginalArchiveIndex.LoadForLibraryAsync(
-            dbContext,
-            oldLibrary,
-            cancellationToken
-        );
-        OriginalArchiveIndex targetOriginals = await OriginalArchiveIndex.LoadForLibraryAsync(
-            dbContext,
-            targetLibrary,
-            cancellationToken
-        );
-        if (
-            !sourceOriginals.IsComplete
-            || !targetOriginals.IsComplete
-            || sourceOriginals.IsStale
-            || targetOriginals.IsStale
-        )
-        {
-            logger.LogError(
-                "Refusing to move manga {MangaId} ({PrimaryTitle}) from library {SourceLibraryId} to library {TargetLibraryId}: the original archive index is incomplete (source: {SourceReason}, target: {TargetReason}). No files or database rows were changed.",
-                manga.Id,
-                manga.PrimaryTitle,
-                oldLibrary.Id,
-                targetLibrary.Id,
-                sourceOriginals.FailureReason ?? "none",
-                targetOriginals.FailureReason ?? "none"
-            );
-            return;
-        }
-
-        // Seed the operation-scoped workspace with independent clones of the validated preflight
-        // snapshots. The boundary invalidates the protected-parameter instances it is handed after
-        // every move, so the stored snapshots must not share identity with them; the clones keep
-        // the same version baseline while surviving the boundary's invalidation.
-        const string sourceOriginalsSlot = "mover-source-originals";
-        const string targetOriginalsSlot = "mover-target-originals";
-        var indexWorkspace = new LibraryIndexWorkspace();
-        indexWorkspace.Seed(
-            sourceOriginalsSlot,
-            LibraryRootSet.Create(LibraryMutationValidation.ConfiguredRoots(oldLibrary)),
-            sourceOriginals.Clone()
-        );
-        indexWorkspace.Seed(
-            targetOriginalsSlot,
-            LibraryRootSet.Create(LibraryMutationValidation.ConfiguredRoots(targetLibrary)),
-            targetOriginals.Clone()
-        );
-
         // Let's get all the target paths we need and ensure they exist.
         // This is where we will move the chapters to.
         var targetNotUpscaledLibraryPath = ChapterArchivePath.SeriesDirectory(
@@ -261,10 +214,13 @@ public class MangaLibraryMover(
                     manga.PrimaryTitle
                 );
 
-        // Pre-flight: validate every original move path and protected-original identity before any
-        // file or database mutation. A source must be the chapter's own original in the source
-        // library and the target must be distinct from every original in the target library; an
-        // existing target is never overwritten.
+        const string sourceOriginalsSlot = "mover-source-originals";
+        const string targetOriginalsSlot = "mover-target-originals";
+        var indexWorkspace = new LibraryIndexWorkspace();
+
+        // Pre-flight: resolve every chapter path and probe source/target existence before taking
+        // the exclusive library mutation gate. These checks read only filesystem metadata, so the
+        // planning gate is held only across the index loads and pure protection evaluations.
         var movePlan = new List<ChapterMovePlan>();
         foreach (var chapter in freshChapters)
         {
@@ -308,42 +264,6 @@ public class MangaLibraryMover(
                 return;
             }
 
-            ArchiveDecision sourceDecision = sourceOriginals.Evaluate(
-                sourcePath,
-                chapter.Id,
-                operationTargetsOwnOriginal: true,
-                logger
-            );
-            if (sourceDecision.Action != ArchiveMutationDecision.Proceed)
-            {
-                logger.LogError(
-                    "Refusing to move chapter {FileName} ({ChapterId}) from {SourcePath}: {Reason}. No files or database rows were changed.",
-                    chapter.FileName,
-                    chapter.Id,
-                    sourcePath,
-                    sourceDecision.Reason
-                );
-                return;
-            }
-
-            ArchiveDecision targetDecision = targetOriginals.Evaluate(
-                targetPath,
-                chapter.Id,
-                operationTargetsOwnOriginal: false,
-                logger
-            );
-            if (targetDecision.Action != ArchiveMutationDecision.Proceed)
-            {
-                logger.LogError(
-                    "Refusing to move chapter {FileName} ({ChapterId}) to {TargetPath}: {Reason}. No files or database rows were changed.",
-                    chapter.FileName,
-                    chapter.Id,
-                    targetPath,
-                    targetDecision.Reason
-                );
-                return;
-            }
-
             if (File.Exists(targetPath) || fileSystem.FileExists(targetPath))
             {
                 logger.LogError(
@@ -365,6 +285,130 @@ public class MangaLibraryMover(
             }
 
             movePlan.Add(new ChapterMovePlan(chapter, sourcePath, targetPath, targetRelativePath));
+        }
+
+        // One planning batch covers the union of both libraries' configured roots so a completed
+        // library-wide mutation cannot stale either validated index between loading and the
+        // planning evaluations; it is released before the target-directory session or any
+        // boundary move acquires its own gate.
+        string?[] planningRoots = LibraryMutationValidation
+            .ConfiguredRoots(oldLibrary)
+            .Concat(LibraryMutationValidation.ConfiguredRoots(targetLibrary))
+            .Where(root => !string.IsNullOrWhiteSpace(root))
+            .Select(root => root!)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+
+        OriginalArchiveIndex? sourceOriginals = null;
+        OriginalArchiveIndex? targetOriginals = null;
+        LibraryMutationBatch planningBatch = await LibraryArchiveMutationGate.AcquireBatchAsync(
+            planningRoots,
+            cancellationToken
+        );
+        try
+        {
+            sourceOriginals =
+                await OriginalArchiveProtectionPreflight.TryLoadValidatedUnderHeldBatchAsync(
+                    dbContext,
+                    oldLibrary,
+                    planningBatch,
+                    logger,
+                    cancellationToken
+                );
+            targetOriginals = sourceOriginals is null
+                ? null
+                : await OriginalArchiveProtectionPreflight.TryLoadValidatedUnderHeldBatchAsync(
+                    dbContext,
+                    targetLibrary,
+                    planningBatch,
+                    logger,
+                    cancellationToken
+                );
+            if (sourceOriginals is null || targetOriginals is null)
+            {
+                logger.LogError(
+                    "Refusing to move manga {MangaId} ({PrimaryTitle}) from library {SourceLibraryId} to library {TargetLibraryId}: the original archive index is incomplete or could not be validated (source: {SourceReason}, target: {TargetReason}). No files or database rows were changed.",
+                    manga.Id,
+                    manga.PrimaryTitle,
+                    oldLibrary.Id,
+                    targetLibrary.Id,
+                    sourceOriginals is null
+                        ? OriginalArchiveProtectionPreflight.SessionUnavailableRefusalReason
+                        : "current",
+                    targetOriginals is null
+                        ? OriginalArchiveProtectionPreflight.SessionUnavailableRefusalReason
+                        : "current"
+                );
+                return;
+            }
+
+            // Seed the operation-scoped workspace with independent clones of the validated
+            // preflight snapshots. The boundary invalidates the protected-parameter instances it
+            // is handed after every move, so the stored snapshots must not share identity with
+            // them; the clones keep the same version baseline while surviving the boundary's
+            // invalidation.
+            indexWorkspace.Seed(
+                sourceOriginalsSlot,
+                LibraryRootSet.Create(LibraryMutationValidation.ConfiguredRoots(oldLibrary)),
+                sourceOriginals.Clone()
+            );
+            indexWorkspace.Seed(
+                targetOriginalsSlot,
+                LibraryRootSet.Create(LibraryMutationValidation.ConfiguredRoots(targetLibrary)),
+                targetOriginals.Clone()
+            );
+
+            // Pre-flight: validate every original move path and protected-original identity before
+            // any file or database mutation. A source must be the chapter's own original in the
+            // source library and the target must be distinct from every original in the target
+            // library; an existing target is never overwritten.
+            foreach (ChapterMovePlan plan in movePlan)
+            {
+                ArchiveDecision sourceDecision = sourceOriginals.Evaluate(
+                    plan.SourcePath,
+                    plan.Chapter.Id,
+                    operationTargetsOwnOriginal: true,
+                    logger
+                );
+                if (sourceDecision.Action != ArchiveMutationDecision.Proceed)
+                {
+                    logger.LogError(
+                        "Refusing to move chapter {FileName} ({ChapterId}) from {SourcePath}: {Reason}. No files or database rows were changed.",
+                        plan.Chapter.FileName,
+                        plan.Chapter.Id,
+                        plan.SourcePath,
+                        sourceDecision.Reason
+                    );
+                    return;
+                }
+
+                ArchiveDecision targetDecision = targetOriginals.Evaluate(
+                    plan.TargetPath,
+                    plan.Chapter.Id,
+                    operationTargetsOwnOriginal: false,
+                    logger
+                );
+                if (targetDecision.Action != ArchiveMutationDecision.Proceed)
+                {
+                    logger.LogError(
+                        "Refusing to move chapter {FileName} ({ChapterId}) to {TargetPath}: {Reason}. No files or database rows were changed.",
+                        plan.Chapter.FileName,
+                        plan.Chapter.Id,
+                        plan.TargetPath,
+                        targetDecision.Reason
+                    );
+                    return;
+                }
+            }
+        }
+        finally
+        {
+            planningBatch.Dispose();
+        }
+
+        if (sourceOriginals is null || targetOriginals is null)
+        {
+            return;
         }
 
         // Create the target series directories under the target library's mutation gate only after
