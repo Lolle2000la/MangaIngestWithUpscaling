@@ -111,13 +111,21 @@ internal static class OriginalArchiveProtectionPreflight
     ///     Evaluates a read-only preflight against the protected original archive index of one
     ///     library. On each bounded attempt the library is resolved, a complete versioned index is
     ///     loaded (or a reusable current exact-root snapshot is reused on the first attempt),
-    ///     pre-validated outside any gate, the caller's evaluation runs outside any gate, and the
-    ///     index is post-validated while a brief shared read lease is held. Only a stale-mutation
-    ///     refusal is retried; every other failure returns the canonical validation reason.
+    ///     pre-validated outside any gate, the library is resolved a second time so the tracked rows
+    ///     cover the same state as the loaded index/stamp, the caller's evaluation runs outside any
+    ///     gate, and the index is post-validated while a brief shared read lease is held. Only a
+    ///     stale-mutation or post-load re-resolution mismatch is retried; every other failure returns
+    ///     the canonical validation reason.
     /// </summary>
     /// <param name="resolveLibraryAsync">
     ///     Reloads the current library (and the chapter/manga rows the caller tracks) from the
-    ///     database on every attempt; returning null fails closed as unavailable.
+    ///     database. It is invoked twice per attempt and must be idempotent and read-only: once
+    ///     before the index load and once after the index load before evaluation, so a mutation
+    ///     committed between the first refresh and the index stamp capture cannot leave tracked rows
+    ///     stale while the loaded index/stamp already observes it. Returning null on either call
+    ///     fails closed as unavailable; a changed library id or configured-root set on the second
+    ///     call invalidates the index and retries bounded, failing closed with the canonical stale
+    ///     reason.
     /// </param>
     /// <param name="evaluateAsync">
     ///     Evaluates source/target protection decisions against the freshly loaded index and the
@@ -214,6 +222,60 @@ internal static class OriginalArchiveProtectionPreflight
                 );
             }
 
+            // Resolve the current library/rows again after the index load: a mutation committed
+            // between the first resolve and the stamp capture leaves tracked rows stale while the
+            // loaded index/stamp already reflects it, so evaluation must only run once both observe
+            // the same state. A changed library id or root set means the loaded index no longer
+            // matches the current library and is retried bounded, failing closed as stale.
+            Library? refreshedLibrary = await resolveLibraryAsync(cancellationToken)
+                .ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (refreshedLibrary is null)
+            {
+                index.Invalidate();
+                logger.LogWarning(
+                    "Refusing the protected original archive index for library {LibraryId} because the library could not be re-resolved after the preflight index was loaded.",
+                    library.Id
+                );
+                return OriginalArchivePreflightEvaluation<T>.Failure(
+                    SessionUnavailableRefusalReason
+                );
+            }
+
+            string?[] refreshedRoots = LibraryMutationValidation.ConfiguredRoots(refreshedLibrary);
+            LibraryRootSet refreshedRequiredRoots = LibraryRootSet.Create(refreshedRoots);
+            if (refreshedLibrary.Id != library.Id || !refreshedRequiredRoots.Equals(requiredRoots))
+            {
+                index.Invalidate();
+                if (attempt < MaxLoadAttempts)
+                {
+                    logger.LogWarning(
+                        "Reloading the protected original archive index for library {LibraryId} because the library or its configured roots changed between the index load and evaluation (attempt {Attempt} of {MaxAttempts}).",
+                        library.Id,
+                        attempt + 1,
+                        MaxLoadAttempts
+                    );
+                    continue;
+                }
+
+                string staleReason = CanonicalRefusalReason(
+                    LibraryMutationStamp.StaleLibraryMutationReason
+                );
+                logger.LogWarning(
+                    "Refusing the protected original archive index for library {LibraryId} because it could not be validated as current for the library-wide mutation preflight: {Reason}.",
+                    refreshedLibrary.Id,
+                    staleReason
+                );
+                return OriginalArchivePreflightEvaluation<T>.FailureForLibrary(
+                    refreshedLibrary.Id,
+                    staleReason
+                );
+            }
+
+            library = refreshedLibrary;
+            roots = refreshedRoots;
+            requiredRoots = refreshedRequiredRoots;
+
             T value = await evaluateAsync(index, library, cancellationToken).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
 
@@ -283,12 +345,22 @@ internal static class OriginalArchiveProtectionPreflight
 
     /// <summary>
     ///     Multi-library form of <see cref="EvaluateAsync{T}" />: resolves every current library,
-    ///     loads and pre-validates each library's index outside any gate, evaluates against the
+    ///     loads and pre-validates each library's index outside any gate, resolves every library a
+    ///     second time so tracked rows cover the loaded index/stamp state, evaluates against the
     ///     indexes keyed by library id outside any gate, then acquires one shared read lease over
     ///     the union of every configured root to revalidate every index. Any stale-mutation failure
-    ///     triggers a bounded retry with every loaded index invalidated; all other failures return
-    ///     the canonical validation reason together with the per-library failure reasons.
+    ///     or post-load re-resolution mismatch triggers a bounded retry with every loaded index
+    ///     invalidated; all other failures return the canonical validation reason together with the
+    ///     per-library failure reasons.
     /// </summary>
+    /// <param name="resolveLibrariesAsync">
+    ///     Reloads the current libraries (and the manga/chapter rows the caller tracks) from the
+    ///     database. It is invoked twice per attempt and must be idempotent and read-only: once
+    ///     before the index loads and once after all indexes load and are pre-validated before
+    ///     evaluation. Empty/null results fail closed as unavailable; a changed distinct library id
+    ///     set or configured-root set per library on the second call invalidates every index and
+    ///     retries bounded, failing closed with the canonical stale reason.
+    /// </param>
     internal static async Task<OriginalArchivePreflightEvaluation<T>> EvaluateManyAsync<T>(
         ApplicationDbContext dbContext,
         Func<CancellationToken, Task<IReadOnlyCollection<Library>>> resolveLibrariesAsync,
@@ -408,6 +480,76 @@ internal static class OriginalArchiveProtectionPreflight
                     validationFailures
                 );
             }
+
+            // Resolve every library again after all indexes were loaded and pre-validated, so the
+            // caller's tracked manga/chapter/library rows cover the exact state the loaded
+            // index/stamp observes. A changed library set or configured root set means at least one
+            // loaded index no longer matches the current rows and is retried bounded, failing closed
+            // as stale.
+            IReadOnlyCollection<Library>? refreshedLibraries = await resolveLibrariesAsync(
+                    cancellationToken
+                )
+                .ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            List<Library>? refreshedDistinctLibraries = BuildDistinctLibraries(refreshedLibraries);
+            bool refreshMatches =
+                refreshedDistinctLibraries is not null
+                && refreshedDistinctLibraries.Count == distinctLibraries.Count;
+            if (refreshMatches)
+            {
+                foreach (Library refreshedLibrary in refreshedDistinctLibraries!)
+                {
+                    if (
+                        !requiredRootsByLibrary.TryGetValue(
+                            refreshedLibrary.Id,
+                            out LibraryRootSet? requiredRootsForLibrary
+                        )
+                        || !LibraryRootSet
+                            .Create(LibraryMutationValidation.ConfiguredRoots(refreshedLibrary))
+                            .Equals(requiredRootsForLibrary)
+                    )
+                    {
+                        refreshMatches = false;
+                        break;
+                    }
+                }
+            }
+
+            if (!refreshMatches)
+            {
+                InvalidateAll(indexes);
+                if (attempt < MaxLoadAttempts)
+                {
+                    logger.LogWarning(
+                        "Reloading the protected original archive indexes for {LibraryCount} libraries because the resolved libraries or their configured roots changed between the index loads and evaluation (attempt {Attempt} of {MaxAttempts}).",
+                        distinctLibraries.Count,
+                        attempt + 1,
+                        MaxLoadAttempts
+                    );
+                    continue;
+                }
+
+                string staleReason = CanonicalRefusalReason(
+                    LibraryMutationStamp.StaleLibraryMutationReason
+                );
+                var refreshFailures = new Dictionary<int, string>(distinctLibraries.Count);
+                foreach (Library library in distinctLibraries)
+                {
+                    refreshFailures[library.Id] = staleReason;
+                }
+
+                logger.LogWarning(
+                    "Refusing the protected original archive indexes for {LibraryCount} libraries because they could not be validated as current for the library-wide mutation preflight: {Reason}.",
+                    distinctLibraries.Count,
+                    staleReason
+                );
+                return OriginalArchivePreflightEvaluation<T>.Failure(staleReason, refreshFailures);
+            }
+
+            distinctLibraries = refreshedDistinctLibraries!;
+            allConfiguredRoots = distinctLibraries
+                .SelectMany(LibraryMutationValidation.ConfiguredRoots)
+                .ToArray();
 
             var readOnlyIndexes = new ReadOnlyDictionary<int, OriginalArchiveIndex>(indexes);
             T value = await evaluateAsync(readOnlyIndexes, cancellationToken).ConfigureAwait(false);
@@ -696,6 +838,31 @@ internal static class OriginalArchiveProtectionPreflight
 
         string?[] currentRoots = LibraryMutationValidation.ConfiguredRoots(library);
         return !LibraryRootSet.Create(currentRoots).Equals(requiredRoots);
+    }
+
+    private static List<Library>? BuildDistinctLibraries(IReadOnlyCollection<Library>? libraries)
+    {
+        if (libraries is null || libraries.Count == 0)
+        {
+            return null;
+        }
+
+        var distinct = new List<Library>(libraries.Count);
+        var seenIds = new HashSet<int>();
+        foreach (Library? library in libraries)
+        {
+            if (library is null)
+            {
+                return null;
+            }
+
+            if (seenIds.Add(library.Id))
+            {
+                distinct.Add(library);
+            }
+        }
+
+        return distinct.Count == 0 ? null : distinct;
     }
 
     private static bool IsStaleMutationReason(string? reason) =>

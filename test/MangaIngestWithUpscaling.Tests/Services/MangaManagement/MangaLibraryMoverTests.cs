@@ -1405,6 +1405,216 @@ public class MangaLibraryMoverTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
+    public async Task MoveMangaAsync_WhenTargetNotUpscaledRootBecomesSourceRootDuringPreflight_RefusesRootAliasWithoutChanges()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using TestDatabase database = TestDatabaseFactory.Create();
+        Library sourceLibrary = CreateTestLibrary("Root Alias Source");
+        Library targetLibrary = CreateTestLibrary("Root Alias Target");
+        string?[] originalTargetRoots =
+        [
+            targetLibrary.NotUpscaledLibraryPath,
+            targetLibrary.UpscaledLibraryPath,
+        ];
+        int triggered = 0;
+        var interceptor = new IndexLoadCountInterceptor();
+        interceptor.BeforeIndexLoad = () =>
+        {
+            if (Interlocked.Exchange(ref triggered, 1) != 0)
+            {
+                return;
+            }
+
+            using ApplicationDbContext update = database.CreateContext();
+            Library row = update.Libraries.Single(l => l.Id == targetLibrary.Id);
+            row.NotUpscaledLibraryPath = sourceLibrary.NotUpscaledLibraryPath;
+            update.SaveChanges();
+            LibraryArchiveMutationGate.MarkLibraryMutated(originalTargetRoots);
+        };
+        interceptor.Enabled = false;
+        await using ApplicationDbContext db = MutationGateTestSupport.CreateContextWithInterceptor(
+            database,
+            interceptor
+        );
+        await db.Database.EnsureCreatedAsync(ct);
+        Manga manga = CreateTestManga(sourceLibrary, "Test Manga");
+        Chapter chapter = CreateTestChapter(manga, "chapter1.cbz");
+        chapter.RelativePath = Path.Combine("Legacy Folder", chapter.FileName);
+        manga.Chapters.Add(chapter);
+        db.Libraries.AddRange(sourceLibrary, targetLibrary);
+        db.MangaSeries.Add(manga);
+        await db.SaveChangesAsync(ct);
+
+        string sourcePath = Path.Combine(
+            sourceLibrary.NotUpscaledLibraryPath,
+            chapter.RelativePath
+        );
+        Directory.CreateDirectory(Path.GetDirectoryName(sourcePath)!);
+        await File.WriteAllTextAsync(sourcePath, "chapter-content", ct);
+        string relativeBefore = chapter.RelativePath;
+        string targetSeriesDirectory = Path.Combine(
+            targetLibrary.NotUpscaledLibraryPath,
+            "Test Manga"
+        );
+        string aliasTargetSeriesDirectory = Path.Combine(
+            sourceLibrary.NotUpscaledLibraryPath,
+            "Test Manga"
+        );
+        string targetUpscaledSeriesDirectory = Path.Combine(
+            targetLibrary.UpscaledLibraryPath!,
+            "Test Manga"
+        );
+        var moveLogger = Substitute.For<ILogger<MangaLibraryMover>>();
+        var taskQueue = Substitute.For<ITaskQueue>();
+        var fileSystem = Substitute.For<IFileSystem>();
+        var mover = new MangaLibraryMover(moveLogger, db, taskQueue, fileSystem);
+
+        interceptor.Enabled = true;
+        await mover.MoveMangaAsync(manga, targetLibrary, ct);
+
+        Assert.Equal(1, triggered);
+        Assert.True(File.Exists(sourcePath));
+        Assert.Equal("chapter-content", await File.ReadAllTextAsync(sourcePath, ct));
+        Assert.False(Directory.Exists(targetSeriesDirectory));
+        Assert.False(Directory.Exists(aliasTargetSeriesDirectory));
+        Assert.False(Directory.Exists(targetUpscaledSeriesDirectory));
+        fileSystem.DidNotReceive().Move(Arg.Any<string>(), Arg.Any<string>());
+        fileSystem.DidNotReceive().Move(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<bool>());
+        fileSystem.DidNotReceive().CreateDirectory(Arg.Any<string>());
+        await taskQueue.DidNotReceive().EnqueueAsync(Arg.Any<RenameUpscaledChaptersSeriesTask>());
+        Assert.Equal(sourceLibrary.Id, manga.LibraryId);
+        Assert.Equal(relativeBefore, chapter.RelativePath);
+        await using ApplicationDbContext verify = await database.CreateContextAsync(ct);
+        Manga stored = await verify.MangaSeries.SingleAsync(m => m.Id == manga.Id, ct);
+        Chapter storedChapter = await verify.Chapters.SingleAsync(c => c.Id == chapter.Id, ct);
+        Assert.Equal(sourceLibrary.Id, stored.LibraryId);
+        Assert.Equal(relativeBefore, storedChapter.RelativePath);
+        moveLogger
+            .Received()
+            .Log(
+                LogLevel.Error,
+                Arg.Any<EventId>(),
+                Arg.Is<object>(o =>
+                    o.ToString()!
+                        .Contains(
+                            "the source and target not-upscaled roots are the same, aliased or unavailable",
+                            StringComparison.Ordinal
+                        )
+                ),
+                Arg.Any<Exception>(),
+                Arg.Any<Func<object, Exception?, string>>()
+            );
+        Assert.False(LibraryArchiveMutationGate.IsTracked(sourceLibrary.NotUpscaledLibraryPath));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(sourceLibrary.UpscaledLibraryPath));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(targetLibrary.NotUpscaledLibraryPath));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(targetLibrary.UpscaledLibraryPath));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task MoveMangaAsync_WhenTargetUpscaledRootBecomesItsNotUpscaledRootDuringPreflight_RefusesWithoutChanges()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using TestDatabase database = TestDatabaseFactory.Create();
+        Library sourceLibrary = CreateTestLibrary("Root Self Alias Source");
+        Library targetLibrary = CreateTestLibrary("Root Self Alias Target");
+        string?[] originalTargetRoots =
+        [
+            targetLibrary.NotUpscaledLibraryPath,
+            targetLibrary.UpscaledLibraryPath,
+        ];
+        string originalTargetUpscaledRoot = targetLibrary.UpscaledLibraryPath!;
+        int triggered = 0;
+        var interceptor = new IndexLoadCountInterceptor();
+        interceptor.BeforeIndexLoad = () =>
+        {
+            if (Interlocked.Exchange(ref triggered, 1) != 0)
+            {
+                return;
+            }
+
+            using ApplicationDbContext update = database.CreateContext();
+            Library row = update.Libraries.Single(l => l.Id == targetLibrary.Id);
+            row.UpscaledLibraryPath = row.NotUpscaledLibraryPath;
+            update.SaveChanges();
+            LibraryArchiveMutationGate.MarkLibraryMutated(originalTargetRoots);
+        };
+        interceptor.Enabled = false;
+        await using ApplicationDbContext db = MutationGateTestSupport.CreateContextWithInterceptor(
+            database,
+            interceptor
+        );
+        await db.Database.EnsureCreatedAsync(ct);
+        Manga manga = CreateTestManga(sourceLibrary, "Test Manga");
+        Chapter chapter = CreateTestChapter(manga, "chapter1.cbz");
+        manga.Chapters.Add(chapter);
+        db.Libraries.AddRange(sourceLibrary, targetLibrary);
+        db.MangaSeries.Add(manga);
+        await db.SaveChangesAsync(ct);
+
+        string sourcePath = Path.Combine(
+            sourceLibrary.NotUpscaledLibraryPath,
+            chapter.RelativePath
+        );
+        Directory.CreateDirectory(Path.GetDirectoryName(sourcePath)!);
+        await File.WriteAllTextAsync(sourcePath, "chapter-content", ct);
+        string relativeBefore = chapter.RelativePath;
+        string targetSeriesDirectory = Path.Combine(
+            targetLibrary.NotUpscaledLibraryPath,
+            "Test Manga"
+        );
+        string oldTargetUpscaledSeriesDirectory = Path.Combine(
+            originalTargetUpscaledRoot,
+            "Test Manga"
+        );
+        var moveLogger = Substitute.For<ILogger<MangaLibraryMover>>();
+        var taskQueue = Substitute.For<ITaskQueue>();
+        var fileSystem = Substitute.For<IFileSystem>();
+        var mover = new MangaLibraryMover(moveLogger, db, taskQueue, fileSystem);
+
+        interceptor.Enabled = true;
+        await mover.MoveMangaAsync(manga, targetLibrary, ct);
+
+        Assert.Equal(1, triggered);
+        Assert.True(File.Exists(sourcePath));
+        Assert.Equal("chapter-content", await File.ReadAllTextAsync(sourcePath, ct));
+        Assert.False(Directory.Exists(targetSeriesDirectory));
+        Assert.False(Directory.Exists(oldTargetUpscaledSeriesDirectory));
+        fileSystem.DidNotReceive().Move(Arg.Any<string>(), Arg.Any<string>());
+        fileSystem.DidNotReceive().Move(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<bool>());
+        fileSystem.DidNotReceive().CreateDirectory(Arg.Any<string>());
+        await taskQueue.DidNotReceive().EnqueueAsync(Arg.Any<RenameUpscaledChaptersSeriesTask>());
+        Assert.Equal(sourceLibrary.Id, manga.LibraryId);
+        Assert.Equal(relativeBefore, chapter.RelativePath);
+        await using ApplicationDbContext verify = await database.CreateContextAsync(ct);
+        Manga stored = await verify.MangaSeries.SingleAsync(m => m.Id == manga.Id, ct);
+        Chapter storedChapter = await verify.Chapters.SingleAsync(c => c.Id == chapter.Id, ct);
+        Assert.Equal(sourceLibrary.Id, stored.LibraryId);
+        Assert.Equal(relativeBefore, storedChapter.RelativePath);
+        moveLogger
+            .Received()
+            .Log(
+                LogLevel.Error,
+                Arg.Any<EventId>(),
+                Arg.Is<object>(o =>
+                    o.ToString()!.Contains("target library", StringComparison.Ordinal)
+                    && o.ToString()!
+                        .Contains(
+                            "has equal, aliased or unavailable roots",
+                            StringComparison.Ordinal
+                        )
+                ),
+                Arg.Any<Exception>(),
+                Arg.Any<Func<object, Exception?, string>>()
+            );
+        Assert.False(LibraryArchiveMutationGate.IsTracked(sourceLibrary.NotUpscaledLibraryPath));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(sourceLibrary.UpscaledLibraryPath));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(targetLibrary.NotUpscaledLibraryPath));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(originalTargetUpscaledRoot));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
     public async Task MoveMangaAsync_WhileTargetLibraryGateIsHeld_WaitsBeforeCreatingDirectoriesAndPublishesVersions()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;

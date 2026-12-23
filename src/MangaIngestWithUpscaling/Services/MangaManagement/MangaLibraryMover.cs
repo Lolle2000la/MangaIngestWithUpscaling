@@ -185,11 +185,13 @@ public class MangaLibraryMover(
         }
 
         // Load the protected archive indexes of both libraries optimistically outside any
-        // library gate, re-evaluating the refreshed library/manga/chapter rows, path resolution
-        // and filesystem existence probes on every bounded retry attempt, then briefly revalidate
-        // both indexes under a shared read lease inside the helper. No exclusive planning batch is
-        // held across the index load or the evaluation; writers serialize only against the brief
-        // post-validation and the later mutation batches.
+        // library gate, re-evaluating the refreshed library/manga/chapter rows (resolve runs before
+        // the index loads and again after them so tracked rows and the loaded index/stamp cover the
+        // same state), path resolution, root alias/equality validation and filesystem existence
+        // probes on every bounded retry attempt, then briefly revalidate both indexes under a
+        // shared read lease inside the helper. No exclusive planning batch is held across the index
+        // load or the evaluation; writers serialize only against the brief post-validation and the
+        // later mutation batches.
         OriginalArchivePreflightEvaluation<MovePreflightOutcome> preflight =
             await OriginalArchiveProtectionPreflight.EvaluateManyAsync(
                 dbContext,
@@ -957,6 +959,9 @@ public class MangaLibraryMover(
         SourceProtectionRefused,
         TargetProtectionRefused,
         IndexUnavailable,
+        SourceTargetRootsAliased,
+        SourceLibraryRootsAliased,
+        TargetLibraryRootsAliased,
     }
 
     private sealed record MovePreflightOutcome(
@@ -1021,6 +1026,71 @@ public class MangaLibraryMover(
                 oldLibrary.Id,
                 targetLibrary.Id
             );
+
+        // Re-run the root alias/equality validation on every retryable attempt using the refreshed
+        // library rows: a root edit committed while a prior attempt waited/retried can make the
+        // source/target not-upscaled roots equal or aliased, or make a library's upscaled root alias
+        // its own not-upscaled root. A no-op logger keeps transient attempts silent; the outer flow
+        // logs the accepted refusal outcome once.
+        ArchiveDecision sourceTargetRootsDecision =
+            await ArchiveFileSafety.EvaluateLibraryRootAliasesAsync(
+                oldLibrary.NotUpscaledLibraryPath,
+                targetLibrary.NotUpscaledLibraryPath,
+                NullLogger.Instance,
+                cancellationToken
+            );
+        if (sourceTargetRootsDecision.Action != ArchiveMutationDecision.Proceed)
+        {
+            return Refuse(
+                MovePreflightKind.SourceTargetRootsAliased,
+                null,
+                null,
+                null,
+                sourceTargetRootsDecision.Reason
+            );
+        }
+
+        if (!string.IsNullOrWhiteSpace(oldLibrary.UpscaledLibraryPath))
+        {
+            ArchiveDecision sourceLibraryRootsDecision =
+                await ArchiveFileSafety.EvaluateLibraryRootAliasesAsync(
+                    oldLibrary.NotUpscaledLibraryPath,
+                    oldLibrary.UpscaledLibraryPath,
+                    NullLogger.Instance,
+                    cancellationToken
+                );
+            if (sourceLibraryRootsDecision.Action != ArchiveMutationDecision.Proceed)
+            {
+                return Refuse(
+                    MovePreflightKind.SourceLibraryRootsAliased,
+                    null,
+                    null,
+                    null,
+                    sourceLibraryRootsDecision.Reason
+                );
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(targetLibrary.UpscaledLibraryPath))
+        {
+            ArchiveDecision targetLibraryRootsDecision =
+                await ArchiveFileSafety.EvaluateLibraryRootAliasesAsync(
+                    targetLibrary.NotUpscaledLibraryPath,
+                    targetLibrary.UpscaledLibraryPath,
+                    NullLogger.Instance,
+                    cancellationToken
+                );
+            if (targetLibraryRootsDecision.Action != ArchiveMutationDecision.Proceed)
+            {
+                return Refuse(
+                    MovePreflightKind.TargetLibraryRootsAliased,
+                    null,
+                    null,
+                    null,
+                    targetLibraryRootsDecision.Reason
+                );
+            }
+        }
 
         List<Chapter>? freshChapters = await LoadFreshChaptersForMoveAsync(
             manga,
@@ -1231,6 +1301,34 @@ public class MangaLibraryMover(
                     outcome.TargetLibraryId,
                     outcome.RefusalReason
                         ?? OriginalArchiveProtectionPreflight.SessionUnavailableRefusalReason
+                );
+                break;
+            case MovePreflightKind.SourceTargetRootsAliased:
+                logger.LogError(
+                    "Refusing to move manga {MangaId} ({PrimaryTitle}) from library {SourceLibraryId} to library {TargetLibraryId}: the source and target not-upscaled roots are the same, aliased or unavailable: {Reason}. No files or database rows were changed.",
+                    manga.Id,
+                    manga.PrimaryTitle,
+                    outcome.SourceLibraryId,
+                    outcome.TargetLibraryId,
+                    outcome.RefusalReason
+                );
+                break;
+            case MovePreflightKind.SourceLibraryRootsAliased:
+                logger.LogError(
+                    "Refusing to move manga {MangaId} ({PrimaryTitle}): source library {SourceLibraryId} has equal, aliased or unavailable roots: {Reason}. No files or database rows were changed.",
+                    manga.Id,
+                    manga.PrimaryTitle,
+                    outcome.SourceLibraryId,
+                    outcome.RefusalReason
+                );
+                break;
+            case MovePreflightKind.TargetLibraryRootsAliased:
+                logger.LogError(
+                    "Refusing to move manga {MangaId} ({PrimaryTitle}): target library {TargetLibraryId} has equal, aliased or unavailable roots: {Reason}. No files or database rows were changed.",
+                    manga.Id,
+                    manga.PrimaryTitle,
+                    outcome.TargetLibraryId,
+                    outcome.RefusalReason
                 );
                 break;
         }

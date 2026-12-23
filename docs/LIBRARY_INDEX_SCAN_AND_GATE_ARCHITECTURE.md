@@ -330,12 +330,22 @@ operation):
   Library navigations (and alternative titles) without leaving tracked rows Modified, and
   recomputes paths, root/identity checks and protection decisions from the refreshed rows so a
   rename, merge or library move that completed while waiting behind a writer cannot leave stale
-  caller paths or library roots. Resolve callbacks reload the chapter graph before the index load
-  and evaluate callbacks use those refreshed rows without a further database reload after the
-  index load. Post-validation also reloads every tracked library and verifies its configured roots
-  still equal the root set used to load and validate the index; a root-set edit (which need not
-  publish a mutation version) invalidates the index and retries bounded, failing closed with the
-  canonical stale reason on exhaustion. Post-validation is cancelled cleanly if the read lease is
+  caller paths or library roots. Resolve callbacks reload the chapter/manga/library rows in two
+  phases on every attempt: before the index load and again after the index load/pre-validation
+  (before evaluation), so a mutation committed between the first refresh and the index stamp
+  capture cannot leave tracked rows stale while the loaded index/stamp already observes it.
+  Evaluate callbacks use the second-phase refreshed rows. A second resolve returning null fails
+  closed as unavailable; a changed library id or configured-root set invalidates the index(es)
+  and retries bounded, failing closed with the canonical stale reason on exhaustion (the
+  multi-library form additionally requires the same distinct library id set and the same
+  configured-root set per id). Post-validation also reloads every tracked library and verifies
+  its configured roots still equal the root set used to load and validate the index; a root-set
+  edit (which need not publish a mutation version) invalidates the index and retries bounded,
+  failing closed with the canonical stale reason on exhaustion. `MangaLibraryMover` also re-runs
+  its source/target/library root alias-equality validation inside the retryable preflight
+  evaluation (structured refusal, logged once by the outer flow), so a root edit made while a
+  preflight retry is in flight cannot let the move proceed with equal/aliased roots.
+  Post-validation is cancelled cleanly if the read lease is
   queued behind a writer and the token is cancelled; cancellation removes the queued waiter and
   releases its gate references. A cancellation observed while finalizing a page-streamed chapter
   is treated as a retryable transient failure (spool kept, task not failed) rather than a terminal

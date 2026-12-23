@@ -878,6 +878,11 @@ public sealed class OriginalArchiveIndex
         Action
     > AfterMutationStampCapturedHooks = new();
 
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<
+        ApplicationDbContext,
+        Action
+    > BeforeMutationStampCapturedHooks = new();
+
     /// <summary>
     ///     Test-only hook invoked after a direct library index load captures its mutation stamp and
     ///     before it queries the database, so a test can deterministically publish a mutation inside
@@ -893,6 +898,26 @@ public sealed class OriginalArchiveIndex
         if (hook is not null)
         {
             AfterMutationStampCapturedHooks.Add(dbContext, hook);
+        }
+    }
+
+    /// <summary>
+    ///     Test-only hook invoked immediately before a direct library index load captures its
+    ///     mutation stamp, so a test can deterministically commit a row/root change between the
+    ///     caller's pre-load resolve and the stamp capture (the exact window the two-phase resolve
+    ///     protects). Never invoked when a mutation stamp is supplied by the caller. Pass null to
+    ///     clear it.
+    /// </summary>
+    internal static void SetBeforeMutationStampCapturedHookForTests(
+        ApplicationDbContext dbContext,
+        Action? hook
+    )
+    {
+        ArgumentNullException.ThrowIfNull(dbContext);
+        BeforeMutationStampCapturedHooks.Remove(dbContext);
+        if (hook is not null)
+        {
+            BeforeMutationStampCapturedHooks.Add(dbContext, hook);
         }
     }
 
@@ -915,17 +940,33 @@ public sealed class OriginalArchiveIndex
         }
 
         LibraryRootSet libraryRoots = LibraryRootSet.Create([notRoot, library.UpscaledLibraryPath]);
-        LibraryMutationStamp mutationStamp = suppliedMutationStamp
-            ?? LibraryMutationCoordinator.CaptureStamp(libraryRoots);
-        if (
-            suppliedMutationStamp is null
-            && AfterMutationStampCapturedHooks.TryGetValue(
-                dbContext,
-                out Action? afterStampCapturedHook
-            )
-        )
+        LibraryMutationStamp mutationStamp;
+        if (suppliedMutationStamp is null)
         {
-            afterStampCapturedHook();
+            if (
+                BeforeMutationStampCapturedHooks.TryGetValue(
+                    dbContext,
+                    out Action? beforeStampCapturedHook
+                )
+            )
+            {
+                beforeStampCapturedHook();
+            }
+
+            mutationStamp = LibraryMutationCoordinator.CaptureStamp(libraryRoots);
+            if (
+                AfterMutationStampCapturedHooks.TryGetValue(
+                    dbContext,
+                    out Action? afterStampCapturedHook
+                )
+            )
+            {
+                afterStampCapturedHook();
+            }
+        }
+        else
+        {
+            mutationStamp = suppliedMutationStamp;
         }
         (LoadedLibraryArchiveData? data, OriginalArchiveIndex? incomplete) =
             await LoadLibraryArchiveDataAsync(
