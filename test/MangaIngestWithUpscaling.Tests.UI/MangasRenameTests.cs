@@ -8,6 +8,7 @@ using AngleSharp.Dom;
 using MangaIngestWithUpscaling.Components.MangaManagement;
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
@@ -48,6 +49,7 @@ public class MangasRenameTests : BunitContext
         Services.AddSingleton(_taskQueue);
         Services.AddSingleton(_dialogService);
         Services.AddSingleton(_snackbar);
+        Services.AddSingleton(new CircuitDbContextGate());
 
         JSInterop.Mode = JSRuntimeMode.Loose;
         JSInterop.SetupVoid("mudPopover.initialize").SetVoidResult();

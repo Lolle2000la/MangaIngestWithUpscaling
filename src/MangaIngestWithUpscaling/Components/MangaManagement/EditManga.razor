@@ -1,6 +1,7 @@
 ﻿@page "/mangas/{MangaId:int}"
 @using MangaIngestWithUpscaling.Components.MangaManagement.Chapters
 @using MangaIngestWithUpscaling.Data.LibraryManagement
+@using MangaIngestWithUpscaling.Helpers
 @using MangaIngestWithUpscaling.Services.MetadataHandling
 @using MangaIngestWithUpscaling.Shared.Data.LibraryManagement
 @using Microsoft.EntityFrameworkCore.ChangeTracking
@@ -278,6 +279,11 @@ else
     private bool _renameStateUncertain;
     private bool _isSaving;
 
+    // Circuit-scoped gate shared by all UI components/dialogs; non-reentrant. Gated operations
+    // call helpers directly and must not acquire it again or await dialogs while holding it.
+    [Inject]
+    private CircuitDbContextGate _dbGate { get; set; } = default!;
+
     private IReadOnlyCollection<AltTitleDraft>? selectedTitles;
 
     private MudForm form = default!;
@@ -297,23 +303,32 @@ else
 
     protected override async Task OnInitializedAsync()
     {
-        manga = await DbContext.MangaSeries
-        .Include(m => m.Library)
-        .Include(m => m.Chapters)
-        .ThenInclude(c => c.UpscalerProfile)
-        .Include(m => m.OtherTitles)
-        .Include(m => m.UpscalerProfilePreference)
-        .FirstOrDefaultAsync(m => m.Id == MangaId);
+        bool notFound = false;
+        await _dbGate.RunAsync(async () =>
+        {
+            manga = await DbContext.MangaSeries
+            .Include(m => m.Library)
+            .Include(m => m.Chapters)
+            .ThenInclude(c => c.UpscalerProfile)
+            .Include(m => m.OtherTitles)
+            .Include(m => m.UpscalerProfilePreference)
+            .FirstOrDefaultAsync(m => m.Id == MangaId);
 
-        if (manga == null)
+            if (manga == null)
+            {
+                notFound = true;
+                return;
+            }
+
+            originalTitle = manga.PrimaryTitle;
+            InitializeDraftsFromManga();
+            upscalerProfiles = await DbContext.UpscalerProfiles.ToListAsync();
+        });
+
+        if (notFound)
         {
             NavigationManager.NavigateTo("/mangas");
-            return;
         }
-
-        originalTitle = manga.PrimaryTitle;
-        InitializeDraftsFromManga();
-        upscalerProfiles = await DbContext.UpscalerProfiles.ToListAsync();
     }
 
     private void InitializeDraftsFromManga()
@@ -452,10 +467,10 @@ else
             return;
         }
 
-        // Set and render the busy state before validation: validating awaits, and a double click
-        // during that window would otherwise start a second save/rename.
+        // Set and render the busy state before validation and before waiting for the shared gate:
+        // validating awaits, and a double click during either window would otherwise start a second
+        // save/rename.
         _isSaving = true;
-        EditSnapshot? snapshot = null;
         try
         {
             await RefreshAsync();
@@ -467,6 +482,34 @@ else
                 return;
             }
 
+            bool navigate = false;
+            await _dbGate.RunAsync(async () =>
+            {
+                navigate = await SaveCore();
+            });
+
+            if (navigate)
+            {
+                NavigationManager.NavigateTo("/mangas");
+            }
+        }
+        catch (Exception e)
+        {
+            Snackbar.Add($"Error: {e.Message}", Severity.Error);
+            Logger.LogError(e, Loc["Error_Saving"], manga?.Id);
+        }
+        finally
+        {
+            _isSaving = false;
+            await RefreshAsync();
+        }
+    }
+
+    private async Task<bool> SaveCore()
+    {
+        EditSnapshot? snapshot = null;
+        try
+        {
             bool willRename = editPrimaryTitle != originalTitle;
             snapshot = ApplyDraftsToTrackedManga(willRename);
 
@@ -476,7 +519,7 @@ else
                 // ChangeMangaTitle adds the tracked PrimaryTitle (the original) to alternative
                 // titles and removes the target title from them, so the tracked title must still
                 // be the original at this point.
-                manga.PrimaryTitle = originalTitle;
+                manga!.PrimaryTitle = originalTitle;
 
                 Rename.BeginRename(string.Format(RenameLoc["Rename_Started"], targetTitle));
                 // Render the progress bar and status before the changer can block on the library
@@ -505,46 +548,41 @@ else
                         _renameStateUncertain = true;
                         Snackbar.Add(Loc["Error_RenameStateRefresh"], Severity.Error);
                     }
-                    return;
+                    return false;
                 }
                 finally
                 {
                     Rename.EndRename();
-                    await RefreshAsync();
                 }
 
                 if (result is not RenameResult.Ok)
                 {
                     RestoreSnapshot(manga, snapshot);
                     Snackbar.Add(Loc["Error_ChangeTitle"], Severity.Error);
-                    return;
+                    return false;
                 }
 
                 originalTitle = manga.PrimaryTitle;
             }
             else
             {
-                manga.PrimaryTitle = editPrimaryTitle;
+                manga!.PrimaryTitle = editPrimaryTitle;
             }
 
             await DbContext.SaveChangesAsync();
 
             Snackbar.Add(Loc["Success_Update"], Severity.Success);
-            NavigationManager.NavigateTo("/mangas");
+            return true;
         }
         catch (Exception e)
         {
             if (snapshot is not null)
             {
-                RestoreSnapshot(manga, snapshot);
+                RestoreSnapshot(manga!, snapshot);
             }
             Snackbar.Add($"Error: {e.Message}", Severity.Error);
             Logger.LogError(e, Loc["Error_Saving"], manga?.Id);
-        }
-        finally
-        {
-            _isSaving = false;
-            await RefreshAsync();
+            return false;
         }
     }
 

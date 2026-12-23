@@ -7,6 +7,7 @@ using MangaIngestWithUpscaling.Components;
 using MangaIngestWithUpscaling.Components.MangaManagement;
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.AspNetCore.Components.Web;
@@ -43,6 +44,7 @@ public class DeleteDialogsTests : BunitContext
         Services.AddSingleton(typeof(IStringLocalizer<>), typeof(MockStringLocalizer<>));
         Services.AddSingleton(_deletion);
         Services.AddSingleton(_dbContext);
+        Services.AddSingleton(new CircuitDbContextGate());
         JSInterop.Mode = JSRuntimeMode.Loose;
         JSInterop.SetupVoid("mudPopover.initialize").SetVoidResult();
         JSInterop.SetupVoid("mudKeyInterceptor.connect").SetVoidResult();

@@ -9,6 +9,7 @@ using MangaIngestWithUpscaling.Components.MangaManagement;
 using MangaIngestWithUpscaling.Components.MangaManagement.Chapters;
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.Analysis;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
@@ -20,6 +21,7 @@ using MangaIngestWithUpscaling.Shared.Services.Analysis;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
+using MangaIngestWithUpscaling.Tests.UI.Helpers;
 using Microsoft.AspNetCore.Components;
 using Microsoft.AspNetCore.Components.Web;
 using Microsoft.AspNetCore.Hosting;
@@ -83,6 +85,9 @@ public class EditMangaRenameTests : BunitContext
         Services.AddSingleton<ILogger<EditManga>>(Substitute.For<ILogger<EditManga>>());
         Services.AddSingleton<ILogger<ChapterList>>(Substitute.For<ILogger<ChapterList>>());
         Services.AddSingleton(_dbContext);
+        Services.AddSingleton<IDbContextFactory<ApplicationDbContext>>(
+            new TestContextFactory(() => _testDb.CreateContext())
+        );
         Services.AddSingleton(_metadataChanger);
         Services.AddSingleton(_snackbar);
         Services.AddSingleton(_metadataHandler);
@@ -99,6 +104,7 @@ public class EditMangaRenameTests : BunitContext
         Services.AddSingleton(_splitProcessingCoordinator);
         Services.AddSingleton(_splitStateManager);
         Services.AddSingleton(_manualSplitService);
+        Services.AddSingleton(new CircuitDbContextGate());
 
         JSInterop.Mode = JSRuntimeMode.Loose;
         JSInterop.SetupVoid("mudPopover.initialize").SetVoidResult();
@@ -688,6 +694,27 @@ public class EditMangaRenameTests : BunitContext
             () => Assert.Empty(component.FindComponents<MudProgressLinear>()),
             TimeSpan.FromSeconds(10)
         );
+
+        // The embedded ChapterList transitions from its disabled snapshot to its tracked state when
+        // the rename releases Disabled; wait for that reload and the integrity check it starts so
+        // neither outlives the renderer/context teardown (which would hang PostgreSQL UI teardown).
+        CancellationToken ct = Xunit.TestContext.Current.CancellationToken;
+        IRenderedComponent<ChapterList> chapterList = component.FindComponent<ChapterList>();
+        await chapterList
+            .Instance.WaitForPendingOperationsAsync(ct)
+            .WaitAsync(TimeSpan.FromSeconds(10), ct);
+        // Wait until the transition has started the integrity check the disabled mount skipped,
+        // then wait for that generation: it may be scheduled just after the reload completes.
+        component.WaitForAssertion(
+            () =>
+                _libraryIntegrityChecker
+                    .Received(1)
+                    .CheckIntegrity(Arg.Any<Manga>(), Arg.Any<CancellationToken?>()),
+            TimeSpan.FromSeconds(10)
+        );
+        await chapterList
+            .Instance.WaitForIntegrityGenerationsAsync(ct)
+            .WaitAsync(TimeSpan.FromSeconds(10), ct);
     }
 
     protected override async ValueTask DisposeAsyncCore()

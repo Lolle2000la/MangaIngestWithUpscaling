@@ -8,6 +8,7 @@ using MangaIngestWithUpscaling.Components.Libraries.FilteredImages;
 using MangaIngestWithUpscaling.Components.MangaManagement;
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.ImageFiltering;
 using MangaIngestWithUpscaling.Services.MetadataHandling;
@@ -70,6 +71,7 @@ public class SimpleComponentTests : BunitContext
         Services.AddSingleton(_mockImageFilterService);
         Services.AddSingleton(_mockDialogService);
         Services.AddSingleton(_mockSnackbar);
+        Services.AddSingleton(new CircuitDbContextGate());
         // The filtered-image dialogs now save through a short-lived context factory; these tests
         // only render them, so a substitute is enough.
         Services.AddSingleton(Substitute.For<IDbContextFactory<ApplicationDbContext>>());

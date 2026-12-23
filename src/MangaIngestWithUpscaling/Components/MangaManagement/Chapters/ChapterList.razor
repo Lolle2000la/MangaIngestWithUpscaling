@@ -25,6 +25,7 @@
 @using Microsoft.Extensions.DependencyInjection
 @using MudBlazor
 @inject ApplicationDbContext DbContext
+@inject IDbContextFactory<ApplicationDbContext> DbContextFactory
 @inject IMetadataHandlingService MetadataHandler
 @inject IMangaMetadataChanger MangaMetadataChanger
 @inject IChapterDeletion ChapterDeletion
@@ -244,16 +245,20 @@
     [Parameter]
     public bool Disabled { get; set; }
 
-    private bool IsInteractionDisabled => Disabled || _isChapterRenaming;
+    private bool IsInteractionDisabled =>
+        Disabled || _isChapterRenaming || _reloadingTrackedState;
 
     private ReadOnlyObservableCollection<ChapterItem> chapterItems = new([]);
     private SourceList<ChapterItem> chapters = new();
 
-    // Serializes this component's DbContext work: the circuit-scoped context is shared with every
-    // other component and service, and overlapping use makes EF throw "A second operation was
-    // started on this context instance". The gate is not re-entrant, so a gated operation must call
-    // the *Core method directly instead of another gated entry point. See AsyncGate.
-    private readonly AsyncGate _dbGate = new();
+    // Serializes DbContext work on this circuit: the scoped context is shared with every component,
+    // dialog and service, and overlapping use makes EF throw "A second operation was started on this
+    // context instance". The gate is circuit-scoped (shared across all UI components/dialogs) and not
+    // re-entrant, so a gated operation must call the *Core helper directly rather than another gated
+    // entry point, and must never await a user dialog/message box while holding the gate. See
+    // CircuitDbContextGate.
+    [Inject]
+    private CircuitDbContextGate _dbGate { get; set; } = default!;
 
     // Lifecycle state for work this component starts without awaiting (the integrity check and the
     // split/dialog actions). Disposal cancels the integrity generation and every continuation checks
@@ -268,6 +273,10 @@
     private TaskCompletionSource? _detachedOperationsCompleted;
 
     private HashSet<ChapterItem> selectedChapters = new();
+
+    private bool _loadedDisabledSnapshot;
+    private bool _reloadingTrackedState;
+    private bool _chaptersBound;
 
     private bool _isChapterRenaming;
     private bool _chapterRenameCancelling;
@@ -286,23 +295,40 @@
     public Action<Action>? AfterChapterRenameBusyRenderForTests { get; set; }
 
 
-    private Task DeleteSelected() => _dbGate.RunAsync(DeleteSelectedCore);
-
-    private async Task DeleteSelectedCore()
+    private async Task DeleteSelected()
     {
         var result = await DialogService.ShowMessageBoxAsync(Loc["Dialog_DeleteSelected_Title"],
             Loc["Dialog_DeleteSelected_Content"], yesText: SharedLoc["Yes"], cancelText: SharedLoc["No"]);
-        if (result == true)
+        if (result != true)
         {
+            return;
+        }
+
+        await _dbGate.RunAsync(async () =>
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
             var chaptersToDelete = selectedChapters.ToList();
             foreach (var c in chaptersToDelete)
             {
-                await DeleteChapter(c.Chapter);
+                await DeleteChapterCore(c.Chapter);
             }
-        }
+        });
     }
 
-    private Task UpscaleSelectedChapters() => _dbGate.RunAsync(UpscaleSelectedChaptersCore);
+    private Task UpscaleSelectedChapters() =>
+        _dbGate.RunAsync(async () =>
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            await UpscaleSelectedChaptersCore();
+        });
 
     private async Task UpscaleSelectedChaptersCore()
     {
@@ -314,27 +340,33 @@
         }
     }
 
-    private Task DeleteSelectedUpscaled() => _dbGate.RunAsync(DeleteSelectedUpscaledCore);
-
-    private async Task DeleteSelectedUpscaledCore()
+    private async Task DeleteSelectedUpscaled()
     {
         var result = await DialogService.ShowMessageBoxAsync(Loc["Dialog_DeleteUpscaledSelected_Title"],
             Loc["Dialog_DeleteUpscaledSelected_Content"], SharedLoc["Yes"], cancelText: SharedLoc["No"]);
-        if (result == true)
+        if (result != true)
         {
+            return;
+        }
+
+        await _dbGate.RunAsync(async () =>
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
             // Only marked-upscaled chapters have an upscaled archive to delete; skipping the rest
             // keeps mixed selections from emitting path errors or no-op service calls per row.
             var chaptersToProcess = selectedChapters.Where(c => c.Chapter.IsUpscaled).ToList();
             foreach (var c in chaptersToProcess)
             {
-                await DeleteUpscaled(c.Chapter);
+                await DeleteUpscaledCore(c.Chapter);
             }
-        }
+        });
     }
 
-    private Task RevertSelectedMergedChapters() => _dbGate.RunAsync(RevertSelectedMergedChaptersCore);
-
-    private async Task RevertSelectedMergedChaptersCore()
+    private async Task RevertSelectedMergedChapters()
     {
         // Filter to only merged chapters from the selection
         var mergedChapters = selectedChapters.Where(c => c.IsMerged).ToList();
@@ -352,8 +384,18 @@
             SharedLoc["Yes"],
             cancelText: SharedLoc["No"]);
 
-        if (result == true)
+        if (result != true)
         {
+            return;
+        }
+
+        await _dbGate.RunAsync(async () =>
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
             int successCount = 0;
             int failureCount = 0;
 
@@ -361,7 +403,7 @@
             {
                 try
                 {
-                    await RevertMergedChapter(chapterItem.Chapter);
+                    await RevertMergedChapterCore(chapterItem.Chapter);
                     successCount++;
                 }
                 catch (Exception ex)
@@ -383,26 +425,30 @@
 
             // Update merge possibilities cache after revert operations
             await UpdateMergePossibilitiesAsync();
-        }
+        });
     }
 
-    private Task DeleteChapterConfirm(Chapter chapter) =>
-        _dbGate.RunAsync(() => DeleteChapterConfirmCore(chapter));
-
-    private async Task DeleteChapterConfirmCore(Chapter chapter)
+    private async Task DeleteChapterConfirm(Chapter chapter)
     {
         var result = await DialogService.ShowMessageBoxAsync(Loc["Dialog_DeleteChapter_Title"], Loc["Dialog_DeleteChapter_Content"],
             yesText: SharedLoc["Yes"], cancelText: SharedLoc["No"]);
-        if (result == true)
+        if (result != true)
         {
-            await DeleteChapter(chapter);
+            return;
         }
+
+        await _dbGate.RunAsync(async () =>
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            await DeleteChapterCore(chapter);
+        });
     }
 
-    private Task RevertMergedChapterConfirm(Chapter chapter) =>
-        _dbGate.RunAsync(() => RevertMergedChapterConfirmCore(chapter));
-
-    private async Task RevertMergedChapterConfirmCore(Chapter chapter)
+    private async Task RevertMergedChapterConfirm(Chapter chapter)
     {
         var result = await DialogService.ShowMessageBoxAsync(
             Loc["Dialog_RevertMergedChapter_Title"],
@@ -410,13 +456,23 @@
             SharedLoc["Yes"],
             cancelText: SharedLoc["No"]);
 
-        if (result == true)
+        if (result != true)
         {
-            await RevertMergedChapter(chapter);
+            return;
         }
+
+        await _dbGate.RunAsync(async () =>
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            await RevertMergedChapterCore(chapter);
+        });
     }
 
-    private async Task RevertMergedChapter(Chapter chapter)
+    private async Task RevertMergedChapterCore(Chapter chapter)
     {
         try
         {
@@ -493,7 +549,15 @@
     {
         try
         {
-            await _dbGate.RunAsync(() => OnChapterMetadataCommitCore(chapter));
+            await _dbGate.RunAsync(async () =>
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                await OnChapterMetadataCommitCore(chapter);
+            });
         }
         catch (Exception ex)
         {
@@ -676,7 +740,7 @@
         chapter.NewFileName = Path.GetFileNameWithoutExtension(chapter.Chapter.FileName);
     }
 
-    private async Task DeleteChapter(Chapter chapter)
+    private async Task DeleteChapterCore(Chapter chapter)
     {
         ChapterDeletionResult result;
         try
@@ -731,7 +795,16 @@
         selectedChapters.RemoveWhere(ci => ReferenceEquals(ci.Chapter, chapter));
     }
 
-    private Task UpscaleChapter(Chapter chapter) => _dbGate.RunAsync(() => UpscaleChapterCore(chapter));
+    private Task UpscaleChapter(Chapter chapter) =>
+        _dbGate.RunAsync(async () =>
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            await UpscaleChapterCore(chapter);
+        });
 
     private async Task UpscaleChapterCore(Chapter chapter)
     {
@@ -760,20 +833,27 @@
             new UpscaleTask(chapter));
     }
 
-    private Task DeleteUpscaledConfirm(Chapter chapter) =>
-        _dbGate.RunAsync(() => DeleteUpscaledConfirmCore(chapter));
-
-    private async Task DeleteUpscaledConfirmCore(Chapter chapter)
+    private async Task DeleteUpscaledConfirm(Chapter chapter)
     {
         var result = await DialogService.ShowMessageBoxAsync(Loc["Dialog_DeleteUpscaledChapter_Title"],
             Loc["Dialog_DeleteUpscaledChapter_Content"], yesText: SharedLoc["Yes"], cancelText: SharedLoc["No"]);
-        if (result == true)
+        if (result != true)
         {
-            await DeleteUpscaled(chapter);
+            return;
         }
+
+        await _dbGate.RunAsync(async () =>
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            await DeleteUpscaledCore(chapter);
+        });
     }
 
-    private async Task DeleteUpscaled(Chapter chapter)
+    private async Task DeleteUpscaledCore(Chapter chapter)
     {
         // A non-upscaled chapter has no upscaled archive to remove when the library has no
         // upscaled root; that is a silent no-op rather than a missing-path error.
@@ -913,10 +993,82 @@
 
     protected override async Task OnInitializedAsync()
     {
-        await _dbGate.RunAsync(OnInitializedCore);
+        if (Disabled)
+        {
+            await LoadDisabledSnapshotAsync();
+            return;
+        }
+
+        await TrackPendingOperationAsync(() =>
+            _dbGate.RunDetachedAsync(async () =>
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                await OnInitializedCore();
+            })
+        );
         // Start the integrity check after the initialization gate is released: its completion may
         // need the gate to reload the chapters, and the gate is not re-entrant.
-        StartIntegrityCheck();
+        if (!_disposed)
+        {
+            StartIntegrityCheck();
+        }
+    }
+
+    protected override async Task OnParametersSetAsync()
+    {
+        if (Disabled || !_loadedDisabledSnapshot || _reloadingTrackedState)
+        {
+            return;
+        }
+
+        _loadedDisabledSnapshot = false;
+        await ReloadTrackedStateAsync();
+    }
+
+    private async Task ReloadTrackedStateAsync()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _reloadingTrackedState = true;
+        try
+        {
+            await TrackPendingOperationAsync(() =>
+                _dbGate.RunDetachedAsync(async () =>
+                {
+                    if (_disposed)
+                    {
+                        return;
+                    }
+
+                    if (Disabled)
+                    {
+                        // A rename started again while this reload was queued. Restore the latch so
+                        // the next enable transition reloads tracked state and starts integrity.
+                        _loadedDisabledSnapshot = true;
+                        return;
+                    }
+
+                    await OnInitializedCore();
+                    StateHasChanged();
+                })
+            );
+        }
+        finally
+        {
+            _reloadingTrackedState = false;
+            if (!_disposed && !Disabled)
+            {
+                StartIntegrityCheck();
+                await RefreshAsync();
+            }
+        }
     }
 
     private async Task OnInitializedCore()
@@ -934,13 +1086,165 @@
         await LoadChapters();
 
         // Set up the reactive binding BEFORE updating merge cache so UI elements exist
+        EnsureChaptersBound();
+
+        // Force initial cache update and UI state refresh to ensure merge buttons appear
+        await ForceUpdateMergePossibilitiesAsync();
+    }
+
+    private void EnsureChaptersBound()
+    {
+        if (_chaptersBound)
+        {
+            return;
+        }
+
+        _chaptersBound = true;
         chapters.Connect()
             .Sort(new NaturalSortComparer<ChapterItem>(ci => ci.ExtractedMetadata?.ChapterTitle ?? string.Empty))
             .Bind(out chapterItems)
             .Subscribe();
+    }
 
-        // Force initial cache update and UI state refresh to ensure merge buttons appear
-        await ForceUpdateMergePossibilitiesAsync();
+    private async Task LoadDisabledSnapshotAsync()
+    {
+        try
+        {
+            await using ApplicationDbContext db = await DbContextFactory.CreateDbContextAsync();
+
+            Manga? snapshot = await db
+                .MangaSeries.AsNoTracking()
+                .Include(m => m.Library)
+                .Include(m => m.Chapters)
+                .ThenInclude(c => c.UpscalerProfile)
+                .FirstOrDefaultAsync(m => m.Id == Manga.Id);
+            if (snapshot == null)
+            {
+                Logger.LogWarning(
+                    "No manga found when loading disabled chapter snapshot for Manga ID {MangaId}.",
+                    Manga?.Id);
+            }
+            else
+            {
+                var splitStates = await db
+                    .ChapterSplitProcessingStates.Where(s => s.Chapter.MangaId == Manga.Id)
+                    .ToDictionaryAsync(s => s.ChapterId);
+
+                var splitFindingsCounts = await db
+                    .StripSplitFindings.Where(f => f.Chapter.MangaId == Manga.Id)
+                    .GroupBy(f => f.ChapterId)
+                    .Select(g => new { ChapterId = g.Key, Count = g.Count() })
+                    .ToDictionaryAsync(x => x.ChapterId, x => x.Count);
+
+                var mergedChapterIds = (
+                    await db
+                        .MergedChapterInfos.Where(m => m.Chapter.MangaId == Manga.Id)
+                        .Select(m => m.ChapterId)
+                        .ToListAsync()
+                ).ToHashSet();
+
+                // Soft-deleted profiles are filtered out by the global query filter, so a chapter
+                // still referencing one would render without a name. Load them with the filter
+                // ignored, matching what LoadChapters does through the tracked context.
+                var missingProfileIds = snapshot
+                    .Chapters.Where(c => c.UpscalerProfileId is not null && c.UpscalerProfile is null)
+                    .Select(c => c.UpscalerProfileId!.Value)
+                    .Distinct()
+                    .ToList();
+                if (missingProfileIds.Count > 0)
+                {
+                    var profiles = await db
+                        .UpscalerProfiles.IgnoreQueryFilters()
+                        .Where(p => missingProfileIds.Contains(p.Id))
+                        .ToListAsync();
+                    var profilesById = profiles.ToDictionary(p => p.Id);
+                    foreach (var chapter in snapshot.Chapters)
+                    {
+                        if (
+                            chapter.UpscalerProfileId is not null
+                            && chapter.UpscalerProfile is null
+                            && profilesById.TryGetValue(
+                                chapter.UpscalerProfileId.Value,
+                                out var profile
+                            )
+                        )
+                        {
+                            chapter.UpscalerProfile = profile;
+                        }
+                    }
+                }
+
+                var loadedItems = new List<ChapterItem>();
+                string? notUpscaledRoot = snapshot.Library?.NotUpscaledLibraryPath;
+                foreach (var chapter in snapshot.Chapters)
+                {
+                    try
+                    {
+                        if (string.IsNullOrEmpty(notUpscaledRoot))
+                        {
+                            Logger.LogWarning(
+                                "NotUpscaledLibraryPath is null or empty in LoadDisabledSnapshotAsync for Manga ID {MangaId}.",
+                                Manga.Id);
+                            continue;
+                        }
+
+                        if (string.IsNullOrEmpty(chapter.RelativePath))
+                        {
+                            Logger.LogWarning(
+                                "Chapter {ChapterId} has null or empty RelativePath.",
+                                chapter.Id);
+                            continue;
+                        }
+
+                        var extractedMetadata = await MetadataHandler.GetSeriesAndTitleFromComicInfoAsync(
+                            Path.Combine(notUpscaledRoot, chapter.RelativePath));
+
+                        loadedItems.Add(new ChapterItem
+                        {
+                            Chapter = chapter,
+                            ExtractedMetadata = extractedMetadata,
+                            NewTitle = extractedMetadata?.ChapterTitle ?? string.Empty,
+                            NewFileName = Path.GetFileNameWithoutExtension(chapter.FileName),
+                            IsMerged = mergedChapterIds.Contains(chapter.Id),
+                            SplitState = splitStates.GetValueOrDefault(chapter.Id),
+                            SplitFindingsCount = splitFindingsCounts.GetValueOrDefault(chapter.Id)
+                        });
+                    }
+                    catch (Exception e)
+                    {
+                        Logger.LogError(e, "Failed to load metadata for Chapter {ChapterId}", chapter.Id);
+                        Snackbar.Add(
+                            string.Format(Loc["Snackbar_LoadMetadata_Failure"], chapter.FileName),
+                            Severity.Error
+                        );
+                    }
+                }
+
+                EnsureChaptersBound();
+                chapters.Edit(innerList =>
+                {
+                    innerList.Clear();
+                    innerList.AddRange(loadedItems);
+                });
+                StateHasChanged();
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "Failed to load disabled chapter snapshot for Manga ID {MangaId}", Manga?.Id);
+        }
+        finally
+        {
+            // Mark the snapshot attempt handled even if it failed or found no manga: a later
+            // transition to enabled must still refresh through the tracked context.
+            _loadedDisabledSnapshot = true;
+        }
+
+        if (!_disposed && !Disabled)
+        {
+            _loadedDisabledSnapshot = false;
+            await ReloadTrackedStateAsync();
+        }
     }
 
     /// <summary>
@@ -1047,7 +1351,9 @@
                 }
 
                 // The gate is not re-entrant, but this is a fresh flow: RunAsync must acquire it so
-                // the reload cannot overlap an in-flight gated operation on the shared context.
+                // the reload cannot overlap an in-flight gated operation on the shared context. The
+                // token lets a queued reload cancel on disposal or supersession without touching
+                // the context.
                 await TryInvokeAsync(() => _dbGate.RunAsync(async () =>
                 {
                     // A dispose or cancellation that landed while this reload was queued must not
@@ -1062,7 +1368,7 @@
                     InvalidateMergePossibilitiesCache();
                     await UpdateMergePossibilitiesAsync();
                     StateHasChanged();
-                }));
+                }, cancellationToken));
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -1124,7 +1430,19 @@
 
     private void RunDetached(Func<Task> operation) => _ = RunDetachedAsync(operation);
 
-    private async Task RunDetachedAsync(Func<Task> operation)
+    private Task RunDetachedAsync(Func<Task> operation) =>
+        TrackPendingOperationAsync(async () =>
+        {
+            try
+            {
+                await InvokeAsync(operation);
+            }
+            catch (ObjectDisposedException) { }
+            catch (OperationCanceledException) { }
+            catch (InvalidOperationException) when (_disposed) { }
+        });
+
+    private async Task TrackPendingOperationAsync(Func<Task> operation)
     {
         lock (_lifecycleSync)
         {
@@ -1133,11 +1451,8 @@
 
         try
         {
-            await InvokeAsync(operation);
+            await operation();
         }
-        catch (ObjectDisposedException) { }
-        catch (OperationCanceledException) { }
-        catch (InvalidOperationException) when (_disposed) { }
         finally
         {
             TaskCompletionSource? completed;
@@ -1407,9 +1722,7 @@
         return match.Success ? match.Groups[1].Value : null;
     }
 
-    private Task MergeSelectedChapters() => _dbGate.RunAsync(MergeSelectedChaptersCore);
-
-    private async Task MergeSelectedChaptersCore()
+    private async Task MergeSelectedChapters()
     {
         if (!selectedChapters.Any())
         {
@@ -1426,47 +1739,157 @@
             return;
         }
 
-        // Get possible merge actions for the selected chapters
-        var mergeActionsWithoutLatest = await ChapterMergeCoordinator.GetPossibleMergeActionsAsync(
-            selectedChapterList,
-            includeLatestChapters: false);
+        bool needsLatestPrompt = false;
+        bool proceed = true;
 
-        var mergeActionsWithLatest = await ChapterMergeCoordinator.GetPossibleMergeActionsAsync(
-            selectedChapterList,
-            includeLatestChapters: true);
-
-        if (!mergeActionsWithLatest.HasAnyMergePossibilities)
+        await _dbGate.RunAsync(async () =>
         {
-            Snackbar.Add(Loc["Snackbar_NoValidMergeOperations"], Severity.Warning);
+            if (_disposed)
+            {
+                proceed = false;
+                return;
+            }
+
+            // Get possible merge actions for the selected chapters
+            var mergeActionsWithoutLatest = await ChapterMergeCoordinator.GetPossibleMergeActionsAsync(
+                selectedChapterList,
+                includeLatestChapters: false);
+
+            var mergeActionsWithLatest = await ChapterMergeCoordinator.GetPossibleMergeActionsAsync(
+                selectedChapterList,
+                includeLatestChapters: true);
+
+            if (!mergeActionsWithLatest.HasAnyMergePossibilities)
+            {
+                Snackbar.Add(Loc["Snackbar_NoValidMergeOperations"], Severity.Warning);
+                proceed = false;
+                return;
+            }
+
+            // If there's a difference, ask the user about latest chapters
+            var totalActionsWithoutLatest = mergeActionsWithoutLatest.NewMergeGroups.Count +
+                                            mergeActionsWithoutLatest.AdditionsToExistingMerged.Count;
+            var totalActionsWithLatest = mergeActionsWithLatest.NewMergeGroups.Count +
+                                         mergeActionsWithLatest.AdditionsToExistingMerged.Count;
+
+            if (totalActionsWithLatest > totalActionsWithoutLatest)
+            {
+                needsLatestPrompt = true;
+                return;
+            }
+
+            await PerformMergeOperations(mergeActionsWithLatest, includeLatestChapters: true);
+            proceed = false;
+        });
+
+        if (!proceed || !needsLatestPrompt)
+        {
             return;
         }
 
-        bool includeLatest = true;
+        // The prompt waits for user input and must not hold the gate.
+        var result = await DialogService.ShowMessageBoxAsync(
+            Loc["Dialog_LatestChapter_Title"],
+            Loc["Dialog_LatestChapter_Content"],
+            SharedLoc["Yes"], SharedLoc["No"]);
 
-        // If there's a difference, ask the user about latest chapters
-        var totalActionsWithoutLatest = mergeActionsWithoutLatest.NewMergeGroups.Count +
-                                        mergeActionsWithoutLatest.AdditionsToExistingMerged.Count;
-        var totalActionsWithLatest = mergeActionsWithLatest.NewMergeGroups.Count +
-                                     mergeActionsWithLatest.AdditionsToExistingMerged.Count;
+        if (result != true)
+            return;
 
-        if (totalActionsWithLatest > totalActionsWithoutLatest)
+        await _dbGate.RunAsync(async () =>
         {
-            var result = await DialogService.ShowMessageBoxAsync(
-                Loc["Dialog_LatestChapter_Title"],
-                Loc["Dialog_LatestChapter_Content"],
-                SharedLoc["Yes"], SharedLoc["No"]);
-
-            if (result != true)
+            if (_disposed)
+            {
                 return;
-        }
+            }
 
-        await PerformMergeOperations(mergeActionsWithLatest, includeLatest);
+            // State may have changed while the dialog was open; recompute before merging.
+            var mergeActionsWithLatest = await ChapterMergeCoordinator.GetPossibleMergeActionsAsync(
+                selectedChapterList,
+                includeLatestChapters: true);
+
+            if (!mergeActionsWithLatest.HasAnyMergePossibilities)
+            {
+                Snackbar.Add(Loc["Snackbar_NoValidMergeOperations"], Severity.Warning);
+                return;
+            }
+
+            await PerformMergeOperations(mergeActionsWithLatest, includeLatestChapters: true);
+        });
     }
 
-    private Task MergeChapterConfirm(Chapter chapter) =>
-        _dbGate.RunAsync(() => MergeChapterConfirmCore(chapter));
+    private async Task MergeChapterConfirm(Chapter chapter)
+    {
+        bool needsLatestPrompt = false;
+        bool handled = false;
+        string? mergeType = null;
+        string? baseNumber = null;
 
-    private async Task MergeChapterConfirmCore(Chapter chapter)
+        await _dbGate.RunAsync(async () =>
+        {
+            if (_disposed)
+            {
+                handled = true;
+                return;
+            }
+
+            var action = await ResolveChapterMergeActionAsync(chapter);
+            if (action == null)
+            {
+                handled = true;
+                return;
+            }
+
+            mergeType = action.Value.MergeType;
+            baseNumber = action.Value.BaseNumber;
+
+            if (!action.Value.HasActionsWithoutLatest)
+            {
+                needsLatestPrompt = true;
+                return;
+            }
+
+            await ExecuteChapterMergeActionAsync(action.Value);
+            handled = true;
+        });
+
+        if (handled || !needsLatestPrompt || mergeType == null || baseNumber == null)
+        {
+            return;
+        }
+
+        // The prompt waits for user input and must not hold the gate.
+        var result = await DialogService.ShowMessageBoxAsync(
+            Loc["Dialog_LatestChapter_Title"],
+            string.Format(Loc["Dialog_LatestChapterSpecific_Content"], mergeType, baseNumber),
+            SharedLoc["Yes"], SharedLoc["No"]);
+
+        if (result != true)
+            return;
+
+        await _dbGate.RunAsync(async () =>
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            // State may have changed while the dialog was open; recompute before merging.
+            var action = await ResolveChapterMergeActionAsync(chapter);
+            if (action == null)
+            {
+                return;
+            }
+
+            await ExecuteChapterMergeActionAsync(action.Value);
+        });
+    }
+
+    private async Task<(
+        List<Chapter> ChaptersToMerge,
+        string MergeType,
+        string BaseNumber,
+        bool HasActionsWithoutLatest)?> ResolveChapterMergeActionAsync(Chapter chapter)
     {
         // Get all chapters in the series to properly identify merge actions
         var allChapters = chapterItems.Where(ci => !ci.IsMerged).Select(ci => ci.Chapter).ToList();
@@ -1477,7 +1900,7 @@
         if (!mergeActions.HasAnyMergePossibilities)
         {
             Snackbar.Add(Loc["Snackbar_NoMergeOperationsForChapter"], Severity.Warning);
-            return;
+            return null;
         }
 
         // Find which merge action contains this chapter
@@ -1515,7 +1938,7 @@
         if (chaptersToMerge == null || baseNumber == null)
         {
             Snackbar.Add(Loc["Snackbar_ChapterNotMergeable"], Severity.Warning);
-            return;
+            return null;
         }
 
         // Check if latest chapter is involved
@@ -1523,28 +1946,22 @@
             chaptersToMerge,
             includeLatestChapters: false);
 
-        bool includeLatest = true;
-        var hasActionsWithoutLatest = mergeActionsWithoutLatest.NewMergeGroups.ContainsKey(baseNumber) ||
-                                      mergeActionsWithoutLatest.AdditionsToExistingMerged.ContainsKey(baseNumber);
+        bool hasActionsWithoutLatest = mergeActionsWithoutLatest.NewMergeGroups.ContainsKey(baseNumber) ||
+                                       mergeActionsWithoutLatest.AdditionsToExistingMerged.ContainsKey(baseNumber);
 
-        if (!hasActionsWithoutLatest)
+        return (chaptersToMerge, mergeType!, baseNumber, hasActionsWithoutLatest);
+    }
+
+    private async Task ExecuteChapterMergeActionAsync(
+        (List<Chapter> ChaptersToMerge, string MergeType, string BaseNumber, bool HasActionsWithoutLatest) action)
+    {
+        if (action.MergeType == "addition to existing merged chapter")
         {
-            var result = await DialogService.ShowMessageBoxAsync(
-                Loc["Dialog_LatestChapter_Title"],
-                string.Format(Loc["Dialog_LatestChapterSpecific_Content"], mergeType, baseNumber),
-                SharedLoc["Yes"], SharedLoc["No"]);
-
-            if (result != true)
-                return;
-        }
-
-        if (mergeType == "addition to existing merged chapter")
-        {
-            await PerformAdditionToExistingMerged(chaptersToMerge, baseNumber);
+            await PerformAdditionToExistingMerged(action.ChaptersToMerge, action.BaseNumber);
         }
         else
         {
-            await PerformMergeOperation(chaptersToMerge, includeLatest);
+            await PerformMergeOperation(action.ChaptersToMerge, includeLatestChapters: true);
         }
     }
 
@@ -1770,7 +2187,17 @@
     private void DetectSplits(Chapter chapter)
     {
         if (IsInteractionDisabled) return;
-        RunDetached(() => _dbGate.RunAsync(() => DetectSplitsCore(chapter)));
+        RunDetached(() =>
+            _dbGate.RunAsync(async () =>
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                await DetectSplitsCore(chapter);
+            })
+        );
     }
 
     private async Task DetectSplitsCore(Chapter chapter)

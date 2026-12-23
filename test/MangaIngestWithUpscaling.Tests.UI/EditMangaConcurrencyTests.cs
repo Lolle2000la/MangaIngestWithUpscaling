@@ -9,6 +9,7 @@ using MangaIngestWithUpscaling.Components.MangaManagement;
 using MangaIngestWithUpscaling.Components.MangaManagement.Chapters;
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.Analysis;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
@@ -20,6 +21,7 @@ using MangaIngestWithUpscaling.Shared.Services.Analysis;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
+using MangaIngestWithUpscaling.Tests.UI.Helpers;
 using Microsoft.AspNetCore.Components;
 using Microsoft.AspNetCore.Components.Web;
 using Microsoft.AspNetCore.Hosting;
@@ -83,6 +85,9 @@ public class EditMangaConcurrencyTests : BunitContext
         Services.AddSingleton<ILogger<EditManga>>(_logger);
         Services.AddSingleton<ILogger<ChapterList>>(Substitute.For<ILogger<ChapterList>>());
         Services.AddSingleton(_dbContext);
+        Services.AddSingleton<IDbContextFactory<ApplicationDbContext>>(
+            new TestContextFactory(() => _testDb.CreateContext())
+        );
         Services.AddSingleton(_metadataChanger);
         Services.AddSingleton(_snackbar);
         Services.AddSingleton(_metadataHandler);
@@ -99,6 +104,7 @@ public class EditMangaConcurrencyTests : BunitContext
         Services.AddSingleton(_splitProcessingCoordinator);
         Services.AddSingleton(_splitStateManager);
         Services.AddSingleton(_manualSplitService);
+        Services.AddSingleton(new CircuitDbContextGate());
 
         JSInterop.Mode = JSRuntimeMode.Loose;
         JSInterop.SetupVoid("mudPopover.initialize").SetVoidResult();

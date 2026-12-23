@@ -171,11 +171,14 @@
 
     private MudTable<Manga> table = default!;
 
-    // Serializes this component's DbContext work: the circuit-scoped context is shared with other
-    // components and services, and overlapping use makes EF throw "A second operation was started
-    // on this context instance". The gate is not re-entrant, so a gated operation must call the
-    // *Core method directly instead of another gated entry point. See AsyncGate.
-    private readonly AsyncGate _dbGate = new();
+    // Serializes DbContext work on the circuit-scoped context, which is shared with other
+    // components and services, so overlapping use makes EF throw "A second operation was started
+    // on this context instance". The gate is circuit-scoped (shared by all UI components/dialogs)
+    // and not re-entrant, so a gated operation must call the *Core method directly and must never
+    // await another gated helper, a nested RunAsync, or a dialog while holding it. See
+    // CircuitDbContextGate.
+    [Inject]
+    private CircuitDbContextGate _dbGate { get; set; } = default!;
 
     private Manga? mangaBeforeEdit;
 
@@ -281,7 +284,7 @@
     }
 
     private Task<TableData<Manga>> GetMangas(TableState state, CancellationToken cancellationToken) =>
-        _dbGate.RunAsync(() => GetMangasCore(state, cancellationToken));
+        _dbGate.RunAsync(() => GetMangasCore(state, cancellationToken), cancellationToken);
 
     private async Task<TableData<Manga>> GetMangasCore(TableState state, CancellationToken cancellationToken)
     {

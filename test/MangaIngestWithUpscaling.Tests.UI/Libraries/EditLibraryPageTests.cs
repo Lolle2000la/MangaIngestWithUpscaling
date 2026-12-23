@@ -8,6 +8,7 @@ using MangaIngestWithUpscaling.Components.FileSystem;
 using MangaIngestWithUpscaling.Components.Libraries;
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Tests.UI.Helpers;
 using Microsoft.Extensions.Localization;
@@ -38,6 +39,7 @@ public class EditLibraryPageTests : BunitContext
         Services.AddSingleton(Substitute.For<IDialogService>());
         Services.AddSingleton(Substitute.For<ISnackbar>());
         Services.AddSingleton(Substitute.For<FolderPickerViewModel>());
+        Services.AddSingleton(new CircuitDbContextGate());
 
         JSInterop.Mode = JSRuntimeMode.Loose;
         JSInterop.SetupVoid("mudPopover.initialize").SetVoidResult();
