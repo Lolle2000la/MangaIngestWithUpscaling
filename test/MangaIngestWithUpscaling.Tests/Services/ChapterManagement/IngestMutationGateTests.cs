@@ -1719,6 +1719,486 @@ public class IngestMutationGateTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
+    public async Task OriginalPlacement_WhenChapterRowInsertFailsPersistently_AlsoDropsDependentMergedChapterInfoAndSchedulesRecovery()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (Library library, Manga manga, string ingestRoot, string regularRoot) =
+            await SeedSingleOriginalLibraryAsync("chapter-failure-drops-merge-info");
+        string relative = Path.Combine("Series", "Chapter 1.cbz");
+        string sourcePath = Path.Combine(ingestRoot, relative);
+        string targetPath = Path.Combine(regularRoot, relative);
+        await CreateArchiveAsync(sourcePath, 1, ct);
+        string mergePayload = JsonSerializer.Serialize(
+            new MergedChapterInfo { MergedChapterNumber = "1", OriginalParts = [] }
+        );
+        FoundChapter foundChapter = new(
+            "Chapter 1.cbz",
+            relative,
+            ChapterStorageType.Cbz,
+            new ExtractedMetadata("Series", $"Merged Chapter __MERGE_INFO__{mergePayload}", "1")
+        );
+        var failure = new OneShotCommandFailureInterceptor(
+            command =>
+                command
+                    .CommandText.TrimStart()
+                    .StartsWith("INSERT", StringComparison.OrdinalIgnoreCase)
+                && command.CommandText.Contains("Chapters", StringComparison.OrdinalIgnoreCase)
+                && command
+                    .Parameters.Cast<DbParameter>()
+                    .Any(p =>
+                        p.Value is string value
+                        && value.Contains("Series", StringComparison.Ordinal)
+                        && value.Contains("Chapter 1.cbz", StringComparison.Ordinal)
+                    ),
+            () => new InvalidOperationException("injected chapter insert failure"),
+            persistent: true
+        );
+        await using ApplicationDbContext db = MutationGateTestSupport.CreateContextWithInterceptor(
+            _database,
+            failure
+        );
+        Library trackedLibrary = await db
+            .Libraries.Include(l => l.IngestPaths)
+            .FirstAsync(l => l.Id == library.Id, ct);
+        Manga trackedManga = await db
+            .MangaSeries.Include(m => m.Library)
+            .Include(m => m.Chapters)
+            .FirstAsync(m => m.Id == manga.Id, ct);
+        IngestSetup setup = BuildIngestProcessor(
+            db,
+            trackedLibrary,
+            trackedManga,
+            ingestRoot,
+            upscaledRoot: null,
+            isUpscaled: false,
+            new HookedFileSystem(),
+            foundChapter: foundChapter
+        );
+        failure.Enabled = true;
+
+        DbUpdateException thrown = await Assert.ThrowsAsync<DbUpdateException>(() =>
+            setup.Processor.ProcessAsync(trackedLibrary, ct).WaitAsync(TimeSpan.FromSeconds(30), ct)
+        );
+
+        Assert.Contains(
+            "injected chapter insert failure",
+            thrown.InnerException?.Message ?? string.Empty
+        );
+        Assert.Equal(3, failure.TriggerCount);
+        Assert.True(File.Exists(targetPath));
+
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Assert.False(
+            await verify
+                .Chapters.AsNoTracking()
+                .AnyAsync(c => c.MangaId == manga.Id && c.FileName == "Chapter 1.cbz", ct)
+        );
+        Assert.Empty(await verify.MergedChapterInfos.AsNoTracking().ToListAsync(ct));
+        List<PersistedTask> tasks = await verify.PersistedTasks.AsNoTracking().ToListAsync(ct);
+        Assert.Contains(tasks, task =>
+            task.Data is LibraryIntegrityCheckTask integrity && integrity.LibraryId == library.Id
+        );
+        Assert.Contains(setup.Logger.Entries, entry =>
+            entry.Message.Contains(
+                "detached 2 unsavable entity entry(ies)",
+                StringComparison.Ordinal
+            )
+            && entry.Message.Contains(
+                "placed files may lack chapter rows",
+                StringComparison.Ordinal
+            )
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task OriginalPlacement_SalvageWithNewProfileGroupBeforeDependentAddedChapter_PersistsBothWithRealForeignKey()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        const string name = "salvage-new-profile-dependent-chapter";
+        string regularRoot = Path.Combine(_tempRoot, name, "regular");
+        string upscaledRoot = Path.Combine(_tempRoot, name, "upscaled");
+        string ingestRoot = Path.Combine(_tempRoot, name, "ingest");
+        Directory.CreateDirectory(regularRoot);
+        Directory.CreateDirectory(upscaledRoot);
+        Directory.CreateDirectory(ingestRoot);
+        var library = new Library
+        {
+            Name = name,
+            IngestPaths = [new LibraryIngestPath { Path = ingestRoot, SortOrder = 0 }],
+            NotUpscaledLibraryPath = regularRoot,
+            UpscaledLibraryPath = upscaledRoot,
+            UpscaleOnIngest = false,
+            StripDetectionMode = StripDetectionMode.None,
+        };
+        var manga = new Manga { PrimaryTitle = "Series", Library = library };
+        await using (ApplicationDbContext seed = await _database.CreateContextAsync(ct))
+        {
+            seed.Libraries.Add(library);
+            seed.MangaSeries.Add(manga);
+            await seed.SaveChangesAsync(ct);
+        }
+
+        string regularRelative = Path.Combine("Series", "Chapter 1.cbz");
+        string upscaledRelative = Path.Combine("Series", "upscaled", "Chapter 1.cbz");
+        await CreateArchiveAsync(Path.Combine(ingestRoot, regularRelative), 1, ct);
+        await CreateArchiveAsync(Path.Combine(ingestRoot, upscaledRelative), 2, ct);
+        var profileDto = new UpscalerProfileJsonDto
+        {
+            Name = "Salvage New Profile",
+            UpscalerMethod = UpscalerMethod.MangaJaNai,
+            ScalingFactor = 2,
+            CompressionFormat = CompressionFormat.Avif,
+            Quality = 80,
+        };
+        var failure = new TransientSaveChangesFailureInterceptor { FailuresRemaining = 1 };
+        await using ApplicationDbContext db = MutationGateTestSupport.CreateContextWithInterceptor(
+            _database,
+            failure
+        );
+        Library trackedLibrary = await db
+            .Libraries.Include(l => l.IngestPaths)
+            .FirstAsync(l => l.Id == library.Id, ct);
+        Manga trackedManga = await db
+            .MangaSeries.Include(m => m.Library)
+            .Include(m => m.Chapters)
+            .FirstAsync(m => m.Id == manga.Id, ct);
+        var chapterProcessing = Substitute.For<IChapterProcessingService>();
+        chapterProcessing
+            .DetectUpscaledFileAsync(
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(ci =>
+            {
+                string relativePath = (string)ci[1]!;
+                bool isUpscaled = relativePath == upscaledRelative;
+                return Task.FromResult(
+                    (isUpscaled, isUpscaled ? (UpscalerProfileJsonDto?)profileDto : null)
+                );
+            });
+        chapterProcessing
+            .GetOrCreateMangaSeriesAsync(
+                Arg.Any<Library>(),
+                Arg.Any<string>(),
+                Arg.Any<string?>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(Task.FromResult(trackedManga));
+        FoundChapter original = new(
+            "Chapter 1.cbz",
+            regularRelative,
+            ChapterStorageType.Cbz,
+            new ExtractedMetadata("Series", "Chapter 1", "1")
+        );
+        FoundChapter upscaled = new(
+            "Chapter 1.cbz",
+            upscaledRelative,
+            ChapterStorageType.Cbz,
+            new ExtractedMetadata("Series", "Chapter 1", "1")
+        );
+        IngestSetup setup = BuildIngestProcessor(
+            db,
+            trackedLibrary,
+            trackedManga,
+            ingestRoot: ingestRoot,
+            upscaledRoot: ingestRoot,
+            isUpscaled: true,
+            new HookedFileSystem(),
+            foundChapters: [original, upscaled],
+            chapterProcessingService: chapterProcessing
+        );
+
+        await setup
+            .Processor.ProcessAsync(trackedLibrary, ct)
+            .WaitAsync(TimeSpan.FromSeconds(30), ct);
+
+        Assert.Equal(1, failure.TriggerCount);
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        UpscalerProfile storedProfile = await verify
+            .UpscalerProfiles.AsNoTracking()
+            .SingleAsync(p => p.Name == profileDto.Name, ct);
+        Assert.True(storedProfile.Id > 0);
+        Chapter storedChapter = await verify
+            .Chapters.AsNoTracking()
+            .SingleAsync(c => c.MangaId == manga.Id, ct);
+        Assert.True(storedChapter.IsUpscaled);
+        Assert.Equal(storedProfile.Id, storedChapter.UpscalerProfileId);
+        List<PersistedTask> tasks = await verify.PersistedTasks.AsNoTracking().ToListAsync(ct);
+        Assert.DoesNotContain(tasks, task => task.Data is LibraryIntegrityCheckTask);
+        Assert.Contains(setup.Logger.Entries, entry =>
+            entry.Message.Contains(
+                "retrying persisted all pending rows without detaching",
+                StringComparison.Ordinal
+            )
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task OriginalPlacement_WhenStandaloneMergedChapterInfoInsertFailsPersistently_PreservesConsumedPartsAndSchedulesRecovery()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        const string name = "merge-info-insert-failure-preserves-parts";
+        string ingestRoot = Path.Combine(_tempRoot, name, "ingest");
+        string regularRoot = Path.Combine(_tempRoot, name, "regular");
+        Directory.CreateDirectory(ingestRoot);
+        Directory.CreateDirectory(regularRoot);
+        var library = new Library
+        {
+            Name = name,
+            IngestPaths = [new LibraryIngestPath { Path = ingestRoot, SortOrder = 0 }],
+            NotUpscaledLibraryPath = regularRoot,
+            UpscaleOnIngest = false,
+            StripDetectionMode = StripDetectionMode.None,
+            MergeChapterParts = true,
+        };
+        var manga = new Manga
+        {
+            PrimaryTitle = "Series",
+            Library = library,
+            MergeChapterParts = true,
+        };
+        await using (ApplicationDbContext seed = await _database.CreateContextAsync(ct))
+        {
+            seed.Libraries.Add(library);
+            seed.MangaSeries.Add(manga);
+            await seed.SaveChangesAsync(ct);
+        }
+
+        string part1Relative = Path.Combine("Series", "Chapter 1.1.cbz");
+        string part2Relative = Path.Combine("Series", "Chapter 1.2.cbz");
+        string part1SourcePath = Path.Combine(ingestRoot, part1Relative);
+        string part2SourcePath = Path.Combine(ingestRoot, part2Relative);
+        await CreateArchiveAsync(part1SourcePath, 1, ct);
+        await CreateArchiveAsync(part2SourcePath, 2, ct);
+        string mergedRelative = Path.Combine("Series", "Chapter 1.cbz");
+        string mergedTargetPath = Path.Combine(regularRoot, mergedRelative);
+        await CreateArchiveAsync(mergedTargetPath, 3, ct);
+        FoundChapter part1 = new(
+            "Chapter 1.1.cbz",
+            part1Relative,
+            ChapterStorageType.Cbz,
+            new ExtractedMetadata("Series", "Chapter 1.1", "1.1")
+        );
+        FoundChapter part2 = new(
+            "Chapter 1.2.cbz",
+            part2Relative,
+            ChapterStorageType.Cbz,
+            new ExtractedMetadata("Series", "Chapter 1.2", "1.2")
+        );
+        FoundChapter merged = new(
+            "Chapter 1.cbz",
+            mergedRelative,
+            ChapterStorageType.Cbz,
+            new ExtractedMetadata("Series", "Chapter 1", "1")
+        );
+        MergeInfo mergeInfo = new(
+            merged,
+            [
+                new OriginalChapterPart
+                {
+                    FileName = part1.FileName,
+                    ChapterNumber = "1.1",
+                    Metadata = part1.Metadata,
+                },
+                new OriginalChapterPart
+                {
+                    FileName = part2.FileName,
+                    ChapterNumber = "1.2",
+                    Metadata = part2.Metadata,
+                },
+            ],
+            "1"
+        );
+        var failure = new OneShotCommandFailureInterceptor(
+            command =>
+                command
+                    .CommandText.TrimStart()
+                    .StartsWith("INSERT", StringComparison.OrdinalIgnoreCase)
+                && command.CommandText.Contains(
+                    "MergedChapterInfos",
+                    StringComparison.OrdinalIgnoreCase
+                ),
+            () => new InvalidOperationException("injected merge-info insert failure"),
+            persistent: true
+        );
+        await using ApplicationDbContext db = MutationGateTestSupport.CreateContextWithInterceptor(
+            _database,
+            failure
+        );
+        Library trackedLibrary = await db
+            .Libraries.Include(l => l.IngestPaths)
+            .FirstAsync(l => l.Id == library.Id, ct);
+        Manga trackedManga = await db
+            .MangaSeries.Include(m => m.Library)
+            .Include(m => m.Chapters)
+            .FirstAsync(m => m.Id == manga.Id, ct);
+        var merger = Substitute.For<IChapterPartMerger>();
+        merger
+            .ProcessChapterMergingAsync(
+                Arg.Any<List<FoundChapter>>(),
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<HashSet<string>>(),
+                Arg.Any<Func<FoundChapter, string>?>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(Task.FromResult(new ChapterMergeResult([part1, part2, merged], [mergeInfo])));
+        IngestSetup setup = BuildIngestProcessor(
+            db,
+            trackedLibrary,
+            trackedManga,
+            ingestRoot: ingestRoot,
+            upscaledRoot: null,
+            isUpscaled: false,
+            new HookedFileSystem(),
+            foundChapters: [part1, part2],
+            chapterPartMergerOverride: merger
+        );
+        failure.Enabled = true;
+
+        DbUpdateException thrown = await Assert.ThrowsAsync<DbUpdateException>(() =>
+            setup.Processor.ProcessAsync(trackedLibrary, ct).WaitAsync(TimeSpan.FromSeconds(30), ct)
+        );
+
+        Assert.Contains(
+            "injected merge-info insert failure",
+            thrown.InnerException?.Message ?? string.Empty
+        );
+        Assert.True(File.Exists(part1SourcePath));
+        Assert.True(File.Exists(part2SourcePath));
+        Assert.True(File.Exists(mergedTargetPath));
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Chapter storedMerged = await verify
+            .Chapters.AsNoTracking()
+            .SingleAsync(c => c.MangaId == manga.Id, ct);
+        Assert.Equal("Chapter 1.cbz", storedMerged.FileName);
+        Assert.Empty(await verify.MergedChapterInfos.AsNoTracking().ToListAsync(ct));
+        List<PersistedTask> tasks = await verify.PersistedTasks.AsNoTracking().ToListAsync(ct);
+        Assert.Contains(tasks, task =>
+            task.Data is LibraryIntegrityCheckTask integrity && integrity.LibraryId == library.Id
+        );
+        Assert.Contains(setup.Logger.Entries, entry =>
+            entry.Message.Contains(
+                "Preserving 2 merged ingest input part(s)",
+                StringComparison.Ordinal
+            )
+        );
+        Assert.Contains(setup.Logger.Entries, entry =>
+            entry.Message.Contains(
+                "detached 1 unsavable entity entry(ies)",
+                StringComparison.Ordinal
+            )
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task UpscaledIngestMatch_WhenChapterChangedConcurrentlyAndRecoveryEnqueueHangs_ReturnsBoundedAndLogsUnrecovered()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (
+            Library library,
+            Manga manga,
+            string regularRoot,
+            _,
+            _,
+            string upscaledSourcePath,
+            string targetPath
+        ) = await SeedUpscaledOnlyLibraryAsync(
+            "upscaled-match-changed-hanging-enqueue",
+            libraryId: 50914
+        );
+        Chapter tracked = await _dbContext.Chapters.SingleAsync(c => c.MangaId == manga.Id, ct);
+        string originalPath = Path.Combine(regularRoot, "Series", "Chapter 1.cbz");
+        byte[] originalBytes = await File.ReadAllBytesAsync(originalPath, ct);
+        byte[] publishedBytes = await File.ReadAllBytesAsync(upscaledSourcePath, ct);
+        bool mutated = false;
+        var fileSystem = new HookedFileSystem
+        {
+            BeforeMove = (_, destination, _) =>
+            {
+                if (!PathEquals(destination, targetPath) || mutated)
+                {
+                    return;
+                }
+
+                mutated = true;
+                using ApplicationDbContext concurrent = _database.CreateContext();
+                Chapter row = concurrent.Chapters.Single(c => c.Id == tracked.Id);
+                row.FileName = "Chapter 1-renamed.cbz";
+                row.RelativePath = Path.Combine("Series", "Chapter 1-renamed.cbz");
+                concurrent.SaveChanges();
+            },
+        };
+        var hangingQueue = Substitute.For<ITaskQueue>();
+        var pendingEnqueue = new TaskCompletionSource<object?>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var enqueueEntered = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        hangingQueue
+            .EnqueueAsync(Arg.Any<LibraryIntegrityCheckTask>())
+            .Returns(_ =>
+            {
+                enqueueEntered.TrySetResult(true);
+                return pendingEnqueue.Task;
+            });
+        IngestSetup setup = BuildIngestProcessor(
+            _dbContext,
+            library,
+            manga,
+            ingestRoot: library.IngestPaths.Single().Path,
+            upscaledRoot: library.IngestPaths.Single().Path,
+            isUpscaled: true,
+            fileSystem,
+            taskQueue: hangingQueue
+        );
+        try
+        {
+            await setup.Processor.ProcessAsync(library, ct).WaitAsync(TimeSpan.FromSeconds(15), ct);
+
+            Assert.True(mutated);
+            Assert.True(File.Exists(targetPath));
+            Assert.Equal(publishedBytes, await File.ReadAllBytesAsync(targetPath, ct));
+            Assert.True(File.Exists(originalPath));
+            Assert.Equal(originalBytes, await File.ReadAllBytesAsync(originalPath, ct));
+            Assert.True(
+                enqueueEntered.Task.IsCompletedSuccessfully,
+                "The non-cancellation recovery enqueue must have been attempted before timing out."
+            );
+            await hangingQueue.Received(1).EnqueueAsync(Arg.Any<LibraryIntegrityCheckTask>());
+            Assert.Contains(setup.Logger.Entries, entry =>
+                entry.Level == LogLevel.Warning
+                && entry.Message.Contains(
+                    "could not be arranged within the integrity recovery scheduling grace period",
+                    StringComparison.Ordinal
+                )
+                && entry.Message.Contains(
+                    "the published upscaled archive remains unmarked",
+                    StringComparison.Ordinal
+                )
+            );
+            Assert.DoesNotContain(setup.Logger.Entries, entry =>
+                entry.Message.Contains(
+                    "library integrity recovery check was scheduled",
+                    StringComparison.Ordinal
+                )
+            );
+        }
+        finally
+        {
+            pendingEnqueue.TrySetResult(null);
+            LibraryIntegrityRecoveryScheduler.ForgetLibrary(library.Id);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
     public async Task UpscaledIngestMatch_WhenCancelledAndRecoveryEnqueueHangs_ReturnsWithinGracePeriodAndLogsUnrecovered()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
@@ -5768,7 +6248,8 @@ public class IngestMutationGateTests : IAsyncDisposable
         IReadOnlyList<FoundChapter>? foundChapters = null,
         IChapterInIngestRecognitionService? chapterRecognitionService = null,
         IChapterProcessingService? chapterProcessingService = null,
-        ITaskQueue? taskQueue = null
+        ITaskQueue? taskQueue = null,
+        IChapterPartMerger? chapterPartMergerOverride = null
     )
     {
         var chapterRecognition = chapterRecognitionService
@@ -5783,7 +6264,7 @@ public class IngestMutationGateTests : IAsyncDisposable
             );
         var changedNotifier = Substitute.For<IChapterChangedNotifier>();
         changedNotifier.Notify(Arg.Any<Chapter>(), Arg.Any<bool>()).Returns(Task.CompletedTask);
-        var chapterPartMerger = Substitute.For<IChapterPartMerger>();
+        var chapterPartMerger = chapterPartMergerOverride ?? Substitute.For<IChapterPartMerger>();
         var mergeCoordinator = Substitute.For<IChapterMergeCoordinator>();
         mergeCoordinator
             .IsChapterPartAlreadyMergedAsync(

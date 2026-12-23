@@ -29,13 +29,20 @@ namespace MangaIngestWithUpscaling.Services.LibraryIntegrity;
 /// gate per removed library.
 /// </para>
 /// <para>
-/// A cancelled/timed-out enqueue task that is still running is tracked per library until it
-/// completes so a later caller cannot observe "no pending check" and enqueue a duplicate before
-/// the abandoned task's insert lands.
+/// A cancelled/timed-out enqueue task that is still running is tracked per library so a later
+/// caller joins and observes it (bounded by a timeout) instead of racing a duplicate insert or
+/// silently dropping its own recovery. If the abandoned task completes without inserting a pending
+/// check, the joining caller proceeds to enqueue one itself; if it is still stuck after the bound,
+/// the stale entry is evicted so recovery is never blocked permanently.
 /// </para>
 /// </remarks>
 public static class LibraryIntegrityRecoveryScheduler
 {
+    // Upper bound on how long a later caller joins an abandoned in-flight enqueue before evicting
+    // it. The abandoned call may be blocked on a hung queue/database that ignores cancellation, so
+    // waiting forever would turn one stuck enqueue into a permanent recovery outage for the library.
+    internal static readonly TimeSpan DefaultInFlightWaitTimeout = TimeSpan.FromSeconds(5);
+
     // Serializes the existing-task query and the enqueue for one library so concurrent callers
     // cannot both observe "no pending check" and enqueue duplicates. The gates are process-local
     // (single-instance serialization); multi-instance deployments still rely on the persisted task
@@ -44,18 +51,23 @@ public static class LibraryIntegrityRecoveryScheduler
     private static readonly ConcurrentDictionary<int, SemaphoreSlim> LibraryGates = new();
 
     // Enqueue tasks abandoned on cancellation/timeout that may still insert a persisted check
-    // after the caller returned. While one is in flight, another caller for the same library must
-    // not enqueue a second check (the abandoned task may later commit one); the entry is removed
-    // only once that task completes, before any future caller can observe "no pending check" and
-    // enqueue a duplicate.
+    // after the caller returned. While one is in flight, another caller for the same library joins
+    // it instead of enqueueing a second check (the abandoned task may later commit one). The entry
+    // is removed when that task completes (or is evicted after a bounded wait), before any future
+    // caller can observe "no pending check" and enqueue a duplicate.
     private static readonly ConcurrentDictionary<int, Task> InFlightEnqueues = new();
 
     /// <summary>
-    /// Drops the in-memory gate for a deleted library. The semaphore is not disposed because an
-    /// in-flight <see cref="TryEnqueueAsync" /> call may still hold or release it; once unreachable
-    /// it is reclaimed by the GC.
+    /// Drops the in-memory gate and any abandoned in-flight enqueue tracking for a deleted library.
+    /// The semaphore is not disposed because an in-flight <see cref="TryEnqueueAsync" /> call may
+    /// still hold or release it; once unreachable it is reclaimed by the GC.
     /// </summary>
-    public static bool ForgetLibrary(int libraryId) => LibraryGates.TryRemove(libraryId, out _);
+    public static bool ForgetLibrary(int libraryId)
+    {
+        bool gateRemoved = LibraryGates.TryRemove(libraryId, out _);
+        bool inFlightRemoved = InFlightEnqueues.TryRemove(libraryId, out _);
+        return gateRemoved || inFlightRemoved;
+    }
 
     /// <summary>
     /// Enqueues a <see cref="LibraryIntegrityCheckTask"/> for <paramref name="library"/> unless one
@@ -69,7 +81,8 @@ public static class LibraryIntegrityRecoveryScheduler
         ITaskQueue? taskQueue,
         Library? library,
         ILogger logger,
-        CancellationToken cancellationToken = default
+        CancellationToken cancellationToken = default,
+        TimeSpan? inFlightWaitTimeout = null
     )
     {
         if (library is null)
@@ -93,13 +106,18 @@ public static class LibraryIntegrityRecoveryScheduler
         await gate.WaitAsync(cancellationToken);
         try
         {
-            if (InFlightEnqueues.ContainsKey(library.Id))
+            if (InFlightEnqueues.TryGetValue(library.Id, out Task? inFlight))
             {
-                logger.LogDebug(
-                    "Skipping library integrity recovery for library {LibraryId}: an earlier enqueue attempt is still in flight and may commit a pending check.",
-                    library.Id
+                await JoinInFlightEnqueueAsync(
+                    library.Id,
+                    inFlight,
+                    inFlightWaitTimeout ?? DefaultInFlightWaitTimeout,
+                    logger,
+                    cancellationToken
                 );
-                return false;
+                // Remove the entry only when it still refers to the task we joined; a newer
+                // abandoned attempt may have replaced it after eviction and must not be dropped.
+                InFlightEnqueues.TryRemove(new KeyValuePair<int, Task>(library.Id, inFlight));
             }
 
             try
@@ -168,7 +186,9 @@ public static class LibraryIntegrityRecoveryScheduler
                                     int
                                 ))
                                     state!;
-                                inFlight.TryRemove(libraryId, out _);
+                                // Only remove this exact abandoned attempt: an evicted entry may
+                                // already have been replaced by a later caller's attempt.
+                                inFlight.TryRemove(new KeyValuePair<int, Task>(libraryId, task));
                             },
                             (InFlightEnqueues, library.Id),
                             CancellationToken.None,
@@ -194,5 +214,70 @@ public static class LibraryIntegrityRecoveryScheduler
         {
             gate.Release();
         }
+    }
+
+    /// <summary>
+    /// Waits a bounded time for an earlier abandoned enqueue for the same library to settle so this
+    /// caller observes its outcome instead of racing its insert. A fault (no persisted row) or a
+    /// timeout lets the caller proceed with its own recovery enqueue; caller cancellation propagates
+    /// and keeps the in-flight entry for later callers.
+    /// </summary>
+    private static async Task JoinInFlightEnqueueAsync(
+        int libraryId,
+        Task inFlight,
+        TimeSpan timeout,
+        ILogger logger,
+        CancellationToken cancellationToken
+    )
+    {
+        if (inFlight.IsCompleted)
+        {
+            ObserveInFlightFailure(inFlight, libraryId, logger);
+            return;
+        }
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(timeout);
+        try
+        {
+            await inFlight.WaitAsync(timeoutCts.Token);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (OperationCanceledException)
+        {
+            logger.LogWarning(
+                "Timed out after {Timeout} waiting for an earlier abandoned library integrity recovery enqueue for library {LibraryId}; evicting the stale in-flight entry and continuing.",
+                timeout,
+                libraryId
+            );
+            ObserveInFlightFailure(inFlight, libraryId, logger);
+        }
+        catch (Exception ex)
+        {
+            _ = inFlight.Exception;
+            logger.LogWarning(
+                ex,
+                "An earlier abandoned library integrity recovery enqueue for library {LibraryId} faulted; continuing with a fresh enqueue attempt.",
+                libraryId
+            );
+        }
+    }
+
+    private static void ObserveInFlightFailure(Task inFlight, int libraryId, ILogger logger)
+    {
+        if (!inFlight.IsFaulted)
+        {
+            return;
+        }
+
+        logger.LogWarning(
+            inFlight.Exception,
+            "An earlier abandoned library integrity recovery enqueue for library {LibraryId} completed faulted without scheduling a check.",
+            libraryId
+        );
+        _ = inFlight.Exception;
     }
 }

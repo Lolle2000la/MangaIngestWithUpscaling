@@ -3208,10 +3208,10 @@ public partial class IngestProcessor(
                     upscaleTargetPath,
                     markOutcomeDescription
                 );
-                await TryScheduleLibraryIntegrityRecoveryAsync(
+                await TryScheduleLibraryIntegrityRecoveryBoundedAsync(
                     library,
                     $"Scheduling library integrity recovery after a concurrently {markOutcomeDescription} chapter row for published ingest upscaled chapter {renamedUpscaled.FileName}",
-                    cancellationToken
+                    boundedWaitDescription: "integrity recovery scheduling grace period"
                 );
                 return null;
             }
@@ -3420,6 +3420,26 @@ public partial class IngestProcessor(
                     )
                     {
                         property.OriginalValue = originalValue;
+                    }
+                }
+            }
+
+            if (Entity is Chapter chapter && CapturedUpscalerProfile is { } capturedProfile)
+            {
+                // Detaching a newly added profile clears the dependent chapter's temporary FK, and
+                // the profile group is saved before the chapter group. Rebind to the persisted
+                // profile (with its real key) when it is still tracked; a discarded profile leaves
+                // the null references ClearProfileReferences already cleared.
+                if (context.Entry(capturedProfile).State != EntityState.Detached)
+                {
+                    chapter.UpscalerProfile = capturedProfile;
+                    if (capturedProfile.Id != 0)
+                    {
+                        chapter.UpscalerProfileId = capturedProfile.Id;
+                    }
+                    else if (CapturedUpscalerProfileId is int capturedProfileId)
+                    {
+                        chapter.UpscalerProfileId = capturedProfileId;
                     }
                 }
             }
@@ -3897,6 +3917,17 @@ public partial class IngestProcessor(
                         outcome.RequiresIntegrityRecovery = true;
                     }
 
+                    break;
+                case MergedChapterInfo:
+                    // A lost merge-info row leaves its merged chapter without durable merge
+                    // provenance (and without which the consumed source parts are not safe to
+                    // delete), so integrity recovery must run and the source parts must be kept.
+                    outcome.RequiresIntegrityRecovery = true;
+                    break;
+                default:
+                    // Any other discarded pending work-unit row may leave placed files or merged
+                    // chapters without their database row; err on the side of requiring recovery.
+                    outcome.RequiresIntegrityRecovery = true;
                     break;
             }
         }
