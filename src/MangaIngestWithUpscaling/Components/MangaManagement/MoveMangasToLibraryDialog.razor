@@ -8,7 +8,7 @@
 @inject ISnackbar Snackbar
 @inject ILogger<MoveMangasToLibraryDialog> Logger
 
-<MudDialog Options="NonDismissibleOptions">
+<MudDialog Options="NonDismissibleDialogOptions.Default">
     <DialogContent>
         <MudStack>
             <MudText>
@@ -36,17 +36,6 @@
 
 @code {
     [CascadingParameter] private IMudDialogInstance MudDialog { get; set; } = default!;
-    // Default options so direct callers cannot dismiss the dialog while a mutation is in flight.
-    private static DialogOptions NonDismissibleOptions =>
-        new()
-        {
-            BackdropClick = false,
-            CloseOnEscapeKey = false,
-            CloseButton = false,
-        };
-
-
-
     [Parameter] public required List<Manga> Mangas { get; set; }
 
     private Library? selected;

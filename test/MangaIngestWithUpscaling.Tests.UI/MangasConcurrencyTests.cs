@@ -379,6 +379,7 @@ public class MangasConcurrencyTests : BunitContext
         );
         Assert.False(captured.BackdropClick ?? true);
         Assert.False(captured.CloseOnEscapeKey ?? true);
+        Assert.False(captured.CloseOnNavigation ?? true);
         Assert.False(captured.CloseButton ?? true);
         Assert.True((bool)GetPrivateField(component.Instance, "_isProcessing"));
 

@@ -123,9 +123,10 @@ internal static class OriginalArchiveProtectionPreflight
     ///     before the index load and once after the index load before evaluation, so a mutation
     ///     committed between the first refresh and the index stamp capture cannot leave tracked rows
     ///     stale while the loaded index/stamp already observes it. Returning null on either call
-    ///     fails closed as unavailable; a changed library id or configured-root set on the second
-    ///     call invalidates the index and retries bounded, failing closed with the canonical stale
-    ///     reason.
+    ///     fails closed as unavailable without retrying; the second call also invalidates the
+    ///     loaded index first. A changed library id or configured-root set on the second call
+    ///     invalidates the index and retries bounded, failing closed with the canonical stale reason
+    ///     on exhaustion.
     /// </param>
     /// <param name="evaluateAsync">
     ///     Evaluates source/target protection decisions against the freshly loaded index and the
@@ -357,9 +358,11 @@ internal static class OriginalArchiveProtectionPreflight
     ///     Reloads the current libraries (and the manga/chapter rows the caller tracks) from the
     ///     database. It is invoked twice per attempt and must be idempotent and read-only: once
     ///     before the index loads and once after all indexes load and are pre-validated before
-    ///     evaluation. Empty/null results fail closed as unavailable; a changed distinct library id
-    ///     set or configured-root set per library on the second call invalidates every index and
-    ///     retries bounded, failing closed with the canonical stale reason.
+    ///     evaluation. A null or empty result on the first call fails closed as unavailable; a null
+    ///     or empty second result is treated as a library-set mismatch like a changed distinct
+    ///     library id set or changed configured-root set per library, so it invalidates every
+    ///     index, retries bounded, and fails closed with the canonical stale reason (populating the
+    ///     per-library failure reasons for the previously resolved library ids on exhaustion).
     /// </param>
     internal static async Task<OriginalArchivePreflightEvaluation<T>> EvaluateManyAsync<T>(
         ApplicationDbContext dbContext,

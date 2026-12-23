@@ -761,6 +761,7 @@ public class FilteredImagesConcurrencyTests : BunitContext
         Assert.NotNull(mudDialog.Options);
         Assert.False(mudDialog.Options!.BackdropClick);
         Assert.False(mudDialog.Options.CloseOnEscapeKey);
+        Assert.False(mudDialog.Options.CloseOnNavigation);
         Assert.False(mudDialog.Options.CloseButton);
         Assert.DoesNotContain(provider.FindComponents<MudIconButton>(), button =>
             button.Instance.Icon == Icons.Material.Filled.Close
@@ -785,6 +786,7 @@ public class FilteredImagesConcurrencyTests : BunitContext
         Assert.NotNull(mudDialog.Options);
         Assert.False(mudDialog.Options!.BackdropClick);
         Assert.False(mudDialog.Options.CloseOnEscapeKey);
+        Assert.False(mudDialog.Options.CloseOnNavigation);
         Assert.False(mudDialog.Options.CloseButton);
         Assert.DoesNotContain(provider.FindComponents<MudIconButton>(), button =>
             button.Instance.Icon == Icons.Material.Filled.Close
@@ -991,6 +993,7 @@ public class FilteredImagesConcurrencyTests : BunitContext
         Assert.NotNull(options);
         Assert.False(options!.BackdropClick);
         Assert.False(options.CloseOnEscapeKey);
+        Assert.False(options.CloseOnNavigation);
         Assert.False(options.CloseButton);
 
         // The cancel completion must release the busy guard so another dialog can be opened.
@@ -1033,6 +1036,7 @@ public class FilteredImagesConcurrencyTests : BunitContext
         Assert.NotNull(options);
         Assert.False(options!.BackdropClick);
         Assert.False(options.CloseOnEscapeKey);
+        Assert.False(options.CloseOnNavigation);
         Assert.False(options.CloseButton);
 
         component.WaitForAssertion(
