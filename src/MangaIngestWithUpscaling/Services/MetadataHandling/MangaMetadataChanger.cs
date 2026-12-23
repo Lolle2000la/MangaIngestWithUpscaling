@@ -73,76 +73,6 @@ public class MangaMetadataChanger(
             throw new ArgumentNullException(loc["Error_MangaOrLibraryNotFound"]);
         }
 
-        string? upscaledLibraryPath = chapter.Manga.Library.UpscaledLibraryPath;
-        if (string.IsNullOrEmpty(upscaledLibraryPath))
-        {
-            throw new InvalidOperationException(loc["Error_UpscaledLibraryPathNotSet"]);
-        }
-
-        string notUpscaledRoot = chapter.Manga.Library.NotUpscaledLibraryPath;
-        ArchiveDecision rootDecision = await ArchiveFileSafety.EvaluateLibraryRootAliasesAsync(
-            notUpscaledRoot,
-            upscaledLibraryPath,
-            logger
-        );
-        if (rootDecision.Action != ArchiveMutationDecision.Proceed)
-        {
-            string message =
-                $"Refusing to apply manga title '{newTitle}' to upscaled chapter {chapter.Id}: {rootDecision.Reason}. No files or metadata were changed.";
-            logger.LogError(message);
-            throw new InvalidOperationException(message);
-        }
-
-        string canonicalRelativePath = ChapterArchivePath.Relative(newTitle, chapter.FileName);
-        bool titleChanged = !string.Equals(
-            newTitle,
-            chapter.Manga.PrimaryTitle,
-            StringComparison.Ordinal
-        );
-        string canonicalOriginalPath = Path.Combine(notUpscaledRoot, canonicalRelativePath);
-        string legacyOriginalPath = Path.Combine(notUpscaledRoot, chapter.RelativePath);
-        bool rowAtCanonical = string.Equals(
-            chapter.RelativePath,
-            canonicalRelativePath,
-            StringComparison.Ordinal
-        );
-        bool legacyOriginalExists =
-            File.Exists(legacyOriginalPath) || fileSystem.FileExists(legacyOriginalPath);
-        bool canonicalOriginalExists =
-            File.Exists(canonicalOriginalPath) || fileSystem.FileExists(canonicalOriginalPath);
-        // A canonical original only makes the canonical row path safe when the row is already there
-        // or there is no legacy original, or both originals are byte-identical. When both exist with
-        // differing bytes, keep the legacy path so neither original nor archive is overwritten.
-        bool originalsCompatible =
-            canonicalOriginalExists
-            && (
-                rowAtCanonical
-                || !legacyOriginalExists
-                || UpscaledChapterFileHelper.FilesAreByteIdentical(
-                    legacyOriginalPath,
-                    canonicalOriginalPath
-                )
-            );
-        // A legacy row path is only rebound to the canonical title directory when the title changed,
-        // the original already sits there compatibly, or the row is already canonical. Otherwise
-        // the archive is reconciled at the row's existing path so the row is never rebound without
-        // its original.
-        bool useCanonicalRelative = titleChanged || originalsCompatible || rowAtCanonical;
-        string targetRelativePath = useCanonicalRelative
-            ? canonicalRelativePath
-            : chapter.RelativePath;
-        string newChapterPath = Path.Combine(upscaledLibraryPath, targetRelativePath);
-
-        bool sourceExists = fileSystem.FileExists(origChapterPath);
-        bool targetExists = fileSystem.FileExists(newChapterPath) || File.Exists(newChapterPath);
-        if (!sourceExists && !targetExists)
-        {
-            // Another actor may already have moved the archive to the canonical path; when neither
-            // path has it there is nothing to reconcile.
-            throw new InvalidOperationException(loc["Error_ChapterFileNotFound"]);
-        }
-
-        string currentUpscaledRoot = upscaledLibraryPath;
         Library callerLibrary = chapter.Manga.Library;
         int expectedMangaId = chapter.MangaId != 0 ? chapter.MangaId : chapter.Manga.Id;
         string expectedRelativePath = chapter.RelativePath;
@@ -151,21 +81,32 @@ public class MangaMetadataChanger(
         int? expectedUpscalerProfileId = chapter.UpscalerProfileId;
 
         // Reuse a caller-validated snapshot when supplied; otherwise load one only through the
-        // shared-read-lease preflight over fresh contexts. Whatever snapshot ends up here is
-        // re-validated under the gate held for the move, so a stale or incomplete reuse target fails
-        // closed to a fresh load rather than mutating against it.
+        // shared-read-lease preflight over fresh contexts. The fresh library is resolved either way
+        // (the snapshot only protects originals), because a stale caller library must not determine
+        // the roots, expected values or target path. Whatever snapshot ends up here is re-validated
+        // under the gate held for the move, so a stale or incomplete reuse target fails closed to a
+        // fresh load rather than mutating against it.
         bool suppliedProtectedOriginals = protectedOriginals is not null;
-        Library currentLibrary = callerLibrary;
-        string sourceLibraryRoot = currentUpscaledRoot;
+        Library currentLibrary = await ResolveFreshApplyCurrentLibraryAsync(
+            chapter,
+            callerLibrary,
+            CancellationToken.None
+        );
         UscaledSourceLibrary? resolvedSourceLibrary = null;
 
-        // A library move or merge can enqueue this relocation with the upscaled archive still at
-        // its old library's upscaled path. Locate that configured library's root and protect both
-        // libraries' originals; an incomplete combined index refuses without moving anything.
-        bool sourcePathOutsideCurrentRoot = !ArchiveFileSafety.IsStrictlyUnderDirectory(
+        // Resolve fresh roots and derive the target before the original-archive preflight so a
+        // stale caller root (empty or aliased) is not used to refuse before the fresh row is
+        // consulted, while an unresolvable fresh row still fails on the caller's own root/file
+        // checks rather than only later. The plan is re-derived after the preflight in case the
+        // fresh library changed while the index was loading.
+        ApplyPathPlan plan = await DeriveApplyPathPlanAsync(
+            currentLibrary,
+            chapter,
+            newTitle,
             origChapterPath,
-            currentUpscaledRoot
+            CancellationToken.None
         );
+
         if (!suppliedProtectedOriginals)
         {
             ApplyOriginalsPreflight preflight = await PreflightApplyOriginalsAsync(
@@ -186,19 +127,34 @@ public class MangaMetadataChanger(
             protectedOriginals = preflight.Index;
             currentLibrary = preflight.CurrentLibrary;
             resolvedSourceLibrary = preflight.SourceLibrary;
-            if (resolvedSourceLibrary is not null)
-            {
-                sourceLibraryRoot = resolvedSourceLibrary.Root;
-            }
+            plan = await DeriveApplyPathPlanAsync(
+                currentLibrary,
+                chapter,
+                newTitle,
+                origChapterPath,
+                CancellationToken.None
+            );
         }
-        else if (sourcePathOutsideCurrentRoot)
+
+        string upscaledLibraryPath = plan.UpscaledLibraryPath;
+        string newChapterPath = plan.NewChapterPath;
+        string targetRelativePath = plan.TargetRelativePath;
+
+        // A library move or merge can enqueue this relocation with the upscaled archive still at
+        // its old library's upscaled path. Locate that configured library's root and protect both
+        // libraries' originals; an incomplete combined index refuses without moving anything.
+        bool sourcePathOutsideCurrentRoot = !ArchiveFileSafety.IsStrictlyUnderDirectory(
+            origChapterPath,
+            upscaledLibraryPath
+        );
+        if (suppliedProtectedOriginals && sourcePathOutsideCurrentRoot)
         {
             UscaledSourceLibrary? sourceLibrary;
             await using (ApplicationDbContext sourceQueryContext = CreateFreshDbContext())
             {
                 sourceLibrary = await TryResolveUpscaledSourceLibraryAsync(
                     sourceQueryContext,
-                    callerLibrary,
+                    currentLibrary,
                     origChapterPath,
                     CancellationToken.None
                 );
@@ -219,11 +175,7 @@ public class MangaMetadataChanger(
                     suppliedProtectedOriginals
                     && protectedOriginals!.IsComplete
                     && protectedOriginals.MutationStamp.Covers(sourceRoots);
-                if (reusedCoversSource)
-                {
-                    sourceLibraryRoot = sourceLibrary.Root;
-                }
-                else
+                if (!reusedCoversSource)
                 {
                     OriginalArchiveIndex sourceLibraryOriginals;
                     await using (ApplicationDbContext sourceLoadContext = CreateFreshDbContext())
@@ -236,7 +188,7 @@ public class MangaMetadataChanger(
                     }
 
                     string?[] combinedRoots = LibraryMutationValidation
-                        .ConfiguredRoots(callerLibrary)
+                        .ConfiguredRoots(currentLibrary)
                         .Concat(LibraryMutationValidation.ConfiguredRoots(sourceLibrary.Library))
                         .Distinct(StringComparer.OrdinalIgnoreCase)
                         .ToArray();
@@ -258,91 +210,78 @@ public class MangaMetadataChanger(
                     }
 
                     protectedOriginals = combinedOriginals;
-                    sourceLibraryRoot = sourceLibrary.Root;
                 }
             }
             // When no configured library owns the source path, keep the current root so the move
             // helper refuses containment and preserves every file.
         }
 
-        // The caller's tracked library may be stale while the preflight resolved the current library
-        // from a fresh row. Recompute the protected paths and target against the resolved library
-        // roots so a stale caller root neither refuses unnecessarily nor moves files to an old root.
-        upscaledLibraryPath = currentLibrary.UpscaledLibraryPath;
-        if (string.IsNullOrEmpty(upscaledLibraryPath))
-        {
-            throw new InvalidOperationException(loc["Error_UpscaledLibraryPathNotSet"]);
-        }
+        string sourceLibraryRoot = resolvedSourceLibrary?.Root ?? upscaledLibraryPath;
 
-        notUpscaledRoot = currentLibrary.NotUpscaledLibraryPath;
-        ArchiveDecision resolvedRootDecision =
-            await ArchiveFileSafety.EvaluateLibraryRootAliasesAsync(
-                notUpscaledRoot,
-                upscaledLibraryPath,
-                logger
-            );
-        if (resolvedRootDecision.Action != ArchiveMutationDecision.Proceed)
-        {
-            string message =
-                $"Refusing to apply manga title '{newTitle}' to upscaled chapter {chapter.Id}: {resolvedRootDecision.Reason}. No files or metadata were changed.";
-            logger.LogError(message);
-            throw new InvalidOperationException(message);
-        }
-
-        canonicalOriginalPath = Path.Combine(notUpscaledRoot, canonicalRelativePath);
-        legacyOriginalPath = Path.Combine(notUpscaledRoot, chapter.RelativePath);
-        rowAtCanonical = string.Equals(
-            chapter.RelativePath,
-            canonicalRelativePath,
-            StringComparison.Ordinal
-        );
-        legacyOriginalExists =
-            File.Exists(legacyOriginalPath) || fileSystem.FileExists(legacyOriginalPath);
-        canonicalOriginalExists =
-            File.Exists(canonicalOriginalPath) || fileSystem.FileExists(canonicalOriginalPath);
-        originalsCompatible =
-            canonicalOriginalExists
-            && (
-                rowAtCanonical
-                || !legacyOriginalExists
-                || UpscaledChapterFileHelper.FilesAreByteIdentical(
-                    legacyOriginalPath,
-                    canonicalOriginalPath
-                )
-            );
-        useCanonicalRelative = titleChanged || originalsCompatible || rowAtCanonical;
-        targetRelativePath = useCanonicalRelative ? canonicalRelativePath : chapter.RelativePath;
-        newChapterPath = Path.Combine(upscaledLibraryPath, targetRelativePath);
-        sourceExists = fileSystem.FileExists(origChapterPath);
-        targetExists = fileSystem.FileExists(newChapterPath) || File.Exists(newChapterPath);
-        if (!sourceExists && !targetExists)
-        {
-            throw new InvalidOperationException(loc["Error_ChapterFileNotFound"]);
-        }
-
-        if (resolvedSourceLibrary is null)
-        {
-            sourceLibraryRoot = upscaledLibraryPath;
-        }
-
-        // Keep the helper and caller graph on the same resolved current roots: sync the tracked
-        // library's configured roots from the fresh row without discarding pending edits.
+        // Keep the helper and caller graph on the same resolved current roots. Only sync roots onto
+        // the tracked library when it is the same library row; when the caller's manga still points
+        // at a different (old) library after a concurrent move, leave that old library untouched and
+        // rebind the navigation to the resolved current library so the later graph is consistent.
         Library? trackedCurrentLibrary = chapter.Manga?.Library;
-        if (
-            trackedCurrentLibrary is not null
-            && !ReferenceEquals(trackedCurrentLibrary, currentLibrary)
-        )
+        if (trackedCurrentLibrary is not null)
         {
-            SyncTrackedScalarFromFresh(
-                trackedCurrentLibrary,
-                nameof(Library.NotUpscaledLibraryPath),
-                currentLibrary.NotUpscaledLibraryPath
-            );
-            SyncTrackedScalarFromFresh(
-                trackedCurrentLibrary,
-                nameof(Library.UpscaledLibraryPath),
-                currentLibrary.UpscaledLibraryPath
-            );
+            if (trackedCurrentLibrary.Id == currentLibrary.Id)
+            {
+                if (!ReferenceEquals(trackedCurrentLibrary, currentLibrary))
+                {
+                    SyncTrackedScalarFromFresh(
+                        trackedCurrentLibrary,
+                        nameof(Library.NotUpscaledLibraryPath),
+                        currentLibrary.NotUpscaledLibraryPath
+                    );
+                    SyncTrackedScalarFromFresh(
+                        trackedCurrentLibrary,
+                        nameof(Library.UpscaledLibraryPath),
+                        currentLibrary.UpscaledLibraryPath
+                    );
+                }
+            }
+            else
+            {
+                Library? trackedResolvedLibrary = dbContext.Libraries.Local.FirstOrDefault(
+                    library => library.Id == currentLibrary.Id
+                );
+                if (trackedResolvedLibrary is null)
+                {
+                    trackedResolvedLibrary = currentLibrary;
+                    var resolvedEntry = dbContext.Entry(trackedResolvedLibrary);
+                    if (resolvedEntry.State == EntityState.Detached)
+                    {
+                        // Track only the library row; the detached fresh row may still carry a
+                        // relationship graph from the preflight query that conflicts with the
+                        // caller's already-tracked manga/chapter instances.
+                        resolvedEntry.State = EntityState.Unchanged;
+                    }
+                }
+
+                Manga callerManga = chapter.Manga!;
+                callerManga.Library = trackedResolvedLibrary;
+                var mangaEntry = dbContext.Entry(callerManga);
+                if (mangaEntry.State == EntityState.Detached)
+                {
+                    callerManga.LibraryId = currentLibrary.Id;
+                }
+                else if (mangaEntry.State is not (EntityState.Added or EntityState.Deleted))
+                {
+                    var libraryIdProperty = mangaEntry.Property(nameof(Manga.LibraryId));
+                    callerManga.LibraryId = currentLibrary.Id;
+                    libraryIdProperty.OriginalValue = currentLibrary.Id;
+                    libraryIdProperty.CurrentValue = currentLibrary.Id;
+                    libraryIdProperty.IsModified = false;
+                    if (
+                        mangaEntry.State == EntityState.Modified
+                        && !mangaEntry.Properties.Any(property => property.IsModified)
+                    )
+                    {
+                        mangaEntry.State = EntityState.Unchanged;
+                    }
+                }
+            }
         }
 
         IReadOnlyCollection<string> ownedSeriesTitles = await LoadOwnedSeriesTitlesFreshAsync(
@@ -4844,6 +4783,134 @@ public class MangaMetadataChanger(
         UscaledSourceLibrary? SourceLibrary,
         string? RefusalReason
     );
+
+    private sealed record ApplyPathPlan(
+        string UpscaledLibraryPath,
+        string TargetRelativePath,
+        string NewChapterPath
+    );
+
+    private async Task<ApplyPathPlan> DeriveApplyPathPlanAsync(
+        Library library,
+        Chapter chapter,
+        string newTitle,
+        string origChapterPath,
+        CancellationToken cancellationToken
+    )
+    {
+        string? upscaledLibraryPath = library.UpscaledLibraryPath;
+        if (string.IsNullOrEmpty(upscaledLibraryPath))
+        {
+            throw new InvalidOperationException(loc["Error_UpscaledLibraryPathNotSet"]);
+        }
+
+        string notUpscaledRoot = library.NotUpscaledLibraryPath;
+        ArchiveDecision rootDecision = await ArchiveFileSafety.EvaluateLibraryRootAliasesAsync(
+            notUpscaledRoot,
+            upscaledLibraryPath,
+            logger,
+            cancellationToken
+        );
+        if (rootDecision.Action != ArchiveMutationDecision.Proceed)
+        {
+            string message =
+                $"Refusing to apply manga title '{newTitle}' to upscaled chapter {chapter.Id}: {rootDecision.Reason}. No files or metadata were changed.";
+            logger.LogError(message);
+            throw new InvalidOperationException(message);
+        }
+
+        string canonicalRelativePath = ChapterArchivePath.Relative(newTitle, chapter.FileName);
+        bool titleChanged = !string.Equals(
+            newTitle,
+            chapter.Manga?.PrimaryTitle,
+            StringComparison.Ordinal
+        );
+        string canonicalOriginalPath = Path.Combine(notUpscaledRoot, canonicalRelativePath);
+        string legacyOriginalPath = Path.Combine(notUpscaledRoot, chapter.RelativePath);
+        bool rowAtCanonical = string.Equals(
+            chapter.RelativePath,
+            canonicalRelativePath,
+            StringComparison.Ordinal
+        );
+        bool legacyOriginalExists =
+            File.Exists(legacyOriginalPath) || fileSystem.FileExists(legacyOriginalPath);
+        bool canonicalOriginalExists =
+            File.Exists(canonicalOriginalPath) || fileSystem.FileExists(canonicalOriginalPath);
+        // A canonical original only makes the canonical row path safe when the row is already there
+        // or there is no legacy original, or both originals are byte-identical. When both exist with
+        // differing bytes, keep the legacy path so neither original nor archive is overwritten.
+        bool originalsCompatible =
+            canonicalOriginalExists
+            && (
+                rowAtCanonical
+                || !legacyOriginalExists
+                || UpscaledChapterFileHelper.FilesAreByteIdentical(
+                    legacyOriginalPath,
+                    canonicalOriginalPath
+                )
+            );
+        // A legacy row path is only rebound to the canonical title directory when the title changed,
+        // the original already sits there compatibly, or the row is already canonical. Otherwise
+        // the archive is reconciled at the row's existing path so the row is never rebound without
+        // its original.
+        bool useCanonicalRelative = titleChanged || originalsCompatible || rowAtCanonical;
+        string targetRelativePath = useCanonicalRelative
+            ? canonicalRelativePath
+            : chapter.RelativePath;
+        string newChapterPath = Path.Combine(upscaledLibraryPath, targetRelativePath);
+
+        bool sourceExists = fileSystem.FileExists(origChapterPath);
+        bool targetExists = fileSystem.FileExists(newChapterPath) || File.Exists(newChapterPath);
+        if (!sourceExists && !targetExists)
+        {
+            // Another actor may already have moved the archive to the canonical path; when neither
+            // path has it there is nothing to reconcile.
+            throw new InvalidOperationException(loc["Error_ChapterFileNotFound"]);
+        }
+
+        return new ApplyPathPlan(upscaledLibraryPath, targetRelativePath, newChapterPath);
+    }
+
+    private async Task<Library> ResolveFreshApplyCurrentLibraryAsync(
+        Chapter chapter,
+        Library callerLibrary,
+        CancellationToken cancellationToken
+    )
+    {
+        if (chapter.Id == 0)
+        {
+            return callerLibrary;
+        }
+
+        await using ApplicationDbContext resolveContext = CreateFreshDbContext();
+        // Resolve the current library through narrow projections so the detached result carries no
+        // relationship graph that could conflict when rebound onto the caller's graph, and no query
+        // looks like a chapter index projection.
+        int freshMangaId = await resolveContext
+            .Chapters.AsNoTracking()
+            .Where(c => c.Id == chapter.Id)
+            .Select(c => c.MangaId)
+            .FirstOrDefaultAsync(cancellationToken);
+        if (freshMangaId == 0)
+        {
+            return callerLibrary;
+        }
+
+        int? freshLibraryId = await resolveContext
+            .MangaSeries.AsNoTracking()
+            .Where(m => m.Id == freshMangaId)
+            .Select(m => (int?)m.LibraryId)
+            .FirstOrDefaultAsync(cancellationToken);
+        if (freshLibraryId is null)
+        {
+            return callerLibrary;
+        }
+
+        Library? freshLibrary = await resolveContext
+            .Libraries.AsNoTracking()
+            .FirstOrDefaultAsync(l => l.Id == freshLibraryId.Value, cancellationToken);
+        return freshLibrary ?? callerLibrary;
+    }
 
     private async Task<ApplyOriginalsPreflight> PreflightApplyOriginalsAsync(
         Chapter chapter,
