@@ -76,4 +76,10 @@
   <data name="Button_Move" xml:space="preserve">
     <value>Verschieben</value>
   </data>
+  <data name="Error_Loading" xml:space="preserve">
+    <value>Fehler: Bibliotheken konnten nicht geladen werden: {0}</value>
+  </data>
+  <data name="Error_Moving" xml:space="preserve">
+    <value>Fehler: Das Verschieben ist fehlgeschlagen: {0}</value>
+  </data>
 </root>

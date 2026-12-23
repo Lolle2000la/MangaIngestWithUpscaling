@@ -209,8 +209,10 @@ public class EditMangaRenameTests : BunitContext
 
     private static IElement? FindEnabledCancelButton(IRenderedComponent<EditManga> component) =>
         component
-            .FindAll("button")
-            .FirstOrDefault(b => b.TextContent.Trim() == "Cancel" && !b.HasAttribute("disabled"));
+            .FindAll("button.rename-cancel-button")
+            .FirstOrDefault(b =>
+                !b.HasAttribute("disabled") && !b.ClassList.Contains("mud-disabled")
+            );
 
     [Fact]
     public async Task EditManga_RenameShowsBusyDisablesControlsAndReportsProgress()

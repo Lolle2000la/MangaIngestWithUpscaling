@@ -392,9 +392,11 @@
         _isProcessing = true;
         try
         {
+            // Snapshot the selection: the dialog reconciles/prunes rows while it runs, and iterating
+            // a live selection set could otherwise see rows removed mid-batch.
             var parameters = new DialogParameters<DeleteMangasDialog>
             {
-                { x => x.Mangas, selectedMangas }
+                { x => x.Mangas, selectedMangas.ToList() }
             };
 
             var dialog = await DialogService.ShowAsync<DeleteMangasDialog>(Loc["Dialog_Delete_Title"], parameters);
@@ -403,7 +405,7 @@
             if (result is { Canceled: false })
             {
                 await table.ReloadServerData();
-                PruneDetachedSelection();
+                await PruneDetachedSelectionAsync();
             }
         }
         catch (Exception e)
@@ -433,7 +435,7 @@
             if (result is { Canceled: false })
             {
                 await table.ReloadServerData();
-                PruneDetachedSelection();
+                await PruneDetachedSelectionAsync();
             }
         }
         catch (Exception e)
@@ -448,12 +450,15 @@
         }
     }
 
-    private void PruneDetachedSelection()
-    {
-        // The delete dialog detaches the manga rows it deleted from this circuit's context; drop
-        // them from the selection so later bulk actions cannot reference deleted rows.
-        selectedMangas.RemoveWhere(manga => DbContext.Entry(manga).State == EntityState.Detached);
-    }
+    private Task PruneDetachedSelectionAsync() =>
+        _dbGate.RunAsync(() =>
+        {
+            // The delete dialog detaches the manga rows it deleted from this circuit's context;
+            // drop them from the selection so later bulk actions cannot reference deleted rows.
+            // Entry() reads the shared change tracker, so this runs through the context gate.
+            selectedMangas.RemoveWhere(manga => DbContext.Entry(manga).State == EntityState.Detached);
+            return Task.CompletedTask;
+        });
 
     private async Task OnUpscaleSpecific(Manga manga)
     {
@@ -467,6 +472,11 @@
             {
                 await TaskQueue.EnqueueAsync(new UpscaleTask(chapter));
             }
+        }
+        catch (Exception e)
+        {
+            Snackbar.Add($"Error: {e.Message}", Severity.Error);
+            Logger.LogError(e, Loc["Error_Upscaling"], manga.Id);
         }
         finally
         {

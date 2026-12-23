@@ -73,4 +73,7 @@
   <data name="Button_Merge" xml:space="preserve">
     <value>Zusammenführen</value>
   </data>
+  <data name="Error_Merging" xml:space="preserve">
+    <value>Fehler: Das Zusammenführen ist fehlgeschlagen: {0}</value>
+  </data>
 </root>

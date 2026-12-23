@@ -5,6 +5,8 @@
 @inject ApplicationDbContext DbContext
 @inject IMangaMerger MangaMerger
 @inject IStringLocalizer<MergeMangaDialog> Loc
+@inject ISnackbar Snackbar
+@inject ILogger<MergeMangaDialog> Logger
 
 <MudDialog>
     <DialogContent>
@@ -20,9 +22,9 @@
         </MudStack>
     </DialogContent>
     <DialogActions>
-        <MudButton OnClick="Cancel">@Loc["Button_Cancel"]</MudButton>
+        <MudButton OnClick="Cancel" Disabled="@_isSubmitting">@Loc["Button_Cancel"]</MudButton>
         <MudButton StartIcon="@Icons.Material.Filled.MergeType" Color="Color.Primary" Variant="Variant.Filled"
-            Disabled="primary == null" OnClick="Submit">@Loc["Button_Merge"]</MudButton>
+            Disabled="@(primary == null || _isSubmitting)" OnClick="Submit">@Loc["Button_Merge"]</MudButton>
     </DialogActions>
 </MudDialog>
 
@@ -32,17 +34,44 @@
     [Parameter] public required List<Manga> Mangas { get; set; }
 
     private Manga? primary;
+    private bool _isSubmitting;
 
     async Task Submit()
     {
-        if (primary == null)
+        if (primary == null || _isSubmitting)
         {
             return;
         }
-        var toBeMerged = Mangas.Where(m => m != primary);
-        await MangaMerger.MergeAsync(primary, toBeMerged);
-        MudDialog.Close(DialogResult.Ok(true));
+
+        _isSubmitting = true;
+        try
+        {
+            // Render the disabled buttons before awaiting the merge so a double-click cannot start
+            // a second merge of the same mangas.
+            await InvokeAsync(StateHasChanged);
+            var toBeMerged = Mangas.Where(m => m != primary).ToList();
+            await MangaMerger.MergeAsync(primary, toBeMerged);
+            MudDialog.Close(DialogResult.Ok(true));
+        }
+        catch (Exception e)
+        {
+            Logger.LogError(e, "Failed to merge mangas into {PrimaryMangaId}", primary.Id);
+            Snackbar.Add(string.Format(Loc["Error_Merging"], e.Message), Severity.Error);
+            MudDialog.Close(DialogResult.Ok(false));
+        }
+        finally
+        {
+            _isSubmitting = false;
+        }
     }
 
-    private void Cancel() => MudDialog.Cancel();
+    private void Cancel()
+    {
+        if (_isSubmitting)
+        {
+            return;
+        }
+
+        MudDialog.Cancel();
+    }
 }
