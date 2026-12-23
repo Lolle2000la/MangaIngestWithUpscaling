@@ -28,6 +28,11 @@ namespace MangaIngestWithUpscaling.Services.LibraryIntegrity;
 /// The gates are removed when a library is deleted so a long-running process does not retain one
 /// gate per removed library.
 /// </para>
+/// <para>
+/// A cancelled/timed-out enqueue task that is still running is tracked per library until it
+/// completes so a later caller cannot observe "no pending check" and enqueue a duplicate before
+/// the abandoned task's insert lands.
+/// </para>
 /// </remarks>
 public static class LibraryIntegrityRecoveryScheduler
 {
@@ -37,6 +42,13 @@ public static class LibraryIntegrityRecoveryScheduler
     // rows for deduplication. They are removed when a library is deleted so a long-running process
     // does not retain one gate per removed library.
     private static readonly ConcurrentDictionary<int, SemaphoreSlim> LibraryGates = new();
+
+    // Enqueue tasks abandoned on cancellation/timeout that may still insert a persisted check
+    // after the caller returned. While one is in flight, another caller for the same library must
+    // not enqueue a second check (the abandoned task may later commit one); the entry is removed
+    // only once that task completes, before any future caller can observe "no pending check" and
+    // enqueue a duplicate.
+    private static readonly ConcurrentDictionary<int, Task> InFlightEnqueues = new();
 
     /// <summary>
     /// Drops the in-memory gate for a deleted library. The semaphore is not disposed because an
@@ -81,6 +93,15 @@ public static class LibraryIntegrityRecoveryScheduler
         await gate.WaitAsync(cancellationToken);
         try
         {
+            if (InFlightEnqueues.ContainsKey(library.Id))
+            {
+                logger.LogDebug(
+                    "Skipping library integrity recovery for library {LibraryId}: an earlier enqueue attempt is still in flight and may commit a pending check.",
+                    library.Id
+                );
+                return false;
+            }
+
             try
             {
                 bool alreadyScheduled = await PersistedTaskQueries
@@ -118,7 +139,10 @@ public static class LibraryIntegrityRecoveryScheduler
                 enqueueTask = taskQueue.EnqueueAsync(new LibraryIntegrityCheckTask(library));
                 // ITaskQueue.EnqueueAsync takes no token and may block on its enqueue semaphore or
                 // a hung database; bound it with the caller's token so a shutdown/cancellation grace
-                // period still releases the per-library gate instead of holding it forever.
+                // period still returns promptly and releases the per-library gate. If the task is
+                // abandoned still running, remember it until it completes so another caller does
+                // not observe "no pending check" and enqueue a duplicate before the abandoned
+                // insert lands.
                 await enqueueTask.WaitAsync(cancellationToken);
                 return true;
             }
@@ -126,13 +150,32 @@ public static class LibraryIntegrityRecoveryScheduler
             {
                 if (enqueueTask is not null)
                 {
-                    _ = enqueueTask.ContinueWith(
-                        static task => _ = task.Exception,
-                        CancellationToken.None,
-                        TaskContinuationOptions.OnlyOnFaulted
-                            | TaskContinuationOptions.ExecuteSynchronously,
-                        TaskScheduler.Default
-                    );
+                    if (enqueueTask.IsCompleted)
+                    {
+                        // Observe a fault even though the enqueue was abandoned; a successful or
+                        // canceled completion has no exception to observe.
+                        _ = enqueueTask.Exception;
+                    }
+                    else
+                    {
+                        InFlightEnqueues[library.Id] = enqueueTask;
+                        _ = enqueueTask.ContinueWith(
+                            static (task, state) =>
+                            {
+                                _ = task.Exception;
+                                (ConcurrentDictionary<int, Task> inFlight, int libraryId) = ((
+                                    ConcurrentDictionary<int, Task>,
+                                    int
+                                ))
+                                    state!;
+                                inFlight.TryRemove(libraryId, out _);
+                            },
+                            (InFlightEnqueues, library.Id),
+                            CancellationToken.None,
+                            TaskContinuationOptions.ExecuteSynchronously,
+                            TaskScheduler.Default
+                        );
+                    }
                 }
 
                 throw;

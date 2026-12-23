@@ -250,41 +250,105 @@ public class LibraryIntegrityRecoverySchedulerTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Unit")]
-    public async Task TryEnqueueAsync_WhenEnqueueIgnoresCancellationAndBlocks_ReleasesGateOnCancellation()
+    public async Task TryEnqueueAsync_WhenEnqueueIgnoresCancellationAndBlocks_SkipsSecondCallerUntilAbandonedEnqueueCompletes()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         var library = new Library { Id = 4343, Name = "Library" };
-        var neverCompletes = new TaskCompletionSource<object?>(
+        var releaseFirstEnqueue = new TaskCompletionSource<bool>(
             TaskCreationOptions.RunContinuationsAsynchronously
         );
-        var hangingQueue = Substitute.For<ITaskQueue>();
-        hangingQueue
+        var firstEnqueueEntered = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var abandonedEnqueueCompleted = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        int enqueueCalls = 0;
+        var queue = Substitute.For<ITaskQueue>();
+        queue
             .EnqueueAsync(Arg.Any<LibraryIntegrityCheckTask>())
-            .Returns(_ => neverCompletes.Task);
-        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
+            .Returns(async _ =>
+            {
+                int call = Interlocked.Increment(ref enqueueCalls);
+                if (call != 1)
+                {
+                    return;
+                }
+
+                firstEnqueueEntered.TrySetResult(true);
+                await releaseFirstEnqueue.Task;
+                await using ApplicationDbContext addContext = _testDb.CreateContext();
+                addContext.PersistedTasks.Add(
+                    new PersistedTask
+                    {
+                        Data = new LibraryIntegrityCheckTask(library),
+                        Status = PersistedTaskStatus.Pending,
+                        Order = 1,
+                    }
+                );
+                await addContext.SaveChangesAsync(CancellationToken.None);
+                abandonedEnqueueCompleted.TrySetResult(true);
+            });
+        using var cts = new CancellationTokenSource();
         try
         {
+            Task<bool> firstCall = LibraryIntegrityRecoveryScheduler.TryEnqueueAsync(
+                _testDb.Context,
+                queue,
+                library,
+                _logger,
+                cts.Token
+            );
+            await firstEnqueueEntered.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+            cts.Cancel();
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-                LibraryIntegrityRecoveryScheduler
-                    .TryEnqueueAsync(_testDb.Context, hangingQueue, library, _logger, cts.Token)
-                    .WaitAsync(TimeSpan.FromSeconds(5), ct)
+                firstCall.WaitAsync(TimeSpan.FromSeconds(5), ct)
             );
 
-            var immediateQueue = Substitute.For<ITaskQueue>();
-            immediateQueue
-                .EnqueueAsync(Arg.Any<LibraryIntegrityCheckTask>())
-                .Returns(Task.CompletedTask);
-            bool enqueued = await LibraryIntegrityRecoveryScheduler
-                .TryEnqueueAsync(_testDb.Context, immediateQueue, library, _logger, ct)
+            // While the abandoned enqueue is still running, a second caller observes the in-flight
+            // enqueue and skips enqueueing instead of racing a duplicate persisted row.
+            bool secondEnqueued = await LibraryIntegrityRecoveryScheduler
+                .TryEnqueueAsync(_testDb.Context, queue, library, _logger, ct)
                 .WaitAsync(TimeSpan.FromSeconds(5), ct);
+            Assert.False(secondEnqueued);
+            Assert.Equal(1, Volatile.Read(ref enqueueCalls));
 
-            Assert.True(enqueued);
-            await immediateQueue
-                .Received(1)
-                .EnqueueAsync(Arg.Is<LibraryIntegrityCheckTask>(t => t.LibraryId == 4343));
+            // Complete the abandoned enqueue (it inserts its persisted check), then confirm a later
+            // caller neither duplicates it nor queues another enqueue while that row is pending.
+            releaseFirstEnqueue.TrySetResult(true);
+            await abandonedEnqueueCompleted.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+            bool thirdEnqueued = await LibraryIntegrityRecoveryScheduler
+                .TryEnqueueAsync(_testDb.Context, queue, library, _logger, ct)
+                .WaitAsync(TimeSpan.FromSeconds(5), ct);
+            Assert.False(thirdEnqueued);
+            Assert.Equal(1, Volatile.Read(ref enqueueCalls));
+
+            await using ApplicationDbContext verify = _testDb.CreateContext();
+            List<PersistedTask> allTasks = await verify
+                .PersistedTasks.AsNoTracking()
+                .ToListAsync(ct);
+            List<PersistedTask> checks = allTasks
+                .Where(task =>
+                    task.Data is LibraryIntegrityCheckTask check && check.LibraryId == library.Id
+                )
+                .ToList();
+            Assert.Single(checks);
         }
         finally
         {
+            releaseFirstEnqueue.TrySetResult(true);
+            try
+            {
+                await abandonedEnqueueCompleted.Task.WaitAsync(
+                    TimeSpan.FromSeconds(5),
+                    CancellationToken.None
+                );
+            }
+            catch (Exception)
+            {
+                // Cleanup best effort; the assertions above already checked the abandoned task.
+            }
+
             LibraryIntegrityRecoveryScheduler.ForgetLibrary(library.Id);
         }
     }
